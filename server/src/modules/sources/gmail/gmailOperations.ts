@@ -1,7 +1,6 @@
 /**
  * Core operations for the owner's Gmail connection (`source.gmail.connection.disconnect`,
- * `source.gmail.connection.forget`), legacy Project thread selections
- * (`source.gmail.selection.remove`) and monitors (`source.gmail.monitor.*`). User principal, `public_api` only, no
+ * `source.gmail.connection.forget`) and monitors (`source.gmail.monitor.*`). User principal, `public_api` only, no
  * Agent tool, no approval mapping; outputs carry ids and status only. Authority
  * is ownership of the row in the actor's Space (the row outlives a disconnect,
  * so a same-key replay is admitted; a forgotten row is gone, so its replay is
@@ -11,12 +10,13 @@
  * REST adapter and `/api/v1/actions` behave identically and a replay returns
  * the receipt.
  */
+import type { ServerConfig } from "../../../config.js";
 import type { OperationActor, OperationInput, RegisteredSystemActionDefinition } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
-import { hidden } from "../../systemActions/operations/errors.js";
+import { hidden, OperationRefusal } from "../../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../../systemActions/operations/types.js";
-import { disconnectGmailConnectionIn, forgetGmailConnectionIn, lockGmailOwner, lockOwnedGmailConnection, setGmailAgentReadIn } from "./gmailConnections.js";
-import { lockOwnedGmailSelection, removeGmailSelectionIn } from "./gmailSelections.js";
+import { disconnectGmailConnectionIn, forgetGmailConnectionIn, lockOwnedGmailConnection, setGmailAgentReadIn } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailOwnerLock.js";
 import { authorizeGmailMonitorCommand, deleteGmailMonitorIn, setGmailMonitorStatusIn } from "./gmailMonitors.js";
 import { authorizeGmailDigestCommand, endGmailDigestIn, setGmailDigestStatusIn, setGmailDigestTimeIn } from "./gmailDigests.js";
 
@@ -63,36 +63,6 @@ export function gmailConnectionRegistrations(definitions: ReadonlyMap<string, Re
 }
 
 /**
- * Legacy selection removal. Adding selections was retired with the manual
- * search/select flow (Gmail V2): existing references stay, readable and
- * removable by their owner only. Remove locks only the mutex and the caller's
- * own row, so it works after Project access is lost.
- */
-export function gmailSelectionRegistrations(definitions: ReadonlyMap<string, RegisteredSystemActionDefinition>): OperationRegistration[] {
-  type Remove = OperationInput<"source.gmail.selection.remove">;
-  const remove: OperationRegistration = {
-    definition: definitions.get("source.gmail.selection.remove")!,
-    async resolve(_db, raw) {
-      const selectionId = (raw as Remove).selection_id;
-      return { authority: `gmail_selection:${selectionId}`, targets: { selection_id: selectionId }, resourceType: "gmail_thread_selection", resourceId: selectionId };
-    },
-    async authorize(db, raw, actor) {
-      if (actor.principal.kind !== "user") throw hidden();
-      await lockOwnedGmailSelection(db, person(actor), (raw as Remove).selection_id);
-    },
-    async authorizeResult(db, raw, actor) {
-      const output = raw as { selection_id: string; space_id: string };
-      if (output.space_id !== actor.space_id) throw hidden();
-      const other = await db.query(`SELECT 1 FROM gmail_project_thread_selections WHERE id=$1 AND NOT (space_id=$2 AND owner_user_id=$3)`,
-        [output.selection_id, actor.space_id, actor.on_behalf_of_user_id]);
-      if (other.rows.length) throw hidden();
-    },
-    async execute(db, raw, actor) { return removeGmailSelectionIn(db, person(actor), (raw as Remove).selection_id); },
-  };
-  return [remove];
-}
-
-/**
  * The owner's monitor commands (`source.gmail.monitor.set_status`,
  * `source.gmail.monitor.delete`): user principal, `public_api` only, owner-only
  * hidden 404. `authorize` takes person → mutex → the monitor row `FOR UPDATE`,
@@ -131,7 +101,7 @@ export function gmailMonitorRegistrations(definitions: ReadonlyMap<string, Regis
  * Agent reads (ADR 0032). User principal, `public_api` only, owner-only hidden
  * 404; person → mutex → connection `FOR UPDATE` like disconnect.
  */
-export function gmailAgentReadSettingRegistration(definitions: ReadonlyMap<string, RegisteredSystemActionDefinition>): OperationRegistration {
+export function gmailAgentReadSettingRegistration(definitions: ReadonlyMap<string, RegisteredSystemActionDefinition>, config?: ServerConfig): OperationRegistration {
   type SetAgentRead = OperationInput<"source.gmail.connection.set_agent_read">;
   return {
     definition: definitions.get("source.gmail.connection.set_agent_read")!,
@@ -151,7 +121,7 @@ export function gmailAgentReadSettingRegistration(definitions: ReadonlyMap<strin
     },
     async execute(db, raw, actor) {
       const input = raw as SetAgentRead;
-      return setGmailAgentReadIn(db, person(actor), input.connection_id, input.enabled);
+      return setGmailAgentReadIn(db, person(actor), input.connection_id, input.enabled, config);
     },
   };
 }
@@ -170,7 +140,12 @@ export function gmailDigestRegistrations(definitions: ReadonlyMap<string, Regist
     },
     async authorize(db, raw, actor) {
       if (actor.principal.kind !== "user") throw hidden();
-      await authorizeGmailDigestCommand(db, person(actor), (raw as { digest_id: string }).digest_id);
+      const digestId = (raw as { digest_id: string }).digest_id;
+      await authorizeGmailDigestCommand(db, person(actor), digestId);
+      // A Project rule on the owner's offer is the Project's (ADR 0040 §1): the owner's personal commands never pause,
+      // retime or end it. Its editors manage it; the owner withdraws it by revoking or narrowing their offer.
+      if ((await db.query(`SELECT 1 FROM gmail_digests WHERE id=$1 AND ownership='project'`, [digestId])).rows.length)
+        throw new OperationRefusal(409, "sources", "This is a Project rule on your offer: the Project's editors manage it. To withdraw your mailbox, revoke or narrow your offer under Project → Shared resources.", { code: "gmail_project_rule_not_personal" });
     },
     async authorizeResult(db, raw, actor) {
       const output = raw as { digest_id: string; space_id: string };

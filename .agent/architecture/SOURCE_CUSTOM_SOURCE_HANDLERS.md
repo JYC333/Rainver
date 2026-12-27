@@ -572,7 +572,8 @@ matching other instance-only hard limits in this codebase. The effective runner
 settings for a space combine the instance runner read model with
 `source.custom_source.space_policy.download_bytes_max`; Save URL/PDF
 extraction, Source Recipe fetches, and Custom Source fetches use that space
-download cap.
+download cap. Only a PDF that a person asked for may be larger; it is received by a
+[download of its own](../modules/files.md#large-links).
 
 Shared wire DTOs and the handler `input.json`/`output.json` contract live in
 `packages/protocol/src/sourceCustomSourceHandlers.ts`

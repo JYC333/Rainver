@@ -36,7 +36,7 @@ export const manualLinkClause = (alias: string, user: string) => `(${personalLin
 /**
  * Body fetches a saved link starts: the manual-URL job at creation, `extract_text` on a (re)queue — ordinary jobs only
  * (`ITEM_FETCH_JOB_SQL`, the same scope `itemAction` checks before queueing): a material-processing, recipe or
- * handler job (a deep read) is not this link's fetch.
+ * handler job (a deep read) or taking a saved PDF's text is not this link's fetch.
  */
 const FETCH_JOBS = "('manual_url','extract_text')";
 const SAFE_CODE = /^[a-z0-9_]{1,64}$/;

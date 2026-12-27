@@ -54,10 +54,17 @@ export interface UI {
     listNotes: (offset: number) => Promise<{ items: { id: string; title: string; version: number }[]; more: boolean }>;
     createNote: (title: string) => Promise<{ id: string; title: string; version: number }>;
   };
+  /** The first page of a PDF beside its title, or an icon. */
+  FileCover: El<{ address: string | null }>;
   projectMaterialFiles?: {
-    listOriginals: (offset: number) => Promise<{ items: { id: string; title: string; canOpen: boolean }[]; more: boolean }>;
+    listOriginals: (offset: number) => Promise<{ items: { id: string; title: string; canOpen: boolean; canRead: boolean; cover: string | null }[]; more: boolean }>;
     uploadOriginal: (file: File, key: string) => Promise<{ artifact_id: string }>;
-    openOriginal: (artifactId: string) => Promise<void>;
+    /** What this tab is still sending, at once and on every change. */
+    watchUploads: (listener: (uploads: { key: string; id: string | null; name: string; received: number; total: number }[]) => void) => () => void;
+    /** Opens a document, or one that is still on its way, in the host's viewer. */
+    readOriginal: (artifactId: string) => void;
+    readUpload: (uploadId: string) => void;
+    downloadOriginal: (artifactId: string) => Promise<void>;
     listFolders: (offset: number) => Promise<{ items: { id: string; name: string }[]; more: boolean }>;
     listFiles: (folderId: string, path: string, offset: number) => Promise<{ items: { name: string; path: string; type: 'file' | 'dir' }[]; next?: number }>;
     uploadText: (folderId: string, directory: string, file: File) => Promise<string>;

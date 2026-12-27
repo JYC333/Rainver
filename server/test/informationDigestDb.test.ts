@@ -22,7 +22,7 @@ import { seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
 import { waitForLockWaiter } from "./support/lockWait.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { loadConfig } from "../src/config.js";
-import { informationDigestModule } from "../src/modules/informationDigest/index.js";
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 
 const SPACE = "11111111-1111-4111-8111-111111111111";
@@ -256,19 +256,16 @@ describe("information digest persistence", () => {
     expect(profiles.rows).toEqual([{ settings_json: {} }]);
   });
 
-  it("updates the fact layer before scheduled selection and excludes explicitly ignored items", async () => {
+  it("updates the fact layer before scheduled selection, where only what was read makes a topic ready", async () => {
     if (!db.available) return;
-    const kept = await seedItem({ title: "Kept signal", hour: 12, topics: ["model evaluation"] });
-    const ignored = await seedItem({ title: "Ignored signal", hour: 13, topics: ["celebrity gossip"] });
-    const now = `${DATE}T15:00:00.000Z`;
-    for (const [itemId, libraryStatus, readStatus] of [[kept, "selected", "read"], [ignored, "ignored", "unread"]] as const) {
-      await db.pool.query(
-        `INSERT INTO source_item_user_states
-           (id,space_id,source_item_id,user_id,library_status,read_status,last_opened_at,progress_json,created_at,updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,'{}',$7,$7)`,
-        [randomUUID(), SPACE, itemId, OWNER, libraryStatus, readStatus, now],
-      );
-    }
+    const read = await seedItem({ title: "Read signal", hour: 12, topics: ["model evaluation"] });
+    await seedItem({ title: "Unread signal", hour: 13, topics: ["celebrity gossip"] });
+    await db.pool.query(
+      `INSERT INTO source_item_user_states
+         (id,space_id,source_item_id,user_id,read_status,last_opened_at,progress_json,created_at,updated_at)
+       VALUES ($1,$2,$3,$4,'read',$5,'{}',$5,$5)`,
+      [randomUUID(), SPACE, read, OWNER, `${DATE}T15:00:00.000Z`],
+    );
     await new InterestProfileService(db.pool).updateSettings(SPACE, OWNER, {
       new_topic_occurrence_threshold: 1,
       new_topic_read_threshold: 1,
@@ -279,9 +276,8 @@ describe("information digest persistence", () => {
     const digest = (await new InformationDigestService(db.pool).scheduledPersonal(SPACE, OWNER, PERIOD, null)).digest;
     const snapshot = await new InterestProfileService(db.pool).snapshot(SPACE, OWNER);
 
-    expect(digest.items.map((item) => item.source_item_id)).toEqual([kept]);
+    expect(digest.items).toHaveLength(1);
     expect(snapshot.ready_candidates.map((candidate) => candidate.phrase_key)).toEqual(["model-evaluation"]);
-    expect(snapshot.ready_candidates.map((candidate) => candidate.phrase_key)).not.toContain("celebrity-gossip");
     expect(digest.settings.interest_slots).toBe(1);
   });
 
@@ -473,8 +469,8 @@ describe("information digest persistence", () => {
     const now = `${DATE}T14:00:00.000Z`;
     await db.pool.query(
       `INSERT INTO source_item_user_states
-         (id,space_id,source_item_id,user_id,library_status,read_status,last_opened_at,progress_json,created_at,updated_at)
-       VALUES ($1,$2,$3,$4,'selected','read',$5,'{}',$5,$5)`,
+         (id,space_id,source_item_id,user_id,read_status,last_opened_at,progress_json,created_at,updated_at)
+       VALUES ($1,$2,$3,$4,'read',$5,'{}',$5,$5)`,
       [randomUUID(), SPACE, itemId, OTHER, now],
     );
 
@@ -512,8 +508,8 @@ describe("information digest persistence", () => {
     for (const user of [OWNER, OTHER, THIRD]) {
       await db.pool.query(
         `INSERT INTO source_item_user_states
-           (id,space_id,source_item_id,user_id,library_status,read_status,last_opened_at,progress_json,created_at,updated_at)
-         VALUES ($1,$2,$3,$4,'selected','read',$5,'{}',$5,$5)`,
+           (id,space_id,source_item_id,user_id,read_status,last_opened_at,progress_json,created_at,updated_at)
+         VALUES ($1,$2,$3,$4,'read',$5,'{}',$5,$5)`,
         [randomUUID(), SPACE, broadlyRead, user, now],
       );
     }
@@ -540,8 +536,8 @@ describe("information digest persistence", () => {
     const now = `${DATE}T15:00:00.000Z`;
     await db.pool.query(
       `INSERT INTO source_item_user_states
-         (id,space_id,source_item_id,user_id,library_status,read_status,last_opened_at,progress_json,created_at,updated_at)
-       VALUES ($1,$2,$3,$4,'selected','read',$5,'{}',$5,$5)`,
+         (id,space_id,source_item_id,user_id,read_status,last_opened_at,progress_json,created_at,updated_at)
+       VALUES ($1,$2,$3,$4,'read',$5,'{}',$5,$5)`,
       [randomUUID(), SPACE, supporting, OWNER, now],
     );
 

@@ -24,9 +24,6 @@ export interface CurrentFileAttachment {
 }
 
 interface ProjectFolderConversationContextValue {
-  /** The Folder currently selected in Files & Code, if that Area is mounted. */
-  selectedFolderId: string | null
-  setSelectedFolderId: (id: string | null) => void
   /** Null means that the current conversation has not exposed an initialized execution context yet. */
   conversationFolderIds: string[] | null
   setConversationFolderIds: (ids: readonly string[] | null) => void
@@ -36,8 +33,6 @@ interface ProjectFolderConversationContextValue {
 }
 
 const ProjectFolderConversationContext = createContext<ProjectFolderConversationContextValue>({
-  selectedFolderId: null,
-  setSelectedFolderId: () => undefined,
   conversationFolderIds: null,
   setConversationFolderIds: () => undefined,
   currentFileAttachment: null,
@@ -45,14 +40,9 @@ const ProjectFolderConversationContext = createContext<ProjectFolderConversation
 })
 
 export function ProjectFolderConversationProvider({ projectId, children }: { projectId: string; children: ReactNode }) {
-  const [selectedFolderId, setSelectedFolderIdState] = useState<string | null>(null)
   const [conversationFolderIds, setConversationFolderIdsState] = useState<string[] | null>(null)
   const [currentFileAttachment, setCurrentFileAttachmentState] = useState<CurrentFileAttachment | null>(null)
   const previousProjectId = useRef(projectId)
-
-  const setSelectedFolderId = useCallback((id: string | null) => {
-    setSelectedFolderIdState(current => current === id ? current : id)
-  }, [])
 
   const setConversationFolderIds = useCallback((ids: readonly string[] | null) => {
     const next = ids === null ? null : Array.from(new Set(ids))
@@ -65,7 +55,6 @@ export function ProjectFolderConversationProvider({ projectId, children }: { pro
   useEffect(() => {
     if (previousProjectId.current === projectId) return
     previousProjectId.current = projectId
-    setSelectedFolderIdState(null)
     setConversationFolderIdsState(null)
     setCurrentFileAttachmentState(null)
   }, [projectId])
@@ -75,13 +64,11 @@ export function ProjectFolderConversationProvider({ projectId, children }: { pro
   }, [])
 
   const value = useMemo(() => ({
-    selectedFolderId,
-    setSelectedFolderId,
     conversationFolderIds,
     setConversationFolderIds,
     currentFileAttachment,
     setCurrentFileAttachment,
-  }), [conversationFolderIds, currentFileAttachment, selectedFolderId, setConversationFolderIds, setCurrentFileAttachment, setSelectedFolderId])
+  }), [conversationFolderIds, currentFileAttachment, setConversationFolderIds, setCurrentFileAttachment])
   return <ProjectFolderConversationContext.Provider value={value}>{children}</ProjectFolderConversationContext.Provider>
 }
 

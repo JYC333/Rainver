@@ -3,6 +3,7 @@ import {
   autonomyDiscovererRegistry,
   type DiscoveredAutonomyCandidate,
 } from "../autonomy/registry.js";
+import { optionalString } from "../routeUtils/values.js";
 
 export function registerPeriodicDigestAutonomyDiscoverer(): void {
   autonomyDiscovererRegistry.register("periodic_digest", {
@@ -53,7 +54,7 @@ export function registerPeriodicDigestAutonomyDiscoverer(): void {
         });
     },
     buildLaunch: ({ discoverySnapshot }) => {
-      const projectName = stringValue(discoverySnapshot.project_name) ?? "Project";
+      const projectName = optionalString(discoverySnapshot.project_name) ?? "Project";
       return {
         capabilityId: "autonomy.periodic_digest",
         capabilities: [
@@ -81,8 +82,4 @@ function stringArray(value: unknown): string[] {
   return Array.isArray(value)
     ? [...new Set(value.filter((item): item is string => typeof item === "string" && item.length > 0))]
     : [];
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

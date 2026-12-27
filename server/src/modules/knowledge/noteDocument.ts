@@ -1,3 +1,4 @@
+import { hasNoteTaskLink, isNoteListItem, noteAtomText, noteChildren } from "@rainver/reader-document";
 import { objectValue, optionalString } from "../routeUtils/common.js";
 
 type PmNode = Record<string, unknown>;
@@ -48,19 +49,31 @@ export function markdownToPm(markdown: string): PmNode {
   return { type: "doc", content: content.length ? content : [{ type: "paragraph" }] };
 }
 
-/** Plain text of one top-level block, list items on their own `- ` lines. */
+/** Plain text of a block or an addressable list item. */
 export function pmBlockText(block: unknown): string {
   const node = objectValue(block);
-  const type = String(node.type ?? "");
-  if (type === "bulletList" || type === "orderedList") {
-    const items = Array.isArray(node.content) ? node.content : [];
-    return items
-      .map((item, index) => {
-        const text = inlineText(item).trim();
-        return text ? `${type === "orderedList" ? `${index + 1}.` : "-"} ${text}` : "";
-      })
-      .filter(Boolean)
-      .join("\n");
+  const type = node.type;
+  const children = noteChildren(node);
+  if (type === "bulletList" || type === "orderedList" || type === "taskList") {
+    const start = Number(objectValue(node.attrs).start ?? 1);
+    return children.map((item, index) => {
+      const text = pmBlockText(item);
+      if (!text) return "";
+      const attrs = objectValue(item.attrs);
+      const linked = hasNoteTaskLink(item);
+      const marker = type === "orderedList" ? `${start + index}.` : type === "taskList" && !linked ? `- [${attrs.checked ? "x" : " "}]` : "-";
+      return `${marker} ${text.split("\n").join("\n  ")}`;
+    }).filter(Boolean).join("\n");
+  }
+  if (isNoteListItem(type)) {
+    const due = objectValue(node.attrs).dueOn;
+    return children.map((child, i) => {
+      const text = pmBlockText(child);
+      return i === 0 && typeof due === "string" ? `${text} (${due})` : text;
+    }).filter(Boolean).join("\n");
+  }
+  if (type === "tableRow" || type === "table" || type === "noteCallout" || type === "details" || type === "detailsContent") {
+    return children.map(pmBlockText).filter(Boolean).join(type === "tableRow" ? " | " : "\n");
   }
   return inlineText(node).trim();
 }
@@ -166,6 +179,8 @@ function assertNonOverlapping(ops: NoteOp[], blockCount: number): void {
 
 function inlineText(node: unknown): string {
   const record = objectValue(node);
+  const label = noteAtomText(record);
+  if (label !== undefined) return label;
   if (typeof record.text === "string") return record.text;
   if (!Array.isArray(record.content)) return "";
   return record.content.map((child) => inlineText(child)).join("");

@@ -12,7 +12,8 @@ import type {
 import type { ServerConfig } from "../../config.js";
 import { dbPool, type Queryable } from "../routeUtils/common.js";
 import type { RetrievalRegistry } from "../retrieval/registry.js";
-import { releaseGatedArtifactType, retrievalArtifactWithheld, withheldArtifactTitle } from "../retrieval/artifactRelease.js";
+import { retrievalArtifactWithheld } from "../retrieval/artifactRelease.js";
+import { releaseGatedArtifactType, withheldArtifactTitle } from "../retrieval/artifactDependencies.js";
 import { proposalReportWithheld } from "../retrieval/proposalReportRelease.js";
 import type { RevalidatedObject } from "../retrieval/types.js";
 import {
@@ -26,6 +27,7 @@ import {
   sourceConnectionIdsFromJson,
   sourcePolicyAllowsRead,
 } from "../retrieval/sourcePolicy.js";
+import { arrayValue, numberValue, objectValue, optionalString, stringArray } from "../routeUtils/values.js";
 
 interface ContextOpsSummaryInput {
   spaceId: string;
@@ -853,8 +855,8 @@ export class ContextOpsService {
 function aggregateMaintenanceFindings(rows: ArtifactRow[]): ContextOpsCountMap {
   const counts: ContextOpsCountMap = {};
   for (const row of rows) {
-    const metadata = record(row.metadata_json);
-    const directCounts = record(metadata.counts);
+    const metadata = objectValue(row.metadata_json);
+    const directCounts = objectValue(metadata.counts);
     let usedDirectCounts = false;
     for (const [key, value] of Object.entries(directCounts)) {
       const count = intValue(value);
@@ -863,8 +865,8 @@ function aggregateMaintenanceFindings(rows: ArtifactRow[]): ContextOpsCountMap {
       usedDirectCounts = true;
     }
     if (usedDirectCounts) continue;
-    for (const finding of arrayValue(metadata.findings).map(record)) {
-      const kind = stringValue(finding.kind) ?? "unknown";
+    for (const finding of arrayValue(metadata.findings).map(objectValue)) {
+      const kind = optionalString(finding.kind) ?? "unknown";
       counts[safeKey(kind)] = (counts[safeKey(kind)] ?? 0) + 1;
     }
   }
@@ -880,7 +882,7 @@ function aggregateDiagnostics(rows: ArtifactRow[]): ContextOpsSummary["diagnosti
   let insufficientTrendSample = false;
 
   for (const row of rows) {
-    const metadata = record(row.metadata_json);
+    const metadata = objectValue(row.metadata_json);
     if (!latestReportArtifactId) latestReportArtifactId = row.id;
     latestGeneratedAt = maxIso(latestGeneratedAt, dateIso(metadata.generated_at) ?? dateIso(row.created_at));
     for (const code of stringArray(metadata.diagnostic_codes)) {
@@ -888,7 +890,7 @@ function aggregateDiagnostics(rows: ArtifactRow[]): ContextOpsSummary["diagnosti
       diagnosticCodeCounts[safe] = (diagnosticCodeCounts[safe] ?? 0) + 1;
       if (safe === "insufficient_trend_sample") insufficientTrendSample = true;
     }
-    const metrics = record(metadata.metrics);
+    const metrics = objectValue(metadata.metrics);
     for (const [key, value] of Object.entries(metrics)) {
       if (!isTrendMetric(key)) continue;
       const numeric = numberValue(value);
@@ -915,8 +917,8 @@ function aggregateDiagnostics(rows: ArtifactRow[]): ContextOpsSummary["diagnosti
 }
 
 function artifactSummary(row: ArtifactRow): ContextOpsArtifactSummary {
-  const metadata = record(row.metadata_json);
-  const counts = record(metadata.counts);
+  const metadata = objectValue(row.metadata_json);
+  const counts = objectValue(metadata.counts);
   const findingCount =
     sumCounts(countMapFromRecord(counts)) ||
     (Array.isArray(metadata.findings) ? metadata.findings.length : null);
@@ -925,21 +927,21 @@ function artifactSummary(row: ArtifactRow): ContextOpsArtifactSummary {
     artifact_type: row.artifact_type,
     title: row.title,
     created_at: dateIso(row.created_at) ?? new Date(0).toISOString(),
-    surface: stringValue(metadata.surface),
+    surface: optionalString(metadata.surface),
     diagnostic_codes: stringArray(metadata.diagnostic_codes),
     finding_count: typeof findingCount === "number" ? findingCount : null,
   };
 }
 
 function proposalSummary(row: ProposalRow): ContextOpsPacketSummary {
-  const payload = record(row.payload_json);
+  const payload = objectValue(row.payload_json);
   return {
     proposal_id: row.id,
     proposal_type: row.proposal_type,
     status: row.status,
     title: row.title,
     created_at: dateIso(row.created_at) ?? new Date(0).toISOString(),
-    report_artifact_id: stringValue(payload.report_artifact_id),
+    report_artifact_id: optionalString(payload.report_artifact_id),
   };
 }
 
@@ -978,33 +980,6 @@ function intValue(value: unknown): number {
     if (Number.isFinite(parsed)) return Math.max(0, Math.trunc(parsed));
   }
   return 0;
-}
-
-function numberValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 function dateIso(value: unknown): string | null {
@@ -1106,10 +1081,10 @@ async function revalidateReadable(
 
 /** Warning labels for one source connection — policy posture only, never payloads. */
 function sourceWarningLabels(row: SourceWarningRow): string[] {
-  const consent = record(row.consent_json);
-  const policy = record(row.policy_json);
+  const consent = objectValue(row.consent_json);
+  const policy = objectValue(row.policy_json);
   const warnings: string[] = [];
-  if (stringValue(consent.version) === null && consent.schema_version === undefined) {
+  if (optionalString(consent.version) === null && consent.schema_version === undefined) {
     warnings.push("missing_consent_version");
   }
   const restrictedReaders =
@@ -1122,10 +1097,10 @@ function sourceWarningLabels(row: SourceWarningRow): string[] {
   if (restrictedReaders) warnings.push("reader_restricted");
   if (
     consent.allow_external_model_egress !== true ||
-    stringValue(policy.source_egress_class) !== "external_provider_allowed"
+    optionalString(policy.source_egress_class) !== "external_provider_allowed"
   ) {
     warnings.push("external_egress_disabled");
   }
-  if (stringValue(policy.derived_write_policy) === "disabled") warnings.push("derived_writes_disabled");
+  if (optionalString(policy.derived_write_policy) === "disabled") warnings.push("derived_writes_disabled");
   return warnings;
 }

@@ -3,8 +3,7 @@ import {TASK_CREATE_HUMAN_FIELDS,TASK_UPDATE_AGENT_FIELDS} from '@rainver/protoc
 import type {ServerConfig} from '../../config.js';
 import {resolveAgentActorId} from '../../db/actorResolver.js';
 import {dbPool,type Queryable} from '../routeUtils/common.js';
-import {contentReadSql,contentAccessLevelSql} from '../access/contentAccessSql.js';
-import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
+import {contentFullReadSql, contentReadSql} from '../access/contentAccessSql.js';
 import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,lockAgentRunProjectBeforeActor,ProjectArchivedMutationError} from '../projects/access.js';
 import {RunBudgetExceededError,RunBudgetSourceReferenceError} from '../runs/budgetEnforcement.js';
 import {RunCreateValidationError} from '../runs/runRepositoryTypes.js';
@@ -40,8 +39,7 @@ async function projectGate(db:Queryable,a:OperationActor,projectId:string){
 /** A Task the caller can fully access (the level every Task writer requires). */
 async function fullTask(db:Queryable,a:OperationActor,taskId:string,lock=false){
   const row=(await db.query<{id:string;project_id:string|null;task_role:string;status:string}>(`SELECT t.id,t.project_id,t.task_role,t.status FROM tasks t
-    WHERE t.id=$1 AND t.space_id=$2 AND t.deleted_at IS NULL AND ${contentReadSql('task','t','$3')}
-    AND ${contentAccessLevelSql({definition:contentResourceDefinition('task')!,alias:'t',userExpr:'$3'})}='full'
+    WHERE t.id=$1 AND t.space_id=$2 AND t.deleted_at IS NULL AND ${contentFullReadSql('task','t','$3')}
     ${lock?'FOR UPDATE OF t':''}`,[taskId,a.space_id,a.on_behalf_of_user_id])).rows[0];
   if(!row)throw hidden();
   return row;

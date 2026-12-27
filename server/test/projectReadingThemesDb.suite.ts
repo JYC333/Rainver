@@ -1,3 +1,4 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import {SourceExtractionWorker} from '../src/modules/sources/extractionWorker.js';
 import {publicAddressGuard} from './support/outboundGuard.js';
 import {RuntimeContextPolicyRepository} from '../src/modules/policy/runtimeContextPolicyRepository.js';
@@ -22,10 +23,10 @@ import {withDbTransaction} from '../src/modules/routeUtils/common.js';
 import {PgSchedulerTaskStore} from '../src/modules/scheduler/taskStore.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {informationDigestModule} from '../src/modules/informationDigest/index.js';
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import {PgRunRepository} from '../src/modules/runs/repository.js';
 import {PostRunFinalizationService} from '../src/modules/runs/finalizationService.js';
-import {runSettlement} from '../src/modules/runs/runSettlement.js';
+import {runSettlement} from '../src/composition/runSettlement.js';
 import {composeProjectReading,readProjectComposition} from '../src/modules/informationDigest/composition/service.js';
 import {waitForBlockedBy} from './support/lockWait.js';
 
@@ -36,7 +37,7 @@ export function defineProjectReadingThemesDbSuite(filename: string, {it}: TestPa
 const db=useTestDatabase(filename,{max:6}),w=briefingWorld(db),identity={spaceId:SPACE,userId:OWNER};
 let goalId:string,versionId:string,bindingId:string,itemId:string;
 let empty=false,fail=false,root='';let worker:WorkerProcess|undefined;
-const config=()=>({...w.config(),rainverHome:root,artifactStorageRoot:join(root,'artifacts'),sandboxRoot:join(root,'sandbox')});
+const config=()=>runtimeConfig({...w.config(),rainverHome:root,artifactStorageRoot:join(root,'artifacts'),sandboxRoot:join(root,'sandbox')});
 const spec={source_connection_id:CONNECTION,source_channel_id:CHANNEL,reason:'Topic source',supports_history:false,implementation:{kind:'connector' as const}};
 const executor:GoalExecutionPort={async execute(){if(fail)throw new Error('source_network_failed');return {output:{contract_version:'custom_source.handler_output.v1',items:empty?[]:[{external_id:'paper',title:'Evidence article',source_uri:'https://news.test/article',published_at:'2026-10-31T12:00:00Z',snapshots:[],evidence:[]}]},fixture:null,source_kind:'feed',cursor:{},filesRoot:root,envelope:sourcePolicyEnvelope({capture_policy:'extract_text',retention_policy:'full_text',allowed_network_origins:['https://news.test']}),cleanup:async()=>{}};}};
 afterEach(async()=>{vi.restoreAllMocks();if(worker){await worker.stop();worker=undefined;}__setAuthIdentityForTests(null);if(root)await rm(root,{recursive:true,force:true});});
@@ -550,6 +551,23 @@ it('a lowered Source retention queues no follow-up fetch from a collection',asyn
  expect(await queueGoalFollowUpExtraction(db.pool,g,b,CONNECTION,randomUUID(),[itemId])).toEqual([]);
  await db.pool.query(`UPDATE source_connections SET policy_json=policy_json||'{"retention_policy":"full_text"}' WHERE id=$1`,[CONNECTION]);
  expect(await queueGoalFollowUpExtraction(db.pool,g,b,CONNECTION,randomUUID(),[itemId])).toEqual([itemId]);
+});
+it('asks for each saved PDF as the theme owner: one it may not read is skipped and counted, and a refetch never takes over local text work',async()=>{
+ const {prepareThemeOriginals}=await import('../src/modules/sources/goals/themePreparation.js');const {PgSourcesRepository}=await import('../src/modules/sources/repository.js');const {savePdfVersion}=await import('./support/savedPdf.js');
+ await enable();const audit=randomUUID();
+ const hidden=await w.material('Hidden version',{uri:'https://news.test/hidden'});await db.pool.query('UPDATE source_items SET project_id=$2 WHERE id=$1',[hidden,PROJECT]);
+ await savePdfVersion(db.pool,config().artifactStorageRoot,itemId,'Second edition');const closed=await savePdfVersion(db.pool,config().artifactStorageRoot,hidden,'Not for the owner');
+ await db.pool.query("UPDATE source_snapshots SET visibility='private',owner_user_id=$2 WHERE id=$1",[closed.snapshot,MEMBER]);
+ const jobs=async(id:string)=>(await db.pool.query("SELECT id,status,metadata_json FROM extraction_jobs WHERE source_item_id=$1 ORDER BY created_at,id",[id])).rows;
+ const prepare=()=>prepareThemeOriginals(db.pool,config(),identity,goalId,[itemId,hidden],audit);
+ expect(await prepare()).toBe(1);expect(await prepare()).toBe(1);
+ expect(await jobs(hidden)).toEqual([]);const [taking]=await jobs(itemId);expect(await jobs(itemId)).toHaveLength(1);expect(taking.metadata_json).toMatchObject({stored_original:true,text_requesters:[OWNER]});
+ // A fetch of the unreadable one under way is not told text is wanted either.
+ await new PgSourcesRepository(db.pool,config()).itemAction(identity,hidden,{action:'queue_content'});const before=await jobs(hidden);
+ expect(await prepare()).toBe(1);expect(await jobs(hidden)).toEqual(before);
+ // This round saw the item change: it is fetched by a job of its own.
+ await new PgSourcesRepository(db.pool,config()).itemAction(identity,itemId,{action:'extract_text',refetch:true});
+ const both=await jobs(itemId);expect(both).toHaveLength(2);expect(both.find(j=>j.id===taking.id)).toEqual(taking);
 });
 it('private deep operations do not delay or disclose into the shared original barrier',async()=>{
  const {startDeepReading}=await import('../src/modules/sources/deepReading/service.js');

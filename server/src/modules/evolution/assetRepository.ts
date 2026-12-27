@@ -1,15 +1,16 @@
+import type { ReadGeneratedVersion } from "./assetAccess.js";
 import { EvolutionAssetRefusal } from "./assetRefusal.js";
 import { randomUUID } from "node:crypto";
 import * as protocol from "@rainver/protocol";
 import {
   HttpError,
-  dateIso,
   objectValue,
   optionalObject,
   optionalString,
   withQueryableTransaction,
   type Queryable,
   type SpaceUserIdentity,
+  requiredDateIso,
 } from "../routeUtils/common.js";
 import { lockEvolutionAssets } from "./assetLocks.js";
 import {
@@ -26,6 +27,7 @@ import {
   versionServesScope,
   type EvolvableAssetAccessRow,
 } from "./assetAccess.js";
+import { enumValue } from "./validation.js";
 
 const ASSET_TYPES = new Set([
   "prompt_template",
@@ -46,17 +48,6 @@ const DIRECT_VERSION_TRANSITIONS: Readonly<Record<string, ReadonlySet<string>>> 
   candidate: new Set(["testing", "archived"]),
   testing: new Set(["archived"]),
 };
-
-function requiredDateIso(value: unknown): string {
-  return dateIso(value) ?? new Date(0).toISOString();
-}
-
-function enumValue(value: unknown, allowed: Set<string>, field: string): string | null {
-  const text = optionalString(value);
-  if (!text) return null;
-  if (!allowed.has(text)) throw new EvolutionAssetRefusal(422, `${field} must be one of ${[...allowed].join(", ")}`);
-  return text;
-}
 
 interface AssetRow extends EvolvableAssetAccessRow {
   id: string;
@@ -183,7 +174,7 @@ function pinOut(row: PinRow): Record<string, unknown> {
 }
 
 export class EvolvableAssetRepository {
-  constructor(private readonly db: Queryable) {}
+  constructor(private readonly db: Queryable, private readonly readGeneratedVersion: ReadGeneratedVersion) {}
 
   // --- Assets ---------------------------------------------------------
 
@@ -308,7 +299,7 @@ export class EvolvableAssetRepository {
     );
     const rows: VersionRow[] = [];
     for (const row of result.rows) {
-      if (await canViewVersionScope(this.db, identity, row)) rows.push(row);
+      if (await canViewVersionScope(this.db, identity, row, this.readGeneratedVersion)) rows.push(row);
     }
     const staleByScope = await this.currentApprovedVersionByScope(identity, assetId);
     return rows.map((row) => {
@@ -333,7 +324,7 @@ export class EvolvableAssetRepository {
     );
     const map = new Map<string, string>();
     for (const row of result.rows) {
-      if (await canViewVersionScope(this.db, identity, row)) map.set(scopeKey(row.scope_type, row.scope_id), row.id);
+      if (await canViewVersionScope(this.db, identity, row, this.readGeneratedVersion)) map.set(scopeKey(row.scope_type, row.scope_id), row.id);
     }
     return map;
   }
@@ -349,7 +340,7 @@ export class EvolvableAssetRepository {
     let originalParentGeneration: unknown;
     if (parentVersionId) {
       const parent = await this.versionRow(assetId, parentVersionId);
-      if (!parent || !await canViewVersionScope(this.db, identity, parent)) throw new EvolutionAssetRefusal(422, "parent_version_id does not reference a readable version of this asset");
+      if (!parent || !await canViewVersionScope(this.db, identity, parent, this.readGeneratedVersion)) throw new EvolutionAssetRefusal(422, "parent_version_id does not reference a readable version of this asset");
       originalParentGeneration=(parent.content_json as {reading_generation?:unknown}|null)?.reading_generation;
       parentGeneration = ['approved','deprecated'].includes(parent.status)?undefined:originalParentGeneration;
     }
@@ -399,7 +390,7 @@ export class EvolvableAssetRepository {
   ): Promise<Record<string, unknown>> {
     const asset = await this.requireWritableAsset(identity, assetId);
     const current = await this.versionRow(assetId, versionId);
-    if (!current || !await canViewVersionScope(this.db, identity, current)) throw new HttpError(404, "Asset version not found");
+    if (!current || !await canViewVersionScope(this.db, identity, current, this.readGeneratedVersion)) throw new HttpError(404, "Asset version not found");
     await normalizeVersionScopeForWrite(this.db, identity, current.scope_type, current.scope_id);
     assertAssetAllowsTargetScope(asset, identity, current.scope_type, current.scope_id);
     if ((current.content_json as {reading_generation?:unknown}|null)?.reading_generation) throw new EvolutionAssetRefusal(409, "Generated methods are immutable; create a child version");
@@ -435,7 +426,7 @@ export class EvolvableAssetRepository {
   ): Promise<Record<string, unknown>> {
     const asset = await this.requireWritableAsset(identity, assetId);
     const current = await this.versionRow(assetId, versionId);
-    if (!current || !await canViewVersionScope(this.db, identity, current)) throw new HttpError(404, "Asset version not found");
+    if (!current || !await canViewVersionScope(this.db, identity, current, this.readGeneratedVersion)) throw new HttpError(404, "Asset version not found");
     await normalizeVersionScopeForWrite(this.db, identity, current.scope_type, current.scope_id);
     assertAssetAllowsTargetScope(asset, identity, current.scope_type, current.scope_id);
     const status = optionalString(body.status);

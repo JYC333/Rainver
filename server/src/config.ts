@@ -153,6 +153,8 @@ export interface ServerConfig {
   backupEnabled: boolean;
   backupIntervalHours: number;
   backupRetentionCount: number;
+  /** Storage a person has unless their account or the Operations settings say otherwise. */
+  fileStorageDefaultQuotaBytes: number;
   backupIncludeLogs: boolean;
   backupOnStartup: boolean;
   backupRoot: string;
@@ -244,6 +246,7 @@ const KNOWN_ENV_KEYS = new Set([
   "SERVER_CUSTOM_SOURCE_ARTIFACT_RETENTION_INTERVAL_SECONDS",
   "RAINVER_ENV",
   "APP_VERSION",
+  "FILE_STORAGE_DEFAULT_QUOTA_BYTES",
   "BACKUP_ENABLED",
   "BACKUP_INTERVAL_HOURS",
   "BACKUP_RETENTION_COUNT",
@@ -561,6 +564,10 @@ function validateConfigSemantics(config: ServerConfig): void {
  * Build a validated config from an environment map. Throws {@link ConfigError}
  * on any invalid value (fail-fast).
  */
+export function configuredFrontendOrigin(publicBaseUrl = process.env.PUBLIC_BASE_URL): string {
+  return new URL(validateHttpBaseUrl(publicBaseUrl?.trim() || "http://localhost:5173", "PUBLIC_BASE_URL")).origin;
+}
+
 export function loadConfig(env: RawEnv = process.env): ServerConfig {
   const host = "0.0.0.0";
   const port = 8010;
@@ -672,7 +679,7 @@ export function loadConfig(env: RawEnv = process.env): ServerConfig {
   const googleClientId = env.GOOGLE_CLIENT_ID?.trim() || "";
   const googleClientSecret = env.GOOGLE_CLIENT_SECRET?.trim() || "";
   const publicBaseUrl = env.PUBLIC_BASE_URL?.trim() || "http://localhost:5173";
-  const frontendUrl = new URL(validateHttpBaseUrl(publicBaseUrl, "PUBLIC_BASE_URL")).origin;
+  const frontendUrl = configuredFrontendOrigin(publicBaseUrl);
   if (!/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(publicBaseUrl)) {
     throw new ConfigError("PUBLIC_BASE_URL must be an http(s) origin", "invalid_public_base_url");
   }
@@ -875,6 +882,13 @@ export function loadConfig(env: RawEnv = process.env): ServerConfig {
     1,
     365,
   );
+  const fileStorageDefaultQuotaBytes = parseBoundedInt(
+    env.FILE_STORAGE_DEFAULT_QUOTA_BYTES,
+    1024 * 1024 * 1024,
+    "FILE_STORAGE_DEFAULT_QUOTA_BYTES",
+    0,
+    Number.MAX_SAFE_INTEGER,
+  );
   const backupIncludeLogs = parseBool(env.BACKUP_INCLUDE_LOGS, false);
   const backupOnStartup = parseBool(env.BACKUP_ON_STARTUP, true);
   const backupRoot = resolve(
@@ -952,6 +966,7 @@ export function loadConfig(env: RawEnv = process.env): ServerConfig {
     backupEnabled,
     backupIntervalHours,
     backupRetentionCount,
+    fileStorageDefaultQuotaBytes,
     backupIncludeLogs,
     backupOnStartup,
     backupRoot,

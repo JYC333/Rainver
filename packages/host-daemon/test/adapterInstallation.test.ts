@@ -5,6 +5,21 @@ import { describe, expect, it } from "vitest";
 import { ensurePackagedAdapter, resolvePackagedAdapter } from "../src/adapterInstallation.js";
 
 describe("on-demand ACP adapter installation", () => {
+  it("finds the entry of a package whose exports hide it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rainver-host-adapter-test-"));
+    const packageRoot = join(root, "node_modules", "@agentclientprotocol", "claude-agent-acp");
+    try {
+      await mkdir(join(packageRoot, "dist"), { recursive: true });
+      await writeFile(join(root, "package.json"), "{}");
+      await writeFile(join(packageRoot, "package.json"), JSON.stringify({ exports: { ".": "./dist/lib.js", "./package.json": "./package.json" } }));
+      expect(resolvePackagedAdapter("claude-agent-acp", { RAINVER_HOST_ADAPTER_ROOT: root })).toBeNull();
+      await writeFile(join(packageRoot, "dist", "index.js"), "export {};");
+      expect(resolvePackagedAdapter("claude-agent-acp", { RAINVER_HOST_ADAPTER_ROOT: root })).toBe(join(packageRoot, "dist", "index.js"));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.runIf(process.platform === "linux")("installs a missing adapter through the installed host updater", async () => {
     const root = await mkdtemp(join(tmpdir(), "rainver-host-adapter-test-"));
     const adapterRoot = join(root, "adapters", "current");

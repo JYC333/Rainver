@@ -1,3 +1,4 @@
+import { ReadingService } from '../src/modules/informationDigest/readingService.js';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, afterEach, it, expect } from 'vitest';
 import { useTestDatabase } from './support/testDatabase.js';
@@ -7,7 +8,7 @@ import { seedArxivSourceChain } from './support/researchSeeds.js';
 import { retainReaderBody } from './support/readingMaterial.js';
 import { waitForBlockedBy } from './support/lockWait.js';
 import { buildModuleServer } from './support/moduleServer.js';
-import { informationDigestModule } from '../src/modules/informationDigest/index.js';
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import { registerDeepReadingRoutes } from '../src/modules/sources/deepReading/routes.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
@@ -128,6 +129,16 @@ it.each(['project','personal'] as const)('%s acknowledges only the immutable top
  expect((await write(kind,key,true,{topic_change_id:change,dismissed:true})).json().data).toEqual(first.json().data);
  await db.pool.query("UPDATE source_connections SET status='archived' WHERE id=$1",[connection]);
  expect((await write(kind,key,true,{topic_change_id:change,dismissed:true})).statusCode).toBe(404);
+});
+it('lists a topic change among favorites only while its own item is starred',async()=>{
+ const {change}=await topic('personal');
+ const star=(id:string)=>db.pool.query("INSERT INTO source_item_user_states(id,space_id,source_item_id,user_id,read_status,favorite,progress_json,created_at,updated_at) VALUES($1,$2,$3,$4,'unread',true,'{}',now(),now())",[randomUUID(),space,id,owner]);
+ const changes=async(favorite?:'only')=>(await new ReadingService(db.pool).list({spaceId:space,userId:owner},{view:'all',favorite})).items.filter(row=>row.topic_change).map(row=>row.topic_change!.id);
+ await star(item);
+ expect(await changes()).toEqual([change]);
+ expect(await changes('only')).toEqual([]);
+ await star(personal);
+ expect(await changes('only')).toEqual([change]);
 });
 it.each(['project','personal'] as const)('%s topic-change audit failure rolls back its independent state',async kind=>{
  const {change}=await topic(kind);

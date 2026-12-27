@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { HardDrive, Lock, WifiOff } from 'lucide-react'
+import { Lock, WifiOff } from 'lucide-react'
 import { Link, useLocation } from 'react-router-dom'
 import { Button } from '../../../components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../../components/ui/dialog'
@@ -12,10 +12,10 @@ import { OfflineQueueReview } from './OfflineQueueReview'
 import { useNotesDevice } from './NotesDeviceProvider'
 import { storageFailure } from './storageFailure'
 
-export function NotesDeviceControls({ personalSpace }: { personalSpace?: string | null }) {
+/** The dialog for the notes kept on this device; a menu of the page opens it. */
+export function NotesDeviceControls({ personalSpace, open, setOpen }: { personalSpace?: string | null; open: boolean; setOpen: (open: boolean) => void }) {
   const { t } = useAppTranslation()
   const session = useNotesDevice()
-  const [open, setOpen] = useState(false)
   const [password, setPassword] = useState('')
   const [minutes, setMinutes] = useState('5')
   const [busy, setBusy] = useState(false)
@@ -32,10 +32,7 @@ export function NotesDeviceControls({ personalSpace }: { personalSpace?: string 
       setPassword('')
     } finally { setBusy(false) }
   }
-  return <>
-    <Button size="icon" variant="ghost" aria-label={t('knowledge_ui.offline.settings')} title={t('knowledge_ui.offline.settings')} onClick={() => setOpen(true)}>
-      <HardDrive className="size-4" />
-    </Button>
+  return (
     <Dialog open={open} onOpenChange={value => { setOpen(value); if (!value) setPassword('') }}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
@@ -80,7 +77,7 @@ export function NotesDeviceControls({ personalSpace }: { personalSpace?: string 
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  </>
+  )
 }
 
 export function NotesDeviceUnlock() {

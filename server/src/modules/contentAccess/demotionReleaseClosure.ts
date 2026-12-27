@@ -3,11 +3,14 @@ import { closureFolderIds, discoverResearchArtifactClosure, researchClosureProje
 import { proposalReportDependencies } from "../retrieval/proposalReportDependencies.js";
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { lockSourceRetrievalRelease, sourceRetrievalReleaseProjects } from "../sources/retrievalReleaseLocks.js";
-import { canonical } from "../systemActions/operations/repository.js";
+import { canonical } from "../systemActions/operations/requestIdentity.js";
+import { nonEmptyString, objectValue } from "../routeUtils/values.js";
 
 /** The objects one demotion disclosure names, plus the demoted resource. */
 export interface DisclosedObjects {
   resource: { type: string; id: string };
+  /** The caller locks the demoted row itself, at its own place in the order. */
+  resourceElsewhere?: true;
   runIds: readonly string[];
   /** Owning caller scopes in addition to content-root Projects. */
   additionalProjectIds?: readonly string[];
@@ -48,9 +51,6 @@ const CHANGED = "Exposure changed; review demotion again";
 
 const sorted = (values: Iterable<string | null | undefined>) =>
   [...new Set([...values].filter((value): value is string => typeof value === "string" && value.length > 0))].sort();
-const record = (value: unknown): Record<string, unknown> =>
-  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const text = (value: unknown) => (typeof value === "string" && value ? value : null);
 
 /**
  * Every row the disclosure's title decisions read, discovered without locks:
@@ -74,15 +74,15 @@ async function discoverLineage(db: Queryable, spaceId: string, objects: Disclose
   const items: Array<string | null> = [], snapshots: Array<string | null> = [], lineageArtifacts: Array<string | null> = [];
   const connections: Array<string | null> = [], goals: Array<string | null> = [], goalVersions: Array<string | null> = [], projects: Array<string | null> = [...(objects.additionalProjectIds ?? [])];
   for (const artifact of artifacts) {
-    const metadata = record(artifact.metadata_json);
+    const metadata = objectValue(artifact.metadata_json);
     for (const ref of Array.isArray(metadata.reading_history_refs) ? metadata.reading_history_refs : []) {
-      const r = record(ref);
-      items.push(text(r.item_id)); snapshots.push(text(r.snapshot_id)); lineageArtifacts.push(text(r.artifact_id));
+      const r = objectValue(ref);
+      items.push(nonEmptyString(r.item_id)); snapshots.push(nonEmptyString(r.snapshot_id)); lineageArtifacts.push(nonEmptyString(r.artifact_id));
     }
-    const deep = record(metadata.deep_read), original = record(deep.original), following = record(deep.following);
-    projects.push(text(deep.project_id));
-    snapshots.push(text(original.snapshot_id)); lineageArtifacts.push(text(original.artifact_id));
-    connections.push(text(following.connection_id)); goals.push(text(following.goal_id)); goalVersions.push(text(following.version_id));
+    const deep = objectValue(metadata.deep_read), original = objectValue(deep.original), following = objectValue(deep.following);
+    projects.push(nonEmptyString(deep.project_id));
+    snapshots.push(nonEmptyString(original.snapshot_id)); lineageArtifacts.push(nonEmptyString(original.artifact_id));
+    connections.push(nonEmptyString(following.connection_id)); goals.push(nonEmptyString(following.goal_id)); goalVersions.push(nonEmptyString(following.version_id));
   }
   if (artifactIds.length) {
     for (const row of (await db.query<{ id: string }>(
@@ -192,7 +192,7 @@ async function discoverLineage(db: Queryable, spaceId: string, objects: Disclose
  * report Artifacts beyond the ones named here are pinned by their own gate
  * (`lockRetrievalReleaseClosure`) when it runs inside this transaction.
  */
-async function prepareDemotionReleaseClosure(db: Queryable, identity: SpaceUserIdentity, objects: DisclosedObjects, held?: HeldRooms) {
+export async function prepareDemotionReleaseClosure(db: Queryable, identity: SpaceUserIdentity, objects: DisclosedObjects, held?: HeldRooms) {
   const { spaceId, userId } = identity;
   const before = await discoverLineage(db, spaceId, objects);
   // A caller already holding a Room writer's later lock (a Run) took every
@@ -213,7 +213,7 @@ async function prepareDemotionReleaseClosure(db: Queryable, identity: SpaceUserI
       }
     },
     afterContent:async () => {
-      if (!CLOSURE_TYPES.has(objects.resource.type)) {
+      if (!objects.resourceElsewhere && !CLOSURE_TYPES.has(objects.resource.type)) {
         const definition = contentResourceDefinition(objects.resource.type);
         if (!definition) throw new HttpError(404, "Content type not found");
         await db.query(`SELECT id FROM ${definition.tableName} WHERE space_id=$1 AND id=$2 FOR SHARE`, [spaceId, objects.resource.id]);
@@ -255,6 +255,10 @@ export async function lockDemotionReleaseClosure(db: Queryable, identity: SpaceU
  * links included, is discovered again under the locks; a
  * different answer, or one past the 200-Artifact bound, is a 409 and the
  * caller withholds.
+ *
+ * `identity` alone is locked down to their own grants and Room membership. A caller that also asks about other people
+ * (`files`: everybody who will read an import) relies on the writers of those rows: each holds the content row, or the
+ * Room, exclusively, and this closure holds that one shared (DATABASE_AND_TRANSACTIONS.md, "Shared files").
  *
  * Authority-free plan for composition with a larger retrieval/report lock set.
  * The owner still supplies Room-before-Run and post-root locks and rechecks. */

@@ -9,8 +9,8 @@ import {
 // module load, so this module must stay outside the import cycle the barrel belongs to.
 import { RetrievalRegistry } from "../retrieval/registry.js";
 import { noteCaptureReadableTargets } from "../retrieval/sourcePolicy.js";
-import { lineageConnectionsById } from "../retrieval/objectSourceConnections.js";
-import { objectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import { lineageConnectionsById } from "../retrieval/objectLineageRead.js";
+import { objectSourceLineage } from "../retrieval/objectLineageRead.js";
 import { independentPoolOrNull, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import {
   shouldRedactMemoryContent,
@@ -20,6 +20,8 @@ import { memorySensitivityReadSql } from "./memorySensitivitySql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { isContentAccessLevel, isContentVisibility, type WithAccessLevel } from "../access/contentAccessTypes.js";
 import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
+import { isoOrNull } from "../routeUtils/values.js";
+import { joinText } from "../retrieval/adapterText.js";
 
 const MEMORY_OBJECT_TYPES = ["memory_entry"] as const;
 
@@ -113,16 +115,16 @@ export const memoryRetrievalAdapter: RetrievalDomainAdapter = {
       aliases: [],
       text: joinText([title, row.content]),
       sourceConnectionIds,
-      updatedAt: memoryIsoOrNull(row.updated_at),
+      updatedAt: isoOrNull(row.updated_at),
     };
   },
 
-  async revalidate(db, spaceId, _objectType, objectId, viewerUserId): Promise<RevalidatedObject | null> {
-    return (await revalidateMemoryMany(db, spaceId, [objectId], viewerUserId)).get(objectId) ?? null;
+  async revalidate(db, spaceId, _objectType, objectId, viewerUserId, options): Promise<RevalidatedObject | null> {
+    return (await revalidateMemoryMany(db, spaceId, [objectId], viewerUserId, options)).get(objectId) ?? null;
   },
 
-  async revalidateMany(db, spaceId, _objectType, objectIds, viewerUserId): Promise<Map<string, RevalidatedObject>> {
-    return revalidateMemoryMany(db, spaceId, objectIds, viewerUserId);
+  async revalidateMany(db, spaceId, _objectType, objectIds, viewerUserId, options): Promise<Map<string, RevalidatedObject>> {
+    return revalidateMemoryMany(db, spaceId, objectIds, viewerUserId, options);
   },
 
   async listObjectIds(db, spaceId): Promise<RetrievalObjectRef[]> {
@@ -151,12 +153,13 @@ async function revalidateMemoryMany(
   spaceId: string,
   objectIds: readonly string[],
   viewerUserId: string,
+  options?: { includeOversight?: boolean },
 ): Promise<Map<string, RevalidatedObject>> {
   const pool = independentPoolOrNull(db);
-  if (!pool) return revalidateMemorySnapshot(db, spaceId, objectIds, viewerUserId);
+  if (!pool) return revalidateMemorySnapshot(db, spaceId, objectIds, viewerUserId, options);
   return withQueryableTransaction(pool, async (tx) => {
     await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-    return revalidateMemorySnapshot(tx, spaceId, objectIds, viewerUserId);
+    return revalidateMemorySnapshot(tx, spaceId, objectIds, viewerUserId, options);
   });
 }
 
@@ -165,12 +168,13 @@ async function revalidateMemorySnapshot(
   spaceId: string,
   objectIds: readonly string[],
   viewerUserId: string,
+  options?: { includeOversight?: boolean },
 ): Promise<Map<string, RevalidatedObject>> {
   const ids = uniqueIds(objectIds);
   if (ids.length === 0) return new Map();
   const result = await db.query<WithAccessLevel<MemoryVisibilityRow>>(
     `SELECT me.id, me.space_id, me.deleted_at, me.sensitivity_level, me.visibility,
-            me.access_level, ${contentAccessLevelSql({ definition: MEMORY_DEFINITION, alias: "me", userExpr: "$3" })} AS effective_access_level,
+            me.access_level, ${contentAccessLevelSql({ definition: MEMORY_DEFINITION, alias: "me", userExpr: "$3", includeOversight: options?.includeOversight })} AS effective_access_level,
             me.owner_user_id, me.scope_type, me.project_id, me.title, me.content
        FROM memory_entries me
       WHERE me.space_id = $1
@@ -178,14 +182,14 @@ async function revalidateMemorySnapshot(
         AND me.status = 'active'
         AND me.deleted_at IS NULL
         AND ${memoryRetrievalProjectableSql("me")}
-        AND ${contentReadSql("memory", "me", "$3")}
+        AND ${contentReadSql("memory", "me", "$3", options)}
         AND ${memorySensitivityReadSql("me", "$3")}`,
     [spaceId, ids, viewerUserId],
   );
   if (!result.rows.length) return new Map();
   const lineage = await objectSourceLineage(db, spaceId, result.rows.map(row => ({ resource_type: "memory", id: row.id })));
   const notes = [...new Set([...lineage.values()].flatMap(found => found?.notes ?? []))];
-  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId }) : new Set<string>();
+  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId, ...options }) : new Set<string>();
   const rows = new Map<string, RevalidatedObject>();
   for (const row of result.rows) {
     const found = lineage.get(`memory:${row.id}`);
@@ -206,20 +210,6 @@ async function revalidateMemorySnapshot(
  */
 export const memoryRetrievalRegistry = new RetrievalRegistry();
 memoryRetrievalRegistry.register(memoryRetrievalAdapter);
-
-function joinText(parts: Array<string | null>): string {
-  return parts
-    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
-    .join("\n");
-}
-
-/** Normalize a pg timestamptz (Date or string) to an ISO string, or null. */
-function memoryIsoOrNull(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  if (value instanceof Date) return value.toISOString();
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
-}
 
 export function isMemoryRetrievalProjectable(row: MemoryProjectableFields): boolean {
   return row.scope_type !== "agent"

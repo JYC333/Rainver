@@ -221,6 +221,8 @@ agents:
     - server/test/agentAttentionStream.test.ts
     - server/test/agentAttentionSnapshotDb.test.ts
     - packages/protocol/src/agentAttention.ts
+    - packages/protocol/src/conversationActivity.ts
+    - server/test/conversationStatusDb.test.ts
     - server/test/agentAttentionSemantics.test.ts
     - server/test/agentAttentionDb.test.ts
     - server/test/agentAttentionLineageDb.test.ts
@@ -243,6 +245,7 @@ conversation:
     - apps/web/src/modules/conversation
     - apps/web/src/modules/agent_work # explicit source-Space consumers and tests
     - apps/web/src/modules/agents/ChatPanel.tsx
+    - apps/web/src/modules/agents/ChatTranscript.tsx
     - apps/web/src/modules/agent_groups/AgentGroupsPage.tsx
     - apps/web/src/modules/agent_groups/RoomMessageComposer.tsx
     - apps/web/src/modules/agent_groups/RoomMessageComposer.test.tsx
@@ -304,6 +307,18 @@ sandbox:
     - server/src/modules/runs
     - sandbox
 
+files:
+  docs:
+    - .agent/modules/files.md
+    - .agent/decisions/0041-shared-file-authority.md
+    - .agent/BOUNDARIES.md
+    - .agent/architecture/SECURITY_AND_ACCESS_BOUNDARIES.md
+    - .agent/architecture/DATABASE_AND_TRANSACTIONS.md
+  code_roots:
+    - server/src/modules/files
+    - server/src/db/schema/files.ts
+    - packages/protocol/src/fileOperations.ts
+
 project-files:
   docs:
     - .agent/modules/project-files.md
@@ -333,6 +348,27 @@ knowledge:
   code_roots:
     - server/src/modules/knowledge
     - apps/web/src/modules/knowledge/KnowledgePage.tsx   # Wiki list/search UI
+
+project-work-docs:
+  docs:
+    - .agent/modules/project-work-docs.md
+    - .agent/modules/knowledge-base.md
+    - .agent/architecture/SYSTEM_ACTIONS.md
+    - .agent/architecture/RUNS_AND_OUTPUTS.md
+    - .agent/decisions/0033-gmail-project-consent-and-private-delivery.md
+    - .agent/BOUNDARIES.md
+  code_roots:
+    - server/src/modules/projectWorkDocs
+    - server/src/modules/sources/gmail/gmailProjectResults.ts
+    - server/src/db/schema/projectWorkDocs.ts
+    - packages/protocol/src/projectWorkDocs.ts
+    - apps/web/src/modules/projects/notes/WorkDocsPanel.tsx
+    - apps/web/src/modules/projects/notes/WorkDocsOverview.tsx
+    - apps/web/src/modules/projects/notes/WorkDocsReview.tsx
+    - apps/web/src/modules/projects/notes/WorkDocsDialog.tsx
+    - apps/web/src/modules/projects/notes/WorkDocsExecutorForm.tsx
+    - apps/web/src/modules/knowledge/notes-tree/ProjectDocuments.tsx
+    - apps/web/src/modules/knowledge/NotesTreePane.tsx
 
 relations:
   docs:

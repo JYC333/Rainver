@@ -36,6 +36,6 @@ export const hostCommandIntents=pgTable('host_command_intents',{
   foreignKey({columns:[table.spaceId],foreignColumns:[spaces.id]}),
   foreignKey({columns:[table.hostId],foreignColumns:[hosts.id]}).onDelete('cascade'),
   foreignKey({columns:[table.userId],foreignColumns:[users.id]}),
-  check('ck_host_command_kind',sql`kind IN ('workspace_register','runtime_install','runtime_uninstall','runtime_own_update','runtime_managed_update','runtime_rollback','runtime_usage_refresh','ordinary_tool_install','ordinary_tool_register','ordinary_tool_remove','ordinary_account_logout','agent_host_state_reset','ambient_sync')`),
+  check('ck_host_command_kind',sql`kind IN ('workspace_register','runtime_install','runtime_uninstall','runtime_own_update','runtime_managed_update','runtime_rollback','runtime_usage_refresh','ordinary_tool_install','ordinary_tool_register','ordinary_tool_remove','ordinary_account_logout','agent_host_state_reset','ambient_sync','runtime_account')`),
   check('ck_host_command_status',sql`status IN ('pending','dispatched','succeeded','failed','needs_attention')`),
 ]);

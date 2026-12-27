@@ -66,9 +66,8 @@ export const ScheduleControlResultSchema=z.object({
    */
   confirmation:z.object({proposal_id:id,status:z.string().max(40)}).strict().nullable().optional(),
   /**
-   * The change or recovery is beyond the resource owner's live Project offer (ADR 0039 §2 — a Source offer, or a Gmail
-   * mailbox offer for an authorization-lost ended shared application update): their private request card, frozen at the
-   * target as it stands now. Nothing has changed yet; their approval applies or recovers it once, as this person;
+   * The change is beyond the resource owner's live Project offer (ADR 0039 §2, a Source offer): their private request
+   * card, frozen at the target as it stands now. Nothing has changed yet; their approval applies it once, as this person;
    * declined or expired, nothing does.
    */
   owner_request:z.object({request_id:id,status:z.literal('pending')}).strict().nullable().optional(),
@@ -171,3 +170,21 @@ export const SCHEDULE_OPERATION_SCHEMAS={
   'schedule.create_automation':{input:ScheduleCreateAutomationInputSchema,output:ScheduleControlResultSchema},
 } as const;
 export type ScheduleOperationId=keyof typeof SCHEDULE_OPERATION_SCHEMAS;
+
+/**
+ * `work.center.control` (HTTP, the signed-in person): the automation center's one control for any listed item — the same
+ * domain adapters and the same work decision as `schedule.*` (ADR 0040), so a page and a conversation act alike. Copy
+ * `category` and `id` from `monitoring.status.mine`.
+ */
+export const WorkCenterControlInputSchema=z.object({
+  category:MonitoringCategorySchema,id,
+  operation:z.enum(['reschedule','pause','resume','check_now']),
+  schedule:ScheduleSpecSchema.optional().describe('For reschedule: the new time rule, replacing the old one in place.'),
+}).strict().superRefine((value,ctx)=>{
+  if(value.operation==='reschedule'&&!value.schedule)ctx.addIssue({code:'custom',path:['schedule'],message:'reschedule needs schedule'});
+  if(value.operation!=='reschedule'&&value.schedule)ctx.addIssue({code:'custom',path:['schedule'],message:'schedule only goes with reschedule'});
+});
+export type WorkCenterControlInput=z.infer<typeof WorkCenterControlInputSchema>;
+export const WORK_CENTER_OPERATION_SCHEMAS={
+  'work.center.control':{input:WorkCenterControlInputSchema,output:ScheduleControlResultSchema},
+} as const;

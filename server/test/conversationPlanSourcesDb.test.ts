@@ -130,6 +130,17 @@ it("follows the Agent's newest Run, and uses the conversation binding only befor
   expect((await sources()).find(source => source.provider_id === minimax)!.agent_ids).toEqual(expect.arrayContaining([agents.direct, agents.queued, fresh]));
 });
 
+it("names the linked plan of an Agent that has not run here yet, and lets its newest Run decide after that", async ctx => {
+  if (!db.available) return ctx.skip();
+  await setCliPlanLinkIn(db.pool, config, space, owner, copy("acp_minimax_code"), minimax);
+  const fresh = randomUUID();
+  const read = await conversationPlanSources(db.pool, config, space, session, owner,
+    [{ agent_id: fresh, ...copy("acp_minimax_code") }, { agent_id: agents.kimi!, ...copy("acp_minimax_code") }]);
+  expect(read).toHaveLength(1);
+  expect(read[0]!.agent_ids).toContain(fresh);
+  expect(read[0]!.agent_ids).not.toContain(agents.kimi);
+});
+
 it("rides on the conversation quota read for its viewer, inside the wire contract", async ctx => {
   if (!db.available) return ctx.skip();
   const quota = RoomConversationQuotaSchema.parse(await conversationQuota(db.pool, space, session, owner, config));

@@ -115,9 +115,9 @@ The server steps numbered `0049`–`0057` below are now part of
   menu's Shared resources shows offers and requests —
   [Projects](../architecture/PROJECTS.md#project-resource-grants),
   [Source Goals](../architecture/SOURCE_GOALS.md#sources-offered-to-a-project).
-- Rule 4: migration `0049_retire_legacy_user_automations`, its per-category
-  effects, guard and upgrade check —
-  [Automations](../modules/automations.md#one-time-retirement-of-pre-upgrade-task-configuration).
+- Rule 4: migration `0049_retire_legacy_user_automations` (kept in
+  `server/migrations/0025_information_notes_and_automation.sql`) ran once; no
+  runtime path reads its marks any more, and `0032` drops its ledger table.
 - Rule 3 for Gmail summaries and application updates: migration
   `0052_gmail_independent_digests` (drops `uq_gmail_digests_live`, consent per
   task `plugin_data_grants.subject_id`, `gmail_digests.rebuilt_from_digest_id`),

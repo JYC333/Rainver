@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentAttentionViewResult } from '@rainver/protocol'
+import { ApiRequestError } from '../../api/transport'
 import { shownVersion, ViewReporter, VIEW_REPORT_DELAY_MS } from './viewReports'
 import { deferred, work } from './fixtures.test-support'
 
@@ -94,6 +95,67 @@ describe('ViewReporter', () => {
     inFlight.reject(new Error('awaited 503'))
     await expect(decision).rejects.toThrow('awaited 503')
     failing.close()
+  })
+
+  /** An operation's refusal; `domain`: the reason its module gives. */
+  const refused = (status: number, code?: string, domain?: string) => new ApiRequestError('refused', status, code, { error: { code, metadata: domain ? { code: domain } : {} } })
+  it.each([
+    ['its answer was lost', new TypeError('Network unavailable'), 'the same'],
+    ['the server failed', refused(503), 'the same'],
+    ['it is still being worked on', refused(409, 'idempotency_in_progress'), 'the same'],
+    ['the work changed meanwhile', refused(409, 'operation_conflict', 'attention_scope_changed'), 'a new'],
+    ['its audience changed meanwhile', refused(409, 'operation_conflict', 'demotion_exposure_changed'), 'a new'],
+    ['its Room changed meanwhile', refused(409, 'operation_conflict', 'release_room_changed'), 'a new'],
+    ['an older server names no reason for a conflict', refused(409, 'operation_conflict'), 'a new'],
+    ['the conflict is about something else', refused(409, 'operation_conflict', 'something_else'), 'no'],
+    ['another account signed in to this browser', refused(409, 'account_switched'), 'no'],
+    ['the session ended', refused(401), 'no'],
+    ['access is gone', refused(404, 'operation_not_found'), 'no'],
+  ] as const)('when %s sends %s request by itself', async (_when, failure, expected) => {
+    const send = vi.fn<Send>().mockRejectedValueOnce(failure).mockResolvedValue(none)
+    const views = new ViewReporter(send, () => true)
+    views.displayed({}, 'space', 'session', ['m1'])
+    await vi.advanceTimersByTimeAsync(60_000)
+    const keys = send.mock.calls.map(([, , key]) => key)
+    expect(keys.length === 1 ? 'no' : keys[0] === keys[1] ? 'the same' : 'a new').toBe(expected)
+    // Whatever it was, the next event may bring it back, once.
+    views.recover()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(send).toHaveBeenCalledTimes(2)
+    views.close()
+  })
+
+  it('makes up for what is unreported after an event, and sends everything again only for a new view', async () => {
+    const send = vi.fn<Send>().mockResolvedValueOnce(none).mockRejectedValue(refused(503))
+    const views = new ViewReporter(send, () => true), surface = {}
+    views.displayed(surface, 'space', 'session', ['m1'])
+    await vi.advanceTimersByTimeAsync(VIEW_REPORT_DELAY_MS)
+    views.displayed(surface, 'space', 'session', ['m1', 'm2'])
+    await vi.advanceTimersByTimeAsync(60_000)
+    send.mockReset().mockResolvedValue(none)
+    views.recover(); await vi.advanceTimersByTimeAsync(VIEW_REPORT_DELAY_MS)
+    expect(sentIds(send)).toEqual([['m2']])
+    views.recover(); views.changed(); await vi.advanceTimersByTimeAsync(60_000)
+    expect(send).toHaveBeenCalledOnce()
+    views.resume(); await vi.advanceTimersByTimeAsync(VIEW_REPORT_DELAY_MS)
+    expect(sentIds(send)).toEqual([['m2'], ['m1', 'm2']])
+    views.close()
+  })
+
+  it('leaves a manual decision alone in every later attempt, and lets only a report that may have been recorded stop one', async () => {
+    const answer = deferred<AgentAttentionViewResult>()
+    const send = vi.fn<Send>().mockReturnValueOnce(answer.promise).mockResolvedValue(none)
+    const views = new ViewReporter(send, () => true), open = {}
+    views.displayed({}, 'space', 'session', ['m1'], open)
+    await vi.advanceTimersByTimeAsync(VIEW_REPORT_DELAY_MS)
+    const decision = views.pause(open, 'space', 'session')
+    answer.reject(refused(409, 'operation_conflict', 'attention_scope_changed'))
+    // The conflict wrote nothing, so there is nothing to order the decision after.
+    await expect(decision).resolves.toEqual([])
+    await vi.advanceTimersByTimeAsync(60_000)
+    views.recover(); views.changed(); views.resume(); await vi.advanceTimersByTimeAsync(60_000)
+    expect(send).toHaveBeenCalledOnce()
+    views.close()
   })
 
   it('automatically retries a transient failure with the displayed result revision while the view stays open', async () => {

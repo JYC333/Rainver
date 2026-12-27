@@ -56,12 +56,14 @@ export async function tryHoldRepositories(commonDirs:readonly (string|null|undef
  * For callers that may wait (host commands, registration): waits out an
  * alignment, then holds. Registration changes no ref or checkout, so it is
  * not refused by a quarantine (`admit=false`); it only never overlaps an alignment.
+ * A wait that was cancelled (`cancelAllLeaseWaits`) holds nothing: it is refused
+ * before admission, which may act on an alignment's records only under the hold.
  */
 export async function holdRepositories(commonDirs:readonly (string|null|undefined)[],admit=true):Promise<{release:()=>void}|{refused:string}>{
  const dirs=[...new Set(commonDirs.filter((d):d is string=>!!d))];
  if(!dirs.length)return {release:()=>{}};
  const holder=`repository-wait:${randomUUID()}`,keys=dirs.map(repositoryLeaseKey);
- await acquireLocationLeases([],{runId:holder,launchId:holder},()=>{},keys);
+ if(await acquireLocationLeases([],{runId:holder,launchId:holder},()=>{},keys)!=='acquired')return {refused:'workspace_repository_wait_cancelled'};
  const release=()=>releaseLocationLeases(keys,holder);
  return admit?admitted(dirs,release):{release};
 }

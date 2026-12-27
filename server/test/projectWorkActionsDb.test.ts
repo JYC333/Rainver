@@ -1,5 +1,5 @@
 import {seedRun} from './support/domainSeeds.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {CliAgentToolTransport} from '../src/modules/runs/cliToolTransport.js';
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -18,11 +18,11 @@ import { resolveAgentActorId } from "../src/db/actorResolver.js";
 import {
   setTaskStatus,
   handoffTask,
-  linkTaskEntities,
   reportOnTask,
   completeTask,
   requestTaskReview,
 } from "../src/modules/projectWork/taskActions.js";
+import { linkTaskEntities } from "../src/modules/projectWork/taskLinks.js";
 import { HttpError } from "../src/modules/routeUtils/common.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { ensureDefaultRuntimeProfile, seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { withQueryableTransaction } from "../routeUtils/common.js";
 import type { Queryable } from "../runs/repository.js";
 import type { RunRecord } from "../runs/runRepositoryTypes.js";
+import { nonBlankString, numberValue, objectValue } from "../routeUtils/values.js";
 
 export const SIGNAL_DEDUP_WINDOWS_SECONDS = {
   run: 60 * 60,
@@ -409,7 +410,7 @@ export function buildRunFinalizationRules(
     });
   }
 
-  const contract = recordValue(input.run.contract_snapshot_json);
+  const contract = objectValue(input.run.contract_snapshot_json);
   const cost = numberValue(input.estimated_cost_usd);
   const maxCost = numberValue(contract.max_cost);
   if (cost !== null && maxCost !== null && maxCost > 0 && cost >= maxCost * 0.8) {
@@ -457,8 +458,8 @@ function hasRunSignalRule(input: RunFinalizationSignalInput): boolean {
 }
 
 function autoTargetDescriptor(run: RunRecord): AutoTargetDescriptor | null {
-  const contract = recordValue(run.contract_snapshot_json);
-  const source = recordValue(contract.source);
+  const contract = objectValue(run.contract_snapshot_json);
+  const source = objectValue(contract.source);
   const sourceKind = typeof source.kind === "string" ? source.kind : null;
   const sourceId = typeof source.id === "string" && source.id.length > 0 ? source.id : null;
   if (sourceKind === "workflow" && sourceId) {
@@ -492,7 +493,7 @@ function autoTargetDescriptor(run: RunRecord): AutoTargetDescriptor | null {
 }
 
 function runRiskLevel(run: RunRecord): "low" | "medium" | "high" | "critical" {
-  const risk = stringValue(recordValue(run.contract_snapshot_json).risk_level);
+  const risk = nonBlankString(objectValue(run.contract_snapshot_json).risk_level);
   return risk === "low" || risk === "medium" || risk === "high" || risk === "critical"
     ? risk
     : "low";
@@ -553,23 +554,6 @@ function dedupLockKey(rule: SignalRule): string {
 
 function emptyEmission(targetFound: boolean): SignalEmissionResult {
   return { emitted: 0, skipped: 0, target_found: targetFound };
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function numberValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value !== "string" || value.trim() === "") return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() !== "" ? value : null;
 }
 
 function randomId(): string {

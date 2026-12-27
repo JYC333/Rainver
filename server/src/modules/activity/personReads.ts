@@ -8,10 +8,10 @@ import {
   ownGated, ownGatedSummary, personReadEntry, pointerAt, referenceOnly, type DeliveredSourceGate, type ReadPointer,
 } from "../systemActions/personReadEntry.js";
 import { PgActivityRepository } from "./repository.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 const deps = (db: Queryable, config?: ServerConfig) => new PgActivityRepository(db, config);
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const rowsOf = (body: unknown): unknown[] => Array.isArray(body) ? body : [body];
 
 /**
@@ -25,7 +25,7 @@ const MODEL = "model_activity_level";
 type Held = "full" | "summary" | "none";
 export const activityModelHeld = (row: unknown): Held => heldAt(row);
 const heldAt = (row: unknown): Held => {
-  const level = record(row)?.[MODEL];
+  const level = optionalObject(row)?.[MODEL];
   return level === "full" || level === "summary" ? level : "none";
 };
 
@@ -38,7 +38,7 @@ const heldAt = (row: unknown): Held => {
 const BRIEFING = "model_briefing_inputs";
 type BriefingInputs = { runs: string[]; inputs: RunModelInputs | null; artifacts: string[] };
 const briefingOf = (row: unknown): BriefingInputs | null => {
-  const value = record(record(row)?.[BRIEFING]);
+  const value = optionalObject(optionalObject(row)?.[BRIEFING]);
   return value && Array.isArray(value.runs) ? value as unknown as BriefingInputs : null;
 };
 
@@ -53,18 +53,18 @@ const OVERSEEN_FIELDS = ["id", "space_id", "source_type", "status", "occurred_at
 
 async function activityModelBody(db: Queryable, reader: { spaceId: string; userId: string }, body: unknown) {
   const rows = rowsOf(body);
-  const ids = rows.flatMap(row => typeof record(row)?.id === "string" ? [record(row)!.id as string] : []);
+  const ids = rows.flatMap(row => typeof optionalObject(row)?.id === "string" ? [optionalObject(row)!.id as string] : []);
   const held = await directContentRootGrants(db, reader.spaceId, reader.userId, "activity", ids, false);
   // A briefing given at any level through the reader's own gate carries its Runs' output in its title.
   const briefings = await dailyBriefingOrigins(db, reader.spaceId, ids.filter(id => held.has(id)));
   const marked: Array<Record<string, unknown>> = [];
   // One after another: the read may run on one transaction's connection.
   for (const row of rows) {
-    const id = record(row)?.id as string;
+    const id = optionalObject(row)?.id as string;
     const briefing = briefings.get(id);
     const runs = briefing?.agentRunIds ?? [], artifacts = briefing?.artifactIds ?? [];
     marked.push({
-      ...record(row), [MODEL]: held.get(id)?.level ?? "none",
+      ...optionalObject(row), [MODEL]: held.get(id)?.level ?? "none",
       ...((runs.length || artifacts.length) && {
         [BRIEFING]: { runs, inputs: runs.length ? await runOutputModelInputs(db, reader, runs) : null, artifacts },
       }),
@@ -79,7 +79,7 @@ async function activityModelBody(db: Queryable, reader: { spaceId: string; userI
  * the reader's own, by the fields `OVERSEEN_FIELDS` names alone.
  */
 const activityModelRow = (row: unknown) => {
-  const { [MODEL]: _held, [BRIEFING]: _briefing, ...rest } = record(row) ?? {};
+  const { [MODEL]: _held, [BRIEFING]: _briefing, ...rest } = optionalObject(row) ?? {};
   const held = heldAt(row);
   if (held === "full") return rest;
   if (held === "none") return Object.fromEntries(OVERSEEN_FIELDS.filter(key => key in rest).map(key => [key, rest[key]]));

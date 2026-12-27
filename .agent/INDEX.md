@@ -204,6 +204,7 @@ Load only the module docs relevant to your task.
 | Personal and Household Calendar storage, permissions and gateway | [modules/calendar.md](modules/calendar.md) |
 | Shared conversation panels, explicit Space and Run controls (`conversation` bundle) | [architecture/CONVERSATION.md](architecture/CONVERSATION.md), [architecture/RUNS_AND_OUTPUTS.md](architecture/RUNS_AND_OUTPUTS.md), [modules/client-server-protocol.md](modules/client-server-protocol.md) |
 | Agent profiles, runs, adapters, work projection contracts | [modules/agents.md](modules/agents.md) |
+| What any list shows about a conversation (activity, unread, needs action) and its freshness | [modules/agent-attention.md](modules/agent-attention.md#conversation-status) |
 | Agent Work personal route (`apps/web/src/modules/agent_work/`), aggregation/SSE, Shell provider, browser delivery, reading state, history and pagination | [modules/agent-attention.md](modules/agent-attention.md) |
 | Rooms (project-bound multi-party conversation, agent dispatch) | [modules/rooms.md](modules/rooms.md) |
 | Automations (manual and scheduled triggers, project binding) | [modules/automations.md](modules/automations.md) |
@@ -213,6 +214,7 @@ Load only the module docs relevant to your task.
 | Raw input and event capture | [modules/activity.md](modules/activity.md) |
 | Activity inbox UI and quick capture | [modules/activity-inbox.md](modules/activity-inbox.md) |
 | Source connections, ingestion, extraction, and Project bindings | [modules/sources.md](modules/sources.md) |
+| Shared original files: upload, storage, versions, uses, byte serving, quota (`files` bundle) | [modules/files.md](modules/files.md) |
 | Sources-derived reading library | [modules/library.md](modules/library.md) |
 | Personal and Project information digests | [modules/information-digest.md](modules/information-digest.md) |
 | Personal Information Center: cross-Space follows and results, topic relations, same-Space Project supply (`/information`, `/me/information-center/*`) | [modules/information-center.md](modules/information-center.md) |
@@ -230,6 +232,7 @@ Load only the module docs relevant to your task.
 | Authentication and registration | [modules/auth.md](modules/auth.md) |
 | Deployment | [modules/deployment.md](modules/deployment.md) |
 | Knowledge Base / knowledge items | [modules/knowledge-base.md](modules/knowledge-base.md) |
+| Project work documents (captured decisions organised into numbered Project notes and directories, judged by source) | [modules/project-work-docs.md](modules/project-work-docs.md) |
 | Relationships / people and organizations | [modules/relations.md](modules/relations.md) |
 | Spaced repetition / cards | [modules/spaced-repetition.md](modules/spaced-repetition.md) |
 | Media cards | [modules/media-cards.md](modules/media-cards.md) |
@@ -284,9 +287,13 @@ constraints and rationale when combining records.
 | [0028](decisions/0028-operation-execution-core.md) | Proposed operation executor decision and frozen Plan 1 contracts; runtime not enabled |
 | [0030](decisions/0030-plugin-agent-data-access.md) | Plugin data classes, owner consent, audience and release gates, attribution, taint, and vendor session isolation and reset fencing |
 | [0031](decisions/0031-runtime-database-roles.md) | Least-privilege runtime and read-only backup database roles beside the offline owner channel; explicit activation/rollback, restore re-grant |
-| [0033](decisions/0033-gmail-project-consent-and-private-delivery.md) | Gmail standing Project consent, bounded reads, private diagnostics, summaries, combined setup cards, and delegation within the Project |
+| [0033](decisions/0033-gmail-project-consent-and-private-delivery.md) | Gmail: the owner's own reading comes with the connection, one authorization per mailbox and Project for organised results, members' mail reading apart; bounded reads, private diagnostics, summaries, combined setup cards |
 | [0034](decisions/0034-gmail-application-updates.md) | Gmail application updates, including authorization and recovery, private execution with shared structured results, model choice and fallback, and review and settlement |
 | [0039](decisions/0039-project-collaboration-scheduled-work.md) | Project collaboration on scheduled work: one live authority rule for a Project's shared tasks (writers manage, creator is provenance, responsible-person handover), resource scopes independent of membership, independent tasks, and the one-time retirement of pre-upgrade task configuration |
+| [0040](decisions/0040-project-work-authority.md) | One work authority (view/manage/execute/write/notify with reasons and next steps, person ∩ Agent, explicit ownership) and Project-owned Gmail rules: reader offers, many-to-many mailboxes, waiting on lost dependencies, same-account resume, stop and manual check |
+| [0041](decisions/0041-shared-file-authority.md) | Accepted, storage core and existing originals implemented: one `files` module owns file identity, versions, content, locations and uses; the use-site alone decides who reads; Space-scoped deduplication without an existence signal; existing originals registered in place; recycle bin, purge and per-person quota |
+| [0042](decisions/0042-incremental-file-backup.md) | Accepted and implemented: files under `storage/` are backed up once as hash-named objects shared by archives; restore proves every object first; a self-contained archive remains for moving off the machine |
+| [0043](decisions/0043-file-version-annotations.md) | Accepted, server part implemented: PDF annotations live in the existing Reader annotation table and target one file version; page rectangles plus text evidence; the file's use decides access; two sharing states; one document note across versions; native selection first |
 
 ### Consolidated records
 
@@ -316,6 +323,9 @@ Planned work has one durable routing entry per purpose:
 | [plans/unattended-execution-hardening-plan.md](plans/unattended-execution-hardening-plan.md) | Deferred unattended execution specification |
 | [Applications Plugin Plan](plans/applications-plugin-plan.md) | Applications product follow-ups |
 | [Plugin Platform Extensions Plan](plans/plugin-platform-extensions-plan.md) | Conditional plugin platform extensions and their triggers |
+| [Reading, File Storage And PDF Annotation Plan](plans/reading-files-annotation-plan.md) | Confirmed decisions and work packages for the reading centre, general file storage, PDF annotation, reading notes and reader Agent work |
+| [File Storage Design](plans/file-storage-design.md) | Unbuilt technical design for step 1 of that plan: tables, byte authorization, joining existing originals, upload, reads, quota, backup, interfaces and packages |
+| [PDF Annotation Design](plans/pdf-annotation-design.md) | Unbuilt technical design for step 2 of that plan: anchor format, tables, access, API, viewer engine, measured selection checks, region image, tests and packages |
 | [plans/unimplemented-from-guides.md](plans/unimplemented-from-guides.md) | Designs removed from current-state guides; inventory only, not a pull queue |
 
 Do not create competing task lists or a separate "current focus" document.

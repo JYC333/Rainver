@@ -23,6 +23,7 @@ import { registerInformationCenterReadExecutor } from "../informationCenter/assi
 import { registerInformationRelationExecutor } from "../informationCenter/assistantRelations.js";
 import { registerInformationAlertExecutor } from "../informationCenter/alerts/assistant.js";
 import { registerInformationFollowTool } from "../informationCenter/followProposal.js";
+import { registerProjectWorkDocsSystemActionExecutors } from "../projectWorkDocs/agentTools.js";
 
 /**
  * Central import of per-module `registerXxxSystemActionExecutors` functions,
@@ -57,6 +58,7 @@ export function registerModuleSystemActionExecutors(
     registerInformationFollowTool(executors, config, run);
     registerInformationRelationExecutor(executors, config, run);
     registerInformationAlertExecutor(executors, config, run);
+    registerProjectWorkDocsSystemActionExecutors(executors, config, run, context);
   }
   // Memory alone does not require an instructing person. An Agent's persona
   // write is the one memory write an unattended Run may make

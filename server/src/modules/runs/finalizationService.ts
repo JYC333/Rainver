@@ -14,6 +14,7 @@ import type { VerificationResultRecord } from "./verification/index.js";
 import type { RunSupervisorPort } from "./supervisor.js";
 import { EXECUTION_CONTROLLER_LOST, TASK_DRY_RUN_UNSUPPORTED } from "./retryPolicy.js";
 import { RUN_EXECUTION_ERROR_CODES } from "@rainver/protocol";
+import { objectValue, optionalString } from "../routeUtils/values.js";
 
 const RUN_FINALIZER_VERSION = "post_run_finalization.v1";
 
@@ -50,6 +51,7 @@ const EXACT_ERROR_CODE_MAP: Record<string, { layer: string; reason: string }> = 
   provider_send_admission_failed: { layer: "orchestration", reason: "provider_send_admission_failed" },
   adapter_runtime_error: { layer: "runtime", reason: "adapter_runtime_error" },
   runtime_auth_required: { layer: "runtime", reason: "runtime_auth_required" },
+  runtime_account_verification_required: { layer: "runtime", reason: "runtime_account_verification_required" },
   subscription_quota_exhausted: { layer: "runtime", reason: "subscription_quota_exhausted" },
   runtime_input_too_large: { layer: "runtime", reason: "runtime_input_too_large" },
   semantic_rejection: { layer: "task_spec", reason: "semantic_rejection" },
@@ -227,7 +229,7 @@ export class PostRunFinalizationService {
         outcome_status: existing.outcome_status ?? "unknown",
         failure_layer: existing.failure_layer,
         failure_reason_code: isSupervisableStatus(run.status)
-          ? stringValue(recordValue(run.error_json).error_code) ?? existing.failure_reason_code
+          ? optionalString(objectValue(run.error_json).error_code) ?? existing.failure_reason_code
           : existing.failure_reason_code,
         trajectory_status: existing.trajectory_status,
       };
@@ -259,7 +261,7 @@ export class PostRunFinalizationService {
     const evaluation = await this.repository.getRunEvaluationForAttempt(spaceId, runId, attemptNumber)
       ?? await this.evaluate(run, attemptNumber);
     const now = new Date().toISOString();
-    const taskBridge = recordValue(run.error_json).error_code === TASK_DRY_RUN_UNSUPPORTED
+    const taskBridge = objectValue(run.error_json).error_code === TASK_DRY_RUN_UNSUPPORTED
       ? { taskEvaluationId: null, skippedReason: TASK_DRY_RUN_UNSUPPORTED }
       : await this.repository.bridgeTaskEvaluationForRunEvaluation(spaceId, evaluation);
     const evolutionExperience = await this.evolutionSolidifier?.solidifyFromRunEvaluation(evaluation) ?? null;
@@ -344,7 +346,7 @@ export class PostRunFinalizationService {
     // no domain reconciliation once superseded, and must not look pending.
     const reconcilers = await this.currentAttemptNumber(run) === finalization.attempt_number
       ? this.settlement?.reconcilers(run) ?? [] : [];
-    const recorded = recordValue(finalization.settlement_json).completed;
+    const recorded = objectValue(finalization.settlement_json).completed;
     const completed = new Set(Array.isArray(recorded) ? recorded.filter((key): key is string => typeof key === "string") : []);
     let failure: { key: string; error_code: string; message: string } | null = null;
     for (const { key, settle, owed } of reconcilers) {
@@ -360,7 +362,7 @@ export class PostRunFinalizationService {
         // one failing must not hold the others back.
         failure ??= {
           key,
-          error_code: stringValue(recordValue(error).code) ?? "reconciler_failed",
+          error_code: optionalString(objectValue(error).code) ?? "reconciler_failed",
           message: (error instanceof Error ? error.message : String(error)).slice(0, 500),
         };
         process.stderr.write(`[runs] settlement reconciler ${key} failed for run ${run.id}: ${failure.key === key ? failure.message : String(error)}\n`);
@@ -376,7 +378,7 @@ export class PostRunFinalizationService {
 
   /** A settled record still owes a step it lacks, or one whose obligation state shows unmet. */
   private async settlementOwed(run: RunRecord, finalization: RunFinalizationRecord): Promise<boolean> {
-    const recorded = recordValue(finalization.settlement_json).completed;
+    const recorded = objectValue(finalization.settlement_json).completed;
     const completed = new Set(Array.isArray(recorded) ? recorded : []);
     for (const step of this.settlement?.reconcilers(run) ?? []) {
       if (!completed.has(step.key) || await step.owed?.(run)) return true;
@@ -552,12 +554,4 @@ function dedupe(values: string[]): string[] {
 
 function isSupervisableStatus(status: string): boolean {
   return status === "failed" || status === "degraded" || status === "orphaned";
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

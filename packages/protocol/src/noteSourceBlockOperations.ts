@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {RuntimeSessionConfigSelectionSchema} from './hosts.js';
 import {RetrievalSearchRequestSchema,RetrievalBriefRequestSchema} from './knowledgeRetrieval.js';
+import {RetrievalReindexReceiptSchema} from './knowledgeRetrievalOperations.js';
 import {CustomSourceCredentialCreateSchema,CustomSourceCredentialDTOSchema,CustomSourceSpacePolicyUpdateSchema,CustomSourceSpacePolicyDTOSchema,CustomSourceInstanceRunnerSettingsUpdateSchema,CustomSourceInstanceRunnerSettingsDTOSchema} from './sourceCustomSourceHandlers.js';
 /**
  * Plan 5 Note/Source block, remaining retained URLs as human-only core
@@ -39,7 +40,6 @@ export const SourceRetrievalSearchInputSchema=RetrievalSearchRequestSchema.stric
 export const SourceRetrievalBriefInputSchema=RetrievalBriefRequestSchema.strict();
 export const SourceQueryPreviewInputSchema=z.object({provider_key:z.string().trim().min(1).max(128),query:z.record(z.unknown()),source_channel_id:id.optional(),credential_id:id.optional()}).strict();
 export const SourceRetrievalReindexInputSchema=z.object({}).strict();
-export const SourceRetrievalReindexReceiptSchema=z.object({id,space_id:id,reindexed:z.record(z.number().int().nonnegative()),embedding_backfill_job_id:id.nullable()}).strict();
 /** The dedicated reader's envelope: a pending/failed request, or its result filtered by current access. */
 export const SourceRetrievalRequestViewSchema=z.object({job_id:id,kind:z.enum(['search','brief','query_preview','recipe_plan','recipe_dry_run','custom_test','custom_repair','goal_preview']),status:z.enum(['pending','running','completed','failed','cancelled']),result:z.record(z.unknown()).nullable(),withheld:z.number().int().nonnegative()}).strict();
 export type SourceRetrievalRequestView=z.infer<typeof SourceRetrievalRequestViewSchema>;
@@ -93,7 +93,7 @@ export const NOTE_SOURCE_BLOCK_OPERATIONS={
   'source.processing.run_once':entry(SourceRunOnceInputSchema,SourceJobReceiptSchema,'Queue a one-off Source processing run','sources','SourcePostProcessingService.admitOneOff','source.item_update'),
   'source.retrieval.search.request':entry(SourceRetrievalSearchInputSchema,SourceJobReceiptSchema,'Queue a Source search','sources','RetrievalSearchService.search (Job)','source.retrieval.request'),
   'source.retrieval.brief.request':entry(SourceRetrievalBriefInputSchema,SourceJobReceiptSchema,'Queue a Source Context Brief','sources','RetrievalSearchService.buildBrief (Job)','source.retrieval.request'),
-  'source.retrieval.reindex':entry(SourceRetrievalReindexInputSchema,SourceRetrievalReindexReceiptSchema,'Rebuild the Source retrieval projection','sources','RetrievalProjectionService.reindexAll','source.retrieval.reindex'),
+  'source.retrieval.reindex':entry(SourceRetrievalReindexInputSchema,RetrievalReindexReceiptSchema,'Queue a rebuild of the Source retrieval projection','sources','RetrievalProjectionService.reindexAll (Job)','source.retrieval.reindex'),
   'source.query.preview':entry(SourceQueryPreviewInputSchema,SourceJobReceiptSchema,'Queue a provider query preview','sources','SourceQueryPreviewService (Job)','source.connection.manage'),
   'source.backfill.start.propose':entry(SourceBackfillStartProposeInputSchema,SourceBackfillStartProposeReceiptSchema,'Propose a Source history import','sources','SourceBackfillPlanningService.proposeStart','source.backfill.plan'),
   'source.recipe.plan.request':entry(SourceRecipePlanInputSchema,SourceJobReceiptSchema,'Queue Source recipe planning','sources','SourceRecipeCreateService.planSource (Job)','source.recipe.create'),

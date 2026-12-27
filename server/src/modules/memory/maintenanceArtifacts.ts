@@ -9,6 +9,7 @@ import {
   type ChildProposalDraft,
 } from "../proposals/reviewPackets.js";
 import type { Queryable } from "./repository.js";
+import { objectValue, optionalString } from "../routeUtils/values.js";
 
 export const MEMORY_MAINTENANCE_REPORT_ARTIFACT_TYPE = "memory_maintenance_report";
 export const MEMORY_MAINTENANCE_PACKET_PROPOSAL_TYPE = "memory_maintenance_packet";
@@ -78,7 +79,7 @@ function applyMemoryMaintenancePacketProposal(
       children: memoryChildDrafts(payload, ctx),
       finalPayloadExtra: { canonical_write_performed: false },
       resultExtra: {
-        report_artifact_id: stringValue(payload.report_artifact_id),
+        report_artifact_id: optionalString(payload.report_artifact_id),
         canonical_write_performed: false,
       },
     }),
@@ -94,7 +95,7 @@ function memoryChildDrafts(
   const findings = Array.isArray(payload.findings) ? payload.findings : [];
   const drafts: ChildProposalDraft[] = [];
   for (const finding of findings) {
-    for (const draft of childDraftsForFinding(record(finding), payload, context)) {
+    for (const draft of childDraftsForFinding(objectValue(finding), payload, context)) {
       if (drafts.length >= MAX_CHILD_MEMORY_PROPOSALS) return drafts;
       drafts.push(draft);
     }
@@ -112,18 +113,18 @@ function childDraftsForFinding(
   const parsed = MemoryMaintenanceProposedActionSchema.safeParse(finding.proposed_action);
   if (!parsed.success) return [];
   const action = parsed.data;
-  const kind = stringValue(finding.kind) ?? "memory_maintenance";
-  const objects = Array.isArray(finding.objects) ? finding.objects.map(record) : [];
+  const kind = optionalString(finding.kind) ?? "memory_maintenance";
+  const objects = Array.isArray(finding.objects) ? finding.objects.map(objectValue) : [];
   const basePayload = {
     source_maintenance_packet_id: context.proposal.id,
-    source_report_artifact_id: stringValue(packetPayload.report_artifact_id),
+    source_report_artifact_id: optionalString(packetPayload.report_artifact_id),
     source_finding_kind: kind,
-    maintenance_confidence_tier: stringValue(finding.confidence_tier),
-    maintenance_reason: stringValue(finding.reason),
+    maintenance_confidence_tier: optionalString(finding.confidence_tier),
+    maintenance_reason: optionalString(finding.reason),
     evidence_refs: objects.map((object) => ({
       object_type: "memory_entry",
-      object_id: stringValue(object.object_id),
-      title: stringValue(object.title),
+      object_id: optionalString(object.object_id),
+      title: optionalString(object.title),
     })).filter((ref) => ref.object_id),
     canonical_write_performed: false,
   };
@@ -172,9 +173,9 @@ function childDraftsForFinding(
         source_type: "proposal",
         source_id: context.proposal.id,
         evidence_json: {
-          report_artifact_id: stringValue(packetPayload.report_artifact_id),
+          report_artifact_id: optionalString(packetPayload.report_artifact_id),
           finding_kind: kind,
-          reason: stringValue(finding.reason),
+          reason: optionalString(finding.reason),
         },
       }],
     },
@@ -264,25 +265,15 @@ function normalizedOwner(ownerUserId: string): string {
 }
 
 function titleForTarget(objects: readonly Record<string, unknown>[], targetId: string): string {
-  const object = objects.find((entry) => stringValue(entry.object_id) === targetId);
-  return stringValue(object?.title) ?? targetId;
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+  const object = objects.find((entry) => optionalString(entry.object_id) === targetId);
+  return optionalString(object?.title) ?? targetId;
 }
 
 function stringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const out: string[] = [];
   for (const item of value) {
-    const text = stringValue(item);
+    const text = optionalString(item);
     if (text && !out.includes(text)) out.push(text);
   }
   return out;

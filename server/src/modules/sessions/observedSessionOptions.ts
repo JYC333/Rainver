@@ -50,7 +50,8 @@ export function supportsObservedSessionOptions(runtimeKey: string): boolean {
   return OBSERVED_SESSION_OPTIONS_RUNTIMES.has(runtimeKey);
 }
 
-function isSwitchableModelChoiceValue(value: string): boolean {
+/** Whether a listed choice names a model, not the runtime's own default. */
+export function isSwitchableModelChoiceValue(value: string): boolean {
   return value !== "default" && value !== "default[]";
 }
 
@@ -73,8 +74,8 @@ export function stripServerOnlyHostCapabilities(
   if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) {
     return capabilities;
   }
-  if (!Object.hasOwn(capabilities, COPY_AUTH_CHANGED_KEY)) return capabilities;
-  const { [COPY_AUTH_CHANGED_KEY]: _removed, ...rest } = capabilities;
+  if (!Object.hasOwn(capabilities, COPY_AUTH_CHANGED_KEY) && !Object.hasOwn(capabilities, "managed_plan_boundaries")) return capabilities;
+  const { [COPY_AUTH_CHANGED_KEY]: _removed, managed_plan_boundaries: _planBoundaries, ...rest } = capabilities;
   return rest;
 }
 
@@ -180,6 +181,9 @@ export function copyAuthChangedAt(
   return readAuthChangedMap(capabilities).get(runtimeKey)?.get(installation) ?? null;
 }
 
+const loginUsable = (copy: { logged_in: boolean | null; options?: { session_available?: boolean | null } | null }): boolean =>
+  copy.logged_in !== false && copy.options?.session_available !== false;
+
 /**
  * Preserves server-only per-copy auth/version invalidation watermarks across
  * Host heartbeats for supported runtimes (`acp_cursor` only), pruning vanished
@@ -203,10 +207,12 @@ export function withCopyAuthChangeWatermarks(
       const nextWatermarks = new Map<string, string>();
       for (const [id, after] of nextCopies) {
         const before = prevCopies.get(id);
+        // While a copy stays without a usable login nothing is observed of it, so its boundary stays too; it moves again
+        // when the login returns. A boundary moved at every report would make each of them differ from the last.
         const changed = !before
           || before.logged_in !== after.logged_in
-          || after.logged_in === false
-          || after.options?.session_available === false
+          || loginUsable(before) !== loginUsable(after)
+          || (!loginUsable(after) && !currentWatermarks.has(id))
           || (before.version ?? null) !== (after.version ?? null)
           || (before.runtime_version ?? null) !== (after.runtime_version ?? null)
           || accountsScopeHash(before.accounts) !== accountsScopeHash(after.accounts);
@@ -472,6 +478,7 @@ export async function readObservedSessionConfigOptions(
         WHERE run.space_id = $1
           AND run.session_id = $2
           AND run.agent_id = $3
+          AND run.instructed_by_agent_id IS DISTINCT FROM run.agent_id
           AND COALESCE(run.instructed_by_user_id, run.owner_user_id) = $4
           AND run.runtime_key = $5
           AND run.model_provider_id IS NULL

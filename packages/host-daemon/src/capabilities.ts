@@ -1,11 +1,14 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { isOwnCliUpdateRuntimeKey, loginEmbeddedInState } from "@rainver/protocol";
+import { isOwnCliUpdateRuntimeKey, type RuntimeNativeAccount, loginEmbeddedInState } from "@rainver/protocol";
 import {probeReadOnlyWorkspace} from './readOnlyWorkspace.js';
 import { spawn } from "node:child_process";
 import { resolvePackagedAdapter } from "./adapterInstallation.js";
 import { helperProcessEnv } from "./providerBinding.js";
 import { heldAccounts, installedTools, loggedIn, managedInstallationId, OWN_INSTALLATION, rollbackTargetFor, type ToolLoginSpec, type ToolManifest, type ToolStateBoundary } from "./tools.js";
+import { inspectAccount } from "./accountProbe.js";
+import { antigravityLogoutAvailable, loginFilesOf } from "./antigravityLogin.js";
+import { nativeAccountsCapability, nativeAccountsOf, reportedAccount } from "./nativeAccounts.js";
 import type { OwnCopyCandidate, RuntimeOptions, RuntimeAccount } from "@rainver/protocol";
 import { homedir } from "node:os";
 import { terminalAuthAvailable } from "./terminalAuth.js";
@@ -28,8 +31,9 @@ export type ProbedBinary = string;
 
 /** One copy of a runtime on this machine. */
 export interface RuntimeInstallation {
-  /** `own` or `managed:<version>`. */
+  /** `own` or `managed:<version>`, with `~<account id>` for an added account. */
   id: string;
+  native_account?: RuntimeNativeAccount;
   version: string | null;
   /** Vendor CLI version, when the managed adapter bundles a separate CLI. */
   runtime_version: string | null;
@@ -42,6 +46,8 @@ export interface RuntimeInstallation {
   accounts?: RuntimeAccount[];
   /** The login lives inside this copy's state store, so Agents cannot use it (`embeddedLogin.ts`). */
   login_unshareable?: true;
+  /** This copy's own logout can be run although its adapter declares no login command. */
+  logout_available?: true;
   /** The version this copy can be rolled back to; null when there is none. */
   rollback_version?: string | null;
 }
@@ -72,7 +78,10 @@ export interface DaemonCapabilities {
   native_workspace_integration?:true;
   /** The native integration replays a batch's commits onto the target (publication strategy `rebase`). */
   native_workspace_rebase?:true;
-  workspace_read_only?:{supported:boolean;mechanism:"bwrap-v1";reason:string|null};
+  /** The controlled `prepare` replays a rebase plan into its isolated candidate. */
+  controlled_workspace_rebase?:true;
+  workspace_merge_preview?:true;
+  workspace_read_only?:{supported:boolean;mechanism:"bwrap-v1";reason:string|null;observe?:1};
   runtimes: ProbedBinary[];
   versions: Partial<Record<ProbedBinary, string>>;
   /** Every copy of every runtime, keyed by runtime key. */
@@ -212,15 +221,14 @@ function credentialScopeToken(
     ? accounts.map((account) => `${account.id}:${account.kind}`).sort().join(",")
     : "";
   if (!state) return `no-state:${loggedInNow ?? "null"}:${accountsToken}`;
-  let fileToken = "path-bound";
-  if (!state.path_bound_login) {
+  const fileToken = state.path_bound_login ? "path-bound" : loginFilesOf(state).map((file) => {
     try {
-      const stat = statSync(join(home, state.home_subdir, state.credential_file));
-      fileToken = `${stat.dev}:${stat.ino}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+      const stat = statSync(join(home, file));
+      return `${stat.dev}:${stat.ino}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
     } catch {
-      fileToken = "absent";
+      return "absent";
     }
-  }
+  }).join("+");
   return `${loggedInNow ?? "null"}:${fileToken}:${accountsToken}`;
 }
 
@@ -453,6 +461,47 @@ async function runtimeOptions(
   return pending;
 }
 
+/**
+ * The added accounts of one copy, each reported as its own installation with
+ * its own sign-in state and options: accounts can differ in models and plan.
+ */
+async function accountInstallations(
+  lookup: RuntimeLookup,
+  copy: RuntimeInstallation,
+  program: string,
+  login: ToolLoginSpec | null,
+  askOptions: AskRuntimeOptions | undefined,
+): Promise<RuntimeInstallation[]> {
+  if (!lookup.state || copy.login_unshareable || !nativeAccountsCapability().supported) return [];
+  const reported: RuntimeInstallation[] = [];
+  for (const { record, home, installation } of nativeAccountsOf(lookup.runtime_key, copy.id)) {
+    const status = await inspectAccount(lookup.runtime_key, installation, lookup.state).catch(() => "unconfirmed" as const);
+    // Only a login a Run may use counts; `native_account` says when it is one that is there but not usable.
+    const loggedInNow = status === "signed_in";
+    // A disabled, foreign or unidentified login is not used, not even to list its models.
+    const usable = status === "signed_in" || status === "signed_out";
+    const asked = askOptions && !record.disabled && usable
+      ? await runtimeOptions(`${lookup.runtime_key}@${installation}`,
+          `${copy.version ?? "unknown"}:${copy.runtime_version ?? ""}:${program}:${credentialScopeToken(home, lookup.state, loggedInNow, undefined)}`,
+          loggedInNow, () => askOptions(lookup, installation))
+      // How this program is signed in to is the copy's to say, so the original account can still be signed in again.
+      : !usable && copy.options
+        ? { config_options: [], auth_methods: copy.options.auth_methods, cli_login_available: copy.options.cli_login_available, session_available: false }
+        : null;
+    reported.push({
+      id: installation,
+      version: copy.version,
+      runtime_version: copy.runtime_version,
+      ...(copy.health_check_protocol !== undefined ? { health_check_protocol: copy.health_check_protocol } : {}),
+      logged_in: loggedInNow,
+      ...(copy.logout_available ? { logout_available: true as const } : {}),
+      options: reportedOptions(login, asked),
+      native_account: reportedAccount(record, status),
+    });
+  }
+  return reported;
+}
+
 /** Undefined defers the probe while retaining the copy's last options. */
 export type AskRuntimeOptions = (lookup: RuntimeLookup, installation: string) => Promise<RuntimeOptions | null | undefined>;
 type EnsureRuntime = (lookup: RuntimeLookup) => Promise<boolean>;
@@ -493,6 +542,7 @@ export async function detectCapabilities(
           ...loginReportFromSnapshot(auth, lookup.state, asked),
           options: reportedOptions(lookup.login, asked),
         });
+        found.push(...await accountInstallations(lookup, found[0]!, entry ?? "native", lookup.login, askOptions));
       }
     } else if (lookup.own_candidates?.length) {
       // A registry agent: no fixed binary name, so the candidates the
@@ -518,8 +568,10 @@ export async function detectCapabilities(
           logged_in: report.logged_in,
           ...(report.accounts ? { accounts: report.accounts } : {}),
           ...(report.login_unshareable ? { login_unshareable: true as const } : {}),
+          ...(antigravityLogoutAvailable(lookup.runtime_key, copy.version) ? { logout_available: true as const } : {}),
           options: reportedOptions(lookup.login, asked),
         });
+        found.push(...await accountInstallations(lookup, found[0]!, copy.command, lookup.login, askOptions));
       }
     }
     if ((managed.get(lookup.runtime_key)?.length ?? 0) > 0 && ensureRuntime) await ensureRuntime(lookup);
@@ -539,12 +591,14 @@ export async function detectCapabilities(
         runtime_version: manifest.runtime_version ?? null,
         health_check_protocol: manifest.health_check_protocol ?? null,
         ...loginReportFromSnapshot(auth, lookup.state, asked),
+        ...(antigravityLogoutAvailable(lookup.runtime_key, manifest.version) ? { logout_available: true as const } : {}),
         options: reportedOptions(manifest.login, await withManagedCliLogin(manifest, asked)),
         // Only the current copy offers a rollback; the target itself is not one.
         rollback_version: isOwnCliUpdateRuntimeKey(lookup.runtime_key) ? manifest.previous_cli?.version ?? null : rollbackTarget && rollbackTarget.version !== manifest.version
           ? rollbackTarget.version
           : null,
       });
+      found.push(...await accountInstallations(lookup, found.at(-1)!, manifest.command, manifest.login, askOptions));
     }
     if (found.length > 0) installations[lookup.runtime_key] = found;
   }
@@ -555,5 +609,5 @@ export async function detectCapabilities(
     versions[bin] = version;
   }
   const workspaceCapability=executionWorkspaceCapability();
-  return { runtimes, versions, installations, ...(workspaceCapability?{execution_workspaces:workspaceCapability,native_workspace_integration:true,native_workspace_rebase:true}:{}), workspace_read_only:await probeReadOnlyWorkspace() };
+  return { runtimes, versions, installations, ...(workspaceCapability?{execution_workspaces:workspaceCapability,native_workspace_integration:true,native_workspace_rebase:true,controlled_workspace_rebase:true,workspace_merge_preview:true}:{}), workspace_read_only:{...await probeReadOnlyWorkspace(),observe:1} };
 }

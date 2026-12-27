@@ -5,7 +5,7 @@ import {resetTables} from './support/resetTables.js';
 import {seedSpaceMember,seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {PgProposalRepository,proposalTitleReleased} from '../src/modules/proposals/repository.js';

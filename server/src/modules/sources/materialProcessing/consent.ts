@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {HttpError,withQueryableTransaction,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
 import {insertProposalRow} from '../../proposals/reviewPackets.js';
-import {requireProcessingItem} from './items.js';
+import {requireProcessingItem} from './itemAuthority.js';
 import {SourceObjectRefusal} from '../sourceObjectErrors.js';
 import {agentReadingPolicy} from './policy.js';
 import type {SourceConnectionRow} from '../sourceRepositoryRows.js';

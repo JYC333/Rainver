@@ -1,7 +1,8 @@
 import {
   HOST_COMMAND_OPERATION_KIND,HOST_COMMAND_OPERATION_SCHEMAS,HOST_DIRECT_OPERATION_SCHEMAS,ORDINARY_TOOL_CATALOG,
-  ANTIGRAVITY_OWN_UPDATE_RUNTIME,isOwnCliUpdateRuntimeKey,repositoryAcpAdapter,type OperationActor,type RegisteredSystemActionDefinition,
+  ANTIGRAVITY_OWN_UPDATE_RUNTIME,NATIVE_ACCOUNT_LIMIT,baseInstallation,installationAccountId,isManagedInstallation,nativeAccountSupport,type NativeAccountAction,isOwnCliUpdateRuntimeKey,repositoryAcpAdapter,type OperationActor,type RegisteredSystemActionDefinition,
 } from '@rainver/protocol';
+import {randomBytes} from 'node:crypto';
 import type {ServerConfig} from '../../config.js';
 import {getDbPool} from '../../db/pool.js';
 import type {Queryable} from '../routeUtils/common.js';
@@ -30,6 +31,12 @@ type DirectId=keyof typeof HOST_DIRECT_OPERATION_SCHEMAS;
 type Input=Record<string,unknown>&{host_id:string};
 const user=(a:OperationActor)=>a.on_behalf_of_user_id!;
 const refuse=(status:409|422,message:string,code?:string)=>new HostCommandRefusal(status,message,code?{code}:{});
+
+const ACCOUNT_REFUSALS={
+  platform_unsupported:'Separate CLI accounts are supported on Linux Hosts only: elsewhere the CLI may keep its login in a store the whole machine shares.',
+  login_embedded:'This CLI keeps its accounts and its sessions together, so Rainver cannot separate them.',
+  login_not_isolated:'It is not verified that this CLI keeps each login in a directory of its own on this Host.',
+} as const;
 
 /** Commands that are meaningless for the built-in Host keep answering the hidden 404 there. */
 const PAIRED_ONLY=new Set<string>(['host.workspace.register','host.runtime.own_update','agent.host_state.reset','host.provider_proxy.set','host.revoke']);
@@ -78,6 +85,7 @@ async function admission(db:Queryable,config:ServerConfig,id:CommandId,input:Inp
     case 'host.runtime.uninstall':{
       const host=await lockManagedHost(db,config,input.host_id,u,{allowBuiltin:true});
       const installation=String(input.installation);
+      if(installationAccountId(installation))throw refuse(422,'This is an account, not a CLI copy. Remove the account instead.');
       if(!installation.startsWith('managed:'))throw refuse(422,'Only a managed installation can be removed');
       return {host,scope:{runtime:input.runtime_key},frozen:{runtime_key:input.runtime_key,version:installation.slice('managed:'.length)}};
     }
@@ -105,7 +113,7 @@ async function admission(db:Queryable,config:ServerConfig,id:CommandId,input:Inp
       if(!isOwnCliUpdateRuntimeKey(runtimeKey))throw refuse(422,'This runtime has no separate CLI updater');
       const caps=normalizeHostCapabilities(host.capabilities_json);
       if(!caps.managed_cli_updates)throw refuse(409,'Update this Host before managing its CLI versions','host_update_required');
-      if(!caps.installations[runtimeKey]?.some(copy=>copy.id!=='own'))throw refuse(409,'Install this managed CLI first');
+      if(!caps.installations[runtimeKey]?.some(copy=>isManagedInstallation(copy.id)))throw refuse(409,'Install this managed CLI first');
       if(id==='host.runtime.rollback')return {host,scope:{runtime:runtimeKey},frozen:{runtime_key:runtimeKey,variant:'managed_cli'}};
       const version=ownCliReleases.peek(runtimeKey);
       if(!version)throw refuse(409,'The latest CLI release is not available yet. Refresh and retry.');
@@ -118,6 +126,42 @@ async function admission(db:Queryable,config:ServerConfig,id:CommandId,input:Inp
       // Checked against what the Host reports: an arbitrary copy would spend a probe to learn nothing.
       if(!hostInstallationIds(host.capabilities_json,runtimeKey).includes(installation))throw refuse(422,`Host does not report installation '${installation}' of '${runtimeKey}'`);
       return {host,scope:{usage:runtimeKey,installation},frozen:{runtime_key:runtimeKey,installation,...(input.force===false?{force:false}:{})}};
+    }
+    case 'host.runtime.account.add':
+    case 'host.runtime.account.update':
+    case 'host.runtime.account.remove':{
+      const host=await lockManagedHost(db,config,input.host_id,u,{allowBuiltin:true});
+      const runtimeKey=String(input.runtime_key),installation=String(input.installation);
+      const caps=normalizeHostCapabilities(host.capabilities_json);
+      const support=nativeAccountSupport(caps.native_accounts,runtimeKey);
+      if(support==='host_update_required')throw refuse(409,'Update this Host before managing several accounts for one CLI.','host_update_required');
+      // An account added while the Host could keep it apart can still be renamed, disabled and removed.
+      const kept=id!=='host.runtime.account.add'&&caps.native_accounts?.not_isolated?.includes(runtimeKey)===true;
+      if(support!=='supported'&&!kept)throw refuse(422,ACCOUNT_REFUSALS[support],support);
+      const copies=caps.installations[runtimeKey]??[],base=baseInstallation(installation);
+      const target=copies.find(copy=>copy.id===installation);
+      if(!target)throw refuse(422,`Host does not report installation '${installation}' of '${runtimeKey}'`);
+      const siblings=copies.filter(copy=>copy.native_account&&copy.id!==installation&&baseInstallation(copy.id)===base);
+      const free=(label:unknown)=>{
+        if(siblings.some(copy=>copy.native_account!.label.toLowerCase()===String(label).toLowerCase()))throw refuse(409,'Another account of this CLI already has this name.','account_label_taken');
+        return String(label);
+      };
+      let operation:NativeAccountAction;
+      if(id==='host.runtime.account.add'){
+        if(target.native_account)throw refuse(422,'Accounts are added to a CLI copy, not to another account.');
+        if(siblings.length>=NATIVE_ACCOUNT_LIMIT)throw refuse(409,`A CLI copy can have at most ${NATIVE_ACCOUNT_LIMIT} added accounts.`,'account_limit');
+        // Chosen here and frozen, so a repeated send adds the same account.
+        operation={action:'add',account_id:randomBytes(5).toString('hex'),label:free(input.label)};
+      }else{
+        if(!target.native_account)throw refuse(422,"The CLI's own login is not an added account.");
+        const account_id=target.native_account.id;
+        if(id==='host.runtime.account.remove')operation={action:'remove',account_id};
+        else{
+          if(input.label===undefined&&input.disabled===undefined)throw refuse(422,'Nothing to change.');
+          operation={action:'update',account_id,...(input.label!==undefined?{label:free(input.label)}:{}),...(input.disabled!==undefined?{disabled:input.disabled===true}:{})};
+        }
+      }
+      return {host,scope:{accounts:runtimeKey},frozen:{runtime_key:runtimeKey,installation:base,operation}};
     }
     case 'host.ordinary_tool.install':
     case 'host.ordinary_tool.register':
@@ -193,6 +237,7 @@ async function admission(db:Queryable,config:ServerConfig,id:CommandId,input:Inp
       const runtimeKey=String(input.runtime_key);
       if(!acpRuntimeProbe(runtimeKey))throw refuse(422,`Unknown runtime adapter ${runtimeKey}`);
       const installation=String(input.installation??'own');
+      if(installationAccountId(installation))throw refuse(422,"CLI history is imported from the CLI's own login only.");
       return {host:target.host,scope:{location:input.location_id,runtime:runtimeKey,installation},frozen:{
         location_id:input.location_id,runtime_key:runtimeKey,installation,session_ids:input.session_ids??null,visibility:input.visibility??null,expected_visibility:input.expected_visibility??null}};
     }

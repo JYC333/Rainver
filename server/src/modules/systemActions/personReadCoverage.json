@@ -235,6 +235,18 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/artifacts/:artifactId/content",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/artifacts/:artifactId/cover",
+    "classification": "technical",
+    "reason": "Returns a picture of the file's first page, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/artifacts/:artifactId/export",
     "classification": "technical",
     "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
@@ -559,6 +571,18 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/files/uploads/:uploadId",
+    "classification": "technical",
+    "reason": "Progress of the person's own upload in flight, polled by the uploading client"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/files/uploads/:uploadId/content",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/focus-areas",
     "classification": "assistant_read",
     "reason": "person read focus_areas.list"
@@ -799,6 +823,12 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/knowledge/note-types",
+    "classification": "uncovered",
+    "reason": "Space type and template administration is person-only"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/knowledge/notes",
     "classification": "assistant_read",
     "reason": "person read notes.list"
@@ -808,6 +838,12 @@
     "path": "/api/v1/knowledge/notes/:noteId",
     "classification": "assistant_read",
     "reason": "person read notes.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/attachments/:attachmentId",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
   },
   {
     "entry": "GET",
@@ -832,6 +868,18 @@
     "path": "/api/v1/knowledge/notes/:noteId/links",
     "classification": "assistant_read",
     "reason": "person read notes.links"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/metadata",
+    "classification": "uncovered",
+    "reason": "Person editor metadata includes owner-only per-Agent settings. Agents use the scoped explicit Note read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/metadata/history",
+    "classification": "uncovered",
+    "reason": "Person-only revision recovery controls"
   },
   {
     "entry": "GET",
@@ -944,6 +992,12 @@
   {
     "entry": "GET",
     "path": "/api/v1/me/agent-attention/conversation",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/agent-attention/conversation-status",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
   },
@@ -1111,13 +1165,55 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/me/lists/:list",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/note-tags",
+    "classification": "uncovered",
+    "reason": "Person-only tag browse and suggestions"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/note-todos",
+    "classification": "uncovered",
+    "reason": "Person-only Note to-do summary"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/note-views",
+    "classification": "uncovered",
+    "reason": "Personal saved Note view settings"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/note-views/rows",
+    "classification": "uncovered",
+    "reason": "Person-only Note browsing and inline editing surface"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/me/notes",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
   },
   {
     "entry": "GET",
+    "path": "/api/v1/me/notes/folder-counts",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/me/notes/graph",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/notes/markdown/import",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
   },
@@ -1142,6 +1238,24 @@
   {
     "entry": "GET",
     "path": "/api/v1/me/pending",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/plugins/effective",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/project-updates/stream",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/reading",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
   },
@@ -1486,6 +1600,12 @@
     "path": "/api/v1/projects/:projectId/folders/:folderId/locations",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/search",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
   },
   {
     "entry": "GET",
@@ -1927,9 +2047,21 @@
   },
   {
     "entry": "GET",
-    "path": "/api/v1/projects/:projectId/updates/stream",
-    "classification": "technical",
-    "reason": "Live stream or long-poll transport, not a single JSON read"
+    "path": "/api/v1/projects/:projectId/work-docs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/work-docs/agents",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/work-docs/export",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
   },
   {
     "entry": "GET",
@@ -2131,9 +2263,81 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/reader/file-versions/:versionId/annotations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/file-versions/:versionId/annotations/:annotationId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/file-versions/:versionId/position",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/notes/:noteId/excerpts",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/reader/preferences/appearance",
     "classification": "assistant_account",
     "reason": "personal.account.read reader_appearance: the person's own Reader appearance"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/questions/:questionId",
+    "classification": "uncovered",
+    "reason": "An answer of the reader's panel is kept for the person alone and only until it is read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/reading-notes",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/reading-notes/annotations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/search",
+    "classification": "uncovered",
+    "reason": "Finds quotes of PDFs, which reach a model only through reader.annotation.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/searchable-texts",
+    "classification": "uncovered",
+    "reason": "How far the text extraction of one's own PDFs is; the Reader page shows it"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/source-items/:itemId/original",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/source-items/:itemId/original/:snapshotId/content",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/source-items/:itemId/original/:snapshotId/cover",
+    "classification": "technical",
+    "reason": "Returns a picture of the file's first page, not a JSON read; the content's own read entry decides access"
   },
   {
     "entry": "GET",
@@ -2413,6 +2617,12 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/runs/details",
+    "classification": "technical",
+    "reason": "Several `runs.get` answers in one response for a page of Runs; the Assistant reads each Run as `runs.get`"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/runtime-context/policies/:scopeType/:scopeId",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
@@ -2522,6 +2732,12 @@
   {
     "entry": "GET",
     "path": "/api/v1/sessions/:sessionId/workspace-changes",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sessions/directory/recent",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
   },
@@ -2762,12 +2978,6 @@
   {
     "entry": "GET",
     "path": "/api/v1/sources/gmail/read-audit",
-    "classification": "uncovered",
-    "reason": "Person-visible read not yet shared with the Assistant"
-  },
-  {
-    "entry": "GET",
-    "path": "/api/v1/sources/gmail/selections",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
   },
@@ -3316,6 +3526,36 @@
     "path": "evolution.workflow.preview",
     "classification": "uncovered",
     "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "file.get",
+    "classification": "assistant_action",
+    "reason": "The Assistant's own tool for the person's own Reading files (files/agents.ts); a Project's files only in a conversation of the Project"
+  },
+  {
+    "entry": "query",
+    "path": "file.list",
+    "classification": "assistant_action",
+    "reason": "The Assistant's own tool for the person's own Reading files (files/agents.ts); a Project's files only in a conversation of the Project"
+  },
+  {
+    "entry": "query",
+    "path": "file.storage.accounts",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "file.storage.usage",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "file.upload.matches",
+    "classification": "technical",
+    "reason": "Tells the uploading client what is already there before the person places the file"
   },
   {
     "entry": "query",

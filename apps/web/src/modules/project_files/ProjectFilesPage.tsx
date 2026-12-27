@@ -1,14 +1,12 @@
 import { ProjectFileNoteReferences } from '../knowledge/ObjectNoteReferences'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useLocation, useMatch, useParams, useSearchParams } from 'react-router-dom'
-import { Folder, FolderPlus, FilePlus, GitBranch, FileDiff, Info, Loader, RefreshCw, Settings as SettingsIcon, Trash2 } from 'lucide-react'
+import { useLocation, useMatch, useNavigationType, useParams, useSearchParams } from 'react-router-dom'
+import { ArrowLeft, FolderPlus, FilePlus, GitBranch, FileDiff, Info, Loader, RefreshCw, Settings as SettingsIcon, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { SpaceLink as Link } from '../../core/spaceNav'
+import { SpaceLink as Link, useSpaceNavigate } from '../../core/spaceNav'
 import { projectFoldersApi } from '../../api/client'
-import { errBody, errMsg, type ApiErrorDetails } from '../../lib/utils'
+import { cn, errBody, errMsg, type ApiErrorDetails } from '../../lib/utils'
 import type { FileContent, FileNode, GitChangedFile, GitStatus, ProjectFileDraft, ProjectFileDraftSave, ProjectFileRevision, ProjectFolder, WorkspaceLocation } from '../../types/api'
-import { Badge } from '../../components/ui/badge'
-import { Select } from '../../components/ui/select'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '../../components/ui/tabs'
 import { EmptyState } from '../../components/ui/empty-state'
 import { DocumentTab } from '../../components/ui/document-tab'
@@ -19,9 +17,18 @@ import { CenterEmpty, DiffViewer, FileTreeNode, STATUS_VARIANT, changeIndex } fr
 import { ProjectFileEditor, type ProjectFileEditorHandle } from './ProjectFileEditor'
 import type { DraftMutationInput } from './draftController'
 import { CreateProjectFolderDialog } from './CreateProjectFolderDialog'
+import { useConversationOverlay } from '../conversation/mobile/useConversationOverlay'
+import { isNarrowViewport } from '../agent_work/useNarrowViewport'
 import { useProjectFolderConversation } from '../projects/ProjectFolderConversationContext'
 import { subscribeProjectFolderContentChanged } from '../../core/projectFolderEvents'
 import { useAppTranslation } from '../../i18n'
+import { formatDateTime, formatRelativeTime } from '../../i18n/format'
+import { LocationSwitcher, MaterialsSearchForm, READING_PLACE } from '../projects/materials/MaterialsNavigation'
+import { activeLocation, listProjectFolders, useFolderLocations } from '../projects/materials/folderPlaces'
+import { forgetFile, noteOpenedFile } from '../projects/materials/recentFiles'
+import { useSpace } from '../../contexts/SpaceContext'
+
+const iconButton = 'size-8 text-muted-foreground max-md:size-[44px]'
 
 type CenterView =
   | { mode: 'empty' }
@@ -36,19 +43,6 @@ function fileCacheKey(folderId: string, path: string): string {
   return `${folderId}\u0000${path}`
 }
 
-function relativeLastSeen(value: string | null | undefined): string {
-  if (!value) return 'unknown'
-  const timestamp = Date.parse(value)
-  if (!Number.isFinite(timestamp)) return 'unknown'
-  const seconds = Math.max(0, Math.round((Date.now() - timestamp) / 1000))
-  if (seconds < 60) return `${seconds}s ago`
-  const minutes = Math.round(seconds / 60)
-  if (minutes < 60) return `${minutes}m ago`
-  const hours = Math.round(minutes / 60)
-  if (hours < 24) return `${hours}h ago`
-  return `${Math.round(hours / 24)}d ago`
-}
-
 /** The unregister refusal carries counts that `ApiErrorDetails` does not model. */
 function activeDraftConfirmation(error: unknown): { activeDraftCount: number; affectedUserCount: number } | null {
   const body=(error as {payload?:Record<string,unknown>}|null)?.payload??{}
@@ -61,19 +55,21 @@ function activeDraftConfirmation(error: unknown): { activeDraftCount: number; af
   }
 }
 
-function readErrorMessage(error: ReadError): string {
-  const host = error.host_name ?? 'the paired host'
+type Translate = ReturnType<typeof useAppTranslation>['t']
+
+function readErrorMessage(error: ReadError, t: Translate): string {
+  const host = error.host_name ?? t('project_files.error.host')
   switch (error.code) {
     case 'host_offline':
-      return `This Folder is on ${host}, which is offline (last seen ${relativeLastSeen(error.last_heartbeat_at)}).`
+      return t('project_files.error.offline', { host, when: formatRelativeTime(error.last_heartbeat_at, undefined, t('project_files.error.unknown')) })
     case 'host_not_owned':
-      return `This Folder is on ${host}'s machine. Only its owner can browse it here.`
+      return t('project_files.error.not_owned', { host })
     case 'location_unknown_on_host':
-      return `The daemon on ${host} no longer knows this directory. Run rainver-host workspace add there.`
+      return t('project_files.error.unknown_location', { host })
     case 'unsupported_platform':
-      return `Files cannot be read safely on ${host}'s operating system. Browse this Folder from a Linux or macOS host.`
+      return t('project_files.error.unsupported', { host })
     default:
-      return error.message ?? 'The Folder could not be read.'
+      return error.message ?? t('project_files.error.other')
   }
 }
 
@@ -82,26 +78,39 @@ function isReadErrorRetryable(error: ReadError | null): boolean {
 }
 
 function ReadErrorState({ error, onRetry }: { error: ReadError; onRetry: () => void }) {
+  const { t } = useAppTranslation()
   return (
     <div role="alert" className="flex flex-col items-start gap-2 p-3 text-xs text-muted-foreground">
-      <p>{readErrorMessage(error)}</p>
-      {isReadErrorRetryable(error) && <Button size="sm" variant="outline" onClick={onRetry}>Retry</Button>}
+      <p>{readErrorMessage(error, t)}</p>
+      {isReadErrorRetryable(error) && <Button size="sm" variant="outline" onClick={onRetry}>{t('project_files.retry')}</Button>}
     </div>
   )
+}
+
+/** The query without what a phone lays over the page: the open file, the chat and its drawer. */
+function withoutPhoneScreens(search: string): string {
+  const params = new URLSearchParams(search)
+  for (const name of ['fileView', 'projectChat', 'conversationDrawer']) params.delete(name)
+  const text = params.toString()
+  return text && `?${text}`
 }
 
 export default function ProjectFilesPage() {
   const { theme } = useTheme()
   const { t } = useAppTranslation()
+  const navigate = useSpaceNavigate()
   const { projectId = '' } = useParams<{ projectId: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const preselectedId = searchParams.get('folder')
-  const navigationKey = useLocation().key
+  const { key: navigationKey, search: navigationSearch } = useLocation()
+  const navigationType = useNavigationType()
+  const { activeSpaceId, userId } = useSpace()
+  const recentScope = activeSpaceId && userId ? { spaceId: activeSpaceId, userId, projectId } : null
   const consumedFolderLink = useRef<string | null>(null)
 
   const [folders, setFolders] = useState<ProjectFolder[]>([])
   const [selectedFolder, setSelectedFolder] = useState<ProjectFolder | null>(null)
-  const { conversationFolderIds, setSelectedFolderId, setCurrentFileAttachment } = useProjectFolderConversation()
+  const { conversationFolderIds, setCurrentFileAttachment } = useProjectFolderConversation()
   const [manuallySelectedFolderId, setManuallySelectedFolderId] = useState<string | null>(null)
   const [dismissedFolderNoticeId, setDismissedFolderNoticeId] = useState<string | null>(null)
   const showFolderSwitchNotice = Boolean(
@@ -111,9 +120,6 @@ export default function ProjectFilesPage() {
     && dismissedFolderNoticeId !== manuallySelectedFolderId,
   )
 
-  useEffect(() => {
-    setSelectedFolderId(selectedFolder?.id ?? null)
-  }, [selectedFolder?.id, setSelectedFolderId])
   const [locations, setLocations] = useState<WorkspaceLocation[]>([])
   const [foldersLoading, setFoldersLoading] = useState(true)
   const [foldersError, setFoldersError] = useState<string | null>(null)
@@ -181,6 +187,31 @@ export default function ProjectFilesPage() {
 
   const [centerView, setCenterView] = useState<CenterView>({ mode: 'empty' })
   const [centerLoading, setCenterLoading] = useState(false)
+  // On a phone an open file is one step in the browser's history, so the device's Back returns to the list.
+  const phoneFile = useConversationOverlay('fileView')
+  // What the address says is what is on screen: the Folder being browsed and the file open in it, so a reload,
+  // Back and Forward come to the same place, and an older link is never acted on again. The list a phone comes
+  // back to names no file. Written from the latest render: a draft may have been saved in between.
+  const address = useRef<{ overlay: typeof phoneFile; search: URLSearchParams } | null>(null)
+  address.current = { overlay: phoneFile, search: searchParams }
+  useEffect(() => () => { address.current = null }, [])
+  /** The file asked for last, shown or still opening; null while something else is. */
+  const wantedFile = useRef<string | null>(null)
+  const writeAddress = (path: string | null, options: { folderId?: string; content?: boolean; line?: string | null } = {}) => {
+    const now = address.current, folderId = options.folderId ?? activeFolderId.current
+    if (!now || !folderId) return
+    const phone = isNarrowViewport()
+    const write = (next: URLSearchParams) => {
+      next.set('folder', folderId)
+      if (path !== null) next.set('path', path); else next.delete('path')
+      if (options.line) next.set('line', options.line); else next.delete('line')
+    }
+    if (options.content && phone && !now.overlay.open) { now.overlay.showWith(write); return }
+    if (!options.content && now.overlay.open) { now.overlay.close(undefined, { drop: ['path', 'line'] }); return }
+    const next = new URLSearchParams(now.search)
+    write(next)
+    if (next.toString() !== now.search.toString()) now.overlay.amend(write)
+  }
 
   const publishCurrentFileAttachment = useCallback((attachment: Parameters<typeof setCurrentFileAttachment>[0]) => {
     setCurrentFileAttachment(attachment)
@@ -200,18 +231,9 @@ export default function ProjectFilesPage() {
     setFoldersLoading(true)
     setFoldersError(null)
     try {
-      const limit = 200
-      const collected = new Map<string, ProjectFolder>()
-      for (let offset = 0; ; offset += limit) {
-        const page = await projectFoldersApi.list(projectId, {
-          limit: String(limit),
-          ...(offset > 0 ? { offset: String(offset) } : {}),
-        })
-        if (!current()) return
-        for (const folder of page.items) collected.set(folder.id, folder)
-        if (page.items.length < limit || offset + page.items.length >= page.total) break
-      }
-      const next = [...collected.values()]
+      const next = await listProjectFolders(projectId, current)
+      if (!next) return
+      const collected = new Map(next.map(folder => [folder.id, folder]))
       setFolders(next)
       setSelectedFolder(current => {
         if (current && collected.has(current.id)) return current
@@ -237,8 +259,11 @@ export default function ProjectFilesPage() {
     consumedFolderLink.current = navigationKey
     if (selectedFolder?.id !== preselectedId) {
       const target = folders.find(folder => folder.id === preselectedId)
-      if (target) void handleFolderChange(target.id)
-      else toast.error('The linked Folder is unavailable or you no longer have access')
+      if (target) void handleFolderChange(target.id, true)
+      else {
+        toast.error(t('project_files.link_unavailable'))
+        if (selectedFolder) restoreAddress(selectedFolder.id)
+      }
     }
     // Use the same draft-flushing path as the Folder picker, once per navigation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -251,7 +276,7 @@ export default function ProjectFilesPage() {
       setFolders(current => current.filter(item => item.id !== folder.id))
       setSelectedFolder(current => current?.id === folder.id ? null : current)
       setManuallySelectedFolderId(current => current === folder.id ? null : current)
-      toast.success('Project Folder unregistered')
+      toast.success(t('project_files.unregistered'))
       await loadFolders()
     } catch (e) {
       // The server reports the active drafts it would remove and refuses until
@@ -296,6 +321,8 @@ export default function ProjectFilesPage() {
     }
   }, [projectId])
 
+  const linkedFile = searchParams.get('path')
+  const shownFolderId = useRef<string | null>(null)
   const loadLocations = useCallback(async (folder: ProjectFolder, generation = readGeneration.current) => {
     try {
       const nextLocations = await projectFoldersApi.locations(projectId, folder.id)
@@ -310,6 +337,11 @@ export default function ProjectFilesPage() {
 
   useEffect(() => {
     setOpenFiles([])
+    // The first Folder to load may be the one a link opens a file in; only a switch starts at the list again.
+    wantedFile.current = null
+    // Nor does an address that names a file of this Folder: Back or Forward came to it.
+    if (shownFolderId.current && phoneFile.open && !(linkedFile && preselectedId === selectedFolder?.id)) phoneFile.close(undefined, { drop: ['path', 'line'] })
+    shownFolderId.current = selectedFolder?.id ?? null
     if (!selectedFolder) {
       setCenterView({ mode: 'empty' })
       setSelectedFilePath(null)
@@ -392,18 +424,42 @@ export default function ProjectFilesPage() {
     })
   }, [selectedFolder, loadGitStatus, loadTree])
 
-  const linkedFile = searchParams.get('path')
+  // A link without its `path` still being loaded has nothing to show; the list does.
+  const phoneContent = phoneFile.open && Boolean(selectedFilePath || linkedFile || centerView.mode !== 'empty')
   const openedLink = useRef<string | null>(null)
+  const linkVisit = useRef<{ key: string; search: string } | null>(null)
+  const phoneLink = useRef<{ folderId: string; path: string; line: string | null } | null>(null)
   useEffect(() => {
-    if (!linkedFile || !selectedFolder || foldersLoading || mutationLoading || (preselectedId && selectedFolder.id !== preselectedId)) return
+    if (!selectedFolder || foldersLoading || mutationLoading || (preselectedId && selectedFolder.id !== preselectedId)) return
+    const waiting = phoneLink.current
+    if (waiting && !linkedFile) {
+      phoneLink.current = null
+      if (waiting.folderId === selectedFolder.id) void handleFileSelect(waiting.path, 'preview', waiting.line)
+      return
+    }
+    if (!linkedFile) return
     const key = `${navigationKey}:${selectedFolder.id}:${linkedFile}`
+    const before = linkVisit.current, search = withoutPhoneScreens(navigationSearch)
+    linkVisit.current = { key: navigationKey, search }
     if (openedLink.current === key) return
+    // Opening or leaving a phone screen over this page is not another visit to the link.
+    if (before && before.key !== navigationKey && before.search === search && openedLink.current?.endsWith(`:${selectedFolder.id}:${linkedFile}`)
+      && (search !== navigationSearch || navigationType !== 'PUSH')) { openedLink.current = key; return }
     openedLink.current = key
+    const phone = isNarrowViewport()
+    // The page's own writing, or the file already on screen.
+    if (wantedFile.current === linkedFile && (!phone || phoneFile.open)) return
+    // A phone opens a link in two steps, the list and the file over it, so Back returns to the list.
+    if (phone && !phoneFile.open) {
+      phoneLink.current = { folderId: selectedFolder.id, path: linkedFile, line: searchParams.get('line') }
+      writeAddress(null)
+      return
+    }
     // The ordinary selection path preserves draft flushing, ACL failures and stale-read fencing.
-    void handleFileSelect(linkedFile)
+    void handleFileSelect(linkedFile, 'preview', searchParams.get('line'))
     // Selection is an explicit URL action, not something edits should repeat.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navigationKey, linkedFile, selectedFolder, foldersLoading, mutationLoading, preselectedId])
+  }, [navigationKey, navigationSearch, navigationType, linkedFile, selectedFolder, foldersLoading, mutationLoading, preselectedId])
 
   function flushEditorBeforeNavigation(message: string): boolean | Promise<boolean> {
     const editor = editorRef.current
@@ -414,20 +470,45 @@ export default function ProjectFilesPage() {
     })
   }
 
-  async function handleFileSelect(path: string, mode: 'preview' | 'pinned' = 'preview') {
+  /**
+   * Puts what is really in view back in the address: the file given, or nothing when a phone shows its list. The
+   * editor stays mounted behind that list with its edits, so what it holds is not what is on screen.
+   */
+  function addressShown(path: string | null, folderId?: string) {
+    const inView = !isNarrowViewport() || Boolean(address.current?.overlay.open)
+    wantedFile.current = inView ? path : null
+    writeAddress(wantedFile.current, { folderId, content: inView && (path !== null || centerView.mode !== 'empty') })
+  }
+
+  /** The same, after something the page was asked for could not be opened. */
+  function restoreAddress(folderId?: string) {
+    addressShown(centerView.mode === 'file' ? centerView.data.path : null, folderId)
+  }
+
+  async function handleFileSelect(path: string, mode: 'preview' | 'pinned' = 'preview', line: string | null = null) {
     if (!selectedFolder || mutationLoading) return
     if (mode === 'pinned' && centerView.mode === 'file' && centerView.data.path === path && selectedFilePath === path && openFiles.includes(path)) {
       pinFile(path)
+      writeAddress(path, { content: true })
       return
     }
-    const ready = flushEditorBeforeNavigation('Save the current draft before switching files')
-    if (ready !== true && !await ready) return
+    const ready = flushEditorBeforeNavigation(t('project_files.flush.files'))
+    if (ready !== true && !await ready) {
+      // Asked for the very file those edits are in: nothing is switched, so show it, or a phone could not get back to them.
+      if (centerView.mode === 'file' && centerView.data.path === path) {
+        wantedFile.current = path
+        writeAddress(path, { content: true, line })
+      } else restoreAddress()
+      return
+    }
     const folderId = selectedFolder.id
     const generation = readGeneration.current
     const selection = ++fileSelectionGeneration.current
     const cacheKey = fileCacheKey(folderId, path)
     const cachedFile = fileCache.current.get(cacheKey)
     setSelectedFilePath(path)
+    wantedFile.current = path
+    writeAddress(path, { content: true, line })
     // Draft and revision state follow the displayed file, until the next
     // file can actually be shown.
     const showFile = (data: FileContent) => {
@@ -466,15 +547,17 @@ export default function ProjectFilesPage() {
       if (!isCurrentSelection()) return
       if (fc) {
         if (!cachedFile) {
-          const ready = flushEditorBeforeNavigation('Save the current draft before switching files')
+          const ready = flushEditorBeforeNavigation(t('project_files.flush.files'))
           const canSwitch = ready === true || await ready
           if (!isCurrentSelection()) return
           if (!canSwitch) {
             setSelectedFilePath(centerView.mode === 'file' ? centerView.data.path : null)
+            restoreAddress()
             return
           }
         }
         fileCache.current.set(cacheKey, fc)
+        if (recentScope) noteOpenedFile(recentScope, folderId, path)
         if (!cachedFile) showFile(fc)
         else setCenterView({ mode: 'file', data: fc })
       }
@@ -487,9 +570,12 @@ export default function ProjectFilesPage() {
       if (isCurrentSelection()) setFileRevisions(revisions)
     } catch (e) {
       if (isCurrentSelection()) {
+        const status = e && typeof e === 'object' && 'status' in e ? e.status : undefined
+        if (recentScope && (status === 403 || status === 404)) forgetFile(recentScope, folderId, path)
         toast.error(errMsg(e))
         if (!cachedFile) {
           setSelectedFilePath(centerView.mode === 'file' ? centerView.data.path : null)
+          restoreAddress()
         }
       }
     } finally {
@@ -506,7 +592,7 @@ export default function ProjectFilesPage() {
       setOpenFiles(current => current.filter(item => item !== path))
       return
     }
-    const ready = flushEditorBeforeNavigation('Save the current draft before closing the file')
+    const ready = flushEditorBeforeNavigation(t('project_files.flush.close'))
     if (ready !== true && !await ready) return
     fileSelectionGeneration.current += 1
     const remaining = openFiles.filter(item => item !== path)
@@ -520,12 +606,14 @@ export default function ProjectFilesPage() {
     setRevisionPreview(null)
     setCurrentFileAttachment(null)
     const next = remaining[Math.max(0, openFiles.indexOf(path ?? '') - 1)] ?? remaining[0]
+    wantedFile.current = null
     if (next) await handleFileSelect(next)
+    else writeAddress(null)
   }
 
   async function handleNewFile() {
     if (!selectedFolder) return
-    const ready = flushEditorBeforeNavigation('Save the current draft before opening a new file')
+    const ready = flushEditorBeforeNavigation(t('project_files.flush.new'))
     if (ready !== true && !await ready) return
     fileSelectionGeneration.current += 1
     setReadError(null)
@@ -534,6 +622,8 @@ export default function ProjectFilesPage() {
     setFileDraft(null)
     setDraftLoading(false)
     setCenterView({ mode: 'new-file' })
+    wantedFile.current = null
+    writeAddress(null, { content: true })
   }
 
   const draftSpaceId = useMatch('/spaces/:spaceId/*')?.params.spaceId
@@ -552,7 +642,7 @@ export default function ProjectFilesPage() {
   async function handleDraftDiscard(draft: ProjectFileDraft): Promise<void> {
     if (!selectedFolder || typeof projectFoldersApi.discardDraft !== 'function') throw new Error('Draft discard is unavailable')
     await projectFoldersApi.discardDraft(projectId, selectedFolder.id, draft.id, draft.version)
-    toast.success('Draft discarded')
+    toast.success(t('project_files.draft_discarded'))
   }
 
   async function handleDraftSave(
@@ -579,11 +669,12 @@ export default function ProjectFilesPage() {
         fileCache.current.set(fileCacheKey(selectedFolder.id, result.file.path), result.file)
         setCenterView({ mode: 'file', data: result.file })
         setSelectedFilePath(result.file.path)
+        addressShown(result.file.path)
         openFileTab(result.file.path, true)
         setFileRevisions(previous => [result.revision, ...previous.filter(item => item.id !== result.revision.id)])
         await refreshAfterFileMutation(selectedFolder, result.file.path, generation)
       }
-      toast.success('File saved to the Project Folder')
+      toast.success(t('project_files.saved'))
       return result
     } catch (error) {
       toast.error(errMsg(error))
@@ -602,7 +693,7 @@ export default function ProjectFilesPage() {
         ...input,
         expected_version: expectedVersion,
       })
-      toast.success('Draft rebased on the current Folder file')
+      toast.success(t('project_files.rebased'))
       return result
     } catch (error) {
       toast.error(errMsg(error))
@@ -629,7 +720,7 @@ export default function ProjectFilesPage() {
     if (selection !== fileSelectionGeneration.current || !isCurrent(folderId, generation)) return
     setCenterView({ mode: 'file', data: converted })
     fileCache.current.set(fileCacheKey(folderId, path), converted)
-    toast.success('UTF-16 preview converted to an editable UTF-8 draft')
+    toast.success(t('project_files.converted'))
   }
 
   async function openRevisionPreview(revision: ProjectFileRevision): Promise<void> {
@@ -661,7 +752,7 @@ export default function ProjectFilesPage() {
       setFileDraft(draft)
       setHistoryOpen(false)
       setRevisionPreview(null)
-      toast.success('Revision restored as a draft')
+      toast.success(t('project_files.restored'))
     } catch (error) {
       toast.error(errMsg(error))
     }
@@ -669,12 +760,14 @@ export default function ProjectFilesPage() {
 
   async function handleDiffSelect(file: GitChangedFile) {
     if (!selectedFolder) return
-    const ready = flushEditorBeforeNavigation('Save the current draft before opening a diff')
+    const ready = flushEditorBeforeNavigation(t('project_files.flush.diff'))
     if (ready !== true && !await ready) return
     const folderId = selectedFolder.id
     const generation = readGeneration.current
     const selection = ++fileSelectionGeneration.current
     setSelectedFilePath(file.path)
+    wantedFile.current = null
+    writeAddress(null, { content: true })
     setCenterLoading(true)
     try {
       const { diff } = await projectFoldersApi.gitDiff(projectId, selectedFolder.id, file.path)
@@ -696,16 +789,20 @@ export default function ProjectFilesPage() {
   const gitGroupOrder = ['modified', 'added', 'deleted', 'untracked', 'renamed'] as const
   // Dispatch binds the Folder's sole active Location. Stale/archived copies
   // remain visible in settings but are never implicit execution targets.
-  const selectedLocation = locations.find(location => location.status === 'active') ?? null
+  const selectedLocation = activeLocation(locations)
+  const otherLocations = useFolderLocations(projectId, folders, selectedFolder?.id)
+  const places = useMemo(() => selectedFolder ? new Map(otherLocations).set(selectedFolder.id, selectedLocation) : otherLocations, [otherLocations, selectedFolder, selectedLocation])
 
-  async function handleFolderChange(id: string): Promise<void> {
+  async function handleFolderChange(id: string, fromAddress = false): Promise<void> {
     const nextFolder = folders.find(f => f.id === id) ?? null
     if (nextFolder?.id === selectedFolder?.id) return
-    const ready = flushEditorBeforeNavigation('Save the current draft before switching Folders')
-    if (ready !== true && !await ready) return
+    const ready = flushEditorBeforeNavigation(t('project_files.flush.folders'))
+    // The edits stay, and so does the Folder they belong to: the address goes back to it.
+    if (ready !== true && !await ready) { restoreAddress(); return }
     setManuallySelectedFolderId(nextFolder?.id ?? null)
     setDismissedFolderNoticeId(null)
     setSelectedFolder(nextFolder)
+    if (nextFolder && !fromAddress) writeAddress(null, { folderId: nextFolder.id })
   }
 
   // One dialog instance, at the same tree position whichever branch renders:
@@ -723,7 +820,7 @@ export default function ProjectFilesPage() {
 
   // Secondary entry: Agent workspaces are execution records, not Project Folders.
   const agentWorkspacesEntry = (
-    <Button size="sm" variant="ghost" className="w-full justify-start gap-1.5" asChild>
+    <Button size="sm" variant="ghost" className="w-full justify-start gap-1.5 max-md:h-[44px]" asChild>
       <Link to={`/projects/${projectId}/files/workspaces`}>
         <GitBranch className="size-3.5" aria-hidden="true" />
         {t('agent_workspaces_ui.entry')}
@@ -738,13 +835,16 @@ export default function ProjectFilesPage() {
     </div>
   )
 
+  const backToMaterials = <Button size="sm" variant="ghost" asChild className="m-2 min-h-[44px] px-2 md:min-h-0"><Link to={`/projects/${projectId}/sources`}><ArrowLeft className="size-4" aria-hidden="true" />{t('materials.back')}</Link></Button>
+
   if (foldersError !== null && folders.length === 0) {
     return (
       <>
         {createFolderDialog}
+        {backToMaterials}
         {foldersAlert}
         <div className="flex flex-wrap gap-2 px-3">
-          <Button onClick={() => setCreateFolderOpen(true)}>Create or connect Folder</Button>
+          <Button onClick={() => setCreateFolderOpen(true)}>{t('project_files.create_or_connect')}</Button>
           {agentWorkspacesEntry}
         </div>
       </>
@@ -755,12 +855,13 @@ export default function ProjectFilesPage() {
     return (
       <>
         {createFolderDialog}
+        {backToMaterials}
         <div className="p-6">
           <EmptyState
-            title="No Project Folders yet"
-            description="Create a managed Folder, clone a repository, or connect an allowed existing directory. Chat and non-file workflows remain available without a Folder."
+            title={t('project_files.empty_title')}
+            description={t('project_files.empty_help')}
             action={<div className="flex flex-wrap justify-center gap-2">
-              <Button onClick={() => setCreateFolderOpen(true)}>Create or connect Folder</Button>
+              <Button onClick={() => setCreateFolderOpen(true)}>{t('project_files.create_or_connect')}</Button>
               {agentWorkspacesEntry}
             </div>}
           />
@@ -772,7 +873,8 @@ export default function ProjectFilesPage() {
   return (
     <>
     {createFolderDialog}
-    <div className="flex flex-col overflow-hidden" style={{ height: 'calc(100vh - 56px)' }}>
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <h1 className="sr-only">{t('project_files.title')}</h1>
       {foldersAlert}
       {/* This toolbar button acts on whichever Folder is selected rather than
           on one the user pointed at in a list, and unregistering removes the
@@ -780,9 +882,9 @@ export default function ProjectFilesPage() {
       <ConfirmDialog
         open={Boolean(folderToUnregister)}
         onOpenChange={open => { if (!open) setFolderToUnregister(null) }}
-        title={`Unregister “${folderToUnregister?.name ?? ''}”?`}
-        description="This Project stops tracking the Folder. The directory itself is never deleted, moved, or rewritten."
-        confirmLabel="Unregister Folder"
+        title={t('project_files.unregister_title', { name: folderToUnregister?.name ?? '' })}
+        description={t('project_files.unregister_help')}
+        confirmLabel={t('project_files.unregister_confirm')}
         onConfirm={() => {
           const target = folderToUnregister
           setFolderToUnregister(null)
@@ -792,125 +894,60 @@ export default function ProjectFilesPage() {
       <ConfirmDialog
         open={Boolean(draftsToConfirm)}
         onOpenChange={open => { if (!open) setDraftsToConfirm(null) }}
-        title="Discard unsaved recovery drafts?"
+        title={t('project_files.drafts_title')}
         description={draftsToConfirm
-          ? `${draftsToConfirm.activeDraftCount} unsaved recovery ${draftsToConfirm.activeDraftCount === 1 ? 'draft' : 'drafts'} from ${draftsToConfirm.affectedUserCount} ${draftsToConfirm.affectedUserCount === 1 ? 'person' : 'people'} will be removed with the registration. Files on disk are untouched.`
+          ? t('project_files.drafts_help', { drafts: t('project_files.drafts', { count: draftsToConfirm.activeDraftCount }), people: t('project_files.people', { count: draftsToConfirm.affectedUserCount }) })
           : ''}
-        confirmLabel="Unregister and discard drafts"
+        confirmLabel={t('project_files.drafts_confirm')}
         onConfirm={() => {
           const target = draftsToConfirm?.folder
           if (target) void unregisterFolder(target, true)
         }}
       />
-      <div className="@container/files-toolbar shrink-0 border-b border-border bg-card" data-testid="files-toolbar">
-        <div className="flex min-h-[3.25rem] min-w-0 items-center gap-2 px-3 py-2.5 @lg/files-toolbar:gap-3 @lg/files-toolbar:px-4">
-          <div
-            className="hidden size-8 shrink-0 items-center justify-center rounded-lg @lg/files-toolbar:flex"
-            style={{ background: 'color-mix(in oklch, var(--primary) 12%, transparent)', border: '1px solid color-mix(in oklch, var(--primary) 30%, transparent)' }}
-          >
-            <Folder className="size-4 text-primary" />
-          </div>
-          <h1 className="min-w-0 shrink-0 whitespace-nowrap text-sm font-semibold">Files &amp; Code</h1>
-
-          {folders.length > 0 && (
-            <div className="min-w-0 w-40 shrink @lg/files-toolbar:ml-2 @2xl/files-toolbar:shrink-0">
-              <Select
-                size="sm"
-                value={selectedFolder?.id ?? ''}
-                onChange={id => { void handleFolderChange(id) }}
-                options={folders.map(f => ({ value: f.id, label: f.name }))}
-                className="w-full"
-              />
-            </div>
-          )}
-
-          {((selectedLocation?.root_path ?? selectedLocation?.display_path) || selectedLocation?.execution_host_kind === 'remote') && (
-            <div className="hidden min-w-0 items-center gap-1.5 @2xl/files-toolbar:flex">
-              {(selectedLocation?.root_path ?? selectedLocation?.display_path) && (
-                <span className="text-[10px] text-muted-foreground font-mono truncate max-w-[260px]">
-                  {selectedLocation?.root_path ?? selectedLocation?.display_path}
-                </span>
-              )}
-              {selectedLocation?.execution_host_kind === 'remote' && (
-                <Badge variant="muted" className="min-w-0 max-w-40 px-1.5 text-[10px]" title={selectedLocation.host_name ?? 'remote host'}>
-                  <span className="min-w-0 truncate">on {selectedLocation.host_name ?? 'remote host'}</span>
-                </Badge>
-              )}
-            </div>
-          )}
-
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            <Button size="sm" variant="outline" className="px-1.5 @lg/files-toolbar:px-2.5" aria-label="New Folder" title="New Folder" onClick={() => setCreateFolderOpen(true)}>
-              <FolderPlus className="size-3.5" />
-              <span className="hidden @lg/files-toolbar:inline">New Folder</span>
-            </Button>
-            {selectedFolder && (
-              <Button size="sm" variant="outline" className="px-1.5 @lg/files-toolbar:px-2.5" aria-label="New File" title="New File" onClick={handleNewFile} disabled={mutationLoading}>
-                <FilePlus className="size-3.5" />
-                <span className="hidden @lg/files-toolbar:inline">New File</span>
-              </Button>
-            )}
-            {selectedFolder && (
-              <button
-                onClick={() => setFolderToUnregister(selectedFolder)}
-                title={`Unregister ${selectedFolder.name}`}
-                className="flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-destructive"
-              >
-                <Trash2 className="size-3" />
-              </button>
-            )}
-            {selectedFolder && (
-              <Link
-                to={`/projects/${projectId}/folders/${selectedFolder.id}`}
-                className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
-              >
-                <SettingsIcon className="size-3" />
-              </Link>
-            )}
-            {selectedFolder && isReadErrorRetryable(readError) && (
-              <button
-                onClick={retryReads}
-                className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
-                aria-label="Retry Folder reads"
-              >
-                <RefreshCw className="size-3" />
-              </button>
-            )}
-            {gitStatus?.branch && (
-              <Badge variant="muted" className="max-w-24 gap-1 px-1.5 text-[10px]" title={gitStatus.branch}>
-                <GitBranch className="size-2.5 shrink-0" />
-                <span className="hidden truncate @lg/files-toolbar:inline">{gitStatus.branch}</span>
-              </Badge>
-            )}
-          </div>
-        </div>
-      </div>
-
       {showFolderSwitchNotice && (
         <div role="status" aria-live="polite" className="shrink-0 flex items-start gap-2 border-b border-primary/20 bg-primary/5 px-4 py-2 text-xs text-muted-foreground">
           <Info className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
           <p className="min-w-0 flex-1">
-            Folder switched. This conversation remains pinned to its original execution context and will not switch automatically. Start a new conversation or attach the new Folder explicitly to work there.
+            {t('project_files.switched')}
           </p>
           <button
             type="button"
-            className="shrink-0 text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-            aria-label="Dismiss Folder context notice"
+            className="shrink-0 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            aria-label={t('project_files.dismiss_label')}
             onClick={() => setDismissedFolderNoticeId(manuallySelectedFolderId)}
           >
-            Dismiss
+            {t('project_files.dismiss')}
           </button>
         </div>
       )}
 
       <div className="flex-1 flex min-h-0">
-        <div className="w-64 shrink-0 border-r border-border flex flex-col min-h-0 bg-card/50">
+        {/* A phone shows one level at a time: this list, then the file with a way back. The editor stays mounted behind the list, so a draft is never lost to it. */}
+        <aside aria-label={t('materials.browse')} data-testid="files-sidebar" className={cn('flex min-h-0 w-64 shrink-0 flex-col border-r border-border bg-card/50 max-md:w-full max-md:border-r-0', phoneContent && 'max-md:hidden')}>
+          <div className="shrink-0 space-y-2 px-2 pt-2">
+            <Button size="sm" variant="ghost" asChild className="-ml-1 min-h-[44px] px-2 md:hidden"><Link to={`/projects/${projectId}/sources`}><ArrowLeft className="size-4" aria-hidden="true" />{t('materials.back')}</Link></Button>
+            <LocationSwitcher className="w-full max-md:[&_button]:min-h-[44px]" value={selectedFolder?.id ?? ''} folders={folders} locations={places}
+              onChange={id => { if (id === READING_PLACE) navigate(`/projects/${projectId}/sources`); else void handleFolderChange(id) }} />
+            <MaterialsSearchForm projectId={projectId} />
+            {selectedFolder && <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 px-1 text-xs text-muted-foreground">
+              {(selectedLocation?.root_path ?? selectedLocation?.display_path) && <span className="min-w-0 max-w-full truncate font-mono" title={selectedLocation?.root_path ?? selectedLocation?.display_path ?? undefined}>{selectedLocation?.root_path ?? selectedLocation?.display_path}</span>}
+              {selectedLocation?.execution_host_kind === 'remote' && <span className="min-w-0 truncate">{t('project_files.on_host', { host: selectedLocation.host_name ?? t('project_files.remote_host') })}</span>}
+              {gitStatus?.branch && <span className="flex min-w-0 max-w-full items-center gap-1" title={gitStatus.branch}><GitBranch className="size-3 shrink-0" aria-hidden="true" /><span className="truncate">{gitStatus.branch}</span></span>}
+            </p>}
+            <div className="flex items-center">
+              {selectedFolder && <Button size="icon" variant="ghost" className={iconButton} aria-label={t('project_files.new_file')} title={t('project_files.new_file')} onClick={handleNewFile} disabled={mutationLoading}><FilePlus className="size-4" /></Button>}
+              <Button size="icon" variant="ghost" className={iconButton} aria-label={t('project_files.new_folder')} title={t('project_files.new_folder')} onClick={() => setCreateFolderOpen(true)}><FolderPlus className="size-4" /></Button>
+              {selectedFolder && isReadErrorRetryable(readError) && <Button size="icon" variant="ghost" className={iconButton} aria-label={t('project_files.retry_reads')} title={t('project_files.retry_reads')} onClick={retryReads}><RefreshCw className="size-4" /></Button>}
+              {selectedFolder && <Button size="icon" variant="ghost" asChild className={cn(iconButton, 'ml-auto')}><Link to={`/projects/${projectId}/folders/${selectedFolder.id}`} aria-label={t('project_files.settings')} title={t('project_files.settings')}><SettingsIcon className="size-4" /></Link></Button>}
+              {selectedFolder && <Button size="icon" variant="ghost" className={cn(iconButton, 'hover:text-destructive')} aria-label={t('project_files.unregister', { name: selectedFolder.name })} title={t('project_files.unregister', { name: selectedFolder.name })} onClick={() => setFolderToUnregister(selectedFolder)}><Trash2 className="size-4" /></Button>}
+            </div>
+          </div>
           <Tabs value={leftTab} onValueChange={value => setLeftTab(value as LeftTab)} className="flex flex-col flex-1 min-h-0">
             <div className="shrink-0 px-2 pt-2">
-              <TabsList className="w-full grid grid-cols-2 h-8 text-[10px]">
-                <TabsTrigger value="files" className="text-[10px] px-1 h-6 py-0 leading-none">Files</TabsTrigger>
-                <TabsTrigger value="changes" className="text-[10px] px-1 h-6 py-0 leading-none">
-                  Changes
+              <TabsList className="w-full grid grid-cols-2 h-8 max-md:h-[52px]">
+                <TabsTrigger value="files" className="h-6 px-1 py-0 text-xs leading-none max-md:h-[44px] max-md:text-sm">{t('project_files.files')}</TabsTrigger>
+                <TabsTrigger value="changes" className="h-6 px-1 py-0 text-xs leading-none max-md:h-[44px] max-md:text-sm">
+                  {t('project_files.changes')}
                   {(gitStatus?.files.length ?? 0) > 0 && (
                     <span className="ml-1.5 inline-flex items-center justify-center min-w-4 h-4 px-1.5 rounded-full bg-accent text-accent-foreground text-xs font-semibold leading-none tabular-nums">
                       {gitStatus!.files.length}
@@ -923,17 +960,17 @@ export default function ProjectFilesPage() {
               <div className="mt-1">{agentWorkspacesEntry}</div>
             </div>
 
-            <TabsContent value="files" className="flex-1 overflow-y-auto mt-0 px-1 py-1">
+            <TabsContent value="files" data-launcher-clearance className="flex-1 overflow-y-auto mt-0 px-1 py-1">
               {!selectedFolder ? (
-                <p className="text-xs text-muted-foreground p-3">No Folder selected</p>
+                <p className="text-xs text-muted-foreground p-3">{t('project_files.no_folder')}</p>
               ) : treeLoading ? (
                 <p className="text-xs text-muted-foreground p-3 flex items-center gap-1.5">
-                  <Loader className="size-3 animate-spin" /> Loading…
+                  <Loader className="size-3 animate-spin" /> {t('project_files.loading')}
                 </p>
               ) : readError ? (
                 <ReadErrorState error={readError} onRetry={retryReads} />
               ) : !fileTree ? null : fileTree.type === 'dir' && (fileTree.children?.length ?? 0) === 0 ? (
-                <p className="text-xs text-muted-foreground p-3">No files found</p>
+                <p className="text-xs text-muted-foreground p-3">{t('project_files.no_files')}</p>
               ) : (
                 <FileTreeNode
                   node={fileTree}
@@ -947,24 +984,24 @@ export default function ProjectFilesPage() {
               )}
             </TabsContent>
 
-            <TabsContent value="changes" className="flex-1 overflow-y-auto mt-0 px-1 py-1">
+            <TabsContent value="changes" data-launcher-clearance className="flex-1 overflow-y-auto mt-0 px-1 py-1">
               {!selectedFolder ? (
-                <p className="text-xs text-muted-foreground p-3">No Folder selected</p>
+                <p className="text-xs text-muted-foreground p-3">{t('project_files.no_folder')}</p>
               ) : gitLoading ? (
                 <p className="text-xs text-muted-foreground p-3 flex items-center gap-1.5">
-                  <Loader className="size-3 animate-spin" /> Loading…
+                  <Loader className="size-3 animate-spin" /> {t('project_files.loading')}
                 </p>
               ) : readError ? (
                 <ReadErrorState error={readError} onRetry={retryReads} />
               ) : !gitStatus?.is_repo ? (
-                <p className="text-xs text-muted-foreground p-3">Not a git repository</p>
+                <p className="text-xs text-muted-foreground p-3">{t('project_files.not_repo')}</p>
               ) : gitStatus.files.length === 0 && !gitStatus.truncated ? (
-                <p className="text-xs text-muted-foreground p-3">Working tree clean</p>
+                <p className="text-xs text-muted-foreground p-3">{t('project_files.clean')}</p>
               ) : (
                 <div className="space-y-3">
                   {gitStatus.truncated && (
                     <p role="status" className="text-xs text-warning px-2 py-1">
-                      Showing the first {gitStatus.files.length} changed files; the list is incomplete.
+                      {t('project_files.truncated', { count: gitStatus.files.length })}
                     </p>
                   )}
                   {gitGroupOrder.map(grp => {
@@ -972,15 +1009,15 @@ export default function ProjectFilesPage() {
                     if (!files?.length) return null
                     return (
                       <div key={grp}>
-                        <p className="text-[9px] font-bold uppercase tracking-widest text-muted-foreground px-2 py-1">
-                          {grp} · {files.length}
+                        <p className="text-xs font-medium text-muted-foreground px-2 py-1">
+                          {t(`project_files.status.${grp}`)} · {files.length}
                         </p>
                         {files.map(f => (
                           <button
                             key={f.path}
                             onClick={() => handleDiffSelect(f)}
                             className={[
-                              'w-full flex items-center gap-1.5 py-[3px] px-2 text-xs text-left rounded-sm transition-colors',
+                              'w-full flex items-center gap-1.5 py-[3px] px-2 text-xs text-left rounded-sm transition-colors max-md:min-h-[44px] max-md:gap-2.5',
                               selectedFilePath === f.path
                                 ? 'bg-primary/10 text-primary'
                                 : 'text-muted-foreground hover:text-foreground hover:bg-accent/50',
@@ -999,21 +1036,22 @@ export default function ProjectFilesPage() {
               )}
             </TabsContent>
           </Tabs>
-        </div>
+        </aside>
 
-        <div className="relative flex-1 min-w-0 flex flex-col min-h-0 bg-background">
+        <div data-testid="files-content" className={cn('relative flex-1 min-w-0 flex flex-col min-h-0 bg-background', !phoneContent && 'max-md:hidden')}>
+          <Button size="sm" variant="ghost" className="min-h-[44px] shrink-0 self-start px-3 md:hidden" onClick={() => phoneFile.close(undefined, { drop: ['path', 'line'] })}><ArrowLeft className="size-4" aria-hidden="true" />{t('project_files.back_to_list')}</Button>
           {openFiles.length > 0 && (
-            <div role="tablist" aria-label="Open files" className="flex shrink-0 items-end gap-0 overflow-x-auto bg-muted px-2 pt-2">
+            <div role="tablist" aria-label={t('project_files.open_files')} className="flex shrink-0 items-end gap-0 overflow-x-auto bg-muted px-2 pt-2 max-md:pt-0">
               {openFiles.map(path => (
                 <DocumentTab key={path} fitLabel label={path.split('/').pop() ?? path} title={path}
                   active={selectedFilePath === path && centerView.mode === 'file'} preview={previewFilePath === path}
-                  closeLabel="Close tab" onSelect={() => void handleFileSelect(path)}
+                  closeLabel={t('project_files.close_tab')} onSelect={() => void handleFileSelect(path)}
                   onDoubleClick={() => pinFile(path)} onClose={() => void closeFile(path)} />
               ))}
             </div>
           )}
           {(centerView.mode === 'new-file' || centerView.mode === 'diff') && (
-            <Button size="sm" variant="ghost" className="shrink-0 self-end" onClick={() => void closeFile(selectedFilePath)}>Close file</Button>
+            <Button size="sm" variant="ghost" className="shrink-0 self-end max-md:h-[44px]" onClick={() => void closeFile(selectedFilePath)}>{t('project_files.close_file')}</Button>
           )}
           {centerLoading && (centerView.mode === 'empty' || centerView.mode === 'new-file') ? (
             <div className="flex items-center justify-center h-full">
@@ -1023,14 +1061,14 @@ export default function ProjectFilesPage() {
             <>
               {readError ? (
                 <CenterEmpty
-                  message={readErrorMessage(readError)}
+                  message={readErrorMessage(readError, t)}
                   action={isReadErrorRetryable(readError)
-                    ? <Button size="sm" variant="outline" onClick={retryReads}>Retry</Button>
+                    ? <Button size="sm" variant="outline" onClick={retryReads}>{t('project_files.retry')}</Button>
                     : undefined}
                 />
               ) : centerView.mode === 'file' ? (
                 <>
-                  {selectedFolder && <div className="shrink-0 border-b border-border px-3 py-2">
+                  {selectedFolder && <div className="shrink-0 border-b border-border px-3 py-2 max-md:py-0">
                     <ProjectFileNoteReferences project={projectId} folder={selectedFolder.id} file={centerView.data.path} />
                   </div>}
                   <ProjectFileEditor
@@ -1092,34 +1130,34 @@ export default function ProjectFilesPage() {
                 </div>
               ) : <CenterEmpty />}
               {centerLoading && (
-                <div role="status" aria-label="Loading file" className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center">
-                  <span className="mt-1 flex items-center gap-1.5 rounded-full bg-background/90 px-2 py-0.5 text-[10px] text-muted-foreground shadow-sm">
-                    <Loader className="size-3 animate-spin" /> Opening…
+                <div role="status" aria-label={t('project_files.loading_file')} className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center">
+                  <span className="mt-1 flex items-center gap-1.5 rounded-full bg-background/90 px-2 py-0.5 text-xs text-muted-foreground shadow-sm">
+                    <Loader className="size-3 animate-spin" /> {t('project_files.opening')}
                   </span>
                 </div>
               )}
               {historyOpen && centerView.mode === 'file' && (
-                <div role="dialog" aria-label="File history" className="absolute inset-y-2 right-2 z-20 flex w-[min(28rem,calc(100%-1rem))] flex-col overflow-hidden rounded-lg border bg-background shadow-xl">
+                <div role="dialog" aria-label={t('project_files.history')} className="absolute inset-y-2 right-2 z-20 flex w-[min(28rem,calc(100%-1rem))] flex-col overflow-hidden rounded-lg border bg-background shadow-xl">
                   <div className="flex shrink-0 items-center justify-between border-b border-border px-3 py-2">
-                    <div><p className="text-xs font-semibold">History</p><p className="text-[10px] text-muted-foreground">Restore a revision as a draft; the Folder file is never changed here.</p></div>
-                    <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-[10px]" onClick={() => { previewGeneration.current += 1; setHistoryOpen(false); setRevisionPreview(null) }}>Close</Button>
+                    <div><p className="text-xs font-semibold">{t('project_files.history_title')}</p><p className="text-xs text-muted-foreground">{t('project_files.history_help')}</p></div>
+                    <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => { previewGeneration.current += 1; setHistoryOpen(false); setRevisionPreview(null) }}>{t('project_files.close')}</Button>
                   </div>
                   <div className="min-h-0 flex-1 overflow-auto p-2">
-                    {fileRevisions.length === 0 ? <p className="p-2 text-xs text-muted-foreground">No retained revisions.</p> : (
+                    {fileRevisions.length === 0 ? <p className="p-2 text-xs text-muted-foreground">{t('project_files.no_revisions')}</p> : (
                       <div className="space-y-1">
                         {fileRevisions.map(revision => (
-                          <button key={revision.id} type="button" className="w-full rounded border px-2 py-1.5 text-left text-[10px] hover:bg-accent/50" onClick={() => void openRevisionPreview(revision)}>
-                            <span className="font-mono">{revision.created_at || 'revision'}</span>
-                            <span className="ml-2 text-muted-foreground">{revision.before_exists ? 'previous content' : 'file creation'}</span>
+                          <button key={revision.id} type="button" className="w-full rounded border px-2 py-1.5 text-left text-xs hover:bg-accent/50" onClick={() => void openRevisionPreview(revision)}>
+                            <span className="font-mono">{revision.created_at ? formatDateTime(revision.created_at) : '—'}</span>
+                            <span className="ml-2 text-muted-foreground">{t(revision.before_exists ? 'project_files.previous' : 'project_files.creation')}</span>
                           </button>
                         ))}
                       </div>
                     )}
                     {revisionPreview && (
                       <div className="mt-3 rounded border bg-muted/20 p-2">
-                        <p className="mb-1 text-[10px] font-semibold">Preview</p>
-                        <pre className="max-h-48 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-muted-foreground">{revisionPreview.content ?? '(file did not exist before this revision)'}</pre>
-                        <Button type="button" size="sm" className="mt-2 h-6 text-[10px]" onClick={() => void restoreRevisionAsDraft()}>Restore as draft</Button>
+                        <p className="mb-1 text-xs font-semibold">{t('project_files.preview')}</p>
+                        <pre className="max-h-48 overflow-auto whitespace-pre-wrap font-mono text-xs text-muted-foreground">{revisionPreview.content ?? t('project_files.did_not_exist')}</pre>
+                        <Button type="button" size="sm" className="mt-2 h-6 text-xs" onClick={() => void restoreRevisionAsDraft()}>{t('project_files.restore')}</Button>
                       </div>
                     )}
                   </div>

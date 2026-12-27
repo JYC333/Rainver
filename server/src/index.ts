@@ -7,6 +7,7 @@
  * runs the unified jobs worker and in-process schedulers.
  */
 
+import { startJobsWorker } from "./composition/jobsWorker.js";
 import { buildServer } from "./server.js";
 import { runShutdownSteps } from "./shutdown.js";
 import {
@@ -20,12 +21,15 @@ import { startBackgroundServices } from "./modules/scheduler/backgroundServices.
 import { startAcpAgentSpecRefresh } from "./modules/acpAgents/index.js";
 import { enforceBackupPolicy, BackupPolicyError } from "./modules/backups/guard.js";
 import { startProviderProxyServer } from "./modules/providers/proxy/server.js";
-import { PluginHost } from "./modules/plugins/host/index.js";
+import { createPluginHost } from "./composition/pluginHost.js";
 import { BUILT_IN_PLUGINS } from "./modules/plugins/builtInPlugins.js";
 import { runBuiltInSeeds } from "./db/seeds.js";
 import { closeDbPool, getDbPool } from "./db/pool.js";
+import { prepareOlderOriginals } from "./modules/files/index.js";
+import { startConnectionMonitor, type ConnectionMonitor } from "./db/connectionMonitor.js";
 import { assertLeastPrivilegeRuntimeRole } from "./db/runtimeRoles.js";
 import { PgWorkspaceLocationRepository } from "./modules/projectFolders/workspaceLocations.js";
+import { operationRuntime } from "./modules/systemActions/operations/runtime.js";
 import { publishBuiltinHostCredential } from "./modules/hosts/builtinRegistration.js";
 
 async function main(): Promise<void> {
@@ -67,7 +71,7 @@ async function main(): Promise<void> {
     }
   }
 
-  const pluginHost = new PluginHost(BUILT_IN_PLUGINS);
+  const pluginHost = createPluginHost(BUILT_IN_PLUGINS);
 
   const app = buildServer(config, { pluginHost });
   for (const diagnostic of collectConfigDiagnostics(process.env, config)) {
@@ -80,10 +84,11 @@ async function main(): Promise<void> {
       ` plugins=${pluginHost.pluginCount}`,
   );
 
+  let connectionMonitor: ConnectionMonitor | null = null;
   let background: ReturnType<typeof startBackgroundServices> | null = null;
   let proxyStartup: ReturnType<typeof startProviderProxyServer> | null = null;
   let httpStartup: Promise<string> | null = null;
-  let acpRefresh: ReturnType<typeof startAcpAgentSpecRefresh> = null;
+  let acpRefresh: Awaited<ReturnType<typeof startAcpAgentSpecRefresh>> = null;
 
   let shuttingDown = false;
   const shutdown = async (reason: string, startupFailed = false): Promise<void> => {
@@ -102,6 +107,7 @@ async function main(): Promise<void> {
         await httpStartup?.catch(() => undefined);
         await app.close();
       } },
+      { name: "database connection monitor", run: () => connectionMonitor?.stop() },
       { name: "database pool", run: () => {
         if (config.databaseUrl) return closeDbPool(config.databaseUrl);
       } },
@@ -111,11 +117,27 @@ async function main(): Promise<void> {
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
+  if (config.databaseUrl) {
+    await prepareOlderOriginals(config, getDbPool(config.databaseUrl), {
+      info: (message) => app.log.info(message), warn: (message) => app.log.warn(message),
+    }).catch((err) => app.log.error(err, "[files] preparing saved originals failed"));
+    if (shuttingDown) return;
+  }
+
   try {
+    // Registrations are built when first used: a wrong one stops the start here, not a person's request later.
+    if (config.databaseUrl) (await operationRuntime(config)).registrations.buildAll();
+    if (shuttingDown) return;
     proxyStartup = startProviderProxyServer(config);
     const providerProxy = await proxyStartup;
     if (shuttingDown) return;
     app.log.info(`[server] provider proxy listening on ${providerProxy.baseUrl}`);
+    // Before any Host can connect: it is asked only about the agents loaded here.
+    acpRefresh = await startAcpAgentSpecRefresh(config, { error: (message) => app.log.error(message) });
+    if (shuttingDown) {
+      acpRefresh?.stop();
+      return;
+    }
     httpStartup = app.listen({ host: config.host, port: config.port });
     await httpStartup;
   } catch (err) {
@@ -126,8 +148,8 @@ async function main(): Promise<void> {
   }
 
   if (shuttingDown) return;
-  acpRefresh = startAcpAgentSpecRefresh(config, { error: (message) => app.log.error(message) });
   if (config.databaseUrl) {
+    connectionMonitor = startConnectionMonitor(config.databaseUrl, app.log);
     const db = getDbPool(config.databaseUrl);
     await new PgWorkspaceLocationRepository(db).refreshServerLocations(config.workspaceRoot).catch((err) => {
       app.log.error(err, "[workspace-locations] server Location refresh failed");
@@ -145,15 +167,12 @@ async function main(): Promise<void> {
     }, config.catalogRoot).catch((err) => app.log.error(err, "[seeds] built-in seed failed"));
   }
 
-  background = startBackgroundServices(
-    config,
-    {
-      info: (message) => app.log.info(message),
-      warn: (message) => app.log.warn(message),
-      error: (message) => app.log.error(message),
-    },
-    pluginHost,
-  );
+  const backgroundLog = {
+    info: (message: string) => app.log.info(message),
+    warn: (message: string) => app.log.warn(message),
+    error: (message: string) => app.log.error(message),
+  };
+  background = startBackgroundServices(config, startJobsWorker(config, backgroundLog, pluginHost), backgroundLog, pluginHost);
   if (background.worker) {
     app.log.info(`[server] jobs worker active (${background.worker.worker_id})`);
   }

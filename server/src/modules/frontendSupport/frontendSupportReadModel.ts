@@ -1,4 +1,4 @@
-import { sourceDecisionProposalPayloadSql } from "../retrieval/proposalReportRelease.js";
+import { sourceDecisionProposalPayloadSql } from "../retrieval/sourceDecisionProposalSql.js";
 import { HttpError, intQuery } from "../routeUtils/common.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import type { HomeSummaryOut } from "./frontendSupportTypes.js";

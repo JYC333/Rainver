@@ -7,7 +7,7 @@ import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {waitForLockWaiter} from './support/lockWait.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {projectsModule} from '../src/modules/projects/index.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {loadConfig} from '../src/config.js';

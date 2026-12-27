@@ -1,5 +1,31 @@
-import {describe,it,expect} from 'vitest';
-import {publicWorkspaceError,publicWorkspaceLaunchError} from '../src/workspaceScope.js';
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {afterEach,beforeEach,describe,it,expect} from 'vitest';
+import {publicWorkspaceError,publicWorkspaceLaunchError,scopedDirectory} from '../src/workspaceScope.js';
+
+describe('the directory of a worktree that a subpath names',()=>{
+ let root:string;
+ beforeEach(()=>{
+  root=realpathSync(mkdtempSync(join(tmpdir(),'rainver-scope-')));
+  mkdirSync(join(root,'app','.git'),{recursive:true});
+  writeFileSync(join(root,'app','file'),'');
+  symlinkSync('app',join(root,'link'));
+ });
+ afterEach(()=>rmSync(root,{recursive:true,force:true}));
+ it.each([undefined,'','app','app/.git'])('is there for %j',subpath=>{
+  expect(scopedDirectory(root,subpath)).toBe(subpath?join(root,subpath):root);
+ });
+ it.each([
+  ['app/file','workspace_scope_not_a_directory'],
+  ['link','workspace_scope_symlink_or_outside_root'],['link/file','workspace_scope_symlink_or_outside_root'],
+  ['..','workspace_scope_invalid'],['../outside','workspace_scope_invalid'],['app/../app','workspace_scope_invalid'],['/app','workspace_scope_invalid'],
+ ])('is refused for %j',(subpath,reason)=>{
+  expect(()=>scopedDirectory(root,subpath)).toThrow(new Error(reason));
+  expect(publicWorkspaceError(new Error(reason))).toBe(reason);
+ });
+ it('is refused when nothing is there',()=>{expect(()=>scopedDirectory(root,'app/absent')).toThrow('ENOENT');});
+});
 
 describe('public workspace failure reasons',()=>{
  it('preserves the target-checkout refusal that the publication worker retries',()=>{

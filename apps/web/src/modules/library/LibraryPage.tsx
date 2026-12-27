@@ -1,18 +1,23 @@
 import {ReadingMethodEntry} from '../prompts/ReadingMethodEntry'
 import {ReadingCard} from './ReadingCard'
+import { AddMaterialButton } from './addMaterial/AddMaterialButton'
 import {AgentSearchProvenance} from './AgentSearchProvenance'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Outlet, useLocation, useSearchParams } from 'react-router-dom'
+import { Outlet, useLocation, useNavigationType, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { BookOpen, CheckCircle2, ExternalLink, Library, RefreshCw, Search, XCircle } from 'lucide-react'
+import { BookOpen, ExternalLink, Library, RefreshCw, Search } from 'lucide-react'
 import { SpaceLink as Link } from '../../core/spaceNav'
-import { informationDigestsApi, projectsApi, sourcesApi } from '../../api/client'
-import { useSpace } from '../../contexts/SpaceContext'
+import type { AllSpacesSource } from '@rainver/protocol'
+import { allSpacesApi, informationDigestsApi, projectsApi, sourcesApi } from '../../api/client'
+import { SpaceScope, useSpace } from '../../contexts/SpaceContext'
+import { PartialSpacesNotice } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
 import { errMsg } from '../../lib/utils'
 import type { InformationDigestLookup, InterestProfileSnapshot, Project, SourceChannel, SourceItem, SourcePostProcessingBriefingDaySummary } from '../../types/api'
 import { Card } from '../../components/ui/card'
-import { Badge, StatusBadge } from '../../components/ui/badge'
+import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
@@ -21,12 +26,10 @@ import { safeHttpUrl } from '../../lib/safeHttpUrl'
 import { Pagination } from '../../components/ui/pagination'
 import { Input } from '../../components/ui/input'
 import { Select } from '../../components/ui/select'
-import {
-  fmt,
-  type ItemFilter,
-} from '../sources/sourcePageModel'
+import { fmt } from '../sources/sourcePageModel'
+import { DeleteItem, useRefreshAfterDeletion } from './ItemDeletion'
 import { InformationDigestView } from './InformationDigestView'
-import { AnnotationRecoveryNotice, DigestDayError, DigestDayNav, DigestDayPending, DigestMissing, DigestProvenance } from './DigestDay'
+import { AnnotationRecoveryNotice, DigestDayError, DigestDayNav, DigestDayPending, DigestMissing, DigestProvenance, formatDigestDate } from './DigestDay'
 import { useAppTranslation } from '../../i18n'
 import { InterestProfileControls } from './InterestProfileControls'
 import { formatCalendarDay } from '../../i18n/format'
@@ -71,16 +74,9 @@ function fmtDate(date: string): string {
 export default function LibraryPage() {
   const { t } = useAppTranslation()
   const { activeSpaceId, activeSpaceName } = useSpace()
+  const spaceLabel = useSpaceLabel()
   const location = useLocation()
-  if (location.pathname.endsWith('/reading')) return <div className="p-4 md:p-6"><Outlet /></div>
-
-  if (!activeSpaceId) {
-    return (
-      <div className="p-6">
-        <EmptyState title="No space selected" description="Select an operational space to read your source content." />
-      </div>
-    )
-  }
+  if (location.pathname.endsWith('/reading')) return <div data-launcher-clearance className="p-4 md:p-6"><Outlet /></div>
 
   return (
     <div className="p-4 md:p-6 space-y-6">
@@ -96,8 +92,9 @@ export default function LibraryPage() {
         </div>
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t(location.pathname.endsWith('/digests') ? 'reading.editions' : 'reading.mine')}</h1>
-          <p className="text-xs text-muted-foreground">{activeSpaceName} · {t('monitoring.readingIntro')}</p>
+          <p className="text-xs text-muted-foreground">{activeSpaceId ? spaceLabel(activeSpaceId) ?? activeSpaceName : t('space.all')} · {t('monitoring.readingIntro')}</p>
         </div>
+        <AddMaterialButton size="sm" className="ml-auto max-md:min-h-[44px]" />
       </div>
 
       <Outlet />
@@ -115,9 +112,9 @@ function DecisionCounts({ counts }: { counts: SourcePostProcessingBriefingDaySum
   )
 }
 
-function BriefingCard({ item }: { item: SourcePostProcessingBriefingDaySummary }) {
+function BriefingCard({ item, allSpaces }: { item: SourcePostProcessingBriefingDaySummary; allSpaces: boolean }) {
   return (
-    <Link to={`/library/digests/${item.source_channel_id}/${item.date}`} className="block">
+    <Link to={`/library/digests/${item.source_channel_id}/${item.date}${allSpaces ? '?all=1' : ''}`} className="block">
       <Card className="p-4 space-y-2 hover:bg-accent/40 transition-colors">
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -138,34 +135,26 @@ function BriefingCard({ item }: { item: SourcePostProcessingBriefingDaySummary }
 function SourceItemCard({
   item,
   connectionName,
-  busy,
-  onAction,
+  returnTo,
 }: {
   item: SourceItem
+  /** Set in a list over all Spaces: the item says its Space, opens there, and its Reader leads back here. */
+  returnTo?: string
   connectionName: string | null
-  busy: string | null
-  onAction: (item: SourceItem, action: Parameters<typeof sourcesApi.itemAction>[1]) => void
 }) {
-  const itemBusy = busy?.startsWith(`item:${item.id}`) ?? false
+  const href = `/library/items/${item.id}${returnTo ? `?${new URLSearchParams({ from: 'library', returnTo, all: '1' })}` : ''}`
+  const spaceId = returnTo ? item.space_id : undefined
   return (
     <ReadingCard
-      title={<Link to={`/library/items/${item.id}`} className="hover:underline">{item.title}</Link>}
+      title={<Link to={href} spaceId={spaceId} className="hover:underline">{item.title}</Link>}
       summary={item.excerpt ?? null}
-      metadata={<><StatusBadge status={item.library_status}/><span>{item.item_type}</span>{connectionName&&<span>{connectionName}</span>}{item.source_domain&&<span>{item.source_domain}</span>}<AgentSearchProvenance value={item.metadata_json?.result_provenance}/></>}
+      metadata={<>{returnTo&&<SpaceBadge spaceId={item.space_id}/>}<span>{item.item_type}</span>{connectionName&&<span>{connectionName}</span>}{item.source_domain&&<span>{item.source_domain}</span>}<AgentSearchProvenance value={item.metadata_json?.result_provenance}/></>}
       details={<><div className="flex flex-wrap gap-1.5"><Badge variant="muted">{item.content_state}</Badge><Badge variant="muted">{item.read_status}</Badge></div><p>Seen {fmt(item.first_seen_at)}{item.author ? ` · ${item.author}` : ''}</p></>}
       actions={<><Button asChild size="sm">
-          <Link to={`/library/items/${item.id}`}>
+          <Link to={href} spaceId={spaceId}>
             <BookOpen className="size-3.5" />
             Read
           </Link>
-        </Button>
-        <Button type="button" size="sm" variant="ghost" disabled={itemBusy} onClick={() => onAction(item, 'mark_selected')}>
-          <CheckCircle2 className="size-3.5" />
-          Select
-        </Button>
-        <Button type="button" size="sm" variant="ghost" disabled={itemBusy} onClick={() => onAction(item, 'mark_ignored')}>
-          <XCircle className="size-3.5" />
-          Ignore
         </Button>
         {safeHttpUrl(item.source_uri) && (
           <Button type="button" size="sm" variant="ghost" asChild>
@@ -175,6 +164,7 @@ function SourceItemCard({
             </SafeExternalLink>
           </Button>
         )}
+        <DeleteItem id={item.id} title={item.title} spaceId={item.space_id} deletion={item.deletion} />
       </>}
     />
   )
@@ -204,23 +194,42 @@ export function LibraryPdfsPage() {
   return <LibraryItemsRoute libraryType="pdf" />
 }
 
+/** The sources of every Space, for the filter and the names on the rows; a Space that refuses them offers none. */
+async function channelsOf(spaceIds: string[]): Promise<SourceChannel[]> {
+  const reads = await Promise.allSettled(spaceIds.map(spaceId => sourcesApi.channels({}, { spaceId })))
+  return reads.flatMap(read => read.status === 'fulfilled' ? read.value : [])
+}
+
 function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilter }) {
   const { t } = useAppTranslation()
-  const { activeSpaceId } = useSpace()
+  const { activeSpaceId, spaces } = useSpace()
+  const spaceLabel = useSpaceLabel()
+  const allSpaces = !activeSpaceId
+  const spaceKey = activeSpaceId ?? (spaces ?? []).map(space => space.id).join(' ')
+  const { pathname } = useLocation()
+  const [params, setParams] = useSearchParams()
+  const navigation = useNavigationType()
+  const [sources, setSources] = useState<AllSpacesSource[]>()
   const [channels, setChannels] = useState<SourceChannel[]>([])
   const [sourceItems, setSourceItems] = useState<SourceItem[]>([])
   const [itemTotal, setItemTotal] = useState(0)
   const [pageRequest, setPageRequest] = useState({ filter: '', offset: 0 })
   const [loadedItemOffset, setLoadedItemOffset] = useState(0)
   const [pageError, setPageError] = useState<string | null>(null)
-  const [itemFilter, setItemFilter] = useState<ItemFilter>('open')
-  const [itemQuery, setItemQuery] = useState('')
+  const [itemQuery, setItemQuery] = useState(() => params.get('q') ?? '')
   const [channelFilter, setChannelFilter] = useState('')
   const [loading, setLoading] = useState(false)
-  const [busy, setBusy] = useState<string | null>(null)
   // Every keystroke in the search box is a request; only the latest one's
   // answer may become the list.
   const listRequest = useRef(0)
+
+  // The search is part of the address, so switching Spaces or coming back keeps it. The field writes it (replacing the
+  // entry); only another navigation to this page writes the field.
+  const address = params.toString()
+  useEffect(() => {
+    if (navigation === 'REPLACE') return
+    setItemQuery(new URLSearchParams(address).get('q') ?? '')
+  }, [address, navigation])
 
   const channelByConnectionId = useMemo(
     () => new Map(channels.map(channel => [channel.source_connection_id, channel])),
@@ -230,18 +239,18 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
   const channelOptions = useMemo(
     () => [
       { value: '', label: 'All sources' },
-      ...channels.map(channel => ({ value: channel.id, label: `${channel.name} · ${channel.provider.display_name ?? channel.provider.key ?? 'Provider'}` })),
+      ...channels.map(channel => ({ value: channel.id, label: `${channel.name} · ${channel.provider.display_name ?? channel.provider.key ?? 'Provider'}${allSpaces ? ` · ${spaceLabel(channel.space_id) ?? ''}` : ''}` })),
     ],
-    [channels],
+    [allSpaces, channels, spaceLabel],
   )
 
-  const selectedConnectionId = useMemo(
-    () => channelFilter ? channels.find(channel => channel.id === channelFilter)?.source_connection_id : undefined,
-    [channelFilter, channels],
-  )
+  const selectedChannel = channelFilter ? channels.find(channel => channel.id === channelFilter) : undefined
+  const selectedConnectionId = selectedChannel?.source_connection_id
+  // One Space's page reads that Space; over all of them a chosen source is read in its own.
+  const readSpaceId = activeSpaceId ?? selectedChannel?.space_id ?? null
 
   const searchQuery = itemQuery.trim()
-  const filterKey = JSON.stringify([activeSpaceId, itemFilter, searchQuery, channelFilter, libraryType, selectedConnectionId])
+  const filterKey = JSON.stringify([spaceKey, searchQuery, channelFilter, libraryType, selectedConnectionId])
   if (pageRequest.filter !== filterKey) setPageRequest({ filter: filterKey, offset: 0 })
   const requestedOffset = pageRequest.offset
   const changePage = useCallback((offset: number) => setPageRequest({ filter: filterKey, offset }), [filterKey])
@@ -254,32 +263,28 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
       setItemTotal(0)
       setLoadedItemOffset(0)
     }
-    if (!activeSpaceId) {
-      setChannels([])
-      setSourceItems([])
-      setItemTotal(0)
-      setLoading(false)
-      return
-    }
     const request = ++listRequest.current
     setLoading(true)
     try {
-      const itemStatus = itemFilter
+      const query = {
+        connection_id: selectedConnectionId,
+        q: searchQuery || undefined,
+        library_type: libraryType,
+        limit: ITEM_PAGE_SIZE,
+        offset: requestedOffset,
+      }
       const [channelRows, itemPage] = await Promise.all([
-        sourcesApi.channels(),
-        sourcesApi.items({
-          library_status: itemStatus,
-          connection_id: selectedConnectionId,
-          q: searchQuery || undefined,
-          library_type: libraryType,
-          limit: ITEM_PAGE_SIZE,
-          offset: requestedOffset,
-        }),
+        activeSpaceId ? sourcesApi.channels({}, { spaceId: activeSpaceId }) : channelsOf(spaceKey ? spaceKey.split(' ') : []),
+        readSpaceId ? sourcesApi.items(query, { spaceId: readSpaceId }) : allSpacesApi.list<SourceItem>('source_items', query),
       ])
       if (request !== listRequest.current) return
+      // What was alone on the last page may just have been deleted.
+      const last = Math.max(0, Math.ceil((itemPage.total ?? 0) / ITEM_PAGE_SIZE) - 1) * ITEM_PAGE_SIZE
+      if (!itemPage.items.length && last < requestedOffset) return changePage(last)
       setChannels(channelRows)
       setSourceItems(itemPage.items)
-      setItemTotal(itemPage.total)
+      setItemTotal(itemPage.total ?? 0)
+      setSources('spaces' in itemPage ? itemPage.spaces : undefined)
       setLoadedItemOffset(requestedOffset)
     } catch (e) {
       if (request !== listRequest.current) return
@@ -288,32 +293,29 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
     } finally {
       if (request === listRequest.current) setLoading(false)
     }
-  }, [filterKey, activeSpaceId, itemFilter, searchQuery, channelFilter, libraryType, pageRequest, requestedOffset, selectedConnectionId])
+  }, [filterKey, activeSpaceId, readSpaceId, spaceKey, searchQuery, channelFilter, libraryType, pageRequest, requestedOffset, selectedConnectionId, changePage])
 
   useEffect(() => { void load(); return () => { listRequest.current++ } }, [load])
-
-  function changeItemFilter(value: string) {
-    setItemFilter(value as ItemFilter)
-  }
+  useRefreshAfterDeletion(load)
 
   function changeItemQuery(value: string) {
     setItemQuery(value)
+    setParams(current => {
+      const next = new URLSearchParams(current)
+      if (value.trim()) next.set('q', value.trim()); else next.delete('q')
+      return next
+    }, { replace: true })
   }
 
   function changeChannelFilter(value: string) {
     setChannelFilter(value)
   }
 
-  async function itemAction(item: SourceItem, action: Parameters<typeof sourcesApi.itemAction>[1]) {
-    setBusy(`item:${item.id}:${action}`)
-    try {await sourcesApi.itemAction(item.id,action);await load()}
-    catch(e){toast.error(errMsg(e))}finally{setBusy(null)}
-  }
-
+  const returnTo = allSpaces ? `${pathname}${searchQuery ? `?${new URLSearchParams({ q: searchQuery })}` : ''}` : undefined
   const firstLoad = loading && sourceItems.length === 0
   const copy = libraryType ? TYPE_VIEW_COPY[libraryType] : null
   const title = copy?.title ?? 'All Items'
-  const filtered = Boolean(searchQuery || channelFilter || itemFilter !== 'open')
+  const filtered = Boolean(searchQuery || channelFilter)
   const emptyTitle = filtered ? t('monitoring.noMatchingLibraryItems') : copy?.emptyTitle ?? 'No library items'
   const emptyDescription = filtered ? undefined : copy?.emptyDescription ?? 'New items appear here after a source scans or a URL is saved.'
 
@@ -339,17 +341,6 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
             options={channelOptions}
             onChange={changeChannelFilter}
           />
-          <Select
-            value={itemFilter}
-            onChange={changeItemFilter}
-            options={[
-              { value: 'open', label: 'Open' },
-              { value: 'new', label: 'New' },
-              { value: 'triaged', label: 'Triaged' },
-              { value: 'selected', label: 'Selected' },
-              { value: 'ignored', label: 'Ignored' },
-            ]}
-          />
           <Button variant="outline" onClick={load} disabled={loading} type="button">
             <RefreshCw className="size-4" />
             {t('reading.refresh')}
@@ -357,6 +348,7 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
         </div>
       </div>
 
+      <PartialSpacesNotice sources={sources} onRetry={() => void load()} />
       {firstLoad ? (
         <div className="space-y-3">
           <Skeleton className="h-24 w-full" />
@@ -372,8 +364,7 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
               key={item.id}
               item={item}
               connectionName={item.connection_id ? channelByConnectionId.get(item.connection_id)?.name ?? null : null}
-              busy={busy}
-              onAction={itemAction}
+              returnTo={returnTo}
             />
           ))}
         </div>
@@ -390,9 +381,66 @@ export function LibraryDigestsPage() {
   const [params] = useSearchParams()
   const requested = params.get('briefing_date')
   const briefingDay = requested && /^\d{4}-\d{2}-\d{2}$/.test(requested) ? requested : null
+  if (!activeSpaceId) return <AllSpacesDigestsPage key={briefingDay} briefingDay={briefingDay} />
   return <ScopedLibraryDigestsPage key={JSON.stringify([activeSpaceId, briefingDay])} briefingDay={briefingDay} />
 }
-function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null }) {
+
+type DigestFrame = { date: string; timezone: string; latest: string | null }
+
+/** Every Space's own edition of one day, each under its Space's name. One day and one refresh serve them all; an
+ * edition loads, fails and is retried alone, and what is done in it stays in its Space. */
+function AllSpacesDigestsPage({ briefingDay }: { briefingDay: string | null }) {
+  const { t } = useAppTranslation()
+  const { spaces, spacesLoading } = useSpace()
+  const spaceLabel = useSpaceLabel()
+  const [params, setParams] = useSearchParams()
+  const [refreshKey, setRefreshKey] = useState(0)
+  const [frames, setFrames] = useState<Record<string, DigestFrame>>({})
+  const onFrame = useCallback((spaceId: string, frame: DigestFrame) => setFrames(current => {
+    const known = current[spaceId]
+    return known && known.date === frame.date && known.timezone === frame.timezone && known.latest === frame.latest ? current : { ...current, [spaceId]: frame }
+  }), [])
+  const shown = spaces.flatMap(space => frames[space.id] ?? [])
+  const max = (dates: Array<string | null>) => dates.reduce<string | null>((latest, date) => date && (!latest || date > latest) ? date : latest, null)
+  const asked = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') ?? '') ? params.get('date') : null
+  const navDay = asked ?? max(shown.map(frame => frame.date))
+  const latest = max(shown.map(frame => frame.latest))
+  return <section className="space-y-6">
+    {briefingDay ? <BriefingDayHeader day={briefingDay} /> : <>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <p className="text-xs text-muted-foreground">{t('reading.historyHint')}</p>
+        <Button variant="outline" onClick={() => setRefreshKey(key => key + 1)} type="button"><RefreshCw className="size-4" />{t('reading.refresh')}</Button>
+      </div>
+      <Link className="text-sm underline" to="/library/reading">{t('reading.mine')}</Link>
+      {navDay && <DigestDayNav date={navDay} timezone={[...new Set(shown.map(frame => frame.timezone))].join(', ')} canGoForward={latest !== null && navDay < latest}
+        onSelect={value => { const next = new URLSearchParams(params); next.set('date', value); setParams(next) }} />}
+    </>}
+    {spacesLoading && !spaces.length && <Skeleton className="h-24 w-full" />}
+    {spaces.map(space => <SpaceScope key={space.id} spaceId={space.id}>
+      <section className="space-y-4 border-t border-border pt-4" aria-label={spaceLabel(space.id) ?? space.name} data-space-group={space.id}>
+        <h2 className="break-words text-base font-semibold">{spaceLabel(space.id)}</h2>
+        <ScopedLibraryDigestsPage briefingDay={briefingDay} group={{ refreshKey, onFrame }} />
+      </section>
+    </SpaceScope>)}
+  </section>
+}
+
+function BriefingDayHeader({ day }: { day: string }) {
+  const { t } = useAppTranslation()
+  return <div className="flex flex-wrap items-start justify-between gap-3">
+    <div>
+      <h2 className="text-lg font-semibold">{t('reading.briefingDateTitle', { date: day })}</h2>
+      <p className="text-sm text-muted-foreground">{t('reading.briefingDateHint')}</p>
+    </div>
+    <Button variant="outline" size="sm" asChild><Link to="/library/digests">{t('reading.allBriefingDates')}</Link></Button>
+  </div>
+}
+
+function ScopedLibraryDigestsPage({ briefingDay, group }: {
+  briefingDay: string | null
+  /** One Space among all: the day navigation and refresh above serve every Space. */
+  group?: { refreshKey: number; onFrame: (spaceId: string, frame: DigestFrame) => void }
+}) {
   const [params, setParams] = useSearchParams()
   const { activeSpaceId } = useSpace()
   const [briefings, setBriefings] = useState<SourcePostProcessingBriefingDaySummary[]>([])
@@ -402,7 +450,7 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
   const [loading, setLoading] = useState(false)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
-  const { t } = useAppTranslation()
+  const { t, locale } = useAppTranslation()
   // The shown day; null asks for the latest complete day of the digest's timezone.
   const day = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') ?? '') ? params.get('date') : null
   const setDay = (value: string) => { const next = new URLSearchParams(params); next.set('date', value); setParams(next) }
@@ -469,7 +517,7 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
         }, () => {}),
       ] : []),
       land(informationDigestsApi.profile(activeSpaceId), setProfile, () => {}),
-      land(projectsApi.list({ status: 'active', limit: 200 }), value => setProjects(value.items), () => setProjects([])),
+      land(projectsApi.list({ status: 'active', limit: 200 }, { spaceId: activeSpaceId }), value => setProjects(value.items), () => setProjects([])),
     ])
   }, [activeSpaceId, day])
 
@@ -479,7 +527,7 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
     const live = () => request === historyRequest.current && sessionEpoch() === epoch.current
     setHistoryLoading(true)
     try {
-      const result = await sourcesApi.briefings({ limit: BRIEF_PAGE_SIZE, offset: briefingOffset, ...(briefingDay ? { date: briefingDay } : {}) })
+      const result = await sourcesApi.briefings({ limit: BRIEF_PAGE_SIZE, offset: briefingOffset, ...(briefingDay ? { date: briefingDay } : {}) }, { spaceId: activeSpaceId })
       if (live()) {
         setBriefings(result.items)
         setBriefingTotal(result.total)
@@ -500,6 +548,19 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
   useEffect(() => { void loadHistory(); return () => { historyRequest.current++ } }, [briefingDay ?? day, loadHistory])
 
   const refresh = async () => { await Promise.all([load(true), loadHistory()]) }
+  const latestRefresh = useRef(refresh)
+  latestRefresh.current = refresh
+  const refreshKey = group?.refreshKey ?? 0
+  const refreshed = useRef(refreshKey)
+  useEffect(() => {
+    if (refreshed.current === refreshKey) return
+    refreshed.current = refreshKey
+    void latestRefresh.current()
+  }, [refreshKey])
+  const onFrame = group?.onFrame
+  useEffect(() => {
+    if (onFrame && activeSpaceId && frame) onFrame(activeSpaceId, { ...frame, latest: latestDay })
+  }, [onFrame, activeSpaceId, frame, latestDay])
 
   const firstLoad = historyLoading && briefings.length === 0
 
@@ -528,7 +589,7 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
       ) : (
         <div className="space-y-3">
           {briefings.map(item => (
-            <BriefingCard key={`${item.source_channel_id}:${item.date}`} item={item} />
+            <BriefingCard key={`${item.source_channel_id}:${item.date}`} item={item} allSpaces={Boolean(group)} />
           ))}
         </div>
       )}
@@ -537,21 +598,16 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
   </>)
 
   if (briefingDay) {
+    if (group) return <>{history}</>
     return <section className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold">{t('reading.briefingDateTitle', { date: briefingDay })}</h2>
-          <p className="text-sm text-muted-foreground">{t('reading.briefingDateHint')}</p>
-        </div>
-        <Button variant="outline" size="sm" asChild><Link to="/library/digests">{t('reading.allBriefingDates')}</Link></Button>
-      </div>
+      <BriefingDayHeader day={briefingDay} />
       {history}
     </section>
   }
 
   return (
     <section className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      {!group && <><div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <p className="text-xs text-muted-foreground">
             {t('reading.historyHint')}
@@ -563,11 +619,10 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
         </Button>
       </div>
 
-
-
-      <Link className="text-sm underline" to="/library/reading">{t('reading.mine')}</Link>
+      <Link className="text-sm underline" to="/library/reading">{t('reading.mine')}</Link></>}
       {dailyError != null && <DigestDayError date={navDay} error={dailyError} onRetry={refresh} />}
-      {navDay && frame && (
+      {group && daily && shownDay && frame && <p className="text-xs text-muted-foreground">{t('digest_reports.day_label', { date: formatDigestDate(shownDay, locale), timezone: frame.timezone })}</p>}
+      {!group && navDay && frame && (
         <DigestDayNav
           date={navDay}
           timezone={frame.timezone}
@@ -592,14 +647,14 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
         }} />
       )}
       {daily?.status === 'available' && <DigestProvenance digest={daily.digest} />}
-      {daily?.status === 'available' && <InformationDigestView key={daily.digest.id} reading digest={daily.digest} projects={projects} onFileToProject={async (itemId, sourceItemId, projectId) => {
+      {daily?.status === 'available' && <InformationDigestView key={daily.digest.id} reading allSpaces={Boolean(group)} digest={daily.digest} projects={projects} onFileToProject={async (itemId, sourceItemId, projectId) => {
         try {
           await projectsApi.addCorpusItem(projectId, {
             source_item_id: sourceItemId,
             role: 'candidate',
             triage_status: 'new',
             metadata_json: { origin: 'information_digest', digest_item_id: itemId },
-          })
+          }, undefined, { spaceId: activeSpaceId ?? undefined })
           toast.success('Added to Project Corpus')
         } catch (error) {
           toast.error(errMsg(error))

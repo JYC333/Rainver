@@ -1,3 +1,4 @@
+import { cancelComposedRun } from "../../runs/executionPolicyRuntime.js";
 import {randomUUID} from 'node:crypto';
 import {SourceGoalPlanSchema,type SourceGoalBindingSpec} from '@rainver/protocol';
 import type {ServerConfig} from '../../../config.js';
@@ -88,6 +89,6 @@ export async function markSupersededCollectionsIn(db:Queryable,identity:SpaceUse
  * repair, native collection) whose cancellation intent is already committed. */
 export async function stopCancellingGoalRuns(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,goalId:string,reason:string){
  const runs=await db.query<{id:string}>(`SELECT r.id FROM runs r WHERE r.space_id=$1 AND r.status='cancelling' AND (r.contract_snapshot_json->'workflow_input_json'->'source_goal'->>'goal_id'=$2 OR EXISTS(SELECT 1 FROM source_goal_runs s WHERE s.space_id=r.space_id AND s.goal_id=$2 AND s.result_json->>'native_run_id'=r.id)) ORDER BY r.id`,[identity.spaceId,goalId]);
- if(!runs.rows.length)return;const {buildRunOrchestration}=await import('../../runs/orchestrationFactory.js');const {orchestration}=buildRunOrchestration(config);
- for(const run of runs.rows)await orchestration.cancelRun({run_id:run.id,space_id:identity.spaceId,requested_by_user_id:identity.userId,reason});
+ if(!runs.rows.length)return;
+ for(const run of runs.rows)await cancelComposedRun(config, {run_id:run.id,space_id:identity.spaceId,requested_by_user_id:identity.userId,reason});
 }

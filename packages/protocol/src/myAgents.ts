@@ -77,6 +77,8 @@ export type MyAgent = z.infer<typeof MyAgentSchema>;
 export const MyAgentsQuerySchema = z.object({
   manage: z.enum(["all", "manageable"]).default("all"),
   source: z.enum(["all", "mine", "shared", "room_only", "plugin"]).default("all"),
+  /** Only this Space's Agents; a Space the person is not in has none. */
+  space: IdSchema.optional(),
 });
 export type MyAgentsQuery = z.infer<typeof MyAgentsQuerySchema>;
 

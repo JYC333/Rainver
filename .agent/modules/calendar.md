@@ -152,7 +152,7 @@ with the `next_cursor` that page returned. Without `cursor`, the browser's
 combine `cursor` with a non-zero `offset`. Oversized results are withheld
 under the usual size rule. The card re-reads the range as the owner sees it
 now, beside the receipt's counts. Coverage is in
-`server/test/personReadsDb.test.ts` ("the person's calendar for the personal
+`server/test/personReadsDb.suite.ts` ("the person's calendar for the personal
 Assistant").
 
 ## Implementation
@@ -184,8 +184,14 @@ application events stay on the plugin agenda.
 Writers see a dismissible tip explaining that an Agent in the current Space can
 add events directly. Dismissal is remembered per user in the current browser.
 
+`/calendar` shows the person's Personal and Household calendars together. A Team
+Space has none and is not offered. Each calendar is read, paged and written on its
+own; entries name their Space, one that cannot be read is named while the others
+stay, and a new event asks which calendar it goes to.
+
 The built-in Calendar module opens at `/spaces/:spaceId/calendar` from the
-desktop rail and the mobile More menu for Personal and Household Spaces.
+desktop rail and mobile More in the person’s own Personal Space or a Household
+Space. The mobile shortcut editor can pin Calendar in a supported Space.
 Calendar uses a valid `view` query parameter as its initial view. Otherwise,
 it starts in TimeGrid day at viewport widths up to 639 CSS pixels and in
 TimeGrid week at wider widths. The week scrolls horizontally at narrow widths.

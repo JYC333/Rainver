@@ -1,4 +1,4 @@
-import type { AgentInitialRuntime, AgentSystemResources, ProjectAttentionItem } from '@rainver/protocol'
+import type { AgentInitialRuntime, AgentSystemResources, ItemDeletion, ProjectAttentionItem } from '@rainver/protocol'
 import type { ProjectAccess, CodePatchDecisionReceipt, SourceBackfillStrategy, OperationInput } from "@rainver/protocol"
 export type { CodePatchDecisionReceipt, SourceBackfillStrategy }
 // API response shapes shared with the server HTTP contracts.
@@ -817,7 +817,6 @@ export interface SourceItem {
   last_seen_at: string
   content_hash: string | null
   excerpt: string | null
-  library_status: 'new' | 'triaged' | 'selected' | 'ignored' | 'archived'
   read_status: 'unread' | 'skimmed' | 'read' | 'discussed'
   first_opened_at?: string | null
   last_opened_at?: string | null
@@ -832,6 +831,8 @@ export interface SourceItem {
   search_index_ref: string | null
   embedding_index_ref: string | null
   metadata_json: Record<string, unknown> | null
+  /** In a list: how the person may delete what they added themselves. */
+  deletion?: ItemDeletion | null
   created_at: string
   updated_at: string
 }
@@ -1499,6 +1500,8 @@ export interface NoteCollectionCreateBody {
   name: string
   parent_id?: string | null
   sort_order?: number | null
+  /** Turns this Note into the folder, with the Note as its home. */
+  home_note_id?: string
 }
 
 export interface NoteCollectionUpdateBody {
@@ -1562,11 +1565,14 @@ export interface NotePlacement {
 }
 
 export interface Note extends NoteSummary {
+  type_display_mode?: "document" | "outline" | null
+  display_mode?: "document" | "outline" | null
   current_user_can_classify?: boolean
   current_user_can_edit?: boolean
   content_json: Record<string, unknown> | null
   content_schema_version: number
-  plain_text: string | null
+  /** Left out of an editor read whose `content_json` holds the body. */
+  plain_text?: string | null
   created_from_activity_id: string | null
   created_by_user_id: string | null
   archived_at: string | null
@@ -1574,6 +1580,8 @@ export interface Note extends NoteSummary {
 }
 
 export interface NoteCreateBody {
+  note_type_id?: string
+  template_id?: string
   title: string
   excerpt?: string | null
   plain_text?: string | null
@@ -1584,9 +1592,12 @@ export interface NoteCreateBody {
   primary_project_id?: string | null
   created_from_activity_id?: string | null
   collection_id?: string | null
+  /** Makes it the home of the folder or Project it is created in. */
+  folder_home?: true
 }
 
 export interface NoteUpdateBody {
+  display_mode?: "document" | "outline" | null
   title?: string
   excerpt?: string | null
   plain_text?: string | null
@@ -1665,7 +1676,7 @@ export interface NotesTreeReorderResult {
   updated: number
 }
 
-export type NoteRevisionSource = 'user_edit' | 'ai_monitoring' | 'ai_adhoc' | 'seed' | 'rollback'
+export type NoteRevisionSource = 'user_edit' | 'ai_monitoring' | 'ai_adhoc' | 'ai_work_docs' | 'seed' | 'rollback'
 
 export interface NoteRevision {
   id: string
@@ -2319,6 +2330,12 @@ export interface Artifact {
   storage_path: string | null
   metadata_json?: Record<string, unknown> | null
   has_inline_content: boolean
+  /** A stored file can be opened or, when exportable, downloaded. */
+  has_file: boolean
+  /** The version of the stored file, in the detail of one that can be opened: what annotations and the reading place in it belong to. */
+  file_version_id?: string | null
+  /** The stored file has a picture of its first page. */
+  has_cover?: boolean
   visibility?: ObjectVisibility
   owner_user_id?: string | null
   content?: string | null
@@ -2378,6 +2395,8 @@ export interface Proposal {
   chosen_on_card?: true
   /** An Information follow card's details (owner-only `information_follow`). */
   information_follow?: import("@rainver/protocol").InformationFollowCard
+  /** The file a share card would share, for its owner alone (owner-only `file_share`). */
+  file_share?: import("@rainver/protocol").FileShareCard
   skipped_changes?: Array<Record<string, unknown>>
   skipped_count?: number
 }
@@ -3255,6 +3274,10 @@ export interface ProjectOverview {
     source_id?: string
     reason?: string
     action_descriptors?: Array<{ label: string; href: string }>
+    due_at?: string | null
+    /** Of a Task alone: whether its due is only a date, and how many of its Runs are not over. */
+    due_date_only?: boolean
+    active_run_count?: number
     /** Why this needs a person — see ADR 0017 §4. */
     attention_class: 'gate' | 'remainder' | 'next_step' | 'uncertain'
   }>
@@ -4088,7 +4111,6 @@ export interface SourcePostProcessingItemDecision {
     source_uri: string | null
     source_domain: string | null
     author: string | null
-    library_status: 'new' | 'triaged' | 'selected' | 'ignored' | 'archived'
     read_status: 'unread' | 'skimmed' | 'read' | 'discussed'
     content_state: string | null
   }
@@ -4384,6 +4406,8 @@ export interface ReaderComment {
   thread_id: string
   body: string
   status: 'active' | 'archived'
+  /** `agent`: a model wrote it, on the author's request. */
+  origin: 'person' | 'agent'
   created_by_user_id: string
   created_at: string
   updated_at: string
@@ -4616,6 +4640,10 @@ export type {
   ResponsibleActor,
   ProjectBoardCard,
   ProjectBoardColumn,
+  ProjectMovingTasksResponse,
+  ProjectTaskGlance,
+  ProjectTasksAheadQuery,
+  ProjectTasksAheadResponse,
   ProjectWorkUpdate,
   ProjectWorkUpdatesResponse,
   ProjectMainlineRoomResponse,

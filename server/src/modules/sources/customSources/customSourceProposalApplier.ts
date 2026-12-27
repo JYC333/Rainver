@@ -15,6 +15,8 @@ import {
 } from "../sourceConnectionScheduler.js";
 import { resolveRequestedSourceSchedule } from "../sourceScheduleInput.js";
 import { assertDeclarativeHandlerVersion } from "./customSourceCreateFlowService.js";
+import { nonBlankString } from "../../routeUtils/values.js";
+import { handlerPolicyEnvelope } from "./customSourceHandlerRepository.js";
 
 const CUSTOM_SOURCE_PROPOSAL_TYPES = [
   "custom_source_policy_delta",
@@ -165,7 +167,7 @@ async function validatePolicyDeltaPayload(
   version: HandlerVersionRow,
   payload: Record<string, unknown>,
 ): Promise<void> {
-  validateExpectedActivePointer(connection, nullableString(payload.current_handler_version_id));
+  validateExpectedActivePointer(connection, nonBlankString(payload.current_handler_version_id));
   await validateCurrentEnvelope(context, connection, payload.current_policy_envelope_json);
   validateProposedEnvelope(version, payload.proposed_policy_envelope_json);
 }
@@ -176,10 +178,10 @@ async function validateCredentialedSourcePayload(
   version: HandlerVersionRow,
   payload: Record<string, unknown>,
 ): Promise<void> {
-  validateExpectedActivePointer(connection, nullableString(payload.current_handler_version_id));
+  validateExpectedActivePointer(connection, nonBlankString(payload.current_handler_version_id));
   await validateCurrentEnvelope(context, connection, payload.current_policy_envelope_json);
   validateProposedEnvelope(version, payload.proposed_policy_envelope_json);
-  const envelope = envelopeOf(version);
+  const envelope = handlerPolicyEnvelope(version);
   if (!envelope.credential_ref) {
     throw new CustomSourceProposalApplyError(422, "Credentialed Custom Source proposal has no credential_ref");
   }
@@ -206,7 +208,7 @@ async function validateRepairActivationPayload(
   if (!activeEnvelope) {
     throw new CustomSourceProposalApplyError(409, "Repair activation requires an active baseline version");
   }
-  if (!jsonDeepEqual(activeEnvelope, envelopeOf(version))) {
+  if (!jsonDeepEqual(activeEnvelope, handlerPolicyEnvelope(version))) {
     throw new CustomSourceProposalApplyError(409, "Repair activation envelope changed from active baseline");
   }
 }
@@ -238,7 +240,7 @@ async function validateCurrentEnvelope(
 }
 
 function validateProposedEnvelope(version: HandlerVersionRow, expectedEnvelope: unknown): void {
-  if (!jsonDeepEqual(envelopeOf(version), expectedEnvelope)) {
+  if (!jsonDeepEqual(handlerPolicyEnvelope(version), expectedEnvelope)) {
     throw new CustomSourceProposalApplyError(
       409,
       "Handler version policy envelope changed after this proposal was created",
@@ -263,7 +265,7 @@ async function activeEnvelopeFor(
   if (!row) {
     throw new CustomSourceProposalApplyError(409, "Active handler version not found");
   }
-  return envelopeOf(row);
+  return handlerPolicyEnvelope(row);
 }
 
 async function activateHandlerVersion(
@@ -314,22 +316,14 @@ async function activateHandlerVersion(
       `UPDATE source_channels SET status='active', schedule_rule_json=$3::jsonb, updated_at=$4 WHERE id=$1 AND space_id=$2`,
       [connection.channel_id, context.proposal.space_id, JSON.stringify(schedule.scheduleRule ?? null), now],
     );
-    await syncChannelCollectionSchedule(context.db, connection.channel_id, { nextRunAt: schedule.nextRunAt, resume: true });
+    await syncChannelCollectionSchedule(context.db, connection.channel_id, { nextRunAt: schedule.nextRunAt });
   }
   return updated.rows[0]!;
-}
-
-function envelopeOf(version: HandlerVersionRow): CustomSourcePolicyEnvelope {
-  return version.policy_envelope_json as CustomSourcePolicyEnvelope;
 }
 
 function requiredString(value: unknown, field: string): string {
   if (typeof value === "string" && value.trim()) return value;
   throw new CustomSourceProposalApplyError(422, `Proposal payload missing ${field}`);
-}
-
-function nullableString(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }
 
 function jsonDeepEqual(left: unknown, right: unknown): boolean {

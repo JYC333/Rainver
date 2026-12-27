@@ -10,6 +10,7 @@ import {
   type SpaceUserIdentity,
   withQueryableTransaction,
 } from "../../routeUtils/common.js";
+import { objectValue } from "../../routeUtils/values.js";
 
 interface ContextVersionRow {
   id: string;
@@ -114,14 +115,8 @@ function mapContextVersion(row: ContextVersionRow, parseContext: (value: unknown
     project_id: row.project_id,
     version: Number(row.version),
     context: parseContext(row.context_json),
-    assessment: recordValue(row.assessment_json),
-    provenance: recordValue(row.provenance_json),
+    assessment: objectValue(row.assessment_json),
+    provenance: objectValue(row.provenance_json),
     created_at: row.created_at,
   };
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }

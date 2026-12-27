@@ -48,6 +48,13 @@
       "version": "7",
       "when": 1797101196900,
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797818335674,
+      "tag": "0007_application_fact_mailbox",
+      "breakpoints": true
     }
   ],
   "version": "7",

@@ -7,6 +7,7 @@ export const runtimeFailureUiEn = {
     target_missing: 'The installation used by this request is no longer reported. Check the installed copies below; no replacement was selected.',
     cause: {
       auth: 'This runtime needs authentication', quota: 'The subscription usage limit was reached',
+      account_verification: 'The vendor asks to verify this account first',
       auth_provider: 'The model provider rejected authentication',
       rate_limit: 'The runtime is temporarily rate limited', transient: 'The runtime reported a temporary service failure',
       configuration: 'The runtime could not accept this configuration', unknown: 'The runtime could not complete this request',
@@ -15,6 +16,7 @@ export const runtimeFailureUiEn = {
     },
     advice: {
       auth: 'Open the execution Host and sign in to the exact runtime copy. Then return here and retry this request. Host owners or instance administrators manage login.',
+      account_verification: 'The login itself is fine, and signing in again does not help. The account’s owner opens “Verify with Google” in the conversation’s Usage panel, finishes there with this account, refreshes the account and then retries.',
       auth_provider: 'Check the credentials for this request’s model provider in provider settings before retrying.',
       quota: 'Wait for quota to recover. When a recovery choice is shown, use it to enable or pause automatic continuation.',
       rate_limit: 'Wait briefly before retrying. Retrying immediately may meet the same limit.',
@@ -30,6 +32,9 @@ export const runtimeFailureUiEn = {
       unavailable: 'This Host is not available to your account. Ask its owner or an instance administrator.',
       offline: '{{host}} is not online. Reconnect it before retrying.',
       copy_missing: 'The exact runtime installation is no longer reported. Review the Host’s installed copies.',
+      account_disabled: '{{host}} reports this CLI account as disabled. Enable it, or choose another account for the Agent.',
+      account_mismatch: '{{host}} reports this CLI account as signed in to a different vendor account. Sign in with the original account.',
+      account_unconfirmed: '{{host}} cannot confirm which vendor account this CLI account is signed in as. Sign in to it again.',
       reported_signed_in: '{{host}} reports this copy as signed in.',
       reported_signed_out: '{{host}} reports this copy as signed out.',
       unconfirmed: '{{host}} has not confirmed this copy’s login state.',

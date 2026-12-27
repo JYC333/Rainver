@@ -2,7 +2,7 @@ import { PROJECT_EXECUTION_SCHEMAS, type OperationActor, type RegisteredSystemAc
 import type { Queryable } from '../routeUtils/common.js';
 import type { OperationRegistration } from '../systemActions/operations/types.js';
 import { OperationBusinessError, OperationError, hidden } from '../systemActions/operations/errors.js';
-import { assertProjectWriter, assertProjectWriterForMutation, lockActiveProjectForMutation, ProjectArchivedMutationError } from '../projects/access.js';
+import { assertProjectWriter, assertProjectWriterForMutation } from '../projects/access.js';
 import { contentReadSql } from '../access/contentAccessSql.js';
 import { threadReadableSql } from '../inquiry/threadAccess.js';
 import { canReadAgent } from '../agents/agentAccess.js';
@@ -10,6 +10,7 @@ import { ExperimentDefinitionService } from './definitionService.js';
 import { ExperimentRunService } from './runService.js';
 import { ExperimentInterpretationService } from './interpretationService.js';
 import { ExperimentMutationError } from './operationErrors.js';
+import { lockActiveProjectForOperation } from '../projects/operationPlacement.js';
 
 type Input = {
   project_id: string; definition_id?: string; version_id?: string; experiment_run_id?: string;
@@ -40,8 +41,7 @@ export function experimentRegistrations(definitions: ReadonlyMap<string, Registe
     async authorize(db, raw, actor, scope) {
       const input = raw as Input, identity = person(actor);
       await assertProjectWriter(db, actor.space_id, input.project_id, identity.userId, { allowArchived: true });
-      try { await lockActiveProjectForMutation(db, actor.space_id, input.project_id); }
-      catch (error) { if (error instanceof ProjectArchivedMutationError) throw new OperationError('operation_conflict', 409, false, 'experiments'); throw error; }
+      await lockActiveProjectForOperation(db, actor.space_id, input.project_id, 'experiments');
       await assertProjectWriterForMutation(db, actor.space_id, input.project_id, identity.userId);
       const targetDefinition = (scope.targets as { definition_id: string | null }).definition_id;
       if (targetDefinition !== await definitionId(db, input, actor)) throw new OperationError('operation_conflict', 409);

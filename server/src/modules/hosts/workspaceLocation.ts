@@ -1,6 +1,6 @@
 import type {ExecutionWorkspaceRef} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
-import {workspaceReference,type ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.js';
+import {workspaceReference,type ExecutionWorkspaceRow} from '../projectFolders/workspaceContract.js';
 import {loadTaskLocation,locationWorkspace,taskLocationUsable} from './taskBranchRequests.js';
 
 /** Same validated Location translation as legacy Task frames, with a generic owner. */

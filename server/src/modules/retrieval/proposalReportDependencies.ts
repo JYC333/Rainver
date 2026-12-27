@@ -1,3 +1,5 @@
+import { optionalObject, optionalString } from "../routeUtils/values.js";
+
 /** Report packet Proposals and the payload key naming the report Artifact
  * their title, summary (`proposed_content`) and findings were generated from. */
 const REPORT_PACKET_ARTIFACT_KEY:Readonly<Record<string,string>>={
@@ -24,15 +26,12 @@ const CHILD_REPORT_ARTIFACT_KEYS=['report_artifact_id','source_report_artifact_i
  * no report (an older or damaged record) cannot be checked and fails closed. */
 const NESTED_PACKET_CONTEXT_KEYS=['claim_candidate_packet','relation_discovery_packet'] as const;
 
-const record=(v:unknown)=>v&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:null;
-const id=(v:unknown)=>typeof v==='string'&&v.trim()?v.trim():null;
-
 /** Report Artifact ids one payload level names: the child report keys and
  * any `derived_review` Artifact provenance entry. */
 function levelReportIds(level:Record<string,unknown>,ids:Set<string>):void{
- for(const key of CHILD_REPORT_ARTIFACT_KEYS){const v=id(level[key]);if(v)ids.add(v);}
+ for(const key of CHILD_REPORT_ARTIFACT_KEYS){const v=optionalString(level[key]);if(v)ids.add(v);}
  for(const entry of Array.isArray(level.provenance_entries)?level.provenance_entries:[]){
-  const e=record(entry);if(e?.source_type==='artifact'&&e.source_trust==='derived_review'){const v=id(e.source_id);if(v)ids.add(v);}
+  const e=optionalObject(entry);if(e?.source_type==='artifact'&&e.source_trust==='derived_review'){const v=optionalString(e.source_id);if(v)ids.add(v);}
  }
 }
 
@@ -44,20 +43,20 @@ function levelReportIds(level:Record<string,unknown>,ids:Set<string>):void{
  * Artifact provenance entry. `null` when the Proposal is not report-derived
  * (every other Proposal keeps its own gates only). */
 export function proposalReportDependencies(proposalType:string,payloadJson:unknown):{artifactIds:string[];malformed:boolean}|null{
- const payload=record(payloadJson)??{};
+ const payload=optionalObject(payloadJson)??{};
  const ids=new Set<string>();let malformed=false;
  const packetKey=REPORT_PACKET_ARTIFACT_KEY[proposalType];
- if(packetKey){const v=id(payload[packetKey]);if(v)ids.add(v);else malformed=true;}
+ if(packetKey){const v=optionalString(payload[packetKey]);if(v)ids.add(v);else malformed=true;}
  levelReportIds(payload,ids);
- const metadata=record(payload.metadata);
+ const metadata=optionalObject(payload.metadata);
  let nested=false;
  for(const key of NESTED_PACKET_CONTEXT_KEYS){
   if(!metadata||metadata[key]===undefined||metadata[key]===null)continue;
   nested=true;
-  const context=record(metadata[key]);
+  const context=optionalObject(metadata[key]);
   const named=new Set<string>();
   if(context)levelReportIds(context,named);
-  if(key==='claim_candidate_packet'&&Array.isArray(metadata.source_artifact_ids))for(const v of metadata.source_artifact_ids){const s=id(v);if(s)named.add(s);}
+  if(key==='claim_candidate_packet'&&Array.isArray(metadata.source_artifact_ids))for(const v of metadata.source_artifact_ids){const s=optionalString(v);if(s)named.add(s);}
   if(!named.size)malformed=true;
   for(const v of named)ids.add(v);
  }

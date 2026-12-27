@@ -1,4 +1,5 @@
-import {briefingRunContext} from './settlement.js';
+import { cancelComposedRun } from "../../runs/executionPolicyRuntime.js";
+import { briefingRunContext } from '../../runs/briefingRunContract.js';
 import {preparedRunTerminalOwner} from '../../systemActions/operations/proposalTransitions.js';
 import {admitAutomationEffect} from '../../automations/effectAuthority.js';
 import {
@@ -163,8 +164,7 @@ export class InformationBriefingService {
     if (row.run_id !== runId || row.attempt !== attempt || row.status !== 'queued') return;
     const run = await new PgRunRepository(this.db).getRun(row.space_id, runId);
     if (run?.status !== 'cancelling') return;
-    const { buildRunOrchestration } = await import("../../runs/orchestrationFactory.js");
-    await buildRunOrchestration(this.config).orchestration.cancelRun({run_id:runId,space_id:row.space_id,requested_by_user_id:userId,reason:'Briefing cancelled'});
+    await cancelComposedRun(this.config, {run_id:runId,space_id:row.space_id,requested_by_user_id:userId,reason:'Briefing cancelled'});
   }
 
   async cancel(adapter: BriefingScopeAdapter, userId: string, briefingId: string): Promise<Briefing> {

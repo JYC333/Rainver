@@ -1,10 +1,13 @@
+import { phoneCompact } from '../../components/ui/phoneCompact'
 import { useNoteDock } from '../../components/editor/NoteDock'
 import { PanelRight, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
+import { useProjectQuickAction } from '../projects/quickAction'
 import { useSpaceNavigate as useNavigate } from '../../core/spaceNav'
 import { stripSpacePrefix } from '../../core/navigation'
 import { subscribeNoteChanged } from '../../core/noteEvents'
+import { useNoteOpen } from '../../core/ShellFrame'
 import { FolderPlus, Plus, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiRequestError, notesApi, notesCollectionsApi, notesTreeApi } from '../../api/client'
@@ -25,7 +28,9 @@ import {
 } from '../../components/ui/dialog'
 import { NotesListPane } from './NotesListPane'
 import NoteEditor from './NoteEditor'
+import { CompactFolders, EMPTY_PROJECT_DOCS, EmptyProjectDocuments, ProjectDocumentsOverview, useDocumentNames, type FolderSelection } from './notes-tree/ProjectDocuments'
 import NotesTree from './notes-tree/NotesTree'
+import { NotesTreePane } from './NotesTreePane'
 import {
   applyCollectionMoves,
   applyNoteMoves,
@@ -91,7 +96,9 @@ export default function NotesPage({ scope }: NotesPageProps) {
 
   const [collections, setCollections] = useState<NoteCollection[]>([])
   const [collectionsLoading, setCollectionsLoading] = useState(true)
-  const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null)
+  const [selection, setSelection] = useState<FolderSelection | null>(null)
+  const emptyProjectDocs = selection === EMPTY_PROJECT_DOCS
+  const selectedCollectionId = emptyProjectDocs ? null : selection
 
   const [notes, setNotes] = useState<(NoteTreeEntry & { excerpt?: string | null })[]>([])
   // Every note in the space, nested under its folder in the tree.
@@ -199,7 +206,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
   // unscoped fetch would briefly pull in notes this surface must not show.
   const scopeReady = !hoistRootId || !collectionsLoading
   const selectedCollection = selectedCollectionId ? scopedCollectionById.get(selectedCollectionId) ?? null : null
-  const canCreateNote = Boolean(activeSpaceId) && selectedCollection?.system_role !== 'archive'
+  const canCreateNote = !emptyProjectDocs && Boolean(activeSpaceId) && selectedCollection?.system_role !== 'archive'
   const searchQuery = query.trim()
   const listScope = JSON.stringify([activeSpaceId, scope.tabsScopeKey, hoistRootId, selectedCollectionId, searchQuery])
   const [position, setPosition] = useState({ scope: listScope, offset: 0 })
@@ -338,15 +345,15 @@ export default function NotesPage({ scope }: NotesPageProps) {
   // The selection follows the scope: hoisting into a folder whose subtree does
   // not contain the selected folder lands on the hoist root itself.
   useEffect(() => {
-    if (!activeSpaceId || collectionsLoading) return
+    if (!activeSpaceId || collectionsLoading || emptyProjectDocs) return
     if (selectedCollectionId && scopedCollectionById.has(selectedCollectionId)) return
     if (hoistRootId && scopedCollectionById.has(hoistRootId)) {
-      setSelectedCollectionId(hoistRootId)
+      setSelection(hoistRootId)
       return
     }
     const inbox = scopedCollections.find(c => c.system_role === 'inbox')
-    setSelectedCollectionId(inbox?.id ?? scopedCollections[0]?.id ?? null)
-  }, [activeSpaceId, collectionsLoading, hoistRootId, scopedCollectionById, scopedCollections, selectedCollectionId])
+    setSelection(inbox?.id ?? scopedCollections[0]?.id ?? null)
+  }, [activeSpaceId, collectionsLoading, emptyProjectDocs, hoistRootId, scopedCollectionById, scopedCollections, selectedCollectionId])
 
   // A hoist root can disappear underneath the user — someone deletes or hides
   // the folder. Falling back to the whole surface is the only honest answer;
@@ -390,7 +397,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
   useEffect(() => {
     if (prevSpace.current !== activeSpaceId) {
       prevSpace.current = activeSpaceId
-      setSelectedCollectionId(null)
+      setSelection(null)
     }
   }, [activeSpaceId])
 
@@ -451,11 +458,11 @@ export default function NotesPage({ scope }: NotesPageProps) {
     ...notes.map(note => [note.id, note.title] as const),
     ...Object.entries(resolvedTitles),
   ]), [allNotes, notes, resolvedTitles])
-  const titleFor = useCallback((id: string) => noteTitleById.get(id) ?? 'Untitled note', [noteTitleById])
+  const titleFor = useCallback((id: string) => noteTitleById.get(id) ?? t('knowledge_ui.desk.untitled'), [noteTitleById, t])
 
   const syncSelectedCollection = useCallback((collectionId: string | null | undefined) => {
     if (!collectionId || !scopedCollectionById.has(collectionId)) return
-    setSelectedCollectionId(prev => (prev === collectionId ? prev : collectionId))
+    setSelection(prev => (prev === collectionId ? prev : collectionId))
   }, [scopedCollectionById])
 
   /** Enter or leave hoisting. Leaving the current note as well would be wrong —
@@ -463,7 +470,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
    * On a pinned surface, leaving lands back on the pinned root. */
   const hoist = useCallback((collectionId: string | null) => {
     setFocusRootId(collectionId)
-    setSelectedCollectionId(collectionId ?? pinnedRootId)
+    setSelection(collectionId ?? pinnedRootId)
   }, [pinnedRootId])
 
   // A note may be in several folders; selecting one of them is only a hint for
@@ -485,10 +492,11 @@ export default function NotesPage({ scope }: NotesPageProps) {
     navigate(`${scope.basePath}/${id}`)
   }, [closeMobileSearch, mobileSearch, navigate, scope.basePath, syncSelectedCollectionForNote])
 
-  const selectCollection = useCallback((id: string) => {
-    setSelectedCollectionId(id)
+  const selectCollection = useCallback((id: FolderSelection) => {
+    if (id === EMPTY_PROJECT_DOCS) closeMobileSearch()
+    setSelection(id)
     if (noteId) navigate(scope.basePath)
-  }, [navigate, noteId, scope.basePath])
+  }, [closeMobileSearch, navigate, noteId, scope.basePath])
 
   useEffect(() => {
     if (!noteId) return
@@ -512,7 +520,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
       uniqueNotes.set(note.id, {
         ...full,
         ...note,
-        title: note.title || full?.title || 'Untitled note',
+        title: note.title || full?.title || t('knowledge_ui.desk.untitled'),
       })
     })
     return [...uniqueNotes.values()]
@@ -645,14 +653,14 @@ export default function NotesPage({ scope }: NotesPageProps) {
       const content = emptyRichTextDocument()
       const targetCollection = selectedCollection
       const note = await notesApi.create({
-        title: 'Untitled note',
+        title: t('knowledge_ui.desk.untitled'),
         ...richTextSnapshotFromDocument(content),
         status: 'active',
         ...(targetCollection ? { collection_id: targetCollection.id } : {}),
       })
       onNoteResolved(note)
       void latestNoteLoads.current?.list()
-      toast.success('Note created')
+      toast.success(t('knowledge_ui.desk.created'))
       openNote(note.id)
     } catch (e) {
       toast.error(errMsg(e))
@@ -660,6 +668,15 @@ export default function NotesPage({ scope }: NotesPageProps) {
       setCreating(false)
     }
   }
+
+  // Sent here by the Project overview's "Write a note", once the folder it goes into is known.
+  const askedToCreate = useProjectQuickAction('note')
+  const askedOnce = useRef(false)
+  useEffect(() => {
+    if (!askedToCreate || askedOnce.current || !selectedCollection || !canCreateNote) return
+    askedOnce.current = true
+    void createNote()
+  }, [askedToCreate, selectedCollection, canCreateNote]) // eslint-disable-line react-hooks/exhaustive-deps
 
   function openCreateChild(collection: NoteCollection) {
     setCollectionDialog({ mode: 'create-child', collection })
@@ -797,7 +814,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
       reconcile: async () => { await loadCollections({ silent: true }) },
       afterSuccess: () => toast.success('Folder hidden'),
     })
-    if (selectedCollectionId === collection.id) setSelectedCollectionId(null)
+    if (selectedCollectionId === collection.id) setSelection(null)
   }
 
   function deleteCollection(collection: NoteCollection) {
@@ -808,7 +825,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
       reconcile: async () => { await loadCollections({ silent: true }) },
       afterSuccess: () => toast.success('Folder deleted'),
     })
-    if (selectedCollectionId === collection.id) setSelectedCollectionId(null)
+    if (selectedCollectionId === collection.id) setSelection(null)
   }
 
   function dropCollections(updates: CollectionMove[]) {
@@ -928,13 +945,12 @@ export default function NotesPage({ scope }: NotesPageProps) {
     })
   }
 
-  const aside = scope.renderAside?.({
-    noteTitleById,
-    onNotesChanged: () => { void Promise.all([loadNotes(), loadAllNotes()]) },
-  })
+  const onNotesChanged = () => { void Promise.all([loadCollections({ silent: true }), loadNotes(), loadAllNotes()]) }
+  const aside = scope.renderAside?.({ noteTitleById, onNotesChanged })
 
   const listPane = (
-    <div className="h-full overflow-y-auto">
+    <div data-launcher-clearance="" className="h-full overflow-y-auto">
+      {!searchQuery && <ProjectDocumentsOverview folder={selectedCollection} />}
       {!loading && listError !== null ? (
         <div role="alert" className="space-y-2 p-6 text-sm text-destructive">
           <p>{listError}</p>
@@ -971,7 +987,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
   const assistant = dock?.panel === 'assistant'
   const headerActions = (
     <div className="flex flex-wrap items-center gap-2">
-      <Button size="icon" variant="outline" className="md:hidden"
+      <Button size="icon" variant="outline" className="max-md:size-[44px] md:hidden"
         aria-label={t('knowledge_ui.notes_edit.search')} aria-expanded={mobileSearch}
         onClick={() => mobileSearch ? closeMobileSearch() : setMobileSearch(true)}>
         <Search className="size-4" />
@@ -986,32 +1002,27 @@ export default function NotesPage({ scope }: NotesPageProps) {
           className="h-8 w-44 pl-8"
         />
       </div>
-      {aside && <Button size="icon" variant="ghost" aria-label={t('knowledge_ui.desk.assistant')}
+      {aside && <Button size="icon" variant="ghost" className="max-md:size-[44px]" aria-label={t('knowledge_ui.desk.assistant')}
         title={t('knowledge_ui.desk.assistant')} aria-pressed={assistant}
         onClick={() => dock?.show(assistant ? null : 'assistant')}><PanelRight className="size-4" /></Button>}
-      <Button size="sm" variant="outline" onClick={openCreateRoot} disabled={!activeSpaceId}>
+      <Button size="sm" variant="outline" className={phoneCompact} onClick={openCreateRoot} disabled={!activeSpaceId}>
         <FolderPlus className="size-4 mr-1" /> {t('knowledge_ui.desk.folder')}
       </Button>
-      <Button size="sm" onClick={createNote} disabled={!canCreateNote || creating}>
+      <Button size="sm" className={phoneCompact} onClick={createNote} disabled={!canCreateNote || creating}>
         <Plus className="size-4 mr-1" /> {t(creating ? 'knowledge_ui.desk.creating' : 'knowledge_ui.desk.create')}
       </Button>
     </div>
   )
 
-  return (
+  useNoteOpen(Boolean(noteId))
+  const workspace = (
     <div data-notes-workspace="" data-writing={noteId ? "true" : undefined} className="flex flex-col h-full min-h-0">
       <div className="notes-heading px-3 pt-2 md:px-6 md:pt-4 shrink-0">
         {scope.renderHeader(headerActions)}
       </div>
 
       <div className="notes-columns relative flex-1 min-h-0 flex">
-        <aside
-          aria-label="Notes organization"
-          className={cn(
-            'w-64 shrink-0 flex-col border-r border-border bg-card/40 overflow-y-auto p-2',
-            noteId && searchQuery ? 'hidden' : 'hidden md:flex',
-          )}
-        >
+        <NotesTreePane hidden={Boolean(noteId && searchQuery)}>
           {collectionsLoading ? (
             <div className="p-2 space-y-2">
               <Skeleton className="h-7 w-full" />
@@ -1027,7 +1038,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
             <NotesTree
               collections={visibleCollections}
               notes={allNotes}
-              selectedCollectionId={selectedCollectionId}
+              selectedCollectionId={selection}
               activeNoteId={noteId}
               collapsedCollectionIds={collapsedCollections}
               onToggleCollection={toggleCollection}
@@ -1053,34 +1064,18 @@ export default function NotesPage({ scope }: NotesPageProps) {
               canExitHoist={hoistRootId !== pinnedRootId}
             />
           )}
-          <Button size="sm" variant="outline" className="mt-2 justify-start" onClick={openCreateRoot} disabled={!activeSpaceId}>
+          <Button size="sm" variant="outline" className="mt-2 shrink-0 justify-start" onClick={openCreateRoot} disabled={!activeSpaceId}>
             <FolderPlus className="size-4 mr-1" /> {t('knowledge_ui.desk.folder')}
           </Button>
-        </aside>
+        </NotesTreePane>
 
         <div className="flex-1 min-w-0 flex flex-col min-h-0">
-          <div className="note-folders md:hidden flex gap-1.5 overflow-x-auto border-b border-border px-3 py-2 shrink-0">
-            {scopedCollections.map(c => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => selectCollection(c.id)}
-                className={cn(
-                  'shrink-0 rounded-full px-3 py-1 text-[12px] border transition-colors',
-                  c.id === selectedCollectionId
-                    ? 'bg-primary/10 text-accent-foreground border-primary/30 font-medium'
-                    : 'text-muted-foreground border-border hover:text-foreground',
-                )}
-              >
-                {c.name}
-              </button>
-            ))}
-          </div>
+          <CompactFolders collections={scopedCollections} selectedId={selection} select={selectCollection} />
 
           {openIds.length > 0 && (
-            <div role="tablist" aria-label="Open notes" className="flex items-end gap-0 overflow-x-auto bg-muted px-2 pt-2 shrink-0">
+            <div role="tablist" aria-label={t('knowledge_ui.desk.open_notes')} className="flex items-end gap-0 overflow-x-auto bg-muted px-2 pt-2 shrink-0">
               {openIds.map(id => (
-                <DocumentTab key={id} label={titleFor(id)} active={id === noteId}
+                <NoteTab key={id} id={id} titleFor={titleFor} active={id === noteId}
                   onSelect={() => openNote(id)} onClose={() => closeTab(id)} />
               ))}
               <button
@@ -1089,7 +1084,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
                 disabled={!canCreateNote || creating}
                 aria-label={t('knowledge_ui.desk.create')}
                 title={t('knowledge_ui.desk.create')}
-                className="ml-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background hover:text-foreground disabled:opacity-40"
+                className="ml-1 inline-flex h-8 w-8 max-md:size-[44px] shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background hover:text-foreground disabled:opacity-40"
               >
                 <Plus className="size-4" />
               </button>
@@ -1128,6 +1123,8 @@ export default function NotesPage({ scope }: NotesPageProps) {
                   onRestricted={onRestricted}
                   onNoteResolved={onNoteResolved}
                 />
+              ) : emptyProjectDocs && !searchQuery ? (
+                <EmptyProjectDocuments onReady={syncSelectedCollection} />
               ) : (
                 listPane
               )}
@@ -1300,4 +1297,10 @@ export default function NotesPage({ scope }: NotesPageProps) {
       </Dialog>
     </div>
   )
+  return scope.wrapWorkspace?.(workspace, onNotesChanged) ?? workspace
+}
+
+/** An open note's tab, named as the tree and the list name it. */
+function NoteTab({ id, titleFor, ...tab }: { id: string; titleFor: (id: string) => string; active: boolean; onSelect: () => void; onClose: () => void }) {
+  return <DocumentTab label={useDocumentNames(titleFor)(id).label} {...tab} />
 }

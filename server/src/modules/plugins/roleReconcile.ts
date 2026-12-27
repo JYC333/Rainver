@@ -93,6 +93,7 @@ export async function assertPluginRuntimeRole(db: Queryable, id: string) {
   } = pluginRoleNames(id);
   const row = (await db.query<{
     safe: boolean;
-  }>(`SELECT NOT rolcanlogin AND NOT rolreplication AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls AND NOT rolinherit AS safe FROM pg_roles WHERE rolname=$1`, [runtime])).rows[0];
-  if (!row?.safe || (await db.query('SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname=$1', [runtime])).rows.length) throw new Error('Unsafe plugin runtime role');
+  }>(`SELECT NOT rolcanlogin AND NOT rolreplication AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls AND NOT rolinherit
+      AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=pg_roles.oid) AS safe FROM pg_roles WHERE rolname=$1`, [runtime])).rows[0];
+  if (!row?.safe) throw new Error('Unsafe plugin runtime role');
 }

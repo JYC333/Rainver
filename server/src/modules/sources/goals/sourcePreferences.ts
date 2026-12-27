@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {SourceGoalSourceAdjustSchema,SourceGoalSourcePreferenceSetSchema,type SourceGoalSourcePreference} from '@rainver/protocol';
-import {contentDecisionFromDb} from '../../access/contentAccessQuery.js';
+import {contentRowDecision} from '../../access/contentRowAccess.js';
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
 import {sourceGoalError} from './dispatchError.js';
 import type {GoalRow} from './access.js';
@@ -68,7 +68,7 @@ export const goalUsesSourceSql=(goal:string,connection:string)=>`EXISTS(SELECT 1
  * blocked); it names nothing about the Source and never lets an unknown id be probed.
  */
 async function requireChoosableSource(db:Queryable,identity:SpaceUserIdentity,g:GoalRow,connectionId:string,narrowing=false):Promise<ChoosableSource>{
- const readable=await contentDecisionFromDb(db,identity,'source_connection',connectionId,{includeOversight:false})!=='deny';
+ const readable=await contentRowDecision(db,identity,'source_connection',connectionId,{includeOversight:false})!=='deny';
  const row=readable?(await db.query<ChoosableSource>(`SELECT sc.id,sc.owner_user_id,sc.project_id,sc.credential_id,sc.status,${goalUsesSourceSql('$3','sc.id')} AS bound,false AS unavailable
   FROM source_connections sc WHERE sc.id=$1 AND sc.space_id=$2 AND sc.deleted_at IS NULL FOR SHARE`,[connectionId,g.space_id,g.id])).rows[0]:undefined;
  if(row)return row;
@@ -165,7 +165,7 @@ export async function assertPlanKeepsSourceChoices(db:Queryable,g:GoalRow,connec
  * Agent's read; clearing such a pin stays available as a narrowing change (`requireChoosableSource`).
  */
 export async function sourceStillChoosable(db:Queryable,g:Pick<GoalRow,'space_id'|'owner_user_id'|'project_id'>,connectionId:string){
- if(await contentDecisionFromDb(db,{spaceId:g.space_id,userId:g.owner_user_id},'source_connection',connectionId,{includeOversight:false})!=='full')return false;
+ if(await contentRowDecision(db,{spaceId:g.space_id,userId:g.owner_user_id},'source_connection',connectionId,{includeOversight:false})!=='full')return false;
  return !!(await db.query(`SELECT 1 FROM source_connections WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL AND status IN ('active','paused') AND owner_user_id=$3 AND project_id IS NOT DISTINCT FROM $4`,[connectionId,g.space_id,g.owner_user_id,g.project_id])).rows[0];
 }
 

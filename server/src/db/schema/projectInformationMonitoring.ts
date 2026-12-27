@@ -1,5 +1,5 @@
 import { pgTable, varchar, integer, jsonb, timestamp, unique, foreignKey, index, type PgTableExtraConfigValue } from 'drizzle-orm/pg-core';
-import { projects } from './projects.js';
+import { projects } from "./coreSchemaTables.js";
 import { sourceChannels } from './sourceChannels.js';
 import { users } from './auth.js';
 /**

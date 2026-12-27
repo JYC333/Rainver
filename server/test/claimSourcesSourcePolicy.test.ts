@@ -1,3 +1,5 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
+import { fakeDbPool } from "./support/fakePool.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { getDbPool } from "../src/db/pool.js";
@@ -8,7 +10,8 @@ import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { PgKnowledgeRepository } from "../src/modules/knowledge/repository.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 
-vi.mock("../src/db/pool.js", () => ({
+vi.mock("../src/db/pool.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/db/pool.js")>(),
   getDbPool: vi.fn(),
 }));
 
@@ -127,7 +130,7 @@ function snapshotRow(id: string, ownerUserId: string): Record<string, unknown> {
 
 describe("claim sources source policy gate (G2)", () => {
   it("drops evidence rows whose source connection denies the viewer", async () => {
-    const rows = await new PgKnowledgeRepository(new ClaimSourcesFakeDb()).claimSources(
+    const rows = await new PgKnowledgeRepository(composeDatabaseReadPort(new ClaimSourcesFakeDb())).claimSources(
       { spaceId: "space-1", userId: VIEWER },
       "claim-1",
     );
@@ -139,7 +142,7 @@ describe("claim sources source policy gate (G2)", () => {
 
   it("applies the same source gate through the claim sources HTTP route", async () => {
     __setAuthIdentityForTests({ spaceId: "space-1", userId: VIEWER });
-    vi.mocked(getDbPool).mockReturnValue(new ClaimSourcesFakeDb() as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(new ClaimSourcesFakeDb()));
     app = buildModuleServer(config(), [knowledgeModule]);
 
     const res = await app.inject({

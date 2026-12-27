@@ -20,7 +20,7 @@ import {
   recordObservedSessionConfigOptions,
   withCopyAuthChangeWatermarks,
 } from "../src/modules/sessions/observedSessionOptions.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { operationRuntime } from "../src/modules/systemActions/operations/runtime.js";
 import { sessionActor } from "../src/modules/systemActions/operations/actor.js";
 import { ConversationExecutionContextService } from "../src/modules/sessions/executionContextService.js";

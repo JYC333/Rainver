@@ -1901,14 +1901,26 @@ and joining the Project grants nothing.
   Its result omits personal options and masks mailbox labels. `project_gmail` separates the current
   `project_id`, delegated reading, shared application rules and automation offers. These indicators guide
   tool selection. The grant's scope, `can_use` and execution checks still apply. Only a matching current
-  `pending` request can be described as awaiting approval. A superseded request, stale mailbox connection
-  or obsolete recovery target is shown as expired. Listing does not modify proposals.
+  `pending` request can be described as awaiting approval. A stale mailbox connection, a Gmail request naming
+  an offer without its revision, or one whose offer is no longer that row at its recorded revision and generation
+  (edited, revoked, or expired when the expiry was not what was asked) is shown as expired; an approved expiry stays
+  pending before and after the sweep ends the offer. Listing does not modify proposals.
+  Asking again with the same key returns the waiting request only when it froze exactly the same request (resource,
+  generation, offer and its revision, Project, purpose, Task, operation and reasons); otherwise a fresh request is created,
+  keyed by a bounded hash of the original key and a number, so later retries match it exactly.
 - `project.resource_grant.save` / `.revoke`: the resource owner only. Another person naming the resource gets
   404. Narrowing an offer ends the grant-based tasks the new scope no longer covers (`applyGrantScopeToTasks`,
   `grant_scope_narrowed`); tasks approved one by one stay. Revoking ends every task under the offer at once.
+  A Gmail option lists `execution_choices` (the owner's Agents that can run application updates there now);
+  `execution_agent_id` names the one that processes the original mail, with the model it runs then. A new offer
+  naming none takes the first available; an edit naming none keeps its Agent and model, so editing other limits
+  never moves its rules (ADR 0040 §2). Outputs left unnamed mean the standard ones (`effectiveGrantOutputs`).
 - A mailbox owner requesting both Project reads and application updates can give the two independent
   permissions on [one explicit card](../modules/sources.md#shared-project-scope). No existing delegation
-  is promoted. A new offer card fails if another offer appeared before acceptance. A stale connection
+  is promoted. The mailbox owner can also explicitly select automatic application updates under
+  Connectors → Gmail → Manage Project access. Both paths use `offerGmailApplicationUpdates`.
+  Saving identical settings again reuses the live grant without changing its revision or limits.
+  A conflicting offer requires review in Shared resources. A new offer card fails if another offer appeared before acceptance. A stale connection
   generation or elapsed expiry never counts as an identical live offer when proposing renewal.
 - `project.resource_grant.propose` / `.propose_revoke`: the Agent drafts the owner's own card (an offer or a
   change, or stopping it) in their own turn in a conversation of the Project. Nothing changes until they accept it.
@@ -1934,16 +1946,12 @@ and joining the Project grants nothing.
 **Where an offer is used:**
 
 - Gmail application updates on an offered mailbox: `source.gmail.application_updates.project_create`
-  (`gmailApplicationUse.ts`, `gmailGrantedApplicationUpdates.ts`, independent new automations only — strictly rejects
-  `rebuilds_digest_id`), plus `schedule.update` recovery of an ended, unreplaced authorization-lost shared rule
-  (`recoverEndedSharedApplicationUpdate`, preserving `rebuilt_from_digest_id`, effects, read scope, Task link and
-  shared `notice_session_id` without widening; for new/recovered tasks, default Gmail `outputs: null` excludes
-  `item_progress` unless explicitly named, while re-saving an offer with `outputs: null` preserves existing live tasks;
-  stale-generation offers are never reused and safe non-owner requests outside or without a live current-generation
-  offer go privately via `project_resource_request` carrying internal frozen `rebuilds_digest_id`, deduplicated per
-  `resource_generation`). Ending a Gmail digest (`endGmailAgentReadGrants`, `endGmailDigestIn`, `endDigest`) ends its
-  active `project_resource_grant_uses` row (and `grantUsage` / `reapEndedGmailUses` release legacy ended-digest slots
-  without disturbing `active`/`paused` tasks or `board_task_id` history). The task runs privately on the owner's mailbox
+  (`gmailApplicationUse.ts`, `gmailGrantedApplicationUpdates.ts`): independent Project rules only (default Gmail
+  `outputs: null` excludes `item_progress` unless explicitly named; stale-generation offers are never reused; a request
+  outside the offer goes privately to the owner via `project_resource_request`, and its approval needs the offer's
+  recorded `grant_revision`). An ended personal rule stays its owner's: only the owner's own card sets it up again
+  (ADR 0040 §1); no offer turns it into a Project rule. Ending a rule ends its active `project_resource_grant_uses`
+  row in the same write, so `grantUsage` counts active uses only. The task runs privately on the owner's mailbox
   with the owner's Agent and model. Writers see only its structured results — see
   [Sources](../modules/sources.md#shared-project-scope).
 - Project topics on another member's offered Source: `source.goal.follow` (`sources/goals/grantedSources.ts`) —
@@ -2021,7 +2029,7 @@ Re-admission restores nothing.
   owner's `grant_id` answers as unknown, none named answers `not_granted`), and nobody else can accept the card,
   so nobody revokes in the owner's name. No Agent tool revokes directly.
 
-Tests: `server/test/projectSourceGrantsDb.test.ts`, the ADR 0039 cases in
+Tests: `server/test/projectSourceGrantsGroup.test.ts`, the ADR 0039 cases in
 `server/test/gmailApplicationUpdatesDb.test.ts`,
 `apps/web/src/modules/projects/__tests__/ProjectResourcesDialog.test.tsx` and the browser fixture
 `apps/web/src/__tests__/project-resources.browser.mjs` (both themes and locales, phone and desktop; screenshots
@@ -2054,11 +2062,14 @@ It carries the fields the Research Area's own `researchOperationDetail` and
 sentence — "848/873 materials classified" — rather than a second, quieter
 version of it, and reaches it without calling an Area's endpoint.
 The overview (`ProjectPulse`, labeled **Overview / 项目概览**) reads the moving
-Tasks, up to three latest Updates, the Board and the viewer's recent conversations
-(with `enrol: false`, so looking joins no Room). Each is the authorized read its own
-page makes, and each settles alone: a failed one leaves its section out, shows a
-notice with **Try again**, and never renders as "nothing here". Project events
-repeat these reads.
+Tasks, up to three latest Updates, the Tasks due in the next seven days with the
+viewer's own in progress (the board's `view=ahead`, not the Board;
+[Project work](PROJECT_WORK.md#7-read-models-and-the-surfaces-over-them)) and the
+viewer's recent conversations (with `enrol: false`, so looking joins no Room). An
+attention item about a Task brings its own due date and running Runs. Each read
+settles alone: a failed one leaves its section out, shows a
+notice with **Try again**, and never renders as "nothing here". Project events, and
+a change of the viewer's day or time zone, repeat these reads.
 The overview does not read the Space Calendar. A Calendar event records no
 Project, so listing one here would put a personal or family event into a Project
 on a guess; titles are never used to infer a link. Where the Space has a Calendar,
@@ -2349,7 +2360,9 @@ idempotency/provenance remain with their existing owners.
 Nonresearch generic cancellation changes the grouping record only: completed
 and cancelled conflict, failed can still cancel. For research targets, the
 same generic URL shares the Research stop/Thread/Run authorization closure and
-transaction-bound cancellation/reconciliation/Job writer; it returns 409 for
+transaction-bound cancellation/reconciliation/Job writer. Operation composition
+supplies that same Research stop command to the generic Project repository
+inside the existing transaction. The generic URL returns 409 for
 completed, failed or cancelled targets. Its dedicated cancel route
 (`/research/operations/{operationId}/cancel`) is policy-enforced as
 `research.acquisition.cancel` and also terminates the operation's in-flight

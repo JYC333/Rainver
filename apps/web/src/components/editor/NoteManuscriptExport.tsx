@@ -61,7 +61,7 @@ export function NoteManuscriptExport({ schema, openNotes = [] }: { schema: Schem
       const untitled = t('knowledge_ui.note_input.untitled')
       const title = collectionTitle?.trim() || notes[0].title.trim() || untitled
       const blob = manuscript(notes, schema, title, locale, { untitled, contents: t('reading.outline'),
-        reference: t('knowledge_ui.note_input.export_reference'), query: t('knowledge_ui.note_input.export_query') })
+        reference: t('knowledge_ui.note_input.export_reference'), query: t('knowledge_ui.note_input.export_query'), excerpt: t('knowledge_ui.reading_excerpt.exported') })
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url

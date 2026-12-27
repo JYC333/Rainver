@@ -1,4 +1,4 @@
-import { ConversationStatusIndicator } from '../../conversation/ConversationUnreadDot'
+import { ConversationStatus } from '../../conversation/ConversationStatus'
 import { useMemo, useState } from 'react'
 import { Check, Lock, Search } from 'lucide-react'
 import type { ProjectRoomSummary, RoomConversation as RoomConversationRecord } from '../../../types/api'
@@ -17,11 +17,11 @@ export type SidecarTab = 'conversations' | 'rooms'
  * viewer opened there, if they can still read it.
  */
 export function SidecarNavigator({
+  spaceId,
   projectName,
   currentRoomId,
   conversations,
   selectedConversationId,
-  unread,
   rooms,
   roomsFailure,
   tab,
@@ -29,11 +29,11 @@ export function SidecarNavigator({
   onSelectConversation,
   onSelectRoom,
 }: {
+  spaceId: string | null | undefined
   projectName: string | null
   currentRoomId: string | null
   conversations: RoomConversationRecord[]
   selectedConversationId: string
-  unread: ReadonlySet<string>
   rooms: ProjectRoomSummary[] | null
   roomsFailure: string | null
   tab: SidecarTab
@@ -99,7 +99,7 @@ export function SidecarNavigator({
                     )}
                   </span>
                   {item.id === selectedConversationId && <Check className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
-                  <ConversationStatusIndicator running={item.is_running} unread={unread.has(item.id)} />
+                  <ConversationStatus spaceId={spaceId} sessionId={item.id} />
                 </button>
               </li>
             ))}

@@ -1,3 +1,4 @@
+import {ConversationMergeSettings} from './ConversationMergeSettings'
 import { useState, useEffect, useCallback } from 'react'
 import { useParams } from 'react-router-dom'
 import { History, ArrowLeft, ShieldAlert, Folder } from 'lucide-react'
@@ -173,6 +174,7 @@ export default function ProjectFolderSettingsPage() {
             </div>
           </Card>
 
+          {projectWritable&&folder.kind==='code'&&folder.status==='active'&&<ConversationMergeSettings key={folderId} project={projectId} folder={folderId} locations={locations}/>}
           <Card>
             <CardTitle className="flex items-center gap-2">
               <History className="size-3.5" /> {t('management_ui.folder_settings.snapshot_settings')}

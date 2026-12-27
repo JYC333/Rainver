@@ -20,7 +20,7 @@ import { type GmailAgentMessage, type GmailAgentReadOutput } from "@rainver/prot
 import type { ServerConfig } from "../../../config.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import type { Pool } from "../../../db/pool.js";
-import { admit, pageTransport, record } from "./gmailMailReads.js";
+import { admit, pageTransport } from "./gmailMailReads.js";
 import { GmailReadError, type GmailReadSnapshot } from "./gmailReadAuthority.js";
 import { withGmailReadStage, type GmailReadStage } from "./gmailReadErrors.js";
 import { GmailCursorError, gmailCursorExpiry, gmailCursorLive, openGmailCursor, signGmailCursor } from "./gmailCursor.js";
@@ -29,6 +29,7 @@ import {
   createGmailAgentSendBudget, GMAIL_AGENT_EXCLUDED_LABELS, gmailAgentListUrl, gmailAgentMessageUrl, gmailAgentSourceRequestPolicy,
 } from "./gmailAgentReadContract.js";
 import { gmailId, headerValue, internalDateIso, normalizeMessageBody, type GmailApiMessage } from "./gmailMessageText.js";
+import { objectValue } from "../../routeUtils/values.js";
 
 export interface GmailAgentReadRequest {
   spaceId: string;
@@ -64,7 +65,7 @@ export async function readGmailForAgent(config: ServerConfig, pool: Pool, input:
   const scope = gmailPageScope(config, pool, input.signal);
   const resume = await openAgentResume(config, input.pageToken);
   let expiry = "";
-  const snapshot = await withGmailReadStage("admission", () => admit(scope, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, projectId: null, connectionId: input.connectionId, agentRead: true }, async (db, current) => {
+  const snapshot = await withGmailReadStage("admission", () => admit(scope, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, connectionId: input.connectionId }, async (db, current) => {
     if (resume) {
       if (resume.o !== input.ownerUserId || resume.s !== input.spaceId || resume.c !== input.connectionId ||
         resume.g !== current.generation || resume.p !== input.projectId || resume.query !== input.query || resume.max !== input.max) {
@@ -96,9 +97,9 @@ export async function readGmailForAgent(config: ServerConfig, pool: Pool, input:
         : { stage, cause: "response_too_large" as const };
       throw new GmailReadError(502, "gmail_upstream_error", undefined, diagnostic);
     }
-    const page = record(list.json);
+    const page = objectValue(list.json);
     const listed = (Array.isArray(page.messages) ? page.messages : [])
-      .map((m) => gmailId(record(m).id)).filter((id): id is string => id !== null);
+      .map((m) => gmailId(objectValue(m).id)).filter((id): id is string => id !== null);
     ids = [...new Set(listed)].slice(0, input.max);
     nextPageToken = typeof page.nextPageToken === "string" && /^[^\x00-\x20\x7f]+$/.test(page.nextPageToken) ? page.nextPageToken : null;
     if (nextPageToken === input.pageToken) {
@@ -120,7 +121,7 @@ export async function readGmailForAgent(config: ServerConfig, pool: Pool, input:
     const got = await withGmailReadStage("fetch_message", () => transport.get(gmailAgentMessageUrl(id)));
     // Too large or gone since listing: left out and reported, never shown partially.
     if (got.kind !== "ok") { truncated = true; continue; }
-    const full = record(got.json) as GmailApiMessage;
+    const full = objectValue(got.json) as GmailApiMessage;
     const labels = Array.isArray(full.labelIds) ? full.labelIds.filter((l): l is string => typeof l === "string") : [];
     if (labels.some((label) => GMAIL_AGENT_EXCLUDED_LABELS.has(label))) continue;
     const at = internalDateIso(full.internalDate);

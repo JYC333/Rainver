@@ -5,16 +5,18 @@ import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {createServer,type Server} from 'node:http';
-import {afterEach,beforeEach,expect,it} from 'vitest';
+import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {loadConfig,saveConfig} from '../src/config.js';
 import {branchAlignBarriers,executeGitBranchAlign,recoverBranchAlignments} from '../src/gitBranchAlign.js';
 import {resetQuarantineCacheForTest} from '../src/branchAlignState.js';
 import {writeJsonDurable} from '../src/durableFile.js';
 import {handleLaunch,type LaunchFrame} from '../src/execution.js';
 import {runHostCommand} from '../src/commandRun.js';
+import {prepareExecutionWorkspace} from '../src/executionWorkspace.js';
+import {cancelAllLeaseWaits,hasLeaseWaiters} from '../src/locationLease.js';
 import {registerWorkspace} from '../src/remoteWorkspaceOps.js';
-import {taskLeaseKey,withTaskHeld} from '../src/taskWorktree.js';
-import type {HostServerFrameOf} from '@rainver/protocol';
+import {checkLocationRepository,taskLeaseKey,withTaskHeld} from '../src/taskWorktree.js';
+import type {ExecutionWorkspaceRef,HostServerFrameOf} from '@rainver/protocol';
 
 let sandbox:string,root:string,other:string,config:string,server:Server;
 const LOCATION='folder-align',OTHER='folder-other';
@@ -97,6 +99,46 @@ it('gates by canonical repository: a Location registered through a symlink durin
  await busy.complete();
 });
 
+/**
+ * The two callers that wait for a repository. A revocation cancels their wait;
+ * these cases do only that, since a revoked process stays revoked for later tests.
+ */
+it.for<[string,(attached:ExecutionWorkspaceRef)=>Promise<unknown>,object]>([
+ // Already holds its attachment's repository while it waits for its own: leases are taken in order of path.
+ ['command',attached=>runHostCommand({request_id:'cmd-cancelled',command:['touch',join(sandbox,'ran')],timeout_seconds:30,workspace:{kind:'location',workspace_location_id:'folder-late'},workspace_access:[{workspace_location_id:OTHER,execution_workspace:attached,access_mode:'write'}]}),
+  {exit_code:1,stdout:'',stderr:'',timed_out:false,error:'workspace_repository_wait_cancelled'}],
+ ['registration',()=>registerWorkspace({path:root,project_id:'p',name:'Registered'}),
+  {ok:false,workspace_id:null,display_path:null,error:'workspace_repository_wait_cancelled'}],
+])('refuses a %s whose wait for its repository is cancelled, without touching the alignment that holds it',async([,start,refusal])=>{
+ const {old,tip}=await initRepo(root),attachment=await initRepo(other);
+ const attached={id:randomUUID(),generation:1},check=await checkLocationRepository(other);
+ if(check.kind!=='repository')throw new Error('fixture');
+ await prepareExecutionWorkspace(check.repo,OTHER,attached,'run-attached');
+ // The alignment is not told of this Location, so there is no gate at it: the wait is for the repository's own lease.
+ await register('folder-late',root);
+ const {workspaces}=(await loadConfig())!,requests:unknown[]=[];
+ server.on('request',({url})=>{requests.push(url);});
+ const request=alignFrame(LOCATION,{expected_source_commit:old,expected_target_commit:tip});
+ branchAlignBarriers.beforeTransaction=async()=>{
+  const waiting=start(attached);
+  await vi.waitFor(()=>expect(hasLeaseWaiters()).toBe(true),{timeout:10_000,interval:5});
+  cancelAllLeaseWaits();
+  expect(await waiting).toEqual(refusal);
+  // The alignment keeps its hold and its records. It has moved nothing yet, which an admission would take for
+  // an alignment that never happened: it would close the journal and lift the isolation.
+  expect(await withTaskHeld(taskLeaseKey('folder-late','task-maint'),async()=>'ran')).toBeNull();
+  expect(JSON.parse(await readFile(journalOf(LOCATION,request.operation_id),'utf8')).state).toBe('intent');
+  expect(await readdir(join(config,'branch-align-quarantine'))).toEqual([`${request.operation_id}.json`]);
+ };
+ expect(await executeGitBranchAlign(root,request)).toMatchObject({ok:true,outcome:'aligned'});
+ delete branchAlignBarriers.beforeTransaction;
+ expect(existsSync(join(sandbox,'ran'))).toBe(false);
+ expect(requests).toEqual([]);expect((await loadConfig())!.workspaces).toEqual(workspaces);
+ // Nothing of it is left in either repository: alignments that gate every Location of them can start.
+ expect(await executeGitBranchAlign(root,alignFrame(LOCATION,{expected_source_commit:tip,expected_target_commit:tip}),{workspaces})).toMatchObject({ok:true});
+ expect(await executeGitBranchAlign(other,alignFrame(OTHER,{expected_source_commit:attachment.old,expected_target_commit:attachment.tip}),{workspaces})).toMatchObject({ok:true});
+});
+
 /** HEAD names the aligned commit but the checkout still has the old files: the state a crash between ref move and checkout leaves. */
 async function inconsistentAlignment(){
  const {old,tip}=await initRepo(root);git(root,'checkout','-q','dev');
@@ -149,6 +191,8 @@ it('isolates a repository whose alignment answered recovery_required and release
  expect(await executeGitBranchAlign(root,raced)).toMatchObject({ok:false,error:'workspace_branch_align_recovery_required'});
  delete branchAlignBarriers.beforeWorktree;
  expect(await launch(LOCATION,'run-blocked')).toMatchObject({exit_code:1,error:expect.stringContaining('workspace_repository_recovery_required')});
+ // A registration changes no ref or checkout: it is not refused, and the isolation stays.
+ expect(await registerWorkspace({path:root,project_id:'p',name:'Registered'})).toMatchObject({ok:true,error:null});
  expect(await launch(OTHER,'run-other')).toMatchObject({exit_code:0});
  // The branch is at a commit the alignment never knew: still isolated after a restart.
  resetQuarantineCacheForTest();

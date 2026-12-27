@@ -233,13 +233,13 @@ describe("ontology registry", () => {
       .join("\n");
 
     for (const { table, column } of domainStatusSources()) {
-      const block = new RegExp(`pgTable\\("${table}",\\s*\\{([\\s\\S]*?)\\n\\}`).exec(schema);
+      const block = new RegExp(`^([ \\t]*)(?:export )?const \\w+ = pgTable\\("${table}",\\s*\\{([\\s\\S]*?)\\n\\1\\}`, "m").exec(schema);
       expect(block, `no pgTable declaration for ${table}`).not.toBeNull();
       // Drizzle spells a snake_case column either as an explicit name argument
       // or as a bare camelCase property when the two already agree.
       const camel = column.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-      const declared = block![1]!.includes(`"${column}"`)
-        || new RegExp(`\\b${camel}:\\s*\\w+\\(`).test(block![1]!);
+      const declared = block![2]!.includes(`"${column}"`)
+        || new RegExp(`\\b${camel}:\\s*\\w+\\(`).test(block![2]!);
       expect(declared, `${table} has no ${column} column`).toBe(true);
     }
   });

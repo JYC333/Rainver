@@ -1,3 +1,4 @@
+import { scheduleControlTurn } from "../monitoringStatus/monitoringAudience.js";
 /**
  * Operation-core registrations of Project resource grants (`project.resource_grant.*`, policy `project.resource_grant.manage`)
  * and of a Project writer's Gmail application updates on an offered mailbox
@@ -27,22 +28,46 @@ import { canReadProject, canWriteProject } from "../projects/access.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import { hidden, OperationRefusal } from "../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../systemActions/operations/types.js";
-import {
-  ProjectResourceRefusal, endGrant, grantById, grantDto, grantExpired, grantUsage, liveGrantOf, normalizeDraft, projectWriterIds, resourceReasonText,
-  resourceState, saveGrant, type GrantRow, type ResourceState,
-} from "./grants.js";
+import { endGrant, saveGrant } from "./grants.js";
+import { ProjectResourceRefusal, grantById, grantDto, sameLiveGrant, grantUsage, liveGrantOf, normalizeDraft, projectWriterIds, resourceReasonText, resourceState, type GrantRow, type ResourceState } from "./grantAuthority.js";
 import { GRANT_PROPOSAL, GRANT_REVOKE_PROPOSAL, asOperationRefusal, listResourceRequests } from "./requests.js";
 
 const DOMAIN = "projects";
 type Input = Record<string, unknown> & { project_id?: string };
 
-/** What a new offer runs its tasks with: Gmail — the owner's default Agent and model for application updates now. */
-export async function grantExecutionFor(db: Queryable, scope: { spaceId: string; ownerUserId: string; projectId: string; kind: ProjectResourceKind }, _state: ResourceState): Promise<Record<string, unknown> | null> {
+/**
+ * What an offer runs its tasks with: Gmail — the Agent the owner names (`agentId`, with the model it runs now), else on a
+ * new offer the owner's default Agent and model for application updates now. An edit naming none keeps what it has (null:
+ * unchanged), so editing an offer's other limits never moves its rules to another Agent or model.
+ */
+export async function grantExecutionFor(db: Queryable, scope: { spaceId: string; ownerUserId: string; projectId: string; kind: ProjectResourceKind },
+  _state: ResourceState, choice: { agentId?: string | null; editing?: boolean } = {}): Promise<Record<string, unknown> | null> {
   if (scope.kind !== "gmail_mailbox") return null;
+  if (choice.agentId) {
+    const chosen = (await gmailExecutionChoices(db, scope)).find((entry) => entry.agent_id === choice.agentId);
+    if (!chosen) throw new ProjectResourceRefusal(409, "gmail_digest_execution_unavailable", "That Agent cannot run application updates on your mailbox in your private conversation of this Project now. Choose another one.");
+    return chosen.execution as unknown as Record<string, unknown>;
+  }
+  if (choice.editing) return null;
   const { defaultGrantedExecution } = await import("../sources/gmail/gmailGrantedApplicationUpdates.js");
   const execution = await defaultGrantedExecution(db, scope);
   if (!execution) throw new ProjectResourceRefusal(409, "gmail_digest_execution_unavailable", "None of this Project's Agents can run application updates on your mailbox in your private conversation of the Project now. Add or enable one, then offer it again.");
   return execution as unknown as Record<string, unknown>;
+}
+
+/** The owner's Agents that can run application updates on their mailbox in this Project now, each with the model it would run. */
+async function gmailExecutionChoices(db: Queryable, scope: { spaceId: string; ownerUserId: string; projectId: string }) {
+  const { applicationExecutionConfigurations } = await import("../sources/gmail/gmailApplicationExecution.js");
+  const listed = await applicationExecutionConfigurations(db, { ...scope, draftingSessionId: null });
+  const choices: { agent_id: string; label: string; execution: { agent_id: string; runtime_binding: Record<string, unknown> } }[] = [];
+  for (const entry of listed.configurations) {
+    const binding = entry.configuration.available ? entry.bindings.values().next().value : undefined;
+    if (!binding || choices.some((choice) => choice.agent_id === entry.configuration.agent_id)) continue;
+    const { sent_from: _s, project_contacts: _c, correspondence_progress: _p, ...rest } = binding;
+    choices.push({ agent_id: entry.configuration.agent_id, label: `${binding.agent_name ?? entry.configuration.agent_name} · ${binding.model_label ?? ""}`.slice(0, 400),
+      execution: { agent_id: entry.configuration.agent_id, runtime_binding: { ...rest, conversation_launch: true } } });
+  }
+  return choices;
 }
 
 /**
@@ -50,7 +75,6 @@ export async function grantExecutionFor(db: Queryable, scope: { spaceId: string;
  * the Project): the Agent half of these tools. Refuses another Project's id with the hidden 404.
  */
 async function agentTurn(db: Queryable, actor: OperationActor, projectId?: string): Promise<{ person: string; projectId: string; sessionId: string | null }> {
-  const { scheduleControlTurn } = await import("../monitoringStatus/scheduleControl.js");
   let turn;
   try { turn = await scheduleControlTurn(db, actor); } catch (error) {
     if (error instanceof OperationRefusal) throw new OperationRefusal(409, DOMAIN, "Only the person's own turn in a conversation of this Project can use the Project's offered resources.", { code: "project_resource_own_turn_required" });
@@ -70,7 +94,7 @@ async function agentReadTurn(db: Queryable, actor: OperationActor, projectId: st
   const { assertDirectInstructionActor } = await import("../systemActions/operations/actor.js");
   await assertDirectInstructionActor(db, actor);
   // The Agent sees Project Gmail availability. Check both the Room roster and Run grantees.
-  const { gmailDigestConversationAdmits } = await import("../sources/gmail/gmailDigests.js");
+  const { gmailDigestConversationAdmits } = await import("../sources/gmail/gmailDigestRunAdmission.js");
   const run = (await db.query<{ session_id: string | null }>(
     "SELECT session_id FROM runs WHERE id=$1 AND space_id=$2", [actor.run_id, actor.space_id])).rows[0];
   if (!run?.session_id || !await gmailDigestConversationAdmits(db, {
@@ -93,8 +117,10 @@ async function options(db: Queryable, spaceId: string, projectId: string, userId
     const state = await resourceState(db, { spaceId, projectId, kind: candidate.kind, resourceId: candidate.id });
     if (!state) continue;
     const live = await liveGrantOf(db, { spaceId, projectId, kind: candidate.kind, resourceId: candidate.id });
+    const choices = candidate.kind === "gmail_mailbox" && state.live ? (await gmailExecutionChoices(db, { spaceId, ownerUserId: userId, projectId })).map(({ agent_id, label }) => ({ agent_id, label })) : undefined;
     listed.push({ resource_kind: candidate.kind, resource_id: candidate.id, label: state.label, purposes: [...PROJECT_RESOURCE_KIND_PURPOSES[candidate.kind]],
-      available: state.live, reason: state.reason ? resourceReasonText(state.reason) : null, granted_grant_id: live?.id ?? null, channels: state.channels });
+      available: state.live, reason: state.reason ? resourceReasonText(state.reason) : null, granted_grant_id: live?.id ?? null, channels: state.channels,
+      ...(choices ? { execution_choices: choices.slice(0, 50) } : {}) });
   }
   return listed;
 }
@@ -166,9 +192,7 @@ async function propose(db: Queryable, actor: OperationActor, raw: Input & { reso
   const draft = { ...(limits as object), projectId: turn.projectId, kind, resourceId: resource.id } as Parameters<typeof normalizeDraft>[3];
   const scope = await normalizeDraft(db, spaceId, turn.person, draft, resource.state.channels);
   const live = await liveGrantOf(db, { spaceId, projectId: turn.projectId, kind, resourceId: resource.id });
-  if (live && live.resource_generation === resource.state.generation && !grantExpired(live) && JSON.stringify([live.purposes, live.member_scope, live.member_user_ids, live.task_ids, live.read_scope, live.outputs, live.max_tasks, live.max_runs_per_day,
-    live.expires_at ? new Date(live.expires_at).toISOString() : null]) === JSON.stringify([scope.purposes, scope.member_scope, scope.member_user_ids, scope.task_ids,
-    scope.read_scope, scope.outputs, scope.max_tasks, scope.max_runs_per_day, scope.expires_at]))
+  if (live && sameLiveGrant(live, resource.state.generation, scope))
     return { ok: true as const, state: "already_granted" as const, proposal_id: null, explanation: "It is already offered to this Project with exactly that scope; nothing needs confirming." };
   const payload = ProjectResourceGrantProposalPayloadSchema.parse({
     proposal_type: GRANT_PROPOSAL, action_id: "project.resource_grant.propose", project_id: turn.projectId, resource_kind: kind, resource_id: resource.id,
@@ -209,7 +233,7 @@ export async function revokeOwnGrant(db: Queryable, spaceId: string, userId: str
   // The owner's mutex before the grant: a run start holds it before its task's row, so neither waits on the other.
   try { await lockActivePerson(db, spaceId, userId); } catch { throw hidden(); }
   if (head.resource_kind === "gmail_mailbox") {
-    const { lockGmailOwner } = await import("../sources/gmail/gmailConnections.js");
+    const { lockGmailOwner } = await import("../sources/gmail/gmailOwnerLock.js");
     await lockGmailOwner(db, { spaceId, userId });
   }
   const grant = (await grantById(db, spaceId, grantId, "update"))!;
@@ -296,16 +320,17 @@ export function projectResourceRegistrations(definitions: ReadonlyMap<string, Re
         const context = await projectGmailContext(db, { spaceId: actor.space_id, projectId: input.project_id, userId: personOf(actor) });
         const pending = result.requests.some((request) => request.resource_kind === "gmail_mailbox" && request.status === "pending" && !request.to_me);
         const next_step = [
-          "Only a matching pending request here awaits approval. Past replies do not establish current approval or monitoring.",
+          "Only a matching pending request awaits approval. Superseded means withdrawn or replaced, not a missed deadline.",
+          config.gmailPush ? "Check monitoring.status.list before claiming real-time delivery." : "Gmail push is not configured. A daily check does not trigger on arrival. Report scheduled delivery only.",
           context.delegated_read ? "Shared Gmail reading is available. Use source.gmail.delegated.read for authorized backfill. Do not ask to connect personal Gmail." : "",
           context.shared_updates ? "Inspect monitoring.status.list before creating anything. Use schedule.update for an existing shared rule." : "",
           pending ? "Check the pending request before asking again." : "",
           !result.can_write ? "Only Project editors can manage updates." : context.has_offer
             ? "For new shared updates on another member's mailbox check can_use and scope. Use source.gmail.application_updates.project_create with fallback_check for daily checks alongside new mail."
-            : "A new rule on another member's mailbox needs their Project automation offer under Shared resources. Reading alone cannot authorize it. No offer does not imply a disconnected mailbox.",
+            : "A new rule on another member's mailbox needs their one-time permission under Connectors → Gmail → Manage Project access → Automatic application updates or Project → Shared resources. Reading alone cannot authorize it. No offer does not imply a disconnected mailbox.",
         ].filter(Boolean).join(" ");
         return { ...result, grants: result.grants.map((grant) => grant.resource_kind === "gmail_mailbox" ? { ...grant, resource_label: "Gmail mailbox" } : grant),
-          project_gmail: { project_id: input.project_id, ...context, next_step } };
+          project_gmail: { project_id: input.project_id, ...context, push_configured: config.gmailPush !== null, next_step } };
       },
     },
     {
@@ -318,11 +343,12 @@ export function projectResourceRegistrations(definitions: ReadonlyMap<string, Re
         const input = raw as Input & { resource_kind: ProjectResourceKind; resource_id: string; grant_id?: string; expected_revision?: number };
         const userId = personOf(actor);
         return run(async () => {
-          const { project_id, resource_kind, resource_id, grant_id, expected_revision, ...limits } = input;
+          const { project_id, resource_kind, resource_id, grant_id, expected_revision, execution_agent_id, ...limits } = input as typeof input & { execution_agent_id?: string };
           const saved = await saveGrant(db, {
             spaceId: actor.space_id, ownerUserId: userId, grantId: grant_id ?? null, expectedRevision: expected_revision ?? null,
             draft: { ...(limits as object), projectId: project_id!, kind: resource_kind, resourceId: resource_id } as Parameters<typeof saveGrant>[1]["draft"],
-            execution: (state) => grantExecutionFor(db, { spaceId: actor.space_id, ownerUserId: userId, projectId: project_id!, kind: resource_kind }, state),
+            execution: (state) => grantExecutionFor(db, { spaceId: actor.space_id, ownerUserId: userId, projectId: project_id!, kind: resource_kind }, state,
+              { agentId: execution_agent_id ?? null, editing: !!grant_id }),
           });
           return { grant: await grantDto(db, saved.grant, userId), created: saved.created };
         });
@@ -369,6 +395,21 @@ export function projectResourceRegistrations(definitions: ReadonlyMap<string, Re
         const agent = isAgent(actor) ? await agentTurn(db, actor, input.project_id) : null;
         const { projectCreateApplicationUpdate } = await import("./gmailApplicationUse.js");
         return run(() => projectCreateApplicationUpdate(db, config, {
+          spaceId: actor.space_id, userId: personOf(actor), runId: agent ? actor.run_id ?? null : null, agentId: agent ? actor.agent_id ?? null : null, sessionId: agent?.sessionId ?? null,
+        }, input, { lockAuthority: !agent, key: invocation?.idempotencyKey ?? null }));
+      },
+    },
+    {
+      definition: definitions.get("source.gmail.application_updates.project_change")!,
+      resolve: projectScope,
+      authorize: readsProject,
+      authorizeResult: readsResult,
+      classifyError,
+      async execute(db, raw, actor, invocation) {
+        const input = raw as Parameters<typeof import("./gmailApplicationUse.js").projectChangeApplicationUpdate>[3];
+        const agent = isAgent(actor) ? await agentTurn(db, actor, input.project_id) : null;
+        const { projectChangeApplicationUpdate } = await import("./gmailApplicationUse.js");
+        return run(() => projectChangeApplicationUpdate(db, config, {
           spaceId: actor.space_id, userId: personOf(actor), runId: agent ? actor.run_id ?? null : null, agentId: agent ? actor.agent_id ?? null : null, sessionId: agent?.sessionId ?? null,
         }, input, { lockAuthority: !agent, key: invocation?.idempotencyKey ?? null }));
       },

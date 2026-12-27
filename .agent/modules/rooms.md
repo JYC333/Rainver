@@ -54,6 +54,8 @@ task/audit authority, not a second conversation UI.
   `server/src/modules/rooms/referenceService.ts` prepares before the
   transaction and copies inside it; the endpoint stays on `RoomService`)
 - Room send reads the published Project brief and shared attention for the Agent.
+  A read that fails or takes over a second is left out and named in the instruction's
+  `project_context_failures`; the message is still sent.
   The full Overview additionally reads active operations and folder availability for its page.
 - `RoomConversationTitleService` — immediate zero-cost first-message titles plus an
   asynchronous low-token `room_conversation_title` provider-task refinement;
@@ -74,8 +76,9 @@ task/audit authority, not a second conversation UI.
   What a *turn* looks like is not this component's: it renders each one
   through `modules/conversation/ConversationTurn`, the single renderer the
   Agent chat panel also uses, so a turn looks the same wherever it is read.
-  (The notebook panel shares the message list, `ConversationView`, but has no
-  Run behind its replies and so never passes a turn.) The Room owns audience
+  (The notebook panel shares the frame and the message, `ConversationView` and
+  `ConversationEntryView`, but has no Run behind its replies and so never
+  passes a turn.) The Room owns audience
   and membership; the Conversation module owns transcript, composer,
   execution preflight, and turn rendering. See
   [`architecture/CONVERSATION.md`](../architecture/CONVERSATION.md).
@@ -167,18 +170,15 @@ A `room_only` Project Agent without a visible Room opens the Rooms index.
   it carries that list exactly as the server returned it for the revision, never one merged with other reads,
   and when this read was requested). A read told `unchanged` without holding that list reads again without a
   known revision. The Room page drops nothing on `incomplete`, and applies `unchanged` as the whole list as of
-  its own request; the Project sidecar ignores `unchanged` and shows no rows until a complete list arrives. A list its owner disowns (`onRefresh` answers `false`) is not taken as the poll's known revision; the Room page takes every list. Consecutive unchanged reads back off to 30 seconds. Returning to the foreground or saving conversation settings refreshes immediately. Hidden tabs suspend polling. The list shows a spinner
-  while any Agent Run in the conversation (including its collaboration groups)
-  is not terminal, including queue, cancellation and review/dependency waits.
-  Provider-only title jobs do not count as Agent execution. The Room list and
-  Rooms index Recent conversations center the status indicator vertically in
-  each conversation row.
-- Unread dots in the picker, Room conversation lists, recent conversations and
-  Project conversation history reuse the personal Agent Attention projection.
-  Execution spinners take priority and suppress unread dots until every Agent
-  has ended; ended-and-read conversations show neither. These indicators never mark a reply read. The
-  existing displayed-message acknowledgement remains the only automatic read
-  path; Task-owned replies are mapped to their actual unread Sessions.
+  its own request; the Project sidecar ignores `unchanged` and shows no rows until a complete list arrives. A list its owner disowns (`onRefresh` answers `false`) is not taken as the poll's known revision; the Room page takes every list. Consecutive unchanged reads back off to 30 seconds. Returning to the foreground or saving conversation settings refreshes immediately. Hidden tabs suspend polling. An Agent work change announced by the
+  attention stream returns a backed-off poll to its base interval, never below it.
+- What a row of the picker, a Room conversation list, Recent conversations or the
+  Project conversation list says about activity, unread and needed action is the
+  shared [Conversation status](agent-attention.md#conversation-status), pushed
+  independently of these list reads. Showing it never marks a reply read. The
+  Room list and Rooms index center it vertically in each row. `is_running` on a
+  Room conversation only hints that archive and delete will be refused. Recent
+  conversations follow the Project update stream for their rows.
 - The shared Conversation execution-context control is fully visible while a
   draft still needs confirmation. After a healthy initialization it collapses
   by default in both the full Room and Project sidecar, retaining one disclosure
@@ -385,7 +385,7 @@ the deadline after acquiring the conversation locks used by deletion.
 
 Deletion records `sessions.deleted_at` and `deleted_from_status`
 (`active`/`archived`). For 30 days
-(`ROOM_CONVERSATION_TRASH_RETENTION_DAYS`, `rooms/conversationTrash.ts`) the
+(`ROOM_CONVERSATION_TRASH_RETENTION_DAYS`, `rooms/conversationTrashRead.ts`) the
 conversation is listed with `deleted_at` and `purge_after` and can be restored
 to the list it came from, with its transcript, execution binding and workspace
 unchanged. While deleted it cannot receive turns, and a paused Gmail digest
@@ -408,7 +408,7 @@ seven days. Removal is limited to content the conversation owns:
   workspaces, Host threads, Gmail digests and token usage. Proposals, Tasks,
   Artifacts, Notes and other Project products reference Runs, not the
   transcript, and are never deleted or rewritten. Messages that a kept Run
-  group, discussion or Gmail private check starts from, and their ancestors,
+  group or discussion starts from, and their ancestors,
   remain as empty rows (content and metadata cleared); kept discussions lose
   their topic;
 - the session row is deleted, with its execution binding rows by cascade, only
@@ -436,6 +436,9 @@ purged by the bin and keep all their data. Restoring or purging them is an
 explicit operator decision outside this feature.
 
 ### Host-bound specialists and direct chat
+
+Room and direct turns share the Host thread admission and dispatch record in
+`agentGroups/hostDispatch.ts`.
 
 A specialist Agent may bind its runtime profile to one of the caller's own
 remote Hosts and either a Workspace Location in this Project (`location`) or a
@@ -615,11 +618,12 @@ Reset context clears the
 vendor session and marks the thread `session_reset`; the directory stays.
 Summarize context (`summarize-context`) has the Agent write a summary of the
 conversation so far into its current session, kept as an Artifact on the
-Project and announced in the Room; the session continues, and the preflight
-says so before the next send. Restart from summary (`restart-from-summary`)
+Project and announced in the Room, as is one that was not finished; the session
+continues, and the preflight says so before the next send. Restart from summary (`restart-from-summary`)
 retires that session so the next turn opens from the summary. Both are the
-Host owner's actions, from the roster beside reset. Neither runs on its own:
-Rainver never rotates a vendor session by occupancy; the runtime compacts it
+Host owner's actions, from the roster beside reset. Neither runs on its own
+unless the owner turned on the [idle summary](#idle-summary): Rainver never
+rotates a vendor session by occupancy; the runtime compacts it
 (`modules/hosts.md`, "Conversation summary and restart").
 Runtime Context keeps the same boundary: a Room recipient's Work Context scope
 is one Conversation with it, so its ledger, checkpoints, host thread and
@@ -1143,7 +1147,8 @@ increments. Initial turns, explicit retries, summaries and model handoffs
 retain their own prompt preparation.
 
 After routing, `claimRunExecution` checks current execution authority and
-locks the reserved thread, Session and queued Run. `runs/roomResume.ts`
+invokes the Room resume policy supplied by server composition.
+`runs/roomResume.ts` locks the reserved thread, Session and queued Run and
 checks the exact vendor session against current Note grants. A valid session
 receives the visible increment before the triggering message. A revoked
 session is retired and the fresh prompt includes Project context, identity,
@@ -1200,7 +1205,9 @@ conversation serialization, not an automatic handoff, not a handoff turn
   durable Job can recover it if that process stops.
 - **One candidate**, parked: `recordDeferredRunLiveInput` takes the Run's row
   lock, rechecks the wait, saves the message and appends a pending event with
-  `mode: "with_results"` (`delivery_state: "deferred"`). No Job runs. The
+  `mode: "with_results"` (`delivery_state: "deferred"`), and enqueues the wake
+  Job ([below](#a-message-for-a-coordinator-that-is-waiting)). Where the wake is
+  not possible, the
   resume (`queueWaitingDependencyRunIfReady` → `takeDeferredRunLiveInputs`)
   joins the lifecycle transaction, which locks the conversation queue,
   Project audience, Room roster, runtime admission and group before taking
@@ -1256,8 +1263,10 @@ never starves the orphans behind them. For each candidate it rechecks the
 current Run, claim and outcome under their locks. A claim that appeared
 during the scan settles as `unconfirmed` when its outcome is unknown.
 
-The composer shows each addition, with the start of its text, and its actual
-state from `GET /runs/:id/live-input?message_id=` until it is settled: first
+The addition's own message shows its state (on its way, arrived, not
+arrived), and the composer lists only an addition that did not arrive, is
+unconfirmed or cannot be read, with the start of its text. The state is read
+from `GET /runs/:id/live-input?message_id=` until it is settled: first
 read shortly after the send, then every few seconds. A status that cannot be
 read three times in a row stops being polled and can be dismissed; the
 server's delivery is unaffected. Only a `not_injected` addition offers "Send as
@@ -1274,9 +1283,50 @@ server can then replay the original receipt. A replayed queue receipt remains
 successful after its entry leaves the queue, and the surface refreshes the
 transcript to reflect the current state.
 
+## A message for a coordinator that is waiting
+
+A person's message to a Run parked on `agent.wait_for_results` wakes it at once
+(`run_live_input_wake`, `agentGroups/personInputWakeJob.ts`,
+`wakeWaitingRunForPersonInput`). Its delegated Agents go on working: only the
+person's words, relayed or acted on by the coordinator, change or stop them.
+
+- The woken turn is told the message, which Agents still work and that it owes
+  the same wait. `output_json.waiting_for_results.observe` marks it
+  (`agentGroups/observingWait.ts`). It is read-only and starts without the
+  writer's lease ([Hosts](hosts.md#location-lease-task-worktrees-and-git_after)),
+  so no copy of the workspace is made and a single writer is never disturbed.
+- It can answer, `agent.message_run`, `agent.cancel_run`, and `agent.delegate`.
+  Its answer is posted as a message (`addRoomAgentInterimMessage`); the Run's own
+  reply is still written once, when it ends.
+- When the turn ends, the Run parks again on the same results plus any Agent it
+  started (`parkObservingRunAgain`), even if all results arrived meanwhile: the
+  ordinary resume brings them and write access. If the turn failed, its messages
+  are carried again with the results (`unanswered_message_ids`).
+- A Host that does not report `workspace_read_only.observe = 1` with verified
+  read-only launches keeps the earlier behaviour: the message arrives with the
+  results.
+
+`agent.message_run` passes a requirement on to one active Run the caller
+delegated in this conversation, for the same person. It enters that Run the way
+a person's addition would, saved as an internal instruction in the
+coordinator's name (`relayed_by_run_id`), never as the person's words.
+
+How a runtime treats a command that is running when input arrives is the
+runtime's own design. Rainver delivers at once and neither stops commands nor
+waits for them ([Runtime adapters](runtime-adapters.md)).
+
 ## Conversation chair and explicit instructions
 
-In the initialized Web Room composer, type an instruction as the entire message.
+The line above the composer names the chair and is where a writer changes it: a
+menu of the conversation's active participants
+(`conversation/ConversationChair.tsx`), in the Room, Project sidecar and
+Conversations alike. The choice takes effect from the next message, leaves the
+draft in place and starts no Agent turn; sending waits until it is saved. Someone
+who may only read, or a conversation with a single participant, sees the name
+alone. A lost chair is replaced from the same menu. While a message is queued
+the change is refused and the notice says to wait for the queue.
+
+The same change can be typed. In the initialized Web Room composer, type an instruction as the entire message.
 Examples include “Invite Ada to this conversation”, “Remove Ada from this conversation”,
 “Make Ada the chair”, “请邀请 Ada 加入本次对话”, “把 Ada 拉进来”, “移除 Ada” and “请让 Ada 主持”.
 Use the exact active Room name of the Agent. The composer recognizes a small set
@@ -1471,6 +1521,144 @@ The send freezes saved/draft bytes into an immutable message resource without
 putting the body in the prompt. The Agent reads that resource lazily through
 the Run-scoped `input_resource.read/search` tools.
 
+### Conversation accounts
+
+A CLI copy may hold several vendor accounts
+([hosts](hosts.md#several-accounts-for-one-copy)). The person whose Host holds
+them chooses, per conversation and CLI, which ones the next turns may use
+(`sessions/accountChoice.ts`, saved with `conversation.session_config.save`
+`account_choice`; refused to Agent principals). `scope: "cli"` holds for every
+Agent there on the same Host and copy of the CLI, including one that joins
+later. The machine's own copy and Rainver's managed one hold different logins,
+so each has its choice. Without that scope the choice is one Agent's exception,
+which comes first until it is removed (`choice: null`). Where
+the CLI chooses among several, how it chooses holds for the exception too.
+
+- **a named account** (`fixed`): only that one. When it is used up the work
+  waits; naming another moves it within a minute.
+- **automatic** (`auto`): only among the accounts the person ticked. It can
+  also stand for their other conversations on the same Host and copy
+  (user-scoped setting `cli_continuity`), where they made no choice.
+- **none**: the account in the Agent's runtime. Saved for the CLI, it also sets
+  the person's default aside in this conversation.
+
+A choice names an account, never an installation id, so an upgrade of a
+managed copy keeps it. It replaces only the account; the copy stays the
+Agent's. No credential is read, copied or moved. Direct chats, WeChat personal
+replies and Provider-bound turns are not covered.
+
+The backend repository resolves a binding and uses
+`hosts/conversationAccountBinding.ts` for a turn that may adopt a different
+account. Account changes append notices through the shared Session access and
+message append functions, with the Conversation and Host thread locks held.
+Model options read the last confirmed selection through
+`sessions/conversationModelSourceRead.ts`.
+
+`hosts/accountSelection.ts` decides from recorded readings only; nothing probes
+a Host for it. A prompt cache belongs to one account, so a move buys the whole
+context again. `balanced`, the default, therefore evens accounts out by where
+new and cooled conversations go (a cooled one moves for at least 20 points more
+room), and leaves a warm conversation alone until its account reaches
+`keep_max_pct` (98). Accounts at `new_max_pct` (90) take no new work. The other
+strategies are `saver`, `soonest_reset`, `ordered` and `rotate`; `rotate` moves
+every turn and rebuilds the cache each time. The reading is the allowance the
+conversation's model spends: Antigravity's Gemini and third-party pools, and
+Cursor's own and other models, are judged apart. An automatic move happens only
+as a turn starts and never while a Run holds the thread. An account whose vendor
+wants it verified first (`needs_verification`,
+[hosts](hosts.md#login-state-one-per-host--installation)) is not chosen; the
+panel offers the vendor's page and a fresh reading.
+
+**Accounts that list different models** (`hosts/accountModels.ts`). The Host
+reports each account's own model list, so nothing is probed. Where the lists of
+the accounts this person may use here differ, the backend option carries
+`account_models`: each model once, with the accounts that have it. Automatic
+choice compares only the ticked accounts; otherwise every usable one counts,
+plus the one in use. An account that cannot be used, or whose list is unknown,
+is left out. Equal lists, one account, a direct chat, and a viewer who may not
+spend the logins get no field. `session_config_options` stays the list of the
+account the next turn uses; a newly named account answers at once.
+
+- Under automatic choice any of these models may be saved. A turn is then given
+  only to a ticked account that offers the saved model, before quota is
+  compared; a warm cache does not hold a conversation on an account without it.
+  When the only such account is used up, the work waits for its reset (or for
+  the saved consent to another model) and never moves to one without the model.
+  An account no longer ticked is left at the next turn in any case; where no
+  ticked one has the model, that turn fails and says so.
+  A model no account lists, or an account whose list is unknown, rules nothing
+  out: the live session answers. The runtime's own default fits every account.
+- A delegation that names a model is placed by that model, not the saved one.
+  A clone keeps its Agent's account, as does work under way: a saved model only
+  another account offers refuses the delegation before anything starts.
+- Otherwise another account's model is refused until the person confirms the
+  move. `account_model` (`conversation.session_config.save`, refused to Agent
+  principals) fixes the account and saves the model in one transaction, or
+  changes neither. It needs a settled thread, like any runtime change.
+
+The cache lifetime is the runtime's declared `prompt_cache_ttl_seconds`, else
+it is learned from this Host's own turns (`promptCacheTtl`). Unknown counts as
+warm for an hour.
+
+**What the next session is told.** Leaving an account closes its thread and
+keeps its session. Returning reopens it, unless its cache has cooled and a
+later summary exists. A new session opens with the latest summary the whole
+audience may read and the messages after it
+(`agentGroups/carriedContext.ts`). Reset context ends what may be carried.
+Files stay in the same workspace.
+
+**Work an account's quota stopped** (`rooms/accountRecovery.ts`). Automatic
+choice is consent: the held Run goes on with another ticked account that
+offers its model and has room, tried before another model; with none, it waits for the earliest reset
+among them. The Run moves once per refusal, within its attempt budget, and the
+refusal stays recorded against the account that gave it
+(`run_attempts.error_json.quota_login`). A notice in the conversation names
+both accounts.
+
+The conversation quota read carries `agent_accounts` for the logins the viewer
+may spend: the choice, the CLI's (`cli_choice`), each account's remaining
+allowances, why one cannot be used, and which is in use. **Usage and accounts**
+beside the composer shows each account once under its CLI, with the Agents that
+use it, and ticks the CLI's accounts: one ticked is `fixed`, several are `auto`.
+**Conversation settings** gives one Agent its own.
+
+The panel is compact (`conversation/UsageMeters.tsx`): one line per allowance,
+each window with its ring, percentage used, percentage of its time passed and
+time left. A model's own limit has its own line; Cursor's billing cycle, own
+and third-party models share one. An account's name opens the exact reset and
+reading times, and "?" beside the title explains the figures. Problems, failed
+refreshes, old readings and ended windows are never folded for an account in
+use. API plans and other logins use the same rows. The Usage page keeps its own fuller layout.
+
+### Idle summary
+
+Off by default. When the Host's owner turns it on for a CLI in a conversation
+(all its Agents on that copy), or for all of theirs, the `conversation_idle_summary` scheduler task (each minute,
+`rooms/idleSummary.ts`) asks the Agent for a summary shortly before the
+session's prompt cache expires, while reading it is still cheap. It asks only
+when the session holds at least `min_tokens` (200,000 unless changed), the last
+turn was the owner's own and finished, nothing is running or waiting for an
+answer, the account is under 90 % used, and the cache lifetime is known and at
+least ten minutes.
+
+The summary is Rainver's own Artifact, not state in the CLI, so it survives an
+account, session or Host change. No message is changed. If the person returns
+while the cache is warm the session continues; after that, the next turn opens
+from the summary and the messages since. **Compact now**
+(`room.agent.summarize_context` with `compact`) opens the next turn from it at
+once. A summary some member of the audience may not read is never used, and the
+session continues instead.
+
+The turn has `automation` origin, so it stays out of Agent Work's current list
+and changes neither recency nor unread state. It is an option of one
+conversation, read where it is set (`agent_accounts`), and so has no
+`monitoring.status.list` category.
+
+Reuse / Dependency Check: reuses the quota hold and Supervisor budget, handoff
+Artifacts, host threads, the scheduler and scoped settings. No migration, new
+dependency or quota probe. Orca and Magpie were compared for
+switching and compaction; neither is a library Rainver could call for this policy.
+
 ### Saved member session options
 
 The per-member settings dialog has an explicit Save action with pending, saved
@@ -1480,9 +1668,20 @@ it on `session_conversation_backends.session_config_json`. Room changes require
 Project write authority and active roster membership. Direct changes require
 ownership of the Session. Saves do not start or alter a Run.
 
+<a id="clone-settings"></a>
+The same dialog holds one row per Agent for [clones of itself](agents.md#own-clones):
+the same as the Agent (`clone_config_json` null, the default), or one model and,
+where the CLI reports a `thought_level` option, an effort. It is saved on its own
+as `clone_config` and applies to the next clone. The backend catalog returns
+`clone_config` only for a started Room conversation in a project folder, and a CLI
+that reports no model list has nothing to choose, so the row is absent there. A
+change of CLI, backend or model source clears it, because the values belonged to
+the old one. The Room's defaults for new conversations carry the same setting.
+
 Ordinary Room messages and delegated children load the target member's saved
 options when no explicit request snapshot is supplied. They never inherit a
-coordinator's model. Historical per-member Run selections are a read-only
+coordinator's model; a delegation can name one for itself
+([order](agents.md#own-clones)). Historical per-member Run selections are a read-only
 fallback for non-model options until the first explicit save. An explicitly
 saved empty array resets to conversation defaults. For Host-native sessions,
 an unset model uses the CLI or ACP session's own model, and the picker offers
@@ -1516,8 +1715,8 @@ stops before sending the prompt. The saved choice remains available to edit.
 
 `RoomService.sendMessage` builds a domain-neutral "Project state" text block
 once per dispatch (`buildRoomProjectStateContext`, `rooms/service.ts`) from
-the same generic Project Overview contract the Project Overview page uses
-(`ProjectOverviewService.getOverview`: `definition_status` plus `attention`,
+the same generic Project guidance the Project Overview page uses
+(`ProjectOverviewService.getGuidance`: `definition_status` plus `attention`,
 and the Task the person is looking at, see `PROJECT_WORK.md`), and prefixes it onto
 every recipient run's prompt (`roomRunPrompt`,
 `agentGroups/service.ts`). It never reads a specific domain's tables and fails
@@ -1525,6 +1724,10 @@ open to no prefix on any error, so a Project state read never blocks sending a
 message. The Room agent's contract stays domain-neutral, and a Mode/domain extends what the
 agent knows by registering with the Overview/attention registries, not by the
 Room learning about it.
+
+The server composes the Project guidance reader, managed Assistant setup and
+AgentGroup commands for each server configuration. Room passes its existing
+transaction to the guidance reader, Assistant enrollment and group dispatch.
 
 The block carries Project definition status separately from Mode work state.
 A published Brief goal/core problem means user-visible initialization is
@@ -1581,7 +1784,8 @@ the snapshot. Their output reaches the Room's live audience, so with more than
 one reader the package's reads return only what every reader reads themselves
 (`architecture/OFFICIAL_OPTIONAL_MODULES.md`).
 
-Room Agent tools also expose `agent.list_runs` and `agent.cancel_run`. The read
+Room Agent tools also expose `agent.list_runs`, `agent.cancel_run` and
+`agent.message_run` ([above](#a-message-for-a-coordinator-that-is-waiting)). The read
 returns at most 100 active Runs (identifiers, Agent, status, ancestry and creation
 time; no prompts/results), restricted to the current Room conversation and the
 same instructing person, including earlier message task groups. Cancellation
@@ -1751,15 +1955,11 @@ roster revision, so it lists only Rooms the viewer is already in. Each page
 also returns `list_version`, the digest of the whole list it was cut from, read
 with `total` and the page in one statement (`listPageSql`; null only for an
 empty list, kept for a page past the end), so a client joins pages only of one
-unchanged list. Audience, roster, message count and running state are computed
+unchanged list. Audience, roster and message count are computed
 for the page's rows only. `list_version` is page-level: items are built field
-by field and never carry it. A row's `is_running` (unfinished agent Runs of the
-conversation, not counting Runs held for review) comes with `running_runs`,
-the Runs it rests on and the database-owned `status_version` each had, from one
-read (`PgRunRepository.conversationRunningRuns`), so a client can tell a later
-state of those Runs from a late answer about an earlier one. The Runs named are
-only those the viewer can read (the Run read SQL plus the domain Run read gate);
-when any of them is unreadable the field is `null` and only `is_running` is said.
+by field and never carry it. Rows carry no activity,
+unread or merge state: those are the shared
+[Conversation status](agent-attention.md#conversation-status).
 
 A Project **viewer** is a Project member and is therefore in the mainline, and
 may converse there. A viewer may ask the Project's Assistant "is this one done?"
@@ -1793,7 +1993,7 @@ memory and conversation actions, in
 `inquiry.list_threads`, `inquiry.read_problem`, `inquiry.list_tasks`,
 `task.list`, `research.list_operations`, `research.read_result`,
 `project.monitoring.read`, `agent.list_runs` and `proposal.list_pending`;
-`proposal.decide` and `agent.cancel_run`; and the directly-executed,
+`proposal.decide`, `agent.cancel_run` and `agent.message_run`; and the directly-executed,
 idempotency-guarded `agent.delegate` / `agent.wait_for_results` and
 `research.start_acquisition` / `research.cancel_acquisition`. Delegation
 is bounded to one level. Every Room container stores a roster-scaled bound
@@ -2368,7 +2568,7 @@ in the tree, so nothing that reads the message tree has to filter it out.
 without attachments) returns 202 with the queued message when another turn
 holds the conversation, or when earlier messages are still waiting (a queued
 message never overtakes them); it waits in `room_queued_messages`
-(`rooms/messageQueue.ts`), outside the message tree, so no prompt, replay or
+(`rooms/messageQueueStore.ts`), outside the message tree, so no prompt, replay or
 summary sees it until it is posted. A send, a release and a discussion's
 advance all take the conversation's `room-discussion:` advisory lock first; a
 send with attachments, or without `queue`, does not queue and so can go ahead
@@ -2469,7 +2669,8 @@ policy `subscription_quota` (`warn_pct` 70, `reserve_pct` 100; a
 edited on the Providers page) draws two lines. Claude Code, Codex CLI and
 Antigravity ACP are eligible for the gate. Cursor's billing-cycle meter is
 display-only and is excluded from admission probes, same-installation refusal
-holds and quota recovery. Every **Agent-triggered** admission — the first Run of a domain-event continuation (a discussion wave,
+holds and waiting recovery; its interrupted work can only go on with another
+ticked account or model. Every **Agent-triggered** admission — the first Run of a domain-event continuation (a discussion wave,
 its closing turn, a delegation result, a research result:
 `dispatchMessageInTransaction` with `agent_origin`), a delegated child
 (`queueDelegatedChildrenInTransaction`), and a serialized recipient inside a
@@ -2572,9 +2773,20 @@ stderr) is matched, never a notice logged earlier in the Run. Recovery holds
 use per-Run controls rather than the conversation's reserve override. A later refusal
 on an admission-eligible login with account-wide refusal evidence overrules an older reading (`refusedWindow` in
 `rooms/subscriptionLogins.ts`): the gate reads that login's window as full
-until the reading's reset time, or, when no reading says when, one 5-hour
-window from the refusal — and not at all once a newer reading shows the window
-below full. Failed physical attempts remain refusal evidence after their Run
+until the reset time the refusal itself named (`namedQuotaResetAt` in
+`runtimeAdapters/quotaReset.ts`, which stays readable once that time has
+passed and so says when the refused window has recovered), else until a
+measured window that is itself exhausted resets, else for one 5-hour window
+from the refusal — and not at all once every account window measured (or
+reset) after the refusal reads below full. A window that is **not** exhausted never sets the wait: the week at
+60 % says nothing about when the refused short window recovers and must not
+hold a Run for days. That evidence is read from the **attempt** that was
+refused (`run_attempts.error_json.runtime_failure`), not from the Run row: the
+Supervisor requeues a refused Run, and its own error then says only that a
+retry was scheduled. The Supervisor first copies the CLI's words onto an attempt
+that lacks them. The vendor's wording is read against the refusal's own
+clock, so "resets 3pm" names that afternoon and is not pushed a day out on
+every later pass. Failed physical attempts remain refusal evidence after their Run
 has been parked for recovery. When a wave contains an unrecovered terminal Run whose window has not reset since,
 the discussion ends `cap_reached` with `stop_reason = 'quota_exhausted'`,
 its "continue anyway" is cleared, the refused recipients are held beside the
@@ -2738,9 +2950,16 @@ is slow to answer is decided on the cached reading.
 - `GET /api/v1/rooms/:roomId/conversations` — list conversations
 - `GET /api/v1/rooms/:roomId/conversations/:sessionId/messages` — paged history
   (`message_id` reads one exact message, as a command receipt's read-back does).
+  With `known_revision` (empty for none held) the answer carries the page's
+  `revision`, a digest of everything the viewer would be given. While it is the one
+  the client holds, the answer is `unchanged: true` without the messages. The page is
+  read and access is judged all the same; only the transfer is saved.
   The first history page includes `active_run_ids` for the conversation's
   unfinished Room Agent Runs that the viewer can read, including Runs whose
   dispatch or delegation is recorded on an older message.
+  Every history page includes `delegated_runs`: of the Runs its messages name, those
+  an Agent delegated and the viewer can read, each with its parent, Agents, status and
+  times (`DelegatedRunLink`). It saves no Run read; it says where the reply belongs.
 - `POST /api/v1/rooms/:roomId/conversations/:sessionId/messages` — send a
   message; supports direct `@agent` recipient segmentation or manager
   coordination with optional `coordination_target_agent_ids` (active Agent
@@ -2901,29 +3120,32 @@ Location-backed delegations use separate scoped Host threads outside the
 ordinary continuity index, even for the same Agent.
 
 In an isolated Location-backed Room, an explicit read-only code review
-can request a follow-up on the same coordinator Run via
+can request a follow-up, in the same or a later coordinator turn, via
 `review.previous_run_id`. The server validates the previous verified review,
 audience, runtime, workspace and context before requesting session reuse. Each
 review Run has its own current Git basis. A first review (`review: {}`) or
 an ineligible continuation starts fresh. Placement can share the coordinator's
 worktree under a Host read-only lease. Human turns remain ordered.
 For serial writes to the same open batch, `continuation.previous_run_id`
-requests the same writer's session under the same coordinator Run. The server
+requests the same writer's session, also in a later coordinator turn. The server
 checks the saved checkpoint, audience, Agent version, runtime and recorded
 context. The Host still places the new Run and takes the exclusive lease.
 An oversized context falls back to a fresh session with the previous saved
-commit and bounded result when authorized. A later coordinator turn in the
-same conversation can receive saved progress under the
-[writer handoff rules](agents.md). The new turn opens a separate writer session.
+commit and bounded result when authorized, as does any other verified source
+whose session cannot be resumed. See
+[delegations across turns](agents.md#delegations-across-turns).
 
 Both paths check the previous Run and earlier dispatched Runs on the thread.
 For a restricted Room child, only the exact current framing summary for the
-same instructor, owner and parent qualifies. The expected summary comes
+same instructor and owner qualifies, delegated by this coordinator Run or an
+eligible earlier turn of it. The expected summary comes
 from the same merge function that records a delivery in `runs/contextTaint.ts`.
 Compare the entire stored summary for every dispatched Run, including the
 original turn after a second or later resume. Each Run must still have the
-same full-access grantees. Private source content, plugin reads, personal
-memory grants and incomplete provenance on a marked Run exclude it. These
+same full-access grantees. The summary may also carry the instructor's own
+`core:browser_page` read: every new Run of the conversation inherits it, so a
+fresh session would be held to it too. Private source content, other plugin
+reads, personal memory grants and incomplete provenance on a marked Run exclude it. These
 checks leave the stored visibility and source protections intact. The
 [Runtime Context request](runtime-context.md) retains the full
 prompt for fresh placement.
@@ -2996,3 +3218,10 @@ increment embedded in its recipient instruction. The visible message path
 alone cannot establish that the resuming Agent was the reviewed recipient.
 No personal Session pointer, attachments, model permissions or Host choices
 travel with it. Later messages require fresh selection and consent.
+
+### Queue dependencies
+
+`messageQueueStore.ts` owns queue insertion, listing and sender withdrawal.
+`messageQueue.ts` releases the oldest entry through `RoomService` in the
+caller's transaction and rechecks an external sender before posting. Room and
+external conversation entry points both use the shared queue insert.

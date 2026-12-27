@@ -68,6 +68,7 @@ export const ModelProviderDTOSchema = z
     is_default: z.boolean(),
     has_api_key: z.boolean(),
     has_subscription: z.boolean().optional(),
+    /** Set for every managed subscription Provider, connected or not; `has_subscription` says whether it is connected. */
     subscription_type: z.enum(["anthropic", "openai_codex"]).nullish(),
     subscription_quota: z.object({
       available: z.boolean(),
@@ -308,6 +309,8 @@ export const API_PLAN_USAGE_LINK_VENDORS = ["minimax"] as const;
  */
 export const ApiPlanUsageCliCopySchema = z.object({
   host_id: IdSchema, host_name: z.string(), runtime_key: z.string(), runtime_name: z.string(), installation: z.string(),
+  /** The name of an added CLI account (`nativeAccounts.ts`); absent for the copy's own login. */
+  account_label: z.string().optional(),
   state: z.enum(["linked", "unlinked", "unavailable"]),
   provider_id: IdSchema.nullable(),
 }).strict();

@@ -31,7 +31,7 @@ async function fixtures(page, state) {
     let data
     if (path === '/me') data = { id: me, name: 'Jamie', email: `${me}@example.test`, default_space_id: home, instance_role: 'user', is_instance_admin: false }
     else if (path === '/me/spaces') data = [{ id: home, name: 'Personal', type: 'personal', role: 'owner' }, { id: team, name: 'Lab team', type: 'team', role: 'member' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/me/agent-attention/snapshot') data = { type: 'attention.snapshot', seq: 1, version: 'il', unread_count: 0, page: { items: [], total: 0, limit: 100, offset: 0 }, notices: [] }
     else if (path === '/me/agent-attention/stream') return route.fulfill({ status: 503, body: '' })
     else if (path === '/me/information-center/follows') data = { follows: [], unavailable_spaces: [] }

@@ -1,17 +1,27 @@
+import { FocusAreaField } from '../../focusAreas/FocusAreaField'
+import { NotePropertiesCard } from '../NotePropertiesCard'
+import { noteMetadataApi } from '../../../api/noteMetadata'
+import { noteFieldLabel, noteMetadataKey, renderNoteValue } from '../NotePropertyValue'
+import { NOTE_BODY_SCHEMA_VERSION } from '@rainver/reader-document'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Network, Paperclip } from 'lucide-react'
+import { BookOpen, Network, PanelRight, PanelTop, Paperclip, PencilLine, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
-import { OFFLINE_ATTACHMENT_MAX_BYTES, type OfflineBody } from '@rainver/protocol'
+import { OFFLINE_ATTACHMENT_MAX_BYTES, type OfflineBody, type OfflineNoteMetadata } from '@rainver/protocol'
 import { RichTextEditor, type RichTextEditorHandle } from '../../../components/editor'
 import { inlineBlockChoices } from '../../../components/editor/inlineBlockChoices'
 import { NoteBlockReferenceScope } from '../../../components/editor/NoteBlockReference'
 import { noteBlockHash, parseNoteBlockHash } from '../../../components/editor/noteBlockReferenceLinks'
 import { bodyNoteLink, NoteLinkHover } from '../../../components/editor/NoteLinkHover'
 import { Button } from '../../../components/ui/button'
+import { DropdownMenuItem, DropdownMenuSeparator } from '../../../components/ui/dropdown-menu'
+import { phoneCompact } from '../../../components/ui/phoneCompact'
+import { cn } from '../../../lib/utils'
 import { Input } from '../../../components/ui/input'
 import { useAppTranslation } from '../../../i18n'
 import { spacePath } from '../../../core/spacePath'
+import { NoteBarMenu, NoteDisplayMenu, pinToolbar, toolbarPinned, useEscape, type NoteBar } from '../NoteBar'
 import { noteDraftKey, readNoteDraft, writeNoteDraft } from '../noteDraft'
 import { localGraph, localPreview, projectNote, type LocalEntry } from './localNotesView'
 import { OfflineReview } from './OfflineReview'
@@ -19,7 +29,7 @@ import { stable, type OfflineNotes } from './engine'
 import { deviceFailure, storageFailure, type StorageFailure } from './storageFailure'
 
 type Props = {
-  row: LocalEntry; rows: Map<string, LocalEntry>; engine: OfflineNotes; active: boolean; hash?: string
+  bar: NoteBar; row: LocalEntry; rows: Map<string, LocalEntry>; engine: OfflineNotes; active: boolean; hash?: string
   account: string
   online: boolean; changed: () => void; openOnline?: () => void; openGraph: () => void
 }
@@ -32,8 +42,8 @@ type TitleDraft = {
 }
 type Recoveries = Awaited<ReturnType<OfflineNotes['recoveries']>>
 
-export function OfflineNoteEditor({ row, rows, engine, active, hash, account, online, openOnline, openGraph, changed }: Props) {
-  const { t } = useAppTranslation()
+export function OfflineNoteEditor({ bar, row, rows, engine, active, hash, account, online, openOnline, openGraph, changed }: Props) {
+  const { t, locale } = useAppTranslation()
   const navigate = useNavigate()
   const { id, space_id: space } = row.note
   const bodyJournal = useRef<{ id: string; baseline: LocalEntry } | undefined>(undefined)
@@ -46,11 +56,19 @@ export function OfflineNoteEditor({ row, rows, engine, active, hash, account, on
   const mountedDocument = mounted.snapshot
   const mountedView = useRef(mounted)
   const [title, setTitle] = useState(row.note.title)
+  const [templateRefreshing, setTemplateRefreshing] = useState(false)
   const [status, setStatus] = useState<SaveState>('idle')
   // Why this device stopped the last save, when that is the reason.
   const [stopped, setStopped] = useState<StorageFailure>()
   const [reviewReload, setReviewReload] = useState<'unavailable' | StorageFailure>()
   const [reading, setReading] = useState(false)
+  const [tools, setTools] = useState(toolbarPinned)
+  const [outline, setOutline] = useState(false)
+  const [outlineSlot, setOutlineSlot] = useState<HTMLElement | null>(null)
+  useEscape(outline && active, () => setOutline(false))
+  const [defaultDisplay, setDefaultDisplay] = useState<'outline' | 'document'>()
+  const searchNoteTags = useCallback((query: string, signal: AbortSignal) =>
+    noteMetadataApi.tags(space, query, signal), [space])
   const [recoveries, setRecoveries] = useState<Recoveries>([])
   const [review, setReview] = useState<{ snapshot: LocalEntry; drafts: Recoveries }>()
   const openingReview = useRef(false)
@@ -62,14 +80,16 @@ export function OfflineNoteEditor({ row, rows, engine, active, hash, account, on
   const stale = useRef(false)
   const serial = useRef(Promise.resolve())
   const live = useRef(true)
+  const activeRef = useRef(active)
+  activeRef.current = active
   const pointer = parseNoteBlockHash(id, hash ?? '')
   const pinned = hash?.startsWith('#note-version-')
   const path = (note: string, suffix = '') => spacePath(space, '/knowledge/notes/' + note + suffix)
   const scope = useMemo(() => ({
-    spaceId: space, hostNoteId: id, personal: true, reading,
-    isCurrent: () => active && live.current,
+    spaceId: space, hostNoteId: id, personal: true, personalSpaceId: space, reading, online, projectId: row.note.project_id,
+    isCurrent: () => activeRef.current && live.current,
     localPreview: (pointer: Parameters<typeof localPreview>[2]) => localPreview(rows, space, pointer),
-  }), [active, id, reading, rows, space])
+  }), [active, id, online, reading, row.note.project_id, rows, space])
 
   useEffect(() => {
     live.current = true
@@ -93,7 +113,7 @@ export function OfflineNoteEditor({ row, rows, engine, active, hash, account, on
     const original = baseline.value.server?.base.version === draft.baseVersion ? baseline.value.server.detail : undefined
     void (async () => {
       await engine.retainDraft(id, draft.editId, {
-        note: id, body: draft.document as OfflineBody,
+        note: id, body: draft.document as OfflineBody, schemaVersion: draft.schemaVersion ?? 1,
         original: original?.content_json as OfflineBody | undefined,
       }, baseline.value.accessEpoch)
       if (draft.title !== baseline.note.title) await engine.retainDraft(id, draft.editId + ':title', {
@@ -157,7 +177,7 @@ export function OfflineNoteEditor({ row, rows, engine, active, hash, account, on
     // boundary closes the view while the normal queue write is in flight.
     let cause: StorageFailure | undefined
     const recovery = engine.retainDraft(id, journal.id, {
-      note: id, original: journal.baseline.note.body, body,
+      note: id, original: journal.baseline.note.body, body, schemaVersion: NOTE_BODY_SCHEMA_VERSION,
     }, journal.baseline.value.accessEpoch).catch((error: unknown) => { cause = deviceFailure(error); return undefined })
     serial.current = serial.current.then(async () => {
       const retained = await recovery
@@ -353,46 +373,103 @@ export function OfflineNoteEditor({ row, rows, engine, active, hash, account, on
   }
 
   const relations = useMemo(() => localGraph(rows, new URLSearchParams({ root: id })), [rows, id])
-  if (reviewReload && !review) return <section data-offline-note-editor="" className="p-4 text-sm">
+  if (reviewReload && !review) return <div className="note-layout relative flex h-full min-w-0"><section data-offline-note-editor="" className="min-w-0 flex-1 p-4 text-sm">
     <p role="status">{t('knowledge_ui.offline.' + reviewReload)}</p>
     {reviewReload !== 'unavailable' && <Button size="sm" variant="outline" onClick={changed} className="mt-2">
       {t('knowledge_ui.offline.retry')}
     </Button>}
-  </section>
+  </section></div>
 
   const files = [...(row.value.server?.files ?? []), ...row.value.queue.flatMap(job => job.intent.kind === 'upload'
     ? [{ id: job.operation, filename: job.intent.filename, size: 0, data: job.intent.data }] : [])]
   const blocked = row.value.conflict || row.value.rejection || row.value.queue[0]?.backoff
   const needsReview = blocked || recoveries.length > 0
-  const editable = !pinned && row.note.status !== 'deleted'
-  return <section ref={surface} className="flex h-full min-h-0 flex-col overflow-y-auto px-3 md:px-6" data-offline-note-editor="" data-note-scroll-pane="">
-    <div className="flex flex-wrap items-center justify-between gap-1 border-b border-border py-2">
-      <p role="status" className="text-sm text-muted-foreground">{t('knowledge_ui.offline.' +
+  async function displayMode(mode: 'outline' | 'document' | null) {
+    try {
+      const entry = await engine.get(id)
+      if (!entry || !live.current) return
+      await engine.enqueue(id, entry.revision, { kind: 'display', mode })
+      if (live.current) changed()
+    } catch {
+      if (live.current) toast.error(t('knowledge_ui.note_input.mode_save_error'))
+    }
+  }
+  const detail = row.value.server?.detail
+  const domain = typeof detail?.focus_area_id === 'string' ? detail.focus_area_id : null
+  const editable = !templateRefreshing && !pinned && row.note.status !== 'deleted' &&
+    Number(row.value.server?.detail.content_schema_version ?? 1) <= NOTE_BODY_SCHEMA_VERSION
+  const metadata = row.value.server?.detail.note_metadata as OfflineNoteMetadata | undefined
+  return <div className="note-layout relative flex h-full min-w-0"><section ref={surface} className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-3 md:px-6" data-offline-note-editor="" data-note-scroll-pane="">
+    {active && bar.slot && createPortal(<>
+      <p role="status" className="px-1 text-xs text-muted-foreground max-sm:max-w-32 sm:text-end">{t('knowledge_ui.offline.' +
         (status === 'saving' ? 'saving' : status === 'failed' ? 'unsaved' : status === 'retained' ? (stopped ? 'draftKept' : 'stale') :
           row.value.queue.length || recoveries.length || committedLocally ? 'savedLocal' : 'savedCloud'))}
         {stopped && (status === 'failed' || status === 'retained') && ' ' + t('knowledge_ui.offline.' + stopped)}</p>
-      <div className="flex items-center gap-1">
-        {status === 'failed' && <Button size="sm" variant="outline" onClick={() => {
-          if (unsaved.current) saveBody(unsaved.current)
-          else rename()
-        }}>{t('knowledge_ui.offline.retry')}</Button>}
-        {!!needsReview && <Button size="sm" variant="outline" onClick={() => void reviewCurrent()}>
-          {t(blocked ? 'knowledge_ui.offline.conflict' : 'knowledge_ui.offline.reviewDraft')}
-        </Button>}
+      {status === 'failed' && <Button size="sm" variant="outline" onClick={() => {
+        if (unsaved.current) saveBody(unsaved.current)
+        else rename()
+      }}>{t('knowledge_ui.offline.retry')}</Button>}
+      {!!needsReview && <Button size="sm" variant="outline" onClick={() => void reviewCurrent()}>
+        {t(blocked ? 'knowledge_ui.offline.conflict' : 'knowledge_ui.offline.reviewDraft')}
+      </Button>}
+      {bar.actions}
+      {!pinned && <Button size="icon-sm" variant="ghost" aria-pressed={outline} aria-label={t('knowledge_ui.workbench.sidePanel')} title={t('knowledge_ui.workbench.sidePanel')}
+        className={cn(phoneCompact, outline && 'bg-accent text-accent-foreground')} onClick={() => setOutline(!outline)}><PanelRight className="size-4" /></Button>}
+      <NoteBarMenu>
+        {editable && <DropdownMenuItem onSelect={() => setReading(!reading)}>
+          {reading ? <PencilLine className="size-4" /> : <BookOpen className="size-4" />}{t(reading ? 'knowledge_ui.workbench.stopReading' : 'knowledge_ui.workbench.startReading')}
+        </DropdownMenuItem>}
+        {editable && <NoteDisplayMenu mode={row.note.display_mode} change={mode => void displayMode(mode)} />}
+        {editable && <DropdownMenuItem className="max-md:hidden" onSelect={() => { setTools(!tools); pinToolbar(!tools) }}>
+          <PanelTop className="size-4" />{t(tools ? 'knowledge_ui.workbench.hideToolbar' : 'knowledge_ui.workbench.showToolbar')}
+        </DropdownMenuItem>}
+        <DropdownMenuItem onSelect={openGraph}><Network className="size-4" />{t('knowledge_ui.workbench.graph')}</DropdownMenuItem>
         {online && openOnline && !needsReview && !row.value.queue.length && status === 'idle' &&
-          <Button size="sm" variant="ghost" onClick={openOnline}>{t('knowledge_ui.offline.onlineTools')}</Button>}
-        <Button size="icon" variant="ghost" aria-label={t('knowledge_ui.workbench.graph')} onClick={openGraph}><Network className="size-4" /></Button>
-      </div>
-    </div>
+          <DropdownMenuItem onSelect={openOnline}>{t('knowledge_ui.offline.onlineTools')}</DropdownMenuItem>}
+        {bar.menu && <DropdownMenuSeparator />}
+        {bar.menu}
+      </NoteBarMenu>
+    </>, bar.slot)}
     {pinned ? <p role="alert" className="p-3 text-sm">{t('knowledge_ui.offline.fixedUnavailable')}</p> : <>
       <Input ref={titleInput} value={title} disabled={!editable} onChange={event => editTitle(event.target.value)}
         maxLength={512} onBlur={rename} onKeyDown={event => {
         if (event.key === 'Enter') event.currentTarget.blur()
       }} aria-label={t('knowledge_ui.workbench.noteTitle')} className="my-3 h-auto border-transparent px-1 text-xl font-semibold shadow-none" />
+      {online && <NotePropertiesCard noteId={id} spaceId={space} active={active} editable={editable && !reading && !blocked}
+        field={<FocusAreaField sourceSpaceId={space} targetKind="object" targetId={id} focusAreaId={domain} compact hideLabel
+          canEdit={editable && !reading && detail?.current_user_can_classify === true}
+          onChanged={() => void engine.refreshNote(id).then(changed, error => toast.error(String(error)))} />}
+        onTemplateApplied={async () => {
+          setTemplateRefreshing(true)
+          try { await engine.refreshNote(id); changed() }
+          finally { setTemplateRefreshing(false) }
+        }}
+        onDefaultDisplay={setDefaultDisplay} canApplyTemplate={!row.value.queue.length && !unsaved.current && status === 'idle'} />}
+      {!online && <details className="mb-3 rounded-lg bg-muted p-3 text-sm">
+        <summary className="cursor-pointer">{t('knowledge_ui.desk.properties')}</summary>
+        <p className="mt-2 text-muted-foreground">{t('knowledge_ui.metadata.offline')}</p>
+        <dl className="mt-2 grid grid-cols-2 gap-2">
+          <dt>{t('focus_area.label')}</dt>
+          <dd>{typeof detail?.focus_area_name === 'string' ? detail.focus_area_name : t(domain ? 'focus_area.unavailable' : 'focus_area.none')}</dd>
+        </dl>
+        {metadata && <>
+          <p className="my-2 font-medium">{(locale.startsWith('zh') && metadata.type_name_zh) || metadata.type_name || t(noteMetadataKey('typeNone'))}</p>
+          <dl className="grid grid-cols-2 gap-2">
+            {Object.values(metadata.values).filter(value => value.definition.show !== 'hidden' && value.definition.kind !== 'note').map(value =>
+              <div className="contents" key={value.definition.id}><dt>{noteFieldLabel(value.definition, locale)}</dt>
+                <dd className="break-words">{renderNoteValue(value, locale, t(noteMetadataKey('yes')), t(noteMetadataKey('no')))}</dd></div>)}
+          </dl>
+          {!!metadata.tags.length && <p className="mt-2 break-words text-muted-foreground">{metadata.tags.map(tag => '#' + tag.tag).join(' · ')}</p>}
+        </>}
+      </details>}
+
       <NoteBlockReferenceScope.Provider value={scope}>
         <NoteLinkHover scope={scope}>
         <RichTextEditor key={mounted.key} ref={editor} initialContent={mountedDocument.note.body} variant="page" active={active}
-          noteTools={{ scope: space + id, reading: reading || !editable, onReadingChange: setReading }}
+          noteTools={{ scope: space + id, reading: reading || !editable, quiet: !tools, onReadingChange: setReading, outlineSlot: outline ? outlineSlot : null,
+            onOutlineJump: () => { if (window.matchMedia?.('(max-width: 767px)').matches) setOutline(false) },
+            displayMode: row.note.display_mode, defaultDisplayMode: defaultDisplay, onDisplayModeChange: editable ? mode => void displayMode(mode) : undefined }}
+          searchNoteTags={online ? searchNoteTags : undefined}
           targetBlockId={pointer?.version === null ? pointer.sourceBlockId : undefined} onMissingBlock={() => setMissing(true)}
           onNoteLinkGesture={event => {
             const target = bodyNoteLink(event.target, space)
@@ -439,4 +516,12 @@ export function OfflineNoteEditor({ row, rows, engine, active, hash, account, on
     {review && <OfflineReview row={review.snapshot} engine={engine} recoveries={review.drafts} online={online}
       close={() => setReview(undefined)} changed={finishReview} open={note => navigate(path(note))} />}
   </section>
+    {outline && !pinned && <aside className="note-source note-panel min-w-0 overflow-y-auto border-l border-border bg-card" aria-label={t('knowledge_ui.workbench.sidePanel')}>
+      <div className="sticky top-0 z-10 flex items-center gap-1 border-b border-border bg-card px-3 py-2">
+        <h2 className="text-sm font-medium">{t('knowledge_ui.workbench.panel_outline')}</h2>
+        <Button size="icon-sm" variant="ghost" className="ms-auto" aria-label={t('knowledge_ui.desk.close')} onClick={() => setOutline(false)}><X className="size-4" /></Button>
+      </div>
+      <div ref={setOutlineSlot} className="p-3" />
+    </aside>}
+  </div>
 }

@@ -1,5 +1,5 @@
 import { seedSpaceMember } from "./support/domainSeeds.js";
-import { countDueSourceConnections, retireLegacyChannelSchedules } from "../src/modules/sources/sourceConnectionScheduler.js";
+import { countDueSourceConnections, syncChannelCollectionSchedule } from "../src/modules/sources/sourceConnectionScheduler.js";
 import type { CustomSourcePipelineDefinition } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import { customSourcePolicyEnvelope, CUSTOM_SOURCE_LIST_PIPELINE } from "./support/customSourceFixtures.js";
@@ -184,24 +184,8 @@ async function insertConnection(input: {
     status === "active" && fetchFrequency !== "manual"
       ? input.nextCheckAt ?? new Date(0).toISOString()
       : null;
-  await db.pool.query(
-    `INSERT INTO scheduler_tasks (
-       id, task_type, task_key, scope_type, scope_id, space_id, user_id, status,
-       next_run_at, last_run_at, state_json, metadata_json, created_at, updated_at
-     ) VALUES (
-       $1, 'source_channel_scan', $2, 'space', $3, $3, $7, $4,
-       $5, NULL, '{}'::jsonb, $6::jsonb, now(), now()
-     )`,
-    [
-      randomUUID(),
-      input.id,
-      SPACE_A,
-      status === "archived" ? "archived" : status === "active" ? "active" : "paused",
-      nextRunAt,
-      JSON.stringify({ source_channel_id: input.id }),
-      owner,
-    ],
-  );
+  // Its collection timing is its channel topic's tick, as every Channel writer sets it.
+  await syncChannelCollectionSchedule(db.pool, input.id, { nextRunAt });
 }
 
 it("counts only readable connections with a runnable due channel", async (ctx) => {
@@ -217,8 +201,7 @@ it("counts only readable connections with a runnable due channel", async (ctx) =
   await db.pool.query("UPDATE source_connections SET visibility = 'space_shared' WHERE id = ANY($1)", [
     ["due-source", "future-source", "manual-source"],
   ]);
-  // The stock migration moves each due time onto its channel topic's tick unchanged; the count reads those ticks.
-  expect(await retireLegacyChannelSchedules(db.pool)).toBe(4);
+  // The count reads the channel topics' ticks.
   expect(await countDueSourceConnections(db.pool, { spaceId: SPACE_A, userId: "scan-viewer" })).toBe(1);
   expect(await countDueSourceConnections(db.pool, { spaceId: SPACE_A, userId: "user-1" })).toBe(2);
 });
@@ -293,9 +276,7 @@ describe("scheduled Channel collection through the goal scheduler", () => {
     const topic = (await db.pool.query(`SELECT id, agent_id, runtime_profile_id, status FROM source_goals WHERE legacy_channel_id = $1`, [connId])).rows[0];
     expect(topic).toMatchObject({ agent_id: null, runtime_profile_id: null, status: "running" });
     expect(jobs[0]!.metadata_json).toMatchObject({ created_by: "source_goal_schedule", source_channel_id: connId, source_goal_id: topic.id });
-    // The retired row is cursor state only; the topic's tick moved past now.
-    const legacy = (await db.pool.query(`SELECT status, next_run_at FROM scheduler_tasks WHERE task_type = 'source_channel_scan' AND task_key = $1`, [connId])).rows[0];
-    expect(legacy).toMatchObject({ status: "archived", next_run_at: null });
+    // The topic's tick moved past now.
     const tick = (await db.pool.query<{ next_run_at: Date }>(`SELECT next_run_at FROM scheduler_tasks WHERE task_type = 'source_goal_tick' AND task_key = $1`, [topic.id])).rows[0];
     expect(tick!.next_run_at.getTime()).toBeGreaterThan(Date.now());
     await collectDue();
@@ -901,10 +882,7 @@ describe("one collection scheduler for Channels", () => {
     await insertConnection({ id: blocked, handlerKind: "built_in", status: "paused" });
     await db.pool.query(`UPDATE source_connections SET name = 'Blocked source' WHERE id = $1`, [blocked]);
     await db.pool.query(`UPDATE source_channels SET status = 'active' WHERE id = $1`, [blocked]);
-    await db.pool.query(
-      `UPDATE scheduler_tasks SET status = 'active', next_run_at = $2 WHERE task_type = 'source_channel_scan' AND task_key = $1`,
-      [blocked, new Date(0).toISOString()],
-    );
+    await syncChannelCollectionSchedule(db.pool, blocked, { nextRunAt: new Date(0).toISOString() });
     const runnable = randomUUID();
     await insertConnection({ id: runnable, handlerKind: "built_in", nextCheckAt: new Date(1000).toISOString() });
 
@@ -976,9 +954,6 @@ describe("one collection scheduler for Channels", () => {
     await db.pool.query(`UPDATE source_goals SET active_version_id = $2, current_version_id = $2 WHERE id = $1`, [goal, version]);
     await collectDue();
     expect(await scanJobs(connId)).toEqual([]);
-    // The plan's takeover snapshot covers this row: it is left exactly as it was.
-    expect(await scanState(connId)).toMatchObject({ status: "active" });
-    expect((await db.pool.query(`SELECT 1 FROM source_goals WHERE legacy_channel_id = $1`, [connId])).rows).toEqual([]);
 
     await db.pool.query(`UPDATE source_goals SET status = 'deleted' WHERE id = $1`, [goal]);
     await collectDue();

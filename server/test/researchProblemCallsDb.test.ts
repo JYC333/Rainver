@@ -9,7 +9,7 @@ import type { RunRecord } from "../src/modules/runs/repository.js";
 import { ResearchContextRepository } from "../src/modules/projectResearch/question/researchContextRepository.js";
 import { ProjectResearchOrchestrator } from "../src/modules/projectResearch/orchestrator.js";
 import { ResearchAcquisitionService } from "../src/modules/projectResearch/pipeline/researchAcquisitionService.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { seedArxivSourceChain,seedRelevantCorpusItem } from "./support/researchSeeds.js";
 import { retainReaderBody } from "./support/readingMaterial.js";
 import { randomUUID } from "node:crypto";
@@ -22,7 +22,7 @@ import { InquiryIterationService } from "../src/modules/inquiry/iterationService
 import { InquiryProblemEngineService } from "../src/modules/inquiry/problemEngineService.js";
 import { createBoundResearchOperation,reconcileResearchCall } from "../src/modules/projectResearch/researchProblemCalls.js";
 import { ResearchProblemResultService } from "../src/modules/projectResearch/researchProblemResults.js";
-import { ResearchOperationCancelService } from "../src/modules/projectResearch/researchOperationCancel.js";
+import { ResearchOperationCancelService, stopResearchProjectOperation } from "../src/modules/projectResearch/researchOperationCancel.js";
 import { ProjectOperationService } from "../src/modules/projects/projectOperationService.js";
 import { acceptedThreadContext,assertAcceptedThreadContext } from "../src/modules/projectResearch/acceptedThreadContext.js";
 import { createResearchWorkflow } from "../src/modules/projectResearch/workflowOntology.js";
@@ -96,10 +96,10 @@ describe('Research call identity and evidence boundary',()=>{
  });
  it('stops a bound call through the generic Operation cancel with its process stop and Step settlement',async()=>{
   const a=await start();
-  await expect(new ProjectOperationService(db.pool).cancel(identity(),project,a.id)).resolves.toMatchObject({id:a.id,status:'cancelled'});
+  await expect(new ProjectOperationService(db.pool).cancel(identity(),project,a.id,stopResearchProjectOperation)).resolves.toMatchObject({id:a.id,status:'cancelled'});
   expect(await step(a.id)).toMatchObject({status:'abandoned',ended_reason:'cancelled'});
   expect((await db.pool.query(`SELECT count(*)::int AS n FROM jobs WHERE job_type='research_operation_cancel' AND payload_json->>'operation_id'=$1`,[a.id])).rows[0].n).toBe(1);
-  await expect(new ProjectOperationService(db.pool).cancel(identity(),project,a.id)).rejects.toMatchObject({statusCode:409});
+  await expect(new ProjectOperationService(db.pool).cancel(identity(),project,a.id,stopResearchProjectOperation)).rejects.toMatchObject({statusCode:409});
  });
  it('starts a new call instead of replaying a failed history extension',async()=>{
   await db.pool.query(`UPDATE project_research_workflows SET state_json=$2::jsonb WHERE object_id=$1`,[workflow,JSON.stringify({research_question:'Why fail?',thread_scope:[{thread_id:thread,version:1,kind:'question',statement:'Why fail?'}],channel_ids:['channel-1'],project_source_binding_ids:['binding-1'],source_post_processing_rule_ids:['rule-1'],report_depth:'quick',monitoring:{active:true},initial_intake:{from:'2025-06-01T00:00:00.000Z'}})]);

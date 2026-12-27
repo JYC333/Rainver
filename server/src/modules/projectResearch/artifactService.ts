@@ -3,12 +3,11 @@ import type { Queryable } from "../routeUtils/common.js";
 import { objectValue } from "../routeUtils/common.js";
 import {ResearchContentReadAuditError} from './workspaceErrors.js';
 import {ContentAccessAuditService} from '../contentAccess/audit.js';
-import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
+import { contentFullReadSql, contentAccessLevelSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { evidenceProvenanceReadableClause, sourceItemReadableClause } from "../sources/sourceItemAccess.js";
 
 const MATRIX_SOURCE_ACCESS = contentResourceDefinition("source_item")!;
-const MATRIX_EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
 
 interface MatrixRow {
   id: string;
@@ -85,8 +84,7 @@ export class ProjectResearchArtifactService {
             pci.evidence_id IS NULL
             OR (
               ee.id IS NOT NULL
-              AND ${contentReadSql("extracted_evidence", "ee", "$3")}
-              AND ${contentAccessLevelSql({ definition: MATRIX_EVIDENCE_ACCESS, alias: "ee", userExpr: "$3" })} = 'full'
+              AND ${contentFullReadSql("extracted_evidence", "ee", "$3")}
               AND ${evidenceProvenanceReadableClause("ee", "$3", true)}
             )
           )

@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {afterEach, beforeAll, beforeEach, describe, expect, it} from 'vitest';
 import type {MyAgent, MyAgentsPage, RainverPlugin} from '@rainver/protocol';
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
-import {PluginHost} from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import {migrateOperationPlugin} from '../src/modules/plugins/operationMigrations.js';
 import {pluginServiceFor} from '../src/modules/plugins/service.js';
 import {withTransaction} from '../src/db/tx.js';
@@ -16,7 +16,7 @@ import {agentsModule} from '../src/modules/agents/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {PgAgentChatRepository} from '../src/modules/agents/repository.js';
 import {PgRunRepository} from '../src/modules/runs/repository.js';
-import {roomAgentUseSql} from '../src/modules/rooms/agentUsageSql.js';
+import {roomAgentUseSql} from '../src/modules/access/roomExecutionAccess.js';
 import {applyOperationPluginEnabledIn} from '../src/modules/plugins/lifecycle.js';
 import {sessionCookieName} from '../src/modules/auth/identity.js';
 import {createHash} from 'node:crypto';
@@ -52,7 +52,7 @@ beforeEach(async () => {
   await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at) VALUES ($1,$2,$3,'Secret plans','active',now(),now())`, [hidden, team, other]);
   config = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
   app = buildModuleServer(config, [systemActionsModule, agentsModule, agentRolesModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   await app.ready();
   __setAuthIdentityForTests({spaceId: home, userId: me});
 });
@@ -123,6 +123,10 @@ describe('My Agents across Spaces', () => {
     expect((await mine('?source=mine')).items.map(item => item.name)).toEqual(['Own helper']);
     expect((await mine('?source=shared')).items.map(item => item.name)).toEqual(['Team helper']);
     expect((await mine('?source=room_only')).items.map(item => item.name)).toEqual(['Private helper']);
+    // One Space narrows the list and its count; a Space the person is not in has none and says nothing else.
+    expect(await mine(`?space=${team}`)).toMatchObject({total: 2, items: [{space_id: team}, {space_id: team}]});
+    expect((await mine(`?space=${home}`)).items.map(item => item.name)).toEqual(['Own helper']);
+    expect(await mine(`?space=${randomUUID()}`)).toMatchObject({total: 0, items: []});
     expect((await app.inject({method: 'GET', url: '/api/v1/me/agents?source=everything'})).statusCode).toBe(422);
 
     // The grant's owner withdraws it: the Room-only entry disappears with it.

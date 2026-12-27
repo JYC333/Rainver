@@ -754,7 +754,7 @@ async function readableIds(
   // configuration still registers (`registeredJobHandlers`). Without that configuration none is shown.
   if (type === "job_handler") {
     if (!catalogs.config || (await activeRole(db, spaceId, userId)) === null) return [];
-    const { registeredJobHandlers } = await import("../jobs/personReads.js");
+    const { registeredJobHandlers } = await import("../jobs/handlerCatalog.js");
     const registry = new Set(await registeredJobHandlers(catalogs.config));
     return ids.filter(id => registry.has(id));
   }
@@ -952,6 +952,14 @@ async function readableIds(
   return decided;
 }
 
+const pointerKeysOf = (group: EgressGroup) => [...group.root, ...group.named].map(pointerKey);
+
+/** Every pointer a stored notice holds. Judged for its recipient (`visibleNoticePointers`) it shows some of these, never another. */
+function storedPointerKeys(metadata: Record<string, unknown>): Set<string> {
+  if (metadata.source_pointer_groups !== undefined) return new Set((parseEgressGroups(metadata.source_pointer_groups) ?? []).flatMap(pointerKeysOf));
+  return new Set(Array.isArray(metadata.source_pointers) ? metadata.source_pointers.filter(isPointer).map(pointerKey) : []);
+}
+
 /**
  * Announces a content egress to each active member of the source Space with
  * only the groups that member may see (`visibleEgressGroups`), judged before
@@ -966,6 +974,9 @@ async function readableIds(
  * never tells one under another: either may be withdrawn while the other still
  * shows. A member who may see none of them gets nothing. `pointerMetadata`
  * carries no pointers of its own.
+ *
+ * An earlier notice is judged only when what it holds could tell a group not yet told: judging costs several
+ * statements, and a Run that pages through a list has one notice for each page it read.
  */
 export async function notifyContentEgress(
   db: Queryable,
@@ -987,47 +998,56 @@ export async function notifyContentEgress(
       // What earlier notices of the record still show: the pointers of their groups bound to no link, and each link
       // group shown — a link told only while one of its records links its ends, so it covers another group's pointers
       // only for as long as that group is the link it told.
-      const told = new Set<string>();
-      const toldLinks: Array<{ records: Set<string>; pointers: Set<string> }> = [];
-      // Each Reader body group shown, by its whole root: judged by the Reader body gates, it tells only a Reader body
-      // group of the same item and body version — never one of general gates, nor they it.
-      const toldReader: Array<{ root: string; pointers: Set<string> }> = [];
-      const earlier = await db.query<{ metadata: Record<string, unknown>; at: string }>(
-        `SELECT pointer_metadata_json AS metadata, created_at::text AS at FROM space_member_notifications
-          WHERE space_id=$1 AND recipient_user_id=$2 AND event_type='content_egress'
-            AND pointer_metadata_json->>'egress_record_id'=$3`,
-        [spaceId, userId, options.dedupeRecordId],
-      );
-      // Only what an earlier notice still shows counts as told: a group of it withdrawn since (a Room
-      // the member left) told nothing that a new group may be left out for.
-      for (const { metadata, at } of earlier.rows) {
-        if ((metadata ?? {}).source_pointer_groups === undefined) {
-          for (const pointer of await visibleNoticePointers(db, spaceId, userId, metadata ?? {}, catalogs, at)) told.add(pointerKey(pointer));
-          continue;
-        }
-        for (const group of await visibleNoticeGroups(db, spaceId, userId, metadata, catalogs, at)) {
-          const pointers = [...group.root, ...group.named].map(pointerKey);
-          if (group.association) toldLinks.push({ records: new Set(group.association.records), pointers: new Set(pointers) });
-          else if (group.reader) toldReader.push({ root: rootKeyOf(group), pointers: new Set(pointers) });
-          else for (const pointer of pointers) told.add(pointer);
-        }
-      }
       // A group bound to no link is told by what earlier groups bound to none still show — never by a link group, which
       // a removed link withdraws. A link group is told when, for each of its records, an earlier group shown by that
       // record shows all it holds: whenever the new group would be shown, so is one of those. Another record linking
       // the same ends (a link removed and made again, or the same ends in another role) tells nothing of it. A Reader
       // body group is told only by an earlier Reader body group of its whole root that shows all it holds, and tells
       // only such a group: whenever either is shown under its own gates, so is the other.
-      shown = shown.filter(group => {
-        const pointers = [...group.root, ...group.named].map(pointerKey);
+      const told = new Set<string>();
+      const toldLinks: Array<{ records: Set<string>; pointers: Set<string> }> = [];
+      // Each Reader body group shown, by its whole root: judged by the Reader body gates, it tells only a Reader body
+      // group of the same item and body version — never one of general gates, nor they it.
+      const toldReader: Array<{ root: string; pointers: Set<string> }> = [];
+      const isTold = (group: EgressGroup): boolean => {
+        const pointers = pointerKeysOf(group);
         if (group.reader) {
           const root = rootKeyOf(group);
-          return !toldReader.some(earlier => earlier.root === root && pointers.every(pointer => earlier.pointers.has(pointer)));
+          return toldReader.some(earlier => earlier.root === root && pointers.every(pointer => earlier.pointers.has(pointer)));
         }
-        if (!group.association) return pointers.some(pointer => !told.has(pointer));
-        return !(group.association.records ?? []).every(record => toldLinks.some(link => link.records.has(record)
+        if (!group.association) return pointers.every(pointer => told.has(pointer));
+        return (group.association.records ?? []).every(record => toldLinks.some(link => link.records.has(record)
           && pointers.every(pointer => link.pointers.has(pointer))));
-      });
+      };
+      const earlier = await db.query<{ metadata: Record<string, unknown> | null; at: string }>(
+        `SELECT pointer_metadata_json AS metadata, created_at::text AS at FROM space_member_notifications
+          WHERE space_id=$1 AND recipient_user_id=$2 AND event_type='content_egress'
+            AND pointer_metadata_json->>'egress_record_id'=$3`,
+        [spaceId, userId, options.dedupeRecordId],
+      );
+      const notices = earlier.rows.map(row => ({ metadata: row.metadata ?? {}, at: row.at, holds: storedPointerKeys(row.metadata ?? {}) }));
+      // The groups that may yet prove told: those of which earlier notices hold every pointer, shown now or not.
+      let open = shown.filter(group => pointerKeysOf(group).every(pointer => notices.some(notice => notice.holds.has(pointer))));
+      // Only what an earlier notice still shows counts as told: a group of it withdrawn since (a Room
+      // the member left) told nothing that a new group may be left out for.
+      for (const { metadata, at, holds } of notices) {
+        open = open.filter(group => !isTold(group));
+        if (!open.length) break;
+        // A link or a Reader body is told by one group that holds all of it, any other group by several together.
+        if (!open.some(group => group.association || group.reader
+          ? pointerKeysOf(group).every(pointer => holds.has(pointer)) : pointerKeysOf(group).some(pointer => holds.has(pointer)))) continue;
+        if (metadata.source_pointer_groups === undefined) {
+          for (const pointer of await visibleNoticePointers(db, spaceId, userId, metadata, catalogs, at)) told.add(pointerKey(pointer));
+          continue;
+        }
+        for (const group of await visibleNoticeGroups(db, spaceId, userId, metadata, catalogs, at)) {
+          const pointers = pointerKeysOf(group);
+          if (group.association) toldLinks.push({ records: new Set(group.association.records), pointers: new Set(pointers) });
+          else if (group.reader) toldReader.push({ root: rootKeyOf(group), pointers: new Set(pointers) });
+          else for (const pointer of pointers) told.add(pointer);
+        }
+      }
+      shown = shown.filter(group => !isTold(group));
     }
     if (!shown.length) continue;
     await db.query(

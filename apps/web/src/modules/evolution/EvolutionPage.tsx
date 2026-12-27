@@ -155,18 +155,17 @@ function AssetEvaluationList({ evaluations }: { evaluations: EvolvableAssetEvalu
 }
 
 export default function EvolutionPage() {
-  const { activeSpaceId, preferredSpaceId, userId } = useSpace()
-  return <ScopedEvolutionPage key={JSON.stringify([activeSpaceId ?? preferredSpaceId, userId])} />
+  const { activeSpaceId, userId } = useSpace()
+  return <ScopedEvolutionPage key={JSON.stringify([activeSpaceId, userId])} />
 }
 
 function ScopedEvolutionPage() {
   const { t, locale } = useAppTranslation()
-  const { activeSpaceId, preferredSpaceId, spaces } = useSpace()
+  const { activeSpaceId: viewSpaceId, spaces } = useSpace()
   // A link from elsewhere (a Run saved as a workflow) names the asset to open.
   const [searchParams] = useSearchParams()
   const requestedAssetIdRef = useRef(searchParams.get(EVOLUTION_ASSET_PARAM))
   requestedAssetIdRef.current = searchParams.get(EVOLUTION_ASSET_PARAM)
-  const viewSpaceId = activeSpaceId ?? preferredSpaceId
   const viewSpaceName = useMemo(
     () => spaces.find(space => space.id === viewSpaceId)?.name ?? viewSpaceId ?? t('evolution.no_space_selected'),
     [spaces, viewSpaceId, t],

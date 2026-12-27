@@ -38,6 +38,8 @@ import {
   type UsageAttribution,
   type UsageObservation,
 } from "../../usage/index.js";
+import { nonBlankString, objectValue } from "../../routeUtils/values.js";
+import { hasUsage } from "../usageFields.js";
 
 const MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_PROXY_USAGE_PARSE_BYTES = 2 * 1024 * 1024;
@@ -298,7 +300,7 @@ export async function handleProviderProxyRequest(
   if (lease.pinned_model && methodMayHaveBody(request.method)) {
     // A request that names no model would let the local server pick one —
     // possibly a cloud-forwarded one — so the pin needs the model named.
-    if (stringValue(recordValue(json?.value).model) !== lease.pinned_model) {
+    if (nonBlankString(objectValue(json?.value).model) !== lease.pinned_model) {
       refuse(403, "provider_proxy_model_not_leased");
       return;
     }
@@ -667,9 +669,9 @@ interface ProxyUsageMetadata {
 function proxyUsageMetadata(body: Buffer): ProxyUsageMetadata | null {
   const parsed = parseJsonObject(body);
   if (!parsed) return null;
-  const usage = recordValue(parsed.usage);
+  const usage = objectValue(parsed.usage);
   return {
-    model: stringValue(parsed.model),
+    model: nonBlankString(parsed.model),
     providerUsage: usage,
   };
 }
@@ -761,34 +763,10 @@ function providerProxyUsageObservation(
 function parseJsonObject(body: Buffer): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(body.toString("utf8"));
-    return recordValue(parsed);
+    return objectValue(parsed);
   } catch {
     return null;
   }
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
-function hasUsage(value: Record<string, unknown>): boolean {
-  return Object.values(value).some(hasUsageValue);
-}
-
-function hasUsageValue(value: unknown): boolean {
-  if (value === null || value === undefined) return false;
-  if (typeof value === "number") return Number.isFinite(value);
-  if (typeof value === "string") return value.trim().length > 0;
-  if (typeof value === "boolean") return true;
-  if (Array.isArray(value)) return value.some(hasUsageValue);
-  if (typeof value === "object") return Object.values(value).some(hasUsageValue);
-  return false;
 }
 
 function listen(server: Server, host: string, port: number): Promise<void> {

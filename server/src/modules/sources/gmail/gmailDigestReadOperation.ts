@@ -1,3 +1,4 @@
+import { inheritDatabaseReadAuthority } from "../../../db/readAuthority.js";
 /**
  * `source.gmail.digest.read` — the mail read of a scheduled digest Run
  * (ADR 0033 phase B), an operation-core query on ADR 0030's sensitive path:
@@ -48,7 +49,7 @@
  * The result reaches the model only; event logs carry neither arguments nor
  * result (`privateToolCalls.ts`); the reply is the delivery conversation's.
  */
-import { GMAIL_DIGEST_LIMITS, type GmailDigestReadInput, type GmailDigestReadOutput, type GmailDigestRuntimeBinding, type OperationActor, type RegisteredSystemActionDefinition } from "@rainver/protocol";
+import { GMAIL_DIGEST_LIMITS, type GmailDigestReadInput, type GmailDigestReadOutput, type OperationActor, type RegisteredSystemActionDefinition } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
 import { getDbPool, getGmailReadControlPool } from "../../../db/pool.js";
 import { runHostWorkOutsideOperation } from "../../../db/operationTransaction.js";
@@ -158,6 +159,14 @@ async function runDelivery(db: Queryable, actor: OperationActor): Promise<{ dige
   return digest ? { digest, delivery } : null;
 }
 
+/** A Project rule's basis on its row as it is now (`projectRuleBasis`), for a check in the middle of a read. */
+async function projectRuleBasisOf(db: Queryable, digestId: string): Promise<{ ok: boolean }> {
+  const row = (await db.query<DigestRow>(`SELECT * FROM gmail_digests WHERE id=$1`, [digestId])).rows[0];
+  if (!row) return { ok: false };
+  const { projectRuleBasis } = await import("./gmailProjectRuleAuthority.js");
+  return projectRuleBasis(db, row);
+}
+
 async function runSession(db: Queryable, actor: OperationActor): Promise<string | null> {
   return (await db.query<{ session_id: string | null }>(`SELECT session_id FROM runs WHERE id=$1 AND space_id=$2`, [actor.run_id, actor.space_id])).rows[0]?.session_id ?? null;
 }
@@ -179,7 +188,14 @@ export function gmailDigestReadRegistration(definitions: ReadonlyMap<string, Reg
       if (actor.principal.kind !== "agent" || !actor.run_id || !actor.on_behalf_of_user_id) throw hidden();
       const facts = await pluginDataFacts(db, config, actor, GMAIL_DIGEST_READ_ACTION, false);
       if (!facts || facts === "pin_mismatch") throw new OperationError("operation_not_granted", 403);
-      const available = await gmailDigestReadAvailable(db, { spaceId: actor.space_id, userId: actor.on_behalf_of_user_id, sessionId: await runSession(db, actor) });
+      let available = await gmailDigestReadAvailable(db, { spaceId: actor.space_id, userId: actor.on_behalf_of_user_id, sessionId: await runSession(db, actor) });
+      // A Project rule's Run reads only on the rule's live basis (`projectRuleBasis`): an offer that expired, ended or was
+      // narrowed below the rule ends its reads now, not at a later heartbeat.
+      const delivered = available ? await runDelivery(db, actor) : null;
+      if (delivered?.digest.ownership === "project") {
+        const { projectRuleBasis } = await import("./gmailProjectRuleAuthority.js");
+        available = (await projectRuleBasis(db, delivered.digest)).ok;
+      }
       scope.policyFacts = {
         plugin_data_class: "sensitive",
         plugin_data_consent: available && facts.consent,
@@ -211,6 +227,9 @@ export function gmailDigestReadRegistration(definitions: ReadonlyMap<string, Reg
         if (state !== "ok") throw refuse(409, state === "fallback" ? "gmail_digest_model_fallback" : "gmail_digest_runtime_changed");
       }
       if (delivery.read_complete) throw refuse(409, "gmail_digest_unavailable");
+      // A Project rule's basis again here, before any mail is fetched: an offer that expired by the clock (no heartbeat ran
+      // since), ended or was narrowed between the authorization and this read ends it now.
+      if (digest.ownership === "project" && !(await projectRuleBasisOf(db, digest.id)).ok) throw refuse(409, "gmail_digest_unavailable");
       const pageIndex = await readsUsed(db, actor);
       if (pageIndex >= GMAIL_DIGEST_LIMITS.readsPerRun) throw refuse(429, "gmail_digest_read_limit");
       if (delivery.error_code) throw refuse(409, "gmail_digest_unavailable");
@@ -252,6 +271,9 @@ export function gmailDigestReadRegistration(definitions: ReadonlyMap<string, Reg
               const admitted = await gmailDigestRunAdmits(db, { spaceId: actor.space_id, ownerUserId: person, runId: actor.run_id! });
               if (!admitted.ok) throw new GmailReadError(409, admitted.code);
               if (admitted.grantId !== grantId) throw new GmailReadError(409, "gmail_digest_unavailable");
+              // A Project rule's whole basis before every send (ADR 0040 §5): its offer live, unexpired by the clock now and
+              // still covering it, its owner still reading the Project — not only when the read started.
+              if (digest.ownership === "project" && !(await projectRuleBasisOf(db, digest.id)).ok) throw new GmailReadError(409, "gmail_digest_unavailable");
               // An automation's next send only while the request's own launch is still the Run's current one on its frozen
               // configuration and no fallback was reported: a relaunch or a reported fallback stops the read here, before
               // Gmail is asked for another message, not only at the release (ADR 0034, 0037).
@@ -361,14 +383,14 @@ async function boundRelease(client: Queryable, config: ServerConfig, deadlineAt:
   signal?.addEventListener("abort", cancel, { once: true });
   // An abort during the marker query fired before the listener existed.
   if (expired()) cancel();
-  const db: Queryable = {
+  const db = inheritDatabaseReadAuthority<Queryable>(client, {
     async query(sql, params) {
       if (expired()) throw withheld();
       await client.query(`SELECT set_config('lock_timeout',$1,true), set_config('statement_timeout',$2,true)`, timeouts());
       if (expired()) throw withheld();
       return client.query(sql, params);
     },
-  };
+  });
   return {
     db,
     assertLive() { if (expired()) throw withheld(); },
@@ -396,8 +418,13 @@ async function releaseWithin(db: Queryable, config: ServerConfig, actor: Operati
   // The delivery conversation's readers: the owner alone in their private conversation, or a Room's or the
   // mainline's roster, Project readers and the Run's own audience, every one of whom still reads the digest's
   // Project (ADR 0033 phase B) — the one rule of `gmailDigestConversationAdmits`.
-  const digestRow = (await db.query<{ kind: string; runtime_binding: GmailDigestRuntimeBinding | null }>(`SELECT kind,runtime_binding FROM gmail_digests WHERE id=$1 AND space_id=$2`, [facts.digestId, actor.space_id])).rows[0];
+  const digestRow = (await db.query<DigestRow>(`SELECT * FROM gmail_digests WHERE id=$1 AND space_id=$2`, [facts.digestId, actor.space_id])).rows[0];
   const kind = digestRow?.kind;
+  // The same basis check as every other step of a Project rule, at the release of the mail itself (ADR 0040 §5).
+  if (digestRow?.ownership === "project") {
+    const { projectRuleBasis } = await import("./gmailProjectRuleAuthority.js");
+    if (digestRow.project_id !== facts.projectId || !(await projectRuleBasis(db, digestRow)).ok) throw withheld();
+  }
   if (facts.sentIds?.length && (kind !== "application" || !digestRow.runtime_binding?.sent_from)) throw withheld();
   const conversation = kind && run.session_id ? await gmailDigestConversationAdmits(db, {
     spaceId: actor.space_id, ownerUserId: person, projectId: facts.projectId, sessionId: run.session_id, runId: run.id, ownerOnly: kind === "application" }) : null;
@@ -447,9 +474,9 @@ async function releaseWithin(db: Queryable, config: ServerConfig, actor: Operati
     });
   }
   await db.query(
-    `INSERT INTO gmail_read_audit_events (id,space_id,owner_user_id,actor_user_id,gmail_connection_id,project_id,selection_id,operation,
-       google_thread_id,item_count,truncated,request_id,run_id,agent_id,accessed_at)
-     VALUES (gen_random_uuid()::text,$1,$2,$2,$3,$9,NULL,'digest_read',NULL,$4,$5,$6,$7,$8,clock_timestamp())`,
+    `INSERT INTO gmail_read_audit_events (id,space_id,owner_user_id,actor_user_id,gmail_connection_id,project_id,operation,
+       item_count,truncated,request_id,run_id,agent_id,accessed_at)
+     VALUES (gen_random_uuid()::text,$1,$2,$2,$3,$9,'digest_read',$4,$5,$6,$7,$8,clock_timestamp())`,
     [actor.space_id, person, facts.snapshot.connectionId, facts.messageIds.length, facts.truncated, facts.requestId.slice(0, 128) || run.id, run.id, actor.agent_id ?? actor.principal.id, facts.projectId],
   );
   // A frozen message that turned ineligible (spam, trash, sent, draft, chat) before it was read was examined and

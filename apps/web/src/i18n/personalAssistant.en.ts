@@ -1,6 +1,7 @@
 export const personalAssistantEn = {
   personal_assistant: {
     unsent: 'Unsent',
+    members: 'Members · {{names}}',
     recipient: 'To {{name}}',
     participant_on_send: 'Sending will update participants',
     participant_help: 'Send “Invite Ada to this conversation”, “Make Ada the chair” or “Remove Ada from this conversation”. Address up to three members with @Ada @Bob. Each sees only their own messages. WeChat always uses Assistant.',

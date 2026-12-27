@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
@@ -135,7 +136,7 @@ describe("memoryAccessChangeDb", () => {
         provenance_entries: [{ source_type: "user_confirmation", source_id: ADMIN, source_trust: "user_confirmed" }],
       }), ADMIN],
     );
-    await expect(new PgProposalApplyService(config()).accept(proposalId, { spaceId: SPACE, userId: ADMIN }))
+    await expect(new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(proposalId, { spaceId: SPACE, userId: ADMIN }))
       .rejects.toMatchObject({ statusCode: 409, detail: expect.objectContaining({ code: "memory_owner_sharing_required" }) });
     const head = await db.pool.query<{ visibility: string }>(`SELECT visibility FROM memory_entries WHERE id = $1`, [memoryId]);
     expect(head.rows[0]!.visibility).toBe("private");
@@ -165,10 +166,10 @@ describe("memoryAccessChangeDb", () => {
       return proposalId;
     };
     const intoProject = await propose({ target_scope: "project", target_visibility: "space_shared", project_id: PROJECT });
-    await expect(new PgProposalApplyService(config()).accept(intoProject, { spaceId: SPACE, userId: ADMIN }))
+    await expect(new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(intoProject, { spaceId: SPACE, userId: ADMIN }))
       .rejects.toMatchObject({ statusCode: 409, detail: expect.objectContaining({ code: "memory_owner_sharing_required" }) });
     const handOver = await propose({ target_visibility: "private", owner_user_id: ADMIN });
-    await expect(new PgProposalApplyService(config()).accept(handOver, { spaceId: SPACE, userId: ADMIN }))
+    await expect(new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(handOver, { spaceId: SPACE, userId: ADMIN }))
       .rejects.toMatchObject({ statusCode: 409, detail: expect.objectContaining({ code: "memory_owner_sharing_required" }) });
     const head = await db.pool.query<{ scope_type: string; owner_user_id: string; status: string }>(
       `SELECT scope_type, owner_user_id, status FROM memory_entries WHERE id = $1`, [memoryId],
@@ -221,7 +222,7 @@ describe("memoryAccessChangeDb", () => {
       }), OWNER],
     );
     // Reviewed by the Space owner: the revision keeps the audience it had.
-    await new PgProposalApplyService(config()).accept(proposalId, { spaceId: SPACE, userId: ADMIN });
+    await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(proposalId, { spaceId: SPACE, userId: ADMIN });
     const head = await db.pool.query<{ id: string }>(
       `SELECT id FROM memory_entries WHERE supersedes_memory_id = $1 AND status = 'active'`,
       [memoryId],
@@ -256,11 +257,11 @@ describe("memoryAccessChangeDb", () => {
 
     // The Project narrows the record before anyone accepts: the applier asks again.
     await db.pool.query(`UPDATE activity_records SET visibility = 'private' WHERE id = $1`, [sharedCapture]);
-    await expect(new PgProposalApplyService(config()).accept(proposal!.id, { spaceId: SPACE, userId: ADMIN }))
+    await expect(new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(proposal!.id, { spaceId: SPACE, userId: ADMIN }))
       .rejects.toMatchObject({ statusCode: 409, detail: expect.objectContaining({ code: "memory_source_audience" }) });
 
     await db.pool.query(`UPDATE activity_records SET visibility = 'space_shared' WHERE id = $1`, [sharedCapture]);
-    await new PgProposalApplyService(config()).accept(proposal!.id, { spaceId: SPACE, userId: ADMIN });
+    await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(proposal!.id, { spaceId: SPACE, userId: ADMIN });
     const memory = await db.pool.query<{ scope_type: string; project_id: string; visibility: string }>(
       `SELECT scope_type, project_id, visibility FROM memory_entries WHERE space_id = $1 AND status = 'active'`,
       [SPACE],

@@ -1,16 +1,17 @@
 import {spacePath} from '../../core/navigation'
 import {topicTitle} from './topics/topicTitle'
 import {RefreshCw} from 'lucide-react'
-import {useEffect,useRef,useState} from 'react'
+import {useEffect,useMemo,useRef,useState} from 'react'
 import {RuntimeSessionConfigSelectionSchema,SourceGoalSafeTextSchema,type SourceGoalDetail} from '@rainver/protocol'
 import type {ChatActionPreview,RunTurn} from '../../types/api'
 import {runsApi,sourceGoalsApi} from '../../api/client'
+import {isConversationAccessRefusal} from '../../lib/conversationPageCache'
 import {AgentExecutionPicker,type AgentExecutionSelection} from '../../components/agents/AgentExecutionPicker'
 import {Button} from '../../components/ui/button'
 import {SpaceLink} from '../../core/spaceNav'
 import {useAppTranslation} from '../../i18n'
 import {ActionPreviewCards} from '../conversation/ActionPreviewCard'
-import {ConversationView} from '../conversation/ConversationView'
+import {ConversationEntryView,ConversationView,type ConversationEntry} from '../conversation/ConversationView'
 import {useConversationDraft} from '../conversation/useConversationDraft'
 import {SourceGoalPreviewResult} from './SourceGoalPreviewResult'
 import {pendingDispatchState,sourceGoalErrorKind} from './sourceGoalErrors'
@@ -71,7 +72,7 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
      setError({ code: latestUser.metadata_json.source_goal_dispatch_error ?? 'source_goal_dispatch_failed' })
    }
  }, [detail.messages, latestUser, dispatchRefusal])
- useEffect(()=>{if(!active)return;const c=new AbortController();setStreamDisconnected(false);void runsApi.streamTurn(active.id,{spaceId,signal:c.signal,onTurn:next=>{if(!c.signal.aborted)setTurn(next)}}).then(()=>reload()).catch(()=>{if(!c.signal.aborted){setStreamDisconnected(true);void reload().catch(e=>{if(!c.signal.aborted)setError(e)})}});return()=>c.abort()},[active?.id,spaceId,reload])
+ useEffect(()=>{if(!active)return;const c=new AbortController();setStreamDisconnected(false);void runsApi.streamTurn(active.id,{spaceId,signal:c.signal,onTurn:next=>{if(!c.signal.aborted)setTurn(next)}}).then(()=>reload()).catch(error=>{if(!c.signal.aborted){if(isConversationAccessRefusal(error))setTurn(null);setStreamDisconnected(true);void reload().catch(e=>{if(!c.signal.aborted)setError(e)})}});return()=>c.abort()},[active?.id,spaceId,reload])
  function submitMessage(content: string, key: string, signal?: AbortSignal) {
    return sourceGoalsApi.message(id, content, key, {spaceId, signal}, {
      ...(execution.agent_id && execution.runtime_profile_id ? execution : {}), search_path: searchPath,
@@ -92,22 +93,33 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
  }
  const version=detail.versions.find(v=>v.id===goal.current_version_id);const versionPreviews=detail.previews.filter(p=>p.version_id===version?.id);const latestPreview=versionPreviews[0];const preview=latestPreview?.status==='ready'&&Date.parse(latestPreview.expires_at)>Date.now()?latestPreview:undefined;const previewExhausted=versionPreviews.length>=3
  const previewInFlight=detail.previews.some(p=>p.version_id===goal.current_version_id&&p.status==='running')
- const progress=goal.execution?<div role="status" aria-live="polite" className="flex items-start gap-2 text-sm text-muted-foreground"><div className="space-y-1"><p>{goal.execution.phase==='working'&&goal.execution.last_action?text('executionAction.'+goal.execution.last_action):text('executionPhase.'+goal.execution.phase)}</p>{streamDisconnected&&active&&<p>{text('progressDisconnected')}</p>}{goal.execution.failure_reason&&<p>{text('executionFailure.'+goal.execution.failure_reason)}</p>}{goal.execution.block_reason&&<p>{text('executionBlock.'+goal.execution.block_reason)}</p>}</div><Button size="icon" variant="ghost" aria-label={text('refreshProgress')} title={text('refreshProgress')} onClick={()=>void act(reload)}><RefreshCw className="size-3.5"/></Button></div>:null
- const approvalCards=<ActionPreviewCards continueAfterDecision={false} previews={detail.action_previews??[]} viewerUserId={userId} onDecision={canManage?async()=>{await reload()}:undefined}/>
- const entries=(detail.messages??[]).filter(m=>m.role==='user'||m.role==='assistant').map(m=>({id:m.id,role:m.role as 'user'|'assistant',content:m.content,runId:m.run_id??undefined,turn:undefined as RunTurn|null|undefined,extra:<ActionPreviewCards continueAfterDecision={false} previews={detail.action_previews!==undefined&&m.run_id===detail.agent_runs[0]?.id?[]:Array.isArray(m.metadata_json?.action_previews)?m.metadata_json.action_previews as ChatActionPreview[]:[]} viewerUserId={userId} onDecision={canManage?async()=>{await reload()}:undefined}/>}))
- if(active&&!entries.some(e=>e.role==='assistant'&&e.runId===active.id))entries.push({id:`run:${active.id}`,role:'assistant',content:'',runId:active.id,extra:<>{progress}{approvalCards}</>,turn:turn?.run_id===active.id?turn:null})
- else if(progress||detail.action_previews?.length){
+ // The rows are made from what was read and never from the draft, so typing leaves them as they are drawn. A streamed
+ // frame draws the running turn's row alone.
+ const onDecision=useMemo(()=>canManage?async()=>{await reload()}:undefined,[canManage,reload])
+ const showStreamLost=streamDisconnected&&!!active
+ const status=useMemo(()=>{
+  const text=(k:string)=>t(`sourceGoals.${k}`);const execution=goal.execution
+  if(!execution&&!detail.action_previews?.length)return null
+  return <>
+   {execution&&<div role="status" aria-live="polite" className="flex items-start gap-2 text-sm text-muted-foreground"><div className="space-y-1"><p>{execution.phase==='working'&&execution.last_action?text('executionAction.'+execution.last_action):text('executionPhase.'+execution.phase)}</p>{showStreamLost&&<p>{text('progressDisconnected')}</p>}{execution.failure_reason&&<p>{text('executionFailure.'+execution.failure_reason)}</p>}{execution.block_reason&&<p>{text('executionBlock.'+execution.block_reason)}</p>}</div><Button size="icon" variant="ghost" aria-label={text('refreshProgress')} title={text('refreshProgress')} onClick={()=>void act(reload)}><RefreshCw className="size-3.5"/></Button></div>}
+   <ActionPreviewCards continueAfterDecision={false} previews={detail.action_previews??[]} viewerUserId={userId} onDecision={onDecision}/>
+  </>
+ },[goal.execution,detail.action_previews,showStreamLost,act,reload,userId,onDecision,t])
+ const liveRunId=active&&!messages.some(m=>m.role==='assistant'&&m.run_id===active.id)?active.id:undefined
+ const savedRows=useMemo(()=>{
   const latestRunId=detail.agent_runs[0]?.id
-  let index=entries.length-1
-  for(;index>=0;index--){
-   const entry=entries[index]
-   if(entry.role==='assistant'&&entry.runId===latestRunId)break
+  const entries:ConversationEntry[]=(detail.messages??[]).flatMap(m=>m.role==='user'||m.role==='assistant'?[{id:m.id,role:m.role,content:m.content,runId:m.run_id??undefined,extra:<ActionPreviewCards continueAfterDecision={false} previews={detail.action_previews!==undefined&&m.run_id===latestRunId?[]:Array.isArray(m.metadata_json?.action_previews)?m.metadata_json.action_previews as ChatActionPreview[]:[]} viewerUserId={userId} onDecision={onDecision}/>}]:[])
+  if(!liveRunId&&status){
+   const planned=entries.filter(entry=>entry.role==='assistant'&&entry.runId===latestRunId).at(-1)
+   if(planned)planned.extra=status
+   else entries.push({id:'planning-status',role:'assistant',content:'',extra:status})
   }
-  const extra=<>{progress}{approvalCards}</>
-  if(index>=0)entries[index].extra=extra
-  else entries.push({id:'planning-status',role:'assistant',content:'',runId:undefined,turn:undefined,extra})
- }
- if(error!=null&&['apiDecision','apiPathDecision'].includes(sourceGoalErrorKind(error)))entries.push({id:'api-question',role:'assistant',content:text(sourceGoalErrorKind(error)),runId:undefined,turn:undefined,extra:<></>})
+  return entries.map(entry=><ConversationEntryView key={entry.id} entry={entry}/>)
+ },[detail.messages,detail.agent_runs,detail.action_previews,liveRunId,status,userId,onDecision])
+ const liveTurn=turn?.run_id===liveRunId?turn:null
+ const liveRow=useMemo(()=>liveRunId&&<ConversationEntryView key={liveRunId} entry={{id:`run:${liveRunId}`,role:'assistant',content:'',runId:liveRunId,turn:liveTurn,extra:status}}/>,[liveRunId,liveTurn,status])
+ const errorKind=error==null?undefined:sourceGoalErrorKind(error)
+ const question=errorKind==='apiDecision'||errorKind==='apiPathDecision'?text(errorKind):undefined
  const composerBlocked=(unbound&&(!execution.agent_id||!execution.runtime_profile_id))||!canManage||busy||!!active||!!pendingDispatch||sourceGoalErrorKind(error)==='errorStopped'
  const voiceDestination = !composerBlocked && (searchPath !== 'agent' || nativeAvailable) ? {
   title: topicTitle(goal, t('conversation_ui.voice.open_original')),
@@ -152,10 +164,12 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
     </section>}
    </div>
   </div></details>
-   <section aria-label={text('conversation')} className="flex min-h-0 flex-1 flex-col"><ConversationView inputAttachmentsEnabled={false} entries={entries} pendingControls={pendingDispatch && canManage && (dispatchBlocked
+   <section aria-label={text('conversation')} className="flex min-h-0 flex-1 flex-col"><ConversationView inputAttachmentsEnabled={false} empty={!savedRows.length&&!liveRow&&question===undefined} pendingControls={pendingDispatch && canManage && (dispatchBlocked
        // Inside the adjustment dialog the page's alert sits behind the modal: the recovery is stated here too.
        ? <p role="alert" className="text-sm text-muted-foreground">{text('errorIsolatedConversation')}</p>
        : !active && <Button variant="outline" size="sm" disabled={busy} onClick={() => void resumeDispatch()}>{text('resumeDispatch')}</Button>)}
-       sending={busy||!!active} loadingHistory={false} input={draft.value} onInputChange={value=>{if(value!==draft.value)requestKey.current=crypto.randomUUID();draft.setValue(value)}} onSend={()=>void send()} voiceDestination={voiceDestination} onVoiceSend={text=>void send(text)} placeholder={text('placeholder')} emptyTitle={text('adjust')} emptyDescription={String(detail.versions.find(v=>v.id===goal.active_version_id)?.plan_json.summary??(isChannelTopic(goal)?'':goal.intent_json.intent)??'').slice(0,240)} composerDisabled={composerBlocked} composerNote={text('noSecrets')+' '+t('sourceGoals.cycleAgreement',{count:goal.budget_json.agent_attempts??2})} projectId={goal.project_id}/></section>
+       awaitingTurn={(busy||!!active)&&(!liveTurn||question!==undefined)} sending={busy||!!active} loadingHistory={false} input={draft.value} onInputChange={value=>{if(value!==draft.value)requestKey.current=crypto.randomUUID();draft.setValue(value)}} onSend={()=>void send()} voiceDestination={voiceDestination} onVoiceSend={text=>void send(text)} placeholder={text('placeholder')} emptyTitle={text('adjust')} emptyDescription={String(detail.versions.find(v=>v.id===goal.active_version_id)?.plan_json.summary??(isChannelTopic(goal)?'':goal.intent_json.intent)??'').slice(0,240)} composerDisabled={composerBlocked} composerNote={text('noSecrets')+' '+t('sourceGoals.cycleAgreement',{count:goal.budget_json.agent_attempts??2})} projectId={goal.project_id}>
+     {savedRows}{liveRow}{question!==undefined&&<ConversationEntryView entry={{id:'api-question',role:'assistant',content:question}}/>}
+   </ConversationView></section>
  </div>
 }

@@ -65,6 +65,21 @@ Proposals are the product review and application boundary for durable mutations.
   content-readable, and — for a Run's proposal — inside a Room the caller can
   read. Each decision then adds its own authority.
 
+Source-decision proposal selection uses the shared predicates in
+`retrieval/sourceDecisionProposalSql.ts`. Readers that display the selected
+content still apply the source and report release checks in
+`retrieval/proposalReportRelease.ts`.
+
+The shared Proposal row projection in `proposals/rowProjection.ts` formats
+cards and provenance for the modules that create them. Viewer-facing reads use
+`PgProposalRepository` to apply content and Room visibility before projecting a
+row, then recheck current release of the projected fields.
+
+The Proposal composition supplies Source rule, Source Goal and Project Monitoring
+commands to the Project resource request applier. The applier runs the command for
+the original requester inside the approval transaction after checking the
+resource, the approval and its recorded revision.
+
 ## Application Rules
 
 - The server apply service must run the `proposal.apply` policy gate before

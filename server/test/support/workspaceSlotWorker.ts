@@ -1,3 +1,5 @@
+import { composeServerRuntime } from "../../src/composition/runtime.js";
+import { settleRunBehindJob } from "../../src/modules/runs/jobSettlement.js";
 import {randomUUID} from 'node:crypto';
 import {PgRunRepository} from '../../src/modules/runs/repository.js';
 import {invocationDelivery} from './runtimeDelivery.js';
@@ -18,6 +20,7 @@ export async function createWorkspaceSlotWorker(db:{pool:import('pg').Pool;conne
  const {NO_PROVIDER_BINDINGS}=await import('../../src/modules/runs/remoteHostCliAdapter.js');
  await db.pool.query("INSERT INTO room_agent_members(id,space_id,room_id,agent_id,role,status,created_at,updated_at) VALUES($1,$2,$3,$4,'member','active',now(),now()) ON CONFLICT DO NOTHING",[randomUUID(),SPACE,roomId,AGENT]);
  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:'/tmp/rainver-slot-worker-fixture'});
+ composeServerRuntime(config);
  const registry=new HostConnectionRegistry(),host=new SyntheticAcpHost(registry,HOST).connect();
  const repository=new PgRunRepository(db.pool,config);
  const orchestration=new RunOrchestrationService(config,repository,{
@@ -30,7 +33,7 @@ export async function createWorkspaceSlotWorker(db:{pool:import('pg').Pool;conne
   runtimeContextGateway:{async preview(){throw new Error('unused');},async prepareInvocation(){return {...invocationDelivery('Complete fixture'),runtime_key:'opencode'};},async acknowledgeDelivery(){return {};},async finalizeInvocation(){return {};}} as never,
   hostCli:{connectionRegistry:registry,bindings:NO_PROVIDER_BINDINGS},
  });
- const queue=new PgJobQueueRepository(db.pool),handlers=new JobHandlerRegistry();
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),handlers=new JobHandlerRegistry();
  const materializer=RunMaterializationService.fromConfig(config);
  handlers.register('agent_run',job=>handleAgentRun(job,orchestration,materializer,repository,config));
  const job=await queue.enqueue({job_type:'agent_run',space_id:SPACE,user_id:OWNER,agent_id:AGENT,payload:{run_id:runId}});

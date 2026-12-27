@@ -13,14 +13,10 @@ import { GmailMonitorMailboxChoice, gmailMonitorMailboxAcceptable, type GmailMon
 import { ScheduleRequestChoice, scheduleRequestAcceptable, type ScheduleRequestChoiceState } from './ScheduleRequestChoice'
 import { OwnMonitoringStatusPanel } from './OwnMonitoringStatusPanel'
 import { INFORMATION_FOLLOW_ACTION, InformationFollowCardDetails, informationFollowOutcome, informationFollowRefusal, informationFollowTitle } from '../information_center/InformationFollowCardDetails'
-import type { InformationFollowCard } from '@rainver/protocol'
+import { FILE_SHARE_ACTION, FileShareCardDetails, fileShareRefusal } from './FileShareCardDetails'
+import type { FileShareCard, InformationFollowCard } from '@rainver/protocol'
 
 export type ActionDecision = 'accept' | 'reject'
-/**
- * Withdrawn Gmail cards (ADR 0033 §6): the hand-off and the in-place private check. Their owner-only cards are
- * history only — never decided, continued or linked. Gmail is now read in the conversation itself.
- */
-const WITHDRAWN_GMAIL_ACTIONS: ReadonlySet<string> = new Set(['source.gmail.private_read.request', 'source.gmail.private_check.request'])
 /**
  * Owner-only Gmail cards. Their decision is complete on its own (the server runs or records what was accepted);
  * none of them offers the generic "continue to next step", which would start an unrelated Agent follow-up.
@@ -83,13 +79,13 @@ export function ActionPreviewCards({
 }
 
 /**
- * Owner-only Gmail cards decided on their own: the decision does not continue
+ * Owner-only cards decided on their own: the decision does not continue
  * the conversation's Agent turn. An application-update card (ADR 0036) is too
  * where the surface has no decision handler (the direct Agent chat): its Agent,
  * model and revision are chosen and accepted on the card itself, never through
  * a Proposal entry that cannot show them.
  */
-const STANDALONE_OWNER_ACTIONS = new Set(['source.gmail.digest.propose', MONITOR_ACTION])
+const STANDALONE_OWNER_ACTIONS = new Set(['source.gmail.digest.propose', MONITOR_ACTION, FILE_SHARE_ACTION])
 
 /**
  * Completed actions belong to the Run audit; personal proposals stay private. A person's own status panel
@@ -133,10 +129,12 @@ function ActionPreviewCard({
   const [followCard, setFollowCard] = useState<InformationFollowCard | null>(null)
   const [followOutcome, setFollowOutcome] = useState<string | null>(null)
   const followAction = preview.action_id === INFORMATION_FOLLOW_ACTION
-  const withdrawn = WITHDRAWN_GMAIL_ACTIONS.has(preview.action_id)
+  // The file a share card names, read from its owner's own Proposal: the stored preview says only that there is one.
+  const [shareCard, setShareCard] = useState<FileShareCard | null>(null)
+  const shareAction = preview.action_id === FILE_SHARE_ACTION
   // Owner-only cards decided by their owner alone: the decision never continues the Agent's turn.
   const gmailCard = preview.action_id.startsWith(OWNER_GMAIL_CARD_PREFIX) || preview.action_id === SCHEDULE_REQUEST_ACTION
-  const decidable = !withdrawn && (standaloneDecision || Boolean(onDecision)) && !pendingPatch && !checkingStatus && status === 'proposed' && Boolean(preview.proposal_id)
+  const decidable = (standaloneDecision || Boolean(onDecision)) && !pendingPatch && !checkingStatus && status === 'proposed' && Boolean(preview.proposal_id)
   const choosesExecution = decidable && APPLICATION_EXECUTION_ACTIONS.has(preview.action_id) && Boolean(preview.decidable_by_user_id)
   // Accepting needs the configuration and model saved on the card, shown on both levels, and the revision it shows; until
   // the choice is known, while another configuration waits for its model and while a choice is still being saved,
@@ -159,9 +157,11 @@ function ActionPreviewCard({
     // The server redraws the whole card (every part of a combined card) for what is chosen now.
     if (next.summary) setLiveSummary(next.summary)
   }
-  const canContinue = !withdrawn && !gmailCard && !standaloneDecision && continueAfterDecision && Boolean(onDecision) && (status === 'auto_applied' || status === 'rejected') && !resultMessage
+  const canContinue = !gmailCard && !standaloneDecision && continueAfterDecision && Boolean(onDecision) && (status === 'auto_applied' || status === 'rejected') && !resultMessage
   const appliedDescription = followOutcome ?? (preview.action_id === SCHEDULE_REQUEST_ACTION
     ? t('schedule_rule.request.applied')
+    : shareAction
+    ? t('mixed_surfaces.file_share.applied')
     : preview.action_id === 'project.propose_definition'
     ? t('mixed_surfaces.action_preview.action_project_definition_saved')
     : preview.action_id === 'inquiry.promote_knowledge'
@@ -173,7 +173,7 @@ function ActionPreviewCard({
     completed: t('mixed_surfaces.action_preview.status_completed'),
     failed: t('mixed_surfaces.action_preview.status_failed'),
     rejected: t('mixed_surfaces.action_preview.status_rejected'),
-    superseded: t('mixed_surfaces.action_preview.status_superseded'),
+    superseded: t(shareAction ? 'mixed_surfaces.file_share.status_superseded' : 'mixed_surfaces.action_preview.status_superseded'),
     expired: t('mixed_surfaces.action_preview.status_expired'),
   }
   const riskLabel = preview.risk_level === 'low'
@@ -196,14 +196,15 @@ function ActionPreviewCard({
     proposalsApi.get(preview.proposal_id, scope).then(proposal => {
       if (cancelled) return
       const live = proposalStatus(proposal)
-      setStatus(withdrawn && live === 'proposed' ? 'expired' : live);if(proposal.status==='accepted')setResultMessage(null)
+      setStatus(live);if(proposal.status==='accepted')setResultMessage(null)
       if (followAction) setFollowCard(proposal.information_follow ?? null)
+      if (shareAction) setShareCard(proposal.file_share ?? null)
     }).catch(() => { /* retain the auditable snapshot when refresh is unavailable */ })
       .finally(() => {
         if (!cancelled) setCheckingStatus(false)
       })
     return () => { cancelled = true }
-  }, [preview.proposal_id, scope, withdrawn, followAction])
+  }, [preview.proposal_id, scope, followAction, shareAction])
 
   const continueAfterDecisionAction = async (action: ActionDecision, applied = appliedDescription) => {
     if (!onDecision) return
@@ -247,7 +248,7 @@ function ActionPreviewCard({
       const changed = (choosesExecution || choosesMailbox || choosesItem) && code === 'proposal_revision_changed'
       // A monitor card older than a pause of the same monitor never resumes it: say why and what to do instead.
       setError(changed ? t(choosesItem ? 'schedule_rule.request.card_changed' : 'gmail_ui.execution.card_changed') : choosesMailbox && code === 'gmail_monitor_card_outdated' ? t('gmail_ui.monitors.card_outdated')
-        : (followAction ? informationFollowRefusal(code ?? null, t) : null) ?? errMsg(decisionError))
+        : (followAction ? informationFollowRefusal(code ?? null, t) : shareAction ? fileShareRefusal(code, t) : null) ?? errMsg(decisionError))
       // A refused acceptance of a card chosen on: show it again as it stands now before anything else is accepted.
       if (choosesExecution && action === 'accept') { setExecution(null); setExecutionReload(n => n + 1) }
       if (choosesMailbox && action === 'accept') { setMailbox(null); setExecutionReload(n => n + 1) }
@@ -267,19 +268,19 @@ function ActionPreviewCard({
   }
 
   const description = resultMessage
-    ?? (withdrawn ? t(preview.action_id === 'source.gmail.private_check.request' ? 'gmail_ui.private_check.withdrawn' : 'gmail_ui.private_read.withdrawn') : null)
     ?? (status === 'auto_applied' ? appliedDescription : null)
-    ?? (status === 'superseded' ? t('mixed_surfaces.action_preview.superseded_description') : null)
+    ?? (status === 'superseded' ? t(shareAction ? 'mixed_surfaces.file_share.newer_version' : 'mixed_surfaces.action_preview.superseded_description') : null)
     ?? (status === 'expired' ? t('mixed_surfaces.action_preview.expired_description') : null)
   return (
     <div className="rounded-md border border-border bg-background p-3 text-foreground">
       <div className="flex items-center justify-between gap-2">
-        <span className="min-w-0 break-words text-xs font-medium">{preview.action_id === SCHEDULE_REQUEST_ACTION ? t('schedule_rule.request.title') : followCard ? informationFollowTitle(followCard, t) : preview.title ?? preview.proposal_type ?? preview.action_id}</span>
+        <span className="min-w-0 break-words text-xs font-medium">{preview.action_id === SCHEDULE_REQUEST_ACTION ? t('schedule_rule.request.title') : followCard ? informationFollowTitle(followCard, t) : shareCard ? t('mixed_surfaces.file_share.title', { project: shareCard.project_name }) : preview.title ?? preview.proposal_type ?? preview.action_id}</span>
         <span className="shrink-0 whitespace-nowrap text-[10px] uppercase text-muted-foreground">
           {checkingStatus ? t('mixed_surfaces.action_preview.checking_status') : statusLabels[status]}
         </span>
       </div>
       {followCard ? <InformationFollowCardDetails card={followCard} pending={status === 'proposed'} />
+        : shareCard ? <FileShareCardDetails card={shareCard} pending={status === 'proposed'} />
         : (liveSummary ?? preview.summary) && <p className="mt-1 whitespace-pre-line break-words text-xs text-muted-foreground">{liveSummary ?? preview.summary}</p>}
       {choosesExecution && preview.proposal_id && <GmailApplicationExecutionChoice proposalId={preview.proposal_id} scope={scope} onState={onExecution} reloadKey={executionReload} />}
       {choosesMailbox && preview.proposal_id && <GmailMonitorMailboxChoice proposalId={preview.proposal_id} scope={scope} onState={onMailbox} reloadKey={executionReload} />}
@@ -313,7 +314,7 @@ function ActionPreviewCard({
           <Button size="sm" variant="outline" asChild><SpaceLink to={`/proposals/${preview.proposal_id}`}>{t('mixed_surfaces.action_preview.review_proposal')}</SpaceLink></Button>
         </div>
       )}
-      {!onDecision && !withdrawn && preview.proposal_id && (
+      {!onDecision && preview.proposal_id && (
         <SpaceLink className="mt-2 block w-fit text-[11px] text-accent-foreground hover:underline" to={`/proposals/${preview.proposal_id}`}>
           {t('mixed_surfaces.action_preview.review_proposal')}
         </SpaceLink>

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
+import { withQueryableTransaction, type Queryable, requiredDateIso } from "../routeUtils/common.js";
 
 export const PROJECT_FILE_DRAFT_MAX_BYTES = 1_048_576;
 export const PROJECT_FILE_DRAFT_MAX_TOTAL_BYTES = 50 * 1_048_576;
@@ -265,9 +265,9 @@ function rowToDraft(row: ProjectFileDraftDbRow): ProjectFileDraftRow {
     line_ending_mode: row.line_ending_mode as ProjectFileDraftRow["line_ending_mode"],
     byte_size: Number(row.byte_size),
     version: Number(row.version),
-    created_at: dateIso(row.created_at),
-    updated_at: dateIso(row.updated_at),
-    expires_at: dateIso(row.expires_at),
+    created_at: requiredDateIso(row.created_at),
+    updated_at: requiredDateIso(row.updated_at),
+    expires_at: requiredDateIso(row.expires_at),
   };
 }
 
@@ -277,10 +277,4 @@ interface ProjectFileDraftDbRow extends Omit<ProjectFileDraftRow, "byte_size" | 
   created_at: unknown;
   updated_at: unknown;
   expires_at: unknown;
-}
-
-function dateIso(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === "string") return new Date(value).toISOString();
-  return new Date(0).toISOString();
 }

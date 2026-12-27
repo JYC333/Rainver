@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { describe, expect, it } from "vitest";
 import {
   runRelationDiscoveryScan,
@@ -77,7 +78,9 @@ class FakeDiscoveryDb implements Queryable {
     private readonly artifacts: ArtifactRow[] = [],
     private readonly hints: HintRow[] = [],
     private readonly existingRelations: Record<string, unknown>[] = [],
-  ) {}
+  ) {
+    composeDatabaseReadPort(this);
+  }
   async query<Row = Record<string, unknown>>(sql: string): Promise<QueryResult<Row>> {
     if (/FROM knowledge_items ki/.test(sql)) {
       return { rows: this.items as Row[], rowCount: this.items.length };

@@ -2,13 +2,13 @@ import {randomUUID} from 'node:crypto';
 import {afterEach, beforeAll, beforeEach, describe, expect, it} from 'vitest';
 import type {RainverPlugin} from '@rainver/protocol';
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
-import {PluginHost} from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import {migrateOperationPlugin, reconcileOperationPlugins} from '../src/modules/plugins/operationMigrations.js';
 import {convertBundledPluginMigrationHistory} from '../src/modules/plugins/migrationConversion.js';
 import {originalPluginMigrations} from '../src/modules/plugins/migrationSql.js';
 import {pluginServiceFor} from '../src/modules/plugins/service.js';
 import {withTransaction} from '../src/db/tx.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {waitForBlockedBy} from './support/lockWait.js';
 import {useTestDatabase} from './support/testDatabase.js';
 import {postgresFixtureCommand} from './support/pgFixtureCommand.js';
@@ -16,7 +16,7 @@ import {retiredApplicationsRelease} from './support/retiredApplicationsRelease.j
 import {seedRun, seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
-import {runsModule} from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {CliAgentToolTransport} from '../src/modules/runs/cliToolTransport.js';
 import type {AgentRunRecord} from '../src/modules/runs/repository.js';
@@ -49,14 +49,14 @@ const legacyFunding = {submitted: randomUUID(), progressedOnce: randomUUID(), un
 
 /**
  * The package's roles are cluster-wide while each test file has its own database, so this
- * file's upgrade (which reconciles the roles) can deadlock with another file installing the
- * package at the same moment. A deployment runs the installer alone; here it is retried.
+ * file's upgrade (which reconciles the roles) can deadlock or collide with another file
+ * installing the package at the same moment. A deployment runs the installer alone; here it is retried.
  */
 async function withPluginRoleRetry<T>(operation: (attempt: number) => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try { return await operation(attempt); } catch (error) {
       const e = error as {code?: string; message?: string; cause?: {code?: string}};
-      if (attempt >= 4 || ![e.code, e.cause?.code].includes('40P01') && !/deadlock detected/.test(e.message ?? '')) throw error;
+      if (attempt >= 4 || ![e.code, e.cause?.code].includes('40P01') && !/deadlock detected|tuple concurrently updated/.test(e.message ?? '')) throw error;
       await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
     }
   }
@@ -180,7 +180,7 @@ beforeEach(async () => {
   await addPerson(writer, 'member');
   config = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
   app = buildModuleServer(config, [systemActionsModule, runsModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   await app.ready();
   await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
   as(owner);

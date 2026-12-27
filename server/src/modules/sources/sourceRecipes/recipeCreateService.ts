@@ -43,6 +43,7 @@ import {
   RECIPE_VERSION_COLUMNS,
   type RecipeVersionRow,
 } from "./recipeVersionStore.js";
+import { webOrigin } from "../webOrigin.js";
 
 export class SourceRecipeCreateError extends HttpError {}
 
@@ -167,7 +168,7 @@ export class SourceRecipeCreateService {
     }
     const analysis = analyzeSourceRecipe(recipe);
     for (const liveUrl of analysis.live_fetch_urls) {
-      if (!originOf(liveUrl) || originOf(liveUrl) !== endpointOrigin) {
+      if (!webOrigin(liveUrl) || webOrigin(liveUrl) !== endpointOrigin) {
         throw new SourceRecipeCreateError(422, `recipe fetches an origin outside the source endpoint: ${liveUrl}`);
       }
     }
@@ -354,7 +355,7 @@ export class SourceRecipeCreateService {
     endpointUrl: string,
     body: Record<string, unknown>,
   ) {
-    const endpointOrigin = originOf(endpointUrl);
+    const endpointOrigin = webOrigin(endpointUrl);
     if (!endpointOrigin) throw new SourceRecipeCreateError(422, "endpoint_url must be a valid HTTP(S) URL");
     const settingsRepo = new PgCustomSourceHandlerRepository(this.pool, this.config);
     const settings = await settingsRepo.getEffectiveSettings(identity);
@@ -427,16 +428,6 @@ export class SourceRecipeCreateService {
     if (!row) throw new HttpError(404, "Source connection not found");
     if (row.handler_kind !== "recipe") throw new HttpError(422, "Source connection is not a recipe source");
     return row;
-  }
-}
-
-function originOf(url: string): string | null {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    return parsed.origin;
-  } catch {
-    return null;
   }
 }
 

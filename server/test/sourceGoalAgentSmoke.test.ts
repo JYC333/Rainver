@@ -21,8 +21,8 @@ import {seedRun,seedServerHost,seedAgentWithVersion,ensureDefaultRuntimeProfile}
 import {buildModuleServer} from './support/moduleServer.js';
 import {loadConfig} from '../src/config.js';
 import {hostsModule} from '../src/modules/hosts/index.js';
-import {runsModule} from '../src/modules/runs/index.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {PgHostRepository} from '../src/modules/hosts/repository.js';
 import {SourceRecipeCreateService} from '../src/modules/sources/sourceRecipes/recipeCreateService.js';
 import {SourceRecipeDryRunService} from '../src/modules/sources/sourceRecipes/recipeDryRunService.js';

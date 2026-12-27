@@ -27,9 +27,12 @@ import {
 } from "./requestContext.js";
 import { csrfOriginAllowed } from "./csrfOrigin.js";
 import { TrustedProxyAddresses } from "./trustedProxy.js";
+import { registerWorkAdmission } from "./workAdmission.js";
 import { staleAccountTab } from "../modules/auth/browserAccounts.js";
 import { repairLateSelector } from "../modules/auth/browserAccountSessions.js";
 import { registerSameOriginProviderProxy } from "../modules/providers/proxy/sameOriginRoute.js";
+
+import { composeServerRuntime } from "../composition/runtime.js";
 
 const SERVER_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 
@@ -47,6 +50,7 @@ export interface ServerAppOptions {
 
 /** A bare instance with the server's body handling and logger, no routes. */
 export function createServerApp(config: ServerConfig, options: ServerAppOptions = {}): FastifyInstance {
+  composeServerRuntime(config);
   const trustedProxy = config.trustedProxyHost ? new TrustedProxyAddresses(config.trustedProxyHost) : null;
   const base: FastifyServerOptions = {
     disableRequestLogging: false,
@@ -108,6 +112,7 @@ export function createServerApp(config: ServerConfig, options: ServerAppOptions 
  */
 export function registerGatewayConventions(app: FastifyInstance, config: ServerConfig): void {
   registerErrorEnvelopeHandler(app);
+  registerWorkAdmission(app);
   app.addHook("onRequest", async (request, reply) => {
     reply.header(REQUEST_ID_HEADER, resolveRequestId(request));
     reply.header(SERVER_MARKER_HEADER, SERVER_MARKER_VALUE);

@@ -6,13 +6,16 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { HostDaemonFrame } from "@rainver/protocol";
 import { __setGuidedLoginTimingsForTests, safeLoginDetail } from "../src/guidedLogin.js";
-import { openLoginSession } from "../src/login.js";
+import { openLoginSession, refusedLoginExit } from "../src/login.js";
 import { managedToolHome, toolsDir } from "../src/tools.js";
 import { withRuntimeKeyDrained } from "../src/execution.js";
 
 /**
  * Stand-ins for the official programs, speaking what the real ones were
  * observed to speak (Codex 0.165 app-server, Claude Code 2.1 `auth login`).
+ * The short link newer Claude Code versions print is a synthetic one of the
+ * recorded shape, and their wording is the program's own text; neither was
+ * captured from a live sign-in.
  * How each behaves is read from a file in its own HOME: the login environment
  * is filtered, and nothing here reaches a network.
  */
@@ -23,16 +26,19 @@ const mode = fs.readFileSync(path.join(home, "mode"), "utf8");
 if (process.argv.includes("--version")) { console.log("codex 0.165.0"); process.exit(0); }
 fs.writeFileSync(path.join(home, "seen-env"), JSON.stringify(process.env));
 if (!process.argv.includes("app-server") || mode === "no-app-server") { console.error("error: unrecognized subcommand"); process.exit(2); }
+if (mode === "crashes") { console.error("error: config.toml could not be read"); process.exit(1); }
+if (mode === "saves-late") process.on("SIGTERM", () => setTimeout(() => { fs.writeFileSync(path.join(home, ".codex", "auth.json"), "{}"); process.exit(0); }, 100));
 const say = (message) => console.log(JSON.stringify(message));
 const done = (success, error = null) => {
-  if (success && mode !== "no-credential") fs.writeFileSync(path.join(home, ".codex", "auth.json"), "{}");
+  if (mode === "unreadable") fs.symlinkSync("auth.json", path.join(home, ".codex", "auth.json"));
+  else if (success && mode !== "no-credential") fs.writeFileSync(path.join(home, ".codex", "auth.json"), "{}");
   say({ method: "account/login/completed", params: { loginId: "L", success, error } });
 };
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const message = JSON.parse(line);
   fs.appendFileSync(path.join(home, "requests"), line + "\\n");
   if (message.method === "initialize") say({ id: message.id, result: {} });
-  if (message.method === "account/read") say({ id: message.id, result: { account: mode === "no-credential" ? null : { type: "chatgpt" } } });
+  if (message.method === "account/read") say({ id: message.id, result: mode === "account-unsaid" ? {} : { account: mode === "no-credential" ? null : { type: "chatgpt" } } });
   if (message.method !== "account/login/start") return;
   if (mode === "silent") return;
   if (mode === "old") return say({ id: message.id, error: { code: -32601, message: "Method not found" } });
@@ -61,7 +67,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     });
     server.listen(0, listen, () => answer("http://" + named + ":" + server.address().port + "/auth/callback"));
   }
-  if (mode === "ok" || mode === "no-credential") setTimeout(() => done(true), 20);
+  if (["ok", "no-credential", "unreadable", "account-unsaid"].includes(mode)) setTimeout(() => done(true), 20);
   if (mode === "denied") setTimeout(() => done(false, "access_denied: the user declined"), 20);
   if (mode === "expired") setTimeout(() => done(false, "device code expired"), 20);
 });
@@ -73,6 +79,9 @@ const home = process.env.HOME;
 const mode = fs.readFileSync(path.join(home, "mode"), "utf8");
 const args = process.argv.slice(2).join(" ");
 if (args === "--version") { console.log("2.1.318 (Claude Code)"); process.exit(0); }
+if (args.endsWith("--help") && mode === "help-hangs") return void setInterval(() => {}, 1000);
+if (args.endsWith("--help") && mode === "help-fails") { console.error("Error: Cannot find module 'native'"); process.exit(1); }
+if (args.endsWith("--help") && mode === "help-unknown") { console.error("error: unknown command 'auth'"); process.exit(1); }
 if (args.endsWith("--help")) { console.log(mode === "old" ? "Usage: claude [options] [command] [prompt]" : "Usage: claude auth login [options]\\n  --claudeai  Use a subscription"); process.exit(0); }
 fs.appendFileSync(path.join(home, "ran"), args + "\\n");
 if (args !== "auth login --claudeai") process.exit(9);
@@ -80,21 +89,49 @@ fs.writeFileSync(path.join(home, "seen-env"), JSON.stringify(process.env));
 const finish = (ok, why) => {
   if (!ok) { console.error("Login failed: " + why); process.exit(1); }
   fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  if (mode === "unreadable") { fs.mkdirSync(path.join(home, ".claude", ".credentials.json")); process.exit(0); }
   fs.writeFileSync(path.join(home, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "synthetic", refreshToken: "synthetic", expiresAt: Date.now() + 3.6e6, scopes: ["user:inference"] } }));
   console.log("Login successful."); process.exit(0);
 };
 const link = (redirect) => "https://claude.com/cai/oauth/authorize?code=true&redirect_uri=" + encodeURIComponent(redirect) + "&state=STATEVALUE";
+if (mode === "saves-late") process.on("SIGTERM", () => setTimeout(() => finish(true), 100));
+const short = mode.startsWith("short");
+const printed = mode.startsWith("prints:") ? mode.slice(7) : short ? "https://claude.ai/oauth/authorize?z-synthetic0000" : link("https://platform.claude.com/oauth/code/callback");
 const server = http.createServer((request, response) => { response.end("ok"); finish(request.url.includes("code=good"), "Request failed with status code 400"); });
 server.listen(0, "localhost", () => {
-  if (mode !== "no-browser") execFile(process.env.BROWSER, [link("http://localhost:" + server.address().port + "/callback")]);
-  process.stdout.write("Opening browser to sign in...\\nIf the browser didn't open, visit: " + link("https://platform.claude.com/oauth/code/callback") + "\\nPaste code here if prompted > ");
+  if (!["no-browser", "short", "unreadable"].includes(mode) && !mode.startsWith("prints:")) execFile(process.env.BROWSER, [link("http://localhost:" + server.address().port + "/callback")]);
+  process.stdout.write("Opening browser to sign in...\\nIf the browser didn't open, visit: " + printed + "\\nPaste code here if prompted > ", () => { if (mode.startsWith("prints:")) process.exit(1); });
 });
 process.stdin.setEncoding("utf8").on("data", (data) => {
+  if (short && data.startsWith("partial")) return void console.error("That doesn't look like the full code. Copy all of it, including the # in the middle.");
+  if (short && data.startsWith("refused")) { console.error("Couldn't log in: the code has expired"); process.exit(1); }
   if (data.startsWith("partial")) return void console.error("Invalid code. Please make sure the full code was copied");
   fs.writeFileSync(path.join(home, "typed"), data); finish(data === "good#STATEVALUE\\n", "Invalid code " + data); });
 `;
 
+/** As CLI 1.6.3 was seen to behave on plain pipes, with a synthetic link. */
+const ANTIGRAVITY = `
+const fs = require("node:fs"), path = require("node:path");
+const home = process.env.HOME, dir = path.join(home, ".gemini", "antigravity-cli");
+const mode = fs.readFileSync(path.join(home, "mode"), "utf8"), args = process.argv.slice(2).join(" ");
+fs.writeFileSync(path.join(home, "ran"), args);
+const unified = args === "login --no-browser";
+if (!unified && args !== "acp --login") process.exit(9);
+const back = mode === "elsewhere" ? "https://login.example.test/oauth-callback" : "https://antigravity.google/oauth-callback";
+console.log("Open this link in a browser to log in with Google:\\n\\n  https://accounts.google.com/o/oauth2/auth?access_type=offline&redirect_uri=" + encodeURIComponent(back) + "&state=STATEVALUE\\n");
+if (mode === "elsewhere") process.exit(1);
+process.stdout.write("Then paste the authorization code, or the full URL of the page you land on, and press Enter:\\n");
+process.stdin.setEncoding("utf8").once("data", (data) => {
+  fs.writeFileSync(path.join(home, "typed"), data);
+  if (data !== "4/good-code\\n") { console.error('couldn\\'t log in: token exchange failed: oauth2: "invalid_grant" "Malformed auth code."'); process.exit(1); }
+  if (mode !== "no-credential") { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "antigravity-oauth-token" + (unified ? "-unified" : "")), "{}"); }
+  process.exit(0);
+});
+`;
+const PROGRAM = { codex_cli: CODEX, claude_code: CLAUDE, acp_antigravity_acp: ANTIGRAVITY };
+
 const STATE = {
+  acp_antigravity_acp: { env: {}, home_subdir: ".gemini/antigravity-cli", credential_file: "antigravity-oauth-token" },
   codex_cli: { env: {}, home_subdir: ".codex", credential_file: "auth.json" },
   claude_code: { env: {}, home_subdir: ".claude", credential_file: ".credentials.json" },
 };
@@ -128,16 +165,18 @@ async function open(runtimeKey: RuntimeKey, mode: string, flow: "device_code" | 
   await mkdir(home, { recursive: true });
   await writeFile(join(home, "mode"), mode);
   const cli = join(dir, "cli");
-  await writeFile(cli, `#!${process.execPath}\n${runtimeKey === "codex_cli" ? CODEX : CLAUDE}`);
+  await writeFile(cli, `#!${process.execPath}\n${PROGRAM[runtimeKey]}`);
   await chmod(cli, 0o755);
-  const login = {
+  if (mode === "missing") await rm(cli);
+  const antigravity = runtimeKey === "acp_antigravity_acp";
+  const login = antigravity ? null : {
     ...(runtimeKey === "codex_cli"
       ? { command: ["codex", "login", "--device-auth"], managed_command: ["{tree}/cli", "login", "--device-auth"] }
       : { command: ["claude", "/login"], managed_command: ["{tree}/cli", "/login"] }),
     managed_verification_command: ["{tree}/cli", "--version"],
   };
   await writeFile(join(dir, "manifest.json"), JSON.stringify({
-    runtime_key: runtimeKey, version: "1", command: cli, args: [], env: {}, home, login_command: null, login, installed_at: "",
+    runtime_key: runtimeKey, version: "1", command: cli, args: antigravity ? ["acp"] : [], env: {}, home, login_command: null, login, installed_at: "",
   }));
   const frames: HostDaemonFrame[] = [];
   const logs: string[] = [];
@@ -263,6 +302,12 @@ describe("Codex guided login", () => {
     ["unreachable", { outcome: "unavailable", logged_in: null }],
     ["foreign", { outcome: "unavailable", logged_in: null }],
     ["no-credential", { outcome: "not_verified", logged_in: false }],
+    // The program finished, and the Host cannot tell: unknown, never signed out.
+    ["unreadable", { outcome: "not_verified", logged_in: null }],
+    ["account-unsaid", { outcome: "completed", logged_in: true }],
+    // It did not run at all, which says nothing about the version.
+    ["crashes", { outcome: "unavailable", logged_in: null }],
+    ["missing", { outcome: "unavailable", logged_in: null }],
   ])("reports %s as its own outcome", async (mode, expected) => {
     const login = await open("codex_cli", mode);
     const exit = await login.ended();
@@ -290,7 +335,81 @@ describe("Codex guided login", () => {
   });
 });
 
+it.each(["codex_cli", "claude_code"] as const)("reports what the Host finds after a cancel, once the %s program has stopped", async (runtimeKey) => {
+  const login = await open(runtimeKey, "saves-late");
+  await waitFor(() => login.prompts().length > 0);
+  login.session.close();
+  // Still running: the copy stays held and nothing is claimed about it yet.
+  expect(login.exit()).toBeUndefined();
+  await expect(withRuntimeKeyDrained(runtimeKey, 0, async () => "free")).rejects.toThrow(/still using/);
+  expect(await login.ended()).toMatchObject({ outcome: "cancelled", logged_in: true });
+  await expect(withRuntimeKeyDrained(runtimeKey, 0, async () => "free")).resolves.toBe("free");
+});
+
 describe("Claude Code guided login", () => {
+  it("takes the code from the short link newer versions print, and says when it was not whole", async () => {
+    const login = await open("claude_code", "short");
+    await waitFor(() => login.prompts().length > 0);
+    const page = { kind: "authorize", url: "https://claude.ai/oauth/authorize?z-synthetic0000", accepts_code: true, loopback_url: null, loopback_port: null };
+    expect(login.prompts()).toEqual([page]);
+    login.session.write("partial-code");
+    await waitFor(() => login.prompts().length > 1);
+    expect(login.prompts()[1]).toEqual({ ...page, problem: "code_invalid" });
+    login.session.write("good#STATEVALUE");
+    expect(await login.ended()).toMatchObject({ outcome: "completed", logged_in: true });
+  });
+
+  it("offers the short link beside the one that returns to this Host, and passes on why a code was refused", async () => {
+    const login = await open("claude_code", "short-local");
+    await waitFor(() => login.prompts().some((prompt) => prompt.kind === "authorize" && prompt.url !== null && prompt.loopback_url !== null));
+    login.session.write("refused-code");
+    expect(await login.ended()).toMatchObject({ outcome: "timed_out", detail: "Couldn't log in: the code has expired" });
+  });
+
+  it.each([
+    "https://claude.ai.evil.test/oauth/authorize?z-synthetic0000",
+    "http://claude.ai/oauth/authorize?z-synthetic0000",
+    "https://claude.ai/oauth/authorize",
+    "https://claude.ai/settings?z-synthetic0000",
+    `https://claude.com/cai/oauth/authorize?redirect_uri=${encodeURIComponent("https://evil.test/oauth/code/callback")}`,
+    `https://claude.com/cai/oauth/authorize?redirect_uri=${encodeURIComponent("https://platform.claude.com/elsewhere")}`,
+    "https://claude.com/cai/oauth/authorize?redirect_uri=",
+  ])("does not offer %s", async (url) => {
+    // The program prints it and exits; had the link been taken, this would end as "failed".
+    const login = await open("claude_code", `prints:${url}`);
+    expect(await login.ended()).toMatchObject({ outcome: "unavailable" });
+    expect(login.prompts()).toEqual([]);
+  });
+
+  it("never hands an address to the program as a code", async () => {
+    const login = await open("claude_code", "ok");
+    await waitFor(() => login.prompts().some((prompt) => prompt.kind === "authorize" && prompt.loopback_port !== null && prompt.url !== null));
+    const prompt = login.prompts().at(-1)!;
+    if (prompt.kind !== "authorize") throw new Error("unexpected prompt");
+    const before = login.prompts().length;
+    for (const address of ["https://platform.claude.com/oauth/code/callback?code=good&state=STATEVALUE", `localhost:${prompt.loopback_port}/callback?code=good`, `http://localhost:${prompt.loopback_port}/callback?code=good&state=OTHER`]) login.session.write(address);
+    expect(login.prompts().slice(before)).toEqual([1, 2, 3].map(() => expect.objectContaining({ problem: "address_mismatch" })));
+    login.session.write(`http://localhost:${prompt.loopback_port}/callback?code=good&state=STATEVALUE`);
+    expect(await login.ended()).toMatchObject({ outcome: "completed", logged_in: true });
+    expect(existsSync(join(login.home, "typed"))).toBe(false);
+  });
+
+  it.each([
+    ["help-hangs", "unavailable"], ["help-fails", "unavailable"], ["missing", "unavailable"], ["help-unknown", "unsupported"],
+  ])("tells a program that %s from one without this login", async (mode, outcome) => {
+    __setGuidedLoginTimingsForTests({ support: 1_000 });
+    const login = await open("claude_code", mode);
+    expect(await login.ended()).toMatchObject({ outcome, logged_in: null });
+    expect(existsSync(join(login.home, "ran"))).toBe(false);
+  });
+
+  it("keeps a login the Host cannot read as unknown", async () => {
+    const login = await open("claude_code", "unreadable");
+    await waitFor(() => login.prompts().length > 0);
+    login.session.write("good#STATEVALUE");
+    expect(await login.ended()).toMatchObject({ outcome: "not_verified", logged_in: null });
+  });
+
   it("completes without typing when the browser runs on this Host", async () => {
     const login = await open("claude_code", "ok");
     await waitFor(() => login.prompts().length > 0);
@@ -356,7 +475,75 @@ describe("Claude Code guided login", () => {
   });
 });
 
+describe("Antigravity", () => {
+  const RETURN = "https://antigravity.google/oauth-callback";
+
+  it.each([
+    ["the code", "4/good-code"],
+    ["the whole address of the page that shows it", `${RETURN}?state=STATEVALUE&code=4%2Fgood-code&scope=x`],
+  ])("signs in from any browser with %s", async (_label, answer) => {
+    const login = await open("acp_antigravity_acp", "ok");
+    await waitFor(() => login.prompts().length > 0);
+    expect(login.prompts()[0]).toMatchObject({ kind: "authorize", accepts_code: true, loopback_url: null, url: expect.stringMatching(/^https:\/\/accounts\.google\.com\//) });
+    login.session.write(answer);
+    expect(await login.ended()).toMatchObject({ outcome: "completed", logged_in: true, exit_code: 0 });
+    expect(await readFile(join(login.home, "typed"), "utf8")).toBe("4/good-code\n");
+    expect(await readFile(join(login.home, "ran"), "utf8")).toBe("acp --login");
+    expect(`${login.logs.join("\n")}${JSON.stringify(login.frames.filter((frame) => frame.type !== "login_prompt"))}`).not.toMatch(/STATEVALUE|good-code|https?:/);
+  });
+
+  it("never passes another address on as a code, and still takes the right one after it", async () => {
+    const login = await open("acp_antigravity_acp", "ok");
+    await waitFor(() => login.prompts().length > 0);
+    for (const wrong of [`${RETURN}?state=OTHER&code=4%2Fgood-code`, "https://login.example.test/oauth-callback?state=STATEVALUE&code=4%2Fgood-code", `${RETURN}?state=STATEVALUE`]) login.session.write(wrong);
+    login.session.write("two words");
+    await waitFor(() => login.prompts().length > 4);
+    expect(login.prompts().slice(1).map((prompt) => prompt.kind === "authorize" && prompt.problem)).toEqual(["address_mismatch", "address_mismatch", "address_mismatch", "code_invalid"]);
+    expect(existsSync(join(login.home, "typed"))).toBe(false);
+    login.session.write("4/good-code");
+    expect(await login.ended()).toMatchObject({ outcome: "completed" });
+  });
+
+  it("uses the command the CLI accepts while its newer kind of session is active", async () => {
+    const session = join(managedToolHome("acp_antigravity_acp"), ".gemini", "antigravity-cli");
+    await mkdir(session, { recursive: true });
+    await writeFile(join(session, "antigravity-oauth-token-unified-session"), "");
+    const login = await open("acp_antigravity_acp", "ok");
+    await waitFor(() => login.prompts().length > 0);
+    login.session.write("4/good-code");
+    expect(await login.ended()).toMatchObject({ outcome: "completed" });
+    expect(await readFile(join(login.home, "ran"), "utf8")).toBe("login --no-browser");
+  });
+
+  it.each([
+    ["a code Google refuses", "ok", "4/wrong-code", { outcome: "failed", logged_in: null }],
+    ["a success that left no login", "no-credential", "4/good-code", { outcome: "not_verified", logged_in: false }],
+    ["a link that ends anywhere else", "elsewhere", null, { outcome: "unavailable" }],
+  ])("does not claim a login after %s", async (_label, mode, code, end) => {
+    const login = await open("acp_antigravity_acp", mode);
+    if (code) { await waitFor(() => login.prompts().length > 0); login.session.write(code); }
+    const exit = await login.ended();
+    expect(exit).toMatchObject(end);
+    expect(login.prompts()).toHaveLength(code ? 1 : 0);
+    expect(JSON.stringify(exit)).not.toMatch(/wrong-code|https?:/);
+  });
+
+  it("ends the program when the person leaves", async () => {
+    const login = await open("acp_antigravity_acp", "ok");
+    await waitFor(() => login.prompts().length > 0);
+    login.session.close();
+    expect(await login.ended()).toMatchObject({ outcome: "cancelled", logged_in: false });
+  });
+});
+
 it("keeps links, codes and long tokens out of a failure's text", () => {
   expect(safeLoginDetail("first\nLogin failed: https://claude.com/x?code=1 WXYZ-12345 abcdefghijklmnopqrstuvwxyz0123")).toBe("Login failed: [link] [code] [redacted]");
   expect(safeLoginDetail("")).toBeNull();
+});
+
+it("gives a guided login that could not be opened its own reason, and leaves the terminal's end as it was", () => {
+  const frame = { session_id: "s", runtime_key: "claude_code", installation: "own", login: null };
+  expect(refusedLoginExit({ ...frame, login_action: "guided" }, "claude_code is being upgraded on this host; retry in a moment."))
+    .toEqual({ type: "login_exit", session_id: "s", exit_code: -1, logged_in: null, outcome: "unavailable", detail: "claude_code is being upgraded on this host; retry in a moment." });
+  expect(refusedLoginExit(frame, "no")).toEqual({ type: "login_exit", session_id: "s", exit_code: -1, logged_in: null });
 });

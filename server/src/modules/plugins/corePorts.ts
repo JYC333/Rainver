@@ -16,7 +16,9 @@ import {actorReaders,referenceReadable,type PluginReference} from './releaseGate
 import {insertArtifactRow} from '../artifacts/reviewArtifactWriter.js';
 import {readNoteRevision} from '../knowledge/noteRevisionService.js';
 import {contentAclProjects} from '../runtimeContext/envelopeAuthority.js';
-import {noteDraftPort} from './noteDraftPort.js';
+import type { noteDraftPort } from '../knowledge/noteDraftOperations.js';
+
+export type NoteDraftPort = typeof noteDraftPort;
 import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation} from '../projects/access.js';
 import {reopenedTaskAt} from './taskReopening.js';
 
@@ -34,7 +36,7 @@ export const PLUGIN_ARTIFACT_MAX_CONTENT = 64 * 1024;
  * nested call has no idempotency of its own: it commits or rolls back with the
  * enclosing plugin command, whose key covers it. No other core writer exists.
  */
-export function pluginCorePorts(db: PluginDb, config: ServerConfig, manifest: PluginOperationManifest, actor: Readonly<OperationActor>, dataClass: PluginDataClass, invocation: {kind: 'query' | 'command'; references: PluginReference[]; projectId?: string}): PluginCorePorts | undefined {
+export function pluginCorePorts(draftPort: NoteDraftPort, db: PluginDb, config: ServerConfig, manifest: PluginOperationManifest, actor: Readonly<OperationActor>, dataClass: PluginDataClass, invocation: {kind: 'query' | 'command'; references: PluginReference[]; projectId?: string}): PluginCorePorts | undefined {
   const declared = new Set(manifest.core_ports ?? []);
   if (!declared.size) return undefined;
   // An Agent never carries personal/sensitive plugin data into Project objects through a write port.
@@ -166,7 +168,7 @@ export function pluginCorePorts(db: PluginDb, config: ServerConfig, manifest: Pl
         });
       },
     }} : {}),
-    ...(declared.has('notes.draft') ? {drafts: noteDraftPort(fn => pluginHostWrite(db, fn), config, manifest, actor, invocation)} : {}),
+    ...(declared.has('notes.draft') ? {drafts: draftPort(invokeCoreOperation, fn => pluginHostWrite(db, fn), config, manifest, actor, invocation)} : {}),
   };
 }
 

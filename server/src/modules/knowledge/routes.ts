@@ -1,3 +1,7 @@
+import { registerNoteMarkdownRoutes } from "./noteMarkdownRoutes.js";
+import { registerNoteAttachmentRoutes } from "./noteAttachmentRoutes.js";
+import { registerNoteMetadataRoutes } from "./noteMetadataRoutes.js";
+import { registerNoteBookmarkRoute } from "./noteBookmarkRoute.js";
 import { syncNotes } from "./offlineNotes.js";
 import { checkPayload } from "./offlineBody.js";
 import { suggestOfflineMerge } from "./offlineMergeSuggestion.js";
@@ -22,6 +26,10 @@ import {PgKnowledgeRepository} from "./repository.js";
 import {buildClaimTrajectory} from "./claimReviewLoop.js";
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
+  registerNoteMetadataRoutes(app, context);
+  registerNoteMarkdownRoutes(app, context);
+  registerNoteBookmarkRoute(app, context);
+  registerNoteAttachmentRoutes(app, context);
   app.post("/api/v1/knowledge/notes/offline/merge-suggestion", { bodyLimit: 16 * 1024 }, async (request, reply) => {
     reply.header("Cache-Control", "private, no-store");
     const person = await resolveIdentity(context.config, request, reply);
@@ -83,6 +91,17 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     } catch (error) {
       return sendRouteError(reply, error);
     }
+  });
+
+  app.get("/api/v1/me/notes/folder-counts", async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const person = await resolvePerson(context.config, request, reply);
+    if (!person) return reply;
+    try {
+      const place = protocol.MyNotesPlaceSchema.safeParse(query(request));
+      if (!place.success) throw new HttpError(422, "Name one Project or folder");
+      return reply.send(await repository().myFolderCounts(person.userId, place.data));
+    } catch (error) { return sendRouteError(reply, error); }
   });
 
   app.get("/api/v1/me/notes/graph", async (request, reply) => {

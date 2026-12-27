@@ -1,5 +1,6 @@
 import { redactEvidenceText } from "../runs/evidenceRedaction.js";
-import { pruneGmailReadAudit } from "../sources/gmail/gmailSelections.js";
+import { backfillNoteMetadata } from "../knowledge/noteIndexBackfill.js";
+import { pruneGmailReadAudit } from "../sources/gmail/gmailReadAudit.js";
 import { pruneGmailMonitorMatches, pruneGmailSyncJobs } from "../sources/gmail/gmailMonitors.js";
 import { pruneGmailDigestItems } from "../sources/gmail/gmailDigests.js";
 import {configureWorkspaceRetention} from '../hosts/workspaceRetention.js';
@@ -18,10 +19,10 @@ import { pruneSupersededCustomSourceHandlerArtifacts } from "../sources/customSo
 import { runDueMemoryMaintenanceJobs } from "../memory/maintenanceJobs.js";
 import { withDbTransaction } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
-import { startJobsWorker, type JobsWorkerHandle } from "../jobs/workerRuntime.js";
+import type { JobsWorkerHandle } from "../jobs/workerRuntime.js";
 import type { PluginHost } from "../plugins/host/index.js";
 import { buildSourceSchedulerTasks } from "./sourceTasks.js";
-import { WechatRoomBridge } from "../notifications/index.js";
+import { WechatRoomBridge } from "../notifications/wechatRoomBridge.js";
 import { OperationalAlertService } from "../notifications/operationalAlerts.js";
 import { ExecutionGraphRecoveryService } from "../execution/executionGraphRecoveryService.js";
 import { ProjectResearchPipelineService } from "../projectResearch/index.js";
@@ -29,11 +30,14 @@ import { enqueueDueResearchIntegrityChecks } from "../projectResearch/integrityM
 import { processAllUnclaimedDomainChangeEvents } from "../knowledgePromotion/revalidationService.js";
 import { HOST_USAGE_REFRESH_INTERVAL_SECONDS, refreshAllHostUsage, refreshResetClaudeUsage } from "../hosts/usageService.js";
 import { admitTurnParkedRuns, releaseHeldRuns } from "../rooms/quotaGate.js";
+import { summarizeIdleConversations } from "../rooms/idleSummary.js";
 import { setBackgroundServicesStatusSource } from "./runtimeStatus.js";
 import { AutonomyRecoveryService } from "../autonomy/recoveryService.js";
 import { reconcileInformationDigestAutomations } from "../informationDigest/automationProvisioning.js";
 import { RoomConversationTitleService } from "../rooms/conversationTitleService.js";
 import { purgeExpiredRoomConversations } from "../rooms/conversationTrash.js";
+import { reopenQuestionForgetting } from "../reader/questionRun.js";
+import { fileMaintenanceTasks } from "../files/index.js";
 import { readInstanceOperationsPolicy } from "../settings/index.js";
 import { DeploymentService } from "../deployment/service.js";
 import { ConversationInputService } from "../sessions/conversationInputService.js";
@@ -49,6 +53,7 @@ export interface BackgroundServicesHandle {
 
 export function startBackgroundServices(
   config: ServerConfig,
+  worker: JobsWorkerHandle | null,
   log?: {
     info(message: string): void;
     warn(message: string): void;
@@ -56,10 +61,12 @@ export function startBackgroundServices(
   },
   pluginHost?: PluginHost,
 ): BackgroundServicesHandle {
-  const worker = startJobsWorker(config, log, pluginHost);
   const tasks: ScheduledTask[] = [
     // Plugin-contributed scheduler tasks (fan out to enabled users internally).
     ...(pluginHost?.getSchedulerTasks() ?? []),
+    { name: "note_metadata_backfill", intervalSeconds: 15, runOnStart: true, run: async () => {
+      if (config.databaseUrl) await backfillNoteMetadata(getDbPool(config.databaseUrl));
+    } },
     {name:"operation_request_retention",intervalSeconds:3600,run:async()=>{
       if(!config.databaseUrl)return;
       const result=await pruneOperationRequests(getDbPool(config.databaseUrl));
@@ -193,6 +200,20 @@ export function startBackgroundServices(
       },
     });
 
+    // Uploads past their time, the files' recycle bin, objects nothing needs
+    // and the integrity check (`files/maintenance.ts`).
+    tasks.push({
+      name: "reader_question_forget_reopen",
+      intervalSeconds: 60,
+      runOnStart: true,
+      awaitRunOnStart: false,
+      run: async () => {
+        const reopened = await reopenQuestionForgetting(getDbPool(config.databaseUrl!));
+        if (reopened) log?.warn(`[scheduler] reader_question_forget_reopen opened ${reopened} job(s) again that had not forgotten their question`);
+      },
+    });
+    tasks.push(...fileMaintenanceTasks(config, getDbPool(config.databaseUrl), log));
+
     tasks.push({
       name: "project_file_draft_retention",
       intervalSeconds: 900,
@@ -201,6 +222,27 @@ export function startBackgroundServices(
         const removed = await new PgProjectFileDraftRepository(getDbPool(config.databaseUrl!)).deleteExpired();
         if (removed > 0) log?.info(`[scheduler] project file drafts pruned ${removed} row(s)`);
       },
+    });
+
+    tasks.push({
+      // ADR 0040: a work failure open a day reaches its Project's lead even when nothing tried again since.
+      name: "work_failure_escalation",
+      intervalSeconds: 900,
+      runOnStart: false,
+      run: async () => {
+        const { escalatePersistentWorkFailures } = await import("../access/workRuns.js");
+        const { projectRuleWorkSubject } = await import("../sources/gmail/gmailProjectRuleAuthority.js");
+        const escalated = await escalatePersistentWorkFailures(getDbPool(config.databaseUrl!), 50, projectRuleWorkSubject);
+        if (escalated > 0) log?.info(`[scheduler] work failures escalated ${escalated}`);
+      },
+    });
+
+    tasks.push({
+      // Work documents nobody wrote to lately: kept-back records judged again, navigation and syntheses brought up to date (`projectWorkDocs/upkeep.ts`).
+      name: "project_work_docs_upkeep",
+      intervalSeconds: 120,
+      runOnStart: false,
+      run: async () => { await (await import("../projectWorkDocs/upkeep.js")).runWorkDocsUpkeep(getDbPool(config.databaseUrl!)); },
     });
 
     tasks.push({
@@ -428,6 +470,18 @@ export function startBackgroundServices(
         if (released > 0) log?.info(`[scheduler] subscription_quota_hold_release admitted ${released} run(s)`);
       },
     });
+    // A long idle conversation is summarized before its prompt cache expires,
+    // where its owner turned that on (`modules/rooms.md`, "Idle summary").
+    tasks.push({
+      name: "conversation_idle_summary",
+      intervalSeconds: 60,
+      runOnStart: false,
+      run: async () => {
+        const written = await summarizeIdleConversations(getDbPool(config.databaseUrl!), config, { onError: (sessionId, error) =>
+          log?.warn(`[scheduler] conversation_idle_summary could not summarize conversation ${sessionId}: ${error instanceof Error ? error.message : String(error)}`) });
+        if (written > 0) log?.info(`[scheduler] conversation_idle_summary asked for ${written} summary(ies)`);
+      },
+    });
   }
 
   if (config.databaseUrl) {
@@ -459,7 +513,7 @@ export function startBackgroundServices(
           await service.listBackups(),
           settings.backup_interval_hours,
         )) return;
-        await runScheduledBackup(config, settings);
+        await runScheduledBackup(config, settings, log);
         log?.info("[scheduler] backup_scheduler completed tick");
       },
       // Always reconcile once at boot; the DB-backed setting decides whether

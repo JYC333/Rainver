@@ -1,3 +1,4 @@
+import { isNoteListItem, noteAnchorId, noteAnchors, noteChildren } from "@rainver/reader-document";
 import { randomUUID } from "node:crypto";
 import { objectValue } from "../routeUtils/common.js";
 import { pmBlockText } from "./noteDocument.js";
@@ -13,9 +14,7 @@ type PmNode = Record<string, unknown>;
  * own `attrs`, so it survives in `content_json`, in every revision, and through
  * the editor round-trip.
  *
- * Only top-level blocks carry one. Relocation extracts whole blocks, so an id
- * on a list item or an inline span would be identity nothing asks for, and
- * every one of them would have to be kept unique through splits and merges.
+ * List items also have addresses. Capture and relocation still use top-level blocks.
  */
 export const BLOCK_ID_ATTR = "blockId";
 
@@ -30,17 +29,18 @@ export const BLOCK_ID_ATTR = "blockId";
  */
 export function withBlockIds(doc: unknown): PmNode {
   const source = objectValue(doc);
-  const blocks = Array.isArray(source.content) ? source.content : [];
-  let changed = false;
-  const next = blocks.map((block) => {
-    const node = objectValue(block);
-    const attrs = objectValue(node.attrs);
-    if (typeof attrs[BLOCK_ID_ATTR] === "string" && attrs[BLOCK_ID_ATTR]) return block;
-    changed = true;
-    return { ...node, attrs: { ...attrs, [BLOCK_ID_ATTR]: randomUUID() } };
-  });
-  if (!changed) return source;
-  return { ...source, content: next };
+  function stamp(node: PmNode, addressable: boolean): PmNode {
+    const next = addressable && !noteAnchorId(node)
+      ? { ...node, attrs: { ...objectValue(node.attrs), [BLOCK_ID_ATTR]: randomUUID() } }
+      : node;
+    if (!Array.isArray(next.content)) return next;
+    const content = next.content.map((child) => {
+      const value = objectValue(child);
+      return stamp(value, node === source || isNoteListItem(value.type));
+    });
+    return content.some((child, i) => child !== (next.content as unknown[])[i]) ? { ...next, content } : next;
+  }
+  return stamp(source, false);
 }
 
 /** The ids of a document's top-level blocks, in order; `null` where absent. */
@@ -85,6 +85,17 @@ export function noteBlocks(doc: unknown): NoteBlock[] {
       text: pmBlockText(block),
     };
   });
+}
+
+/** Each address and the top-level block whose text contains it. */
+export function addressableNoteBlocks(doc: unknown): (NoteBlock & { top: boolean })[] {
+  const blocks = noteChildren(objectValue(doc));
+  return blocks.flatMap(block => [...noteAnchors({ content: [block] })].map((node, index) => ({
+    id: noteAnchorId(node),
+    type: String(node.type ?? ""),
+    text: pmBlockText(isNoteListItem(node.type) ? noteChildren(node)[0] : node),
+    top: index === 0,
+  })));
 }
 
 /**

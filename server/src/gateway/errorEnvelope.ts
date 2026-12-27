@@ -14,6 +14,7 @@
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { isDatabaseConnectionError } from "../db/postgresErrors.js";
 import { resolveRequestId } from "./requestContext.js";
 
 interface ErrorEnvelope {
@@ -95,7 +96,8 @@ export function registerErrorEnvelopeHandler(app: FastifyInstance): void {
       known.statusCode >= 400 &&
       known.statusCode < 600
         ? known.statusCode
-        : 500;
+        // No connection to work on, as when the pool is full, says nothing about the request: it may be tried again.
+        : isDatabaseConnectionError(err) ? 503 : 500;
     // Never echo internal error text (or anything a handler embedded in it) for
     // server errors; 4xx messages are intentional, client-safe text.
     const safe =

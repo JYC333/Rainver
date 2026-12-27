@@ -1,17 +1,19 @@
 import { ReadingPreview } from '../library/ReadingWorkspace'
 import { AttentionBadge } from '../agent_work/AttentionIndicators'
 import { useWorkSummary } from '../agent_work/useWorkSummary'
-import { WorkSummaryList } from '../agent_work/WorkSummaryList'
+import { WorkSummaryList, WorkSummaryStale } from '../agent_work/WorkSummaryList'
 import { useEffect, useMemo, useState, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Bot, ChevronRight, Inbox, ListTodo, Cpu, Clock,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { meApi, spacesApi } from '../../api/client'
+import { meApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useAuth } from '../../contexts/AuthContext'
-import { spacePath } from '../../core/navigation'
+import { isSpaceOnlyPath, spaceOnlyHref, spacePath } from '../../core/navigation'
+import { useContextOpsSpaces } from '../../core/useContextOpsSpaces'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { errMsg } from '../../lib/utils'
 import type {
   MeSummaryOut, MeTimelineEntry, MeTaskItem, MePendingProposalItem, MeSpaceRollup,
@@ -99,6 +101,7 @@ function NeedsAttention({
  */
 function BySpace({ spaces, work, onOpen }: { spaces?: MeSpaceRollup[]; work: ReturnType<typeof useWorkSummary>; onOpen: (spaceId: string, path: string) => void }) {
   const { t } = useAppTranslation()
+  const label = useSpaceLabel()
   const known = new Set((spaces ?? []).map(s => s.space_id))
   const rows = [
     ...(spaces ?? []).map(s => ({ id: s.space_id, type: s.type as string | null, proposals: s.pending_proposals_count, tasks: s.assigned_tasks_count })),
@@ -116,7 +119,7 @@ function BySpace({ spaces, work, onOpen }: { spaces?: MeSpaceRollup[]; work: Ret
           <div key={row.id} data-space-rollup={row.id} className="rounded-lg px-2 py-3">
             <div className="flex items-center gap-2 min-w-0">
               <SpaceBadge spaceId={row.id} />
-              {row.type && <span className="text-xs uppercase tracking-wide text-muted-foreground">{t(`space.${row.type}`, { defaultValue: row.type })}</span>}
+              {row.type && !label(row.id)?.includes(' · ') && <span className="text-xs uppercase tracking-wide text-muted-foreground">{t(`space.${row.type}`, { defaultValue: row.type })}</span>}
             </div>
             <div className="mt-1.5 flex flex-col">
               {[
@@ -199,6 +202,7 @@ function ContinueWorking({
       <Eyebrow>{t('home.continue_working')}</Eyebrow>
       <div className="overflow-hidden rounded-lg">
         {!work.items && <p role="status" className="px-1 py-2 text-base text-muted-foreground">{t(work.loading ? 'agent_work.loading' : 'work_ui.unavailable')}</p>}
+        {work.stale && <WorkSummaryStale />}
         {items.length > 0 && <WorkSummaryList items={items} empty="" spaceName={spaceName} onOpen={onOpen} />}
         {!hasContent ? work.items && (
           <EmptyState title={t('home.no_recent_work_yet')} description={t('home.recent_work_description')} />
@@ -297,13 +301,15 @@ function SuggestedActions({ suggestions, onGo }: { suggestions: Suggestion[]; on
 
 /* ── Right panel ─────────────────────────────────────────────────────────────── */
 function RightPanel({
-  pending, tasks, onOpen, onGo, canUseContextOps,
+  pending, tasks, onOpen, onGo, canUseContextOps, asksForSpace,
 }: {
   pending: MePendingProposalItem[]
   tasks: MeTaskItem[]
   onOpen: (spaceId: string, path: string) => void
   onGo: (path: string) => void
   canUseContextOps: boolean
+  /** With several Spaces, a page of one alone first asks which. */
+  asksForSpace: boolean
 }) {
   const { t } = useAppTranslation()
   const contextLayerItems = [
@@ -353,7 +359,8 @@ function RightPanel({
             className="text-left rounded-md -mx-1 px-1 py-1 hover:bg-muted transition-colors flex items-center gap-2"
           >
             <Cpu className="size-3.5 text-muted-foreground" />
-            <span className="text-base text-foreground">{item.label}</span>
+            <span className="min-w-0 flex-1 text-base text-foreground">{item.label}</span>
+            {asksForSpace && isSpaceOnlyPath(item.path) && <span className="text-xs text-muted-foreground">{t('space.choose_hint')}</span>}
           </button>
         ))}
       </div>
@@ -366,12 +373,8 @@ export default function HomePage() {
   const { t, locale } = useAppTranslation()
   const navigate = useNavigate()
   const { currentUser } = useAuth()
-  const { spaces, preferredSpaceId } = useSpace()
-  const preferredSpace = spaces.find(space => space.id === preferredSpaceId)
-  const canManagePreferredSpace = preferredSpace?.role === 'owner' || preferredSpace?.role === 'admin'
-  const preferredSpaceCanMemberReview = preferredSpace?.role === 'reviewer' || preferredSpace?.role === 'member'
-  const [preferredContextOpsReviewMode, setPreferredContextOpsReviewMode] = useState<'private_only' | 'admins' | 'members'>('private_only')
-  const [preferredContextOpsScanMode, setPreferredContextOpsScanMode] = useState<'admins' | 'members'>('admins')
+  const { spaces } = useSpace()
+  const contextOpsSpaces = useContextOpsSpaces(spaces)
 
   const [summary, setSummary] = useState<MeSummaryOut | null>(null)
   const [timeline, setTimeline] = useState<MeTimelineEntry[]>([])
@@ -403,39 +406,15 @@ export default function HomePage() {
     return () => { cancelled = true }
   }, [])
 
-  useEffect(() => {
-    if (!preferredSpaceId) {
-      setPreferredContextOpsReviewMode('private_only')
-      setPreferredContextOpsScanMode('admins')
-      return
-    }
-    let cancelled = false
-    ;(async () => {
-      try {
-        const settings = await spacesApi.getRetrievalSettings(preferredSpaceId)
-        if (!cancelled) {
-          setPreferredContextOpsReviewMode(settings.context_ops_review_mode)
-          setPreferredContextOpsScanMode(settings.context_ops_scan_mode)
-        }
-      } catch {
-        if (!cancelled) {
-          setPreferredContextOpsReviewMode('private_only')
-          setPreferredContextOpsScanMode('admins')
-        }
-      }
-    })()
-    return () => { cancelled = true }
-  }, [preferredSpaceId])
-
   // Cross-space items carry their own Space id → open them in that Space's URL.
   const openInSpace = useCallback((spaceId: string, path: string) => {
-    navigate(spacePath(spaceId || preferredSpaceId, path))
-  }, [navigate, preferredSpaceId])
+    navigate(spacePath(spaceId, path))
+  }, [navigate])
 
-  // Aggregate shortcuts (no single Space) open the preferred Space's list.
+  // Home counts every Space, so its shortcuts open the list over all of them; a page of one Space alone asks which.
   const goList = useCallback((path: string) => {
-    navigate(spacePath(preferredSpaceId, path))
-  }, [navigate, preferredSpaceId])
+    navigate(isSpaceOnlyPath(path) ? spaceOnlyHref(path === '/context-ops' ? contextOpsSpaces : spaces, path) : path)
+  }, [navigate, spaces, contextOpsSpaces])
 
   const greeting = useMemo(() => {
     const h = new Date().getHours()
@@ -444,14 +423,10 @@ export default function HomePage() {
 
   const displayName = currentUser?.display_name ?? t('home.there')
   const s = summary
-  const canUsePreferredContextOps = canManagePreferredSpace || (
-    preferredSpaceCanMemberReview
-    && (preferredContextOpsReviewMode === 'members' || preferredContextOpsScanMode === 'members')
-  )
-
   const work = useWorkSummary()
   const { needsYou } = work
-  const spaceName = useCallback((id: string) => spaces.find(space => space.id === id)?.name, [spaces])
+  const label = useSpaceLabel()
+  const spaceName = useCallback((id: string) => label(id) ?? undefined, [label])
 
   const suggestions: Suggestion[] = useMemo(() => {
     if (!s) return []
@@ -523,7 +498,8 @@ export default function HomePage() {
           tasks={tasks}
           onOpen={openInSpace}
           onGo={goList}
-          canUseContextOps={canUsePreferredContextOps}
+          canUseContextOps={contextOpsSpaces.length > 0}
+          asksForSpace={spaces.length > 1}
         />
       )}
     </div>

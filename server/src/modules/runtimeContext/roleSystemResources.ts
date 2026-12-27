@@ -3,7 +3,7 @@ import type { SkillPackageContent } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { HttpError } from "../routeUtils/common.js";
-import { builtinSkillPackageId, roleSystemSkillPackage } from "../skills/builtinPackages.js";
+import { builtinSkillPackageId, roleSystemSkillPackage } from "../skills/builtinSkillCatalog.js";
 import { loadSkillPackageContent } from "../skills/skillPackageContent.js";
 import { lockSkillPackage } from "../skills/skillBindings.js";
 import { dataPackApplies, SYSTEM_DATA_PACKS, systemDataPack, type SystemDataPack } from "../dataPacks/catalog.js";

@@ -439,10 +439,10 @@ fi
 mkdir -p "$INSTALL_ROOT/releases" "$INSTALL_ROOT/runtime" "$BIN_DIR" "$SYSTEMD_DIR" "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
 
-# Rainver Host runs on Node.js 24 (the server package pins `>=24 <25`). A
+# Rainver Host runs on Node.js 26 (the server package pins `>=26 <27`). A
 # system Node of that major is used as is; anything else — none, or another
 # major — falls back to the shared runtime under $INSTALL_ROOT/runtime, which
-# is downloaded once and reused by every later update while it is still a 24.
+# is downloaded once and reused by every later update while it is still a 26.
 node_major_of() {
   "$1" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true
 }
@@ -454,26 +454,26 @@ if [[ -n "$node_command" ]]; then
   node_version="$("$node_command" --version 2>/dev/null | tr -d '\r\n' || true)"
 fi
 shared_node="$INSTALL_ROOT/runtime/node-current/bin/node"
-if [[ "$node_major" == "24" ]]; then
+if [[ "$node_major" == "26" ]]; then
   # Version managers such as fnm expose Node through a per-shell path under
   # the runtime directory. That shim disappears when the shell ends, so never
   # persist it in the CLI or systemd launchers. The resolved binary lives in
   # the version manager's stable installation directory.
   node_command="$(readlink -f -- "$node_command")"
   echo "Using system Node.js ${node_version}: $node_command"
-elif [[ -x "$shared_node" && "$(node_major_of "$shared_node")" == "24" ]]; then
+elif [[ -x "$shared_node" && "$(node_major_of "$shared_node")" == "26" ]]; then
   if [[ -n "$node_version" ]]; then
-    echo "System Node.js ${node_version} is not usable (Rainver Host needs 24.x); reusing the shared runtime $("$shared_node" --version | tr -d '\r\n')."
+    echo "System Node.js ${node_version} is not usable (Rainver Host needs 26.x); reusing the shared runtime $("$shared_node" --version | tr -d '\r\n')."
   else
-    echo "No system Node.js found (Rainver Host needs 24.x); reusing the shared runtime $("$shared_node" --version | tr -d '\r\n')."
+    echo "No system Node.js found (Rainver Host needs 26.x); reusing the shared runtime $("$shared_node" --version | tr -d '\r\n')."
   fi
   node_command="$shared_node"
 else
   node_asset="rainver-host-node-linux-${release_arch}.tar.gz"
   if [[ -n "$node_version" ]]; then
-    echo "System Node.js ${node_version} is not usable (Rainver Host needs 24.x); downloading the shared runtime once."
+    echo "System Node.js ${node_version} is not usable (Rainver Host needs 26.x); downloading the shared runtime once."
   else
-    echo "No system Node.js found (Rainver Host needs 24.x); downloading the shared runtime once."
+    echo "No system Node.js found (Rainver Host needs 26.x); downloading the shared runtime once."
   fi
   download_and_verify "$node_asset" "shared Node.js runtime for linux-${release_arch}"
   mkdir -p "$temp_dir/unpacked-node"
@@ -610,6 +610,39 @@ printf '#!/usr/bin/env bash\nexport RAINVER_HOST_INSTALL_ROOT=%q\nexport RAINVER
 chmod 755 "$cli_stage"
 mv -Tf "$cli_stage" "$BIN_DIR/rainver-host"
 
+# An existing service PATH keeps the nvm directory of the Node it was written
+# with, so commands of the Agents stay on it after the user moves to another
+# version. Put the one in use before it. The old directory stays while it
+# exists: CLIs installed with that Node (`npm install -g`) live in it.
+put_nvm_node_first_for_service() {
+  local node_dir versions line entry updated="" placed=false stage
+  node_dir="$(dirname "$node_command")"
+  versions="$(dirname "$(dirname "$node_dir")")"
+  [[ "$versions" == */versions/node ]] || return 0
+  line="$(grep -m1 '^PATH="' "$service_env" || true)"
+  [[ -n "$line" ]] || return 0
+  line="${line#PATH=\"}"; line="${line%\"}"
+  case ":$line:" in *":$node_dir:"*) return 0 ;; esac
+  local -a entries=()
+  IFS=: read -r -a entries <<< "$line"
+  for entry in "${entries[@]}"; do
+    if [[ "$entry" == "$versions"/*/bin ]]; then
+      if [[ "$placed" == false ]]; then updated+="${updated:+:}$node_dir"; placed=true; fi
+      [[ -d "$entry" ]] || continue
+    fi
+    updated+="${updated:+:}$entry"
+  done
+  [[ "$placed" == true ]] || return 0
+  stage="$(mktemp "$(dirname "$service_env")/.service-env.XXXXXX")"
+  stage_files+=("$stage")
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == 'PATH="'* ]]; then printf 'PATH="%s"\n' "$updated"; else printf '%s\n' "$line"; fi
+  done < "$service_env" > "$stage"
+  chmod 600 "$stage"
+  mv -Tf "$stage" "$service_env"
+  echo "Rainver Host commands now find Node.js in $node_dir first."
+}
+
 mkdir -p "$(dirname "$service_env")"
 if [[ ! -f "$service_env" ]]; then
   # The service needs the interactive user's CLI PATH, but the install may be
@@ -626,6 +659,8 @@ if [[ ! -f "$service_env" ]]; then
   escaped_config="${CONFIG_DIR//\\/\\\\}"; escaped_config="${escaped_config//\"/\\\"}"
   printf 'PATH="%s"\nRAINVER_HOST_CONFIG_DIR="%s"\n' "$escaped_path" "$escaped_config" > "$service_env"
   chmod 600 "$service_env"
+else
+  put_nvm_node_first_for_service
 fi
 
 daemon_launcher="$INSTALL_ROOT/rainver-host-daemon"
@@ -646,6 +681,8 @@ installed_script="$INSTALL_ROOT/install-host.sh"
 install -m 755 "$temp_dir/install-host.sh" "$installed_script"
 
 unit_exec="${daemon_launcher//\\/\\\\}"; unit_exec="${unit_exec//\"/\\\"}"
+# Agents and what they run share this service. The limit keeps them from taking the
+# whole machine down; `rainver-host memory-limit` overrides it in a drop-in.
 cat > "$SYSTEMD_DIR/rainver-host.service" <<EOF
 [Unit]
 Description=Rainver execution host
@@ -658,6 +695,9 @@ ExecStart="$unit_exec"
 Restart=on-failure
 RestartSec=5
 KillMode=control-group
+MemoryMax=70%
+MemorySwapMax=4G
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

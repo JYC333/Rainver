@@ -1,6 +1,7 @@
 import { PgJobQueueRepository } from "../../jobs/repository.js";
 import { bestEffortStep, type Queryable } from "../../routeUtils/common.js";
 import { PgSourcePostProcessingRepository, SOURCE_POST_PROCESSING_EVENT_JOB_TYPE } from "./repository.js";
+import { nonBlankString } from "../../routeUtils/values.js";
 
 /**
  * Best-effort source post-processing signal after source materializes new
@@ -47,9 +48,9 @@ export async function emitSourcePostProcessingDeepAnalysisEvent(
     const repo = new PgSourcePostProcessingRepository(db);
     const seen = new Set<string>();
     for (const followup of followups) {
-      const ruleId = stringValue(followup.source_post_processing_rule_id);
+      const ruleId = nonBlankString(followup.source_post_processing_rule_id);
       if (!ruleId) continue;
-      const sourceRunId = stringValue(followup.source_post_processing_run_id);
+      const sourceRunId = nonBlankString(followup.source_post_processing_run_id);
       if (!sourceRunId) continue;
       const key = `${ruleId}:${sourceRunId}:${input.sourceItemId}`;
       if (seen.has(key)) continue;
@@ -91,8 +92,4 @@ function sourcePostProcessingFollowups(metadata: Record<string, unknown>): Recor
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is Record<string, unknown> =>
     Boolean(item && typeof item === "object" && !Array.isArray(item) && item.phase === "deep_analysis"));
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }

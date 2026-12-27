@@ -85,9 +85,9 @@ describe("Research Area (real Postgres)", () => {
     const doc = { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Current finding" }] }] };
     const knowledge = new PgKnowledgeRepository(db.pool);
     const updated = await knowledge.updateNote(identity, understandingId, { expect_version: 1, content_json: doc, plain_text: "Current finding" });
-    expect(updated).toMatchObject({ version: 2, plain_text: "Current finding", updated_by_user_id: USER });
+    expect(updated).toMatchObject({ version: 2, stored: { plain_text: "Current finding", updated_by_user_id: USER } });
     const reader = await new PgReaderRepository(db.pool, { artifactStorageRoot: "/tmp", sandboxRoot: "/tmp" } as ServerConfig).getDocument(identity, "research_notebook", understandingId);
-    expect(reader).toMatchObject({ document_type: "research_notebook", document_id: understandingId, normalized_text: "Current finding", content_hash: updated.content_hash });
+    expect(reader).toMatchObject({ document_type: "research_notebook", document_id: understandingId, normalized_text: "Current finding", content_hash: updated.stored!.content_hash });
     await expect(knowledge.updateNote(identity, understandingId, { expect_version: 1, content_json: doc })).rejects.toMatchObject({ statusCode: 409 });
   });
 

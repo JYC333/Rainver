@@ -13,6 +13,9 @@ configuration entry are not (see "Not yet covered").
 
 - Backend: `server/src/modules/informationCenter/` (`readModel.ts` reads,
   `repository.ts` relations and supply, `operations.ts` commands, `routes.ts`).
+- Result copies and the item list share the row predicates in
+  `resultCopies.ts`. Alert and feedback commands use the same live topic,
+  Source and item checks on their own transaction.
 - Assistant tools: `assistantRead.ts`, `followProposal.ts`,
   `assistantRelations.ts` in the same directory.
 - Protocol: `packages/protocol/src/informationCenter.ts`,
@@ -412,7 +415,9 @@ the one place Information Center content outlives its follow: every other read
 here is a live projection. Tables (`information_library_*`): one entry per
 owner, Space and original (canonical address, else `item:<id>`); one body per
 owner, Space and normalized-body hash (`source_reading_body_hash`: NFC,
-collapsed whitespace), stored once as TOAST-compressed text; one version per
+collapsed whitespace), stored once as TOAST-compressed text as it was
+collected, so the filter of the tab and the search normalize it, and the typed
+words, the same way (`library/typedWords.ts`); one version per
 distinct body of an entry; and one origin per Source item and follow or act
 (goal, Project, Source name, first/last collection).
 
@@ -493,6 +498,14 @@ distinct body of an entry; and one origin per Source item and follow or act
   A Channel topic's membership time is its link's creation, not `matched_at`,
   so a rescan matching the same item again never revives it. Intake and body cleanup take per-owner-and-Space
   advisory locks in one order, so body reuse never races deletion.
+- **Annotations, Notes and the text of PDFs.** Below the documents the page, like [Reading](library.md) and the search
+  of a Project's Materials with the same component, shows where the words stand in the
+  person's annotations and Notes, each Space for itself (`ReaderSearchResults.tsx`, `GET /reader/search`), and
+  offers *Extract text so it can be searched* for one PDF or all that are chosen (`SearchableTexts.tsx`,
+  `GET /reader/searchable-texts`, of one Project's material on a page of that Project). Each is the item's ordinary `extract_text` action, at most four at a time, without a
+  model. A PDF opened from a result gets `find=<words>`. Reading and Materials show there also what the search below finds with
+  `match=text`: live material read in full whose extracted text has the words, without titles, kept copies or summaries. With a
+  Project that is all its Materials list, linked material too, each item under its own gate, opened in that Project. See [the Reader](../architecture/READER.md#searching-annotations-and-the-text-of-pdfs).
 - **Default search, merged with live material.** `GET
   /me/information-library/search?q=` (`library/search.ts`,
   `InformationLibrarySearchQuerySchema`; the page's search whenever the list
@@ -813,9 +826,8 @@ supplied item, but a title-and-address supply is never listed to the model or
 read. Revoking the grant or the owner losing rights removes it at
 once.
 
-Old entry: the Global Rail no longer lists the manual Sources item; the
-Information Center replaced it as the entry point. The `source` module and its
-routes stay registered, so `/sources`, `/sources/access`,
+The Information Center’s secondary navigation includes Reading and Source
+settings. The `source` module and its routes stay registered, so `/sources`, `/sources/access`,
 `/sources/:sourceConnectionId`, topic pages and their history keep working as
 deep links under their own permission checks, and are linked from My follows
 and Project Reading. Each scheduled Source monitor is a Channel topic of the one

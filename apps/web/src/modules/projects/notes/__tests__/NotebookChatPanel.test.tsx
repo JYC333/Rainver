@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { scopedUserStorageKey } from '../../../../lib/sessionResidue'
 
+vi.mock('../../../conversation/ConversationInputComposer', { spy: true })
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('../../../../contexts/AuthContext', () => ({ useAuth: () => ({ currentUser: { id: 'user-1' } }), useCurrentUserId: () => 'user-1' }))
 
@@ -13,6 +14,7 @@ vi.mock('../../../../api/client', () => ({
 }))
 
 import { NotebookChatPanel } from '../NotebookChatPanel'
+import { ConversationInputPartsView } from '../../../conversation/ConversationInputComposer'
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -37,6 +39,23 @@ describe('NotebookChatPanel', () => {
     render(<NotebookChatPanel projectId="project-1" providers={[]} noteTitleById={new Map()} onNotebookChanged={vi.fn()} />)
     expect(await screen.findByText(/No edit was applied/)).toBeTruthy()
     expect(screen.queryByRole('button',{name:'Undo'})).toBeNull()
+  })
+
+  it('leaves the messages as they are drawn while a question is typed, and follows a renamed note', async () => {
+    const providers: never[] = [], changed = vi.fn()
+    const panel = (title: string) => <NotebookChatPanel projectId="project-1" providers={providers} noteTitleById={new Map([['note-1', title]])} onNotebookChanged={changed} />
+    const view = render(panel('Log'))
+    await screen.findByText('Updated the log.')
+    /** Each message draws its text beside what was attached to it. */
+    const drawn = () => { const count = vi.mocked(ConversationInputPartsView).mock.calls.filter(([props]) => props.text !== undefined).length; vi.mocked(ConversationInputPartsView).mockClear(); return count }
+    expect(drawn()).toBeGreaterThan(0)
+    const editor = screen.getByRole('textbox')
+    for (const value of ['W', 'Wh', 'What']) fireEvent.change(editor, { target: { value } })
+    expect(editor).toHaveValue('What')
+    expect(drawn()).toBe(0)
+    view.rerender(panel('Field journal'))
+    expect(screen.getByText(/Field journal/)).toBeVisible()
+    expect(editor).toHaveValue('What')
   })
 
   it('undoes an edit only while the note is still at the version that edit wrote', async () => {

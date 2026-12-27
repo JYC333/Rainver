@@ -48,7 +48,8 @@ import { loadOrCreateModelProviderApiKeyMasterKey, secretFingerprint } from "../
 import { encryptGmailOAuthSecret, GmailCredentialCryptoError, type GmailOAuthSecretV1 } from "./gmailCredentialCrypto.js";
 import { SecretRefCompatibilityError } from "../../providers/secretRefCrypto.js";
 import { recordGmailConnectionFault, resolveGmailConnectionFaultCodes, resolveSelfHealedGmailFaults, type GmailFaultClass } from "./gmailConnectionFaults.js";
-import { changeGmailMailboxStatus, GMAIL_CREDENTIAL_TYPE, lockGmailOwner, readGmailCredentialIn, type GmailConnectionRow } from "./gmailConnections.js";
+import { changeGmailMailboxStatus, GMAIL_CREDENTIAL_TYPE, readGmailCredentialIn, type GmailConnectionRow } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailOwnerLock.js";
 import { refreshGmailAccessToken } from "./gmailOAuthTransport.js";
 import { evaluateGrantedGmailScopes } from "./gmailReadContract.js";
 

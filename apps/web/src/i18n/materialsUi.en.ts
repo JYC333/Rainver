@@ -1,0 +1,28 @@
+/** A Project's Materials: reading materials and Folders behind one location switch and one search. */
+export const materialsUiEn = { materials: {
+  location: 'Location', reading: 'Reading materials', saved_group: 'Saved in Rainver', folder_group: 'Folders and repositories',
+  kept: { managed: 'Kept by Rainver', server: 'On the server', computer: 'A paired computer', offline: 'offline' },
+  browse: 'Browse materials', back: 'All materials', manage_folders: 'Browse all Folders', connect_folder: 'Connect a Folder', favorites: 'Favorites', no_folders: 'No Folder is connected. An editor of this Project can connect one.',
+  recent: 'Recently opened', opened_at: 'Opened {{at}}', recent_loading: 'Loading…', recent_failed: 'Could not load what you opened.',
+  recent_reading_hint: 'What you opened in the Reader, on any device. Only you see this.', recent_reading_empty: 'You have not opened any reading material of this Project yet.',
+  recent_files_hint: 'Files you opened in this browser. Other devices keep their own list, and signing out clears it.', recent_files_empty: 'No Folder file has been opened in this browser yet.',
+  raw: 'Raw material', raw_help: 'Captured into this Project and waiting on you. Nothing becomes memory or changes files without review.', newest: 'Newest first', settings: 'Source settings',
+  search: 'Search all materials', search_hint: 'Reading materials are searched by title, summary, source and text (a PDF once its text was extracted), annotations and notes by their words, and Folder files by name or path.', search_in: 'Search in', everywhere: 'All locations', results_for: 'Results for “{{q}}”',
+  searching: 'Searching…', no_matches: 'Nothing found here.', more: 'Show more', search_failed: 'This location could not be searched.', search_offline: '{{host}} is offline, so its files were not searched.',
+  search_not_owned: 'This Folder is on {{host}}. Only its owner can search it.', search_incomplete: 'Not everything in this Folder was looked at. Add more of the path to narrow the search.',
+},
+project_files: {
+  title: 'Files & Code', files: 'Files', changes: 'Changes', new_folder: 'New Folder', new_file: 'New File', settings: 'Folder settings', unregister: 'Unregister {{name}}', retry_reads: 'Retry Folder reads', retry: 'Retry', on_host: 'on {{host}}', remote_host: 'remote host',
+  no_folder: 'No Folder selected', loading: 'Loading…', no_files: 'No files found', not_repo: 'Not a git repository', clean: 'Working tree clean', truncated: 'Showing the first {{count}} changed files; the list is incomplete.',
+  status: { modified: 'modified', added: 'added', deleted: 'deleted', untracked: 'untracked', renamed: 'renamed' },
+  open_files: 'Open files', close_tab: 'Close tab', close_file: 'Close file', back_to_list: 'Back to the file list', loading_file: 'Loading file', opening: 'Opening…', select: 'Select a file or changed file', no_diff: 'No changes to diff', directory_failed: 'Could not load directory',
+  history: 'File history', history_title: 'History', history_help: 'Restore a revision as a draft; the Folder file is never changed here.', close: 'Close', no_revisions: 'No retained revisions.', previous: 'previous content', creation: 'file creation', preview: 'Preview', did_not_exist: '(file did not exist before this revision)', restore: 'Restore as draft',
+  empty_title: 'No Project Folders yet', empty_help: 'Create a managed Folder, clone a repository, or connect an allowed existing directory. Chat and non-file workflows remain available without a Folder.', create_or_connect: 'Create or connect Folder',
+  unregister_title: 'Unregister “{{name}}”?', unregister_help: 'This Project stops tracking the Folder. The directory itself is never deleted, moved, or rewritten.', unregister_confirm: 'Unregister Folder', unregistered: 'Project Folder unregistered',
+  drafts_title: 'Discard unsaved recovery drafts?', drafts_help: '{{drafts}} from {{people}} will be removed with the registration. Files on disk are untouched.', drafts_one: '{{count}} unsaved recovery draft', drafts_other: '{{count}} unsaved recovery drafts', people_one: '{{count}} person', people_other: '{{count}} people', drafts_confirm: 'Unregister and discard drafts',
+  switched: 'Folder switched. This conversation remains pinned to its original execution context and will not switch automatically. Start a new conversation or attach the new Folder explicitly to work there.', dismiss: 'Dismiss', dismiss_label: 'Dismiss Folder context notice',
+  link_unavailable: 'The linked Folder is unavailable or you no longer have access',
+  flush: { files: 'Save the current draft before switching files', close: 'Save the current draft before closing the file', new: 'Save the current draft before opening a new file', diff: 'Save the current draft before opening a diff', folders: 'Save the current draft before switching Folders' },
+  draft_discarded: 'Draft discarded', saved: 'File saved to the Project Folder', rebased: 'Draft rebased on the current Folder file', converted: 'UTF-16 preview converted to an editable UTF-8 draft', restored: 'Revision restored as a draft',
+  error: { host: 'the paired host', offline: 'This Folder is on {{host}}, which is offline (last seen {{when}}).', not_owned: "This Folder is on {{host}}'s machine. Only its owner can browse it here.", unknown_location: 'The daemon on {{host}} no longer knows this directory. Run rainver-host workspace add there.', unsupported: "Files cannot be read safely on {{host}}'s operating system. Browse this Folder from a Linux or macOS host.", other: 'The Folder could not be read.', unknown: 'unknown' },
+} } as const

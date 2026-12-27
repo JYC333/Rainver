@@ -1,17 +1,19 @@
 import {runWorkspaceSweep,runWorkspaceSweepStages,sweepWorkspaceFilePage} from './workspaceFilePages.js';
+import {reviewQuarantine} from './workspaceQuarantine.js';
 import {pruneWorkspaceReceipts} from './workspaceReceiptExpiry.js';
 import {sweepIgnoredBlockedReceipts} from './workspaceIgnoredReceipts.js';
 import {preserveIgnoredWorkspaceFiles,sweepRetiredIgnored} from './workspaceIgnored.js';
 import { ownedBranchName, workspaceIdentity } from "./worktreeIdentity.js";
 import { cp, lstat, mkdir, open, opendir, readFile, readdir, realpath, rename, rm, statfs, unlink, writeFile } from "node:fs/promises";
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { runLocationGit } from "@rainver/folder-read";
 import { configDir } from "./config.js";
 import { captureWorkspaceTree } from "./gitDiff.js";
+import { readRefsUnder } from "./durableRef.js";
 import { commitOfRef, resolveMainBranch } from "./mainBranch.js";
-import { isLeaseBusy, leaseKeyLocation, releaseLocationLeases, tryAcquireLease } from "./locationLease.js";
+import { acquireLocationLeases, isLeaseBusy, leaseKeyLocation, releaseLocationLeases, tryAcquireLease, tryShareLease, worktreeLeaseKey } from "./locationLease.js";
 import { locationRepositoryDirectory, tryHoldRepositories } from "./repositoryGate.js";
 
 /**
@@ -132,7 +134,7 @@ export interface LocationRepository {
  * - `unusable` — it is a checkout, but git refuses it or it is not what it
  *   looks like: the launch fails rather than running in the person's checkout.
  */
-type LocationRepositoryCheck =
+export type LocationRepositoryCheck =
   | { kind: "not_git" }
   | { kind: "no_commit" }
   | { kind: "repository"; repo: LocationRepository }
@@ -140,10 +142,19 @@ type LocationRepositoryCheck =
 
 /** Decided from the filesystem first (`<root>/.git` a real directory), then by git. */
 export async function checkLocationRepository(locationRoot: string): Promise<LocationRepositoryCheck> {
-  const root = await realpath(locationRoot).catch(() => null);
+  // Only what is not there makes it no checkout. What cannot be looked at may
+  // be one, and must not have a Task run in it.
+  const unlessAbsent = (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    return { kind: "unusable" as const, reason: `the Location cannot be read (${error.code ?? "unknown error"})` };
+  };
+  const root = await realpath(locationRoot).catch(unlessAbsent);
   if (!root) return { kind: "not_git" };
+  if (typeof root !== "string") return root;
   const dotGit = join(root, ".git");
-  if (!(await isRealDirectory(dotGit))) return { kind: "not_git" };
+  const info = await lstat(dotGit).catch(unlessAbsent);
+  if (info && "kind" in info) return info;
+  if (!info?.isDirectory()) return { kind: "not_git" };
   // The first two fields cannot contain newlines; the final path can. Keep
   // the empty top-level prefix and remove only Git's final record terminator.
   const probe = await runLocationGit(["rev-parse", "--is-inside-work-tree", "--show-prefix", "--git-common-dir"], root);
@@ -156,9 +167,13 @@ export async function checkLocationRepository(locationRoot: string): Promise<Loc
   const gitCommonDir = await realpath(resolve(root, fields[3]!)).catch(() => null);
   if (gitCommonDir !== dotGit) return { kind: "unusable", reason: "the Location's git directory is not its own .git" };
   if (!(await commitOfRef(root, "HEAD"))) {
-    // An unborn branch is a fresh repository; anything else is a broken HEAD.
-    const unborn = await runLocationGit(["symbolic-ref", "--quiet", "HEAD"], root);
-    return unborn.code === 0 ? { kind: "no_commit" } : { kind: "unusable", reason: "HEAD names no commit" };
+    // A branch that Git cleanly says is not there, nor any below it, is one
+    // without a commit yet. One that is, or that Git has anything else to say
+    // of (`readRefsUnder` throws), is in a broken checkout.
+    const head = await runLocationGit(["symbolic-ref", "--quiet", "HEAD"], root);
+    const branch = head.code === 0 && !head.incomplete && !head.stderr.trim() ? head.stdout.trim() : "";
+    const unborn = branch !== "" && await readRefsUnder(root, branch).then((refs) => refs.size === 0, () => false);
+    return unborn ? { kind: "no_commit" } : { kind: "unusable", reason: "HEAD names no commit" };
   }
   return { kind: "repository", repo: { root, gitCommonDir } };
 }
@@ -166,37 +181,37 @@ export async function checkLocationRepository(locationRoot: string): Promise<Loc
 // ---------------------------------------------------------------------------
 // Busy tracking
 
-/** Commands running in a Task worktree right now (verification), by lease key. */
-const worktreeUses = new Map<string, number>();
 /** Settles, deletes and sweep steps in progress; an update restart waits for them. */
 let maintenanceInFlight = 0;
 
-/** Marks a Task worktree as in use by a command until the returned function is called. */
-export function useTaskWorktree(key: string): () => void {
-  worktreeUses.set(key, (worktreeUses.get(key) ?? 0) + 1);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const left = (worktreeUses.get(key) ?? 1) - 1;
-    if (left > 0) worktreeUses.set(key, left);
-    else worktreeUses.delete(key);
-  };
+/**
+ * Has these worktrees (`taskLeaseKey`) stay as they are for a command, there or
+ * not, once whatever is changing one now is done. It never waits for a Run,
+ * only for one to be prepared. Null when the wait was cancelled.
+ */
+export async function useTaskWorktrees(taskKeys: readonly string[]): Promise<(() => void) | null> {
+  const holder = `worktree-use:${randomUUID()}`, keys = taskKeys.map(worktreeLeaseKey);
+  if (await acquireLocationLeases([], { runId: holder, launchId: holder }, () => {}, keys) !== "acquired") return null;
+  return () => releaseLocationLeases(keys, holder);
 }
 
-/** Whether a command (verification) is running in the Task's worktree; a launch waits for it. */
-/** Whether any worktree of this Location is currently used by a live operation. */
-export function locationWorktreesInUse(locationId: string): boolean {
-  for (const [key, uses] of worktreeUses) if (uses > 0 && (key.startsWith(`task:${locationId}:`) || key.startsWith(`workspace:${locationId}:`))) return true;
-  return false;
+/** The same for an operation of the Run that has the worktree, without waiting; null when something is changing it. */
+export function tryUseTaskWorktree(taskKey: string): (() => void) | null {
+  const holder = `worktree-use:${randomUUID()}`, key = worktreeLeaseKey(taskKey);
+  return tryShareLease(key, holder) ? () => releaseLocationLeases([key], holder) : null;
 }
 
-export function isTaskWorktreeInUse(key: string): boolean {
-  return (worktreeUses.get(key) ?? 0) > 0;
+/** Whether a Run or maintenance has the Task, or a command is in its worktree. */
+export function isTaskBusy(key: string): boolean {
+  return isLeaseBusy(key) || isLeaseBusy(worktreeLeaseKey(key));
 }
 
-function isTaskBusy(key: string): boolean {
-  return isLeaseBusy(key) || (worktreeUses.get(key) ?? 0) > 0;
+/** Takes the Task's lease and that of its worktree, both at once and without waiting, or neither. */
+export function tryHoldTask(key: string): (() => void) | null {
+  if (isTaskBusy(key)) return null;
+  const holder = `maintenance:${randomUUID()}`, keys = [key, worktreeLeaseKey(key)];
+  for (const each of keys) tryAcquireLease(each, holder);
+  return () => releaseLocationLeases(keys, holder);
 }
 
 export function hasTaskWorktreeMaintenance(): boolean {
@@ -216,14 +231,14 @@ export async function withTaskHeld<T>(key: string, work: () => Promise<T>): Prom
   const location = /^(task|workspace):/.test(key) ? leaseKeyLocation(key) : null;
   const repository = location ? await tryHoldRepositories([await locationRepositoryDirectory(location)]) : null;
   if (repository && "refused" in repository) return null;
-  const holder = `maintenance:${randomUUID()}`;
-  if (isTaskBusy(key) || !tryAcquireLease(key, holder)) { repository?.release(); return null; }
+  const release = tryHoldTask(key);
+  if (!release) { repository?.release(); return null; }
   maintenanceInFlight += 1;
   try {
     return await work();
   } finally {
     maintenanceInFlight -= 1;
-    releaseLocationLeases([key], holder);
+    release();
     repository?.release();
   }
 }
@@ -247,7 +262,7 @@ async function daemonDir(top: string, locationId: string, create: boolean): Prom
         if (error.code !== "EEXIST") throw error;
       });
     }
-    if (!(await isRealDirectory(current))) return null;
+    if (!isRealDirectory(current)) return null;
   }
   return current;
 }
@@ -323,7 +338,7 @@ export async function writeJson(path: string, value: unknown): Promise<void> {
   await rename(temporary, path);
 }
 
-async function readTaskRecord(locationId: string, taskId: string): Promise<TaskRecord | null> {
+export async function readTaskRecord(locationId: string, taskId: string): Promise<TaskRecord | null> {
   const value = await readJson(taskRecordPath(locationId, taskId));
   if (!value) return null;
   const { run_id, start_commit, location_root, updated_at } = value;
@@ -363,60 +378,72 @@ export async function touchTaskRecord(worktree: TaskWorktree, runId: string): Pr
  * never blocks on a FIFO, never reads a device: this is what an Agent can
  * plant as a worktree's `.git` or an entry's `gitdir`.
  */
-async function readSmallRegularFile(path: string): Promise<string | null> {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => null);
-  if (!handle) return null;
+export function readSmallRegularFile(path: string): string | null {
+  let file: number;
+  try { file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { return null; }
   try {
-    if (!(await handle.stat()).isFile()) return null;
+    if (!fstatSync(file).isFile()) return null;
     const buffer = Buffer.alloc(POINTER_READ_LIMIT);
-    const { bytesRead } = await handle.read(buffer, 0, POINTER_READ_LIMIT, 0);
-    return buffer.subarray(0, bytesRead).toString("utf8");
+    return buffer.subarray(0, readSync(file, buffer, 0, POINTER_READ_LIMIT, 0)).toString("utf8");
   } catch {
     return null;
   } finally {
-    await handle.close().catch(() => undefined);
+    closeSync(file);
   }
 }
 
 /** A directory that is not a symlink. */
-async function isRealDirectory(path: string): Promise<boolean> {
-  const info = await lstat(path).catch(() => null);
-  return Boolean(info?.isDirectory() && !info.isSymbolicLink());
+function isRealDirectory(path: string): boolean {
+  try { return lstatSync(path).isDirectory(); } catch { return false; }
+}
+
+/** Whether there is a file or directory of that name with no link in it. */
+function isRealPath(path: string): boolean {
+  try { return realpathSync.native(path) === path; } catch { return false; }
 }
 
 /** `<common>/worktrees`, when it is a real directory. */
-async function worktreeEntriesDir(repo: LocationRepository): Promise<string | null> {
+function worktreeEntriesDir(repo: LocationRepository): string | null {
   const dir = join(repo.gitCommonDir, "worktrees");
-  return await isRealDirectory(dir) && (await realpath(dir).catch(() => null)) === dir ? dir : null;
+  return isRealDirectory(dir) && isRealPath(dir) ? dir : null;
 }
 
+/** Where a path that something in `directory` names leads; null for nowhere. */
+type Follow = (directory: string, path: string) => string | null;
+
 /** Whether a worktree entry's `gitdir` backlink names `<path>/.git` (relative backlinks resolved against the entry). */
-async function entryPointsAt(entry: string, path: string): Promise<boolean> {
-  const backlink = (await readSmallRegularFile(join(entry, "gitdir")))?.trim();
-  return Boolean(backlink && resolve(entry, backlink) === join(path, ".git"));
+function entryPointsAt(entry: string, path: string, follow: Follow = resolve): boolean {
+  const backlink = readSmallRegularFile(join(entry, "gitdir"))?.trim();
+  return Boolean(backlink && follow(entry, backlink) === join(path, ".git"));
 }
 
 /**
  * The repository's entry for the worktree at `path` — a real directory
  * directly under `<common>/worktrees/` — when the worktree's `.git` points at
  * it (relative pointers resolved against the worktree) and its backlink
- * points back. Read from the filesystem only.
+ * points back. Read from the filesystem only, and without a wait, so what is
+ * answered holds until the caller next awaits something.
+ *
+ * This recognises a worktree, for its upkeep too, and so also one that Git can
+ * do nothing with any more: what is in it is still to be kept. The paths are
+ * taken as text unless `follow` says otherwise. Whoever is to use the worktree
+ * follows them on disk, and asks Git (`refusedUse`).
  */
-export async function ownEntry(repo: LocationRepository, path: string): Promise<string | null> {
-  const entries = await worktreeEntriesDir(repo);
+export function ownEntry(repo: LocationRepository, path: string, follow: Follow = resolve): string | null {
+  const entries = worktreeEntriesDir(repo);
   if (!entries) return null;
-  const pointer = (await readSmallRegularFile(join(path, ".git")))?.match(/^gitdir: (.+)$/m)?.[1]?.trim();
+  const pointer = readSmallRegularFile(join(path, ".git"))?.match(/^gitdir: (.+)$/m)?.[1]?.trim();
   if (!pointer) return null;
-  const entry = resolve(path, pointer);
-  if (dirname(entry) !== entries || !(await isRealDirectory(entry))) return null;
-  if (!(await entryPointsAt(entry, path))) return null;
+  const entry = follow(path, pointer);
+  if (!entry || dirname(entry) !== entries || !isRealDirectory(entry)) return null;
+  if (!entryPointsAt(entry, path, follow)) return null;
   // Git takes the repository from the entry's `commondir`; one pointing at
   // another repository would have capture write there and read its config.
   const commondirFile = join(entry, "commondir");
-  const commondirInfo = await lstat(commondirFile).catch(() => null);
+  const commondirInfo = lstatSync(commondirFile, { throwIfNoEntry: false });
   if (commondirInfo) {
-    const commondir = commondirInfo.isFile() ? (await readSmallRegularFile(commondirFile))?.trim() : null;
-    if (!commondir || resolve(entry, commondir) !== repo.gitCommonDir) return null;
+    const commondir = commondirInfo.isFile() ? readSmallRegularFile(commondirFile)?.trim() : null;
+    if (!commondir || follow(entry, commondir) !== repo.gitCommonDir) return null;
   }
   return entry;
 }
@@ -477,19 +504,19 @@ async function moveDirectory(from: string, to: string): Promise<void> {
  */
 async function preserveModules(entry: string, place: TaskPlace, target?: string): Promise<boolean> {
   const modules = join(entry, "modules");
-  if (!(await isRealDirectory(modules))) return false;
+  if (!isRealDirectory(modules)) return false;
   await moveDirectory(modules, `${target ?? await newQuarantineTarget(place, "whole")}.git-modules`);
   return true;
 }
 
 /** The real directories under `<common>/worktrees` whose backlink names `<path>/.git`. */
 async function entriesPointingAt(repo: LocationRepository, path: string): Promise<string[]> {
-  const entries = await worktreeEntriesDir(repo);
+  const entries = worktreeEntriesDir(repo);
   if (!entries) return [];
   const found: string[] = [];
   for (const name of await readdir(entries).catch(() => [] as string[])) {
     const entry = join(entries, name);
-    if (await isRealDirectory(entry) && await entryPointsAt(entry, path)) found.push(entry);
+    if (isRealDirectory(entry) && entryPointsAt(entry, path)) found.push(entry);
   }
   return found;
 }
@@ -552,7 +579,7 @@ async function nestedRepositoryDirs(path: string): Promise<string[]> {
  * Task's lease held and none of its Runs live.
  */
 async function clearStaleLock(dirs: readonly string[], lockName: string): Promise<void> {
-  for (const dir of dirs) if (!(await isRealDirectory(dir))) return;
+  for (const dir of dirs) if (!isRealDirectory(dir)) return;
   const lock = join(dirs[dirs.length - 1]!, lockName);
   const info = await lstat(lock).catch(() => null);
   const age = info ? Date.now() - info.mtimeMs : 0;
@@ -666,7 +693,7 @@ async function worktreeState(repo: LocationRepository, path: string, ref: string
   if (!info) return { kind: "absent" };
   if (!info.isDirectory() || info.isSymbolicLink() || (await realpath(path).catch(() => null)) !== path) return { kind: "junk" };
   const recognise = async (): Promise<WorktreeState | null> => {
-    const entry = await ownEntry(repo, path);
+    const entry = ownEntry(repo, path);
     const listed = (await listWorktrees(repo.root)).find((worktree) => worktree.path === path);
     return entry && listed ? { kind: "worktree", entry, onBranch: listed.branch === ref } : null;
   };
@@ -691,7 +718,7 @@ async function removeWorktree(repo: LocationRepository, path: string, place: Tas
   for (const entry of await entriesPointingAt(repo, path)) await preserveModules(entry, place, target);
   const removed = await runLocationGit(["worktree", "remove", "--force", "--force", path], repo.root, WORKTREE_TIMEOUT_MS);
   if (removed.code === 0) return;
-  if (await isRealDirectory(path) && (await realpath(path).catch(() => null)) === path) {
+  if (isRealDirectory(path) && (await realpath(path).catch(() => null)) === path) {
     await rm(path, { recursive: true, force: true });
   }
   await removeOwnEntries(repo, path, place, target);
@@ -942,7 +969,7 @@ export async function addTaskWorktree(repo: LocationRepository, locationId: stri
   const marker = creatingMarkerPath(locationId, taskId);
   await writeJson(marker, { at: new Date().toISOString() });
   await gitOrThrow(["worktree", "add", "--lock", path, taskBranchName(taskId)], repo.root, WORKTREE_TIMEOUT_MS);
-  if ((await realpath(path).catch(() => null)) !== path || !(await ownEntry(repo, path))) {
+  if ((await realpath(path).catch(() => null)) !== path || !ownEntry(repo, path)) {
     throw new Error("the Task worktree did not end up where it was made");
   }
   await rm(marker, { force: true });
@@ -1029,40 +1056,52 @@ export async function readyWorktreeForMerge(
     await removeTaskRecord(locationId, taskId);
   }
   if (state.kind === "absent") await addTaskWorktree(repo, locationId, taskId, path);
-  const entry = await ownEntry(repo, path);
+  const entry = ownEntry(repo, path);
   if (!entry) throw new Error("the Task worktree is not a git worktree Rainver recognises");
   return { path, entry, tip };
 }
 
+/** Whether anything is where the Task's worktree would be. Answered without a wait, so it holds until the caller next awaits something. */
+export function hasTaskWorktree(locationId: string, taskId: string): boolean {
+  if (!validTaskWorktreeIds(locationId, taskId)) return false;
+  try {
+    lstatSync(join(configDir(), "task-worktrees", locationId, taskId));
+    return true;
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code!)) return false;
+    throw error;
+  }
+}
+
 /**
  * The Task's worktree, when one exists for this Location — where a
- * verification command about the Task's Run is asked. Null when there is none
- * (the Run ran in place, and the Location is the same question). Throws when
- * a directory is there that is not a recognisable worktree, rather than
- * answering about the checkout. Read-only: it changes nothing, since it runs
- * without the Task's lease.
+ * verification command about the Task's Run is asked. Null when nothing is
+ * there (the Run ran in place, and the Location is the same question). Throws
+ * when something is that is not a recognisable worktree of the Location's
+ * repository, also when the Location leads to none any more, rather than
+ * answering about the checkout. `gitCommonDir` and the worktree's own `entry`
+ * there (`ownEntry`) are of this one look. Read-only: it changes nothing, since
+ * a Run may be working in it. The caller keeps it from being made or removed
+ * meanwhile (`useTaskWorktrees`).
  */
 export async function existingTaskWorktree(
   locationRoot: string,
   locationId: string,
   taskId: string,
-): Promise<{ root: string; gitCommonDir: string } | null> {
+): Promise<{ root: string; gitCommonDir: string; entry: string } | null> {
   if (!validTaskWorktreeIds(locationId, taskId)) return null;
   const check = await checkLocationRepository(locationRoot);
   if (check.kind === "unusable") throw new Error(`the Location's repository cannot be used: ${check.reason}`);
-  if (check.kind !== "repository") return null;
-  const base = await worktreesBase(locationId, false);
-  if (!base) return null;
-  const path = join(base, taskId);
-  const info = await lstat(path).catch(() => null);
-  if (!info) return null;
+  // By its plain name: what is in the way of it (`worktreesBase`) is no reason to answer that there is none.
+  if (!hasTaskWorktree(locationId, taskId)) return null;
   if (await lstat(creatingMarkerPath(locationId, taskId)).catch(() => null)) {
     throw new Error("the Task worktree was never finished being made");
   }
-  if (!(await isRealDirectory(path)) || (await realpath(path).catch(() => null)) !== path || !(await ownEntry(check.repo, path))) {
-    throw new Error("the Task worktree is there but is not a git worktree Rainver recognises");
-  }
-  return { root: path, gitCommonDir: check.repo.gitCommonDir };
+  const base = await worktreesBase(locationId, false), path = base && join(base, taskId);
+  const entry = check.kind === "repository" && path && isRealDirectory(path) && isRealPath(path)
+    ? ownEntry(check.repo, path) : null;
+  if (check.kind !== "repository" || !path || !entry) throw new Error("the Task worktree is there but is not a git worktree Rainver recognises");
+  return { root: path, gitCommonDir: check.repo.gitCommonDir, entry };
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1112,16 @@ export interface TaskRunSettleResult {
   branch: string | null;
   commit: string | null;
   error: string | null;
+}
+
+interface TaskRunSettleInput {
+  locationRoot: string | null;
+  locationId: string;
+  taskId: string;
+  runId: string;
+  author: GitIdentity;
+  message: string;
+  log?: (line: string) => void;
 }
 
 /**
@@ -1094,121 +1143,119 @@ export interface TaskRunSettleResult {
  * neither branch nor commit. `task_busy` while a launch, a command, or other
  * maintenance holds the Task.
  */
-export async function settleTaskRun(input: {
-  locationRoot: string | null;
-  locationId: string;
-  taskId: string;
-  runId: string;
-  author: GitIdentity;
-  message: string;
-  log?: (line: string) => void;
-}): Promise<TaskRunSettleResult> {
+export async function settleTaskRun(input: TaskRunSettleInput): Promise<TaskRunSettleResult> {
   const { locationId, taskId, runId } = input;
-  const log = input.log ?? (() => {});
   if (!validTaskWorktreeIds(locationId, taskId) || !ID_SEGMENT.test(runId)) {
     return { ok: false, branch: null, commit: null, error: "The Location, Task or Run id cannot name a Task worktree." };
   }
-  const replay = async (): Promise<TaskRunSettleResult | null> => {
-    const record = await readTaskRecord(locationId, taskId);
-    if (record?.run_id === runId) return null;
-    const prior = await readRunRecord(runId);
-    return prior ? answerFromRunRecord(prior, locationId, taskId) : null;
-  };
-  // A repeat is answered even while the Task's next Run is running: it
-  // changes nothing.
-  const early = await replay();
+  // A repeat is answered even while the Task's next Run is running.
+  const record = await readTaskRecord(locationId, taskId);
+  const early = await replayTaskRunSettlement(input, record);
   if (early) return early;
-  const outcome = await withTaskHeld(taskLeaseKey(locationId, taskId), async (): Promise<TaskRunSettleResult> => {
-    // Again with the lease held: a settle of the same Run may have finished meanwhile.
-    const replayed = await replay();
-    if (replayed) return replayed;
-    if (await mergeHoldsWorktree(locationId, taskId)) return { ok: false, branch: null, commit: null, error: TASK_BUSY };
-    const record = await readTaskRecord(locationId, taskId);
-    if (!record || record.run_id !== runId) return { ok: true, branch: null, commit: null, error: null };
-    if (!input.locationRoot) {
-      return { ok: false, branch: null, commit: null, error: "This daemon has no local path registered for that workspace." };
-    }
-    const check = await checkLocationRepository(input.locationRoot);
-    if (check.kind !== "repository") {
-      return { ok: false, branch: null, commit: null, error: `The Location's repository cannot be used: ${check.kind === "unusable" ? check.reason : check.kind}` };
-    }
-    const repo = check.repo;
-    const branch = taskBranchName(taskId);
-    const ref = taskBranchRef(taskId);
-    const base = await worktreesBase(locationId, false);
-    const path = base ? join(base, taskId) : null;
-    if (path) await discardInterruptedAdd(repo, locationId, taskId, path);
-    await clearStaleRefLock(repo, taskId);
-    const tip = await commitOfRef(repo.root, ref);
-    if (!tip) return { ok: false, branch: null, commit: null, error: `The Task branch ${branch} no longer exists.` };
-    const start = record.start_commit;
-    if (!(await isAncestor(repo.root, start, tip)) && !(workspaceIdentity(taskId)&&!workspaceIdentity(taskId)?.integration_id)) {
-      return { ok: false, branch: null, commit: null, error: `The Task branch ${branch} no longer contains the Run's start commit.` };
-    }
-    let state: WorktreeState = path ? await worktreeState(repo, path, ref, true) : { kind: "absent" };
-    if (state.kind === "unrecognised") {
-      return { ok: false, branch: null, commit: null, error: "The Task worktree is there but is no longer a git worktree Rainver recognises; its contents were left in place." };
-    }
-    if (state.kind === "junk") {
-      await removeJunk(repo, { locationId, taskId }, path!);
-      state = { kind: "absent" };
-    }
-    let tree: string | null;
-    if (state.kind === "worktree") {
-      await clearStaleLock([state.entry], "index.lock");
-      tree = await captureWorkspaceTree(path!, CAPTURE_TIMEOUT_MS);
-      if (!tree) {
-        // Kept whole, aside, so the Task is not stuck on it: the next Run
-        // starts fresh at the tip, and the work that could not be captured
-        // stays in quarantine for the person.
-        const moved = await quarantine(repo, locationId, taskId, path!);
-        log(`task ${taskId}: git could not capture the worktree of run ${runId}; moved it to ${moved}`);
-        return {
-          ok: false,
-          branch: null,
-          commit: null,
-          error: "Git could not capture the Task worktree (a nested repository with no commit, for example); its uncommitted work is not on the branch. The worktree was moved aside on the host with its contents intact.",
-        };
-      }
-    } else {
-      // No worktree (the sweep took it): the Run's work is what the branch holds.
-      tree = await gitOrThrow(["rev-parse", `${tip}^{tree}`], repo.root);
-    }
-    const startTree = await gitOrThrow(["rev-parse", `${start}^{tree}`], repo.root);
-    // A read-only continuation of an already captured Run has no new delta.
-    // Reuse its exact receipt; do not rewrite its commit with a new timestamp.
-    const unchanged=record.settled_commit===tip&&tree===await gitOrThrow(['rev-parse',`${tip}^{tree}`],repo.root);
-    const nativeSource=workspaceIdentity(taskId)&&!workspaceIdentity(taskId)?.integration_id;
-    const next = nativeSource
-      ?tree===await gitOrThrow(['rev-parse',`${tip}^{tree}`],repo.root)?tip:await writeCommit(repo.root,tree,tip,input.author,input.message)
-      :tree === startTree ? start : unchanged?tip:await writeCommit(repo.root, tree, start, input.author, input.message);
-    if (next !== tip) {
-      await assertBranchFree(repo, ref, path ?? "");
-      await moveBranch(repo.root, ref, next, tip, `rainver: settle run ${runId}`);
-    }
-    const commit = next === start ? null : next;
-    // Recorded before the worktree goes: a repeated settle must not commit again.
-    await writeJson(runRecordPath(runId), {
-      location_id: locationId, task_id: taskId, branch, commit, start_commit: start, settled_by: "settle", at: new Date().toISOString(),
-    } satisfies RunRecord);
-    await removeTaskRecord(locationId, taskId);
-    // The Run is settled whatever happens to the directory now.
-    if (path && state.kind === "worktree" && workspaceIdentity(taskId)&&!workspaceIdentity(taskId)?.integration_id) {
-      // Conversation workspaces survive turns, including ignored dependencies.
-      // Physical reclamation belongs to the durable idle cleanup Job.
-      await gitOrThrow(["read-tree",next],path);
-    } else if (path && state.kind === "worktree") {
-      await retireWorktree(repo, locationId, taskId, path)
-        .then((outcome) => {
-          if (outcome === "quarantined") log(`task ${taskId}: its worktree held what the branch cannot (or would not be removed); moved aside`);
-        })
-        .catch((error: unknown) => log(`task ${taskId}: its settled worktree could not be removed: ${error instanceof Error ? error.message : String(error)}`));
-    }
-    return { ok: true, branch, commit, error: null };
-  }).catch((error: unknown): TaskRunSettleResult => ({
-    ok: false, branch: null, commit: null, error: error instanceof Error ? error.message : String(error),
-  }));
+  const outcome = await withTaskHeld(taskLeaseKey(locationId, taskId), () => settleTaskRunHeld(input))
+    .catch(taskRunSettlementError);
   return outcome ?? { ok: false, branch: null, commit: null, error: TASK_BUSY };
+}
+
+async function replayTaskRunSettlement({locationId, taskId, runId}: TaskRunSettleInput, record: TaskRecord | null) {
+  if (record?.run_id === runId) return null;
+  const prior = await readRunRecord(runId);
+  return prior ? answerFromRunRecord(prior, locationId, taskId) : null;
+}
+
+/** Caller holds the Task/workspace lease from withTaskHeld. */
+export async function settleTaskRunHeld(input: TaskRunSettleInput): Promise<TaskRunSettleResult> {
+  const { locationId, taskId, runId } = input;
+  const log = input.log ?? (() => {});
+  const record = await readTaskRecord(locationId, taskId);
+  const replayed = await replayTaskRunSettlement(input, record);
+  if (replayed) return replayed;
+  if (await mergeHoldsWorktree(locationId, taskId)) return { ok: false, branch: null, commit: null, error: TASK_BUSY };
+  if (!record || record.run_id !== runId) return { ok: true, branch: null, commit: null, error: null };
+  if (!input.locationRoot) {
+    return { ok: false, branch: null, commit: null, error: "This daemon has no local path registered for that workspace." };
+  }
+  const check = await checkLocationRepository(input.locationRoot);
+  if (check.kind !== "repository") {
+    return { ok: false, branch: null, commit: null, error: `The Location's repository cannot be used: ${check.kind === "unusable" ? check.reason : check.kind}` };
+  }
+  const repo = check.repo;
+  const branch = taskBranchName(taskId);
+  const ref = taskBranchRef(taskId);
+  const base = await worktreesBase(locationId, false);
+  const path = base ? join(base, taskId) : null;
+  if (path) await discardInterruptedAdd(repo, locationId, taskId, path);
+  await clearStaleRefLock(repo, taskId);
+  const tip = await commitOfRef(repo.root, ref);
+  if (!tip) return { ok: false, branch: null, commit: null, error: `The Task branch ${branch} no longer exists.` };
+  const start = record.start_commit;
+  if (!(await isAncestor(repo.root, start, tip)) && !(workspaceIdentity(taskId)&&!workspaceIdentity(taskId)?.integration_id)) {
+    return { ok: false, branch: null, commit: null, error: `The Task branch ${branch} no longer contains the Run's start commit.` };
+  }
+  let state: WorktreeState = path ? await worktreeState(repo, path, ref, true) : { kind: "absent" };
+  if (state.kind === "unrecognised") {
+    return { ok: false, branch: null, commit: null, error: "The Task worktree is there but is no longer a git worktree Rainver recognises; its contents were left in place." };
+  }
+  if (state.kind === "junk") {
+    await removeJunk(repo, { locationId, taskId }, path!);
+    state = { kind: "absent" };
+  }
+  let tree: string | null;
+  if (state.kind === "worktree") {
+    await clearStaleLock([state.entry], "index.lock");
+    tree = await captureWorkspaceTree(path!, CAPTURE_TIMEOUT_MS);
+    if (!tree) {
+      // Kept whole, aside, so the Task is not stuck on it: the next Run
+      // starts fresh at the tip, and the work that could not be captured
+      // stays in quarantine for the person.
+      const moved = await quarantine(repo, locationId, taskId, path!);
+      log(`task ${taskId}: git could not capture the worktree of run ${runId}; moved it to ${moved}`);
+      return {
+        ok: false,
+        branch: null,
+        commit: null,
+        error: "Git could not capture the Task worktree (a nested repository with no commit, for example); its uncommitted work is not on the branch. The worktree was moved aside on the host with its contents intact.",
+      };
+    }
+  } else {
+    // No worktree (the sweep took it): the Run's work is what the branch holds.
+    tree = await gitOrThrow(["rev-parse", `${tip}^{tree}`], repo.root);
+  }
+  const startTree = await gitOrThrow(["rev-parse", `${start}^{tree}`], repo.root);
+  // A read-only continuation of an already captured Run has no new delta.
+  // Reuse its exact receipt; do not rewrite its commit with a new timestamp.
+  const unchanged=record.settled_commit===tip&&tree===await gitOrThrow(['rev-parse',`${tip}^{tree}`],repo.root);
+  const nativeSource=workspaceIdentity(taskId)&&!workspaceIdentity(taskId)?.integration_id;
+  const next = nativeSource
+    ?tree===await gitOrThrow(['rev-parse',`${tip}^{tree}`],repo.root)?tip:await writeCommit(repo.root,tree,tip,input.author,input.message)
+    :tree === startTree ? start : unchanged?tip:await writeCommit(repo.root, tree, start, input.author, input.message);
+  if (next !== tip) {
+    await assertBranchFree(repo, ref, path ?? "");
+    await moveBranch(repo.root, ref, next, tip, `rainver: settle run ${runId}`);
+  }
+  const commit = next === start ? null : next;
+  // Recorded before the worktree goes: a repeated settle must not commit again.
+  await writeJson(runRecordPath(runId), {
+    location_id: locationId, task_id: taskId, branch, commit, start_commit: start, settled_by: "settle", at: new Date().toISOString(),
+  } satisfies RunRecord);
+  await removeTaskRecord(locationId, taskId);
+  // The Run is settled whatever happens to the directory now.
+  if (path && state.kind === "worktree" && workspaceIdentity(taskId)&&!workspaceIdentity(taskId)?.integration_id) {
+    // Conversation workspaces survive turns, including ignored dependencies.
+    // Physical reclamation belongs to the durable idle cleanup Job.
+    await gitOrThrow(["read-tree",next],path);
+  } else if (path && state.kind === "worktree") {
+    await retireWorktree(repo, locationId, taskId, path)
+      .then((outcome) => {
+        if (outcome === "quarantined") log(`task ${taskId}: its worktree held what the branch cannot (or would not be removed); moved aside`);
+      })
+      .catch((error: unknown) => log(`task ${taskId}: its settled worktree could not be removed: ${error instanceof Error ? error.message : String(error)}`));
+  }
+  return { ok: true, branch, commit, error: null };
+}
+
+export function taskRunSettlementError(error: unknown): TaskRunSettleResult {
+  return { ok: false, branch: null, commit: null, error: error instanceof Error ? error.message : String(error) };
 }
 
 function answerFromRunRecord(record: RunRecord, locationId: string, taskId: string): TaskRunSettleResult {
@@ -1390,7 +1437,7 @@ export async function sweepTaskWorktrees(input: {
   const root = await realpath(configDir()).catch(() => null);
   const worktreesRoot = root ? join(root, "task-worktrees") : null;
   await runWorkspaceSweepStages('maintenance',[async()=>{
-  if (worktreesRoot && await isRealDirectory(worktreesRoot)) {
+  if (worktreesRoot && isRealDirectory(worktreesRoot)) {
     await sweepWorkspaceFilePage(worktreesRoot,'worktree-locations',async locationId=>{
       if (!ID_SEGMENT.test(locationId)) return;
       const base = await worktreesBase(locationId, false);
@@ -1516,7 +1563,7 @@ async function dependencyRemnantsOnly(path:string):Promise<boolean>{
  const pending=[path];let visited=0,dependencies=false;
  while(pending.length){
   const dir=pending.pop()!;
-  if(++visited>4096||relative(path,dir).split(sep).length>64||!await isRealDirectory(dir)||(await realpath(dir))!==dir)return false;
+  if(++visited>4096||relative(path,dir).split(sep).length>64||!isRealDirectory(dir)||(await realpath(dir))!==dir)return false;
   const entries=await readdir(dir,{withFileTypes:true});
   if(entries.length+pending.length>4096)return false;
   for(const entry of entries){
@@ -1536,10 +1583,10 @@ async function dependencyRemnantsOnly(path:string):Promise<boolean>{
 async function pruneRetiredQuarantine(now: number, log: (line: string) => void): Promise<void> {
   const root = await realpath(configDir()).catch(() => null);
   const base = root ? join(root, "task-worktrees-quarantine") : null;
-  if (!base || !(await isRealDirectory(base))) return;
+  if (!base || !isRealDirectory(base)) return;
   await sweepWorkspaceFilePage(base,'quarantine-locations',async locationId=>{
     const dir = join(base, locationId);
-    if (!ID_SEGMENT.test(locationId) || !(await isRealDirectory(dir))) return;
+    if (!ID_SEGMENT.test(locationId) || !isRealDirectory(dir)) return;
     await runWorkspaceSweepStages('quarantine-'+locationId,[
     ()=>sweepIgnoredBlockedReceipts(root!,locationId,log).catch(error=>log(String(error))),
     ()=>sweepRetiredIgnored(root!,locationId,now,log).catch(error=>log(String(error))),
@@ -1561,7 +1608,7 @@ async function pruneRetiredQuarantine(now: number, log: (line: string) => void):
       const madeAt = Date.parse(`${match[1]}T${match[2]}:${match[3]}:${match[4]}.${match[5]}Z`);
       if (!Number.isFinite(madeAt) || now - madeAt < RETIRED_QUARANTINE_RETENTION_MS) return;
       const path = join(dir, name);
-      if (!(await isRealDirectory(path))) return;
+      if (!isRealDirectory(path)) return;
       await rm(path, { recursive: true, force: true })
         .catch((error: unknown) => log(`quarantined ${locationId}/${name} could not be deleted: ${error instanceof Error ? error.message : String(error)}`));
     },log)]);
@@ -1596,24 +1643,49 @@ export async function ownedWorkspaceInventory(repo:LocationRepository,locationId
    free_bytes:volume?Math.max(0,volume.bavail*volume.bsize):null};
 }
 
+export async function workspaceQuarantine(repo:LocationRepository,location:string,key:string,tip:string|null){
+ if(!validTaskWorktreeIds(location,key)||!workspaceIdentity(key)||workspaceIdentity(key)?.integration_id)return;
+ const dir=await daemonDir('task-worktrees-quarantine',location,false);
+ const base=await worktreesBase(location,false);
+ if(!dir||!base)return;
+ const scope={dir,location,key,tip,repo:repo.root,live:join(base,key)};
+ const item=await reviewQuarantine(scope);
+ if(!item)return;
+ return {review:item.review,async resolve(action:'cleanup_quarantine'|'restore_quarantine'){
+  if(!tip||await commitOfRef(repo.root,taskBranchRef(key))!==tip)throw new Error('workspace_generation_moved');
+  const recovery=action==='restore_quarantine'?await daemonDir('workspace-recovered',location,true):null;
+  await item.resolve(action,recovery??undefined);
+ }};
+}
+
 /** Positive recovery evidence for a Run with no launch receipt. Read under the
  * same lease as launch/cleanup; never manufacture a checkpoint for dirty work. */
-export async function unchangedWorkspaceWithoutRun(repo:LocationRepository,locationId:string,key:string,runId:string,expected:string){
+export async function unchangedWorkspaceWithoutRun(repo:LocationRepository,locationId:string,key:string,runId:string,expected:string,resolveDuplicate=false){
  return await withTaskHeld(taskLeaseKey(locationId,key),async()=>{
   const inventory=await ownedWorkspaceInventory(repo,locationId,key);
-  if(inventory.run_record||inventory.merge_record||inventory.quarantined_whole||await readRunRecord(runId))return false;
+  if(inventory.run_record||inventory.merge_record||await readRunRecord(runId))return false;
   // A settled cleanup may have removed the tree and its registration while
   // retaining the managed branch. Prove that exact tip under the same lease;
   // an absent, moved or quarantined source cannot supply unchanged evidence.
   if(!inventory.worktree&&!inventory.registration)
-   return !(await listWorktrees(repo.root)).some(w=>w.branch===taskBranchRef(key))
+   return !inventory.quarantined_whole&&!(await listWorktrees(repo.root)).some(w=>w.branch===taskBranchRef(key))
     &&await commitOfRef(repo.root,taskBranchRef(key))===expected;
   if(!inventory.registration)return false;
   const base=await worktreesBase(locationId,false);
   if(!base)return false;
   const path=join(base,key),state=await worktreeState(repo,path,taskBranchRef(key),false);
   if(state.kind!=='worktree'||!state.onBranch||await commitOfRef(repo.root,taskBranchRef(key))!==expected)return false;
-  return await gitOrThrow(['rev-parse','HEAD'],path)===expected
+  const clean=async()=>await gitOrThrow(['rev-parse','HEAD'],path)===expected
    &&await gitOrThrow(['status','--porcelain=v1','--untracked-files=all'],path)==='';
+  if(!await clean())return false;
+  if(!inventory.quarantined_whole)return true;
+  if(!resolveDuplicate)return false;
+  // Only exact surviving Git blobs and authorized caches can clear this
+  // particular obstruction. Re-read both the inventory and live checkout.
+  const item=await workspaceQuarantine(repo,locationId,key,expected);
+  if(item?.review.status!=='duplicate')return false;
+  await item.resolve('cleanup_quarantine');
+  const after=await ownedWorkspaceInventory(repo,locationId,key);
+  return !after.quarantined_whole&&!after.run_record&&!after.merge_record&&await clean();
  })??false;
 }

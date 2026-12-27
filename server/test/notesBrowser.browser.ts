@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { saveSourceReadingDocument } from "../src/modules/sources/materialProcessing/documents.js";
 import { readerContentFromFetchedText } from "../src/modules/sources/contentParsing.js";
-import { startNotesBrowser } from "./support/notesBrowser.js";
+import { openOfflineSettings, startNotesBrowser } from "./support/notesBrowser.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 
 const db = useTestDatabase(import.meta.filename);
@@ -83,7 +83,8 @@ it("follows authorized project and global links", async () => {
       await paragraphs.nth(1).and(page.locator(".note-block-highlight")).waitFor();
 
       await page.goto(`${origin}${globalNotes}/${target.id}`);
-      await page.getByRole("button", { name: /^Backlinks\b/ }).click();
+      await page.locator("[data-note-bar]").getByRole("button", { name: "Note actions" }).click();
+      await page.getByRole("menuitem", { name: /^Backlinks\b/ }).click();
       await page.getByRole("link", { name: "Global citing note", exact: true }).click();
       await page.waitForURL(`${origin}${globalNotes}/${outside.id}#note-block-global-cite`);
       await page.locator("p.note-block-highlight").filter({ hasText: "Global citing paragraph" }).waitFor();
@@ -156,7 +157,10 @@ it("resolves a stale save from a second signed-in browser session", async () => 
   const conflict = second.waitForResponse(r => r.url() === origin + "/api/v1/actions/knowledge.note.update" && r.status() === 409);
   await second.locator(editor).fill("Second session draft");
   await conflict;
+  const latest = second.waitForResponse(r => r.url().includes(`/knowledge/notes/${note.id}?`) && r.ok());
   await second.getByRole("button", { name: "View latest version" }).click();
+  // The body came without a second copy of its text: the preview is made from it.
+  expect(await (await latest).json()).not.toHaveProperty("plain_text");
   await second.getByText("First committed text", { exact: true }).waitFor();
   expect(await second.locator(editor).innerText()).toBe("Second session draft");
   await second.locator(editor).fill("Merged session text");
@@ -276,8 +280,10 @@ it("inserts personal pointers across Spaces and navigates both graph scopes on d
       await expect.poll(async () => {
         const saved = await repo.getNote(identity, String(host.id));
         return JSON.stringify(saved?.content_json).split("notePointer").length - 1;
-      }).toBe(2);
+      }, { timeout: 15_000 }).toBe(2);
+      await page.getByRole("button", { name: "Side panel", exact: true }).click();
       await page.getByRole("button", { name: /Links\s*2/ }).waitFor();
+      await page.getByRole("button", { name: "Side panel", exact: true }).click();
       await shot("entry");
       if (width === 1440) {
         await pinned.hover();
@@ -285,14 +291,17 @@ it("inserts personal pointers across Spaces and navigates both graph scopes on d
         await shot("hover");
         await page.keyboard.press("Escape");
       }
-      await page.getByRole("button", { name: "Relations", exact: true }).click();
+      await page.locator("[data-note-bar]").getByRole("button", { name: "Note actions" }).click();
+      await page.getByRole("menuitem", { name: "Relations", exact: true }).click();
       const dialog = page.getByRole("dialog");
       await dialog.getByRole("button", { name: "3", exact: true }).click();
       await dialog.getByRole("link", { name: /Field journal/ }).waitFor();
       await dialog.getByRole("button", { name: "Zoom in", disabled: false }).waitFor();
       await shot("local");
       await page.keyboard.press("Escape");
-      await page.getByRole("button", { name: "Notes graph" }).click();
+      if (width === 390) await page.getByRole("button", { name: "Browse", exact: true }).click();
+      await page.getByRole("button", { name: "More note actions" }).click();
+      await page.getByRole("menuitem", { name: "Notes graph" }).click();
       await dialog.getByRole("link", { name: /Field journal/ }).waitFor();
       await dialog.getByRole("button", { name: "Zoom in", disabled: false }).waitFor();
       await shot("global");
@@ -364,7 +373,7 @@ it("uses the real Notes route after offline cold start and reconciles a conflict
     if (process.env.NOTES_SHOTS) await page.screenshot({ path: process.env.NOTES_SHOTS + "/" + name + ".png", animations: "disabled" });
   };
   async function deviceSettings(page: typeof start) {
-    await page.getByRole("button", { name: "Offline notes", exact: true }).click();
+    await openOfflineSettings(page);
     return page.getByRole("dialog", { name: "Offline notes" });
   }
   try {
@@ -392,6 +401,7 @@ it("uses the real Notes route after offline cold start and reconciles a conflict
     await capture(start, "offline-desktop-light-ready");
     await settings.press("Escape");
     await start.locator(editor).waitFor();
+    await start.locator("[data-offline-note-editor] [data-note-properties]").waitFor();
     const projectPage = await context.newPage();
     await projectPage.goto(origin + projectNotes + "/" + target.id);
     const projectTitle = projectPage.getByRole("textbox", { name: "Note title" });
@@ -440,7 +450,7 @@ it("uses the real Notes route after offline cold start and reconciles a conflict
     await secondTab.getByRole("textbox", { name: "Folder name" }).fill("Offline folder");
     await secondTab.getByRole("button", { name: "Save", exact: true }).click();
     await secondTab.getByRole("button", { name: "Offline folder", exact: true }).waitFor();
-    await secondTab.getByRole("button", { name: "New private note", exact: true }).click();
+    await secondTab.getByRole("button", { name: "New", exact: true }).click();
     await secondTab.locator(editor).fill("Created quietly #offline");
     await secondTab.getByText("Saved on this device · waiting to sync").waitFor();
     await secondTab.locator(editor).filter({ hasText: "Created quietly #offline" }).waitFor();
@@ -521,11 +531,9 @@ it("uses the real Notes route after offline cold start and reconciles a conflict
               localStorage.setItem("rainver:theme", theme);
             }, { locale, theme });
             await visual.reload();
-            const entry = visual.getByRole("button", { name: button, exact: true });
-            await entry.waitFor();
             await visual.getByText("Title entered across reconnect", { exact: true }).first().waitFor();
             await capture(visual, `entry-${locale}-${theme}-${width}`);
-            await entry.click();
+            await openOfflineSettings(visual);
             await visual.getByRole("dialog", { name: button }).getByText(locale === "en" ? "Ready for offline use" : "离线已就绪").waitFor();
             await capture(visual, `device-${locale}-${theme}-${width}`);
           }
@@ -572,8 +580,12 @@ it("uses the real Notes route after offline cold start and reconciles a conflict
     await context.setOffline(true);
     const viewerCold = await context.newPage();
     await viewerCold.goto(origin + path);
-    await viewerCold.getByRole("button", { name: "Sign in", exact: true }).waitFor();
+    // Whoever was last signed in cannot be confirmed offline, and this account never trusted the device: the page waits
+    // for the check and shows neither the editor nor anything the other account kept here.
+    await viewerCold.getByRole("dialog", { name: "Can’t check your sign-in right now" }).getByRole("button", { name: "Retry now", exact: true }).waitFor();
     expect(await viewerCold.locator(editor).count()).toBe(0);
+    expect(await viewerCold.getByText("Created quietly #offline").count()).toBe(0);
+    expect(await viewerCold.getByText("Title entered across reconnect").count()).toBe(0);
   } finally {
     setApiAvailable(true);
     await context.close();
@@ -589,7 +601,6 @@ it("keeps a focused draft through application lock, session expiry, sign-out and
   const page = await signIn(ownerEmail, path, 1280, "locked-notes", "allow");
   const context = page.context();
   const session = await (await page.request.get(origin + "/api/v1/me")).json() as { account_handle: string };
-  const deviceButton = page.getByRole("button", { name: "Offline notes", exact: true });
   const settings = page.getByRole("dialog", { name: "Offline notes" });
   const editor = page.locator("[data-offline-note-editor] .rich-text-editor-surface[contenteditable=true]");
   const title = page.getByRole("textbox", { name: "Note title" });
@@ -612,7 +623,7 @@ it("keeps a focused draft through application lock, session expiry, sign-out and
   }
   try {
     await page.evaluate(async () => { await (globalThis as unknown as ServiceWorkerPage).navigator.serviceWorker.ready; });
-    await deviceButton.click();
+    await openOfflineSettings(page);
     await settings.getByLabel(/Optional passphrase/).fill(passphrase);
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByText("Ready for offline use").waitFor({ timeout: 35_000 });
@@ -679,7 +690,7 @@ it("keeps a focused draft through application lock, session expiry, sign-out and
     await page.waitForURL(origin + path);
     await unlock();
     await editor.filter({ hasText: "Keep this after sign-out" }).waitFor();
-    await deviceButton.click();
+    await openOfflineSettings(page);
     page.once("dialog", dialog => void dialog.accept());
     await settings.getByRole("button", { name: "Remove offline data", exact: true }).click();
     await settings.getByRole("button", { name: "Trust this device", exact: true }).waitFor();
@@ -697,14 +708,14 @@ it("keeps syncing real continuous input across a create receipt and an existing 
   const page = await signIn(ownerEmail, base, 1280, "typing-notes", "allow");
   try {
     await page.evaluate("navigator.serviceWorker.ready");
-    await page.getByRole("button", { name: "Offline notes", exact: true }).click();
+    await openOfflineSettings(page);
     const settings = page.getByRole("dialog", { name: "Offline notes" });
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByText("Ready for offline use").waitFor({ timeout: 25_000 });
     await settings.press("Escape");
     const createAck = page.waitForResponse(response => response.url().endsWith("/knowledge/notes/offline") &&
       response.request().postDataJSON()?.change?.kind === "create" && response.ok(), { timeout: 15_000 });
-    await page.getByRole("button", { name: "New private note", exact: true }).click();
+    await page.getByRole("button", { name: "New", exact: true }).click();
     const editor = page.locator("[data-offline-note-editor] .rich-text-editor-surface[contenteditable=true]");
     await page.waitForURL(new RegExp(base + "/[^/]+$"));
     const id = new URL(page.url()).pathname.split("/").at(-1)!;
@@ -754,7 +765,7 @@ it.skipIf(!process.env.PWA_PREVIOUS_BUILD_DIR)("validates an upgraded Notes shel
     await page.evaluate("navigator.serviceWorker.ready");
     const old = await page.locator('meta[name="rainver-build-id"]').getAttribute("content");
     expect(old).not.toBe(current);
-    await page.getByRole("button", { name: "Offline notes", exact: true }).click();
+    await openOfflineSettings(page);
     const settings = page.getByRole("dialog", { name: "Offline notes" });
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByText("Ready for offline use").waitFor({ timeout: 25_000 });
@@ -834,7 +845,7 @@ it("reviews concurrent offline body and title drafts against the actual queued v
   const reviewName = "Review recovered draft";
   try {
     await a.evaluate("navigator.serviceWorker.ready");
-    await a.getByRole("button", { name: "Offline notes", exact: true }).click();
+    await openOfflineSettings(a);
     const settings = a.getByRole("dialog", { name: "Offline notes" });
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByText("Ready for offline use").waitFor({ timeout: 25_000 });
@@ -979,7 +990,7 @@ it.each(["cloud conflict", "another body draft", "title collision"] as const)(
     };
     try {
       await a.evaluate("navigator.serviceWorker.ready");
-      await a.getByRole("button", { name: "Offline notes", exact: true }).click();
+      await openOfflineSettings(a);
       const settings = a.getByRole("dialog", { name: "Offline notes" });
       await settings.getByRole("button", { name: "Trust this device" }).click();
       await settings.getByText("Ready for offline use").waitFor({ timeout: 25_000 });
@@ -1062,7 +1073,7 @@ it.each(["cloud conflict", "another body draft", "title collision"] as const)(
           await body(b).press("End");
           await body(b).pressSequentially("!", { delay: 10 });
           nextBody = "cloud conflict body!";
-          await expect.poll(() => b.locator("[data-offline-note-editor] > div > [role=status]").textContent(), { timeout: 10_000 })
+          await expect.poll(() => b.locator("[data-note-bar] [role=status]").textContent(), { timeout: 10_000 })
             .toMatch(/Saved (on this device|in the cloud)/);
         }
       }
@@ -1110,7 +1121,7 @@ it.each(["missing row", "read failure"] as const)("saves a redownloaded note aft
   const redownload = Promise.withResolvers<void>();
   try {
     await a.evaluate("navigator.serviceWorker.ready");
-    await a.getByRole("button", { name: "Offline notes", exact: true }).click();
+    await openOfflineSettings(a);
     const settings = a.getByRole("dialog", { name: "Offline notes" });
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByText("Ready for offline use").waitFor({ timeout: 25_000 });
@@ -1231,7 +1242,6 @@ it("unblocks body sync after a confirmed local folder deletion and fences concur
   const page = await signIn(ownerEmail, path, 1280, "folder-delete-offline", "allow");
   const context = page.context();
   const settings = page.getByRole("dialog", { name: "Offline notes" });
-  const settingsButton = page.getByRole("button", { name: "Offline notes", exact: true });
   const actions = page.getByRole("button", { name: "Actions for Note filed before folder deletion", exact: true });
   const requests: { operation: string; status: number }[] = [];
   page.on("response", response => {
@@ -1243,7 +1253,7 @@ it("unblocks body sync after a confirmed local folder deletion and fences concur
   });
   try {
     await page.evaluate("navigator.serviceWorker.ready");
-    await settingsButton.click();
+    await openOfflineSettings(page);
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByText("Ready for offline use").waitFor({ timeout: 25_000 });
     await settings.press("Escape");
@@ -1264,7 +1274,7 @@ it("unblocks body sync after a confirmed local folder deletion and fences concur
     await page.getByRole("menuitem", { name: "Delete folder" }).click();
     // The menu also hides the tree from the accessibility tree until it closes.
     // Wait for the actual row to disappear before reloading the offline shell.
-    await page.locator("button").filter({ hasText: /^Folder removed offline$/ }).waitFor({ state: "detached" });
+    await page.locator("aside button").filter({ hasText: /^Folder removed offline$/ }).waitFor({ state: "detached" });
     await page.reload();
     for (const [before, after] of [[child.name, "Child renamed after promotion"], [competing.name, "Stale local rename"]]) {
       await page.getByRole("button", { name: `Folder actions for ${before}` }).press("Enter");
@@ -1273,7 +1283,7 @@ it("unblocks body sync after a confirmed local folder deletion and fences concur
       await rename.getByRole("textbox", { name: "Folder name" }).fill(after as string);
       await rename.getByRole("button", { name: "Save", exact: true }).click();
       await rename.waitFor({ state: "detached" });
-      await page.getByRole("button", { name: after as string, exact: true }).waitFor();
+      await page.locator("aside").getByRole("button", { name: after as string, exact: true }).waitFor();
       await page.reload();
     }
     await repo.updateNoteCollection(person, String(competing.id), { name: "Concurrent server rename" });
@@ -1288,13 +1298,13 @@ it("unblocks body sync after a confirmed local folder deletion and fences concur
     expect(requests.filter(request => request.operation === "place" || request.operation === "remove")).toEqual([]);
     expect(folders.find(row => row.id === child.id)).toMatchObject({ name: "Child renamed after promotion", parent_id: null });
     expect(folders.find(row => row.id === competing.id)).toMatchObject({ name: "Concurrent server rename", parent_id: null });
-    await settingsButton.click();
+    await openOfflineSettings(page);
     await settings.getByText("The server refused a folder change. Review the folder before retrying.").waitFor();
     await settings.getByText(/Concurrent server rename/).waitFor();
     await settings.press("Escape");
 
     await page.goto(origin + path);
-    await page.getByRole("button", { name: "All notes", exact: true }).click();
+    await page.locator("aside").getByRole("button", { name: "All notes", exact: true }).click();
     await actions.waitFor();
     setApiAvailable(false);
     await context.setOffline(true);
@@ -1343,7 +1353,7 @@ it.skipIf(!process.env.PWA_PREVIOUS_BUILD_DIR)("rechecks an already waiting work
       cache.keys().then(keys => keys.some(request => request.url.endsWith("notes-offline-assets.json?build=" + build))));
   }, build);
   const openSettings = async (tab: typeof page) => {
-    await tab.getByRole("button", { name: "Offline notes", exact: true }).click();
+    await openOfflineSettings(tab);
     return tab.getByRole("dialog", { name: "Offline notes" });
   };
   try {
@@ -1397,7 +1407,7 @@ it("says offline Notes could not start, keeps online input, and turns on after R
   const context = page.context();
   const online = page.locator(".rich-text-editor-surface[contenteditable=true]");
   const settings = page.getByRole("dialog", { name: "Offline notes" });
-  const open = () => page.getByRole("button", { name: "Offline notes", exact: true }).click();
+  const open = () => openOfflineSettings(page);
   try {
     await page.evaluate("navigator.serviceWorker.ready");
     await online.waitFor();
@@ -1426,7 +1436,7 @@ it("says offline Notes could not start, keeps online input, and turns on after R
         localStorage.setItem("rainver:theme", theme!);
       }, [locale, theme]);
       await shot.goto(origin + path);
-      await shot.getByRole("button", { name: /^(Offline notes|离线笔记)$/ }).click();
+      await openOfflineSettings(shot);
       await shot.getByRole("dialog").getByRole("alert").waitFor();
       await shot.screenshot({ path: `${process.env.NOTES_SHOTS}/startup-${locale}-${theme}.png`, animations: "disabled" });
       await shot.evaluate(() => { localStorage.setItem("rainver:locale", "en"); localStorage.removeItem("rainver:theme"); });
@@ -1484,13 +1494,14 @@ it("does not blame another tab when the device filled up after keeping a draft",
   const context = page.context();
   try {
     await page.evaluate("navigator.serviceWorker.ready");
-    await page.getByRole("button", { name: "Offline notes", exact: true }).click();
+    await openOfflineSettings(page);
     const settings = page.getByRole("dialog", { name: "Offline notes" });
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByText("Ready for offline use").waitFor({ timeout: 25_000 });
     await context.setOffline(true);
     await settings.getByText("Ready for offline use").waitFor();
     await settings.press("Escape");
+    await page.getByRole("region", { name: "Note search results" }).getByText("Draft kept").click();
     // The recovery draft and the note are separate writes. Refuse the second.
     await page.evaluate(`{
       const send = Worker.prototype.postMessage;
@@ -1525,7 +1536,7 @@ it("reports exhausted space and keeps unsaved local input through Retry", async 
   const context = page.context();
   const settings = page.getByRole("dialog", { name: "Offline notes" });
   const editor = page.locator("[data-offline-note-editor] .rich-text-editor-surface[contenteditable=true]");
-  const open = () => page.getByRole("button", { name: "Offline notes", exact: true }).click();
+  const open = () => openOfflineSettings(page);
   // Longer than any free page in the database, so it must extend the file.
   const input = "typed on a full device ".repeat(12_000);
   try {
@@ -1582,7 +1593,7 @@ it("reports exhausted space and keeps unsaved local input through Retry", async 
     expect(await editor.getAttribute("data-retry-check")).toBe("mounted");
     expect((await editor.innerText()).trim()).toBe(input.trim());
     // Nothing else changed the note, so Retry saves it without a review.
-    await page.locator("[data-offline-note-editor]").getByRole("button", { name: "Retry", exact: true }).click();
+    await page.locator("[data-note-bar]").getByRole("button", { name: "Retry", exact: true }).click();
     await expect.poll(async () => String((await repo.getNote(person, String(note.id)))?.plain_text).trim(), { timeout: 45_000 }).toBe(input.trim());
   } finally {
     await context.close();
@@ -1606,7 +1617,7 @@ it("keeps a long offline note from scrolling the Notes workspace", async () => {
   const context = page.context();
   const pane = page.locator("[data-offline-note-editor]");
   const main = page.locator("main");
-  const aside = page.locator("aside").filter({ has: page.getByRole("searchbox", { name: "Search titles and text" }) });
+  const aside = page.locator("aside").filter({ has: page.getByRole("searchbox", { name: "Search all notes" }) });
   const paragraph = pane.locator(".rich-text-editor-surface p").filter({ hasText: "Long offline paragraph 1 stays" });
   const file = pane.locator("label input[type=file]");
   const rangeOf = (target: typeof main) => target.evaluate(element => element.scrollHeight - element.clientHeight);
@@ -1620,7 +1631,7 @@ it("keeps a long offline note from scrolling the Notes workspace", async () => {
   try {
     expect(page.viewportSize()).toEqual({ width: 1780, height: 900 });
     await page.evaluate("navigator.serviceWorker.ready");
-    await page.getByRole("button", { name: "Offline notes", exact: true }).click();
+    await openOfflineSettings(page);
     const settings = page.getByRole("dialog", { name: "Offline notes" });
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByText("Ready for offline use").waitFor({ timeout: 25_000 });
@@ -1636,7 +1647,7 @@ it("keeps a long offline note from scrolling the Notes workspace", async () => {
     const paneBottom = await bottomOf(pane);
     const beforeTop = await paragraphTop();
     expect(await fileInLabel()).toBe(true);
-    await page.getByRole("searchbox", { name: "Search titles and text" }).hover();
+    await page.getByRole("searchbox", { name: "Search all notes" }).hover();
     await page.mouse.wheel(0, 340);
     expect(await rangeOf(main)).toBe(0);
     expect(await main.evaluate(element => element.scrollTop)).toBe(0);

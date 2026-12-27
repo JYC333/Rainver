@@ -106,8 +106,9 @@ remain hard pins and therefore cannot be rerouted.
 Without an explicit `max_attempts`, the default allows two Agent execution
 attempts plus at most three confirmed `execution_controller_lost` recoveries
 (five physical attempts total). A Server replacement is not a runtime failure:
-recovery retains the previous eligible Profile and checks completed progress
-before continuing. Explicit attempt caps and aggregate cost caps still bound
+recovery retains the previous eligible Profile, resumes the
+[interrupted session](RUNS_AND_OUTPUTS.md#interrupted-session) when one was
+saved, and checks completed progress before continuing. Explicit attempt caps and aggregate cost caps still bound
 all attempts; the Supervisor remains the sole recovery authority.
 
 Interactive Chat and Room Runs may use bounded automatic retry for retryable
@@ -244,19 +245,20 @@ and upload [review differences](../modules/hosts.md#review-diffs) without
 creating a `remote_diff` artifact for the read-only Run.
 
 In version-1 Location-backed Rooms, `review: {}` starts an independent code
-review. `review.previous_run_id` requests continuity for the same reviewer
-under the same coordinator Run. The previous review must have a verified Git
+review. `review.previous_run_id` requests continuity for the same reviewer,
+in the same or a later coordinator turn. The previous review must have a verified Git
 basis, an eligible session, matching identity and audience, and sufficiently
 small known context. The new Run checks its own Git basis at launch. See
 [isolated delegated execution](../modules/rooms.md#isolated-delegated-execution).
 
-In those Rooms a serial writer can request the same Agent's completed native
-session using `workspace_access: "write"` and `continuation.previous_run_id`.
+In those Rooms a serial writer can request the native session of the same
+Agent's completed (or [interrupted](../modules/agents.md#interrupted-delegations))
+Run using `workspace_access: "write"` and `continuation.previous_run_id`.
 The previous write must have saved a checkpoint in the coordinator's same open
 batch. Session reuse remains optional and Host placement and launch checks
 still apply. The coordinator retains publication authority. An admitted Task
-match can automatically carry bounded progress inside that open batch.
-Cross-turn progress and implicit matches always use separate native sessions.
+match can automatically continue that writer inside that open batch. Both also
+work [across turns](../modules/agents.md#delegations-across-turns).
 See [writer continuity](../modules/agents.md) and the
 [Claude cache checks](../modules/runtime-adapters.md).
 
@@ -629,11 +631,17 @@ Existing Run and Proposal rows use separate nullable `*_user_id` and `*_agent_id
   expiring proxy lease; its API key never enters the runtime process.
 - **Isolation:** the built-in host's daemon runs inside `sandbox-runner` and
   builds a bubblewrap namespace for each Run. A paired trusted host executes
-  natively, except that an explicit read-only Run on a personal Linux Host
-  runs in a bubblewrap read-only namespace (`bwrap-v1`). The daemon resolves all physical workspace/profile paths. There
-  is no application-server CLI subprocess fallback or server-prepared CLI
-  worktree/Run Exchange. Diffs and output files are uploaded as artifacts;
-  execution can modify the selected workspace before review.
+  natively, except for two kinds of Run: an explicit read-only Run, and a
+  writable Run with a read-only attachment. On any platform
+  these need a bubblewrap namespace, which takes a Linux Host with verified
+  support (`bwrap-v1`); without it they are refused, never run natively. Their
+  egress profile decides about the network
+  ([personal namespaces](../modules/hosts.md#personal-namespaces)). Verification
+  commands have a condition of their own (below). The daemon resolves all
+  physical workspace/profile paths. There is no application-server CLI
+  subprocess fallback or server-prepared CLI worktree/Run Exchange. Diffs and
+  output files are uploaded as artifacts; execution can modify the selected
+  workspace before review.
 - **Version selection:** dispatch selects an installation the daemon reports.
   One current version per runtime key per host, with one kept behind it as the
   rollback target; there is no instance catalog and no per-Space policy.
@@ -644,10 +652,20 @@ Existing Run and Proposal rows use separate nullable `*_user_id` and `*_agent_id
   fall back to an application-server temporary directory.
 - **Verification:** `command_run` executes the server's recipe on the host
   holding that workspace; file-existence and Git checks use the same channel.
-  Strict commands have no network and a minimal namespace; trusted commands
-  execute natively with a minimal environment, and a read-only command on a
-  personal Host runs in the same bubblewrap read-only namespace. Failure or incomplete output
-  yields unavailable/error evidence. Terminal Task projection is shared.
+  Each command has a minimal environment. On the built-in host, and on a paired
+  one if any attachment is `read`, it gets a namespace of its own or does not
+  run: no network, the main workspace writable, `read` attachments read-only.
+  Otherwise a paired host runs it natively, with the machine's network. What the
+  host answers decides the result of a recipe command: a nonzero exit code, its
+  time limit or its output limit is `failed`; no answer or any other error the
+  host reports is `error`, even if the time limit was met too. A file or Git
+  check without a usable answer, such as one that ran out of time, is `error`.
+  See the
+  [verifier catalog](VERIFICATION_ENGINE.md#deterministic-verifier-catalog) and
+  the [host command's answer](../modules/hosts.md#ordinary-host-command-answer).
+  [Development verification](../modules/hosts.md#development-verification) is a
+  separate mechanism. Terminal Task projection is shared.
+
 Do not add a second Agent execution loop to the agents module — Agent definition
 and Profile management remain separate from ACP dispatch.
 
@@ -961,7 +979,9 @@ queued → running → waiting_for_dependency → queued → running → termina
 `waiting_for_dependency` is a non-terminal parked state for AgentRunGroup runs
 that called `agent.wait_for_results`. The worker releases the execution lock and
 the lifecycle projector requeues the same run after every declared dependency
-run reaches a hard terminal state. A Room recipient parked behind the earlier
+run reaches a hard terminal state. A person's message requeues it earlier for one
+read-only turn that ends in the same wait
+([Rooms](../modules/rooms.md#a-message-for-a-coordinator-that-is-waiting)). A Room recipient parked behind the earlier
 recipients of the same message enters it *before* its first dispatch (scope
 `conversation_serialization`, never routed, no runtime snapshot yet), which
 `ck_runs_execution_shape` (`server/src/db/schema/runs.ts`, baseline migration `0000`) admits alongside `queued`;
@@ -995,10 +1015,10 @@ Evolution signals, the `run_finalized` audit event and cost estimates stay
 best-effort extras outside the gate.
 
 Before finalization, the A2 Verification Engine evaluates declared
-deterministic checks in the live run sandbox and persists attempt-scoped
-`verification_results` (keyed by run, attempt number, verifier type, and
-verifier version; reads return the current attempt's rows). The execution
-path emits `validation_started` and
+deterministic checks, those about the workspace through the execution host that
+holds it, and persists attempt-scoped `verification_results` (keyed by run,
+attempt number, verifier type, and verifier version; reads return the current
+attempt's rows). The execution path emits `validation_started` and
 `validation_completed` RunEvents. The verifier is server-owned and uses
 `ValidationRecipe`/Project Folder Execution Config command declarations plus Run contract
 checks; it executes argv without a shell and bounds command time. The result
@@ -1369,7 +1389,11 @@ implemented. No proposal type auto-applies without user acceptance.
 
 Background execution uses a bounded job worker pool rather than awaiting one
 Run before claiming the next job. `JOBS_WORKER_CONCURRENCY` defaults to 8
-(range 1–64); each lane has a distinct queue owner identity. Idle lanes with the same
+(range 1–64). Each lane appends its numeric index to the worker pool's
+`ts-job-worker:<uuid>` identity. Verification and preverification have one dedicated
+lane each, and large link downloads (`file_link_download`), imports of files (`file_import`) and copies of files into another Space (`file_space_copy`) two together, so a slow address never
+takes an ordinary lane. The covers of PDFs (`file_cover`) have one lane, so that one is drawn at a time. With them, claim identities are at most 53 characters, within the
+`jobs.claimed_by` 64-character limit. Idle lanes with the same
 claimable types share one timed claim probe. An enqueue wakes a matching lane, and a
 successful claim wakes another for any backlog. Recovery and shutdown wake all lanes. `RunRecoveryLoop`
 starts maintenance on its own timer and permits no overlapping passes.
@@ -1379,6 +1403,24 @@ get another opportunity without restarting execution.
 A running Job starts its heartbeat before writing the start event, so a slow
 event write does not leave the lease idle. If renewal confirms ownership was
 lost before the handler starts, the worker skips dispatch.
+
+A handler gets `(job, signal)`. The signal aborts with the reason `worker_stopping`, a
+`JobDeferredError` that returns the attempt, when the worker is asked to stop, and with
+`claim_lost` when the heartbeat finds that another worker owns the Job. A handler that
+stops by throwing the reason is recorded accordingly; one that ignores the signal runs to its end
+as before. After `claim_lost` a handler writes nothing more. Plugin handlers do not get it.
+
+A failed attempt that met a passing fault waits before the next one
+(`jobs/retryBackoff.ts`): 2 s doubled per attempt already spent, capped at 60 s,
+with half of it random. Passing faults are transient database errors, and errors
+marked `retryable: true` or carrying a provider `transient` or `rate_limit` class,
+found through `cause`. A handler that wraps an error without `cause` hides it. A
+`JobRetryError` keeps its own delay, other failures keep their schedule, and no
+delay pulls a later `scheduled_at` forward. Backoff adds no attempts, does not
+touch a cancelled or finished Job, and leaves the reserved stop-reconciliation
+claim immediate. When recording a finished handler's completion meets a transient
+database error, only that write is tried again (three times in all), before the
+Job can go back through its handler.
 
 Recovery is never awaited or scheduled by a business lane. The
 Runs-owned recovery service restores missing cancellation jobs, reclaims stale
@@ -1484,8 +1526,12 @@ deterministic 409 and keeps its state. For a Run-backed Job (`agent_run`,
 before the Job row lock and ends `cancelled` in the same transaction as the Job
 and its `status_change` event. The operation reads the queue's single
 `RUN_BACKED_JOB_TYPES` registration, which also drives queue cancel, final
-failure and reclaim, so the two cannot list different types. Run finalization (Task settlement) runs after commit
-on the committed state; if the process stops first, the owed-finalization sweep
+failure and reclaim. Worker, Job cancellation, daily report and Research
+evaluation composition provide `runs/jobSettlement.ts` to the queue. It calls
+the canonical Run terminal writer on the same transaction after the queue has
+locked the backing Run. It preserves the active canceller and checks the
+current Agent Job generation before ending that Run. Run finalization
+(Task settlement) runs after commit on the committed state; if the process stops first, the owed-finalization sweep
 completes it. A claimed Job's worker loses its claim-conditioned start; a Job
 whose irreversible effect already started keeps the existing outcome-unknown
 marker. The same statement marks a `research_query_evaluation` Job that has not
@@ -1493,3 +1539,11 @@ recorded any dispatch as safe to replace under a fresh key
 ([PROJECT_RESEARCH_CALLS](PROJECT_RESEARCH_CALLS.md#query-evaluation-job-owner)).
 This is not Research or deployment cancellation, which keep their own
 commands and semantics.
+
+The standalone Jobs worker composes dedicated claim lanes and the domain
+recovery pass in `composition/jobsWorker.ts`. The worker manages leases and
+reclaims stuck Jobs before calling that pass. Code patch decisions, Research
+turns, bundle decisions, Run live input, Host archives and Run recovery keep
+their existing order and domain services. Gmail chat finalization uses the
+configured Run policy to settle the delivery through Gmail's own release
+transaction.

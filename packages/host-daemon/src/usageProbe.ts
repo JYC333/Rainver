@@ -3,10 +3,10 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { helperProcessEnv } from "./providerBinding.js";
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { subscriptionUsageProbe, type HostUsageQuota, type RuntimeLoginSpec, type RuntimeStateBoundary } from "@rainver/protocol";
-import { OWN_INSTALLATION, readToolManifestSync, type ToolManifest } from "./tools.js";
+import { installationAccountId, isOwnInstallation, subscriptionUsageProbe, type HostUsageQuota, type RuntimeLoginSpec, type RuntimeStateBoundary } from "@rainver/protocol";
+import { installationHome, readToolManifestSync, type ToolManifest } from "./tools.js";
+import { AccountNotProbed, withAccountProbe } from "./accountProbe.js";
 import { sanitizeFailure } from "./ambientRedaction.js";
 import { claudeSubscriptionIdentity, codexRpcSubscriptionIdentity, claudeSubscriptionDisplay, codexSubscriptionDisplay, loginFileFingerprint } from "./subscriptionIdentity.js";
 
@@ -60,7 +60,7 @@ function pct(value: number): number {
 
 /** Where this copy keeps its login: machine HOME for `own`, stable managed HOME otherwise. */
 function copyHome(runtimeKey: string, installation: string): { home: string; manifest: ToolManifest | null } | null {
-  if (installation === OWN_INSTALLATION) return { home: homedir(), manifest: null };
+  if (isOwnInstallation(installation)) return { home: installationHome(runtimeKey, installation), manifest: null };
   const manifest = readToolManifestSync(runtimeKey, installation);
   return manifest ? { home: manifest.home, manifest } : null;
 }
@@ -599,6 +599,16 @@ function cursorPlanPercent(value: unknown): number | null {
   return num(used / limit * 100);
 }
 
+/** Cursor's own models and the others spend separate allowances; a plan that merged them reports neither. */
+function cursorPools(value: unknown, resets: string | null): NonNullable<HostUsageQuota["windows"]> {
+  const meter = asRecord(value);
+  return ([["cursor_own_models", "Cursor models", meter?.autoPercentUsed], ["cursor_other_models", "Other models", meter?.apiPercentUsed]] as const)
+    .flatMap(([id, label, raw]) => {
+      const used = num(raw);
+      return used === null || used < 0 ? [] : [{ id, scope: "family" as const, label, used_pct: pct(used), resets }];
+    });
+}
+
 async function probeCursor(home: string, state: RuntimeStateBoundary | null, timeoutSeconds: number): Promise<HostUsageQuota> {
   if (process.platform !== "linux") return failed("Cursor subscription quota is only supported with a Linux CLI login.");
   if (!state) return failed("Cursor credential location is unavailable for this installation.");
@@ -645,7 +655,7 @@ async function probeCursor(home: string, state: RuntimeStateBoundary | null, tim
         used_pct: pct(used),
         ...(start <= Date.now() && start < reset ? { starts_at: new Date(start).toISOString() } : {}),
         resets: Number.isFinite(reset) ? `Resets ${new Date(reset).toISOString()}` : null,
-      }],
+      }, ...cursorPools(individual?.plan, Number.isFinite(reset) ? `Resets ${new Date(reset).toISOString()}` : null)],
     };
   } catch {
     return failed(signal.aborted
@@ -665,7 +675,24 @@ type UsageProbeFrame = {
   timeout_seconds: number;
 };
 
+/**
+ * An added account is asked only while its login is known to be its own; the
+ * numbers of any other login must not be filed under it.
+ */
 export async function probeUsage(
+  frame: UsageProbeFrame,
+  reportClaude?: (check: ClaudeQuotaCheck & { elapsed_ms: number }) => void,
+): Promise<HostUsageQuota> {
+  try {
+    return await withAccountProbe(frame.runtime_key, frame.installation, frame.state, {}, () => probeCopyUsage(frame, reportClaude));
+  } catch (error) {
+    if (!(error instanceof AccountNotProbed)) throw error;
+    // `account: null` ends the reading the control plane still holds.
+    return { ...failed(error.message), ...(error.foreign ? { account: null } : {}) };
+  }
+}
+
+async function probeCopyUsage(
   frame: UsageProbeFrame,
   reportClaude?: (check: ClaudeQuotaCheck & { elapsed_ms: number }) => void,
 ): Promise<HostUsageQuota> {
@@ -685,7 +712,7 @@ export async function probeUsage(
     case "cursor_usage_summary":
       return probeCursor(copy.home, frame.state ?? null, frame.timeout_seconds);
     case "antigravity_status_line":
-      return probeAntigravity(copy.home, frame.state ?? null, frame.timeout_seconds, copy.manifest?.command ?? "agy", copy.manifest?.entry_args ?? []);
+      return probeAntigravity(copy.home, frame.timeout_seconds, copy.manifest?.command ?? "agy", copy.manifest?.entry_args ?? [], installationAccountId(frame.installation) !== null);
     case "claude_oauth_usage": {
       const path = join(copy.home, frame.state?.home_subdir ?? ".claude", frame.state?.credential_file ?? ".credentials.json");
       const before = await loginFileFingerprint(path);

@@ -5,7 +5,7 @@ import { AgentAttentionQuerySchema, AgentAttentionPageSchema } from "@rainver/pr
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedMainlineRoomsForAllProjects, seedSpaceOwnerProject } from "./support/domainSeeds.js";
-import { seedAttentionRun } from "./support/agentAttentionSeeds.js";
+import { seedAttentionRun, seedFailedTurns, seedReplies } from "./support/agentAttentionSeeds.js";
 import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { readAttentionSnapshot } from "../src/modules/agentAttention/snapshot.js";
@@ -277,6 +277,7 @@ describe("persisted work mapping and source deduplication", () => {
     for (const [id, predecessor] of [[middle, old], [latest, middle]]) {
       await db.pool.query(`UPDATE runs SET model_override_json=jsonb_build_object('chat_turn',jsonb_build_object('retry_of_run_id',$2::text)) WHERE id=$1`, [id, predecessor]);
     }
+    await seedFailedTurns(db.pool, { space, session: sessionId, user, runs: [old, middle, latest] });
     const item = (await page()).items[0]!;
     expect(item.identity.source_id).toBe(sessionId);
     expect(item.read_states).toHaveLength(1);
@@ -532,6 +533,7 @@ describe("ten thousand persisted Runs", () => {
     WHERE r.id=$3`, [space,user,seed]);
     await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,ended_at,created_at,updated_at)
       SELECT gen_random_uuid(),space_id,id,1,status,ended_at,created_at,updated_at FROM runs WHERE space_id=$1 AND session_id IS NOT NULL`, [space]);
+    await seedReplies(db.pool, (await db.pool.query<{ id: string }>("SELECT id FROM runs WHERE space_id=$1 AND session_id IS NOT NULL", [space])).rows.map(row => row.id));
     await db.pool.query("UPDATE run_attempts SET ended_at=now()-interval '7 days' WHERE run_id=$1", [seed]);
     await db.pool.query("UPDATE runs SET ended_at=now()-interval '7 days' WHERE id=$1", [seed]);
     const start = performance.now();
@@ -714,7 +716,9 @@ describe("dense Session target cost", () => {
         runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,visibility,
         created_at,updated_at,execution_kind,ended_at FROM runs CROSS JOIN generate_series(1,$2::int) WHERE id=$1`, [id, total - 1]);
       const others = await db.pool.query<{ id: string }>(`SELECT id FROM runs WHERE space_id=$1 AND id<>$2 ORDER BY id LIMIT $3`, [space, id, members - 1]);
-      const sessionId = await session([id, ...others.rows.map(row => row.id)]);
+      const answered = others.rows.map(row => row.id), sessionId = await session([id, ...answered]);
+      await seedFailedTurns(db.pool, { space, session: sessionId, user, runs: [id] });
+      await seedReplies(db.pool, answered);
       const target = { space_id: space, identity: { kind: "session" as const, source_id: sessionId } };
       expect((await repository().facts(user, target)).runs).toHaveLength(members);
       for (let iteration = 0; iteration < 3; iteration++) {

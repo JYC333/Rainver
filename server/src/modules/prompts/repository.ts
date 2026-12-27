@@ -1,3 +1,5 @@
+import type { ReadGeneratedVersion } from "../evolution/assetAccess.js";
+import type { AssertReadingPromotion } from "../evolution/readingPromotionAuthority.js";
 import { EvolutionAssetRefusal } from "../evolution/assetRefusal.js";
 import { randomUUID } from "node:crypto";
 import * as protocol from "@rainver/protocol";
@@ -40,8 +42,8 @@ export class PromptRepository {
   private readonly assets: EvolvableAssetRepository;
   private readonly evaluations: EvolvableAssetEvaluationRepository;
 
-  constructor(private readonly db: Queryable) {
-    this.assets = new EvolvableAssetRepository(db);
+  constructor(private readonly db: Queryable, private readonly readGeneratedVersion: ReadGeneratedVersion) {
+    this.assets = new EvolvableAssetRepository(db, readGeneratedVersion);
     this.evaluations = new EvolvableAssetEvaluationRepository(db);
   }
 
@@ -154,6 +156,7 @@ export class PromptRepository {
     identity: SpaceUserIdentity,
     assetKey: string,
     body: Record<string, unknown>,
+    assertReadingPromotion: AssertReadingPromotion,
   ): Promise<Record<string, unknown>> {
     const { row } = await this.requireWritablePromptAssetRow(identity, assetKey);
     const versionId = optionalString(body.version_id);
@@ -170,7 +173,7 @@ export class PromptRepository {
       evaluation_run_ids: Array.isArray(body.evaluation_run_ids) ? body.evaluation_run_ids : [],
       reason: optionalString(body.reason),
       deployment_label: label,
-    });
+    }, assertReadingPromotion);
   }
 
   async listDeployments(
@@ -208,7 +211,7 @@ export class PromptRepository {
     if (!versionId) throw new EvolutionAssetRefusal(422, "version_id is required");
     const version = await this.versionRow(row.id, versionId);
     if (!version) throw new EvolutionAssetRefusal(422, "version_id does not reference a version of this prompt asset");
-    if(!await canViewVersionScope(this.db,identity,version))throw new HttpError(404,"Prompt version not found");
+    if(!await canViewVersionScope(this.db,identity,version,this.readGeneratedVersion))throw new HttpError(404,"Prompt version not found");
     validateVersionForDeployment(identity, normalized, scope.scopeType, scope.scopeId, version);
     const proposalId = optionalString(body.promoted_from_proposal_id);
     // Production requires a proposal; any label that names one must name an
@@ -305,7 +308,7 @@ export class PromptRepository {
     );
     let row: { content_json: unknown } | undefined;
     for (const candidate of result.rows) {
-      if (await canViewVersionScope(this.db, identity, candidate)) {
+      if (await canViewVersionScope(this.db, identity, candidate, this.readGeneratedVersion)) {
         row = candidate;
         break;
       }

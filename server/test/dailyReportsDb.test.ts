@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import pg from 'pg';
 import {startRacing,waitForBlockedBy} from './support/lockWait.js';
 import { randomUUID } from "node:crypto";
@@ -6,6 +7,7 @@ import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { buildModuleServer } from "./support/moduleServer.js";
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { openAiChatResponse } from "./support/piAiHttp.js";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
@@ -14,7 +16,7 @@ import { resolveProviderCommandStore } from "../src/modules/providers/commands/s
 import { dailyReportsModule } from "../src/modules/dailyReports/index.js";
 import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {jobsModule} from '../src/modules/jobs/index.js';
-import {runsModule} from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {requestDailyReport} from '../src/modules/dailyReports/runOperation.js';
 import {registerDailyCaptureReportHandler} from '../src/modules/dailyReports/jobHandler.js';
@@ -61,13 +63,13 @@ afterEach(() => {
 });
 
 async function request(localDate:string){return withQueryableTransaction(db.pool,tx=>requestDailyReport(tx,SPACE,OWNER,{local_date:localDate}));}
-function worker(){const registry=new JobHandlerRegistry();registerDailyCaptureReportHandler(registry,config());return new JobWorker(new PgJobQueueRepository(db.pool),registry,'daily-test-worker',['daily_capture_report']);}
+function worker(){const registry=new JobHandlerRegistry();registerDailyCaptureReportHandler(registry,config(), settleRunBehindJob);return new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),registry,'daily-test-worker',['daily_capture_report']);}
 // The handler's owned failure transaction fails its Job before rethrowing, so the
 // worker's own failure update changes no row and reports `skipped`.
 async function dailyJobStatuses(){return (await db.pool.query<{status:string}>("SELECT status FROM jobs WHERE job_type='daily_capture_report' ORDER BY created_at,id")).rows.map(row=>row.status);}
 async function report(localDate:string):Promise<DailyReportResult>{
  const intent=await request(localDate);const processed=await worker().processOne();expect(processed).toMatchObject({status:'completed'});
- return (await new PgJobQueueRepository(db.pool).getJob(intent.job_id))!.result_json as unknown as DailyReportResult;
+ return (await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(intent.job_id))!.result_json as unknown as DailyReportResult;
 }
 
 /** A default provider with a pool key, so the bounded report task reaches the scripted HTTP fake. */
@@ -381,7 +383,7 @@ it('ends the queued Run on canonical Job cancellation and refuses dispatch witho
   const response=await app.inject({method:'POST',url:`/api/v1/jobs/${intent.job_id}/cancel`,payload:{},headers:{'idempotency-key':randomUUID()}});expect(response.statusCode,response.body).toBe(200);
  });
  expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[intent.run_id])).rows).toEqual([{status:'cancelled'}]);
- await new PgJobQueueRepository(db.pool).enqueue({job_type:'daily_capture_report',space_id:SPACE,user_id:OWNER,payload:{space_id:SPACE,user_id:OWNER,local_date:'2026-09-12'},max_attempts:1});
+ await new PgJobQueueRepository(db.pool, settleRunBehindJob).enqueue({job_type:'daily_capture_report',space_id:SPACE,user_id:OWNER,payload:{space_id:SPACE,user_id:OWNER,local_date:'2026-09-12'},max_attempts:1});
  expect(await worker().processOne()).toMatchObject({status:'failed'});expect(await countRows('runs')).toBe(1);expect(await countRows('artifacts')).toBe(0);
 });
 it('refuses a reclaimed unknown start even while its Run is still queued',async()=>{
@@ -398,7 +400,7 @@ it.each(['start_marker','authority'] as const)('a reclaimed bare start refused a
  if(gate==='authority')await db.pool.query("UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2",[SPACE,OWNER]);
  let calls=0;__setProviderHttpClientForTests({fetch:async()=>{calls++;return openAiChatResponse({choices:[{message:{content:JSON.stringify({report_title:'Day',overview:'Never'})}}],model:'test-model',usage:{}});}});
  expect(await worker().processOne()).toMatchObject({status:'skipped'});expect(await dailyJobStatuses()).toEqual(['failed']);
- expect((await new PgJobQueueRepository(db.pool).getJob(intent.job_id))?.result_json).toEqual({source_dispatch:'started'});
+ expect((await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(intent.job_id))?.result_json).toEqual({source_dispatch:'started'});
  if(gate==='authority')await db.pool.query("UPDATE space_memberships SET status='active' WHERE space_id=$1 AND user_id=$2",[SPACE,OWNER]);
  await withReportApp(async app=>{
   const response=await app.inject({method:'POST',url:runUrl,payload:{local_date:'2026-09-12'},headers:{'idempotency-key':randomUUID()}});
@@ -437,7 +439,7 @@ it('does not send again after a provider connection failure with an unknown outc
 it('review regression: conflicts on active flags, reuses claimed work, and returns the completed business result',async()=>{
  const first=await request('2026-09-12');
  await expect(withQueryableTransaction(db.pool,tx=>requestDailyReport(tx,SPACE,OWNER,{local_date:'2026-09-12',create_memory_proposals:true}))).rejects.toMatchObject({statusCode:409});
- const queue=new PgJobQueueRepository(db.pool);const claimed=await queue.claimNext('review-claim',['daily_capture_report']);expect(claimed?.id).toBe(first.job_id);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);const claimed=await queue.claimNext('review-claim',['daily_capture_report']);expect(claimed?.id).toBe(first.job_id);
  expect((await request('2026-09-12')).job_id).toBe(first.job_id);
  await db.pool.query("UPDATE jobs SET status='pending',claimed_by=NULL,attempts=0 WHERE id=$1",[first.job_id]);
  expect((await worker().processOne()).status).toBe('completed');
@@ -451,13 +453,13 @@ it.each(['failed','cancelled'])('review regression: fresh Run after proven pre-s
  await new PgDailyReportSettingsRepository(db.pool).update(SPACE,OWNER,{create_memory_proposals:true});
  const next=await withQueryableTransaction(db.pool,tx=>requestDailyReport(tx,SPACE,OWNER,{local_date:'2026-09-12',create_memory_proposals:false}));
  expect(next.job_id).not.toBe(first.job_id);expect(next.run_id).not.toBe(first.run_id);
- expect((await new PgJobQueueRepository(db.pool).getJob(next.job_id))?.payload_json.snapshot).toMatchObject({input:{create_memory_proposals:false},setting:{create_memory_proposals:true}});
+ expect((await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(next.job_id))?.payload_json.snapshot).toMatchObject({input:{create_memory_proposals:false},setting:{create_memory_proposals:true}});
 });
 it('review regression: owner-proven failure before send can rerun; unknown and admitted sends cannot',async()=>{
  await seedCapture('2026-09-12T10:00:00Z');const first=await request('2026-09-12');
  // No provider: the real owner ends the invocation before its send gate.
  expect((await worker().processOne()).status).toBe('skipped');expect(await dailyJobStatuses()).toEqual(['failed']);
- expect((await new PgJobQueueRepository(db.pool).getJob(first.job_id))?.result_json).toMatchObject({daily_report_retry_safe:true});
+ expect((await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(first.job_id))?.result_json).toMatchObject({daily_report_retry_safe:true});
  const second=await request('2026-09-12');expect(second.job_id).not.toBe(first.job_id);
  for(const marker of [{source_dispatch:'started'},{daily_report_send_admitted:true},{effect_started:true}]){
   await db.pool.query("UPDATE jobs SET status='failed',result_json=$2::jsonb WHERE id=$1",[second.job_id,JSON.stringify(marker)]);
@@ -537,12 +539,12 @@ it('review recovery: failed automation cannot pin old settings or captures on a 
  expect((await worker().processOne()).status).toBe('skipped');expect(await dailyJobStatuses()).toEqual(['failed']);
  await repo.update(SPACE,OWNER,{enabled:false});await db.pool.query("UPDATE activity_records SET content='Fresh capture',updated_at=now() WHERE id=$1",[capture]);
  const next=await request('2026-09-12');expect(next.job_id).not.toBe(first.job_id);
- expect((await new PgJobQueueRepository(db.pool).getJob(next.job_id))?.payload_json.snapshot).toMatchObject({triggerOrigin:'manual',setting:{enabled:false},captures:[{content:'Fresh capture'}]});
+ expect((await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(next.job_id))?.payload_json.snapshot).toMatchObject({triggerOrigin:'manual',setting:{enabled:false},captures:[{content:'Fresh capture'}]});
 });
 
 it('review regression: a Job cancelled during its send gets no failure settlement or failure event from its old worker',async()=>{
  await seedProvider();await seedCapture('2026-09-12T10:00:00Z');const intent=await request('2026-09-12');
- const queue=new PgJobQueueRepository(db.pool);let calls=0,cancelled:boolean|undefined;
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);let calls=0,cancelled:boolean|undefined;
  // The canonical queue cancellation takes the running Job and its Run while the send is in flight; the send then fails.
  __setProviderHttpClientForTests({fetch:async()=>{calls++;cancelled=await queue.cancelJob(intent.job_id,null);return openAiChatResponse({choices:[],model:'test-model',usage:{}});}});
  expect(await worker().processOne()).toEqual({status:'skipped',job_id:intent.job_id});expect({calls,cancelled}).toEqual({calls:1,cancelled:true});
@@ -586,13 +588,13 @@ it.each(['gate','settlement','catch'] as const)('canonical cancelJob cannot dead
   running=worker().processOne();
   await vi.waitUntil(()=>held,{timeout:10_000,interval:20});
   const pid=await reached;
-  cancelling=new PgJobQueueRepository(db.pool).cancelJob(intent.job_id,null);
+  cancelling=new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(intent.job_id,null);
   // The worker holds the Run; cancellation's lockBackingRun waits on it.
   // Release only after PostgreSQL proves the wait against this exact backend.
   await waitForBlockedBy(db.pool,pid);release();
   await Promise.all([running,cancelling]);
   expect(deadlocks).toEqual([]);
-  const job=await new PgJobQueueRepository(db.pool).getJob(intent.job_id);
+  const job=await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(intent.job_id);
   expect(stage==='gate'?['completed','cancelled']:[stage==='catch'?'failed':'completed']).toContain(job?.status);
   expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[intent.run_id])).rows[0]!.status).toBe(stage==='catch'?'failed':'cancelled');
   expect(await countRows('artifacts')).toBe(0);
@@ -623,7 +625,7 @@ it.each(['gate','catch'] as const)('a canceller holding the daily Run wins the %
    return value;
   },error=>{if((error as {code?:string}).code==='40P01')deadlocks.push('40P01');throw error;});
  } as typeof original);
- const queue=new PgJobQueueRepository(db.pool);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
  let running:ReturnType<JobWorker['processOne']>|undefined,cancelling:Promise<boolean>|undefined;
  try{
   running=worker().processOne();
@@ -675,7 +677,7 @@ it('a daily worker in the formal run.stop window fails its Job but leaves the ca
   }
   return (original as unknown as Query).apply(this,args);
  } as typeof original);
- const queue=new PgJobQueueRepository(db.pool);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
  let stopping:Promise<{statusCode:number;body:string;json():any}>|undefined;
  try{
   await app.ready();
@@ -719,7 +721,7 @@ it('recovery re-ensures the canceller of a never-started daily Run after its rec
   }
   return (original as unknown as Query).apply(this,args);
  } as typeof original);
- const queue=new PgJobQueueRepository(db.pool),runs=new PgRunRepository(db.pool);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),runs=new PgRunRepository(db.pool);
  const reconcileJobs=async()=>(await db.pool.query<{status:string}>('SELECT status FROM jobs WHERE job_type=$1 AND payload_json->>\'run_id\'=$2 ORDER BY created_at,id',[RUN_CANCELLATION_RECONCILE_JOB,intent.run_id])).rows.map(row=>row.status);
  const runStatus=async(id:string)=>(await db.pool.query<{status:string}>('SELECT status FROM runs WHERE id=$1',[id])).rows[0]?.status;
  try{
@@ -741,12 +743,13 @@ it('recovery re-ensures the canceller of a never-started daily Run after its rec
   await seedCapture('2026-09-14T10:00:00Z');const started=await request('2026-09-14');
   expect(await runs.startQueuedProviderTaskRun({run_id:started.run_id,space_id:SPACE,provider_id:PROVIDER,control_id:randomUUID(),delivery_id:randomUUID(),invocation_snapshot_id:randomUUID()})).toBe(true);
   expect(await runs.markRunCancelling({run_id:started.run_id,space_id:SPACE,requested_at:new Date().toISOString()})).toBeTruthy();
-  const recovery=new RunRecoveryService(config(),runs);
+  const recoveryConfig=runtimeConfig(config());
+  const recovery=new RunRecoveryService(recoveryConfig,runs);
   await recovery.recover();await recovery.recover();
   expect(await reconcileJobs()).toEqual(['failed','pending']);
   expect((await db.pool.query('SELECT 1 FROM jobs WHERE job_type=$1 AND payload_json->>\'run_id\'=$2',[RUN_CANCELLATION_RECONCILE_JOB,started.run_id])).rows).toEqual([]);
   expect(await runs.cancellationOwnsRun(SPACE,intent.run_id)).toBe(true);
-  const registry=new JobHandlerRegistry();registerAgentRunHandler(registry,config());
+  const registry=new JobHandlerRegistry();registerAgentRunHandler(registry,recoveryConfig, settleRunBehindJob);
   const canceller=new JobWorker(queue,registry,'daily-cancel-worker',[RUN_CANCELLATION_RECONCILE_JOB]);
   expect(await canceller.processOne()).toMatchObject({status:'completed'});
   const run=(await db.pool.query<{status:string;error_json:{error_code?:string}}>('SELECT status,error_json FROM runs WHERE id=$1',[intent.run_id])).rows[0];
@@ -787,7 +790,7 @@ it('a stopped daily Run that already sent is closed by stale preparation after i
   calls++;await answered;
   return openAiChatResponse({choices:[{message:{content:JSON.stringify({report_title:'Day',overview:'Must not persist'})}}],model:'test-model',usage:{}});
  }});
- const queue=new PgJobQueueRepository(db.pool),runs=new PgRunRepository(db.pool);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),runs=new PgRunRepository(db.pool);
  const reconcileJobs=async()=>(await db.pool.query<{status:string}>('SELECT status FROM jobs WHERE job_type=$1 AND payload_json->>\'run_id\'=$2 ORDER BY created_at,id',[RUN_CANCELLATION_RECONCILE_JOB,intent.run_id])).rows.map(row=>row.status);
  const runRow=async()=>(await db.pool.query<{status:string;started_at:Date|null;ended_at:Date|null;provider_task_delivery_id:string|null;error_json:{error_code?:string}}>('SELECT status,started_at,ended_at,provider_task_delivery_id,error_json FROM runs WHERE id=$1',[intent.run_id])).rows[0]!;
  const sent={source_dispatch:'started',daily_report_send_admitted:true,effect_started:true};
@@ -814,7 +817,7 @@ it('a stopped daily Run that already sent is closed by stale preparation after i
   expect((await queue.reclaimStuckJobs(600)).exhausted_jobs.map(row=>row.job_type)).toEqual([RUN_CANCELLATION_RECONCILE_JOB]);
   expect(await runs.cancellationOwnsRun(SPACE,intent.run_id)).toBe(false);
   // Inside the stale horizon nothing settles it and no canceller is re-ensured.
-  const recovery=new RunRecoveryService(config(),runs);
+  const recovery=new RunRecoveryService(runtimeConfig(config()),runs);
   await recovery.recover();
   expect((await runRow()).status).toBe('cancelling');expect(await reconcileJobs()).toEqual(['failed']);
   // Past the horizon, stale preparation (no Host launch recorded) settles the stop.

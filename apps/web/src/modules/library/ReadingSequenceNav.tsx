@@ -2,14 +2,16 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { CheckCheck, ChevronLeft, ChevronRight, Hand } from 'lucide-react'
 import { useReaderArticleSwipe } from './useReaderArticleSwipe'
-import { informationDigestsApi } from '../../api/client'
+import { allSpacesApi, informationDigestsApi } from '../../api/client'
+import { ALL_SPACES, spacePath } from '../../core/spacePath'
 import { SpaceLink as Link, useSpaceNavigate } from '../../core/spaceNav'
 import { Button } from '../../components/ui/button'
 import { useAppTranslation } from '../../i18n'
 import { errMsg } from '../../lib/utils'
 import { sessionEpoch } from '../../lib/sessionResidue'
 import { readerHrefFor } from './readingLinks'
-import { neighbours, readingReturnFor, readingSequenceFor, saveReadingReturn, saveReadingSequence, sequenceEntry, type ReadingSequence, type SequenceEntry } from './readingSequence'
+import { readingListChanged, type ReadingRow } from './useReading'
+import { neighbours, readingReturnFor, readingRowKey, readingSequenceFor, saveReadingReturn, saveReadingSequence, sequenceEntry, type ReadingSequence, type SequenceEntry } from './readingSequence'
 
 /**
  * Previous / next item of the Reading list this document was opened from, in
@@ -22,16 +24,18 @@ import { neighbours, readingReturnFor, readingSequenceFor, saveReadingReturn, sa
 /** Pages of the list followed at most when looking for the next openable row. */
 const FOLLOW_PAGES = 5
 
-export function ReadingSequenceNav({ userId, spaceId, itemId, changeId, returnTo }: { userId: string; spaceId: string; itemId: string; changeId: string | null; returnTo: string }) {
+/** `listScope`: the list was over all Spaces, so its neighbours each open in their own. `spaceIds`: the person's
+ * Spaces now, once known; a kept row of another is no longer offered. */
+export function ReadingSequenceNav({ userId, spaceId, listScope = spaceId, spaceIds, itemId, changeId, returnTo }: { userId: string; spaceId: string; listScope?: string; spaceIds?: readonly string[]; itemId: string; changeId: string | null; returnTo: string }) {
   const { t } = useAppTranslation()
   const navigate = useSpaceNavigate()
   const place = useMemo(() => ({ itemId, changeId }), [itemId, changeId])
-  const [sequence, setSequence] = useState<ReadingSequence | null>(() => readingSequenceFor(userId, spaceId, returnTo, place))
+  const [sequence, setSequence] = useState<ReadingSequence | null>(() => readingSequenceFor(userId, listScope, returnTo, place))
   const [busy, setBusy] = useState(false)
   const navRef = useRef<HTMLDivElement>(null)
   const [swipe, setSwipe] = useState(() => { try { return localStorage.getItem('rainver:reader-swipe') === 'true' } catch { return false } })
   // Replies are applied only for the row (and session) they were asked for.
-  const scopeKey = `${userId}|${spaceId}|${returnTo}|${itemId}|${changeId ?? ''}`
+  const scopeKey = `${userId}|${listScope}|${spaceId}|${returnTo}|${itemId}|${changeId ?? ''}`
   const current = useRef(scopeKey)
   current.current = scopeKey
   // The owner of async work: one token per mounted row, dropped on unmount or row
@@ -44,19 +48,25 @@ export function ReadingSequenceNav({ userId, spaceId, itemId, changeId, returnTo
     return () => { if (owner.current === token) owner.current = null }
   }, [scopeKey])
   useEffect(() => {
-    const kept = readingSequenceFor(userId, spaceId, returnTo, place)
+    const kept = readingSequenceFor(userId, listScope, returnTo, place)
     setSequence(kept); setBusy(false)
     // Going back to the list returns to the row read last, not the one first opened from it.
     const position = kept ? neighbours(kept, place).index : -1
-    if (kept && position >= 0) saveReadingReturn({ userId, spaceId, returnTo, key: kept.entries[position].key, loaded: Math.max(readingReturnFor(userId, spaceId, returnTo)?.loaded ?? 0, (kept.entryOffset ?? 0) + position + 1) })
-  }, [userId, spaceId, returnTo, place])
+    if (kept && position >= 0) saveReadingReturn({ userId, spaceId: listScope, returnTo, key: readingRowKey(kept.entries[position]), loaded: Math.max(readingReturnFor(userId, listScope, returnTo)?.loaded ?? 0, (kept.entryOffset ?? 0) + position + 1) })
+  }, [userId, listScope, returnTo, place])
   useReaderArticleSwipe(navRef, swipe && !busy && Boolean(sequence), scopeKey,
     () => { if (previous) navigate(href(previous)) },
     () => { if (next) navigate(href(next)); else if (sequence?.next_cursor) void go(false) })
   if (!sequence || sequence.userId !== userId) return null
-  const { previous, next, index } = neighbours(sequence, place)
-  const entry = sequence.entries[index]
-  const href = (target: SequenceEntry) => readerHrefFor(target.source_item_id, target.reader_origin, returnTo, target.topic_change_id)
+  const readable = (list: ReadingSequence): ReadingSequence => listScope === ALL_SPACES && spaceIds
+    ? { ...list, entries: list.entries.filter(item => !item.space_id || item.space_id === spaceId || spaceIds.includes(item.space_id)) } : list
+  const { previous, next } = neighbours(readable(sequence), place)
+  const entry = sequence.entries[neighbours(sequence, place).index]
+  const href = (target: SequenceEntry) => {
+    const allSpaces = listScope === ALL_SPACES
+    const to = readerHrefFor(target.source_item_id, target.reader_origin, returnTo, target.topic_change_id, allSpaces)
+    return allSpaces ? spacePath(target.space_id ?? spaceId, to) : to
+  }
 
   /**
    * The next openable row. Past the loaded rows it follows the list's own
@@ -67,13 +77,17 @@ export function ReadingSequenceNav({ userId, spaceId, itemId, changeId, returnTo
     let list = start
     let found = next
     for (let page = 0; !found && list.next_cursor && page < FOLLOW_PAGES; page++) {
-      const reply = await informationDigestsApi.reading(spaceId, { ...list.query, cursor: list.next_cursor, limit: 30 }, list.projectId ?? undefined)
+      const reply = listScope === ALL_SPACES && !list.query.topic // A topic is one Space's: this document's.
+        ? await allSpacesApi.reading({ view: list.query.view, q: list.query.q, sort: list.query.sort === 'oldest' ? 'oldest' : undefined, cursor: list.next_cursor, limit: 30 })
+        : await informationDigestsApi.reading(spaceId, { ...list.query, cursor: list.next_cursor, limit: 30 }, list.projectId ?? undefined)
       // A reply for a row, run or session the person has left is not kept.
       if (!live()) return null
-      const known = new Set(list.entries.map(item => item.key))
-      list = { ...list, entries: [...list.entries, ...reply.items.map(sequenceEntry).filter(item => !known.has(item.key))], next_cursor: reply.next_cursor }
-      found = neighbours(list, place).next
-      list = saveReadingSequence(list, found?.key ?? entry?.key)
+      const known = new Set(list.entries.map(readingRowKey))
+      const rows = (reply.items as ReadingRow[]).map(item => sequenceEntry(listScope === ALL_SPACES ? { ...item, space_id: item.space_id ?? spaceId } : item))
+      list = { ...list, entries: [...list.entries, ...rows.filter(item => !known.has(readingRowKey(item)))], next_cursor: reply.next_cursor }
+      found = neighbours(readable(list), place).next
+      const anchor = found ?? entry
+      list = saveReadingSequence(list, anchor && readingRowKey(anchor))
       setSequence(list)
     }
     return { target: found, more: !found && Boolean(list.next_cursor), tailTruncated: list.tailTruncated }
@@ -92,7 +106,7 @@ export function ReadingSequenceNav({ userId, spaceId, itemId, changeId, returnTo
         await informationDigestsApi.readingState(spaceId, itemId, { read_status: 'read' }, sequence?.projectId ?? undefined)
         if (!live()) return
         list = { ...list, entries: list.entries.map(item => item === entry ? { ...item, unread: false } : item) }
-        list = saveReadingSequence(list, entry?.key)
+        list = saveReadingSequence(list, entry && readingRowKey(entry))
         setSequence(list)
       }
       const result = await following(list, live)
@@ -102,7 +116,13 @@ export function ReadingSequenceNav({ userId, spaceId, itemId, changeId, returnTo
       else if (result.tailTruncated) toast.message(t('reading.sequenceReturnToList'))
       else toast.success(t(markRead ? 'reading.markedReadLast' : 'reading.sequenceEnd'))
     } catch (error) {
-      if (live()) toast.error(t('reading.sequenceFailed', { error: errMsg(error) }))
+      if (live() && listScope === ALL_SPACES && readingListChanged(error)) {
+        // A Space of this list is no longer read: its kept rows may be that Space's, so only this document stays.
+        const { index } = neighbours(list, place)
+        list = saveReadingSequence({ ...list, entries: list.entries.slice(index, index + 1), entryOffset: (list.entryOffset ?? 0) + index, next_cursor: null, tailTruncated: true })
+        setSequence(list)
+        toast.message(t('reading.sequenceReturnToList'))
+      } else if (live()) toast.error(t('reading.sequenceFailed', { error: errMsg(error) }))
     } finally {
       if (live()) setBusy(false)
     }

@@ -23,10 +23,11 @@ import { buildServerDist } from './support/briefingWorkerHarness.js';
 import { createLifecycleProbe, jobId, proposalType, type LegacyResourceConsumer } from './fixtures/pluginOperation/lifecycleRuntime.js';
 import { migrateOperationPlugin, migrateOperationPlugins, reconcileOperationPlugins } from '../src/modules/plugins/operationMigrations.js';
 import { pluginOrder } from '../src/modules/plugins/dependencies.js';
-import { PluginHost } from '../src/modules/plugins/host/index.js';
-import { loadConfig } from '../src/config.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
+import type { PluginHost } from "../src/modules/plugins/host/index.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
-import { runsModule } from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
 import { applyOperationPluginEnabledIn, registerPluginScopeCleanupHandler, setOperationPluginEnabled, __setPluginScopeOwnerTickForTests, pluginScopeOwnerTick, pluginScopeOwnerInstance, pluginScopeHoldCurrent, pluginScopeLeaseCheck, retainPluginScopeHold, pluginCleanupStatuses } from '../src/modules/plugins/lifecycle.js';
 import { lockOperationPluginScope, operationPluginEnabled } from '../src/modules/plugins/operationEnablement.js';
@@ -48,6 +49,8 @@ import { provisionPluginRoles, reconcilePluginRole, pluginRoleNames } from '../s
 import { sessionActor } from '../src/modules/systemActions/operations/actor.js';
 const db = useTestDatabase(import.meta.filename);
 let space: string, user: string, project: string, config: ReturnType<typeof loadConfig>, plugin: RainverPlugin, host: PluginHost, app: ReturnType<typeof buildModuleServer>, observed: string[];
+/** Resolved by the case whose Job registers a resource after its handler settled. */
+let jobSettled: PromiseWithResolvers<void>;
 const extraApps: ReturnType<typeof buildModuleServer>[] = [];
 const dirs: string[] = [];
 beforeEach(async () => {
@@ -62,14 +65,16 @@ beforeEach(async () => {
   });
   observed = [];
   // The bounded registration contract, as every in-repository producer uses; original-contract cases run another process.
-  plugin = createLifecycleProbe(x => observed.push(x));
+  jobSettled = Promise.withResolvers<void>();
+  const { promise } = jobSettled;
+  plugin = createLifecycleProbe(x => observed.push(x), undefined, () => promise);
   config = loadConfig({
     SERVER_DATABASE_URL: db.connectionUri
   });
   // Owner recovery passes are driven explicitly (`pluginScopeOwnerTick`), never by a timer here.
   __setPluginScopeOwnerTickForTests(null);
   app = buildModuleServer(config, [systemActionsModule, runsModule, proposalsModule, pluginsModule]);
-  host = new PluginHost([plugin]);
+  host = createPluginHost([plugin]);
   host.activate(app, config);
   await app.ready();
   // Each case starts from a clean fixture schema/journal, not product data.
@@ -197,8 +202,8 @@ describe('operation package lifecycle through canonical consumers', () => {
       import {loadConfig} from '${base}config.js';
       import {closeDbPool} from '${base}db/pool.js';
       import {loadOfficialPluginPackages} from '${base}modules/plugins/packageLoader.js';
-      import {PluginHost} from '${base}modules/plugins/host/index.js';
-      const config=loadConfig(),app=Fastify(),host=new PluginHost(await loadOfficialPluginPackages(process.env.SERVER_OFFICIAL_PLUGINS_DIR));
+      import { createPluginHost } from "${base}composition/pluginHost.js";
+      const config=loadConfig(),app=Fastify(),host=createPluginHost(await loadOfficialPluginPackages(process.env.SERVER_OFFICIAL_PLUGINS_DIR));
       host.activate(app,config);await app.ready();await host.getSchedulerTasks()[0].run();await app.close();await closeDbPool(config.databaseUrl);
     `);
     const invoke=()=>promisify(execFile)(process.execPath,[driver],{env:{PATH:process.env.PATH,SERVER_DATABASE_URL:db.connectionUri,SERVER_OFFICIAL_PLUGINS_DIR:root}});
@@ -211,7 +216,7 @@ describe('operation package lifecycle through canonical consumers', () => {
     try{expect((await audit.query('SELECT 42 AS answer')).rows[0].answer).toBe(42);}finally{for(const lease of leases)lease.release();}
   });
   it('reserves identical schedule intents across independent host compositions and diagnoses lost authority',async()=>{
-    const cfg=loadConfig({SERVER_DATABASE_URL:db.connectionUri}),target=buildModuleServer(cfg,[systemActionsModule]),other=new PluginHost([plugin]);other.activate(target,cfg);await target.ready();extraApps.push(target);
+    const cfg=loadConfig({SERVER_DATABASE_URL:db.connectionUri}),target=buildModuleServer(cfg,[systemActionsModule]),other=createPluginHost([plugin]);other.activate(target,cfg);await target.ready();extraApps.push(target);
     await Promise.all([host.getSchedulerTasks()[0]!.run(),other.getSchedulerTasks()[0]!.run(),host.getSchedulerTasks()[0]!.run()]);
     expect((await db.pool.query('SELECT id FROM jobs WHERE space_id=$1 AND job_type=$2',[space,jobId])).rows).toHaveLength(1);
     await db.pool.query("UPDATE space_memberships SET status='inactive' WHERE space_id=$1 AND user_id=$2",[space,user]);
@@ -544,7 +549,7 @@ describe('operation package lifecycle through canonical consumers', () => {
     const cfg = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
     const target = buildModuleServer(cfg, [systemActionsModule, runsModule, proposalsModule, pluginsModule]);
     const seen: string[] = [];
-    const processHost = new PluginHost(withHost ? [createLifecycleProbe(x => seen.push(x), legacy)] : []);
+    const processHost = createPluginHost(withHost ? [createLifecycleProbe(x => seen.push(x), legacy)] : []);
     processHost.activate(target, cfg);
     await target.ready();
     extraApps.push(target);
@@ -1261,6 +1266,7 @@ describe('operation package lifecycle through canonical consumers', () => {
   });
   it('refuses a registration after a bounded-contract handler settled, so its scope is released by the disable round', async () => {
     await runLegacyJob({value: 'bounded', legacy: true});
+    jobSettled.resolve();
     await expect.poll(() => observed.find(x => x.startsWith('after-return'))).toBe('after-return-refused:PluginRegistrationClosed');
     expect(await setOperationPluginEnabled(config, plugin.id, space, user, false)).toMatchObject({cleanup_pending: false});
     expect(await scopeHolds()).toEqual([expect.objectContaining({state: 'released', attempts: 1})]);
@@ -1284,7 +1290,8 @@ describe('operation package lifecycle through canonical consumers', () => {
     const one = pair.onDispose(() => record('one')), two = pair.onDispose(() => record('two'));
     pair.leave();
     await Promise.all([one(), two(), one()]);
-    expect(runs).toEqual([{name: 'one', round: null, attempts: 1}, {name: 'two', round: null, attempts: 1}]);
+    // One claim runs both at once, each reading its row on its own connection: either may record first.
+    expect([...runs].sort((a, b) => a.name.localeCompare(b.name))).toEqual([{name: 'one', round: null, attempts: 1}, {name: 'two', round: null, attempts: 1}]);
     expect(await holdState()).toMatchObject({state: 'active', attempts: 0, needs_attention: false, last_outcome: 'disposed'});
     await expect(one()).resolves.toBeUndefined();
     expect(runs).toHaveLength(2);
@@ -1565,7 +1572,7 @@ describe('operation package lifecycle through canonical consumers', () => {
         SERVER_DATABASE_URL: db.connectionUri
       }),
       target = buildModuleServer(cfg, [systemActionsModule]),
-      personalHost = new PluginHost([personal]);
+      personalHost = createPluginHost([personal]);
     personalHost.activate(target, cfg);
     await target.ready();
     extraApps.push(target);
@@ -1648,7 +1655,7 @@ describe('operation package lifecycle through canonical consumers', () => {
       }
     };
     const appB = buildModuleServer(b, [systemActionsModule]);
-    new PluginHost([other]).activate(appB, b);
+    createPluginHost([other]).activate(appB, b);
     await appB.ready();
     extraApps.push(appB);
     expect((await pluginServiceFor(config).getPlugin(db.pool, plugin.id, space, user)).descriptor.name).toBe('Lifecycle probe');
@@ -1683,7 +1690,7 @@ describe('operation package lifecycle through canonical consumers', () => {
         SERVER_DATABASE_URL: db.connectionUri
       }),
       target = buildModuleServer(pendingConfig, [systemActionsModule]),
-      pending = new PluginHost([missing]);
+      pending = createPluginHost([missing]);
     pending.activate(target, pendingConfig);
     await target.ready();
     extraApps.push(target);
@@ -1740,7 +1747,7 @@ describe('operation package lifecycle through canonical consumers', () => {
         SERVER_DATABASE_URL: db.connectionUri
       }),
       target = buildModuleServer(cfg, [systemActionsModule]);
-    new PluginHost([parent, dep]).activate(target, cfg);
+    createPluginHost([parent, dep]).activate(target, cfg);
     await target.ready();
     extraApps.push(target);
     await expect(setOperationPluginEnabled(cfg, parent.id, space, user, true)).rejects.toMatchObject({
@@ -1822,12 +1829,12 @@ describe('operation package lifecycle through canonical consumers', () => {
     import {loadConfig} from '${base}config.js';
     import {getDbPool,closeDbPool} from '${base}db/pool.js';
     import {loadOfficialPluginPackages} from '${base}modules/plugins/packageLoader.js';
-    import {PluginHost} from '${base}modules/plugins/host/index.js';
+    import { createPluginHost } from "${base}composition/pluginHost.js";
     import {PgJobQueueRepository} from '${base}modules/jobs/repository.js';
     import {JobWorker} from '${base}modules/jobs/worker.js';
     import {JobHandlerRegistry} from '${base}modules/jobs/handlerRegistry.js';
     const config=loadConfig(),app=Fastify(),plugins=await loadOfficialPluginPackages(process.env.SERVER_OFFICIAL_PLUGINS_DIR);
-    const host=new PluginHost(plugins);host.activate(app,config);await app.ready();const registry=new JobHandlerRegistry();host.applyJobHandlers(registry);
+    const host=createPluginHost(plugins);host.activate(app,config);await app.ready();const registry=new JobHandlerRegistry();host.applyJobHandlers(registry);
     const result=await new JobWorker(new PgJobQueueRepository(getDbPool(config.databaseUrl)),registry,'process-worker',['${jobId}']).processOne();
     await app.close();await closeDbPool(config.databaseUrl);process.stdout.write(JSON.stringify(result));
   `);

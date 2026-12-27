@@ -1,7 +1,6 @@
 import {discoverPublicSummaryRun,authorizePublicSummaryRun} from './publicSummaryAdmission.js';
-import {enqueueRetrievalEmbeddingBackfillWithQueue} from '../retrieval/embedding/job.js';
-import {PgJobQueueRepository} from '../jobs/repository.js';
 import type {ServerConfig} from '../../config.js';
+import type { EndProjectDataConsents } from '../auth/projectConsentPort.js';
 import {ProjectResearchAreaService} from '../projectResearch/areaService.js';
 import {discoverNotebookChat,authorizeNotebookChat,NotebookSessionProjectError} from '../projectResearch/notebookChatAdmission.js';
 import {NotebookChatMutationError,NotebookChatBudgetError} from '../projectResearch/notebookChatErrors.js';
@@ -49,7 +48,7 @@ async function authorize(db:Queryable,id:string,i:Input,a:OperationActor){
  if(i.version_id){const table=id.startsWith('project.brief.')?'project_brief_versions':'project_instruction_versions';if(!(await db.query(`SELECT id FROM ${table} WHERE id=$1 AND space_id=$2 AND project_id=$3 FOR UPDATE`,[i.version_id,p.spaceId,i.project_id])).rows.length)throw hidden();}
  if(id.startsWith('decision.'))await new DecisionCaseService(db).authorizeMutation(p,i.project_id,{caseId:i.case_id,sourceThreadIds:i.source_thread_ids});
 }
-export function projectManagementRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,config:ServerConfig):OperationRegistration[]{
+export function projectManagementRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,config:ServerConfig,endProjectDataConsents:EndProjectDataConsents):OperationRegistration[]{
  return Object.keys(PROJECT_MANAGEMENT_SCHEMAS).map(id=>({
   definition:definitions.get(id)!,
   ...(id==='project.public_summary.save'?{
@@ -90,7 +89,7 @@ export function projectManagementRegistrations(definitions:ReadonlyMap<string,Re
    for(const key of ['project_id','case_id','commitment_id','version_id','source_type','source_id'])delete body[key];
    switch(id){
     case 'project.public_summary.save':row=await repo.upsertPublicSummary(p,i.project_id,body);break;
-    case 'project.public_summary.publish':row=await repo.publishPublicSummary(p,i.project_id,Number(body.draft_version));await enqueueRetrievalEmbeddingBackfillWithQueue(new PgJobQueueRepository(db),{spaceId:p.spaceId,userId:p.userId,trigger:'project_public_summary_publish'});break;
+    case 'project.public_summary.publish':row=await repo.publishPublicSummary(p,i.project_id,Number(body.draft_version));break;
     case 'project.public_summary.revoke':await repo.revokePublicSummary(p,i.project_id);row={id:i.project_id};break;
     case 'project.update':row=await repo.update(p,i.project_id,body);break;
     case 'project.archive':row=await repo.archive(p,i.project_id);break;
@@ -107,7 +106,7 @@ export function projectManagementRegistrations(definitions:ReadonlyMap<string,Re
       if(body.setup==='phd_application')await provisionPhdProject(db,config,a,String(row.id));
       break;
     case 'project.member.add':row=await repo.addMember(p,i.project_id,body);break;
-    case 'project.member.remove':await repo.removeMember(p,i.project_id,i.user_id!);row={id:i.user_id};break;
+    case 'project.member.remove':await repo.removeMember(p,i.project_id,i.user_id!,endProjectDataConsents);row={id:i.user_id};break;
     case 'project.brief.create':row=await kernel.createBriefVersion(p,i.project_id,body);break;
     case 'project.brief.submit_review':row=await kernel.submitBriefForReview(p,i.project_id,i.version_id!);break;
     case 'project.brief.publish':row=await kernel.publishBrief(p,i.project_id,i.version_id!);break;

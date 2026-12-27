@@ -29,7 +29,20 @@ export class BrowserLifecycle {
         "SELECT id,paused FROM browser_grants WHERE id=ANY($1::varchar[]) AND host_id=$2 AND settings ? 'origin'",
         [bindings.map(([, b]) => b.grant), host],
       )).rows;
+      // A Project grant's selected tab is bound to the grant itself. It is held while one
+      // of its turns is live and then handed back, open, for the person and the next turn.
+      const turns = (await db.query<{ id: string }>(
+        `SELECT g.id FROM browser_grants g WHERE g.id=ANY($1::varchar[]) AND EXISTS (
+          SELECT FROM runs r WHERE r.project_id=g.task_key AND r.agent_id=g.agent_id
+            AND r.instructed_by_user_id=g.user_id AND r.trigger_origin='manual' AND r.status='running')`,
+        [bindings.filter(([, b]) => b.task === b.grant).map(([, b]) => b.grant)],
+      )).rows;
       for (const [key, b] of bindings) {
+        if (b.task === b.grant && grants.some((g) => g.id === b.grant)) {
+          if (!turns.some((g) => g.id === b.grant) && this.pages.get(key) === b && (await release(b, true)))
+            this.pages.delete(key);
+          continue;
+        }
         const state = rows.find((r) => r.id === b.task)?.status;
         const grant = grants.find(g => g.id === b.grant);
         if (grant && state && !['done', 'succeeded', 'cancelled', 'failed', 'orphaned', 'degraded'].includes(String(state)))

@@ -5,6 +5,7 @@ import { updateHost, type UpdateHostOptions } from "./commands/update.js";
 import { unregisterHost } from "./commands/unregister.js";
 import { daemonVersion } from "./version.js";
 import { startInstalledService } from "./service.js";
+import { describeMemoryLimit, setMemoryLimit } from "./memoryLimit.js";
 
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(`--${name}`);
@@ -104,6 +105,12 @@ async function main(argv: string[]): Promise<void> {
     throw new Error("usage: rainver-host workspace <add|list|remove>");
   }
 
+  if (command === "memory-limit") {
+    if (sub !== undefined) await setMemoryLimit(sub);
+    console.log(await describeMemoryLimit());
+    return;
+  }
+
   if (command === "update") {
     const enableAutoUpdate = argv.includes("--auto-update");
     const disableAutoUpdate = argv.includes("--no-auto-update");
@@ -132,13 +139,14 @@ async function main(argv: string[]): Promise<void> {
   }
 
   throw new Error(
-    "usage: rainver-host <register|unregister|workspace|update|check-read-only|version>\n" +
+    "usage: rainver-host <register|unregister|workspace|update|memory-limit|check-read-only|version>\n" +
       "  register --server <url> --code <pairing-code>\n" +
       "  unregister [--local-only]\n" +
       "  workspace add <path> --project <project_id> [--name <name>]\n" +
       "  workspace list\n" +
       "  workspace remove <workspace_id>\n" +
       "  update [--channel <stable|edge|nightly>] [--auto-update|--no-auto-update]\n" +
+      "  memory-limit [<percent>%|<size>G|default|off]\n" +
       "  check-read-only\n" +
       "  version",
   );

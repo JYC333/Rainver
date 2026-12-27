@@ -4,7 +4,8 @@ import type {JobEnvelopeForHandler,JobHandlerRegistry} from '../jobs/handlerRegi
 import {JobEffectLeaseLost} from '../jobs/effectAuthority.js';
 import {executeSourceDispatch} from '../sources/sourceDispatchExecution.js';
 import {HttpError,dbPool,withQueryableTransaction,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
-import {assertDocumentReadable,prepareReaderFiles} from './repository.js';
+import { prepareReaderFiles } from "./repository.js";
+import { assertDocumentReadable } from "./documentAccess.js";
 import {ReaderPositionStore} from './positions.js';
 import {replaceAnnotationRange} from './annotationRange.js';
 import {discoverReaderTarget} from './operations.js';

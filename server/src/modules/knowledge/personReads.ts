@@ -1,14 +1,14 @@
 import { NoteBlockReferenceSchema, SpaceObjectProfileListRequestSchema } from "@rainver/protocol";
 import { csvQuery, HttpError, independentPoolOrNull, optionalString, parsePage, withQueryableTransaction, withReadSnapshot, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { givenOrSummary, MODEL_NARROWED, namedOnly, optionalPointer, ownGated, personReadEntry, pointerAt, type PersonReadInput, type ReadPointer } from "../systemActions/personReadEntry.js";
-import { READER_BODY_TEXT_LIMIT, READER_BODY_TEXT_MAX, readerPassage } from "../reader/passage.js";
-import { noteBlocks } from "./noteBlockIds.js";
+import { passageNumber, READER_BODY_TEXT_LIMIT, READER_BODY_TEXT_MAX, readerPassage } from "../reader/passage.js";
+import { addressableNoteBlocks } from "./noteBlockIds.js";
 import { pmBlocksText } from "./noteDocument.js";
 import { PgKnowledgeRepository } from "./repository.js";
 import type { ServerConfig } from "../../config.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 const deps = (db: Queryable) => new PgKnowledgeRepository(db);
-
 const citationTargets = {
   "source-item": ["source_item", "sourceItemBlockBacklinks"],
   task: ["task", "taskBlockBacklinks"],
@@ -48,11 +48,11 @@ const noteId = (params: Record<string, string | undefined>) => params.noteId ?? 
 
 /** Graph node keys distinguish block/citation nodes from their canonical records. */
 function noteGraphPointer(node: unknown): ReadPointer | null {
-  const row = record(node);
+  const row = optionalObject(node);
   if (!row || typeof row.id !== "string") return null;
   const kind = row.kind;
   if (kind === "note") {
-    const path = record(row.metadata)?.path;
+    const path = optionalObject(row.metadata)?.path;
     // The repository emits this path for both whole Notes and their block
     // nodes. Read its canonical Note ID rather than recording the graph key.
     if (typeof path !== "string") return pointerAt("space_object", node);
@@ -114,8 +114,6 @@ const relationPointers = (from: string, to: string) => (row: unknown) => [
   pointerAt("object_relation", row), pointerAt("space_object", row, from), pointerAt("space_object", row, to),
 ];
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-
 /** Typed references that name a managed record of the same canonical type. */
 const REF_RECORD_TYPES = new Set(["activity", "artifact", "extracted_evidence", "source_snapshot", "source_item"]);
 
@@ -129,7 +127,7 @@ const REF_RECORD_TYPES = new Set(["activity", "artifact", "extracted_evidence", 
  * attributed.
  */
 const claimSourcePointers = (row: unknown, claimKey = "claim_id"): Array<ReadPointer | null> => {
-  const source = record(row);
+  const source = optionalObject(row);
   const refType = typeof source?.source_ref_type === "string" && source.source_ref_type ? source.source_ref_type : null;
   const ref = !refType ? [] : REF_RECORD_TYPES.has(refType) ? [pointerAt(refType, row, "source_ref_id")]
     : refType === "run_event" ? [pointerAt("run", row, "source_ref_run_id")]
@@ -149,12 +147,12 @@ const claimSourcePointers = (row: unknown, claimKey = "claim_id"): Array<ReadPoi
  * id; its evidence carries an excerpt of the item's own content.
  */
 const itemPointers = (row: unknown): Array<ReadPointer | null> => {
-  const refs = record(row)?.source_refs;
+  const refs = optionalObject(row)?.source_refs;
   return [
     pointerAt("space_object", row),
     // A provenance that is not a list cannot be attributed.
     ...(Array.isArray(refs) ? refs.flatMap(ref => {
-      const type = record(ref)?.source_type;
+      const type = optionalObject(ref)?.source_type;
       return typeof type === "string" && type ? [pointerAt(type, ref, "source_id")] : [null];
     }) : [null]),
   ];
@@ -184,7 +182,7 @@ const itemSourcePointers = (row: unknown) => [pointerAt("space_object", row, "kn
  * full (`content_withheld: false`) are recorded, whether or not their quote,
  * locator or note holds anything.
  */
-const itemSourcesRecorded = (body: unknown) => Array.isArray(body) && body.some(row => record(row)?.content_withheld === false);
+const itemSourcesRecorded = (body: unknown) => Array.isArray(body) && body.some(row => optionalObject(row)?.content_withheld === false);
 
 /**
  * A relation row with a summary (`objectRelationOut`, an item's or claim's
@@ -317,14 +315,7 @@ const NOTE_TEXT_CHANGED = "This Note changed since the passage that gave this te
  */
 function notePassageQuery(query: PersonReadInput["query"]): { offset: number; limit: number; version: number | null } | null {
   if (!NOTE_TEXT_KEYS.some(key => query[key] !== undefined)) return null;
-  const value = (name: string, fallback: number, min: number, max: number) => {
-    const raw = query[name];
-    if (raw === undefined || raw === "") return fallback;
-    const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
-    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new HttpError(422, `${name} must be a whole number from ${min} to ${max}`);
-    return parsed;
-  };
-  const offset = value("text_offset", 0, 0, Number.MAX_SAFE_INTEGER), limit = value("text_limit", READER_BODY_TEXT_LIMIT, 1, READER_BODY_TEXT_MAX);
+  const offset = passageNumber(query, "text_offset", 0, 0, Number.MAX_SAFE_INTEGER), limit = passageNumber(query, "text_limit", READER_BODY_TEXT_LIMIT, 1, READER_BODY_TEXT_MAX);
   const raw = query.text_version;
   const version = raw === undefined || raw === "" ? null : /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : NaN;
   if (Number.isNaN(version)) throw new HttpError(422, "text_version must be the text_version a previous passage gave, unchanged");
@@ -355,15 +346,21 @@ function passageBlocks(note: Record<string,unknown>, text: string, start: number
   const spans = [];
   // Leave room beside a full 16k serialized passage for the Note and selector.
   let remaining = 5_000;
-  let cursor = 0;
-  for (const block of noteBlocks(note.content_json)) {
-    if (!block.text) continue;
-    const offset = text.indexOf(block.text,cursor);
-    if (offset < 0) continue;
-    cursor = offset + block.text.length;
+  let cursor = 0, topEnd = 0, childCursor = 0;
+  for (const block of addressableNoteBlocks(note.content_json)) {
+    if (!block.text) { if (block.top) topEnd = 0; continue; }
+    const offset = text.indexOf(block.text, block.top ? cursor : childCursor);
+    if (block.top) {
+      childCursor = offset < 0 ? 0 : offset;
+      topEnd = offset < 0 ? 0 : offset + block.text.length;
+      if (offset >= 0) cursor = topEnd;
+    }
+    const blockEnd = offset + block.text.length;
+    if (offset < 0 || (!block.top && blockEnd > topEnd)) continue;
+    if (!block.top) childCursor = blockEnd;
     if (offset >= end) break;
-    if (!block.id || cursor <= start) continue;
-    const span = {block_id:block.id,text_offset:offset,text_end:cursor};
+    if (!block.id || blockEnd <= start) continue;
+    const span = {block_id:block.id,text_offset:offset,text_end:blockEnd};
     const cost = JSON.stringify(span).length + 1;
     if (spans.length === 64 || cost > remaining) {
       // Continue at this block, so pagination never skips a usable id.
@@ -416,15 +413,19 @@ export const knowledgePersonReads = {
       const editor = query.editor === "true" ? "personal" : query.editor === "project" ? "project" : undefined;
       const note = await repository.getNote(identity, noteId(params), {
         logRead: !redisplay, editor: model || redisplay ? undefined : editor,
+        textAsFallback: query.plain_text === "fallback", withoutBody: query.body === "omit",
       });
       if (!note) throw new HttpError(404, "Note not found");
+      if (model && !passage && query.include_metadata === "true" && note.can_read_content === true) {
+        note.metadata = await repository.getAgentNoteMetadata(identity, noteId(params));
+      }
       return passage?.version != null && passage.version !== note.version ? { ...note, [NOTE_TEXT_STALE]: true } : note;
     },
-    pointers: row => [givenOrSummary(record(row)?.can_read_content === false, pointerAt("space_object", row))],
+    pointers: row => [givenOrSummary(optionalObject(row)?.can_read_content === false, pointerAt("space_object", row))],
     passageRetry: { query: { text_offset: "0" }, keys: NOTE_TEXT_KEYS },
-    modelRefusal: row => record(row)?.[NOTE_TEXT_STALE] === true ? { status: 409, detail: NOTE_TEXT_CHANGED } : null,
+    modelRefusal: row => optionalObject(row)?.[NOTE_TEXT_STALE] === true ? { status: 409, detail: NOTE_TEXT_CHANGED } : null,
     modelRow: (row, input) => {
-      const note = record(row) ?? {};
+      const note = optionalObject(row) ?? {};
       const passage = notePassageQuery(input.query);
       if (!passage) return note;
       const { text, start, end, blocks } = notePassageRange(note, passage.offset, passage.limit);
@@ -450,7 +451,7 @@ export const knowledgePersonReads = {
     cacheControl: "private, no-store",
     deps: (db: Queryable, config?: ServerConfig) => ({ db, origin: config?.frontendUrl }),
     pointers: row => {
-      const nodes = record(row)?.nodes;
+      const nodes = optionalObject(row)?.nodes;
       return Array.isArray(nodes) ? nodes.map(noteGraphPointer) : null;
     },
     read: ({ db, origin }, identity, { params }) => withReadSnapshot(db, tx =>
@@ -569,7 +570,7 @@ export const knowledgePersonReads = {
   claim: personReadEntry({
     id: "knowledge.claims.get", resource: "space_object", url: "/api/v1/knowledge/claims/:claimId", deps,
     pointers: row => {
-      const sources = record(row)?.sources;
+      const sources = optionalObject(row)?.sources;
       return [pointerAt("space_object", row), ...(Array.isArray(sources) ? sources.flatMap(source => claimSourcePointers(source)) : [null])];
     },
     read: async (repository, identity, { params }) => {
@@ -597,7 +598,7 @@ export const knowledgePersonReads = {
     // Recorded only when its body was released: one withheld for its lineage records nothing, so the card's first
     // display after the reader may read it records it then (`firstDisplay`).
     id: "knowledge.sources.get", resource: "space_object", url: "/api/v1/knowledge/sources/:sourceId", deps,
-    recordsReads: body => record(body)?.lineage_withheld === false,
+    recordsReads: body => optionalObject(body)?.lineage_withheld === false,
     read: async (repository, identity, { params, redisplay }) => {
       const source = await repository.getSource(identity, params.sourceId ?? "", { logRead: !redisplay });
       if (!source) throw new HttpError(404, "Source not found");

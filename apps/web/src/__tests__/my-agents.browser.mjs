@@ -41,7 +41,7 @@ const agents = [
 const detail = (id, patch = {}) => ({ id, space_id: id === 'a-own' ? home : team, project_id: null, created_by_user_id: id === 'a-own' ? me : 'user-other', name: agents.find(a => a.agent_id === id).name,
   description: agents.find(a => a.agent_id === id).description, visibility: 'private', access_level: 'full', role_instruction: null, status: 'active', agent_kind: 'standard',
   current_version_id: `v-${id}`, source_role_id: null, source_role_version_id: null, model: null, runtime_key: 'opencode', system_prompt: 'Be concise and specific.',
-  created_at: now, updated_at: now, can_manage: id === 'a-own', ...patch })
+  created_at: now, updated_at: now, can_manage: id === 'a-own', can_configure_runtime: id === 'a-own', ...patch })
 const GUIDE = 'Read the draft once before commenting.\n\nPoint to the paragraph that needs work, then suggest one clearer structure.'
 const ownProfile = model => ({ id: 'rp-own', space_id: home, agent_id: 'a-own', name: 'Default', runtime_key: 'opencode', backend_mode: 'model_provider', execution_host_id: 'host-server',
   workspace_location_id: null, workspace_mode: 'managed', runtime_installation: 'managed:1', model: { provider_id: 'prov-1', provider_name: 'Acme AI', provider_type: 'openai', model },
@@ -58,7 +58,7 @@ async function fixtures(page, state, { spaceless = false } = {}) {
     else if (path === '/me/spaces' && spaceless) data = []
     else if (path === '/me/agents' && spaceless) data = { items: [], total: 0, limit: 50, offset: 0, revision: 'empty' }
     else if (path === '/me/spaces') data = [{ id: home, name: 'Personal', type: 'personal', role: 'owner' }, { id: team, name: 'Lab team', type: 'team', role: 'member' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/queries/plugin_data_grant.list') data = { status: 'succeeded', data: { items: [], consentable: [] } }
     else if (path === '/me/agents') {
       // A browsed Space header on this person-scoped read is refused, as a stale or left Space would be.
@@ -71,6 +71,8 @@ async function fixtures(page, state, { spaceless = false } = {}) {
     else if (path === '/agents/a-own/runtime-profiles') data = [ownProfile(state.model ?? 'acme-small')]
     else if (path === '/providers/prov-1/models') data = { models: ['acme-small', 'acme-large'] }
     else if (path === '/providers') data = []
+    // No official resource applies to these Agents: Tools & permissions says so.
+    else if (path === '/system-resources') data = { data_packs: [], skills: [] }
     else if (path === '/hosts/runtime-definitions') data = { items: [] }
     else if (path === '/hosts/execution-targets') data = { targets: [] }
     // A Project's managed Assistant: readable here, its Profiles writable, its preferences on its own Project.
@@ -78,6 +80,9 @@ async function fixtures(page, state, { spaceless = false } = {}) {
       current_version_id: 'v-a-asst', can_manage: false, can_configure_runtime: true }
     else if (path === '/agents/a-asst/versions') data = [version('a-asst')]
     else if (path === '/agents/a-asst/runtime-profiles') data = [{ ...ownProfile('acme-small'), id: 'rp-asst', agent_id: 'a-asst', execution_host_id: 'b6f1c0de-0000-4000-8000-00000000beef' }]
+    // What is known about an Agent's own model source: nothing wrong. The Assistant's is on a Host this person cannot see.
+    else if (/^\/agents\/a-(own|asst)\/runtime-trials\/check$/.test(path)) data = { fingerprint: `check-${path}`, ready: true, items: [{ stage: 'host', status: 'ok', reason: null }, { stage: 'authorization', status: 'ok', reason: null }, { stage: 'model', status: 'ok', reason: null }, { stage: 'request', status: 'unknown', reason: null }],
+      source: { host_id: url.searchParams.get('host_id') ?? 'host-server', host_name: 'Lab host', host_kind: 'remote', runtime_key: 'opencode', runtime_name: 'OpenCode', runtime_version: '1.0.0', service_name: 'Acme AI', service_owned: false, model: 'acme-small' }, cost: 'service_key', native_models: [] }
     // A committed preferences save whose read back fails: the page must say saved, and retry only the read.
     else if (path === '/actions/agent.assistant_settings.update') { state.settingsReadFails = true; data = { status: 'succeeded', data: { space_id: home, project_id: 'p-thesis' } } }
     else if (path === '/agents/default-assistant/settings' && state.settingsReadFails) return route.fulfill({ status: 503, json: { detail: 'Settings read is down' } })
@@ -122,7 +127,7 @@ async function capture(page, name) {
 }
 const L = {
   en: { overview: 'Overview', advanced: 'Advanced settings', versions: 'Version history', runtime: 'Runtime environment', model: 'Default model', edit: 'Edit', guideEdit: 'Edit work guide', nav: 'Agents', more: 'More', title: 'My agents', many: 'Available in 3 Rooms', none: 'No Room available', one: 'Room: Thesis · Weekly check-in', unbound: 'Thesis: plugin unbound from this Project', details: 'Details', stop: 'Stop', kept: 'history are kept', stopped: 'This agent is stopped', restore: 'Restore', readOnly: 'View only. Only its owner can edit or manage it.', manage: 'Management', manageable: 'I can manage', viewConfig: 'View config', host: 'Execution host', prefs: 'Assistant preferences', prefsSave: 'Save preferences', openChat: 'Open chat', profiles: 'Runtime Profiles', unlistedHost: 'Saved execution host (not in your available list)', hostPicker: 'Execution host', prefsUnread: 'Preferences saved, but they could not be read back', retry: 'Retry', wiki: 'Wiki' },
-  'zh-CN': { overview: '概览', advanced: '高级配置', versions: '版本历史', runtime: '运行环境', model: '默认模型', edit: '编辑', guideEdit: '编辑工作指南', nav: '智能体', more: '更多', title: '我的智能体', many: '可在 3 个房间使用', none: '暂无可用房间', one: '房间：Thesis · Weekly check-in', unbound: 'Thesis：插件已从此项目解绑', details: '详情', stop: '停用', kept: '历史都会保留', stopped: '此智能体已停用', restore: '恢复', readOnly: '仅可查看。只有它的所有者可以编辑和管理。', manage: '管理权限', manageable: '我可管理', viewConfig: '查看配置', host: '运行主机', prefs: '助手偏好', prefsSave: '保存偏好', openChat: '打开对话', profiles: 'Runtime Profiles', unlistedHost: '已保存的运行主机（不在你的可用列表中）', hostPicker: 'Execution host', prefsUnread: '偏好已保存，但无法读回', retry: '重试', wiki: '知识库' },
+  'zh-CN': { overview: '概览', advanced: '高级配置', versions: '版本历史', runtime: '运行环境', model: '默认模型', edit: '编辑', guideEdit: '编辑工作指南', nav: '智能体', more: '更多', title: '我的智能体', many: '可在 3 个房间使用', none: '暂无可用房间', one: '房间：Thesis · Weekly check-in', unbound: 'Thesis：插件已从此项目解绑', details: '详情', stop: '停用', kept: '历史都会保留', stopped: '此智能体已停用', restore: '恢复', readOnly: '仅可查看。只有它的所有者可以编辑和管理。', manage: '管理权限', manageable: '我可管理', viewConfig: '查看配置', host: '运行主机', prefs: '助手偏好', prefsSave: '保存偏好', openChat: '打开对话', profiles: 'Runtime Profiles', unlistedHost: '已保存的运行主机（不在你的可用列表中）', hostPicker: '运行主机', prefsUnread: '偏好已保存，但无法读回', retry: '重试', wiki: '知识库' },
 }
 
 for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for (const width of [390, 1280]) {
@@ -146,10 +151,10 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await light()
       await page.getByTestId('my-agents-page').getByText('Lab team', { exact: true }).waitFor()
       assert.deepEqual(state.spaceHeaders, [], 'My Agents never sends a browsed Space')
-      // The Agents scene stays: its in-Space areas link through the preferred Space.
-      const skills = page.locator('a[href$="/skills"]:visible')
+      // The Agents scene stays: over all Spaces, an area each Space has its own of asks which.
+      const skills = page.locator('a[href$="%2Fskills"]:visible')
       assert.equal(await skills.count(), 1, 'Agents scene navigation is shown on My Agents')
-      assert.equal(await skills.getAttribute('href'), `/spaces/${home}/skills`)
+      assert.equal(await skills.getAttribute('href'), '/choose-space?to=%2Fskills')
       assert.equal(await page.locator('a[href$="/runs"]').count(), 0, 'Single executions have no navigation entry')
       await capture(page, `direct-${locale}-${theme}-${width}`)
 
@@ -158,9 +163,10 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       // The entry in its parent navigation.
       if (width < 768) {
         await page.getByRole('button', { name: t.more }).click()
-        await page.getByRole('dialog').getByRole('link', { name: t.nav, exact: true }).click()
+        await page.getByRole('dialog').getByRole('link', { name: t.title, exact: true }).click()
       } else {
-        await page.getByRole('navigation').getByRole('link', { name: t.nav, exact: true }).click()
+        await page.getByRole('navigation').getByRole('button', { name: t.nav, exact: true }).click()
+        await page.getByRole('menu').getByRole('menuitem', { name: t.title, exact: true }).click()
       }
       await page.waitForURL(/\/my-agents$/)
       const list = page.getByTestId('my-agents-page')
@@ -179,9 +185,9 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       // A filter is the server's: the next read carries it.
       await list.getByRole('button', { name: t.manage }).click()
       await page.getByRole('option', { name: t.manageable }).click()
-      await page.waitForFunction(() => true)
-      await list.getByTestId('my-agent-card').first().waitFor()
+      for (let tries = 0; tries < 50 && !state.queries.some(query => query.includes('manage=manageable')); tries++) await page.waitForTimeout(100)
       assert.ok(state.queries.some(query => query.includes('manage=manageable')), JSON.stringify(state.queries))
+      await list.getByTestId('my-agent-card').first().waitFor()
 
       // A managed Agent's detail in its own Space: stop through the confirmation.
       await card('Writing coach').getByRole('link', { name: t.details }).click()
@@ -387,7 +393,7 @@ for (const width of [390, 1280]) {
       assert.equal(await list.locator('[aria-disabled="true"]', { hasText: 'New agent' }).count(), 1)
       // Scene and global navigation: no unscoped in-Space href anywhere on the page.
       const hrefs = await page.locator('a[href]').evaluateAll(links => links.map(link => link.getAttribute('href')))
-      const userScoped = ['/home', '/agent-work', '/my-agents', '/settings', '/instance-settings', '/time', '/cards', '/evolution', '/login']
+      const userScoped = ['/home', '/agent-work', '/information', '/my-agents', '/settings', '/instance-settings', '/time', '/cards', '/evolution', '/login']
       const dead = hrefs.filter(href => href.startsWith('/') && !href.startsWith('/spaces/') && !userScoped.some(p => href === p || href.startsWith(`${p}/`) || href.startsWith(`${p}?`)))
       assert.deepEqual(dead, [], 'No link into a Space that does not exist')
       const inert = page.locator('[aria-disabled="true"]:visible', { hasText: width < 768 ? 'Skills' : 'Skills' })

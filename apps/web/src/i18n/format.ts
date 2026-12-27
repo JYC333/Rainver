@@ -16,6 +16,48 @@ function currentLocale(): string {
   return i18n.resolvedLanguage ?? i18n.language ?? 'en'
 }
 
+/** Enough for every style in use; bounded because an option can be a stored time zone. */
+const MAX_FORMATTERS = 64
+
+/**
+ * Building an `Intl` formatter costs far more than using one, and a transcript
+ * writes hundreds of times at once: each is built once per locale and options.
+ */
+function formatters<Options extends object, Formatter>(Build: new (locale: string, options: Options) => Formatter) {
+  const held = new Map<string, Formatter>()
+  return (options: NoInfer<Options>): Formatter => {
+    const locale = currentLocale()
+    const key = `${locale} ${JSON.stringify(options)}`
+    let formatter = held.get(key)
+    if (!formatter) {
+      formatter = new Build(locale, options)
+      if (held.size >= MAX_FORMATTERS) held.delete(held.keys().next().value!)
+      held.set(key, formatter)
+    }
+    return formatter
+  }
+}
+const dateFormatter = formatters(Intl.DateTimeFormat)
+const numberFormatter = formatters(Intl.NumberFormat)
+const relativeFormatter = formatters(Intl.RelativeTimeFormat)
+
+/**
+ * A moment on the reader's own clock, unless the options name a zone. A built
+ * formatter keeps the zone it was built in while the reader's can change under
+ * an open page, so the clock is read from the date each time and written as it
+ * stands. Only text that names the zone needs a formatter of this moment.
+ */
+function writeDate(date: Date, options: Intl.DateTimeFormatOptions): string {
+  if (options.timeZone) return dateFormatter(options).format(date)
+  if (options.timeZoneName || options.timeStyle === 'long' || options.timeStyle === 'full') {
+    return new Intl.DateTimeFormat(currentLocale(), options).format(date)
+  }
+  const clock = new Date(0)
+  clock.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate())
+  clock.setUTCHours(date.getHours(), date.getMinutes(), date.getSeconds(), date.getMilliseconds())
+  return dateFormatter({ ...options, timeZone: 'UTC' }).format(clock)
+}
+
 function toDate(value: DateInput): Date | null {
   if (value === null || value === undefined || value === '') return null
   const date = value instanceof Date ? value : new Date(value)
@@ -26,31 +68,31 @@ function toDate(value: DateInput): Date | null {
 export function formatDateTime(value: DateInput, options: { timeZone?: string; fallback?: string; timeStyle?: 'short' | 'medium' } = {}): string {
   const date = toDate(value)
   if (!date) return options.fallback ?? '—'
-  return new Intl.DateTimeFormat(currentLocale(), {
+  return writeDate(date, {
     dateStyle: 'medium',
     timeStyle: options.timeStyle ?? 'short',
     ...(options.timeZone ? { timeZone: options.timeZone } : {}),
-  }).format(date)
+  })
 }
 
 /** A calendar date, e.g. "Oct 14, 2026". */
 export function formatDate(value: DateInput, options: { timeZone?: string; fallback?: string } = {}): string {
   const date = toDate(value)
   if (!date) return options.fallback ?? '—'
-  return new Intl.DateTimeFormat(currentLocale(), {
+  return writeDate(date, {
     dateStyle: 'medium',
     ...(options.timeZone ? { timeZone: options.timeZone } : {}),
-  }).format(date)
+  })
 }
 
 /** A time of day, e.g. "3:05 PM" / "15:05". */
 export function formatTime(value: DateInput, options: { timeZone?: string; fallback?: string } = {}): string {
   const date = toDate(value)
   if (!date) return options.fallback ?? '—'
-  return new Intl.DateTimeFormat(currentLocale(), {
+  return writeDate(date, {
     timeStyle: 'short',
     ...(options.timeZone ? { timeZone: options.timeZone } : {}),
-  }).format(date)
+  })
 }
 
 /** Keep the clock time and add calendar context for older transcript messages. */
@@ -63,7 +105,7 @@ export function formatConversationTimestamp(value: DateInput, now = new Date()):
   if (daysAgo < 0 || daysAgo >= 365) return formatDateTime(date)
   const time = formatTime(date)
   if (daysAgo === 0) return time
-  const relative = new Intl.RelativeTimeFormat(currentLocale(), { numeric: daysAgo === 1 ? 'auto' : 'always' })
+  const relative = relativeFormatter({ numeric: daysAgo === 1 ? 'auto' : 'always' })
   const dayLabel = daysAgo < 7 ? relative.format(-daysAgo, 'day')
     : daysAgo < 30 ? relative.format(-Math.floor(daysAgo / 7), 'week')
     : relative.format(-Math.floor(daysAgo / 30), 'month')
@@ -74,7 +116,7 @@ export function formatConversationTimestamp(value: DateInput, now = new Date()):
 export function formatDateParts(value: DateInput, options: Intl.DateTimeFormatOptions, fallback = '—'): string {
   const date = toDate(value)
   if (!date) return fallback
-  return new Intl.DateTimeFormat(currentLocale(), options).format(date)
+  return writeDate(date, options)
 }
 
 /**
@@ -88,12 +130,12 @@ export function formatCalendarDay(
 ): string {
   const date = toDate(`${day}T00:00:00Z`)
   if (!date) return day
-  return new Intl.DateTimeFormat(currentLocale(), { ...options, timeZone: 'UTC' }).format(date)
+  return writeDate(date, { ...options, timeZone: 'UTC' })
 }
 
 /** A number with the locale's grouping, e.g. "12,345". */
 export function formatNumber(value: number, options: Intl.NumberFormatOptions = {}): string {
-  return new Intl.NumberFormat(currentLocale(), options).format(value)
+  return numberFormatter(options).format(value)
 }
 
 const RELATIVE_UNITS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
@@ -113,19 +155,19 @@ export function formatRelativeTime(value: DateInput, now: Date = new Date(), fal
   const seconds = (date.getTime() - now.getTime()) / 1000
   const magnitude = Math.abs(seconds)
   const direction = Math.sign(seconds)
-  const formatter = new Intl.RelativeTimeFormat(currentLocale(), { numeric: 'auto' })
+  const relative = relativeFormatter({ numeric: 'auto' })
   let largerUnit: (typeof RELATIVE_UNITS)[number] | undefined
   for (const [unit, size] of RELATIVE_UNITS) {
     if (magnitude >= size || unit === 'second') {
       const rounded = Math.round(magnitude / size)
       if (largerUnit && rounded * size >= largerUnit[1]) {
-        return formatter.format(direction, largerUnit[0])
+        return relative.format(direction, largerUnit[0])
       }
-      return formatter.format(direction * rounded, unit)
+      return relative.format(direction * rounded, unit)
     }
     largerUnit = [unit, size]
   }
-  return formatter.format(0, 'second')
+  return relative.format(0, 'second')
 }
 
 /** A byte size in the locale's number format, e.g. "1.5 MB". */
@@ -141,7 +183,7 @@ export function formatBytes(bytes: number): string {
     value /= 1024
     unit += 1
   }
-  return new Intl.NumberFormat(currentLocale(), {
+  return numberFormatter({
     style: 'unit',
     unit: units[unit],
     unitDisplay: unit === 0 ? 'narrow' : 'short',

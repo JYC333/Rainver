@@ -14,20 +14,23 @@ interface ConversationDisclosure {
   work: boolean;
   tools: Record<string, boolean>;
 }
+/** Whether finished work starts open here; the transcript folds it, a place opened to read it does not. */
+export const ConversationWorkOpen = createContext(false);
 const DisclosureContext = createContext<Map<string, ConversationDisclosure> | null>(null);
 
 /** Keep user choices when a streamed turn is replaced by its saved message. */
 export function useConversationDisclosure(id: string) {
   const store = useContext(DisclosureContext);
-  const [held, setHeld] = useState(() => ({ id, value: store?.get(id) ?? emptyDisclosure() }));
-  const state = held.id === id ? held.value : store?.get(id) ?? emptyDisclosure();
+  const work = useContext(ConversationWorkOpen);
+  const [held, setHeld] = useState(() => ({ id, value: store?.get(id) ?? emptyDisclosure(work) }));
+  const state = held.id === id ? held.value : store?.get(id) ?? emptyDisclosure(work);
   if (held.id !== id) setHeld({ id, value: state });
   const setState = useCallback((update: SetStateAction<ConversationDisclosure>) => {
     setHeld(current => {
-      const value = current.id === id ? current.value : store?.get(id) ?? emptyDisclosure();
+      const value = current.id === id ? current.value : store?.get(id) ?? emptyDisclosure(work);
       return { id, value: typeof update === "function" ? update(value) : update };
     });
-  }, [id, store]);
+  }, [id, store, work]);
   useEffect(() => {
     if (!store) return;
     store.set(id, state);
@@ -36,8 +39,8 @@ export function useConversationDisclosure(id: string) {
   return [state, setState] as const;
 }
 
-function emptyDisclosure(): ConversationDisclosure {
-  return { work: false, tools: {} };
+function emptyDisclosure(work: boolean): ConversationDisclosure {
+  return { work, tools: {} };
 }
 
 export const Conversation = ({ className, contextRef, onClickCapture, ...props }: ConversationProps) => {

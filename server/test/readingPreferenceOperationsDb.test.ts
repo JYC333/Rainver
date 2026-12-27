@@ -5,7 +5,7 @@ import { resetTables } from './support/resetTables.js';
 import { seedSpaceOwnerProject, seedSpaceMember } from './support/domainSeeds.js';
 import { waitForBlockedBy } from './support/lockWait.js';
 import { buildModuleServer } from './support/moduleServer.js';
-import { informationDigestModule } from '../src/modules/informationDigest/index.js';
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
 import { ReadingPreferences } from '../src/modules/informationDigest/readingPreferences.js';

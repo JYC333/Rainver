@@ -1,6 +1,7 @@
 import type {OperationInput,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import {applyContentCreationContext,resolveContentCreationContext} from '../access/creationContext.js';
 import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import {projectFolderReadAccessSql} from '../projectFolders/access.js';
 import {PgConversationExecutionContextRepository} from '../sessions/executionContextRepository.js';
@@ -39,7 +40,7 @@ export function activityCreateRegistration(defs:ReadonlyMap<string,RegisteredSys
    if(i.source_session_id&&!await new PgConversationExecutionContextRepository(db as never).getVisibleSession(person,i.source_session_id,{excludeWechatPersonal:true}))throw hidden();
    if(i.project_folder_id&&!(await db.query(`SELECT 1 FROM project_folders f WHERE f.space_id=$1 AND f.id=$2 AND ${projectFolderReadAccessSql({spaceExpr:'f.space_id',projectFolderExpr:'f.id',userExpr:'$3'})}`,[a.space_id,i.project_folder_id,person.userId])).rows.length)throw hidden();
   },
-  async authorizeResult(db,raw,a){const out=raw as {space_id:string;id:string};if(out.space_id!==a.space_id||await contentDecisionFromDb(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'activity',out.id,{includeOversight:false})!=='full')throw hidden();},
+  async authorizeResult(db,raw,a){const out=raw as {space_id:string;id:string};if(out.space_id!==a.space_id||await contentRowDecision(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'activity',out.id,{includeOversight:false})!=='full')throw hidden();},
   async execute(db,raw,a){const i=raw as Input,creation=await resolveContentCreationContext(db,{userId:a.on_behalf_of_user_id!,requestSpaceId:a.space_id,projectId:i.project_id});return new PgActivityRepository(db).create({spaceId:a.space_id,userId:a.on_behalf_of_user_id!},applyContentCreationContext(i,creation));},
   classifyError:error=>error instanceof HttpError?markedRefusal(error,'activity'):undefined,
  };

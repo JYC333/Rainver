@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { buildListItems } from "../src/modules/sources/customSources/customSourceHtmlExtract.js";
+import { ReaderPdfOriginals } from "../src/modules/reader/originals.js";
+import { pdf, sha256 } from "./support/fileWorld.js";
+import { openedBytes } from "./support/openedPdf.js";
 import { resetTables } from "./support/resetTables.js";
 import type { CustomSourceHandlerOutput, CustomSourcePolicyEnvelope } from "@rainver/protocol";
 import { loadConfig, type ServerConfig } from "../src/config.js";
@@ -24,7 +27,7 @@ const SPACE_A = "space-a";
 
 let config: ServerConfig | undefined;
 let service: CustomSourceMaterializationService | undefined;
-let artifactStorageRoot: string | undefined;
+let home: string | undefined;
 let sandboxFilesRoot: string | undefined;
 
 const POLICY_ENVELOPE = customSourcePolicyEnvelope({ allowed_network_origins: ["https://example.com"], limits: { timeout_ms: 30000, max_items: 5, max_evidence_items: 10 } });
@@ -35,13 +38,13 @@ const db = useTestDatabase(import.meta.filename, { max: 10 });
 
 beforeAll(async () => {
   if (!db.available) return;
-  artifactStorageRoot = await mkdtemp(join(tmpdir(), "custom-source-materializer-artifacts-"));
-  config = { ...loadConfig({}), artifactStorageRoot };
+  home = await mkdtemp(join(tmpdir(), "custom-source-materializer-"));
+  config = loadConfig({ RAINVER_HOME: home });
   service = new CustomSourceMaterializationService(db.pool, config, instanceSettings());
 });
 
 afterAll(async () => {
-  if (artifactStorageRoot) await rm(artifactStorageRoot, { recursive: true, force: true });
+  if (home) await rm(home, { recursive: true, force: true });
 });
 
 beforeEach(async () => {
@@ -269,6 +272,32 @@ describe("CustomSourceMaterializationService (real Postgres)", () => {
       [connId],
     );
     expect(conn.rows[0]!.last_handler_run_id).toBe(runId);
+  });
+
+  it("stores a collected PDF so that the Reader opens it and its bytes verify, and collecting it again keeps the version", async () => {
+    if (!db.available || !service) return;
+    const { connId, runId, versionId } = await seedRun(), bytes = pdf("a collected paper");
+    await writeFile(join(sandboxFilesRoot!, "paper.pdf"), bytes);
+    const collect = async (run: string) => {
+      const output = validOutput();
+      output.items[0]!.snapshots = [{ snapshot_type: "raw_pdf", file_path: "paper.pdf", mime_type: "application/pdf" }] as never;
+      const result = await service!.materialize({
+        run: { runId: run, spaceId: SPACE_A, sourceConnectionId: connId, handlerVersionId: randomUUID() },
+        policyEnvelope: { ...POLICY_ENVELOPE, retention_policy: "full_snapshot" }, sandboxFilesRoot: sandboxFilesRoot!, rawOutputJson: output,
+      });
+      expect(result.status).toBe("succeeded");
+    };
+    await collect(runId);
+    const { rows: [item] } = await db.pool.query("SELECT id FROM source_items WHERE space_id = $1", [SPACE_A]);
+    await db.pool.query(
+      `INSERT INTO space_memberships (id, space_id, user_id, role, status, created_at, updated_at)
+       VALUES (gen_random_uuid()::text, $1, 'user-1', 'owner', 'active', now(), now())`, [SPACE_A]);
+    const originals = new ReaderPdfOriginals(db.pool, config!), me = { spaceId: SPACE_A, userId: "user-1" };
+    const { original } = await originals.describe(me, item.id, null);
+    expect(await openedBytes(config!, db.pool, await originals.open(me, item.id, original!.snapshot_id))).toEqual(bytes);
+    await collect(await seedAnotherRun(connId, versionId));
+    const { rows } = await db.pool.query("SELECT v.ordinal, v.charged_user_id, b.sha256, b.verified_at IS NOT NULL AS verified FROM file_versions v JOIN file_blobs b ON b.id = v.blob_id");
+    expect(rows).toEqual([{ ordinal: 1, charged_user_id: "user-1", sha256: sha256(bytes), verified: true }]);
   });
 
   it("stores excerpt-only output as excerpt_saved so full-text extraction remains available", async () => {

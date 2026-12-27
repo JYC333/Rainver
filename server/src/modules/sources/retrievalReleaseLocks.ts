@@ -86,9 +86,14 @@ export async function sourceRetrievalReleaseProjects(db:Queryable,spaceId:string
  * `additionalPeople` pins every responsible/granting person before domain roots;
  * it grants no read authority to any of them. `writtenProjects` upgrades only
  * discovered destinations in this initial Project phase, before other locks.
+ * `elsewhere` are Projects of other Spaces that the same write needs: they join
+ * the Project and person phases of the batch, in its order of Spaces. The person
+ * is pinned there without having to belong to that Space any more; what they may
+ * do in it stays the question of its own gate.
  */
-export async function lockSourceRetrievalRelease(db:Queryable,spaceId:string,userId:string,refs:readonly Ref[],additionalProjects:readonly string[]=[],beforeContent?:()=>Promise<void>,additionalFolders:readonly string[]=[],additionalPeople:readonly string[]=[],exclusiveRefs:readonly Ref[]=[],writtenProjects:readonly string[]=[]):Promise<void>{
- await lockSourceRetrievalReleaseBatch(db,[{spaceId,userId,refs,additionalProjects,beforeContent,additionalFolders,additionalPeople,exclusiveRefs,writtenProjects}]);
+export async function lockSourceRetrievalRelease(db:Queryable,spaceId:string,userId:string,refs:readonly Ref[],additionalProjects:readonly string[]=[],beforeContent?:()=>Promise<void>,additionalFolders:readonly string[]=[],additionalPeople:readonly string[]=[],exclusiveRefs:readonly Ref[]=[],writtenProjects:readonly string[]=[],elsewhere:readonly {spaceId:string;projects:readonly string[]}[]=[]):Promise<void>{
+ await lockSourceRetrievalReleaseBatch(db,[{spaceId,userId,refs,additionalProjects,beforeContent,additionalFolders,additionalPeople,exclusiveRefs,writtenProjects},
+  ...elsewhere.map(other=>({spaceId:other.spaceId,userId,refs:[],additionalProjects:other.projects,allowInactiveViewer:true as const}))]);
 }
 
 export interface SourceReleaseScope {
@@ -173,5 +178,5 @@ export async function lockSourceRetrievalReleaseBatch(db:Queryable,scopes:readon
   await db.query(`SELECT w.id FROM source_channel_subscription_windows w JOIN source_channels c ON c.id=w.source_channel_id AND c.space_id=w.space_id WHERE w.space_id=$1 AND c.source_connection_id=ANY($2::varchar[]) AND w.user_id=ANY($3::varchar[]) ORDER BY w.id FOR SHARE OF w`,[spaceId,connections,[...new Set([userId,...additionalPeople])].sort()]);
  }
  }
- for(const {before,discover} of plans)if(JSON.stringify(before)!==JSON.stringify(await discover()))throw new HttpError(409,'Source retrieval lineage changed; read again');
+ for(const {before,discover} of plans)if(JSON.stringify(before)!==JSON.stringify(await discover()))throw new HttpError(409,'Source retrieval lineage changed; read again',{detail:'Source retrieval lineage changed; read again',code:'operation_conflict'});
 }

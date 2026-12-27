@@ -22,6 +22,8 @@ import { SourceChannelService } from "../channels/sourceChannelService.js";
 import {
   HANDLER_RUN_COLUMNS,
   HANDLER_VERSION_COLUMNS,
+  handlerPolicyEnvelope,
+  requireHandlerVersion,
   PgCustomSourceHandlerRepository,
   handlerRunOut,
   handlerVersionOut,
@@ -190,7 +192,7 @@ export class CustomSourceCreateFlowService {
   /** The pre-effect checks of a handler test: a managed Custom Source and a testable version. */
   async admitTest(identity: SpaceUserIdentity, connectionId: string, body: Record<string, unknown>) {
     await this.requireCustomSourceConnection(identity, connectionId);
-    const version = await this.requireHandlerVersion(identity, connectionId, requiredString(body.handler_version_id, "handler_version_id"));
+    const version = await requireHandlerVersion(this.pool, identity.spaceId, connectionId, requiredString(body.handler_version_id, "handler_version_id"));
     if (version.status !== "draft" && version.status !== "test_failed") {
       throw new SourceObjectRefusal(409, `Handler version must be draft or test_failed to test (was ${version.status})`);
     }
@@ -199,13 +201,13 @@ export class CustomSourceCreateFlowService {
   async testHandler(identity: SpaceUserIdentity, connectionId: string, body: Record<string, unknown>) {
     const connection = await this.requireCustomSourceConnection(identity, connectionId);
     const versionId = requiredString(body.handler_version_id, "handler_version_id");
-    const version = await this.requireHandlerVersion(identity, connectionId, versionId);
+    const version = await requireHandlerVersion(this.pool, identity.spaceId, connectionId, versionId);
     if (version.status !== "draft" && version.status !== "test_failed") {
       throw new SourceObjectRefusal(409, `Handler version must be draft or test_failed to test (was ${version.status})`);
     }
 
     const settings = await new PgCustomSourceHandlerRepository(this.pool, this.config).getEffectiveSettings(identity);
-    const policyEnvelope = envelopeOf(version);
+    const policyEnvelope = handlerPolicyEnvelope(version);
     const blockReason = evaluateCustomSourceExecutionBlockReason(settings.runner, policyEnvelope);
     const credential = blockReason ? null : await new CustomSourceCredentialService(this.pool, this.config).resolveCredentialHeader(
       identity.spaceId,
@@ -339,7 +341,7 @@ export class CustomSourceCreateFlowService {
   async activateHandler(identity: SpaceUserIdentity, connectionId: string, body: Record<string, unknown>) {
     await this.requireCustomSourceConnection(identity, connectionId);
     const versionId = requiredString(body.handler_version_id, "handler_version_id");
-    const version = await this.requireHandlerVersion(identity, connectionId, versionId);
+    const version = await requireHandlerVersion(this.pool, identity.spaceId, connectionId, versionId);
     assertDeclarativeHandlerVersion(version);
 
     if (version.status !== "draft") {
@@ -366,9 +368,9 @@ export class CustomSourceCreateFlowService {
           [identity.spaceId, activeVersionId],
         )
       : null;
-    const activeEnvelope = activeVersionRow?.rows[0] ? envelopeOf(activeVersionRow.rows[0]) : null;
+    const activeEnvelope = activeVersionRow?.rows[0] ? handlerPolicyEnvelope(activeVersionRow.rows[0]) : null;
 
-    const evaluation = evaluateCustomSourceActivation(envelopeOf(version), {
+    const evaluation = evaluateCustomSourceActivation(handlerPolicyEnvelope(version), {
       activeEnvelope,
       spaceAllowedDomains: settings.space.allowed_domains,
       credentialedSourcesAllowed: settings.space.credentialed_sources_allowed,
@@ -377,7 +379,7 @@ export class CustomSourceCreateFlowService {
     });
 
     if (!evaluation.withinEnvelope) {
-      const proposalType = customSourceProposalTypeForEnvelope(envelopeOf(version), {
+      const proposalType = customSourceProposalTypeForEnvelope(handlerPolicyEnvelope(version), {
         credentialedSourcesAllowed: settings.space.credentialed_sources_allowed,
       });
       // Resolved now, applied on acceptance: a malformed schedule is refused
@@ -402,7 +404,7 @@ export class CustomSourceCreateFlowService {
         handlerVersionId: versionId,
         currentHandlerVersionId: activeVersionId,
         currentEnvelope: activeEnvelope,
-        proposedEnvelope: envelopeOf(version),
+        proposedEnvelope: handlerPolicyEnvelope(version),
         deltas: evaluation.deltas,
         requestedByUserId: identity.userId,
         ...(schedule.scheduleRule ? { scheduleRule: schedule.scheduleRule } : {}),
@@ -413,7 +415,7 @@ export class CustomSourceCreateFlowService {
         handlerVersionId: versionId,
         activeHandlerVersionId: activeVersionId,
         deltas: evaluation.deltas,
-        proposedEnvelope: envelopeOf(version),
+        proposedEnvelope: handlerPolicyEnvelope(version),
       });
       const created = await withQueryableTransaction(this.pool, async (client) => {
         const proposal = await insertProposalRow(client, {
@@ -547,21 +549,6 @@ export class CustomSourceCreateFlowService {
     return row;
   }
 
-  private async requireHandlerVersion(
-    identity: SpaceUserIdentity,
-    connectionId: string,
-    versionId: string,
-  ): Promise<HandlerVersionRow> {
-    const result = await this.pool.query<HandlerVersionRow>(
-      `SELECT ${HANDLER_VERSION_COLUMNS} FROM source_handler_versions
-        WHERE space_id = $1 AND source_connection_id = $2 AND id = $3`,
-      [identity.spaceId, connectionId, versionId],
-    );
-    const row = result.rows[0];
-    if (!row) throw new HttpError(404, "Handler version not found");
-    return row;
-  }
-
   private async insertHandlerVersionRow(
     db: Queryable,
     input: {
@@ -683,10 +670,6 @@ function buildHandlerInput(input: {
   };
 }
 
-function envelopeOf(version: HandlerVersionRow): CustomSourcePolicyEnvelope {
-  return version.policy_envelope_json as CustomSourcePolicyEnvelope;
-}
-
 /**
  * Supersedes `previousActiveVersionId` (if any), activates `versionId`, and
  * flips the connection's active pointer/status/schedule — the same DB writes
@@ -790,7 +773,7 @@ export async function activateCustomSourceHandlerVersion(
         `UPDATE source_channels SET status='active', fetch_frequency=$3, schedule_rule_json=$4::jsonb, updated_at=$5 WHERE id=$1 AND space_id=$2`,
         [channel.id, identity.spaceId, channel.fetch_frequency, JSON.stringify(schedule.scheduleRule), now],
       );
-      await syncChannelCollectionSchedule(client, channel.id, { nextRunAt: schedule.nextRunAt, resume: true });
+      await syncChannelCollectionSchedule(client, channel.id, { nextRunAt: schedule.nextRunAt });
     }
   });
   return now;

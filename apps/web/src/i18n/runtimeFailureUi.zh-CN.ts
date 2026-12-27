@@ -7,6 +7,7 @@ export const runtimeFailureUiZhCN = {
     target_missing: '执行本次请求的安装版本已不在上报列表中。请检查下方已安装版本；系统未替你选择其他版本。',
     cause: {
       auth: '运行时需要重新认证', quota: '订阅用量已达到上限',
+      account_verification: '厂商要求先验证这个账号',
       auth_provider: '模型服务商拒绝了认证',
       rate_limit: '运行时暂时受到请求限流', transient: '运行时报告了临时服务故障',
       configuration: '运行时无法接受当前配置', unknown: '运行时未能完成本次请求',
@@ -15,6 +16,7 @@ export const runtimeFailureUiZhCN = {
     },
     advice: {
       auth: '前往执行机，为本次使用的运行时安装重新登录，再回到这里重试本次请求。登录由执行机所有者或实例管理员管理。',
+      account_verification: '登录本身没有问题，重新登录也没用。请账号所有者在对话的“用量与账号”里点“去 Google 验证”，用这个账号完成验证，再点“刷新账号”，然后重试。',
       auth_provider: '请先到模型服务商设置中检查本次请求使用的凭据，再重试。',
       quota: '请等待额度恢复。若页面提供恢复选项，可开启或暂停自动继续。',
       rate_limit: '稍后再重试，立即重复请求可能仍会遇到相同限制。',
@@ -30,6 +32,9 @@ export const runtimeFailureUiZhCN = {
       unavailable: '当前账号无法访问这台执行机，请联系其所有者或实例管理员。',
       offline: '{{host}} 尚未在线，请先恢复连接再重试。',
       copy_missing: '当前已不再上报这份运行时安装，请检查执行机上的已安装版本。',
+      account_disabled: '{{host}} 上报该 CLI 账号已停用。请启用它，或为 Agent 另选账号。',
+      account_mismatch: '{{host}} 上报该 CLI 账号当前登录的是另一个厂商账号。请用原账号重新登录。',
+      account_unconfirmed: '{{host}} 无法确认该 CLI 账号当前登录的是哪个厂商账号。请重新登录该账号。',
       reported_signed_in: '{{host}} 上报这份安装已登录。',
       reported_signed_out: '{{host}} 上报这份安装尚未登录。',
       unconfirmed: '{{host}} 尚未确认这份安装的登录状态。',

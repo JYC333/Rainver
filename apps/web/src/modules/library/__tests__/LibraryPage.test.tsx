@@ -1,10 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ReactNode } from 'react'
+import { useContext, type ReactNode } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { toast } from 'sonner'
 import LibraryModule from '../LibraryModule'
-import { informationDigestsApi, projectsApi, sourcesApi } from '../../../api/client'
+import { allSpacesApi, informationDigestsApi, projectsApi, sourcesApi } from '../../../api/client'
 import { clearSessionResidue } from '../../../lib/sessionResidue'
 import type { InformationDigest, InterestProfileSnapshot, SourceChannel, SourceItem } from '../../../types/api'
 
@@ -15,16 +15,22 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
 }))
 
+const testSpace = await vi.hoisted(async () => (await import('react')).createContext<{ activeSpaceId: string | null; activeSpaceName: string | null; spaces: Array<{ id: string; name: string; type: string; role: string }>; spacesLoading: boolean }>({ activeSpaceId: 'space-1', activeSpaceName: 'Space One', spaces: [{ id: 'space-1', name: 'Space One', type: 'personal', role: 'owner' }], spacesLoading: false }))
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Space One' }),
+  useSpace: () => useContext(testSpace),
+  SpaceScope: ({ spaceId, children }: { spaceId: string; children: ReactNode }) => {
+    const outer = useContext(testSpace)
+    return <testSpace.Provider value={{ ...outer, activeSpaceId: spaceId }}>{children}</testSpace.Provider>
+  },
 }))
 
 vi.mock('../../../core/spaceNav', async () => {
   const { Link, useNavigate }=await import('react-router-dom')
-  return {useSpaceNavigate: useNavigate, SpaceLink: ({to,children,...props}:{to:string;children:ReactNode})=><Link to={to} {...props}>{children}</Link>}
+  return {useSpaceNavigate: useNavigate, SpaceLink: ({to,children,spaceId:_,...props}:{to:string;children:ReactNode;spaceId?:string})=><Link to={to} {...props}>{children}</Link>}
 })
 
 vi.mock('../../../api/client', () => ({
+  allSpacesApi: { list: vi.fn(), reading: vi.fn() },
   sourceGoalsApi: { list: vi.fn().mockResolvedValue({goals:[]}) },
   projectsApi: {
     list: vi.fn(),
@@ -52,6 +58,7 @@ vi.mock('../../../api/client', () => ({
     items: vi.fn(),
     briefings: vi.fn(),
     itemAction: vi.fn(),
+    removeItem: vi.fn(),
     jobs: vi.fn(),
     runJob: vi.fn(),
   },
@@ -133,7 +140,6 @@ function sourceItem(overrides: Partial<SourceItem> = {}): SourceItem {
     last_seen_at: '2026-07-07T00:00:00.000Z',
     content_hash: null,
     excerpt: 'A new paper summary.',
-    library_status: 'new',
     read_status: 'unread',
     content_state: 'excerpt_saved',
     retention_policy: 'summary_only',
@@ -150,6 +156,13 @@ function sourceItem(overrides: Partial<SourceItem> = {}): SourceItem {
     ...overrides,
   }
 }
+
+/** Asks for an item to be deleted and confirms it. */
+async function deleteItem(title: string) {
+  fireEvent.click(await screen.findByRole('button', { name: `Delete ${title}` }))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
+}
+const ADDED = { kind: 'page' as const, project_name: null }
 
 function renderLibrary(path = '/library/items') {
   return render(
@@ -378,7 +391,7 @@ describe('LibraryPage', () => {
       const history = screen.getByText('Source briefings').closest('details')!
       fireEvent.click(history.querySelector('summary')!)
       fireEvent.click(within(history).getByRole('button', { name: 'Next page' }))
-      await waitFor(() => expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 10 }))
+      await waitFor(() => expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 10 }, { spaceId: 'space-1' }))
       expect(informationDigestsApi.personal).toHaveBeenCalledTimes(1)
       expect(screen.getByText('Old day body')).toBeInTheDocument()
     })
@@ -394,12 +407,12 @@ describe('LibraryPage', () => {
       expect(sourcesApi.briefings).toHaveBeenCalledTimes(2)
       fireEvent.click(within(history).getByRole('button', { name: 'Try again' }))
       await waitFor(() => expect(within(history).queryByRole('alert')).not.toBeInTheDocument())
-      expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 10 })
+      expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 10 }, { spaceId: 'space-1' })
       vi.mocked(sourcesApi.briefings).mockRejectedValueOnce(new Error('Briefings unavailable'))
       fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
       await within(history).findByRole('alert')
       fireEvent.click(within(history).getByRole('button', { name: 'Previous page' }))
-      await waitFor(() => expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 0 }))
+      await waitFor(() => expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 0 }, { spaceId: 'space-1' }))
       expect(informationDigestsApi.personal).toHaveBeenCalledTimes(2)
     })
 
@@ -550,7 +563,7 @@ describe('LibraryPage', () => {
     expect(await screen.findByText('Gaussian Splatting Paper')).toBeInTheDocument()
     expect(screen.getByText('A new paper summary.')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Gaussian Splatting Paper' })).toHaveAttribute('href', '/library/items/item-1')
-    expect(sourcesApi.items).toHaveBeenCalledWith(expect.objectContaining({ limit: 30, offset: 0 }))
+    expect(sourcesApi.items).toHaveBeenCalledWith(expect.objectContaining({ limit: 30, offset: 0 }), { spaceId: 'space-1' })
     expect(sourcesApi.briefings).not.toHaveBeenCalled()
   })
 
@@ -569,7 +582,7 @@ describe('LibraryPage', () => {
     fireEvent.change(search, { target: { value: 'ru' } })
     expect(await screen.findByText('Rust Paper')).toBeInTheDocument()
 
-    expect(sourcesApi.items).toHaveBeenCalledWith(expect.objectContaining({ q: 'r' }))
+    expect(sourcesApi.items).toHaveBeenCalledWith(expect.objectContaining({ q: 'r' }), { spaceId: 'space-1' })
     await act(async () => { answerFirst(page([sourceItem({ id: 'item-r', title: 'Reinforcement Paper' })], 30)) })
     expect(screen.queryByText('Reinforcement Paper')).not.toBeInTheDocument()
     expect(screen.getByText('Rust Paper')).toBeInTheDocument()
@@ -585,7 +598,7 @@ describe('LibraryPage', () => {
         library_type: 'pdf',
         limit: 30,
         offset: 0,
-      }))
+      }), { spaceId: 'space-1' })
     })
     expect(sourcesApi.briefings).not.toHaveBeenCalled()
   })
@@ -599,7 +612,7 @@ describe('LibraryPage', () => {
         library_type: 'podcast',
         limit: 30,
         offset: 0,
-      }))
+      }), { spaceId: 'space-1' })
     })
   })
 
@@ -629,7 +642,7 @@ describe('LibraryPage', () => {
     expect(await screen.findByText('arXiv: 3dgs')).toBeInTheDocument()
     if (filtered) {
       expect(screen.getByRole('heading', { name: 'Source briefings for 2026-07-07' })).toBeVisible()
-      expect(sourcesApi.briefings).toHaveBeenCalledExactlyOnceWith({ limit: 10, offset: 0, date: '2026-07-07' })
+      expect(sourcesApi.briefings).toHaveBeenCalledExactlyOnceWith({ limit: 10, offset: 0, date: '2026-07-07' }, { spaceId: 'space-1' })
       expect(informationDigestsApi.personal).not.toHaveBeenCalled()
       expect(screen.getByRole('link', { name: 'Show all dates' })).toHaveAttribute('href', '/library/digests')
     }
@@ -644,7 +657,7 @@ describe('LibraryPage', () => {
   it('shows an empty source history without a personal backfill action', async () => {
     renderLibrary('/library/digests?briefing_date=2020-01-01')
     expect(await screen.findByText('No source briefings for this day')).toBeVisible()
-    expect(sourcesApi.briefings).toHaveBeenCalledExactlyOnceWith({ limit: 10, offset: 0, date: '2020-01-01' })
+    expect(sourcesApi.briefings).toHaveBeenCalledExactlyOnceWith({ limit: 10, offset: 0, date: '2020-01-01' }, { spaceId: 'space-1' })
     expect(informationDigestsApi.personal).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: /generate/i })).not.toBeInTheDocument()
   })
@@ -709,7 +722,7 @@ describe('LibraryPage', () => {
     await waitFor(() => expect(projectsApi.addCorpusItem).toHaveBeenCalledWith('project-1', {
       source_item_id: 'source-item-1', role: 'candidate', triage_status: 'new',
       metadata_json: { origin: 'information_digest', digest_item_id: 'digest-item-1' },
-    }))
+    }, undefined, { spaceId: 'space-1' }))
   })
 
   it('lets the owner accept a deterministic topic suggestion from the private profile', async () => {
@@ -732,6 +745,18 @@ describe('LibraryPage', () => {
     vi.mocked(sourcesApi.items).mockResolvedValue(page([sourceItem({content_state:'content_saved',retention_policy:'full_text',extracted_artifact_id:'artifact-1'})],30));renderLibrary('/library/items');expect((await screen.findAllByRole('link',{name:'Read'}))[0]).toHaveAttribute('href','/library/items/item-1');expect(screen.queryByRole('button',{name:/re-extract/i})).not.toBeInTheDocument();
   });
 
+  it('goes to the page before when the last item of the last page is deleted', async () => {
+    const items = Array.from({ length: 31 }, (_, index) => sourceItem({ id: `item-${index}`, title: `Paper ${index}`, deletion: ADDED }))
+    vi.mocked(sourcesApi.items).mockImplementation(async params => ({ items: items.slice(params!.offset, params!.offset! + 30), total: items.length, limit: 30, offset: params!.offset! }))
+    vi.mocked(sourcesApi.removeItem).mockImplementation(async (_space, id) => { items.splice(items.findIndex(item => item.id === id), 1); return {} as never })
+    renderLibrary('/library/items')
+    fireEvent.click(await screen.findByRole('button', { name: /next/i }))
+    await deleteItem('Paper 30')
+    expect(await screen.findByRole('link', { name: 'Paper 0' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Paper 30' })).not.toBeInTheDocument()
+    expect(sourcesApi.items).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }), { spaceId: 'space-1' })
+  })
+
   it('shows an empty state when no library items exist yet', async () => {
     vi.mocked(sourcesApi.items).mockResolvedValue({ items: [], total: 0, limit: 30, offset: 0 })
     renderLibrary('/library/items')
@@ -752,5 +777,88 @@ describe('LibraryPage', () => {
     renderLibrary('/library/digests')
     expect(await screen.findByText('No digests')).toBeInTheDocument()
     expect(sourcesApi.items).not.toHaveBeenCalled()
+  })
+})
+
+describe('Library over all Spaces', () => {
+  const spaces = [{ id: 'space-1', name: 'Research', type: 'personal', role: 'owner' }, { id: 'space-2', name: 'Research', type: 'team', role: 'member' }]
+  const ok = (id: string, total = 1) => ({ space_id: id, status: 'ok' as const, total })
+  const renderAll = (path: string) => render(
+    <testSpace.Provider value={{ activeSpaceId: null, activeSpaceName: null, spaces, spacesLoading: false }}>
+      <MemoryRouter initialEntries={[path]}><Routes><Route path="/library/*" element={<LibraryModule />} /></Routes></MemoryRouter>
+    </testSpace.Provider>,
+  )
+  const missing = (date: string) => ({
+    status: 'missing' as const, digest_date: date, timezone: 'Asia/Shanghai',
+    period_start_utc: '2026-08-05T16:00:00.000Z', period_end_utc: '2026-08-06T16:00:00.000Z', reason: 'not_generated' as const, backfill_available: true,
+  })
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(sourcesApi.channels).mockImplementation(async (_params, options) => [{ ...channel(), id: `channel-${options?.spaceId}`, source_connection_id: `connection-${options?.spaceId}`, space_id: options?.spaceId ?? '' }])
+    vi.mocked(sourcesApi.items).mockResolvedValue(page([sourceItem({ id: 'team-item', title: 'Team paper', space_id: 'space-2' })], 30))
+    vi.mocked(allSpacesApi.list).mockResolvedValue({ items: [sourceItem(), sourceItem({ id: 'team-item', title: 'Team paper', space_id: 'space-2' })], total: 61, limit: 30, offset: 0, has_more: true, spaces: [ok('space-1', 60), ok('space-2')] } as never)
+    vi.mocked(sourcesApi.briefings).mockResolvedValue(page([], 10))
+    vi.mocked(informationDigestsApi.profile).mockResolvedValue(interestProfile())
+    vi.mocked(informationDigestsApi.annotationEpisodes).mockResolvedValue({ episodes: [] })
+    vi.mocked(projectsApi.list).mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0 })
+  })
+
+  it('merges and pages one type of item, keeps its search in the address, and deletes a row in its own Space', async () => {
+    vi.mocked(allSpacesApi.list).mockResolvedValue({ items: [sourceItem(), sourceItem({ id: 'team-item', title: 'Team paper', space_id: 'space-2', deletion: ADDED })], total: 61, limit: 30, offset: 0, has_more: true, spaces: [ok('space-1', 60), ok('space-2')] } as never)
+    renderAll('/library/items/articles?q=paper')
+    const link = await screen.findByRole('link', { name: 'Team paper' })
+    expect(link).toHaveAttribute('href', '/library/items/team-item?from=library&returnTo=%2Flibrary%2Fitems%2Farticles%3Fq%3Dpaper&all=1')
+    expect(screen.getByTitle('Space: Research · Team Space')).toBeInTheDocument()
+    expect(allSpacesApi.list).toHaveBeenCalledWith('source_items', expect.objectContaining({ library_type: 'article', q: 'paper', limit: 30, offset: 0 }))
+    expect(screen.getAllByRole('button', { name: /^Delete / })).toHaveLength(1)
+    await deleteItem('Team paper')
+    await waitFor(() => expect(sourcesApi.removeItem).toHaveBeenCalledWith('space-2', 'team-item', expect.any(String)))
+    fireEvent.click(await screen.findByRole('button', { name: /next/i }))
+    await waitFor(() => expect(allSpacesApi.list).toHaveBeenLastCalledWith('source_items', expect.objectContaining({ offset: 30 })))
+    expect(sourcesApi.items).not.toHaveBeenCalled()
+  })
+
+  it('refreshes the search shown when a deletion ends, not the one it began under', async () => {
+    let finish!: () => void
+    vi.mocked(sourcesApi.removeItem).mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({} as never) }))
+    vi.mocked(allSpacesApi.list).mockImplementation(async (_list, query) => ({
+      items: [sourceItem({ title: `${(query as { q?: string }).q ?? 'any'} paper`, deletion: ADDED })], total: 1, limit: 30, offset: 0, has_more: false, spaces: [ok('space-1')],
+    }) as never)
+    renderAll('/library/items')
+    await deleteItem('any paper')
+    fireEvent.change(screen.getByPlaceholderText('Search title, excerpt, URI, domain'), { target: { value: 'new' } })
+    await screen.findByRole('link', { name: 'new paper' })
+    const before = vi.mocked(allSpacesApi.list).mock.calls.length
+    await act(async () => finish())
+    await waitFor(() => expect(vi.mocked(allSpacesApi.list).mock.calls.length).toBe(before + 1))
+    expect(allSpacesApi.list).toHaveBeenLastCalledWith('source_items', expect.objectContaining({ q: 'new' }))
+    expect(screen.getByRole('link', { name: 'new paper' })).toBeInTheDocument()
+  })
+
+  it('reads a chosen source in the Space it belongs to', async () => {
+    renderAll('/library/items')
+    await screen.findByRole('link', { name: 'Team paper' })
+    fireEvent.click(screen.getByRole('button', { name: /All sources/ }))
+    fireEvent.click(screen.getByRole('option', { name: /Research · Team Space$/ }))
+    await waitFor(() => expect(sourcesApi.items).toHaveBeenLastCalledWith(expect.objectContaining({ connection_id: 'connection-space-2' }), { spaceId: 'space-2' }))
+  })
+
+  it('shows each Space its own edition of one day, and does what is asked in that Space', async () => {
+    vi.mocked(informationDigestsApi.personal).mockImplementation(async (spaceId, date) => {
+      if (spaceId === 'space-2' && date === '2026-08-05') throw new Error('Team digest is unavailable')
+      return missing(date ?? (spaceId === 'space-1' ? '2026-08-06' : '2026-08-05'))
+    })
+    vi.mocked(informationDigestsApi.backfillPersonal).mockRejectedValue(new Error('not now'))
+    renderAll('/library/digests')
+    const team = await screen.findByRole('region', { name: 'Research · Team Space' })
+    fireEvent.click(await within(team).findByRole('button', { name: 'Backfill this day' }))
+    await waitFor(() => expect(informationDigestsApi.backfillPersonal).toHaveBeenCalledWith('space-2', '2026-08-05'))
+    expect(screen.getAllByRole('button', { name: 'Previous day' })).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Next day' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Previous day' }))
+    await waitFor(() => expect(informationDigestsApi.personal).toHaveBeenCalledWith('space-1', '2026-08-05'))
+    expect(await within(team).findByRole('alert')).toHaveTextContent('Team digest is unavailable')
+    expect(within(screen.getByRole('region', { name: 'Research · Personal Space' })).queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Next day' })).toBeEnabled()
   })
 })

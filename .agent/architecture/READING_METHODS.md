@@ -65,6 +65,11 @@ frozen version. This source change does not alter those existing sync semantics.
 
 ## Writes, comparison and privacy
 
+Reading admission and historical access share the Source item authority in
+`materialProcessing/itemAuthority.ts`. Checks for an existing closed Reading
+context use `prompts/reading/closedContextAccess.ts`; creating one still goes
+through the Runtime Context writer.
+
 Explicit initialization syncs this catalog key using existing builtin sync authority.
 GETs do not sync, queue or mutate read state. A draft clones the effective version,
 records the reason and a bounded text strategy as a new scoped version; saving it
@@ -132,8 +137,11 @@ authority proofs can only be written by the bounded endpoint, not generic case A
 `structure_only`; it is not semantic quality. Better/similar/worse/unknown with a
 reason is separate human input. Activation requires a current completed authorized
 comparison and a positive human judgment, then creates an existing promotion
-proposal. Creating it is not activation. Approval revalidates the comparison and
-uses the canonical applier/deployment writer. The workspace refreshes the resolver
+proposal. Creating it is not activation. The server composes Reading’s validator
+into both proposal creation and approval. Approval locks the Reading Run’s
+authority and revalidates the comparison in the applier’s transaction before the
+canonical deployment write. Draft and candidate version readers also receive
+Reading’s generation-authority check explicitly. The workspace refreshes the resolver
 following a human decision. Rollback uses prompt deployment history; a first scoped
 reading deployment can return to its exact evaluated inherited baseline. Queued
 Runs retain their admitted version while new Runs select the new effective one.

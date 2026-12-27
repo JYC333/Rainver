@@ -1,10 +1,13 @@
-import type {AgentWorkIdentity} from '@rainver/protocol';
+import {ATTENTION_SCOPE_CHANGED,type AgentWorkIdentity} from '@rainver/protocol';
 import {isOperationTransaction} from '../../db/operationTransaction.js';
 import {lockActivePerson} from '../access/activePerson.js';
+import {contentReadSql} from '../access/contentAccessSql.js';
 import {lockDemotionReleaseClosure} from '../contentAccess/demotionReleaseClosure.js';
+import {STOPPED_MERGE_STATUSES} from '../hosts/taskMergeStatuses.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
-import {canonical} from '../systemActions/operations/repository.js';
-import {AgentAttentionRepository,type ExtraSubject,type RunFact,type TaskFact,type WorkTarget} from './repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
+import { AgentAttentionRepository, type ExtraSubject, type RunFact, type TaskFact, type WorkTarget } from "./repository.js";
+import { subjectId } from "./subjectIdentity.js";
 
 export interface AdmittedAttention {
   readonly userId: string;
@@ -23,8 +26,70 @@ export interface AdmittedAttention {
  */
 const admittedInOperationTx = new WeakMap<Queryable, Map<string, AdmittedAttention>>();
 
-/** Discover the complete connected spectrum before taking any domain lock.
- * The canonical projector still decides visibility; discovery grants no reach. */
+/** Something joined or left the locked spectrum meanwhile. Nothing was written; asking again admits the new one. */
+const scopeChanged=()=>new HttpError(409,'Attention scope changed',{code:ATTENTION_SCOPE_CHANGED});
+
+type ScopeKind='project'|'proposal'|'message'|'authorization'|'task'|'merge';
+type LockScope={runs:string[]}&Record<ScopeKind,string[]>;
+
+/**
+ * The ids an admission locks, without loading any Run fact. Everything the
+ * canonical reader can later turn into a subject of these Runs is included, so
+ * the set may name a row that contributes nothing. It must never miss one:
+ * `admitAttention` refuses facts outside it.
+ */
+async function lockScope(db:Queryable,repository:AgentAttentionRepository,userId:string,target:WorkTarget):Promise<LockScope>{
+ const {space_id:spaceId,identity}=target;
+ const runs=(await repository.targetRunIds(userId,target)).sort();
+ const {rows}=runs.length?await db.query<{kind:ScopeKind;id:string}>(`WITH member AS MATERIALIZED (
+   SELECT id,session_id,run_group_id,contract_snapshot_json->>'workspace_merge_change_set_id' IS NOT NULL AS merges
+     FROM runs WHERE space_id=$2 AND id=ANY($3::varchar[])
+  ), conversation AS (
+   SELECT session_id AS id FROM member
+   UNION SELECT g.session_id FROM member m JOIN agent_run_groups g ON g.space_id=$2 AND g.id=m.run_group_id
+  ), task AS MATERIALIZED (
+   SELECT t.id FROM tasks t WHERE t.space_id=$2 AND t.deleted_at IS NULL AND ${contentReadSql('task','t','$1')} AND t.id IN (
+     SELECT link.task_id FROM task_runs link WHERE link.space_id=$2 AND link.run_id=ANY($3::varchar[])
+     UNION SELECT p.source_task_id FROM plans p WHERE p.space_id=$2 AND p.root_run_id=ANY($3::varchar[])
+     UNION SELECT p.source_task_id FROM plan_node_runs link
+       JOIN plan_nodes n ON n.id=link.plan_node_id AND n.space_id=link.space_id
+       JOIN plan_versions v ON v.id=n.plan_version_id AND v.space_id=n.space_id
+       JOIN plans p ON p.id=v.plan_id AND p.space_id=v.space_id
+       WHERE link.space_id=$2 AND link.run_id=ANY($3::varchar[]))
+  )
+  SELECT 'project' AS kind,s.project_id AS id FROM conversation c JOIN sessions s ON s.space_id=$2 AND s.id=c.id WHERE s.project_id IS NOT NULL
+  UNION SELECT 'project',g.project_id FROM member m JOIN agent_run_groups g ON g.space_id=$2 AND g.id=m.run_group_id WHERE g.project_id IS NOT NULL
+  UNION SELECT 'proposal',id FROM proposals WHERE space_id=$2 AND created_by_run_id=ANY($3::varchar[])
+  UNION SELECT 'message',id FROM messages WHERE space_id=$2 AND run_id=ANY($3::varchar[]) AND role='assistant'
+  UNION SELECT 'message',notice.id FROM member m JOIN messages notice ON notice.space_id=$2 AND notice.session_id=m.session_id
+    WHERE m.merges AND notice.role='system' AND notice.metadata_json->>'execution_event'='workspace_integration'
+      AND notice.metadata_json->'execution_details'->>'run_id'=m.id
+  UNION SELECT 'authorization',id FROM authorization_requests WHERE space_id=$2 AND run_id=ANY($3::varchar[]) AND status='pending'
+  UNION SELECT 'task',id FROM task
+  UNION SELECT 'merge',m.id FROM task_merges m JOIN task ON task.id=m.task_id WHERE m.space_id=$2 AND m.status=ANY($4::text[])`,
+  [userId,spaceId,runs,STOPPED_MERGE_STATUSES]):{rows:[]};
+ const scope:LockScope={runs,project:[],proposal:[],message:[],authorization:[],task:[],merge:[]};
+ for(const {kind,id} of rows)scope[kind].push(id);
+ if(identity.kind==='task'&&!scope.task.includes(identity.source_id))scope.task.push(identity.source_id);
+ for(const ids of Object.values(scope))ids.sort();
+ return scope;
+}
+
+/** READ COMMITTED facts can see a row committed after the scope was confirmed. */
+function outsideScope(scope:LockScope,facts:{runs:RunFact[];tasks:TaskFact[];extras:ExtraSubject[]}){
+ const locked=new Set(Object.entries(scope).flatMap(([kind,ids])=>ids.map(id=>`${kind}:${id}`)));
+ return [
+  ...facts.runs.flatMap(r=>[`runs:${r.id}`,...(r.message_id?[`message:${r.message_id}`]:[]),...(r.authorization_request_id?[`authorization:${r.authorization_request_id}`]:[])]),
+  ...facts.tasks.map(t=>`task:${t.id}`),
+  ...facts.extras.map(e=>e.subject.kind==='task_merge'?`merge:${e.subject.merge_id}`:`${e.subject.kind}:${subjectId(e.subject)}`),
+ ].some(key=>!locked.has(key));
+}
+
+/**
+ * Discover the ids of the complete connected spectrum, lock them, confirm the
+ * same spectrum under the locks, and only then read its facts, once. The
+ * canonical projector still decides visibility; discovery grants no reach.
+ */
 export async function admitAttention(db:Queryable,userId:string,spaceId:string,identity:AgentWorkIdentity):Promise<AdmittedAttention>{
  const cacheKey = `${userId}:${spaceId}:${identity.kind}:${identity.source_id}`;
  const inOpTx = isOperationTransaction(db);
@@ -34,46 +99,26 @@ export async function admitAttention(db:Queryable,userId:string,spaceId:string,i
  }
  const target:WorkTarget={space_id:spaceId,identity};
  const repository = new AgentAttentionRepository(db);
- const discover=async()=>{
-  const runs=await repository.targetRunIds(userId,target);
-  const scopeRows=runs.length?(await db.query<{project_id:string|null}>(`SELECT s.project_id FROM runs r JOIN sessions s ON s.space_id=r.space_id AND s.id=r.session_id WHERE r.space_id=$1 AND r.id=ANY($2::varchar[])
-   UNION SELECT g.project_id FROM runs r JOIN agent_run_groups g ON g.space_id=r.space_id AND g.id=r.run_group_id WHERE r.space_id=$1 AND r.id=ANY($2::varchar[])
-   UNION SELECT s.project_id FROM runs r JOIN agent_run_groups g ON g.space_id=r.space_id AND g.id=r.run_group_id JOIN sessions s ON s.space_id=g.space_id AND s.id=g.session_id WHERE r.space_id=$1 AND r.id=ANY($2::varchar[])`,[spaceId,runs])).rows:[];
-  const projects=[...new Set(scopeRows.flatMap(r=>r.project_id?[r.project_id]:[]))].sort();
-  const proposals=runs.length?(await db.query<{id:string}>('SELECT id FROM proposals WHERE space_id=$1 AND created_by_run_id=ANY($2::varchar[]) ORDER BY id',[spaceId,runs])).rows.map(r=>r.id):[];
-  const facts=await repository.facts(userId,target,"read_state",{selectedRunIds:runs,includeReads:false});
-  const tasks=[...new Set([...(identity.kind==='task'?[identity.source_id]:[]),...facts.tasks.map(t=>t.id)])].sort();
-  const messages=facts.runs.flatMap(r=>r.message_id?[r.message_id]:[]).sort();
-  const authorizations=facts.runs.flatMap(r=>r.authorization_request_id?[r.authorization_request_id]:[]).sort();
-  const merges=facts.extras.flatMap(e=>e.subject.kind==='task_merge'?[e.subject.merge_id]:[]).sort();
-  const revisions={
-   runs:facts.runs.map(r=>({id:r.id,attempt:r.attempt_id,message:r.message_id,revision:r.message_revision})),
-   tasks:facts.tasks.map(t=>({id:t.id,updated_at:t.updated_at})),
-   extras:facts.extras.map(e=>e.subject),
-  };
-  return {
-   snapshot:{runs:[...runs].sort(),projects,proposals,tasks,messages,authorizations,merges,revisions},
-   facts,
-  };
- };
- const before=await discover();
- const root=before.snapshot.runs[0]??before.snapshot.tasks[0];
+ const before=await lockScope(db,repository,userId,target);
+ const root=before.runs[0]??before.task[0];
  if(root)await lockDemotionReleaseClosure(db,{spaceId,userId},{
-  resource:{type:before.snapshot.runs.length?'run':'task',id:root},runIds:before.snapshot.runs,artifactIds:[],proposalIds:before.snapshot.proposals,taskIds:before.snapshot.tasks,additionalProjectIds:before.snapshot.projects,
+  resource:{type:before.runs.length?'run':'task',id:root},runIds:before.runs,artifactIds:[],proposalIds:before.proposal,taskIds:before.task,additionalProjectIds:before.project,
  });
  else await lockActivePerson(db,spaceId,userId);
- for(const [table,ids] of [['messages',before.snapshot.messages],['authorization_requests',before.snapshot.authorizations],['task_merges',before.snapshot.merges]] as const){
+ for(const [table,ids] of [['messages',before.message],['authorization_requests',before.authorization],['task_merges',before.merge]] as const){
   if(ids.length)await db.query(`SELECT id FROM ${table} WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE`,[spaceId,ids]);
  }
- const after=await discover();
- if(canonical(before.snapshot)!==canonical(after.snapshot))throw new HttpError(409,'Attention scope changed');
+ const after=await lockScope(db,repository,userId,target);
+ if(canonical(before)!==canonical(after))throw scopeChanged();
+ const facts=await repository.facts(userId,target,"read_state",{selectedRunIds:after.runs,includeReads:false});
+ if(outsideScope(after,facts))throw scopeChanged();
  const admitted:AdmittedAttention={
   userId,
   spaceId,
   identity,
-  runs:after.facts.runs,
-  tasks:after.facts.tasks,
-  extras:after.facts.extras,
+  runs:facts.runs,
+  tasks:facts.tasks,
+  extras:facts.extras,
  };
  if (inOpTx) {
   let entries = admittedInOperationTx.get(db);

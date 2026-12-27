@@ -33,7 +33,7 @@ async function fixtures(page, state) {
     let data
     if (path === '/me') data = { id: me, name: 'Jamie', email: `${me}@example.test`, default_space_id: home, instance_role: 'user', is_instance_admin: false }
     else if (path === '/me/spaces') data = [{ id: home, name: 'Personal', type: 'personal', role: 'owner' }, { id: team, name: 'Lab team', type: 'team', role: 'member' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/me/agent-attention/snapshot') data = { type: 'attention.snapshot', seq: 1, version: 'is', unread_count: 0, page: { items: [], total: 0, limit: 100, offset: 0 }, notices: [] }
     else if (path === '/me/agent-attention/stream') return route.fulfill({ status: 503, body: '' })
     else if (path === '/me/information-center/follows') data = { follows: [], unavailable_spaces: [] }
@@ -90,8 +90,12 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.getByText(t.attention).waitFor()
       await page.getByText(t.owner).waitFor()
       await page.getByRole('link', { name: t.fix }).first().waitFor()
-      // Another member's Source: no settings link for it.
-      assert.equal(await page.getByRole('link', { name: t.settings }).count(), 3)
+      // Each of the person's own Sources has its settings link; another member's has none.
+      const row = name => page.locator('section[aria-labelledby="all-sources-title"]').getByRole('listitem').filter({ has: page.getByText(name, { exact: true }) })
+      for (const source of sources) {
+        const links = row(source.name).getByRole('link', { name: t.settings, exact: true })
+        assert.deepEqual(await links.evaluateAll(all => all.map(link => link.getAttribute('href'))), source.manage_path ? [`/spaces/${source.space.id}${source.manage_path}`] : [], source.name)
+      }
       await capture(page, `sources-${locale}-${theme}-${width}`)
 
       await page.getByRole('button', { name: t.history }).click()

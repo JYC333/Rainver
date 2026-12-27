@@ -47,7 +47,7 @@ describe('A Project’s Information Center', () => {
   })
 
   it('asks the server for this Project only, hides the Space and Project filters, and opens details in place', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderProject('/projects/p1/sources?tab=information')
     expect(await screen.findByText('Paper A')).toBeInTheDocument()
     expect(informationCenterApi.follows).toHaveBeenCalledWith(undefined, { space_id: 'team', project_id: 'p1' })

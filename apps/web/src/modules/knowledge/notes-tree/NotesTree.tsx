@@ -1,18 +1,22 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { Fragment, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import {
   DndContext, DragOverlay, PointerSensor, closestCenter, pointerWithin, useDraggable, useDroppable,
   useSensor, useSensors, type CollisionDetection, type DragEndEvent, type DragStartEvent,
 } from '@dnd-kit/core'
 import {
-  ChevronRight, Copy, ExternalLink, EyeOff, FileText, Focus, Folder, FolderPlus, FolderTree,
-  MoreHorizontal, Pencil, Trash2, X,
+  ArrowLeft, ChevronRight, Copy, ExternalLink, EyeOff, FileText, Focus, Folder, FolderPlus, FolderTree,
+  MoreHorizontal, Pencil, Trash2,
 } from 'lucide-react'
 import { SpaceLink as Link } from '../../../core/spaceNav'
 import type { NoteCollection, NoteTreeEntry } from '../../../types/api'
 import { cn } from '../../../lib/utils'
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
+  DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
 } from '../../../components/ui/dropdown-menu'
+import { Button } from '../../../components/ui/button'
+import { OverflowTooltip } from '../../../components/ui/overflow-tooltip'
+import { EMPTY_PROJECT_DOCS, type FolderSelection, ProjectDocuments, AiFolderMark, documentFolders, DocumentNumber, documentSections, hostsProjectDocuments, MENU_SCROLL, OnlyYouMark, PendingChanges, projectFolderLabel, ProjectFolderEntry, type DocumentName, type DocumentSection, SectionHeading, useDocumentNames } from './ProjectDocuments'
 import { TreeContextMenu, type TreeContextMenuPosition } from './TreeContextMenu'
 import { useAppTranslation } from '../../../i18n'
 import {
@@ -48,12 +52,12 @@ const notesTreeCollisionDetection: CollisionDetection = args => {
 interface NotesTreeProps {
   collections: NoteCollection[]
   notes: NoteTreeEntry[]
-  selectedCollectionId: string | null
+  selectedCollectionId: FolderSelection | null
   activeNoteId?: string
   collapsedCollectionIds: Set<string>
   resolveNoteTitle: (id: string) => string
   onToggleCollection: (id: string) => void
-  onSelectCollection: (id: string) => void
+  onSelectCollection: (id: FolderSelection) => void
   onSelectNoteCollection?: (id: string) => void
   onOpenNote: (id: string) => void
   onArchiveNote: (note: Pick<NoteTreeEntry, 'id' | 'title'>) => void
@@ -99,6 +103,7 @@ export default function NotesTree({
   onPlaceNote, onRemovePlacement, hoistRootId, onHoist, canExitHoist,
 }: NotesTreeProps) {
   const { t } = useAppTranslation()
+  const docs = useContext(ProjectDocuments)
   const fullTree = useMemo(() => buildCollectionTree(collections), [collections])
   const hoistRoot = useMemo(
     () => (hoistRootId ? findCollectionNode(fullTree, hoistRootId) : null),
@@ -113,9 +118,26 @@ export default function NotesTree({
     [notes],
   )
   const notesByCollection = useMemo(() => groupNotesByCollection(visibleTreeNotes), [visibleTreeNotes])
+  const nameFor = useDocumentNames(resolveNoteTitle)
+  // Sections of the Project documents a person folded or opened, against how each starts. The open note is never folded away.
+  const [toggledSections, setToggledSections] = useState<ReadonlySet<string>>(() => new Set())
+  const toggleSection = (key: string) => setToggledSections(prev => { const next = new Set(prev); if (!next.delete(key)) next.add(key); return next })
+  const documentRows = useMemo(() => {
+    if (!docs) return null
+    return new Map(documentFolders(docs).flatMap(folderId => {
+      const placed = notesByCollection.get(folderId) ?? []
+      const sections = documentSections(placed.map(item => item.note.id), docs, t('work_docs.section.other'))
+      const kept = new Set(sections.flatMap(({ section }, index) => section && placed[index]!.note.id === activeNoteId ? [section.key] : []))
+      return placed.map((item, index) => {
+        const { section, starts } = sections[index]!
+        return [item.key, { heading: starts ? section : null, open: !section || kept.has(section.key) || section.folded === toggledSections.has(section.key) }] as const
+      })
+    }))
+  }, [activeNoteId, docs, notesByCollection, t, toggledSections])
+  // What is folded away is no row: a range selection or an action on it never reaches it.
   const visibleNotes = useMemo(
-    () => flattenVisibleNotes(collectionTree, notesByCollection, collapsedCollectionIds),
-    [collectionTree, collapsedCollectionIds, notesByCollection],
+    () => flattenVisibleNotes(collectionTree, notesByCollection, collapsedCollectionIds).filter(placed => documentRows?.get(placed.key)?.open ?? true),
+    [collectionTree, collapsedCollectionIds, documentRows, notesByCollection],
   )
   // Tracks what's currently being dragged (if anything) so FolderRow can dim
   // invalid targets live and the tree can show the right kind of drop
@@ -256,7 +278,7 @@ export default function NotesTree({
     setSelectionAnchorKey(key)
   }
 
-  function handleCollectionSelect(id: string) {
+  function handleCollectionSelect(id: FolderSelection) {
     setSelectedKeys(new Set())
     setSelectionAnchorKey(null)
     setContextMenu(null)
@@ -315,9 +337,7 @@ export default function NotesTree({
       onDragEnd={handleDragEnd}
       onDragCancel={() => setActiveDrag(null)}
     >
-      {hoistRoot && (
-        <HoistBar name={hoistRoot.name} onExit={canExitHoist ? () => onHoist(null) : null} />
-      )}
+      {hoistRoot && canExitHoist && <ExitHoist name={hoistRoot.name} onExit={() => onHoist(null)} />}
       {/* Hoisted, "top level" is the hoist root itself. Offering the root strip
           would let a drag move a folder to a place the current view cannot
           show — a silent disappearance rather than a move. */}
@@ -341,7 +361,9 @@ export default function NotesTree({
         onNoteClick={handleNoteClick}
         onNoteContextMenu={handleNoteContextMenu}
         onDeleteNotes={placed => requestDeleteNotes(placementsForAction(placed))}
-        titleFor={resolveNoteTitle}
+        nameFor={nameFor}
+        documentRows={documentRows}
+        onToggleSection={toggleSection}
         onCreateChild={onCreateChild}
         onRename={onRename}
         onMove={onMove}
@@ -349,13 +371,15 @@ export default function NotesTree({
         onDelete={onDeleteCollection}
       />
       <TreeContextMenu
-        label={contextMenuPlacements.length > 1 ? t('knowledge_ui.tree.selected_notes') : contextMenuPlacements[0]?.note.title ?? t('knowledge_ui.tree.note')}
+        label={contextMenuPlacements.length > 1 ? t('knowledge_ui.tree.selected_notes') : (contextMenuPlacements[0] ? nameFor(contextMenuPlacements[0].note.id).label : t('knowledge_ui.tree.note'))}
         archiveLabel={contextMenuPlacements.length > 1 ? t('knowledge_ui.tree.archive_notes', { count: contextMenuPlacements.length }) : undefined}
         deleteLabel={contextMenuPlacements.length > 1 ? t('knowledge_ui.tree.delete_notes', { count: contextMenuPlacements.length }) : undefined}
         position={contextMenu}
         onClose={() => setContextMenu(null)}
         onArchive={() => requestArchiveNotes(contextMenuPlacements)}
         onDelete={() => requestDeleteNotes(contextMenuPlacements)}
+        onDeprecate={contextMenuPlacements.length === 1 && contextMenuTarget
+          ? docs?.documentState(contextMenuTarget.note.id)?.deprecate : undefined}
         // Offered only on a note that is in more than one folder, and only for
         // a single row: taking a note out of its last folder is deleting it.
         onRemovePlacement={
@@ -368,33 +392,19 @@ export default function NotesTree({
         }
       />
       <DragOverlay dropAnimation={{ duration: 150, easing: 'ease-out' }}>
-        {activeDrag && <DragPreview source={activeDrag} titleFor={resolveNoteTitle} additive={additiveDrop} />}
+        {activeDrag && <DragPreview source={activeDrag} nameFor={nameFor} additive={additiveDrop} />}
       </DragOverlay>
     </DndContext>
   )
 }
 
-/** Says where you are while hoisted, and — where there is somewhere to go back
- * to — is the way out. */
-function HoistBar({ name, onExit }: { name: string; onExit: (() => void) | null }) {
+/** The way back from a focused folder. The root row under it already names the folder. */
+function ExitHoist({ name, onExit }: { name: string; onExit: () => void }) {
   const { t } = useAppTranslation()
-  return (
-    <div className="mb-1 flex items-center gap-1.5 rounded-md border border-primary/30 bg-primary/5 px-2 py-1 text-[12px]">
-      <Focus className="size-3.5 shrink-0 text-accent-foreground" />
-      <span className="min-w-0 flex-1 truncate font-medium text-accent-foreground" title={name}>{name}</span>
-      {onExit && (
-        <button
-          type="button"
-          onClick={onExit}
-          aria-label={t('knowledge_ui.tree.exit_focus_on', { name })}
-          title={t('knowledge_ui.tree.exit_focus')}
-          className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background/80 hover:text-foreground"
-        >
-          <X className="size-3" />
-        </button>
-      )}
-    </div>
-  )
+  return <Button size="sm" variant="ghost" className="mb-1 w-full shrink-0 justify-start px-2 text-muted-foreground"
+    onClick={onExit} aria-label={t('knowledge_ui.tree.exit_focus_on', { name })}>
+    <ArrowLeft className="size-4" /> {t('knowledge_ui.tree.exit_focus')}
+  </Button>
 }
 
 function RootDropZone({ visible }: { visible: boolean }) {
@@ -418,10 +428,10 @@ function RootDropZone({ visible }: { visible: boolean }) {
 }
 
 function DragPreview({
-  source, titleFor, additive,
-}: { source: DragSourceData; titleFor: (id: string) => string; additive: boolean }) {
+  source, nameFor, additive,
+}: { source: DragSourceData; nameFor: (id: string) => DocumentName; additive: boolean }) {
   const { t } = useAppTranslation()
-  const label = source.type === 'collection' ? source.collection.name : titleFor(source.placed.note.id)
+  const label = source.type === 'collection' ? source.collection.name : nameFor(source.placed.note.id).label
   return (
     <div className="flex size-full items-center gap-2 overflow-hidden rounded-md border border-border bg-card/90 px-2 text-[13px] opacity-85 shadow-lg backdrop-blur-[1px]">
       {source.type === 'collection' ? <Folder className="size-4 shrink-0" /> : <FileText className="size-3.5 shrink-0 opacity-70" />}
@@ -459,7 +469,7 @@ interface CollectionTreeProps {
   nodes: CollectionNode[]
   parentId: string | null
   notesByCollection: Map<string, PlacedNote[]>
-  selectedId: string | null
+  selectedId: FolderSelection | null
   activeNoteId: string | undefined
   selectedKeys: Set<string>
   collapsed: Set<string>
@@ -467,11 +477,14 @@ interface CollectionTreeProps {
   showCollectionGaps: boolean
   showNoteGaps: boolean
   onToggle: (id: string) => void
-  onSelect: (id: string) => void
+  onSelect: (id: FolderSelection) => void
   onNoteClick: (placed: PlacedNote, event: MouseEvent<HTMLButtonElement>) => void
   onNoteContextMenu: (placed: PlacedNote, event: MouseEvent<HTMLButtonElement>) => void
   onDeleteNotes: (placed: PlacedNote) => void
-  titleFor: (id: string) => string
+  nameFor: (id: string) => DocumentName
+  /** For each document row of the Project's folder: the section heading above it, and whether its section is open. */
+  documentRows: Map<string, { heading: DocumentSection | null; open: boolean }> | null
+  onToggleSection: (key: string) => void
   onCreateChild: (collection: NoteCollection) => void
   onRename: (collection: NoteCollection) => void
   onMove: (collection: NoteCollection) => void
@@ -488,12 +501,16 @@ interface CollectionTreeProps {
 function CollectionTree({
   nodes, parentId, notesByCollection, selectedId, activeNoteId, selectedKeys, collapsed, invalidDropTargetIds,
   showCollectionGaps, showNoteGaps,
-  onToggle, onSelect, onNoteClick, onNoteContextMenu, onDeleteNotes, titleFor,
+  onToggle, onSelect, onNoteClick, onNoteContextMenu, onDeleteNotes, nameFor, documentRows, onToggleSection,
   onCreateChild, onRename, onMove, onHide, onDelete, onHoist, canExitHoist,
   hoistedRootLevel = false, depth = 0,
 }: CollectionTreeProps) {
+  const docs = useContext(ProjectDocuments)
   const visualDepth = Math.min(depth, 2)
   const indent = 8 + visualDepth * 14
+  // The hoist root heads the whole tree: its folders and notes start at its own edge, not a step further in.
+  const childDepth = hoistedRootLevel ? depth : depth + 1
+  const noteIndent = hoistedRootLevel ? indent : indent + 26
   const siblingGapsVisible = showCollectionGaps && !hoistedRootLevel
   return (
     <div>
@@ -508,7 +525,8 @@ function CollectionTree({
         const protectedCollection = isProtectedCollection(node)
         const draggableCollection = isDraggableCollection(node)
         const childNotes = notesByCollection.get(node.id) ?? []
-        const hasChildren = node.children.length > 0 || childNotes.length > 0
+        const placeholder = docs && node.project_id === docs.projectId && !docs.folderId
+        const hasChildren = Boolean(placeholder) || node.children.length > 0 || childNotes.length > 0
         const expanded = hasChildren && !collapsed.has(node.id)
         const nextSibling = nodes[index + 1]
 
@@ -538,6 +556,7 @@ function CollectionTree({
               />
               {expanded && (
                 <div className="mt-1">
+                  {placeholder && <ProjectFolderEntry indent={8 + childDepth * 14 + 24} select={onSelect} selected={selectedId === EMPTY_PROJECT_DOCS} />}
                   {node.children.length > 0 && (
                     <CollectionTree
                       nodes={node.children}
@@ -555,7 +574,9 @@ function CollectionTree({
                       onNoteClick={onNoteClick}
                       onNoteContextMenu={onNoteContextMenu}
                       onDeleteNotes={onDeleteNotes}
-                      titleFor={titleFor}
+                      nameFor={nameFor}
+                      documentRows={documentRows}
+                      onToggleSection={onToggleSection}
                       onCreateChild={onCreateChild}
                       onRename={onRename}
                       onMove={onMove}
@@ -563,34 +584,39 @@ function CollectionTree({
                       onDelete={onDelete}
                       onHoist={onHoist}
                       canExitHoist={canExitHoist}
-                      depth={depth + 1}
+                      depth={childDepth}
                     />
                   )}
                   <DropGap
                     id={`note-gap:${node.id}:${childNotes[0]?.note.id ?? 'end'}`}
                     data={{ kind: 'note-gap', collectionId: node.id, beforeId: childNotes[0]?.note.id ?? null }}
-                    indent={indent + 26}
+                    indent={noteIndent}
                     visible={showNoteGaps}
                   />
                   {childNotes.map((placed, noteIndex) => {
                     const nextPlaced = childNotes[noteIndex + 1]
+                    const row = documentRows?.get(placed.key)
+                    const heading = row?.heading && <SectionHeading section={row.heading} indent={noteIndent} expanded={row.open} onToggle={() => onToggleSection(row.heading!.key)} />
+                    if (row && !row.open) return <Fragment key={placed.key}>{heading}</Fragment>
                     return (
                       <Fragment key={placed.key}>
+                        {heading}
                         <NoteTreeItem
                           placed={placed}
-                          title={titleFor(placed.note.id)}
+                          name={nameFor(placed.note.id)}
                           active={placed.note.id === activeNoteId}
                           selected={selectedKeys.has(placed.key)}
                           muted={placed.note.status === 'archived'}
+                          onlyYou={docs?.documentState(placed.note.id)?.onlyYou}
                           onClick={event => onNoteClick(placed, event)}
                           onContextMenu={event => onNoteContextMenu(placed, event)}
                           onDelete={() => onDeleteNotes(placed)}
-                          indent={indent + 26}
+                          indent={noteIndent}
                         />
                         <DropGap
                           id={`note-gap:${node.id}:${nextPlaced?.note.id ?? 'end'}`}
                           data={{ kind: 'note-gap', collectionId: node.id, beforeId: nextPlaced?.note.id ?? null }}
-                          indent={indent + 26}
+                          indent={noteIndent}
                           visible={showNoteGaps}
                         />
                       </Fragment>
@@ -652,6 +678,13 @@ function FolderRow({
   const showsDropHighlight = droppable.isOver && !invalidDropTarget
   const workspaceRoot = node.system_role === 'project'
 
+  const docs = useContext(ProjectDocuments)
+  const managed = docs?.folderId === node.id ? docs : null
+  // A hidden or deleted collection must not strand the automation controls.
+  const missing = !managed && hostsProjectDocuments(docs, node, id => findCollectionNode(node.children, id) !== null)
+  const name = managed ? projectFolderLabel(node.name, t('work_docs.folder')) : node.name
+  const actions = t('knowledge_ui.tree.folder_actions', { name })
+
   return (
     <div
       ref={droppable.setNodeRef}
@@ -663,6 +696,8 @@ function FolderRow({
         showsDropHighlight && 'ring-2 ring-primary/60 bg-primary/5',
         droppable.isOver && invalidDropTarget && 'cursor-not-allowed opacity-60',
         draggable.isDragging && 'opacity-40',
+        isHoistRoot && 'font-medium',
+        isHoistRoot && !active && 'text-foreground',
       )}
       style={{ paddingLeft: indent }}
     >
@@ -670,7 +705,7 @@ function FolderRow({
         <button
           type="button"
           onClick={onToggle}
-          aria-label={expanded ? t('knowledge_ui.tree.collapse', { name: node.name }) : t('knowledge_ui.tree.expand', { name: node.name })}
+          aria-label={expanded ? t('knowledge_ui.tree.collapse', { name }) : t('knowledge_ui.tree.expand', { name })}
           className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
         >
           <ChevronRight className={cn('size-3.5 transition-transform', expanded && 'rotate-90')} />
@@ -678,34 +713,40 @@ function FolderRow({
       ) : (
         <span className="size-5 shrink-0" aria-hidden />
       )}
-      <button
+      <OverflowTooltip text={workspaceRoot ? t('knowledge_ui.tree.project_workspace', { name }) : name}><button
         type="button"
         ref={draggable.setNodeRef}
         {...draggable.listeners}
         {...draggable.attributes}
         onClick={onSelect}
-        className="min-w-0 flex-1 flex items-center gap-2 py-1.5 text-left"
-        title={workspaceRoot ? t('knowledge_ui.tree.project_workspace', { name: node.name }) : node.name}
+        className={cn('min-w-0 flex-1 flex items-center py-1.5 text-left', managed ? 'gap-1' : 'gap-2')}
       >
         {/* A Project's folder is a workspace root: hoisting into it is what
             turns this tree into that Project's notes surface. Marked so a user
             can see where hoisting is meaningful before trying it. */}
         {workspaceRoot
           ? <FolderTree className="size-4 shrink-0 text-accent-foreground" />
-          : <Folder className="size-4 shrink-0" />}
-        <span className="truncate">{node.name}</span>
-      </button>
+          : <Folder className={cn('size-4 shrink-0', managed && 'mr-1')} />}
+        <span className="truncate">{name}</span>
+        {managed && <AiFolderMark running={managed.running} attention={managed.attention} />}
+      </button></OverflowTooltip>
+      {managed && <PendingChanges count={managed.reviewCount} open={managed.openReview} />}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button
             type="button"
-            aria-label={t('knowledge_ui.tree.folder_actions', { name: node.name })}
-            className="shrink-0 rounded p-1 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-background/80"
+            aria-label={actions} title={actions}
+            className={cn('shrink-0 rounded p-1 hover:bg-background/80', !managed && 'opacity-0 group-hover:opacity-100 focus:opacity-100')}
           >
             <MoreHorizontal className="size-3.5" />
           </button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
+        <DropdownMenuContent align="end" className={MENU_SCROLL}>
+          {missing && <DropdownMenuSub>
+            <DropdownMenuSubTrigger><Folder className="size-4" /> {t('work_docs.folder')}</DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className={MENU_SCROLL}>{docs?.menu}</DropdownMenuSubContent>
+          </DropdownMenuSub>}
+          {managed && <>{managed.menu}<DropdownMenuSeparator /></>}
           {/* The Notebook already links a note back to its place in this
               tree ("Open in Notes"). This is the return trip, so a
               project-backed folder is not a dead end. */}
@@ -750,13 +791,14 @@ function FolderRow({
 }
 
 function NoteTreeItem({
-  placed, title, active, selected, muted, onClick, onContextMenu, onDelete, indent,
+  placed, name: { number, name, label }, active, selected, muted, onlyYou, onClick, onContextMenu, onDelete, indent,
 }: {
   placed: PlacedNote
-  title: string
+  name: DocumentName
   active: boolean
   selected: boolean
   muted: boolean
+  onlyYou?: boolean
   onClick: (event: MouseEvent<HTMLButtonElement>) => void
   onContextMenu: (event: MouseEvent<HTMLButtonElement>) => void
   onDelete: () => void
@@ -772,7 +814,7 @@ function NoteTreeItem({
   const placementCount = placed.note.placements.length
 
   return (
-    <button
+    <OverflowTooltip text={label} hint={placementCount > 1 ? t('knowledge_ui.tree.also_in', { title: label, count: placementCount - 1 }) : undefined}><button
       type="button"
       ref={draggable.setNodeRef}
       {...draggable.listeners}
@@ -785,7 +827,6 @@ function NoteTreeItem({
         event.preventDefault()
         onDelete()
       }}
-      title={placementCount > 1 ? t('knowledge_ui.tree.also_in', { title, count: placementCount - 1 }) : title}
       style={{ paddingLeft: indent }}
       className={cn(
         'mx-1 mb-1 flex w-[calc(100%-0.5rem)] items-center gap-2 rounded-md py-1 pr-2 text-[13px] transition-colors',
@@ -799,12 +840,14 @@ function NoteTreeItem({
       )}
     >
       <FileText className="size-3.5 shrink-0 opacity-70" />
-      <span className="truncate">{title}</span>
+      {number !== undefined && <DocumentNumber value={number} className="-mr-0.5 text-xs" />}
+      <span className="truncate">{name}</span>
+      {onlyYou && <OnlyYouMark />}
       {/* A note that appears elsewhere too — editing it here changes it there,
           and that is worth knowing before typing rather than after. */}
       {placementCount > 1 && (
         <Copy className="ml-auto size-3 shrink-0 opacity-60" aria-hidden />
       )}
-    </button>
+    </button></OverflowTooltip>
   )
 }

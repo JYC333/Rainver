@@ -7,6 +7,7 @@ import { SourceCatalogPanel } from './SourceCatalogPanel'
 import { OperationsSettingsPanel } from './OperationsSettingsPanel'
 import { VoiceTranscriptionSettings } from './VoiceTranscriptionSettings'
 import { UpdatePanel } from './UpdatePanel'
+import { StorageAccountsPanel } from './StorageAccountsPanel'
 import { UsersSecurityPanel } from './UsersSecurityPanel'
 
 export default function InstanceSettingsPage() {
@@ -48,6 +49,7 @@ export default function InstanceSettingsPage() {
           <SourceCatalogPanel />
           <SourceExecutionSettingsPanel />
           <AcpRegistryPanel />
+          <StorageAccountsPanel />
           <UsersSecurityPanel />
         </>
       )}

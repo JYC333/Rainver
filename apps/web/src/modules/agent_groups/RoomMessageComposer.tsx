@@ -23,33 +23,13 @@ import {
   normalizeMentionText,
   parseAgentMentions,
   renderMentionTokens,
-  type AgentMentionRoute,
   type AgentMentionToken,
 } from '@rainver/protocol'
 import { projectFoldersApi } from '../../api/client'
 import { useConversationFiles, type FileCandidate, type FileNavigation } from '../conversation/useConversationFiles'
 import { errMsg } from '../../lib/utils'
+import { roomMessageRecipientIds, roomMessageRoute, uniqueIds, type RoomMessageComposerValue, type RoomMessageRoute, type RoomRoutingMode } from './roomMessageDraft'
 import { useConversationInputSendGuard, type ConversationInputFileSource } from '../conversation/ConversationInputComposer'
-
-export type RoomRoutingMode = 'direct' | 'agent_coordination'
-
-export interface RoomMessageComposerValue {
-  text: string
-  mentionIds: string[]
-  /** Where the mentions send the message by default: an opening `@` addresses, any other refers. */
-  mentionRoute: AgentMentionRoute
-  /** The person's choice of route for this draft; it holds while the mentions (`mentionRoute.key`) stay the same. */
-  routeChoice: RoomRoutingMode | null
-}
-
-/** Where a draft goes: the person's choice, else what its mentions say, else the manager. */
-export interface RoomMessageRoute {
-  routing_mode: RoomRoutingMode
-  /** Direct sends only: who receives which part. Empty means the manager. */
-  recipient_segments: RoomMessageRoutingSegment[]
-  /** Coordination only: the Agents the manager is asked to arrange the work with. */
-  coordination_target_agent_ids: string[]
-}
 
 type MentionAgent = { id: string; name: string; status?: string }
 
@@ -58,11 +38,6 @@ type MentionSuggestion =
   | { type: 'agent'; agent: MentionAgent }
   | { type: 'file'; file: FileCandidate }
   | { type: 'skill'; skill: ConversationInputSkillPart }
-
-export interface RoomMessageRoutingSegment {
-  recipient_agent_ids: string[]
-  content: string
-}
 
 interface MentionRange {
   trigger: '@' | '/'
@@ -222,28 +197,6 @@ const FileReferenceNode = Node.create({
   },
 })
 
-export function emptyRoomMessageComposerValue(): RoomMessageComposerValue {
-  return { text: '', mentionIds: [], mentionRoute: agentMentionRoute([]), routeChoice: null }
-}
-
-export function roomMessageRoute(value: RoomMessageComposerValue, managerAgentId?: string | null): RoomMessageRoute {
-  const mode = value.routeChoice ?? value.mentionRoute.default_route ?? 'direct'
-  return mode === 'agent_coordination'
-    ? {
-        routing_mode: mode,
-        recipient_segments: [],
-        coordination_target_agent_ids: value.mentionRoute.mentioned_agent_ids.filter(id => id !== managerAgentId),
-      }
-    : { routing_mode: 'direct', recipient_segments: value.mentionRoute.direct_segments, coordination_target_agent_ids: [] }
-}
-
-/** Who a draft reaches: the named Agents of a direct send, otherwise the manager. */
-export function roomMessageRecipientIds(route: RoomMessageRoute, managerAgentId?: string | null): string[] {
-  return route.recipient_segments.length > 0
-    ? uniqueIds(route.recipient_segments.flatMap(segment => segment.recipient_agent_ids))
-    : managerAgentId ? [managerAgentId] : []
-}
-
 /**
  * A change that put text in the editor other than by typing: ProseMirror's own paste or drop (`uiEvent`, however the
  * browser delivered it — a shortcut, a context menu, a middle-click), or a step of the undo history, whose content
@@ -383,6 +336,10 @@ export function RoomMessageComposer({
   useEffect(() => { setFileError(null) }, [mentionQuery, sessionId, projectId, scope])
 
   const editor = useEditor({
+    // Created after commit. An editor made while rendering destroys itself if
+    // the commit is more than a moment away, and React holds back the reveal of
+    // a lazily loaded composer: the effects below then ran on a dead editor.
+    immediatelyRender: false,
     extensions: [
       StarterKit.configure({
         heading: false,
@@ -891,10 +848,6 @@ function tokensFromNode(node: JSONContent): AgentMentionToken[] {
   if (node.type === 'skillReference') return [{ type: 'text', text: `/${stringAttr(node.attrs?.label)}` }]
   if (node.type === 'hardBreak') return [{ type: 'text', text: '\n' }]
   return (node.content ?? []).flatMap(child => tokensFromNode(child))
-}
-
-function uniqueIds(ids: string[]): string[] {
-  return [...new Set(ids.map(id => id.trim()).filter(Boolean))]
 }
 
 function stringAttr(value: unknown): string {

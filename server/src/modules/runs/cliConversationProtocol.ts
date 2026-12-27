@@ -32,6 +32,12 @@ import { acpModelChoiceNamesAlias } from "./runModelSelection.js";
 // Registry adapters have dynamic keys; admission is checked against the catalog.
 type ConversationProtocolAdapter = string;
 
+/** The session a launch works in and how full it last said it was. */
+export interface SessionProgress {
+  session_id: string;
+  context_window: { used: number; size: number } | null;
+}
+
 export interface AcpSessionConfigSelection {
   id: string;
   type: "select" | "boolean";
@@ -134,6 +140,8 @@ export function createCliConversationController(input: {
   attributed_model?: string | null;
   on_protocol_event?: (event: Record<string, unknown>) => void;
   on_usage_checkpoint?: (usage: CanonicalUsage) => void;
+  /** The session a prompt was sent to, then again whenever it says how full it is. */
+  on_session_progress?: (progress: SessionProgress) => void;
   on_model_selected?: (model: string | null) => void;
   /**
    * The runtime's own report, on the main session of this launch's prompt, that a response came from another
@@ -173,6 +181,19 @@ export function isCursorVariantModelValue(value: unknown): boolean {
 
 /** Between `session/new` (2) and the first `session/set_config_option` (3.xx); never a prompt id (4+). */
 const AUTHENTICATE_REQUEST_ID = 2.5;
+
+/** Ids of additional-input prompts, clear of the turn's own `4 + index`. */
+const FIRST_FOLLOW_UP_ID = 100_000;
+/** How long a refusal of a second prompt may take; silence after it means the runtime has the message. */
+const FOLLOW_UP_REFUSAL_WINDOW_MS = 3_000;
+
+interface FollowUp {
+  prompt: ContentBlock[];
+  attempts: number;
+  timer?: ReturnType<typeof setTimeout>;
+  /** Null once its delivery outcome is known; the prompt itself may still be running. */
+  settle: ((value: "injected" | "promptRequired" | Error) => void) | null;
+}
 const SESSION_PRESERVING_FAILURES = new Set(["auth", "quota", "rate_limit", "transient"]);
 
 /**
@@ -189,6 +210,8 @@ export class AcpController implements CliStdioController {
   private phaseStartedAt = Date.now();
   private resumeHandshakeFailed = false;
   private retainedModelHandoffRequired = false;
+  /** The live session does not offer, or did not apply, the requested model. Nothing was prompted. */
+  private modelSelectionRefused = false;
   /**
    * Whether a `session/prompt` was ever sent. The runtime writes the session's
    * transcript when it answers one. A session that dies before that — on a
@@ -233,8 +256,21 @@ export class AcpController implements CliStdioController {
   private acp: import("@rainver/protocol").AcpRuntimeInfo | null = null;
   private sendLive: Send | null = null;
   private steerId = -1;
-  private pendingSteer: { id: number; settle: (value: "injected" | "promptRequired" | Error) => void } | null = null;
+  private pendingSteer: { id: number; prompt: ContentBlock[]; settle: (value: "injected" | "promptRequired" | Error) => void } | null = null;
   private finishAfterSteer: (() => void) | null = null;
+  /**
+   * Additional input for a runtime without the steering extension: a second
+   * `session/prompt` in the same session. What it does to the work in progress
+   * is the runtime's own design (Cursor ends its turn for it, another queues
+   * it). One that refuses a second prompt while the first is active gets it
+   * again as soon as that prompt ends, in this same turn.
+   */
+  private followUps = new Map<number, FollowUp>();
+  private heldFollowUps: FollowUp[] = [];
+  private lastFollowUpId = FIRST_FOLLOW_UP_ID - 1;
+  private basePromptAnswered = false;
+  /** Input accepted before the turn's own prompt left; released once it did. */
+  private awaitingPrompt: Array<(sent: boolean) => void> = [];
   private childSessions = new Map<string, { parent: string; state: string }>();
   private subscriptionQuota: {
     status: string;
@@ -277,6 +313,7 @@ export class AcpController implements CliStdioController {
     attributed_model?: string | null;
     on_protocol_event?: (event: Record<string, unknown>) => void;
   on_usage_checkpoint?: (usage: CanonicalUsage) => void;
+    on_session_progress?: (progress: SessionProgress) => void;
   on_model_selected?: (model: string | null) => void;
     on_model_fallback?: (report: { title: string; description: string | null }) => void;
     on_permission_decision?: (record: PermissionDecisionRecord) => void;
@@ -333,7 +370,16 @@ export class AcpController implements CliStdioController {
       this.pendingSteer = null;
       const outcome = record(message.result).outcome;
       if (message.jsonrpc !== "2.0" || message.error) pending.settle(new Error("Runtime did not acknowledge the additional input"));
-      else if (outcome === "injected" || outcome === "promptRequired") pending.settle(outcome);
+      else if (outcome === "injected") pending.settle(outcome);
+      else if (outcome === "promptRequired") {
+        // The turn ended first and the runtime started nothing: the content is
+        // ours to submit, as the next prompt of this same Run.
+        const followUp: FollowUp = { prompt: pending.prompt, attempts: 0, settle: pending.settle };
+        this.finishAfterSteer = null;
+        if (this.basePromptAnswered && this.followUps.size === 0) this.sendFollowUp(followUp, send);
+        else this.heldFollowUps.push(followUp);
+        return;
+      }
       else {
         send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.sessionId } });
         pending.settle(new Error("Runtime returned an unsupported steering outcome"));
@@ -368,7 +414,8 @@ export class AcpController implements CliStdioController {
     }
     if (message.error) {
       if (this.completed) return;
-      if ((this.askedUser || this.yieldRequested) && this.phase === "prompt" && message.id === 4 + this.promptIndex) {
+      if (this.setAsideFollowUpError(message, send)) return;
+      if ((this.askedUser || this.yieldRequested) && this.isPromptResponse(message.id)) {
         // A runtime may answer a cancelled prompt with an error rather than
         // `stopReason: "cancelled"`; either way the cancel was ours.
         this.completeInterruptedTurn(closeStdin);
@@ -413,6 +460,11 @@ export class AcpController implements CliStdioController {
       if (this.phase === "session_new" && message.id === 2 && this.input.runtime_session_id
         && !SESSION_PRESERVING_FAILURES.has(this.failure.category)) {
         this.resumeHandshakeFailed = true;
+      }
+      // An account or service failure while a model is being set says nothing about the model.
+      if (this.phase === "set_config" && message.id === this.activeConfigRequestId && !SESSION_PRESERVING_FAILURES.has(this.failure.category)) {
+        this.failSelection(this.orderedConfig()[this.configIndex], `${this.label()} ACP RPC failed: ${this.failure.message}`, closeStdin);
+        return;
       }
       this.fail(`${this.label()} ACP RPC failed: ${this.failure.message}`, closeStdin);
       return;
@@ -529,7 +581,7 @@ export class AcpController implements CliStdioController {
     if (this.phase === "set_config" && message.id === this.activeConfigRequestId) {
       const selection = this.orderedConfig()[this.configIndex];
       if (!selection || !Array.isArray(record(message.result).configOptions)) {
-        this.fail(`${this.label()} ACP returned no config options after applying a session option`, closeStdin);
+        this.failSelection(selection, `${this.label()} ACP returned no config options after applying a session option`, closeStdin);
         return;
       }
       this.captureConfigOptions(record(message.result));
@@ -576,7 +628,8 @@ export class AcpController implements CliStdioController {
           this.sendNextConfigOrPrompt(send, closeStdin);
           return;
         }
-        this.fail(
+        this.failSelection(
+          selection,
           `${this.label()} ACP did not apply session option '${selection.id}' `
             + `(asked for '${String(selection.value)}', runtime is on `
             + `'${String(appliedOption?.currentValue ?? "none")}')`,
@@ -594,7 +647,8 @@ export class AcpController implements CliStdioController {
       }
       return;
     }
-    if (message.id === 4 + this.promptIndex && this.phase === "prompt") {
+    if (this.isPromptResponse(message.id)) {
+      const superseded = this.settlePrompt(message.id as number);
       const result = record(message.result);
       const stopReason = stringField(result, "stopReason");
       const hasUsage = result.usage !== undefined && result.usage !== null;
@@ -627,14 +681,18 @@ export class AcpController implements CliStdioController {
         const model = this.input.attributed_model ?? this.reportedUsageModel ?? this.selectedModel;
         if (usage) this.modelUsage = addModelUsage(this.modelUsage, model && model !== "default" ? model : null, usage);
       }
-      if (stopReason !== "end_turn" && !this.askedUser && !this.yieldRequested) {
+      if (stopReason !== "end_turn" && !superseded && !this.askedUser && !this.yieldRequested) {
         this.fail(`${this.label()} ACP turn ended with stop reason '${stopReason ?? "unknown"}'`, closeStdin);
         return;
       }
       if (this.askedUser || this.yieldRequested) {
         this.completeInterruptedTurn(closeStdin);
+      } else if (this.continuesWithFollowUp()) {
+        // What was said so far stays in the transcript; the next words are a new message.
+        this.answerInterrupted = true;
       } else if (this.promptIndex + 1 < this.promptCount()) {
         this.promptIndex += 1;
+        this.basePromptAnswered = false;
         this.text = "";
         this.answerMessageId = null;
         this.answerInterrupted = false;
@@ -803,6 +861,7 @@ export class AcpController implements CliStdioController {
       error: this.error,
       ...(this.failure ? { failure: this.failure } : {}),
       ...(this.resumeHandshakeFailed ? { resume_handshake_failed: true } : {}),
+      ...(this.modelSelectionRefused ? { model_selection_refused: true as const } : {}),
       ...(this.retainedModelHandoffRequired ? { retained_model_handoff_required: true as const } : {}),
       // A `session/resume` sent and never answered: when the Run is stopped
       // for silence or its budget here, the stored session is what hung.
@@ -840,12 +899,17 @@ export class AcpController implements CliStdioController {
     if (!this.error && !this.completed) this.error = message;
     this.pendingSteer?.settle(new Error(message));
     this.pendingSteer = null;
+    this.dropFollowUps(message);
   }
 
+  /**
+   * Whether this turn still takes additional input: from its launch until it
+   * ends, on every runtime. An input in progress does not refuse the next one;
+   * the live channel hands them over one at a time.
+   */
   canSteer(): boolean {
-    return Boolean(this.sendLive && this.sessionId && this.phase === "prompt" && !this.completed && !this.error
-      && !this.askedUser && !this.yieldRequested && !this.pendingSteer && !this.finishAfterSteer
-      && this.promptIndex === this.promptCount() - 1 && this.acp?.capabilities.steering_idle_prompt_required);
+    return Boolean(this.sendLive && this.phase !== "terminal" && !this.completed && !this.error
+      && !this.askedUser && !this.yieldRequested && !this.finishAfterSteer);
   }
 
   requestYield(): boolean {
@@ -854,13 +918,23 @@ export class AcpController implements CliStdioController {
     this.yieldRequested = true;
     this.pendingSteer?.settle(new Error("Run is yielding to its delegated Agents"));
     this.pendingSteer = null;
+    this.dropFollowUps("Run is yielding to its delegated Agents");
     this.sendLive({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.sessionId } });
     return true;
   }
 
   /** Content has already crossed Runtime Context authorization at the caller. */
-  steer(prompt: ContentBlock[]): Promise<"injected" | "promptRequired"> {
-    if (!this.canSteer()) return Promise.resolve("promptRequired");
+  async steer(prompt: ContentBlock[]): Promise<"injected" | "promptRequired"> {
+    if (!this.canSteer() || this.pendingSteer) return "promptRequired";
+    if (!this.lastPromptSent() && !await new Promise<boolean>(resolve => { this.awaitingPrompt.push(resolve); })) return "promptRequired";
+    if (!this.canSteer() || this.pendingSteer) return "promptRequired";
+    if (!this.acp?.capabilities.steering_idle_prompt_required) {
+      return new Promise((resolve, reject) => {
+        this.sendFollowUp({ prompt, attempts: 0, settle: value => {
+          if (value instanceof Error) reject(value); else resolve(value);
+        } }, this.sendLive!);
+      });
+    }
     return new Promise((resolve, reject) => {
       const id = this.steerId--;
       const timer = setTimeout(() => {
@@ -870,7 +944,7 @@ export class AcpController implements CliStdioController {
         this.finishWhenIdle();
       }, 10_000);
       timer.unref?.();
-      this.pendingSteer = { id, settle: value => {
+      this.pendingSteer = { id, prompt, settle: value => {
         clearTimeout(timer);
         if (value instanceof Error) reject(value); else resolve(value);
       } };
@@ -878,6 +952,94 @@ export class AcpController implements CliStdioController {
         sessionId: this.sessionId, prompt, _meta: { steering: { idleBehavior: "promptRequired" } },
       } });
     });
+  }
+
+  private lastPromptSent(): boolean {
+    return this.phase === "prompt" && this.prompted && this.promptIndex === this.promptCount() - 1;
+  }
+
+  private isPromptResponse(id: unknown): boolean {
+    return this.phase === "prompt" && typeof id === "number"
+      && (this.followUps.has(id) || (id === 4 + this.promptIndex && !this.basePromptAnswered));
+  }
+
+  private sendFollowUp(followUp: FollowUp, send: Send): void {
+    const id = ++this.lastFollowUpId;
+    followUp.attempts += 1;
+    this.followUps.set(id, followUp);
+    this.singleTextReply = false;
+    this.sentPromptCount += 1;
+    send({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: this.sessionId, prompt: followUp.prompt } });
+    // ACP v1 answers a prompt only when its turn ends. A runtime that refuses
+    // one says so at once, so silence means it has the message.
+    followUp.timer = setTimeout(() => { this.settleFollowUp(followUp, "injected"); }, FOLLOW_UP_REFUSAL_WINDOW_MS);
+    followUp.timer.unref?.();
+  }
+
+  private settleFollowUp(followUp: FollowUp, outcome: "injected" | "promptRequired" | Error): void {
+    clearTimeout(followUp.timer);
+    const settle = followUp.settle;
+    followUp.settle = null;
+    settle?.(outcome);
+  }
+
+  /** Marks one prompt answered; true when a later prompt has taken the turn over from it. */
+  private settlePrompt(id: number): boolean {
+    const followUp = this.followUps.get(id);
+    if (followUp) {
+      this.followUps.delete(id);
+      this.settleFollowUp(followUp, "injected");
+      return id < this.lastFollowUpId;
+    }
+    this.basePromptAnswered = true;
+    return this.followUps.size > 0 || this.lastFollowUpId >= FIRST_FOLLOW_UP_ID;
+  }
+
+  /** After a prompt's answer: another prompt is still being worked on, or a refused one can go now. */
+  private continuesWithFollowUp(): boolean {
+    if (!this.basePromptAnswered || this.followUps.size > 0) return true;
+    const next = this.heldFollowUps.shift();
+    if (!next) return false;
+    this.sendFollowUp(next, this.sendLive!);
+    return true;
+  }
+
+  /**
+   * An error that is not this turn's failure: a runtime refusing a second
+   * prompt while the first is active (kept until that one ends), or reporting
+   * a prompt it gave up for a later one. An account or service failure is
+   * always the turn's own.
+   */
+  private setAsideFollowUpError(message: Record<string, unknown>, send: Send): boolean {
+    if (this.askedUser || this.yieldRequested || !this.isPromptResponse(message.id)) return false;
+    if (SESSION_PRESERVING_FAILURES.has(normalizeAcpFailure(this.input.runtime_key, message.error).category)) return false;
+    const id = message.id as number;
+    const followUp = this.followUps.get(id);
+    if (!followUp) {
+      if (this.followUps.size === 0) return false;
+      this.basePromptAnswered = true;
+      this.answerInterrupted = true;
+      return true;
+    }
+    if (!followUp.settle) return false;
+    clearTimeout(followUp.timer);
+    this.followUps.delete(id);
+    const busy = !this.basePromptAnswered || this.followUps.size > 0;
+    if (busy) this.heldFollowUps.push(followUp);
+    // The first prompt ended while the refusal was on its way: the session is free now.
+    else if (followUp.attempts < 2) this.sendFollowUp(followUp, send);
+    else {
+      this.followUps.set(id, followUp);
+      return false;
+    }
+    return true;
+  }
+
+  /** The turn ends without them: one not sent was not received, one just sent may have been. */
+  private dropFollowUps(reason: string): void {
+    for (const followUp of this.followUps.values()) this.settleFollowUp(followUp, new Error(reason));
+    for (const followUp of this.heldFollowUps.splice(0)) this.settleFollowUp(followUp, "promptRequired");
+    for (const release of this.awaitingPrompt.splice(0)) release(false);
   }
 
   private hasChildWork(): boolean {
@@ -949,7 +1111,7 @@ export class AcpController implements CliStdioController {
         return this.sendNextConfig(send, closeStdin);
       }
       if (selection.category === "model") {
-        this.fail(`${this.label()} ACP did not advertise the requested model option`, closeStdin);
+        this.failSelection(selection, `${this.label()} ACP did not advertise the requested model option`, closeStdin);
         return true;
       }
       this.configIndex += 1;
@@ -961,7 +1123,8 @@ export class AcpController implements CliStdioController {
         this.configIndex += 1;
         return this.sendNextConfig(send, closeStdin);
       }
-      this.fail(
+      this.failSelection(
+        selection,
         `${this.label()} ACP advertised session option '${selection.id}' with a different shape`,
         closeStdin,
       );
@@ -991,7 +1154,8 @@ export class AcpController implements CliStdioController {
         this.configIndex += 1;
         return this.sendNextConfig(send, closeStdin);
       }
-      this.fail(
+      this.failSelection(
+        selection,
         `${this.label()} ACP did not advertise value '${String(selection.value)}' for session option '${selection.id}'${this.unshareableLoginHint(selection)}`,
         closeStdin,
       );
@@ -1013,6 +1177,19 @@ export class AcpController implements CliStdioController {
       if (!this.input.attributed_model) this.selectedModel = option.currentValue;
       this.configIndex += 1;
       return this.sendNextConfig(send, closeStdin);
+    }
+    // The same for a session reported on the symbolic `default` choice: the Claude adapter matches `default` first when
+    // it resumes, so a session on the model `default` stands for reports `default`, never the choice it was started
+    // with. Asking for that choice changes nothing. A session on any other model reports that model and is still held.
+    if (selection.category === "model" && this.input.runtime_session_id
+      && this.input.allow_resumed_model_change === false
+      && typeof option.currentValue === "string" && typeof selection.value === "string") {
+      const same = concreteChoiceOfDefault(option, option.currentValue, selection.value);
+      if (same) {
+        if (!this.input.attributed_model) this.selectedModel = same;
+        this.configIndex += 1;
+        return this.sendNextConfig(send, closeStdin);
+      }
     }
     if (selection.category === "model" && this.input.runtime_session_id
       && this.input.allow_resumed_model_change === false) {
@@ -1086,6 +1263,15 @@ export class AcpController implements CliStdioController {
       },
     });
     this.sentPromptCount += 1;
+    this.reportSessionProgress();
+    if (this.lastPromptSent()) for (const release of this.awaitingPrompt.splice(0)) release(true);
+  }
+
+  /** Only a prompted session holds anything to come back to. */
+  private reportSessionProgress(): void {
+    if (this.prompted && this.sessionId) {
+      this.input.on_session_progress?.({ session_id: this.sessionId, context_window: this.contextWindow });
+    }
   }
 
   private promptCount(): number {
@@ -1097,10 +1283,17 @@ export class AcpController implements CliStdioController {
     this.phaseStartedAt = Date.now();
   }
 
+  /** Ends the launch on an option its session does not offer or apply; for the model, that is a stated refusal of it. */
+  private failSelection(selection: AcpSessionConfigSelection | undefined, message: string, closeStdin: () => void): void {
+    if (selection?.category === "model") this.modelSelectionRefused = true;
+    this.fail(message, closeStdin);
+  }
+
   private fail(message: string, closeStdin: () => void): void {
     this.error = message;
     this.pendingSteer?.settle(new Error(message));
     this.pendingSteer = null;
+    this.dropFollowUps(message);
     closeStdin();
   }
 
@@ -1130,6 +1323,7 @@ export class AcpController implements CliStdioController {
   }
 
   private completeInterruptedTurn(closeStdin: () => void): void {
+    this.dropFollowUps("The turn was interrupted");
     this.completed = true;
     this.enterPhase("terminal");
     closeStdin();
@@ -1207,7 +1401,13 @@ export class AcpController implements CliStdioController {
 
   private captureConfigOptions(result: Record<string, unknown>): void {
     if (Array.isArray(result.configOptions)) {
-      this.advertisedConfigOptions = result.configOptions.map(record);
+      // ACP makes `category` optional and saved selections hold `null` for a missing one
+      // (`parseAcpWireConfigOptions`); without the same shape here, an uncategorized option such as
+      // Claude's `agent` reads as withdrawn.
+      this.advertisedConfigOptions = result.configOptions.map((entry) => {
+        const option = record(entry);
+        return { ...option, category: stringField(option, "category")?.trim() || null };
+      });
       this.captureSelectedModel(result);
     }
   }
@@ -1220,11 +1420,14 @@ export class AcpController implements CliStdioController {
     this.contextWindow = { used, size };
     this.usageUpdates += 1;
     this.usageUpdatesUsedTotal += used;
+    this.reportSessionProgress();
   }
 
   private canReadClaudeReceipts(): boolean {
-    // The pinned wrapper supports a filter for turn-level SDK results.
-    return this.input.runtime_key === "claude_code" && !this.input.attributed_model && this.acp?.version === "0.101.0";
+    // The wrapper filters turn-level SDK results from 0.101.0 on; `captureClaudeResult` checks what each one holds.
+    const version = this.acp?.version?.match(/^(\d+)\.(\d+)\.\d+(?:$|\+)/);
+    return this.input.runtime_key === "claude_code" && !this.input.attributed_model && !!version
+      && (Number(version[1]) > 0 || Number(version[2]) >= 101);
   }
 
   /** Consume numeric fields only. Never forward the vendor's raw result to Run events. */
@@ -1324,6 +1527,23 @@ function aliasNamesOnlyChoice(option: Record<string, unknown>, value: string, al
     return choice && acpModelChoiceNamesAlias({ value: choice, name: stringField(candidate, "name") }, alias) ? [choice] : [];
   });
   return named.length === 1 && named[0] === value;
+}
+
+/**
+ * The concrete choice of a pair in which one side is the symbolic `default`
+ * and the runtime itself says both are one model now: the `default` choice's
+ * description is the display name of exactly one other advertised choice, and
+ * that is the pair's other side. Null when it does not say so — another model,
+ * a description that names none or several, or a pair without `default`.
+ */
+function concreteChoiceOfDefault(option: Record<string, unknown>, left: string, right: string): string | null {
+  if ((left === "default") === (right === "default")) return null;
+  const concrete = left === "default" ? right : left;
+  const choices = advertisedChoices(option);
+  const resolved = stringField(choices.find((choice) => stringField(choice, "value") === "default") ?? {}, "description");
+  if (!resolved) return null;
+  const named = choices.filter((choice) => stringField(choice, "value") !== "default" && stringField(choice, "name") === resolved);
+  return named.length === 1 && stringField(named[0]!, "value") === concrete ? concrete : null;
 }
 
 function advertisedChoices(option: Record<string, unknown>): Record<string, unknown>[] {

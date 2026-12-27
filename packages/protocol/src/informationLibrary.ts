@@ -97,6 +97,8 @@ export const InformationLibrarySearchQuerySchema = z.object({
   q: z.string().trim().min(1).max(200),
   space_id: IdSchema.optional(),
   project_id: IdSchema.optional(),
+  /** `text`: only live material read in full whose extracted text has the words, for a page that searches titles itself (Reading, a Project's Materials). */
+  match: z.enum(["all", "text"]).default("all"),
   limit: z.coerce.number().int().min(1).max(50).default(20),
   cursor: z.string().min(1).max(4200).optional(),
 }).strict().refine(q => !q.project_id || q.space_id, { message: "project_id requires space_id", path: ["project_id"] });

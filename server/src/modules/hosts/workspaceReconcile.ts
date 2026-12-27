@@ -11,7 +11,8 @@ import type {Queryable} from '../routeUtils/common.js';
 import {withQueryableTransaction} from '../routeUtils/common.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import {sharedHostConnectionRegistry,type HostConnectionRegistry} from './connectionRegistry.js';
-import {enqueueWorkspaceCleanup,refreshCleanupSummary,replaceableSourceCleanup,type WorkspaceCleanupResource} from './workspaceCleanup.js';
+import { enqueueWorkspaceCleanup, replaceableSourceCleanup, type WorkspaceCleanupResource } from "./workspaceCleanup.js";
+import { refreshCleanupSummary } from "./workspaceCleanupSummary.js";
 import {workspaceLocationFrame} from './workspaceLocation.js';
 import {workspaceReference,type ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.js';
 import {canWriteProject} from '../projects/access.js';
@@ -148,12 +149,13 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
   // Retention: a proven-closed source (retired or not) is offered for release
   // after its grace. The cleanup Job re-assesses, observes the tip and lets the
   // Host prove it; offline Hosts simply wait for reconnect.
-  await offerRetention(db,w,user);
+  // A missing reading of a ready workspace waits for this pass's own inspection.
+  const missing=await offerRetention(db,w,user,w.state!=='retired');
   // A retired owner can deliver its already-recorded cleanup only. It never
   // refreshes executable state, creates checkpoints, or reopens a vendor session.
   if(w.state==='retired')continue;
   const active=(await db.query(`SELECT 1 FROM execution_workspace_runs b JOIN runs r ON r.id=b.run_id WHERE b.workspace_id=$1 AND (b.checkpoint_state<>'saved' OR r.status IN ('queued','running','cancelling','waiting_for_dependency','waiting_for_review')) LIMIT 1`,[w.id])).rowCount;
-  if(active)continue;
+  if(active){if(missing)await offerRetention(db,w,user);continue;}
   const inspection=await hosts.requestTaskBranch(w.execution_host_id,'execution_workspace_command',{workspace:await workspaceLocationFrame(db,w,workspaceReference(w),workspaceRoot),action:'inspect',operation_id:randomUUID(),retain_branch:true});
   if(!inspection.ok||!inspection.inventory)continue;
   const inventory=inspection.inventory;
@@ -184,6 +186,10 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
     await archiveRetiredWorkspaceThreads(tx,w);
    }
   });
+  if(missing){
+   const current=(await db.query<Pick<typeof w,'cleanup_json'|'retention_json'>>('SELECT cleanup_json,retention_json FROM execution_workspaces WHERE id=$1',[w.id])).rows[0];
+   if(current)await offerRetention(db,{...w,...current},user);
+  }
   await scanLocationRefs(db,w,hosts,workspaceRoot);
   }catch(error){
    const message=error instanceof Error?error.message:String(error);
@@ -214,19 +220,22 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
 const REFS_SCAN_INTERVAL="interval '6 hours'";
 /** Pages (of 500 refs) read per reconciliation pass; a longer scan resumes from its cursor next pass. */
 const REFS_SCAN_PAGES_PER_PASS=10;
-/** Enqueue (at most one) source cleanup for a reclaimable or grace-period owner. */
-async function offerRetention(db:Queryable,w:ExecutionWorkspaceRow & {cleanup_json:Record<string,WorkspaceCleanupResource>;retention_json?:Record<string,unknown>;host_reclaim?:number|null},user:string){
- if(!hostReleasesRefs(w.host_reclaim))return;
+/** Enqueue (at most one) source cleanup for a reclaimable or grace-period owner.
+ * Returns whether the branch reads as missing; `awaitInspection` leaves that reading
+ * unrecorded, because it rests on an earlier inventory the caller is about to renew. */
+async function offerRetention(db:Queryable,w:ExecutionWorkspaceRow & {cleanup_json:Record<string,WorkspaceCleanupResource>;retention_json?:Record<string,unknown>;host_reclaim?:number|null},user:string,awaitInspection=false):Promise<boolean>{
+ if(!hostReleasesRefs(w.host_reclaim))return false;
  const stored=w.retention_json??{};
- if(stored.state==='reclaimed'||stored.state==='reclaiming')return;
+ if(stored.state==='reclaimed'||stored.state==='reclaiming')return false;
  const assessment=await assessWorkspaceRetention(db,w.id);
+ if(awaitInspection&&assessment.state==='missing')return true;
  // Persist only a changed (or hour-old) assessment: retained owners stay visible
  // without a write every scan, and retired ones are re-checked hourly.
  const stale=typeof stored.assessed_at!=='string'||Date.parse(stored.assessed_at)<Date.now()-3600_000;
  if(stale||stored.state!==assessment.state||stored.reason!==assessment.reason)await recordRetention(db,w.id,{state:assessment.state,reason:assessment.reason,reclaim_after:assessment.reclaim_after});
- if(assessment.state!=='reclaimable'&&assessment.state!=='grace')return;
+ if(assessment.state!=='reclaimable'&&assessment.state!=='grace')return assessment.state==='missing';
  const current=w.cleanup_json?.[`source-g${w.generation}`];
- if(!replaceableSourceCleanup(current))return;
+ if(!replaceableSourceCleanup(current))return false;
  // When the release is due: now, or at the end of its grace.
  const due=assessment.state==='grace'&&assessment.reclaim_after?Date.parse(assessment.reclaim_after):Date.now();
  // A Job parked on an older timer (the 24-hour idle rule of a then-retained
@@ -234,11 +243,12 @@ async function offerRetention(db:Queryable,w:ExecutionWorkspaceRow & {cleanup_js
  // One already due within a minute of the release is left alone.
  if(current&&current.state!=='cleaned'){
   const parked=current.next_retry_at?Date.parse(current.next_retry_at):(await db.query<{at:Date}>(`SELECT MIN(scheduled_at) AS at FROM jobs WHERE job_type='execution_workspace_cleanup' AND status='pending' AND payload_json @> $1::jsonb`,[JSON.stringify({workspace_id:w.id,operation_id:current.operation_id})])).rows[0]?.at?.getTime()??Date.now();
-  if(parked<=due+60_000)return;
+  if(parked<=due+60_000)return false;
  }
  const tip=w.head_commit??w.base_commit;
- if(!tip)return;
+ if(!tip)return false;
  await enqueueWorkspaceCleanup(db,w,{id:w.id,generation:w.generation},tip,true,user,undefined,undefined,assessment.state==='grace'?new Date(due):'now');
+ return false;
 }
 
 /**

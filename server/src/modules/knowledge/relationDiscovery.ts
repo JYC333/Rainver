@@ -1,3 +1,4 @@
+import { publicToAgentsNoteSql } from "../access/noteAgentPrivacy.js";
 import { randomUUID } from "node:crypto";
 import type {
   RelationDiscoveryCandidate,
@@ -10,7 +11,8 @@ import type { Queryable } from "../routeUtils/common.js";
 import { objectStatusJoinSql, objectStatusSql } from "../../db/objectStatusSql.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { loadSourcePolicySnapshots } from "../retrieval/sourcePolicy.js";
-import { objectSourceLineage, readableLineages, sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
+import { readableLineages } from "../retrieval/objectSourceConnections.js";
+import { objectSourceLineage, sourcedObjectKey } from "../retrieval/objectLineageRead.js";
 import { hasDeclaration } from "../ontology/linkTypes.js";
 
 /**
@@ -362,6 +364,7 @@ async function loadVisibleNotes(
       WHERE n.space_id = $1
         AND so.deleted_at IS NULL
         AND n.status = 'active'
+        AND ${publicToAgentsNoteSql("n.space_id", "n.object_id")}
         AND ${readableClause("$2")}
       ORDER BY so.updated_at DESC, n.object_id DESC
       LIMIT $3`,

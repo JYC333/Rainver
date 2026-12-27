@@ -18,6 +18,7 @@ vi.mock('../api/client', () => ({
     ]),
   },
   homeApi: { summary: vi.fn() },
+  spacesApi: { getRetrievalSettings: vi.fn().mockResolvedValue({ context_ops_review_mode: 'private_only', context_ops_scan_mode: 'admins' }) },
   informationDigestsApi: { reading: vi.fn().mockResolvedValue({items:[],total:0,next_cursor:null}) },
 }))
 
@@ -34,7 +35,7 @@ vi.mock('../contexts/SpaceContext', () => ({
       { id: 'team-1', name: 'Acme Team', type: 'team', role: 'member', created_at: '', updated_at: '' },
     ],
     personalSpaceId: 'personal-1',
-    activeSpaceId: 'personal-1',
+    activeSpaceId: null,
     preferredSpaceId: 'personal-1',
   }),
 }))
@@ -113,6 +114,19 @@ describe('HomePage (user-scoped Today Command Center)', () => {
     fireEvent.click(within(personal).getByRole('button'))
     expect(screen.getByTestId('where')).toHaveTextContent('/agent-work?space=personal-1')
     needsYou.value = 0; needsYou.items = []
+  })
+
+  it('opens its totals over all Spaces, and asks which Space only for what one Space has alone', async () => {
+    function Where() { const { pathname, search } = useLocation(); return <p data-testid="where">{pathname + search}</p> }
+    render(<MemoryRouter future={routerFuture}><HomePage /><Where /></MemoryRouter>)
+    await waitForHomeData()
+    const go = (name: RegExp) => { fireEvent.click(screen.getByRole('button', { name })); return screen.getByTestId('where').textContent }
+    expect(go(/Proposals waiting/i)).toBe('/proposals')
+    expect(go(/^Briefs/i)).toBe('/artifacts')
+    expect(go(/^Maintenance scans/i)).toBe('/automations')
+    expect(go(/^Source governance/i)).toBe('/choose-space?to=%2Fsources')
+    // Only the person's own Space offers Context Health, so there is nothing to choose.
+    expect(go(/^Context health/i)).toBe('/spaces/personal-1/context-ops')
   })
 
   it('says so when it cannot tell which Space has work waiting', async () => {

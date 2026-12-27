@@ -35,16 +35,19 @@ SpaceMembership: id, space_id, user_id, role, status
 - `seedSpaceDefaults` seeds the code-owned [builtin Skill catalog](skills.md#paths-and-invariants)
   inside the Space creation transaction. It creates immutable Space-local
   package/source rows without seeding Skill bindings. Startup also syncs the
-  catalog into existing Spaces.
+  catalog into existing Spaces. The same creation transaction seeds the seven
+  bilingual Note types. A bounded scheduler sweep fills the catalog for
+  existing Spaces. See [Note types](knowledge-base.md#note-types-properties-tags-and-views).
 - A non-personal Space owner/admin can create a seven-day email-bound invitation. The same fragment link authorizes a new account's registration and Space membership, or lets an existing active account with that email accept membership through an authenticated, atomic claim. Personal Spaces cannot invite additional members.
 - Space writes are core operations (`server/src/modules/spaces/operations.ts`, writers in `writers.ts`; human API only, keyed, identity-only receipts): `space.create` (`POST /spaces`; household or team, creator becomes owner), `space.invitation.create` / `space.invitation.accept`, `space.snapshot_defaults.update`, `space.content_egress.update` and `space.retrieval_settings.update`. The person's user and membership rows are held `FOR SHARE` until commit, so a concurrent role change, exit or account disable serializes against the write; owner/admin standing is required again before a replayed receipt is released. The caller generates the invitation secret (256-bit base64url) and keeps it for the claim link; the server stores only its hash and the fingerprint keys it, so no receipt or replay can disclose it. An embedding-dimension change queues the existing retrieval embedding backfill Job in the same transaction. Reads stay the legacy GET routes in `routes.ts`.
 - The Web personal Assistant shares the browser reads for Space detail,
   members, snapshot defaults and the copy-out setting. The URL names the
   Space whose active membership the reader checks. Model delivery is
   attributed to that Space and, for a roster, to the users returned.
-- The Web app reads the active Space from the URL. Choosing a Space in the
-  shell switcher opens `/spaces/:spaceId/today`. For a Space you can access,
-  opening `/spaces/:spaceId` directly redirects to its Command Center.
+- The Web app reads the active Space from the URL. The
+  [Shell switcher](product-shell.md#current-navigation) opens the selected
+  Space’s list or Today page and offers every list over all Spaces. A direct
+  `/spaces/:spaceId` link still redirects to that Space’s Command Center.
 - `SpaceContext` sets the transport's default Space from the active route or
   the preferred Space when available. The transport sends `X-Rainver-Space-Id`
   by default, using an explicit `spaceId` when supplied. Requests such as the

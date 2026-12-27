@@ -17,9 +17,14 @@ on:
 permissions:
   contents: read
 
+env:
+  # The schedule and a default manual run test the newest stable ACP adapters.
+  ACP_CANDIDATES: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.browser_layouts) }}
+
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # Not `ubuntu-latest`: the locked Playwright has no Chromium for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
 
     steps:
@@ -29,24 +34,17 @@ jobs:
           # Operation cutover tests compile the actual pre-core server revision.
           fetch-depth: 0
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Set up the workspace
+        uses: ./.github/actions/setup-workspace
         with:
-          node-version-file: .nvmrc
-          cache: pnpm
+          acp-candidates: ${{ env.ACP_CANDIDATES }}
 
-      - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Resolve current stable ACP candidates
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.browser_layouts)
+      - name: Check server dependency directions and cycles
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          pnpm --filter @rainver/host-adapters --filter @rainver/host-daemon update @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp --latest --ignore-scripts
-          pnpm --filter @rainver/server update @agentclientprotocol/sdk --latest --ignore-scripts
-          node tools/acp/prepare-adapters.mjs --resolve-candidates packages/host-adapters packages/host-daemon
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then BASE=HEAD~1; fi
+          node tools/merge-checks.mjs imports "$BASE"
 
       - name: Build protocol
         run: pnpm --filter @rainver/protocol build
@@ -57,7 +55,7 @@ jobs:
       # Loads the real package configs; the web config imports the built
       # protocol, which must already include any resolved ACP candidates.
       - name: Test test infrastructure
-        run: node --test tools/vitest/budgetReporter.test.mjs tools/typescript/prepareIncremental.test.mjs
+        run: node --test tools/vitest/budgetReporter.test.mjs tools/vitest/workerBudget.test.mjs tools/vitest/executedTests.test.mjs tools/typescript/prepareIncremental.test.mjs
 
       - name: Test protocol
         run: pnpm --filter @rainver/protocol test
@@ -132,29 +130,26 @@ jobs:
       - name: Server schema baseline is in sync
         run: pnpm --filter @rainver/server schema:check
 
-      # The Server suite drives the plugin platform and two Applications flows
-      # through Vite dev, and Task Detail through a build checked against
-      # the checkout (apps/web/buildInputs.ts). Web also tests that build.
       # Playwright Core downloads no browser on install.
       - name: Build web for browser cases
         id: web_build
         run: pnpm --filter @rainver/web build
 
-      - name: Install Chromium for Web and Server browser cases
-        id: chromium
-        run: pnpm --filter @rainver/web exec playwright-core install --with-deps chromium
+      # The update cases switch a tab from this release to the one above. Same
+      # source, but its page scripts have other names.
+      - name: Build the previous web release for update cases
+        run: pnpm --filter @rainver/web exec vite build --mode pwa-previous --outDir "$RUNNER_TEMP/web-previous" --emptyOutDir
 
-      - name: Test PWA reconnect, browser account lifecycle and Project notifications
+      - name: Install Chromium and WebKit for Web browser cases
+        id: chromium
+        run: pnpm --filter @rainver/web exec playwright-core install --with-deps chromium webkit
+
+      - name: Test PWA updates and reconnect, browser account lifecycle and Project notifications
+        env:
+          PWA_PREVIOUS_BUILD_DIR: ${{ runner.temp }}/web-previous
         run: pnpm --filter @rainver/web test:browser
 
       # Keep the Chromium failure on this job while collecting the remaining results.
-      - name: Test server
-        if: ${{ !cancelled() && steps.web_build.outcome == 'success' }}
-        env:
-          REQUIRE_TEST_POSTGRES: "true"
-          TESTCONTAINERS_REUSE_ENABLE: "false"
-        run: pnpm --filter @rainver/server test
-
       - name: Typecheck web
         if: ${{ !cancelled() && steps.web_build.outcome == 'success' }}
         run: pnpm --filter @rainver/web typecheck
@@ -167,13 +162,56 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.browser_layouts && steps.web_build.outcome == 'success' && steps.chromium.outcome == 'success' }}
         run: pnpm --filter @rainver/web test:layout
 
+  # The longest suite by far, apart so that it stays clear of the job limit.
+  # The shards together are the unfiltered run, load test included.
+  server-tests:
+    name: server tests (${{ matrix.shard }}/3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          # Operation cutover tests compile the actual pre-core server revision.
+          fetch-depth: 0
+
+      - name: Set up the workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          acp-candidates: ${{ env.ACP_CANDIDATES }}
+
+      # The suite drives the plugin platform and two Applications flows
+      # through Vite dev, and Task Detail through a build checked against
+      # the checkout (apps/web/buildInputs.ts). It stages the built agent CLI.
+      - name: Build what the server tests open
+        run: |
+          pnpm --filter '@rainver/web...' build
+          pnpm --filter @rainver/agent-cli build
+
+      - name: Install Chromium for Server browser cases
+        id: chromium
+        run: pnpm --filter @rainver/web exec playwright-core install --with-deps chromium
+
+      - name: Test server
+        # A missing browser fails its own cases; the rest still report.
+        if: ${{ !cancelled() && (steps.chromium.outcome == 'success' || steps.chromium.outcome == 'failure') }}
+        env:
+          REQUIRE_TEST_POSTGRES: "true"
+          TESTCONTAINERS_REUSE_ENABLE: "false"
+        run: pnpm --filter @rainver/server test --shard=${{ matrix.shard }}/3
+
   # Production deploys pull these images instead of building on the host, so
   # the artifact that reaches a prod machine is the one this run verified.
   # Publish the immutable images first. The channel moves only when all are available.
   # Pushing with GITHUB_TOKEN links each GHCR package to this repository, so
   # it inherits the repository's visibility (public here) without manual setup.
   publish-images:
-    needs: verify
+    needs: [verify, server-tests]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 45

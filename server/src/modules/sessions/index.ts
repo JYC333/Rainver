@@ -13,5 +13,5 @@ export {
 } from "./routes.js";
 
 export { visibleRoomTranscriptSql, visibleRoomTranscriptAgainstHeadSql, visibleMessagePathSql, visibleMessagePathAgainstHeadSql } from "./messagePath.js";
-export { openHumanQuestionSql } from "./messagePath.js";
-export { attentionSessionReadSql, assertConversationReadable } from "./attentionRead.js";
+export { messageStartedRunSql, openHumanQuestionSql } from "./messagePath.js";
+export { attentionSessionReadSql, assertConversationReadable, replyRevisionSql } from "./attentionRead.js";

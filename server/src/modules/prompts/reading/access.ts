@@ -1,3 +1,4 @@
+import type { ReadGeneratedVersion } from "../../evolution/assetAccess.js";
 import { EvolutionAssetRefusal } from "../../evolution/assetRefusal.js";
 import {PromptRepository} from '../repository.js';
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
@@ -10,8 +11,8 @@ export async function readingAsset(db:Queryable,identity:SpaceUserIdentity,write
  if(write)await assertCanWriteAssetOwnerScope(db,identity,found.row);
  return found.row;
 }
-export async function readingCandidate(db:Queryable,identity:SpaceUserIdentity,id:string,projectId:string|null,key=READING_METHOD_KEY){
- const asset=await readingAsset(db,identity);const versions=await new PromptRepository(db).listVersions(identity,key);
+export async function readingCandidate(db:Queryable,identity:SpaceUserIdentity,id:string,projectId:string|null,readGeneratedVersion:ReadGeneratedVersion,key=READING_METHOD_KEY){
+ const asset=await readingAsset(db,identity);const versions=await new PromptRepository(db,readGeneratedVersion).listVersions(identity,key);
  const version=versions.find(v=>v.id===id);
  if(!version || !['draft','candidate','testing'].includes(String(version.status)))throw new EvolutionAssetRefusal(409,'Choose a current draft/candidate reading method');
  if(version.scope_type!==(projectId?'project':'space') || version.scope_id!==(projectId??identity.spaceId))throw new HttpError(403,'Candidate scope does not match this comparison');

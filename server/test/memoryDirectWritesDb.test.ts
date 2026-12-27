@@ -9,7 +9,7 @@ import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { PgMemoryReadRepository } from "../src/modules/memory/repository.js";
 import { PgMemoryApplyRepository, type ApplyProposal } from "../src/modules/memory/memoryApplyRepository.js";
 import { withQueryableTransaction } from "../src/modules/routeUtils/common.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { getProjectUpdates } from "../src/modules/projectWork/updatesReadModel.js";
 import { undoProjectUpdate } from "../src/modules/projectWork/updateUndo.js";
 import { SystemActionDispatcher } from "../src/modules/systemActions/systemActionDispatcher.js";

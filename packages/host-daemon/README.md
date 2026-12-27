@@ -11,7 +11,7 @@ and the existing 30-day retired sweep. Unknown content never expires implicitly.
 
 `rainver-host` connects a machine you own to a Rainver control plane and runs
 as a systemd user service. The target machine does not need this repository or
-pnpm. The installer uses an existing Node.js 24 installation when available
+pnpm. The installer uses an existing Node.js 26 installation when available
 (another major, such as 25, does not qualify); otherwise it downloads one
 shared fallback runtime, which every later update reuses rather than
 downloading again.
@@ -139,6 +139,21 @@ Automatic checks can be toggled later without pairing again:
 rainver-host update --auto-update
 rainver-host update --no-auto-update
 ```
+
+## Memory limit
+
+The service, with every Agent and what they run, may use 70% of the machine's
+memory. At the limit Linux ends a process inside the service, an Agent or its
+children before the daemon, and the rest of the machine keeps running.
+
+```bash
+rainver-host memory-limit          # the limit and what is in use
+rainver-host memory-limit 50%      # or a size such as 24G
+rainver-host memory-limit default  # back to 70%
+rainver-host memory-limit off
+```
+
+A change takes effect at once and survives updates.
 
 The default channel is `stable`. Switch channel explicitly when needed:
 
@@ -272,7 +287,7 @@ installer at them through `file://`:
 ```
 
 The command builds the protocol/workspace dependencies, Host daemon, ACP
-adapter pack, and a Node 24 fallback for the current Linux architecture. It
+adapter pack, and a Node 26 fallback for the current Linux architecture. It
 uses a unique `local-...` build id, disables automatic updates for the local
 install, and preserves the existing Host config and login state. No GitHub
 release or push is involved.
@@ -289,9 +304,9 @@ RAINVER_HOST_RELEASE_BASE_URL=file:///tmp/rainver-host-release \
 ```
 
 The helper refuses to overwrite an existing output directory. It is intended
-for a Linux Host running Node 24, matching the supported Host runtime.
+for a Linux Host running Node 26, matching the supported Host runtime.
 
-Claude ACP still requires awaited SDK cleanup in the tested 0.101.0 release.
+Claude ACP still requires awaited SDK cleanup in the release the repository pins.
 `src/acpAdapterCompatibility.ts` supplies one idempotent, source-layout-guarded
 preparation step, shared by workspace postinstall, release packs and Host npm
 materialization. Unknown upstream layouts fail candidate installation and keep
@@ -390,8 +405,11 @@ use Google’s platform manifests and SHA-512 integrity checks. Use the Host’s
 login dialog to authenticate the selected copy through its advertised methods.
 
 Each Agent/container gets its own `--gemini-dir` state root. The installation’s
-`.gemini/antigravity-cli/antigravity-oauth-token` is linked into that profile;
-sessions, settings and built-in skills remain isolated. Delivered skills are
+login files in `.gemini/antigravity-cli/` (`antigravity-oauth-token`, and the
+`-unified` and `-unified-session` files that `agy login` writes) are linked into
+that profile. Several accounts are available under WSL and on Linux without a
+session bus; with one, the CLI may keep every login in the same keyring entry.
+Sessions, settings and built-in skills remain isolated. Delivered skills are
 listed in the profile’s official `config/skills.json` manifest. The Host does
 not import credentials from other Antigravity applications. Quota inspection
 uses the official CLI status-line JSON with temporary session settings. It sends
@@ -440,6 +458,21 @@ For repository development, run `pnpm run verify` from this package to prepare
 workspace dependencies once and run types plus tests. Independent `typecheck`
 and `test` commands still prepare their dependencies; warm library builds use
 TypeScript incremental content checks. See [Commands](../../.agent/COMMANDS.md).
+
+### Protected workspace folders
+
+The Changes card offers the oldest protected source folder for review under
+the workspace lease. The Host reports an opaque token, date and verification
+summary. A confirmed separate recovery moves the directory intact under
+`workspace-recovered/<location>/<token>` inside the Host configuration directory.
+Inspect recovered files as data. A recovered Git pointer may refer to another
+checkout. Never run Git in this directory or use it as the active checkout.
+
+Only a proven duplicate can be removed. Normal inspection is read-only.
+Unlaunched checkpoint recovery can resolve a duplicate after confirmed exit
+and a clean, unchanged source proof. Unknown files remain protected.
+New snapshots of owner-declared `dist` directories enter expiry after 24 hours.
+Other declarations and existing captures keep their 30-day term.
 
 ### Ignored recovery pagination and receipt expiry
 

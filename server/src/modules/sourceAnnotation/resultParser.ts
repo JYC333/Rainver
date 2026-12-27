@@ -10,6 +10,7 @@ import {
   type AnnotationDepth,
   type AnnotationGenre,
 } from "./vocabulary.js";
+import { objectValue } from "../routeUtils/values.js";
 
 export const SOURCE_ANNOTATION_SCHEMA_ID = "source_annotation.result.v2";
 
@@ -98,7 +99,7 @@ export function parseSourceAnnotationResult(
   } catch {
     throw new SourceAnnotationParseError("invalid_json", "annotation output is not valid JSON");
   }
-  const root = recordValue(parsed);
+  const root = objectValue(parsed);
   if (root.schema !== undefined && root.schema !== SOURCE_ANNOTATION_SCHEMA_ID) {
     throw new SourceAnnotationParseError(
       "unexpected_schema",
@@ -113,7 +114,7 @@ export function parseSourceAnnotationResult(
   const annotations: ParsedItemAnnotation[] = [];
   const rejected: { source_item_id: string; reason: string }[] = [];
   for (const raw of root.annotations) {
-    const entry = recordValue(raw);
+    const entry = objectValue(raw);
     const itemId = typeof entry.source_item_id === "string" ? entry.source_item_id.trim() : "";
     if (!itemId || !requested.has(itemId)) {
       rejected.push({ source_item_id: itemId || "(missing)", reason: "unrequested_item" });
@@ -188,8 +189,4 @@ export function normalizeTopicCandidates(value: unknown): string[] {
     if (out.length >= MAX_TOPIC_CANDIDATES) break;
   }
   return out;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

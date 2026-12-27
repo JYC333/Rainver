@@ -11,6 +11,7 @@ interface ProjectFolderExecutionConfigRow {
   forbidden_paths_json: unknown;
   test_commands_json: unknown;
   build_commands_json: unknown;
+  conversation_merge_json: unknown;
   architecture_boundaries_json: unknown;
   validation_recipe_id: string | null;
   created_at: unknown;
@@ -20,7 +21,7 @@ interface ProjectFolderExecutionConfigRow {
 const COLUMNS = `
   id, space_id, project_folder_id, repo_type, tech_stack_json, important_paths_json,
   forbidden_paths_json, test_commands_json, build_commands_json,
-  architecture_boundaries_json, validation_recipe_id, created_at, updated_at
+  conversation_merge_json, architecture_boundaries_json, validation_recipe_id, created_at, updated_at
 `;
 
 export class ProjectFolderExecutionConfigRepository {
@@ -66,12 +67,12 @@ export class ProjectFolderExecutionConfigRepository {
          id, space_id, project_folder_id, repo_type, tech_stack_json,
          important_paths_json, forbidden_paths_json, test_commands_json,
          build_commands_json, architecture_boundaries_json,
-         validation_recipe_id, created_at, updated_at
+         validation_recipe_id, created_at, updated_at, conversation_merge_json
        ) VALUES (
          $1, $2, $3, $4, $5::jsonb,
          $6::jsonb, $7::jsonb, $8::jsonb,
          $9::jsonb, $10::jsonb, $11,
-         $12, $12
+         $12, $12, $13::jsonb
        )
        RETURNING ${COLUMNS}`,
       [
@@ -87,6 +88,7 @@ export class ProjectFolderExecutionConfigRepository {
         json(body.architecture_boundaries_json, {}),
         optionalString(body.validation_recipe_id),
         now,
+        JSON.stringify(body.conversation_merge_json ?? null),
       ],
     );
     return out(rows.rows[0]!);
@@ -112,6 +114,7 @@ export class ProjectFolderExecutionConfigRepository {
               build_commands_json = CASE WHEN $13::boolean THEN $14::jsonb ELSE build_commands_json END,
               architecture_boundaries_json = CASE WHEN $15::boolean THEN $16::jsonb ELSE architecture_boundaries_json END,
               validation_recipe_id = CASE WHEN $17::boolean THEN $18 ELSE validation_recipe_id END,
+              conversation_merge_json = CASE WHEN $20::boolean THEN $21::jsonb ELSE conversation_merge_json END,
               updated_at = $19
         WHERE project_folder_id = $1 AND space_id = $2
         RETURNING ${COLUMNS}`,
@@ -135,6 +138,8 @@ export class ProjectFolderExecutionConfigRepository {
         Object.hasOwn(body, "validation_recipe_id"),
         optionalString(body.validation_recipe_id),
         now,
+        Object.hasOwn(body, "conversation_merge_json"),
+        JSON.stringify(body.conversation_merge_json ?? null),
       ],
     );
     return out(rows.rows[0]!);
@@ -162,6 +167,7 @@ function json(value: unknown, fallback: unknown): string {
 function out(row: ProjectFolderExecutionConfigRow): Record<string, unknown> {
   return {
     ...row,
+    conversation_merge_json: row.conversation_merge_json ? objectValue(row.conversation_merge_json).config : null,
     tech_stack_json: objectValue(row.tech_stack_json),
     important_paths_json: row.important_paths_json ?? [],
     forbidden_paths_json: row.forbidden_paths_json ?? [],

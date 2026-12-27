@@ -20,10 +20,9 @@ vi.mock('../../api/client', async original => ({
 }))
 // Only the rich editor is stood in for, with the real value shape and route helpers, as the Room suite does.
 vi.mock('../agent_groups/RoomMessageComposer', async () => {
-  const actual = await vi.importActual<typeof import('../agent_groups/RoomMessageComposer')>('../agent_groups/RoomMessageComposer')
+  const actual = await vi.importActual<typeof import('../agent_groups/roomMessageDraft')>('../agent_groups/roomMessageDraft')
   type Value = ReturnType<typeof actual.emptyRoomMessageComposerValue>
   return {
-    ...actual,
     RoomMessageComposer: ({ value, onChange }: { value: { text: string }; onChange: (value: Value) => void }) =>
       <textarea aria-label="Room message" value={value.text} onChange={event => onChange({ ...actual.emptyRoomMessageComposerValue(), text: event.target.value })} />,
   }
@@ -57,7 +56,7 @@ describe('workbench shared transcript boundary', () => {
     await waitFor(() => expect(displayed).toHaveBeenCalledWith(['message-b']))
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /send/i })).not.toBeInTheDocument()
-    expect(roomsApi.messages).toHaveBeenCalledWith('room-b', 'session-b', { limit: 50, offset: 0 }, expect.objectContaining({ spaceId: 'space-b' }))
+    expect(roomsApi.messages).toHaveBeenCalledWith('room-b', 'session-b', { limit: 50, offset: 0, knownRevision: '' }, expect.objectContaining({ spaceId: 'space-b' }))
   })
   it('reports an initial transcript failure without reporting successful display', async () => {
     const error = new Error('read unavailable')

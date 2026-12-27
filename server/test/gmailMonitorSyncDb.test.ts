@@ -1,30 +1,30 @@
 import { createSign, generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GMAIL_DIGEST_LIMITS, SYSTEM_ACTION_REGISTRY, type GmailDigestReadOutput } from "@rainver/protocol";
-import { originalMigrationStep } from "./support/originalMigrationStep.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedConversationBinding, seedRun, seedServerHost, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
 import { loadProjectChatActionPreviews } from "../src/modules/agents/projectChatActionPreviews.js";
-import { sourcesModule } from "../src/modules/sources/index.js";
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { proposalsModule } from "../src/modules/proposals/index.js";
 import { activityModule } from "../src/modules/activity/index.js";
 import { frontendSupportModule } from "../src/modules/frontendSupport/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import { type ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { __setGmailOAuthGuardForTests } from "../src/modules/sources/gmail/gmailOAuthTransport.js";
 import { __setGmailProfileGuardForTests } from "../src/modules/sources/gmail/gmailOAuthFlow.js";
 import { __setGmailSyncGuardForTests, syncGmailMailbox } from "../src/modules/sources/gmail/gmailMailboxSync.js";
 import { __setGmailWatchGuardForTests } from "../src/modules/sources/gmail/gmailWatch.js";
 import { __setGmailRefreshClockForTests } from "../src/modules/sources/gmail/gmailTokenRefresh.js";
 import { __setGmailReadControlForTests } from "../src/modules/sources/gmail/gmailReadDeadline.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { contentAccessModule } from "../src/modules/contentAccess/index.js";
 import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
 import { __setGmailPushForTests } from "../src/modules/sources/gmail/gmailPush.js";
@@ -46,7 +46,8 @@ import { PgRunRepository, type AgentRunRecord } from "../src/modules/runs/reposi
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { gmailDigestDailyWindow, nextGmailDigestSlot, nextGmailSummarySlot } from "../src/modules/sources/gmail/gmailDigestSchedule.js";
 import { dailyScheduleSpec, nextScheduleSlot } from "../src/modules/scheduler/scheduleSpec.js";
-import { settleGmailDigestRun, startGmailDigestDelivery, startDueGmailDigests } from "../src/modules/sources/gmail/gmailDigests.js";
+import { runGmailDigestHeartbeat as startDueGmailDigests } from "../src/modules/scheduler/gmailDigestHeartbeat.js";
+import { settleGmailDigestRun, startGmailDigestDelivery } from "../src/modules/sources/gmail/gmailDigests.js";
 import { proposeGmailMonitor } from "../src/modules/sources/gmail/gmailMonitorProposal.js";
 import { enqueueDueGmailMailboxSyncs, pruneGmailMonitorMatches, pruneGmailSyncJobs } from "../src/modules/sources/gmail/gmailMonitors.js";
 import { assertGmailSyncUrl, GMAIL_SYNC_LIMITS } from "../src/modules/sources/gmail/gmailSyncContract.js";
@@ -482,7 +483,7 @@ it("confirms daily and immediate rule summaries separately and manages their own
 });
 
 it.each([
-  "complete", "early reply", "message failure", "run failure", "requested run failure", "revoked", "limit", "paused in flight",
+  "complete", "early reply", "message failure", "run failure", "requested run failure", "revoked", "limit", "paused in flight", "archived in flight",
 ] as const)("settles a daily Gmail window only after complete authorized reads (%s)", async (scenario) => {
   const { setting, run } = await digestConversation();
   const draft = await proposeGmailDigest(db.pool, run, space, { kind: "daily", local_time: "08:00", time_zone: "Europe/London" }, randomUUID());
@@ -555,6 +556,7 @@ it.each([
     expect((await digestStatus(digestId, "paused")).statusCode).toBe(200);
     expect((await digestStatus(digestId, "active")).statusCode).toBe(200);
   }
+  if (scenario === "archived in flight") await db.pool.query(`UPDATE projects SET status='archived' WHERE id=$1`, [project]);
   await db.pool.query(`UPDATE runs SET status=$2,output_json=$3::jsonb WHERE id=$1`,
     [runId, scenario === "run failure" || requested ? "failed" : "succeeded", JSON.stringify({ summary: "Synthetic summary" })]);
   const completedRun = await loadRun();
@@ -574,6 +576,23 @@ it.each([
     return;
   }
 
+  if (scenario === "archived in flight") {
+    // Stopped by the work decision at settlement: no reply stored, nothing counted, paused, ended or revoked; the window
+    // stays and the round proves nothing. Once the Project is active again the rule goes on from the same window.
+    expect(result).toMatchObject({ ok: false, error_code: "gmail_digest_not_delivered", assistant_message: null, reply: null });
+    expect(await attempt()).toMatchObject({ status: "failed", error_code: "gmail_work_project_not_active" });
+    expect(await digestRow()).toMatchObject({ status: "active", covered_until: covered, last_delivered_at: null, last_error_code: null, failure_count: 0, retry_not_before: null });
+    expect((await db.pool.query(`SELECT stage,outcome,failure_code FROM work_run_records WHERE item_id=$1 AND run_key=$2`, [digestId, `gmail_delivery:${(await attempt()).id}`])).rows)
+      .toEqual([{ stage: "finished", outcome: "unverified", failure_code: null }]);
+    expect((await db.pool.query(`SELECT 1 FROM work_failure_states WHERE item_id=$1`, [digestId])).rows).toEqual([]);
+    await db.pool.query(`UPDATE gmail_digests SET next_run_at=clock_timestamp() WHERE id=$1`, [digestId]);
+    expect(await startGmailDigestDelivery(db.pool, config, digestId)).toBe("not_due");
+    await db.pool.query(`UPDATE projects SET status='active' WHERE id=$1`, [project]);
+    expect((await recordHostThreadOutcome(config, completedRun.host_task_thread_id!, completedRun, false)).claim).toBe("released");
+    expect(await startGmailDigestDelivery(db.pool, config, digestId)).toBe("started");
+    expect(await attempt()).toMatchObject({ window_start: covered, status: "running" });
+    return;
+  }
   const code = scenario === "limit" ? "gmail_digest_read_limit" : scenario === "revoked" ? "gmail_digest_unavailable"
     : scenario === "run failure" || requested ? "gmail_digest_run_failed" : "gmail_digest_window_incomplete";
   expect(result).toMatchObject({ ok: false, error_code: "gmail_digest_not_delivered", assistant_message: null, reply: null });
@@ -811,6 +830,12 @@ it("never treats the inbox's old mail as new on first enable, then reminds the o
   expect(await matches()).toHaveLength(3);
   const rule = (await db.pool.query(`SELECT match_count FROM gmail_monitor_rules WHERE id=$1`, [monitorId])).rows[0];
   expect(rule.match_count).toBe(3);
+  // Every sync is one run of the monitor and of the mailbox (ADR 0040): a match is a write, a sync with none checked
+  // nothing new, each with what started it: the first, the sync the new monitor asked for; then the mailbox's own poll.
+  const runs = (await db.pool.query(`SELECT category,outcome,trigger_source FROM work_run_records WHERE run_key LIKE 'gmail_sync:%' ORDER BY started_at,category`)).rows;
+  const monitorRuns = runs.filter((r) => r.category === "gmail_monitor");
+  expect(monitorRuns.map((r) => [r.trigger_source, r.outcome])).toEqual([["event", "wrote"], ["scheduled", "wrote"], ["scheduled", "no_match"], ["scheduled", "no_match"]]);
+  expect(runs.filter((r) => r.category === "gmail_mailbox")).toHaveLength(4);
 
   // One private, content-free Inbox pointer for the owner: no subject, sender or Project on it.
   const rows = await alerts();
@@ -1326,6 +1351,88 @@ it("lets a reconnect supersede a sync in flight, so its late failure leaves no s
   expect((await matches()).map((m) => m.google_message_id)).toContain(hit.id);
 });
 
+it("ADR 0040 run records of a mailbox sync: one superseded by a reconnect or put off by a quota used up meanwhile ends unanswered with no failure; failures retry and open the failure only from the third in a row, cleared by the next good sync; a lease that ran out is closed by the next claim", async () => {
+  const connectionId = await connect();
+  const monitorId = await monitor(connectionId);
+  await sync(connectionId);
+  const records = async (category = "gmail_mailbox", item = connectionId) => (await db.pool.query(`SELECT stage,outcome,failure_code FROM work_run_records
+    WHERE run_key LIKE 'gmail_sync:%' AND category=$1 AND item_id=$2 ORDER BY started_at,id`, [category, item])).rows;
+  const running = async () => (await db.pool.query(`SELECT count(*)::int AS n FROM work_run_records WHERE run_key LIKE 'gmail_sync:%' AND stage='started'`)).rows[0].n;
+  const failure = async () => (await db.pool.query(`SELECT code FROM work_failure_states WHERE category='gmail_mailbox' AND item_id=$1`, [connectionId])).rows;
+  const unanswered = { stage: "finished", outcome: "unverified", failure_code: null };
+
+  // 1. A reconnect (new generation) while the sync waits on Google: its runs end unanswered, the mailbox's and the monitor's.
+  const hit = deliver();
+  await nextMinute();
+  const held = holdHistory();
+  const superseded = sync(connectionId);
+  await held.reached;
+  await reconnect(connectionId);
+  held.open();
+  expect(await superseded).toMatchObject({ status: "failed", code: "gmail_connection_changed" });
+  expect((await records()).at(-1)).toEqual(unanswered);
+  expect((await records("gmail_monitor", monitorId)).at(-1)).toEqual(unanswered);
+  expect(await running()).toBe(0);
+  expect(await failure()).toEqual([]);
+  expect(await syncRow(connectionId)).toMatchObject({ failure_count: 0, last_error_code: null, lease_id: null });
+
+  // 2. The quota others used up while this sync listed history, before it read anything: a wait, not a failure; its
+  // runs end unanswered, the request is kept and the retry is a run of its own.
+  await nextMinute();
+  const listing = holdHistory();
+  const putOff = sync(connectionId);
+  await listing.reached;
+  await db.pool.query(`UPDATE source_request_quota_state SET windows_json=jsonb_set(windows_json,'{minute,used}','50') WHERE group_key=$1`, [gmailSyncQuotaKey("1001")]);
+  listing.open();
+  expect(await putOff).toEqual({ status: "waiting" });
+  expect((await records()).at(-1)).toEqual(unanswered);
+  expect(await running()).toBe(0);
+  expect(await failure()).toEqual([]);
+  const waiting = await syncRow(connectionId);
+  expect(waiting).toMatchObject({ failure_count: 0, last_error_code: null, lease_id: null });
+  expect(waiting.retry_not_before).not.toBeNull();
+  expect(await matches()).toEqual([]);
+
+  // 3. Failures in a row: each run fails with its code and the sync retries after its floor; the mailbox's failure opens
+  // only at the third, and the next good sync (which finds the mail) clears it.
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    await retryFloorPasses(connectionId);
+    google.failHistory = 1;
+    expect(await sync(connectionId)).toMatchObject({ status: "failed", code: "gmail_rate_limited" });
+    expect((await records()).at(-1)).toEqual({ stage: "finished", outcome: "failed", failure_code: "gmail_rate_limited" });
+    expect((await records("gmail_monitor", monitorId)).at(-1)).toMatchObject({ outcome: "failed" });
+    expect(await syncRow(connectionId)).toMatchObject({ failure_count: attempt, last_error_code: "gmail_rate_limited", lease_id: null });
+    expect(await failure()).toEqual(attempt < 3 ? [] : [{ code: "gmail_rate_limited" }]);
+  }
+  await retryFloorPasses(connectionId);
+  expect(await sync(connectionId)).toMatchObject({ status: "synced", newMatches: 1 });
+  expect((await matches()).map((m) => m.google_message_id)).toEqual([hit.id]);
+  expect((await records()).at(-1)).toEqual({ stage: "finished", outcome: "wrote", failure_code: null });
+  expect(await failure()).toEqual([]);
+
+  // 4. A sync whose process stopped holding the lease: its run is closed unanswered by the next claim, never left running.
+  const lost = randomUUID();
+  await db.pool.query(`INSERT INTO work_run_records (id,space_id,category,item_id,config_version,run_key,trigger_source,stage,started_at)
+    VALUES ($1,$2,'gmail_mailbox',$3,'1',$4,'scheduled','started',now()-interval '1 hour')`, [randomUUID(), space, connectionId, `gmail_sync:${lost}`]);
+  await db.pool.query(`UPDATE gmail_mailbox_sync_states SET lease_id=$2,lease_until=now()-interval '1 second' WHERE gmail_connection_id=$1`, [connectionId, lost]);
+  await nextMinute();
+  expect(await sync(connectionId)).toMatchObject({ status: "synced" });
+  expect((await db.pool.query(`SELECT stage,outcome FROM work_run_records WHERE run_key=$1`, [`gmail_sync:${lost}`])).rows).toEqual([{ stage: "finished", outcome: "unverified" }]);
+  expect(await running()).toBe(0);
+
+  // 5. The same, but the claim that finds the lost lease parks the mailbox (nothing left to check on it): the park
+  // clears that lease and ends its runs too — no later claim is needed, and none may come.
+  const parked = randomUUID();
+  await db.pool.query(`INSERT INTO work_run_records (id,space_id,category,item_id,config_version,run_key,trigger_source,stage,started_at)
+    VALUES ($1,$2,'gmail_mailbox',$3,'1',$4,'scheduled','started',now()-interval '1 hour')`, [randomUUID(), space, connectionId, `gmail_sync:${parked}`]);
+  await db.pool.query(`UPDATE gmail_mailbox_sync_states SET lease_id=$2,lease_until=now()-interval '1 second',retry_not_before=NULL WHERE gmail_connection_id=$1`, [connectionId, parked]);
+  await db.pool.query(`UPDATE gmail_monitor_rules SET status='paused' WHERE gmail_connection_id=$1`, [connectionId]);
+  expect(await sync(connectionId)).toMatchObject({ status: "idle" });
+  expect((await db.pool.query(`SELECT lease_id FROM gmail_mailbox_sync_states WHERE gmail_connection_id=$1`, [connectionId])).rows).toEqual([{ lease_id: null }]);
+  expect((await db.pool.query(`SELECT stage,outcome FROM work_run_records WHERE run_key=$1`, [`gmail_sync:${parked}`])).rows).toEqual([{ stage: "finished", outcome: "unverified" }]);
+  expect(await running()).toBe(0);
+});
+
 const shareWithSpace = (type: string, id: string) => app.inject({ method: "PUT", url: `/api/v1/content-access/${type}/${id}`, headers: { "idempotency-key": randomUUID() },
   payload: { visibility: "space_shared", access_level: "full", project_id: type === "run" ? project : null, grants: [] } });
 it("lets an active plain member accept their own monitor draft, while nobody else — oversight Space owner and admin included — sees, decides or replays it, or its reminder", async () => {
@@ -1410,65 +1517,6 @@ it("lets an active plain member accept their own monitor draft, while nobody els
     expect((await app.inject({ method: "GET", url: "/api/v1/home/summary" })).json().activity_summary.recent_count).toBe(ownCount - 1);
   }
   // That the narrow rule widens nothing else is pinned at the pure gate (proposalPrivateOwnerGate.test.ts).
-});
-
-it("upgrade (migration 0040): consents and cards given under the earlier private, isolated scope end; a digest keeps its schedule and history paused until the owner confirms it again in its conversation", async () => {
-  const { connectionId, run, session } = await digestConversation();
-  const draftDaily = await proposeGmailDigest(db.pool, run, space, { kind: "daily", local_time: "08:00", time_zone: "Europe/London" }, randomUUID());
-  expect((await accept(String("proposal_id" in draftDaily.modelResult ? draftDaily.modelResult.proposal_id : ""))).statusCode).toBe(200);
-  // A card still pending at the upgrade, and an on-demand Project consent of the same mailbox.
-  const pendingRule = await proposeGmailDigest(db.pool, run, space, { kind: "rule" }, randomUUID());
-  const pendingId = String("proposal_id" in pendingRule.modelResult ? pendingRule.modelResult.proposal_id : "");
-  const generation = (await db.pool.query<{ generation: number }>(`SELECT generation FROM gmail_connections WHERE id=$1`, [connectionId])).rows[0]!.generation;
-  const onDemand = randomUUID();
-  await db.pool.query(`INSERT INTO plugin_data_grants (id,space_id,plugin_id,toolset,data_class,scope,data_owner_user_id,granted_by_user_id,target_run_id,plugin_version,authority_hash,expanded_json,status,
-      expires_at,project_id,connection_id,connection_generation,purpose,created_at,updated_at)
-    VALUES ($1,$2,'core:gmail','read','sensitive','project',$3,$3,NULL,'1','x','[]'::jsonb,'active',NULL,$4,$5,$6,'on_demand_read',now(),now())`,
-    [onDemand, space, owner, project, connectionId, generation]);
-  const before = (await db.pool.query(`SELECT * FROM gmail_digests WHERE space_id=$1 AND kind='daily'`, [space])).rows[0];
-  await db.pool.query(`INSERT INTO gmail_digest_deliveries (id,digest_id,space_id,owner_user_id,window_start,window_end,gap_before,message_ids,run_id,status,message_count,read_complete,created_at,finished_at)
-    VALUES ($1,$2,$3,$4,now()-interval '1 day',now()-interval '1 hour',false,NULL,NULL,'delivered',3,true,now()-interval '1 hour',now()-interval '1 hour')`, [randomUUID(), before.id, space, owner]);
-  const messagesBefore = (await db.pool.query(`SELECT count(*)::int AS n FROM messages WHERE session_id=$1`, [session])).rows[0].n;
-
-  const statements = readFileSync(join(import.meta.dirname, "./fixtures/preSquash/0040_gmail_project_scope_reconfirm.sql"), "utf8")
-    .split("--> statement-breakpoint").map((part) => part.trim()).filter(Boolean);
-  for (const statement of statements) await db.pool.query(statement);
-
-  // Nothing given under the earlier scope admits any more; the pending card is closed; history stays.
-  expect((await db.pool.query(`SELECT status FROM plugin_data_grants WHERE id=ANY($1::varchar[]) ORDER BY status`, [[onDemand, before.grant_id]])).rows)
-    .toEqual([{ status: "revoked" }, { status: "revoked" }]);
-  expect((await db.pool.query(`SELECT status FROM proposals WHERE id=$1`, [pendingId])).rows[0].status).toBe("superseded");
-  const paused = (await db.pool.query(`SELECT * FROM gmail_digests WHERE id=$1`, [before.id])).rows[0];
-  expect(paused).toMatchObject({ status: "paused", next_run_at: null, last_error_code: "gmail_digest_reconfirm_required",
-    local_time: "08:00", time_zone: "Europe/London", session_id: session, agent_id: before.agent_id, proposal_id: before.proposal_id });
-  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digest_deliveries WHERE digest_id=$1`, [before.id])).rows[0].n).toBe(1);
-  expect((await db.pool.query(`SELECT count(*)::int AS n FROM messages WHERE session_id=$1`, [session])).rows[0].n).toBe(messagesBefore);
-  // The schedule runs nothing and cannot be resumed or retimed without the owner's new confirmation; the card says why.
-  await db.pool.query(`UPDATE gmail_digests SET next_run_at=now() WHERE id=$1 AND status='paused'`, [before.id]);
-  expect(await startDueGmailDigests(db.pool, config, 20)).toBe(0);
-  await db.pool.query(`UPDATE gmail_digests SET next_run_at=NULL WHERE id=$1`, [before.id]);
-  as(owner);
-  expect((await digestStatus(before.id, "active")).statusCode).toBe(409);
-  expect((await digestTime(before.id, "09:00")).statusCode).toBe(409);
-  const listed = (await app.inject({ method: "GET", url: "/api/v1/sources/gmail/digests" })).json().digests
-    .find((digest: { id: string }) => digest.id === before.id);
-  expect(listed).toMatchObject({ status: "paused", last_error_code: "gmail_digest_reconfirm_required", local_time: "08:00", room_id: null });
-
-  // The owner confirms it again under the new scope, on a new card in its conversation: the same digest resumes with its history.
-  const again = await proposeGmailDigest(db.pool, run, space, { kind: "daily", local_time: "08:00", time_zone: "Europe/London" }, randomUUID());
-  expect(again.modelResult, JSON.stringify(again.modelResult)).toMatchObject({ ok: true, status: "pending" });
-  const againId = String("proposal_id" in again.modelResult ? again.modelResult.proposal_id : "");
-  expect((await accept(againId)).statusCode).toBe(200);
-  const resumed = (await db.pool.query(`SELECT * FROM gmail_digests WHERE id=$1`, [before.id])).rows[0];
-  expect(resumed).toMatchObject({ status: "active", proposal_id: againId, last_error_code: null, local_time: "08:00", session_id: session });
-  expect(resumed.grant_id).not.toBe(before.grant_id);
-  expect(new Date(resumed.covered_until).getTime()).toBeGreaterThan(new Date(before.covered_until).getTime());
-  expect((await db.pool.query(`SELECT status,purpose,project_id FROM plugin_data_grants WHERE id=$1`, [resumed.grant_id])).rows[0])
-    .toEqual({ status: "active", purpose: "daily_digest", project_id: project });
-  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digests WHERE space_id=$1 AND kind='daily'`, [space])).rows[0].n).toBe(1);
-  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digest_deliveries WHERE digest_id=$1`, [before.id])).rows[0].n).toBe(1);
-  // The on-demand consent is not revived: the next read asks again in place.
-  expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE plugin_id='core:gmail' AND status='active'`)).rows[0].n).toBe(0);
 });
 
 it("ADR 0035 §3: a digest card names the Agent, runtime and model it runs on; a change pauses it until a new card in its conversation resumes it in place", async () => {
@@ -1750,6 +1798,9 @@ it("takes mail that arrives while a sync runs in the same Job, and a backlog in 
   expect((await matches()).map((row) => row.google_message_id).sort()).toEqual([first.id, second.id].sort());
 
   await nextMinute();
+  // The quota starts anew with every minute of the clock, which would let one part take more.
+  const left = 60_000 - Date.now() % 60_000;
+  if (left < 15_000) await new Promise((resolve) => setTimeout(resolve, left + 50));
   const backlog = Array.from({ length: 90 }, () => deliver());
   await push(pushToken(), notice());
   const parts: number[] = [];
@@ -1805,36 +1856,6 @@ it("spaces checks and pushes once most of the day's sync quota is used, and shar
   await sync(other);
   expect((await mailboxStatus()).check_interval_seconds).toBe(360);
   as(owner);
-});
-
-it("upgrade (migration 0035): a cursor parked for hours is due at once, and an old push or watch is not taken as proof", async () => {
-  const connectionId = await connect();
-  await monitor(connectionId);
-  await sync(connectionId);
-  await db.pool.query(`UPDATE gmail_mailbox_sync_states SET next_poll_at=now()+interval '6 hours',last_push_at=now()-interval '5 days',watch_checked_at=now()-interval '5 days',
-    last_success_at=now()-interval '5 hours',monitoring_since=NULL,push_unconfirmed_since=NULL`);
-  await db.pool.query(`DELETE FROM jobs`);
-  const sql = originalMigrationStep(35);
-  const updates = sql.split("--> statement-breakpoint").filter((part) => /^\s*(--.*\n\s*)*UPDATE /.test(part));
-  expect(updates).toHaveLength(2);
-  for (const update of updates) await db.pool.query(update);
-  expect(await syncRow(connectionId)).toMatchObject({ retry_not_before: null, last_push_at: null });
-  expect((await mailboxStatus()).mode).toBe("starting");
-  const mail = deliver({ at: Date.now() - 30_000 });
-  await db.pool.query(`UPDATE gmail_monitor_rules SET active_since=now()-interval '1 day'`);
-  expect(await enqueueDueGmailMailboxSyncs(db.pool)).toBe(1);
-  google.calls = [];
-  expect(await runSyncJob()).toMatchObject({ status: "synced", new_matches: 1 });
-  expect((await matches()).map((row) => row.google_message_id)).toEqual([mail.id]);
-  expect(google.calls.filter((call) => call.method === "POST")).toHaveLength(1);
-  // A backoff written under the former six-hour cap is shortened; Google's own retry time is kept.
-  for (const [code, longest] of [["gmail_upstream_error", 30 * 60_000], ["gmail_rate_limited", 5 * 3_600_000]] as const) {
-    await db.pool.query(`UPDATE gmail_mailbox_sync_states SET last_error_code=$1,failure_count=9,retry_not_before=now()+interval '5 hours'`, [code]);
-    await db.pool.query(updates[0]!);
-    const floor = new Date((await syncRow(connectionId)).retry_not_before).getTime() - Date.now();
-    expect(floor).toBeLessThanOrEqual(longest);
-    expect(floor).toBeGreaterThan(longest - 60_000);
-  }
 });
 
 it("tells only the mailbox owner, once, when checks keep failing, and once more when they work again", async () => {
@@ -2337,26 +2358,6 @@ it.each([500, 400])("an ordinary watch failure (%i) holds nothing but the watch"
   await push(pushToken(), notice());
   expect(await runSyncJob()).toMatchObject({ status: "synced", new_matches: 1 });
   expect((await matches()).map((row) => row.google_message_id)).toEqual([mail.id]);
-});
-
-it("upgrade (migration 0036): a notice already written keeps its meaning", async () => {
-  const connectionId = await connect();
-  await monitor(connectionId);
-  await sync(connectionId);
-  await push(pushToken(), notice());
-  // As 0035 stored it: announced, then "works again", which that version kept showing over a relapse.
-  await db.pool.query(`INSERT INTO gmail_monitoring_incidents (subject_id,gmail_connection_id,space_id,owner_user_id,code,problem_open,first_seen_at,alerted_at,alerted_code,last_alert_at,updated_at)
-    VALUES ($1,$1,$2,$3,'gmail_monitoring_delayed',false,now(),NULL,'gmail_monitoring_delayed',now()-interval '1 hour',now())`, [connectionId, space, owner]);
-  const sql = originalMigrationStep(36);
-  const updates = sql.split("--> statement-breakpoint").filter((part) => /^\s*(--.*\n\s*)*UPDATE /.test(part));
-  expect(updates).toHaveLength(1);
-  await db.pool.query(updates[0]!);
-  await db.pool.query(`INSERT INTO activity_records (id,space_id,user_id,owner_user_id,activity_type,title,content,payload_json,occurred_at,created_at,updated_at,status,source_kind,source_trust,visibility,aggregate_key)
-    VALUES ($1,$2,$3,$3,'operational_alert','Gmail monitoring works again','','{"alert_kind":"gmail_monitoring_health","state":"recovered"}',now(),now(),now(),'raw','system_event','internal_system','private',$4)`,
-    [randomUUID(), space, owner, `operational_alert:gmail_monitoring:${connectionId}`]);
-  await db.pool.query(`UPDATE gmail_mailbox_sync_states SET failure_count=5,last_success_at=now()-interval '1 hour',monitoring_since=now()-interval '2 hours'`);
-  expect(await checkGmailMonitoringHealth(db.pool, config)).toEqual({ alerted: 0, recovered: 0 });
-  expect(await healthAlerts()).toMatchObject([{ title: "Gmail monitoring is not working normally", payload_json: { state: "problem" } }]);
 });
 
 it("a summary takes any recurring rule on its card and through the schedule tools; one delivered now leaves the next slot, and windows neither repeat nor skip mail", async () => {

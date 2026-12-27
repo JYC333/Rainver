@@ -5,7 +5,8 @@ import { isHardTerminalRunStatus, isTerminalRunStatus } from "../runs/orchestrat
 import { PgRunRepository } from "../runs/repository.js";
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import { PgSessionRepository } from "../sessions/repository.js";
-import { enqueueRoomMessage, lockRoomConversationQueue } from "./messageQueue.js";
+import { enqueueRoomMessage } from "./messageQueueStore.js";
+import { lockRoomConversationQueue } from "./messageQueueState.js";
 import { PgRoomRepository } from "./repository.js";
 
 interface Candidate {

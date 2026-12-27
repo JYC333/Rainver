@@ -128,6 +128,7 @@ export const coreUiZhCN = {
         user_edit: '你',
         ai_monitoring: 'AI · 监控',
         ai_adhoc: 'AI · 助手',
+        ai_work_docs: 'AI · 工作文档',
         seed: '创建',
         rollback: '回滚',
       },

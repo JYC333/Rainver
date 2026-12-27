@@ -1,11 +1,12 @@
 import { PgHostThreadRepository } from "../hosts/threadRepository.js";
 import type { ContextItem } from "@rainver/protocol";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
+import { revokedWorkDocsSession } from "../projectWorkDocs/handoffContext.js";
 import { loadSelectedSkills } from "../skills/selectedSkills.js";
 import { declaredRoleSystemResources } from "./roleSystemResources.js";
 import { UNAVAILABLE_DATA_PACK_VERSION } from "../dataPacks/catalog.js";
 import { lineagesRelease } from "../retrieval/lineageRelease.js";
-import type { ObjectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import type { ObjectSourceLineage } from "../retrieval/objectLineageRead.js";
 import type { RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
 
 export class RevokedResumeResourceError extends HttpError {
@@ -105,6 +106,12 @@ export async function assertResumedBriefsAuthorized(
     const withheld = heldBriefs.find((_resource, index) => released[index] !== null);
     if (withheld) throw new RevokedResumeResourceError(withheld.thread, withheld.session);
   }
+}
+
+/** Project work documents the session was given in any earlier turn, asked again for today's readers of this Run. */
+export async function assertResumedWorkDocsAuthorized(db: Queryable, spaceId: string, runId: string): Promise<void> {
+  const revoked = await revokedWorkDocsSession(db, spaceId, runId);
+  if (revoked) throw new RevokedResumeResourceError(revoked.thread, revoked.session);
 }
 
 export async function assertResumedSkillsAndDataPacksAuthorized(

@@ -1,3 +1,4 @@
+import { composeDatabaseReadAuthority, composeServerDatabaseReadAuthority } from "../../src/composition/databaseReadAuthority.js";
 import { Pool } from "pg";
 import { closeDbPool } from "../../src/db/pool.js";
 import { setAuthRuntimeForComposition } from "../../src/modules/auth/identity.js";
@@ -20,6 +21,8 @@ export interface TestDatabase {
   readonly pool: Pool;
   /** Connection string for code that builds its own client, such as `buildModuleServer` configs. */
   readonly connectionUri: string;
+  /** Whether other database tests are kept out: only ever true for a `wholeMachine` file. */
+  readonly alone: boolean;
 }
 
 /**
@@ -33,7 +36,13 @@ export interface TestDatabase {
  */
 export function useTestDatabase(
   fileUrl: string,
-  options: { max?: number; empty?: boolean; searchPath?: string } = {},
+  options: {
+    max?: number; empty?: boolean; searchPath?: string;
+    /** Set false only to test the read-authority binding on this fixture pool. */
+    composeReadAuthority?: boolean;
+    /** A load test: waits until no other database test file runs, and keeps them out (`machineTurn.ts`). */
+    wholeMachine?: boolean;
+  } = {},
 ): TestDatabase {
   let container: TestPostgresDatabase | undefined;
   let pool: Pool | undefined;
@@ -41,12 +50,14 @@ export function useTestDatabase(
 
   beforeAll(async () => {
     try {
-      container = await getTestPostgres(fileUrl, { empty: options.empty });
+      container = await getTestPostgres(fileUrl, { empty: options.empty, wholeMachine: options.wholeMachine });
       pool = new Pool({
         connectionString: container.getConnectionUri(),
         max: options.max ?? 3,
         options: options.searchPath ? `-c search_path=${options.searchPath}` : undefined,
       });
+      if (options.composeReadAuthority !== false) composeDatabaseReadAuthority(pool);
+      composeServerDatabaseReadAuthority(container.getConnectionUri());
       // `pool.end()` sends each idle client a graceful Terminate; `stop()`
       // then kills the backends. A client whose Terminate is still in flight
       // sees FATAL 57P01 from that kill and emits it as an error, which
@@ -80,6 +91,9 @@ export function useTestDatabase(
   });
 
   return {
+    get alone() {
+      return container?.alone ?? false;
+    },
     get available() {
       return available;
     },

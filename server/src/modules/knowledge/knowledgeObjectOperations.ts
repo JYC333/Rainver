@@ -1,12 +1,12 @@
 import {KnowledgeProfileValidationError} from './knowledgeObjectErrors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import type {OperationActor,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import {KNOWLEDGE_OBJECT_SCHEMAS} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
 import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
 import {assertProjectReadableLocked,assertProjectWriterForMutation} from '../projects/access.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {assertWritableSpaceObject} from './knowledgeWriteAccess.js';
 import {PgKnowledgeRepository} from './repository.js';
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
@@ -23,15 +23,15 @@ export function knowledgeObjectRegistrations(defs:ReadonlyMap<string,RegisteredS
  async authorize(db,raw,a,scope){const input=raw as Record<string,any>,bound=(scope as typeof scope&{bound:Awaited<ReturnType<typeof discover>>}).bound;
   if(canonical(await discover(db,input,a))!==canonical(bound))throw new OperationError('operation_conflict',409);
   for(const project of [...new Set<string>([bound.parent,bound.project].filter((p):p is string=>!!p))].sort())await (id==='note.promote_to_knowledge'?assertProjectReadableLocked:assertProjectWriterForMutation)(db,a.space_id,project,a.on_behalf_of_user_id!);
-  if(input.source_activity_id && await contentDecisionFromDb(db,person(a),'activity',input.source_activity_id,{includeOversight:false})==='deny')throw hidden();
+  if(input.source_activity_id && await contentRowDecision(db,person(a),'activity',input.source_activity_id,{includeOversight:false})==='deny')throw hidden();
   if(input.project_folder_id){const folder=(await db.query('SELECT id,project_id FROM project_folders WHERE id=$1 AND space_id=$2 FOR SHARE',[input.project_folder_id,a.space_id])).rows[0];if(!folder)throw hidden();if(folder.project_id!==bound.project)throw new OperationError('operation_conflict',409);}
   if(bound.target){await db.query('SELECT id FROM space_objects WHERE id=$1 AND space_id=$2 FOR UPDATE',[bound.target,a.space_id]);
    if(canonical(await discover(db,input,a))!==canonical(bound))throw new OperationError('operation_conflict',409);
-   if(id==='note.promote_to_knowledge'){if(await contentDecisionFromDb(db,person(a),'space_object',bound.target,{includeOversight:false})!=='full')throw hidden();}
+   if(id==='note.promote_to_knowledge'){if(await contentRowDecision(db,person(a),'space_object',bound.target,{includeOversight:false})!=='full')throw hidden();}
    else await assertWritableSpaceObject(db,person(a),bound.target,'Source not found');
   }
  },
- async authorizeResult(db,raw,a){const out=raw as {id:string;space_id:string};if(out.space_id!==a.space_id)throw hidden();if(id==='note.promote_to_knowledge'){if(await contentDecisionFromDb(db,person(a),'proposal',out.id,{includeOversight:false})==='deny')throw hidden();}else await assertWritableSpaceObject(db,person(a),out.id,'Source not found');},
+ async authorizeResult(db,raw,a){const out=raw as {id:string;space_id:string};if(out.space_id!==a.space_id)throw hidden();if(id==='note.promote_to_knowledge'){if(await contentRowDecision(db,person(a),'proposal',out.id,{includeOversight:false})==='deny')throw hidden();}else await assertWritableSpaceObject(db,person(a),out.id,'Source not found');},
  classifyError(error){return error instanceof KnowledgeProfileValidationError?new OperationBusinessError('operation_invalid_input',422,'knowledge'):undefined;},
  async execute(db,raw,a){const input=raw as Record<string,any>,repo=new PgKnowledgeRepository(db),p=person(a);let out:{id:unknown};
   if(id==='note.promote_to_knowledge'){const {note_id,...body}=input;out=await repo.promoteNoteToKnowledge(p,note_id,body);}

@@ -23,17 +23,19 @@ const base = z
   .strict();
 const reviewed = { base, resolve: z.boolean().optional() };
 const change = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("create"), title, body, project: id.optional() }).strict(),
+  z.object({ kind: z.literal("create"), title, body, schemaVersion: z.union([z.literal(1), z.literal(2)]).optional(), project: id.optional() }).strict(),
   // Changed Y.Map slots. The receiver alone constructs the binary update.
   z
     .object({
       kind: z.literal("edit"),
       base,
+      schemaVersion: z.union([z.literal(1), z.literal(2)]).optional(),
       length: z.number().int().min(0).max(10000),
       slots: z.record(z.string().regex(/^(0|[1-9]\d{0,3})$/), block),
       resolve: z.boolean().optional(),
     })
     .strict(),
+  z.object({ kind: z.literal("display"), ...reviewed, mode: z.enum(["document", "outline"]).nullable() }).strict(),
   z.object({ kind: z.literal("rename"), ...reviewed, title }).strict(),
   z.object({ kind: z.literal("status"), ...reviewed, folder: id.optional(), status: z.enum(["active", "archived", "deleted"]) }).strict(),
   z.object({ kind: z.literal("favorite"), ...reviewed, enabled: z.boolean() }).strict(),

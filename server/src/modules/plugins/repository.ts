@@ -196,15 +196,15 @@ export const pluginRepository = {
    * Returns space-scope rows for the space AND user-scope rows for the user. */
   async findAllForContext(
     db: Queryable,
-    spaceId: string,
+    spaceIds: readonly string[],
     userId: string,
   ): Promise<PluginEnablementRow[]> {
     const sql = `
       SELECT * FROM official_plugin_enablements
-      WHERE (space_id = $1 AND user_id IS NULL)
+      WHERE (space_id = ANY($1::varchar[]) AND user_id IS NULL)
          OR (space_id IS NULL AND user_id = $2)
       ORDER BY plugin_id`;
-    const result = await db.query<PluginEnablementRow>(sql, [spaceId, userId]);
+    const result = await db.query<PluginEnablementRow>(sql, [spaceIds, userId]);
     return result.rows;
   },
 

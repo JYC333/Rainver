@@ -17,8 +17,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { buildModuleServer } from "./support/moduleServer.js";
-import { loadConfig } from "../src/config.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { executeRemoteHostCliAdapter, NO_PROVIDER_BINDINGS } from "../src/modules/runs/remoteHostCliAdapter.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";

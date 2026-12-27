@@ -8,6 +8,40 @@ import { useAppTranslation } from '../../i18n'
 
 type ScrollPoint = { pane: HTMLElement; top: number }
 
+/** Brings a heading to the middle of the pane, and answers where the pane was. */
+function jumpToHeading(editor: Editor, heading: ReaderHeading, reading: boolean): ScrollPoint | null {
+  const element = editor.view.nodeDOM(heading.pos)
+  const pane = editor.view.dom.closest<HTMLElement>('[data-note-scroll-pane]')
+  if (!(element instanceof HTMLElement) || !pane) return null
+  const from = { pane, top: pane.scrollTop }
+  if (reading) {
+    element.tabIndex = -1
+    element.focus({ preventScroll: true })
+  } else {
+    editor.commands.setTextSelection(heading.pos + 1)
+    editor.view.focus()
+  }
+  const headingRect = element.getBoundingClientRect()
+  const paneRect = pane.getBoundingClientRect()
+  pane.scrollTop += headingRect.top - paneRect.top - (pane.clientHeight - headingRect.height) / 2
+  return from
+}
+
+/** The headings of an open Note, in a panel beside it. */
+export function NoteOutline({ editor, reading, onJump }: { editor: Editor; reading: boolean; onJump?: () => void }) {
+  const { t } = useAppTranslation()
+  const headings = documentHeadings(editor.state.doc)
+  if (!headings.length) return <p className="text-sm text-muted-foreground">{t('reading.outlineEmpty')}</p>
+  const top = Math.min(...headings.map(heading => heading.level))
+  return <ol aria-label={t('reading.outline')} className="space-y-0.5">
+    {headings.map(heading => <li key={heading.pos}>
+      <button type="button" style={{ paddingInlineStart: `${0.5 + (heading.level - top) * 0.75}rem` }}
+        className="w-full rounded-md py-1.5 pe-2 text-start text-sm leading-snug text-muted-foreground hover:bg-accent hover:text-foreground"
+        onClick={() => { onJump?.(); jumpToHeading(editor, heading, reading) }}>{heading.text}</button>
+    </li>)}
+  </ol>
+}
+
 export function NoteReadingTools({ editor, reading, onReadingChange, insert, onOutlineOpen }: {
   editor: Editor
   reading: boolean
@@ -33,22 +67,11 @@ export function NoteReadingTools({ editor, reading, onReadingChange, insert, onO
   }, [returnPoint])
 
   function jump(heading: ReaderHeading) {
-    const element = editor.view.nodeDOM(heading.pos)
-    const pane = editor.view.dom.closest<HTMLElement>('[data-note-scroll-pane]')
-    if (!(element instanceof HTMLElement) || !pane) return
-    setReturnPoint({ pane, top: pane.scrollTop })
+    const from = jumpToHeading(editor, heading, reading)
+    if (!from) return
+    setReturnPoint(from)
     setCurrent(heading.blockIndex)
     setOpen(false)
-    if (reading) {
-      element.tabIndex = -1
-      element.focus({ preventScroll: true })
-    } else {
-      editor.commands.setTextSelection(heading.pos + 1)
-      editor.view.focus()
-    }
-    const headingRect = element.getBoundingClientRect()
-    const paneRect = pane.getBoundingClientRect()
-    pane.scrollTop += headingRect.top - paneRect.top - (pane.clientHeight - headingRect.height) / 2
   }
 
   return <div className="max-w-full">

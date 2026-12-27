@@ -2,8 +2,7 @@ import {pgTable,varchar,integer,jsonb,timestamp,date,text,unique,foreignKey,inde
 import {sql} from 'drizzle-orm';
 import {spaces} from './spaces.js';
 import {users} from './auth.js';
-import {projects} from './projects.js';
-import {sourceConnections,sourceItems} from './sources.js';
+import { projects, sourceConnections, sourceItems } from "./coreSchemaTables.js";
 const id=()=>varchar({length:36}).primaryKey();
 const at=(name:string)=>timestamp(name,{withTimezone:true,mode:'string'}).notNull().defaultNow();
 export const sourceGoals=pgTable('source_goals',{

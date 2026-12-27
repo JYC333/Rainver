@@ -1,3 +1,4 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -169,7 +170,7 @@ describe("A launch's model lease is never wider than the Delivery it carries (re
       async profileScope() { return { agent_id: AGENT, container_kind: "agent" as const, container_id: AGENT }; },
     };
     const execution = executeRemoteHostCliAdapter({ run, prompt: "", model: null, invocation_delivery: delivery } as never, HOST, null,
-      { connectionRegistry: registry, bindings, config: w.config(), db: db.pool, leaseRegistry: leases, policyEnforcer: async () => ({ status: "allow" as const, policy_decision_record_id: null }) });
+      { connectionRegistry: registry, bindings, config: runtimeConfig(w.config()), db: db.pool, leaseRegistry: leases, policyEnforcer: async () => ({ status: "allow" as const, policy_decision_record_id: null }) });
     const launched = await Promise.race([
       vi.waitUntil(() => sink.sent.some(frame => frame.type === "launch"), { timeout: 30_000 }).then(() => true),
       execution.then(() => false),

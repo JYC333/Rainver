@@ -1,3 +1,5 @@
+import { objectValue } from "../routeUtils/values.js";
+
 interface RunEvaluationProjectionInput {
   id: string;
   run_id: string;
@@ -32,7 +34,7 @@ export function taskRecommendationForOutcome(outcome: string): string {
 export function taskSummaryFromRunEvaluation(row: RunEvaluationProjectionInput): string {
   const outcome = row.outcome_status;
   const trajectory = row.trajectory_status;
-  const verification = recordValue(recordValue(row.evidence_json).verification);
+  const verification = objectValue(objectValue(row.evidence_json).verification);
   if (verification.status === "failed") {
     return "Run evaluation failed deterministic verification checks.";
   }
@@ -56,7 +58,7 @@ export function taskSummaryFromRunEvaluation(row: RunEvaluationProjectionInput):
 }
 
 export function taskChecklistFromRunEvaluation(row: RunEvaluationProjectionInput): Record<string, unknown> {
-  const evidence = recordValue(row.evidence_json);
+  const evidence = objectValue(row.evidence_json);
   return {
     run_evaluation_id: row.id,
     run_id: row.run_id,
@@ -65,7 +67,7 @@ export function taskChecklistFromRunEvaluation(row: RunEvaluationProjectionInput
     failure_layer: row.failure_layer,
     failure_reason_code: row.failure_reason_code,
     evaluator_version: row.evaluator_version,
-    verification: recordValue(evidence.verification),
+    verification: objectValue(evidence.verification),
   };
 }
 
@@ -78,18 +80,18 @@ export function taskKnownIssuesFromRunEvaluation(row: RunEvaluationProjectionInp
       failure_reason_code: row.failure_reason_code,
     });
   }
-  const evidence = recordValue(row.evidence_json);
-  collectIssueList(issues, recordValue(evidence.context).warnings, "context_warning", "code");
-  const materialization = recordValue(evidence.materialization);
+  const evidence = objectValue(row.evidence_json);
+  collectIssueList(issues, objectValue(evidence.context).warnings, "context_warning", "code");
+  const materialization = objectValue(evidence.materialization);
   collectIssueList(issues, materialization.codes, "materialization_code", "code");
   collectIssueList(issues, materialization.errors, "materialization_error", "error");
   collectIssueList(issues, materialization.code_patch_warnings, "materialization_warning", "code");
-  const validation = recordValue(evidence.validation);
+  const validation = objectValue(evidence.validation);
   if (typeof validation.status === "string" && validation.status) {
     issues.push({ kind: "validation_status", status: validation.status });
   }
   collectIssueList(issues, validation.signals, "validation_signal", "code");
-  const verification = recordValue(evidence.verification);
+  const verification = objectValue(evidence.verification);
   if (verification.status === "failed" || verification.status === "incomplete") {
     issues.push({
       kind: "verification",
@@ -103,12 +105,6 @@ export function taskKnownIssuesFromRunEvaluation(row: RunEvaluationProjectionInp
     issues.push({ kind: "trajectory", status: "unsafe" });
   }
   return issues;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 function collectIssueList(

@@ -1,3 +1,5 @@
+import type { AssertReadingPromotion, LockReadingPromotionRun } from "./readingPromotionAuthority.js";
+import { readRunRecord } from "../runs/runRecordRead.js";
 import { randomUUID } from "node:crypto";
 import type { ProposalApplierRegistry, ProposalApplyContext, ProposalApplyResult } from "../proposals/applierRegistry.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
@@ -50,11 +52,20 @@ const LIVE_RUN_STATUSES = ["queued", "running", "cancelling", "waiting_for_revie
  * draft/candidate/testing -> approved transitions). Approval always goes
  * through the standard proposal review trail, never a direct write.
  */
-export function registerEvolvableAssetPromotionProposalApplier(registry: ProposalApplierRegistry): void {
-  registry.register("evolvable_asset_version_promote", applyEvolvableAssetVersionPromote);
+export function registerEvolvableAssetPromotionProposalApplier(
+  registry: ProposalApplierRegistry,
+  assertReadingPromotion: AssertReadingPromotion,
+  lockReadingRunAuthority: LockReadingPromotionRun,
+): void {
+  registry.register("evolvable_asset_version_promote", context =>
+    applyEvolvableAssetVersionPromote(context, assertReadingPromotion, lockReadingRunAuthority));
 }
 
-async function applyEvolvableAssetVersionPromote(context: ProposalApplyContext): Promise<ProposalApplyResult> {
+async function applyEvolvableAssetVersionPromote(
+  context: ProposalApplyContext,
+  assertReadingPromotion: AssertReadingPromotion,
+  lockReadingRunAuthority: LockReadingPromotionRun,
+): Promise<ProposalApplyResult> {
   const payload = context.proposal.payload_json as unknown as PromotePayload;
   const spaceId = context.proposal.space_id;
   const db = context.db;
@@ -77,10 +88,10 @@ async function applyEvolvableAssetVersionPromote(context: ProposalApplyContext):
     const owner=(await db.query<{created_by_user_id:string}>(`SELECT created_by_user_id FROM evolvable_asset_evaluation_runs WHERE id=$1 AND space_id=$2`,[payload.evaluation_run_ids?.[0],spaceId])).rows[0];
     if(!owner)throw new HttpError(409,'Reading comparison missing');
     const ref=(await db.query<{eval_suite_ref_json:{baseline_run_id:string}}>(`SELECT eval_suite_ref_json FROM evolvable_asset_evaluation_runs WHERE id=$1 AND space_id=$2`,[payload.evaluation_run_ids?.[0],spaceId])).rows[0];
-    const run=ref?await new (await import('../runs/repository.js')).PgRunRepository(db).getRun(spaceId,ref.eval_suite_ref_json.baseline_run_id):null;
+    const run=ref?await readRunRecord(db, spaceId,ref.eval_suite_ref_json.baseline_run_id):null;
     if(!run)throw new HttpError(409,'Reading comparison Run missing');
-    await (await import('../runtimeContext/index.js')).lockReadingRunAuthority(db,run);
-    await (await import('../prompts/reading/workspace.js')).assertReadingPromotion(db,{spaceId,userId:owner.created_by_user_id},payload.candidate_version_id,payload.evaluation_run_ids,{type:payload.target_scope_type,id:payload.target_scope_id??null});
+    await lockReadingRunAuthority(db,run);
+    await assertReadingPromotion(db,{spaceId,userId:owner.created_by_user_id},payload.candidate_version_id,payload.evaluation_run_ids,{type:payload.target_scope_type,id:payload.target_scope_id??null});
   }
 
 

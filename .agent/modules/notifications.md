@@ -26,7 +26,7 @@ account yourself. The connection can serve later authorized checks without
 further prompts while it remains live. After disconnect reconnect here.
 Never paste a token. The pinned upstream version exposes it in launch arguments.
 
-Choose an owned Agent and a Run, owned Task or future default. The first
+Choose an owned Agent and a Run, owned Task, Project or future default. The first
 HTTPS origin and browser are the default. Add up to seven more origin and
 browser pairs and refer to them by number starting at one. The same permissions
 apply to all entries. Edit may autosave. Unknown effects include payments,
@@ -35,6 +35,19 @@ recreate to change a grant. Use Custom for Task sharing, scheduled checks,
 delegation, local browser launch, retention and approved summary indicators.
 For shared operations list the exact allowed control labels and enable the
 corresponding effect. No page text or images are shared with the group.
+
+To let an Agent look at and operate a site from a Project's conversations,
+choose the Project as the scope, then view, view and click, or view, click and
+type. By default the Agent uses the tab you select while connecting: open the
+site and sign in first, then connect and select only that tab. It is handed
+back after each turn and stays open. Reconnect to change tabs or to grant again
+after revoking. Choose an independent tab to have a new one opened instead.
+The grant covers one Agent, one Project and one site until you revoke it, and
+clicks run without a question each time. Only turns you ask for yourself use
+it. Other members, delegated Agents, Tasks and scheduled checks cannot. Text
+and screenshots go to the Agent alone, but everyone in the conversation reads
+its answer. A click may send, delete or pay on sites that offer it: the Agent
+is told to do so only when you ask, and the system does not enforce that.
 
 The connection reports active and paused tab counts. Pause stops the grant.
 Review any effect on the actual page before resuming and inspecting again.
@@ -57,11 +70,11 @@ delayed or stopped, the last successful check, the next one and what to do.
 When monitoring stays broken, or an automatic application update pauses for
 a reason, its owner gets one private Inbox notice, and another when it works again.
 An Agent answers "is my mail monitoring working?" in your own turn without reading mail.
-See [Sources and Gmail](sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-legacy-project-selections).
+See [Sources and Gmail](sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-mail-reads).
 
 ### WeChat
 
-Open **Connectors** in the global left rail or in **More** on mobile. Choose
+Open **Connectors** from the account avatar. Choose
 **Scan to connect**, scan with the WeChat account you want to link, and confirm
 on your phone. WeChat may display “Connect to OpenClaw” during confirmation.
 The connector binds the account to Rainver. Enter the phone's verification code if requested. Send the
@@ -97,6 +110,9 @@ off by default. Eligible events include new verified matches from scheduled PhD
 searches, verified changes to opportunity deadlines or availability, PhD
 application and task reminders, and sealed Project daily digests. Daily
 digest delivery uses the existing schedule and requires a published result.
+The publisher enqueues the delivery in `projectDelivery.ts`. The job handler in
+`projectDeliveryWorker.ts` checks current binding and Project eligibility before
+sending.
 WeChat briefing and daily digest notices show up to two currently authorized
 changes or item summaries and link to Project Reading. If a known briefing has no eligible preview, WeChat identifies the briefing
 and links to Project Reading without exposing restricted items. An empty daily

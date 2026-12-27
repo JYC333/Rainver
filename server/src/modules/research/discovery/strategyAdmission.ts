@@ -3,13 +3,13 @@ import type {ServerConfig} from '../../../config.js';
 import {type Queryable,objectValue} from '../../routeUtils/common.js';
 import {assertProjectWriterForMutation,assertProjectReadable} from '../../projects/access.js';
 import {assertThreadReadable} from '../../inquiry/threadAccess.js';
-import {contentDecisionFromDb} from '../../access/contentAccessQuery.js';
+import { contentRowDecision } from "../../access/contentRowAccess.js";
 import {assertSourceConnectionManageable} from '../../sources/sourceConnectionAccess.js';
 import {lockSourceRetrievalRelease} from '../../sources/retrievalReleaseLocks.js';
 import {lockMonitorCreation} from '../../sources/sourceMonitorParent.js';
 import {enforce} from '../../policy/service.js';
 import {loadActionRegistry} from '../../policy/actionRegistry.js';
-import {canonical} from '../../systemActions/operations/repository.js';
+import { canonical } from "../../systemActions/operations/requestIdentity.js";
 import {loadSourcePolicySnapshots,loadViewerSpaceRole,sourcePolicyAllowsRead} from '../../retrieval/sourcePolicy.js';
 import {hidden,OperationError} from '../../systemActions/operations/errors.js';
 
@@ -116,8 +116,8 @@ export async function admitStrategy(db:Queryable,config:ServerConfig,a:Operation
  await recheck();
  for(const p of projects){if(p===before.strategy.project_id&&access==='write')await assertProjectWriterForMutation(db,a.space_id,p,person.userId);else await assertProjectReadable(db,a.space_id,p,person.userId);}
  for(const t of before.threads)await assertThreadReadable(db,person,t.project_id,t.id,'read_content');
- for(const w of before.workflows)if(await contentDecisionFromDb(db,person,'space_object',w.object_id,{includeOversight:false})!=='full')throw hidden();
- for(const p of before.parents){if(access==='write')await assertSourceConnectionManageable(db,person,p.id);else if(await contentDecisionFromDb(db,person,'source_connection',p.id,{includeOversight:false})!=='full')throw hidden();}
+ for(const w of before.workflows)if(await contentRowDecision(db,person,'space_object',w.object_id,{includeOversight:false})!=='full')throw hidden();
+ for(const p of before.parents){if(access==='write')await assertSourceConnectionManageable(db,person,p.id);else if(await contentRowDecision(db,person,'source_connection',p.id,{includeOversight:false})!=='full')throw hidden();}
  await db.query('SELECT id FROM source_channels WHERE id=ANY($1::varchar[]) AND space_id=$2 ORDER BY id FOR UPDATE',[before.channels.map(r=>r.id),a.space_id]);
  await db.query('SELECT id FROM project_source_bindings WHERE id=ANY($1::varchar[]) AND space_id=$2 ORDER BY id FOR UPDATE',[before.bindings.map(r=>r.id),a.space_id]);
  await db.query('SELECT id FROM scheduler_tasks WHERE space_id=$1 AND task_type=\'source_channel_scan\' AND task_key=ANY($2::text[]) ORDER BY id FOR UPDATE',[a.space_id,before.channels.map(r=>r.id)]);

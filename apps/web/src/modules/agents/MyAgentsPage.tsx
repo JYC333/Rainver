@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { Bot, ChevronDown, ChevronUp, LayoutTemplate, Loader2, Plus } from 'lucide-react'
 import { pluginFrontendEntries, type MyAgent, type MyAgentLocation, type MyAgentsQuery } from '@rainver/protocol'
 import { agentsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useAppTranslation } from '../../i18n'
 import { NavLinkOrInert } from '../../core/spaceNav'
-import { spaceHref } from '../../core/spacePath'
+import { spaceOnlyHref, spacePath } from '../../core/spacePath'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Badge } from '../../components/ui/badge'
@@ -23,6 +24,7 @@ const PAGE = 50
 const LIVE_REFRESH_MS = 30_000
 type Manage = MyAgentsQuery['manage']
 type Source = MyAgentsQuery['source']
+const SOURCES: readonly Source[] = ['all', 'mine', 'shared', 'room_only', 'plugin']
 type T = (key: string, options?: Record<string, unknown>) => string
 
 const roomHref = (agent: MyAgent, projectId: string, roomId: string) =>
@@ -53,9 +55,20 @@ export default function MyAgentsPage() {
 
 function MyAgentsContent() {
   const { t } = useAppTranslation()
-  const { preferredSpaceId } = useSpace()
-  const [manage, setManage] = useState<Manage>('all')
-  const [source, setSource] = useState<Source>('all')
+  const { spaces } = useSpace()
+  const spaceLabel = useSpaceLabel()
+  // The Space switcher and both filters are the address, so Back and a shared link return to the same list.
+  const [params, setParams] = useSearchParams()
+  const space = params.get('space') || undefined
+  const manage: Manage = params.get('manage') === 'manageable' ? 'manageable' : 'all'
+  const source = SOURCES.find(value => value === params.get('source')) ?? 'all'
+  const setFilter = (key: 'manage' | 'source', value: string) => setParams(current => {
+    if (value === 'all') current.delete(key)
+    else current.set(key, value)
+    return current
+  }, { replace: true })
+  // Roles and new Agents belong to one Space: the one shown, the only one, or the one the person then names.
+  const inSpace = (to: string) => space ? spacePath(space, to) : spaces.length ? spaceOnlyHref(spaces, to) : null
   const [items, setItems] = useState<MyAgent[]>([])
   const [total, setTotal] = useState(0)
   // The server position after the last entry read: where "Show more" continues. Every page shown
@@ -89,7 +102,7 @@ function MyAgentsContent() {
     const run = offset === 0 ? ++generation.current : generation.current
     const session = sessionEpoch()
     const stale = () => run !== generation.current || session !== sessionEpoch()
-    const read = (limit: number, at: number) => agentsApi.listMine({ manage, source, limit, offset: at })
+    const read = (limit: number, at: number) => agentsApi.listMine({ manage, source, space, limit, offset: at })
     epoch.current += 1
     setMoreFailed(false)
     if (offset === 0) {
@@ -123,7 +136,7 @@ function MyAgentsContent() {
         setMore(false)
       }
     }
-  }, [manage, source, show])
+  }, [manage, source, space, show])
 
   useEffect(() => {
     void load(0)
@@ -143,21 +156,21 @@ function MyAgentsContent() {
     const session = sessionEpoch()
     const stale = () => signal.aborted || seq !== refreshSeq.current || run !== generation.current || at !== epoch.current || session !== sessionEpoch()
     try {
-      const read = await readRange((limit, offset) => agentsApi.listMine({ manage, source, limit, offset }, { signal }),
+      const read = await readRange((limit, offset) => agentsApi.listMine({ manage, source, space, limit, offset }, { signal }),
         Math.max(PAGE, shown.current.cursor), stale)
       if (!read || stale() || paging.current > 0) return
       show(read)
       setMoreFailed(false)
     } catch { /* keep the current answer */ }
-  }, [manage, source, show])
+  }, [manage, source, space, show])
   usePeriodicRefresh(quietRefresh, LIVE_REFRESH_MS, state === 'ready' && !more)
 
-  const filtered = manage !== 'all' || source !== 'all'
+  const filtered = manage !== 'all' || source !== 'all' || space !== undefined
   const groups: Array<{ spaceId: string; spaceName: string; agents: MyAgent[] }> = []
   for (const agent of items) {
     const last = groups[groups.length - 1]
     if (last?.spaceId === agent.space_id) last.agents.push(agent)
-    else groups.push({ spaceId: agent.space_id, spaceName: agent.space_name, agents: [agent] })
+    else groups.push({ spaceId: agent.space_id, spaceName: spaceLabel(agent.space_id) ?? agent.space_name, agents: [agent] })
   }
 
   return (
@@ -173,10 +186,10 @@ function MyAgentsContent() {
         <div className="flex gap-2">
           {/* In a Space: inert until one is known (cold start, or a person with no active Space). */}
           <Button asChild size="sm" variant="outline">
-            <NavLinkOrInert to={spaceHref(preferredSpaceId, '/agents/roles')}><LayoutTemplate className="size-3.5 mr-1" aria-hidden />{t('my_agents_ui.roles')}</NavLinkOrInert>
+            <NavLinkOrInert to={inSpace('/agents/roles')}><LayoutTemplate className="size-3.5 mr-1" aria-hidden />{t('my_agents_ui.roles')}</NavLinkOrInert>
           </Button>
           <Button asChild size="sm">
-            <NavLinkOrInert to={spaceHref(preferredSpaceId, '/agents/new')}><Plus className="size-3.5 mr-1" aria-hidden />{t('my_agents_ui.new_agent')}</NavLinkOrInert>
+            <NavLinkOrInert to={inSpace('/agents/new')}><Plus className="size-3.5 mr-1" aria-hidden />{t('my_agents_ui.new_agent')}</NavLinkOrInert>
           </Button>
         </div>
       </div>
@@ -184,14 +197,14 @@ function MyAgentsContent() {
       <div className="flex flex-wrap gap-3">
         <div className="flex min-w-[160px] flex-col gap-1">
           <Label className="mb-0">{t('my_agents_ui.filter_manage')}</Label>
-          <Select ariaLabel={t('my_agents_ui.filter_manage')} value={manage} onChange={value => setManage(value as Manage)} options={[
+          <Select ariaLabel={t('my_agents_ui.filter_manage')} value={manage} onChange={value => setFilter('manage', value)} options={[
             { value: 'all', label: t('my_agents_ui.manage_all') },
             { value: 'manageable', label: t('my_agents_ui.manage_manageable') },
           ]} />
         </div>
         <div className="flex min-w-[180px] flex-col gap-1">
           <Label className="mb-0">{t('my_agents_ui.filter_source')}</Label>
-          <Select ariaLabel={t('my_agents_ui.filter_source')} value={source} onChange={value => setSource(value as Source)} options={[
+          <Select ariaLabel={t('my_agents_ui.filter_source')} value={source} onChange={value => setFilter('source', value)} options={[
             { value: 'all', label: t('my_agents_ui.source_all') },
             { value: 'mine', label: t('my_agents_ui.source_mine') },
             { value: 'shared', label: t('my_agents_ui.source_shared') },

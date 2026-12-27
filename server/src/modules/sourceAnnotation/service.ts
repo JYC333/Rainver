@@ -2,16 +2,17 @@ import {annotationPromptItem,freezeAnnotationInputs,assertAnnotationRunDispatch,
 import type {JobEnvelopeForHandler} from '../jobs/handlerRegistry.js';
 import {sourceItemFullContentReadClause} from '../sources/sourceItemAccess.js';
 import {lockCurrentJobClaim} from '../jobs/effectAuthority.js';
-import {assertReadingRunEgress} from '../sources/readingMethods/context.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import {assertReadingConnectionEgress} from '../sources/readingMethods/connectionEgress.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {lockReadingMutations} from '../sources/readingMutationAccess.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import {sourceItemContentReadableInFull} from '../access/contentRowAccess.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import { consumeMonitoringBudget } from "../projects/monitoringControl.js";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool, type Pool } from "../../db/pool.js";
 import { createManagedExecutionPolicy } from "../policy/managedExecutionPolicy.js";
-import { PgCodePatchCollector, PgRunSandboxManager } from "../projectFolders/index.js";
+import { PgCodePatchCollector } from "../projectFolders/codePatch.js";
+import { PgRunSandboxManager } from "../projectFolders/sandbox.js";
 import { RunMaterializationService } from "../runs/materializationService.js";
 import { RunOrchestrationService } from "../runs/orchestrationService.js";
 import { runOutputResult } from "../runs/orchestrationResults.js";
@@ -187,7 +188,7 @@ export class SourceAnnotationService {
       if(canonical(current.filter(i=>allowed.has(i.id)).map(annotationPromptItem).sort((a,b)=>a.id.localeCompare(b.id)))!==canonical([...promptItems].sort((a,b)=>a.id.localeCompare(b.id))))throw new HttpError(409,'Annotation inputs changed before publication');
       await assertAnnotationRunDispatch(tx,run);
       const connections=await currentRepo.connectionIdsForItems(spaceId,allowedItemIds);
-      for(const connection of [...connections.keys()].sort())await assertReadingRunEgress(tx,run,connection);
+      for(const connection of [...connections.keys()].sort())await assertReadingConnectionEgress(tx,run,connection);
       for(const annotation of parsed.annotations)await currentRepo.markSucceeded(spaceId,annotation,run.id);
       await currentRepo.markSkipped(spaceId,unanswered,'no_usable_annotation',run.id);
       await new SourceAnnotationRecoveryNotifier(tx).sync(spaceId);
@@ -344,7 +345,7 @@ export class SourceAnnotationService {
     const recheck=async()=>{if(JSON.stringify(ids)!==JSON.stringify(await candidates()))throw new HttpError(409,'Annotation retry membership changed');};
     await recheck();
     const allowed: string[] = [];
-    for(const id of [...ids].sort())if(await contentDecisionFromDb(tx,identity,'source_item',id,{includeOversight:false})==='full')allowed.push(id);
+    for(const id of [...ids].sort())if(await sourceItemContentReadableInFull(tx,identity,id,false))allowed.push(id);
     return {allowed,recheck};
   }
 

@@ -45,7 +45,7 @@ test('Project Reading opens an exact archived analysis and its sources on phone 
    }
    if (path === '/me') return json({ id: 'user-fixture', name: 'Tester', default_space_id: space, instance_role: 'member' })
    if (path === '/me/spaces') return json([{ id: space, name: 'Fixture Space', type: 'personal', role: 'owner' }])
-   if (path === '/plugins/effective') return json({ plugins: {} })
+   if (path === '/me/plugins/effective') return json({ spaces: [] })
    if (path === `/projects/${project}`) return json({ id: project, name: 'Fixture robotics', space_id: space, status: 'active', current_user_can_write: true })
    if (path === `/projects/${project}/overview`) return json({ project: { id: project, name: 'Fixture robotics', status: 'active' }, brief: null, attention: [] })
    if (path === '/sources/goals') return json({ goals: [] })

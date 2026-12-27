@@ -4,7 +4,8 @@ import {
 } from "@rainver/protocol";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { lockProjectAudience } from "../projects/access.js";
-import { conversationAgentParticipatesSql, lockRoomExecutionAuthority, roomAgentUseSql } from "../rooms/agentUsageSql.js";
+import { lockRoomExecutionAuthority } from "../rooms/agentUsageSql.js";
+import { conversationAgentParticipatesSql, roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { holdsRestrictedOrdinarySource, readRunContextTaint } from "../runs/contextTaint.js";
 import { currentRuntimeContextInputRef } from "../runs/orchestrationService.js";
@@ -13,7 +14,7 @@ import { loadAuthorizedCurrentContextMessage } from "../runtimeContext/productio
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import { PgConversationRuntimeSessionRepository } from "../sessions/conversationRuntimeSessionRepository.js";
 import { assertDirectInstructionActor } from "../systemActions/operations/actor.js";
-import { SpaceCommandError } from "../spaces/writers.js";
+import { SpaceCommandError } from "../spaces/roleLock.js";
 import { hidden, markedRefusal } from "../systemActions/operations/errors.js";
 import type { OperationRegistration, ResolvedOperation } from "../systemActions/operations/types.js";
 import { CalendarService } from "./service.js";

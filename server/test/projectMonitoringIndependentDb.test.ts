@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectMonitoringConfig } from '@rainver/protocol';
@@ -10,6 +11,7 @@ import { consumeMonitoringBudgets, projectDailyLimits } from '../src/modules/pro
 import { MonitoringAdmissionError } from '../src/modules/projects/monitoringControl.js';
 import { MonitoringTargetChoice } from '../src/modules/projects/monitoring/monitorings.js';
 import { executeMonitoringOperation } from '../src/modules/projects/monitoring/worker.js';
+import { SourcePostProcessingService } from '../src/modules/sources/postProcessing/service.js';
 import { RunOrchestrationService } from '../src/modules/runs/orchestrationService.js';
 import { __setArxivThrottleForTests } from '../src/modules/sources/connectors/arxivThrottle.js';
 import { CliAgentToolTransport } from '../src/modules/runs/cliToolTransport.js';
@@ -17,7 +19,7 @@ import type { OperationToolResponse } from '../src/modules/systemActions/operati
 import { registerProjectsSystemActionExecutors } from '../src/modules/projects/projectsSystemActionExecutors.js';
 import type { SystemActionExecutor } from '../src/modules/systemActions/gateway.js';
 import type { SystemActionId } from '@rainver/protocol';
-import { seedCalendarRun } from './support/calendarRun.js';
+import { linkProjectAgent, seedCalendarRun } from './support/calendarRun.js';
 import { listMonitoringStatus } from '../src/modules/monitoringStatus/monitoringStatusTool.js';
 import { takeGoalSchedulingOwnership } from '../src/modules/sources/goals/compatibility.js';
 import { withDbTransaction } from '../src/modules/routeUtils/common.js';
@@ -42,7 +44,7 @@ const counts = async () => (await db.pool.query<{ proposals: number; versions: n
 /** Drafts another monitoring on purpose and confirms it through the owner's real approval path. */
 async function addAnother(cfg: ProjectMonitoringConfig | ReturnType<typeof daily>, key: string, by = identity) {
   const proposed = await service().propose(by, project, { config: cfg, expected_active_version_id: null, idempotency_key: key, create_new: true });
-  const apply = new PgProposalApplyService(config());
+  const apply = new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
   for (const dep of proposed.dependencies ?? []) if (dep.status === 'pending') await apply.accept(String(dep.id), identity);
   await apply.accept(String(proposed.proposal!.id), identity);
   const monitoringId = proposed.monitoring_id!;
@@ -78,7 +80,7 @@ describe('Several independent monitorings in one Project', () => {
     expect({ proposal: retry.proposal!.id, monitoring: retry.monitoring_id }).toEqual({ proposal: draft.proposal!.id, monitoring: draft.monitoring_id });
     await expect(service().propose(identity, project, { config: { ...scope(), include: ['other'] }, expected_active_version_id: null, idempotency_key: 'twin', create_new: true }))
       .rejects.toMatchObject({ statusCode: 409 });
-    const apply = new PgProposalApplyService(config());
+    const apply = new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
     for (const dep of draft.dependencies ?? []) if (dep.status === 'pending') await apply.accept(String(dep.id), identity);
     await apply.accept(String(draft.proposal!.id), identity);
     const b = draft.monitoring_id!;
@@ -164,26 +166,27 @@ describe('Several independent monitorings in one Project', () => {
     expect(state.monitorings.map(entry => entry.status)).toEqual(['active', 'active']);
   });
 
-  it('runs a monitoring as whoever last set it up, and a writer who leaves stops only theirs', async () => {
-    const first = await accept(daily());
+  it('runs each monitoring on its responsible person\'s live Project write and Source authority: a writer without an offer only asks the owner, under an offer becomes responsible for the one they resume, and leaving blocks only theirs', async () => {
+    await accept(daily());
     const [a] = await monitorings();
     const writer = randomUUID();
     await seedSpaceMember(db.pool, { space, user: writer });
     await db.pool.query("INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES($1,$2,$3,$4,'member','active',now(),now())", [randomUUID(), space, project, writer]);
     const second = await addAnother(daily(), 'writer-second');
     const writerIdentity = { spaceId: space, userId: writer };
-    // Its Source is the owner's: until they offer it for Project monitoring the writer cannot take a monitoring over —
-    // the owner is asked and it stays paused.
+    // Its Source is the owner's: without an offer for Project monitoring the writer has no Source authority of their
+    // own — the owner is asked and it stays paused.
     expect(await service().setPaused(writerIdentity, project, second.version.id, false)).toMatchObject({ state: 'requested', action: 'resume', exceeded: ['no_grant'] });
     expect(Object.fromEntries((await tasks()).map(task => [task.task_key, task.user_id]))[second.monitoringId]).not.toBe(writer);
     await offerSource();
-    // The writer turns the second one on: they become its responsible person; the first stays the owner's.
+    // Under the offer the writer's resume stands on their own authority: they become its responsible person; the first
+    // stays the owner's.
     await service().setPaused(writerIdentity, project, second.version.id, false);
     const users = Object.fromEntries((await tasks()).map(task => [task.task_key, task.user_id]));
     expect(users).toEqual({ [a!.id]: owner, [second.monitoringId]: writer });
-    expect(first.id).toBeTruthy();
 
-    // The writer leaves the Project: the next slot of their monitoring is blocked (read live), the owner's collects.
+    // The writer leaves the Project: their write authority is gone (read live), so the next slot of their monitoring is
+    // blocked while the owner's collects.
     await db.pool.query("UPDATE project_members SET status='revoked' WHERE project_id=$1 AND user_id=$2", [project, writer]);
     const slot = new Date(Date.now() - 1000);
     await db.pool.query("UPDATE scheduler_tasks SET next_run_at=$1 WHERE task_type='project_information_monitoring'", [slot.toISOString()]);
@@ -193,6 +196,78 @@ describe('Several independent monitorings in one Project', () => {
     const blocked = (await tasks()).find(task => task.task_key === second.monitoringId)!;
     expect(blocked.metadata_json).toMatchObject({ blocked_reason: 'permission_changed' });
     expect(new Date(blocked.next_run_at!).toISOString()).toBe(slot.toISOString());
+  });
+
+  it('ADR 0040: a collection runs on its responsible person now, not on who started it; losing that basis mid-run stops its next dispatch', async () => {
+    const first = await accept(scope());
+    const [a] = await monitorings();
+    const writer = randomUUID();
+    await seedSpaceMember(db.pool, { space, user: writer });
+    await db.pool.query("INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES($1,$2,$3,$4,'member','active',now(),now())", [randomUUID(), space, project, writer]);
+    await offerSource();
+    const writerIdentity = { spaceId: space, userId: writer };
+    // The writer turns it on and starts a collection; the owner then turns it on again and runs it from then on.
+    await service().setPaused(writerIdentity, project, first.id, false);
+    const run = await service().start(writerIdentity, project, { version_id: first.id, config_hash: first.config_hash, kind: 'check', idempotency_key: 'basis-handover' });
+    expect((await db.pool.query('SELECT created_by_user_id FROM project_operations WHERE id=$1', [run.id])).rows[0]).toEqual({ created_by_user_id: writer });
+    await service().setPaused(identity, project, first.id, false);
+    expect((await tasks()).find(task => task.task_key === a!.id)!.user_id).toBe(owner);
+    // The one who started it leaves: its dispatch continues on the owner's live authority, not the starter's.
+    await db.pool.query("UPDATE project_members SET status='revoked' WHERE project_id=$1 AND user_id=$2", [project, writer]);
+    await consumeMonitoringBudgets(db.pool, space, run.id, { source_requests: 1 });
+    // Responsibility moves back to the departed writer (as the schedule records it): the next dispatch is refused.
+    await db.pool.query("UPDATE scheduler_tasks SET user_id=$1 WHERE task_type='project_information_monitoring' AND task_key=$2", [writer, a!.id]);
+    await expect(consumeMonitoringBudgets(db.pool, space, run.id, { source_requests: 1 })).rejects.toMatchObject({ reason: 'permission_changed' });
+    await db.pool.query("UPDATE scheduler_tasks SET user_id=$1 WHERE task_type='project_information_monitoring' AND task_key=$2", [owner, a!.id]);
+    await consumeMonitoringBudgets(db.pool, space, run.id, { source_requests: 1 });
+    // An archived Project dispatches nothing more.
+    await db.pool.query("UPDATE projects SET status='archived' WHERE id=$1", [project]);
+    await expect(consumeMonitoringBudgets(db.pool, space, run.id, { source_requests: 1 })).rejects.toBeInstanceOf(MonitoringAdmissionError);
+    await db.pool.query("UPDATE projects SET status='active' WHERE id=$1", [project]);
+  });
+
+  it('ADR 0040: the seal rechecks the basis, so a Project archived while the models run takes no recommendation', async () => {
+    const first = await accept();
+    __setArxivThrottleForTests({ minIntervalMs: 0 });
+    const atom = `<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/2601.00003v1</id><title>Reliable agents</title><summary>Agents improve reliability.</summary><published>2026-02-01T00:00:00Z</published><updated>2026-02-01T00:00:00Z</updated><author><name>A</name></author></entry></feed>`;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(atom, { status: 200, headers: { 'content-type': 'application/atom+xml' } }));
+    vi.spyOn(RunOrchestrationService.prototype, 'executeRun').mockImplementation(async input => {
+      const run = (await db.pool.query<{ prompt: string }>('SELECT prompt FROM runs WHERE id=$1 AND space_id=$2', [input.run_id, space])).rows[0]!;
+      const items = (await db.pool.query<{ id: string }>('SELECT id FROM source_items WHERE space_id=$1 ORDER BY id', [space])).rows;
+      const annotation = run.prompt === 'Classify incoming source material.'; console.log('PROMPT', annotation, items.length);
+      const output = annotation
+        ? { schema: 'source_annotation.result.v2', annotations: items.map(i => ({ source_item_id: i.id, domain_key: 'artificial_intelligence', depth: 'overview', genre: 'research', summary: 'Objective abstract summary.', topic_candidates: ['agents'], stance_target: null, stance_polarity: 'neutral', stance_confidence: 80 })) }
+        : { schema: 'source_post_processing.result.v1', item_decisions: items.map(i => ({ source_item_id: i.id, relevance: 'relevant', confidence: 0.9, reason: 'Matches.', matched_context_refs: [] })) };
+      await db.pool.query(`UPDATE runs r SET status='succeeded',output_json=$2::jsonb,runtime_profile_id=profile.id,runtime_profile_selection_source='default',runtime_key=profile.runtime_key,runtime_profile_snapshot_json=jsonb_build_object('id',profile.id,'runtime_key',profile.runtime_key,'backend_mode',profile.backend_mode,'runtime_config_json',profile.runtime_config_json,'runtime_policy_json',profile.runtime_policy_json) FROM agent_runtime_profiles profile WHERE r.id=$1 AND profile.agent_id=r.agent_id AND profile.space_id=r.space_id AND profile.is_default=true AND profile.enabled=true`,
+        [input.run_id, JSON.stringify({ schema_version: 'run_output.v1', result: output })]);
+      return { run_id: input.run_id, status: 'succeeded' as const };
+    });
+    // Right after the relevance rule records its decisions, the Project is archived: every dispatch is behind the
+    // collection, only the seal is left.
+    const judge = SourcePostProcessingService.prototype.runRuleForItems;
+    vi.spyOn(SourcePostProcessingService.prototype, 'runRuleForItems').mockImplementation(async function (this: SourcePostProcessingService, ...args) {
+      const result = await judge.apply(this, args);
+      await db.pool.query("UPDATE projects SET status='archived' WHERE id=$1", [project]);
+      return result;
+    });
+    const run = await service().start(identity, project, { version_id: first.id, config_hash: first.config_hash, kind: 'initial', idempotency_key: 'seal-basis' });
+    await executeMonitoringOperation(db.pool, config(), space, run.id, publicAddressGuard);
+    const sealed = (await collections()).find(op => op.id === run.id)!; console.log('SEALED', JSON.stringify(sealed.progress_json));
+    expect(sealed.status).toBe('completed');
+    expect(sealed.progress_json).toMatchObject({ reason: 'admission_blocked', recommendation_ids: [], recommendations: [] });
+    // The relevance model did judge it relevant: only the seal's recheck kept it from the archived Project.
+    expect((await db.pool.query("SELECT count(*)::int AS n FROM source_post_processing_item_decisions WHERE rule_id=$1 AND relevance='relevant'", [first.rule_id])).rows[0]).toEqual({ n: 1 });
+    await db.pool.query("UPDATE projects SET status='active' WHERE id=$1", [project]);
+  });
+
+  it('ADR 0040: the center offers a monitoring\'s collection rule and its Source\'s legacy UTC scan label as stored, never a default', async () => {
+    await accept(daily());
+    const [a] = await monitorings();
+    const { workItemAuthority } = await import('../src/modules/monitoringStatus/workItemAuthority.js');
+    const seen = async (category: 'project_monitoring' | 'source_channel', id: string) => (await workItemAuthority(db.pool, { category, spaceId: space, id, personUserId: owner }))?.schedule ?? null;
+    expect(await seen('project_monitoring', a!.id)).toMatchObject({ kind: 'calendar', times: ['22:00'], timezone: 'UTC' });
+    await db.pool.query(`UPDATE source_channels SET fetch_frequency='weekly',schedule_rule_json='{"frequency":"weekly","weekday":3,"hour":6,"minute":30}'::jsonb WHERE id=$1`, [channel]);
+    expect(await seen('source_channel', channel)).toEqual({ kind: 'calendar', times: ['06:30'], weekdays: [3], timezone: 'UTC' });
   });
 
   it('keeps the daily limits one total per Project and day, never multiplied by another monitoring', async () => {
@@ -254,6 +329,7 @@ describe('Several independent monitorings in one Project', () => {
     await service().setPaused(identity, project, second.version.id, false);
     const seeded = await seedCalendarRun(db.pool, { space, instructingUser: owner });
     await db.pool.query('UPDATE sessions SET project_id=$2 WHERE id=$1', [seeded.session_id, project]);
+    await linkProjectAgent(db.pool, { space, project, agent: seeded.agent_id, user: seeded.instructed_by_user_id! });
     const run = (await db.pool.query('UPDATE runs SET project_id=$2 WHERE id=$1 RETURNING *', [seeded.id, project])).rows[0]!;
     const call = async (name: string, args: object) => await new CliAgentToolTransport(config()).call(run, { name, id: randomUUID(), arguments: args }) as OperationToolResponse;
     const data = (response: OperationToolResponse) => (response.body as { data: Record<string, any> }).data;
@@ -308,6 +384,7 @@ describe('Several independent monitorings in one Project', () => {
     await service().setPaused(identity, project, second.version.id, false);
     const seeded = await seedCalendarRun(db.pool, { space, instructingUser: owner });
     await db.pool.query('UPDATE sessions SET project_id=$2 WHERE id=$1', [seeded.session_id, project]);
+    await linkProjectAgent(db.pool, { space, project, agent: seeded.agent_id, user: seeded.instructed_by_user_id! });
     const run = (await db.pool.query('UPDATE runs SET project_id=$2 WHERE id=$1 RETURNING *', [seeded.id, project])).rows[0]!;
     const tools = new Map<SystemActionId, SystemActionExecutor>();
     registerProjectsSystemActionExecutors(tools, config(), run);
@@ -328,9 +405,9 @@ describe('Several independent monitorings in one Project', () => {
     const list = await listMonitoringStatus(db.pool, config(), run.id, space, { categories: ['project_monitoring'] });
     const items = (list.modelResult as { items: { id: string; title: string; state: string }[] }).items;
     expect(items.map(item => [item.id, item.title]).sort((x, y) => x[1]!.localeCompare(y[1]!))).toEqual([[a!.id, 'Project information monitoring 1 of 2'], [second.monitoringId, 'Project information monitoring 2 of 2']]);
-    // A Project id no longer names one of several; a monitoring id pauses exactly that one.
+    // A Project id names no monitoring; a monitoring id pauses exactly that one.
     expect(await call('schedule.set_status', { category: 'project_monitoring', id: project, status: 'paused' }))
-      .toMatchObject({ httpStatus: 409, body: { error: { metadata: { code: 'schedule_target_ambiguous' } } } });
+      .toMatchObject({ httpStatus: 409, body: { error: { metadata: { code: 'schedule_target_not_found' } } } });
     const paused = await call('schedule.set_status', { category: 'project_monitoring', id: second.monitoringId, status: 'paused' });
     expect(paused.httpStatus, JSON.stringify(paused.body)).toBe(200);
     expect((await monitorings()).map(m => m.paused)).toEqual([0, 1]);

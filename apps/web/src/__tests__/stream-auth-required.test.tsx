@@ -73,7 +73,7 @@ describe('authenticated streams and a session that ended', () => {
   it.each([
     ['turn stream', () => runsApi.streamTurn('r1', { onTurn: () => {} })],
     ['attention stream', () => agentAttentionApi.stream(() => {})],
-    ['project updates stream', () => projectsApi.streamUpdates('p1', () => {})],
+    ['project updates stream', () => projectsApi.streamUpdates(['s1:p1'], () => {})],
     ['host login stream', () => drain(hostsApi.loginStream('h1', 'claude_code', 'own'))],
     ['ordinary tool account stream', () => drain(ordinaryToolsApi.sessionStream('h1', 'gh', 'login'))],
     ['subscription login stream', () => drain(providersApi.subscriptionLoginStream('claude' as never))],
@@ -114,7 +114,7 @@ describe('authenticated streams and a session that ended', () => {
     const session = await signedIn()
     try {
       await act(async () => {
-        await Promise.allSettled([agentAttentionApi.stream(() => {}), projectsApi.streamUpdates('p1', () => {})])
+        await Promise.allSettled([agentAttentionApi.stream(() => {}), projectsApi.streamUpdates(['s1:p1'], () => {})])
       })
       await session.settle()
       expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/v1/me')).toHaveLength(2)
@@ -157,7 +157,7 @@ describe('authenticated streams and a session that ended', () => {
         runsApi.streamTurn('r1', { onTurn: () => {} }),
         runsApi.streamTurn('r2', { onTurn: () => {} }),
         agentAttentionApi.stream(() => {}),
-        projectsApi.streamUpdates('p1', () => {}),
+        projectsApi.streamUpdates(['s1:p1'], () => {}),
       ])
       expect(outcomes.every(outcome => outcome.status === 'rejected')).toBe(true)
       await session.settle()

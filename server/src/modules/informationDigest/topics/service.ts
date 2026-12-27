@@ -1,7 +1,10 @@
+import { cancelComposedRun } from "../../runs/executionPolicyRuntime.js";
 import {lockGoal} from '../../sources/goals/transaction.js';
 import {projectRoundState} from './roundProjection.js';
 import {queueProjectComposition} from '../composition/service.js';
-import {assertGoalAnalysisManagement,nativeProfileFingerprint,goalSourcePreferenceSql} from '../../sources/index.js';
+import { assertGoalAnalysisManagement } from "../../sources/goals/access.js";
+import { nativeProfileFingerprint } from "../../sources/goals/nativeRoute.js";
+import { goalSourcePreferenceSql } from "../../sources/goals/sourcePreferences.js";
 import type {ThemeGoal} from './types.js';
 import {ProjectThemeAnalysisConsentSchema,PROJECT_THEME_LIMITS} from '@rainver/protocol';
 import type {ServerConfig} from '../../../config.js';
@@ -153,6 +156,5 @@ export async function cancelThemeRoundIn(outer:Queryable,config:ServerConfig,ide
 export async function stopThemeRoundRun(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,roundId:string){
  const run=(await db.query<{id:string}>(`SELECT r.id FROM project_reading_rounds pr JOIN information_briefings b ON b.id=pr.briefing_id AND b.space_id=pr.space_id JOIN runs r ON r.id=b.run_id AND r.space_id=b.space_id WHERE pr.id=$1 AND pr.space_id=$2 AND r.status='cancelling'`,[roundId,identity.spaceId])).rows[0];
  if(!run)return;
- const {buildRunOrchestration}=await import('../../runs/orchestrationFactory.js');
- await buildRunOrchestration(config).orchestration.cancelRun({run_id:run.id,space_id:identity.spaceId,requested_by_user_id:identity.userId,reason:'Following analysis cancelled'});
+ await cancelComposedRun(config, {run_id:run.id,space_id:identity.spaceId,requested_by_user_id:identity.userId,reason:'Following analysis cancelled'});
 }

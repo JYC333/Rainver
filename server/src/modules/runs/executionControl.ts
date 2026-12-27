@@ -26,7 +26,7 @@ export async function bindHostAttemptLaunch<R = never>(
   const previous = await repository.getLatestRunAttempt(input.space_id, input.run_id);
   if (!previous || !['queued', 'running'].includes(previous.status)) return 'closed';
   if (previous?.launch_id && previous.launch_id !== input.launch_id) {
-    const stopped = await stopHostAttempt(hosts, input.host_id, input.run_id, previous.launch_id, false);
+    const stopped = await hosts.stopAttempt(input.host_id, input.run_id, previous.launch_id);
     if (!stopped.confirmed_exit) return 'previous_launch_unconfirmed';
   }
   const bind = { space_id: input.space_id, run_id: input.run_id, launch_id: input.launch_id, isolation: input.isolation,
@@ -37,27 +37,22 @@ export async function bindHostAttemptLaunch<R = never>(
   return result.bound ? 'bound' : 'closed';
 }
 
-/**
- * Asks the Host to stop `launchId`, escalating to a forced stop when a graceful
- * one is not confirmed. `released`, read before escalating, says the launch was
- * given back unsent meanwhile: no Host has it, so nothing is forced.
- */
-export async function stopHostAttempt(
-  hosts: HostConnectionRegistry, hostId: string, runId: string, launchId: string, force: boolean,
-  released?: () => Promise<boolean>,
-) {
-  let confirmed_exit = await hosts.stopAttempt(hostId, runId, launchId, force ? 2_000 : 5_000, force);
-  let force_kill_escalated = force;
-  if (!confirmed_exit && !force) {
-    if (await released?.()) return { confirmed_exit: true, force_kill_escalated, released: true };
-    force_kill_escalated = true;
-    confirmed_exit = await hosts.stopAttempt(hostId, runId, launchId, 2_000, true);
-  }
-  return { confirmed_exit, force_kill_escalated, released: false };
-}
-
 /** How long a stop waits for an in-process launch still being prepared to leave or be given back. */
 const PREPARED_LAUNCH_WAIT_MS = 5_000;
+
+/** How long a stop waits for one reading of the attempt or its Host, so that a database that never answers cannot hold it. */
+const STOP_READING_MS = 5_000;
+
+/** `read`, or a failure once it has taken `STOP_READING_MS`. A late answer is dropped. */
+async function bounded<T>(read: () => Promise<T> | undefined): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("stop_reading_timed_out")), STOP_READING_MS);
+      timer.unref?.();
+    })]);
+  } finally { clearTimeout(timer); }
+}
 
 /** One stop protocol for cancellation, explicit deadlines and lost-worker recovery. */
 export class RunExecutionControl {
@@ -87,21 +82,21 @@ export class RunExecutionControl {
       // next is one a Host may hold.
       await this.processes?.settledBeforeDispatch?.(run.id, PREPARED_LAUNCH_WAIT_MS);
       // Read after aborting preparation so a just-bound launch is visible.
-      const attempt = await this.repository.getLatestRunAttempt?.(run.space_id, run.id);
+      const attempt = await bounded(() => this.repository.getLatestRunAttempt?.(run.space_id, run.id));
       result.attempt_number = attempt?.attempt_number ?? null;
       if (attempt?.launch_id) {
         // Controller unwind (including disconnect) is not physical exit.
         // A persisted dispatch always requires the Host's exact nonce ack.
-        const hostId = attempt.launch_host_id ?? await this.resolveHostId(run);
+        const hostId = attempt.launch_host_id ?? await bounded(() => this.resolveHostId(run));
         if (!hostId) return result;
         // A launch given back unsent (`releaseUnsentLaunch`) never reached the Host: read again before escalating
         // and after an unconfirmed stop, it is confirmed without the Host.
         const released = async () => {
-          const latest = await this.repository.getLatestRunAttempt?.(run.space_id, run.id);
+          const latest = await bounded(() => this.repository.getLatestRunAttempt?.(run.space_id, run.id));
           return latest?.id === attempt.id && latest.launch_id === null;
         };
         result.process_terminated = this.hosts.isOnline(hostId);
-        const stopped = await stopHostAttempt(this.hosts, hostId, run.id, attempt.launch_id, force, released);
+        const stopped = await this.hosts.stopAttempt(hostId, run.id, attempt.launch_id, { force, released });
         result.confirmed_exit = stopped.confirmed_exit;
         result.force_kill_escalated = stopped.force_kill_escalated;
         if (stopped.confirmed_exit && !stopped.released && attempt.launch_host_id) result.confirmed_host_launch_id = attempt.launch_id;

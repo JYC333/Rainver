@@ -1,5 +1,8 @@
 import { useParams } from 'react-router-dom'
-import { Inbox } from 'lucide-react'
+import { ArrowLeft } from 'lucide-react'
+import { Button } from '../../components/ui/button'
+import { SpaceLink } from '../../core/spaceNav'
+import { useAppTranslation } from '../../i18n'
 import { ActivityQueue } from '../activity/ActivityQueue'
 
 /**
@@ -12,27 +15,15 @@ import { ActivityQueue } from '../activity/ActivityQueue'
  */
 export default function ProjectRawMaterialPage() {
   const { projectId = '' } = useParams()
+  const { t } = useAppTranslation()
 
   return (
-    <div className="space-y-6 p-6">
-      <div className="flex items-center gap-4 border-b border-border pb-4">
-        <div
-          className="flex size-11 shrink-0 items-center justify-center rounded-xl"
-          style={{
-            background: 'color-mix(in oklch, var(--primary) 12%, transparent)',
-            border: '1px solid color-mix(in oklch, var(--primary) 35%, transparent)',
-          }}
-        >
-          <Inbox className="size-5 text-accent-foreground" />
-        </div>
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Raw material</h1>
-          <p className="text-sm text-muted-foreground">
-            Captured into this project and waiting on you. Nothing becomes memory or changes files without review.
-          </p>
-        </div>
+    <div className="space-y-4 p-4 md:p-6">
+      <Button size="sm" variant="ghost" asChild className="-ml-2 min-h-[44px] md:min-h-0"><SpaceLink to={`/projects/${projectId}/sources`}><ArrowLeft className="size-4" aria-hidden />{t('materials.back')}</SpaceLink></Button>
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">{t('materials.raw')}</h1>
+        <p className="text-sm text-muted-foreground">{t('materials.raw_help')}</p>
       </div>
-
       <ActivityQueue projectId={projectId} />
     </div>
   )

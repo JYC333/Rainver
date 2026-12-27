@@ -2,7 +2,7 @@ import { z } from 'zod';
 import {JobEffectLeaseLost} from '../src/modules/jobs/effectAuthority.js';
 import { SYSTEM_ACTION_REGISTRY } from '@rainver/protocol';
 import { operationProposalService } from '../src/modules/systemActions/operations/approvals.js';
-import { createDefaultProposalApplierRegistry } from '../src/modules/proposals/applierRegistry.js';
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import type { OperationRegistration } from '../src/modules/systemActions/operations/types.js';
 import { linkProposalOperation } from './support/linkedProposalOperation.js';
 import { buildModuleServer } from './support/moduleServer.js';
@@ -14,6 +14,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import { useTestDatabase } from './support/testDatabase.js';
+import { saturateLockConnections } from './support/lockSaturation.js';
+import { __setDedicatedLockLimitsForTests, tryWithDedicatedSessionAdvisoryLock } from '../src/db/advisoryLock.js';
 import { resetTables } from './support/resetTables.js';
 import { seedSpaceOwnerProject, seedServerHost } from './support/domainSeeds.js';
 import { insertProposalRow } from '../src/modules/proposals/reviewPackets.js';
@@ -25,7 +27,7 @@ import { CodePatchFileTransaction } from '../src/modules/projectFolders/codePatc
 import { JobHandlerRegistry } from '../src/modules/jobs/handlerRegistry.js';
 import { JobWorker } from '../src/modules/jobs/worker.js';
 import { PgJobQueueRepository } from '../src/modules/jobs/repository.js';
-import { loadConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 const db = useTestDatabase(import.meta.filename);
 const space = randomUUID(),
   owner = randomUUID(),
@@ -580,6 +582,52 @@ describe('durable mixed bundle intent and canonical commit', () => {
     expect((await intent(f.bundle)).status).toBe('failed');
     expect((await intent(f.bundle)).effects_json[f.patch]!.compensated).toBe(true);
     await pending(f.ids);
+  });
+  it('keeps applied members applied while no lock connection is free for the next, then writes only the rest',async()=>{
+    const f=await fixture(true);await bundles().decide(identity,f.bundle,f.decisions,service());
+    let firstWrite=0;
+    const jobId=(await intent(f.bundle)).job_id!,original=CodePatchFileTransaction.prototype.applyPrepared;
+    const applied=vi.spyOn(CodePatchFileTransaction.prototype,'applyPrepared').mockImplementation(async function(this:CodePatchFileTransaction,...args){
+      const result=await original.apply(this,args);
+      // From here on the level is spent: the next member's Folder lock finds no connection.
+      if(applied.mock.calls.length===1)__setDedicatedLockLimitsForTests({nested:0,waitMs:50});
+      return result;
+    });
+    const restored=vi.spyOn(CodePatchFileTransaction.prototype,'compensatePrepared');
+    try{
+      expect((await worker().processOne()).status).toBe('deferred');
+      expect(await intent(f.bundle)).toMatchObject({status:'applying',error:null});
+      expect((await db.pool.query('SELECT status,attempts FROM jobs WHERE id=$1',[jobId])).rows[0]).toEqual({status:'pending',attempts:0});
+      expect(applied).toHaveBeenCalledTimes(1);expect(restored).not.toHaveBeenCalled();
+      await pending(f.ids);
+      firstWrite=(await stat(join(root,'one.txt'))).mtimeMs;
+    }finally{__setDedicatedLockLimitsForTests(null);}
+    await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[jobId]);
+    expect((await worker().processOne()).status).toBe('completed');
+    expect((await intent(f.bundle)).status).toBe('succeeded');
+    expect(restored).not.toHaveBeenCalled();
+    // The resumed Job checks the first member's content again but does not rewrite it.
+    expect((await stat(join(root,'one.txt'))).mtimeMs).toBe(firstWrite);
+    expect([await readFile(join(root,'one.txt'),'utf8'),await readFile(join(root,'two.txt'),'utf8')]).toEqual(['after','second after']);
+  });
+  it.each(['capacity','busy'] as const)('keeps an owed bundle compensation owed while its Folder lock is unavailable (%s)',async cause=>{
+    const f=await fixture();await bundles().decide(identity,f.bundle,f.decisions,service());
+    const row=await intent(f.bundle),effect=row.effects_json[f.patch]!,files=new CodePatchFileTransaction(root,false);
+    effect.before=await files.prepare(effect.operations);await files.applyPrepared(effect.operations,effect.before);
+    await db.pool.query("UPDATE evolution_bundle_decisions SET status='compensating',error='original failure',effects_json=$2::jsonb WHERE id=$1",[row.id,JSON.stringify(row.effects_json)]);
+    const attempt=async()=>{
+      expect((await worker().processOne()).status).toBe('deferred');
+      expect(await intent(f.bundle)).toMatchObject({status:'compensating',error:'original failure'});
+      expect(await readFile(join(root,'one.txt'),'utf8')).toBe('after');
+    };
+    if(cause==='capacity'){
+      const free=await saturateLockConnections(db.pool,'nested');
+      try{await attempt();}finally{await free();}
+    }else await tryWithDedicatedSessionAdvisoryLock(db.pool,`code-patch-folder:${folder}`,attempt);
+    await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[row.job_id]);
+    expect((await worker().processOne()).status).toBe('completed');
+    expect((await intent(f.bundle)).status).toBe('failed');
+    expect(await readFile(join(root,'one.txt'),'utf8')).toBe('before');
   });
   it('recovers a cancelled partial-effect Job through one durable cleanup handoff', async () => {
     if (!db.available) return;

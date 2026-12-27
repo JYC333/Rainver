@@ -4,7 +4,7 @@ import {SourceObjectRefusal} from '../sourceObjectErrors.js';
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
 import {PgReaderRepository} from '../../reader/repository.js';
 import {agentReadingDocument,agentReadingMetadata,saveSourceReadingDocument} from './documents.js';
-import {requireProcessingItem} from './items.js';
+import {requireProcessingItem} from './itemAuthority.js';
 import {agentReadingPolicy} from './policy.js';
 
 /** The version the person saw and asked about: the Reader payload's `artifact_id` and `source_snapshot_id`. */

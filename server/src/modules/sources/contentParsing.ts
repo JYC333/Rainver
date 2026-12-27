@@ -1,3 +1,4 @@
+import { Parser } from "htmlparser2";
 import { excerptHead } from "../../text.js";
 import { HttpError } from "../routeUtils/common.js";
 import {
@@ -6,6 +7,7 @@ import {
   normalizeReaderDocument,
   normalizeReaderDocumentBounded,
 } from "@rainver/reader-document";
+import { isRecord } from "../routeUtils/values.js";
 export { readerNodeText } from "@rainver/reader-document";
 
 export interface ReaderPmMark {
@@ -74,6 +76,50 @@ function htmlTitle(input: string): string | null {
   const match = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(input);
   const title = match ? stripHtml(match[1] ?? "").trim() : "";
   return title || null;
+}
+
+/** Incremental, bounded by the caller's fetch or document size. The parser
+ * handles quoted attributes and raw-text elements without scanning them again. */
+export function bookmarkMetadataParser() {
+  let finished = false, inTitle = false;
+  let pageTitle = "";
+  const values = new Map<string, string>();
+  const parser = new Parser({
+    onopentag(name, attrs) {
+      if (finished) return;
+      if (name === "body") finished = true;
+      if (name === "title") inTitle = true;
+      if (name !== "meta") return;
+      const key = (attrs.property ?? attrs.name)?.toLowerCase();
+      const value = attrs.content?.replaceAll("\0", "").trim();
+      if (key && value && ["og:title", "og:description", "description"].includes(key) && !values.has(key)) {
+        values.set(key, excerptHead(value, key === "og:title" ? 512 : 2048));
+      }
+    },
+    ontext(text) {
+      if (inTitle && !finished && pageTitle.length < 513) pageTitle = excerptHead(pageTitle + text.replaceAll("\0", ""), 513);
+    },
+    onclosetag(name) {
+      if (name === "title") inTitle = false;
+      if (name === "head") finished = true;
+    },
+  });
+  return {
+    write(text: string) { if (!finished) parser.write(text); return finished; },
+    result() {
+      if (!finished) parser.end();
+      return {
+        title: values.get("og:title") ?? (excerptHead(pageTitle.trim(), 512) || null),
+        description: values.get("og:description") ?? values.get("description") ?? null,
+      };
+    },
+  };
+}
+
+export function pageBookmarkMetadata(html: string): { title: string | null; description: string | null } {
+  const parser = bookmarkMetadataParser();
+  parser.write(html);
+  return parser.result();
 }
 
 export function excerpt(input: string, maxLength = 2048): string | null {
@@ -857,10 +903,6 @@ function countImageNodes(doc: ReaderPmDoc): number {
   return count;
 }
 
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 
 

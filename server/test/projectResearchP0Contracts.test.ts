@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { structuredOutputFromText } from "../src/modules/providers/invocation/invocation.js";
+import { structuredOutputFromText } from "../src/modules/providers/invocation/structuredOutput.js";
 import {
   RESEARCH_QUESTION_REFINEMENT_OUTPUT_CONTRACT,
   RESEARCH_SYNTHESIS_CRITIQUE_OUTPUT_CONTRACT,

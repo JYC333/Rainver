@@ -1,9 +1,9 @@
 import {seedArxivSourceChain,seedRelevantCorpusItem} from './support/researchSeeds.js';
 import { ResearchAcquisitionService } from '../src/modules/projectResearch/pipeline/researchAcquisitionService.js';
 import { ProjectOperationService } from '../src/modules/projects/projectOperationService.js';
-import {readerModule} from '../src/modules/reader/index.js';
+import { readerModule } from "../src/modules/reader/routeModule.js";
 import { projectResearchModule } from '../src/modules/projectResearch/index.js';
-import { roomsModule } from "../src/modules/rooms/index.js";
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -16,9 +16,11 @@ import { seedSpaceOwnerProject,seedRun } from './support/domainSeeds.js';
 import { InquiryThreadService } from '../src/modules/inquiry/threadService.js';
 import { InquiryTaskAssociationService } from '../src/modules/inquiry/taskAssociations.js';
 import { inquiryModule } from '../src/modules/inquiry/index.js';
+import { agentAttentionModule } from '../src/modules/agentAttention/index.js';
 import { tasksModule } from '../src/modules/tasks/index.js';
 import { projectWorkModule } from '../src/modules/projectWork/index.js';
 import { projectsModule } from '../src/modules/projects/index.js';
+import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { buildModuleServer } from './support/moduleServer.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
 import { loadConfig } from '../src/config.js';
@@ -48,7 +50,7 @@ it('navigates Project problem workspace, canonical Task backlink and old researc
     await db.pool.query(`INSERT INTO project_research_standing_advice SELECT (jsonb_populate_record(null::project_research_standing_advice,to_jsonb(a)||jsonb_build_object('id',$2::text,'source_item_id',$3::text,'idempotency_key',$2::text,'detail','Review second monitored source'))).* FROM project_research_standing_advice a WHERE id=$1`,[standingAdvice,dismissAdvice,secondStandingItem.sourceItemId]);
     await db.pool.query(`UPDATE project_operations SET title='Bound screening progress',progress_json=progress_json||jsonb_build_object('workflow_id',$2::text,'run_kind','baseline','current_stage','screening','partial',false,'screening_progress',jsonb_build_object('phase','screening_batches','total_items',12,'classified_items',7)) WHERE id=$1`,[research.operation_id,workflow]);
     __setAuthIdentityForTests(identity);
-    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: '/tmp/rainver-task-browser' }), [tasksModule, inquiryModule, projectWorkModule, projectsModule, roomsModule, projectResearchModule,readerModule]);
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: '/tmp/rainver-task-browser' }), [tasksModule, inquiryModule, projectWorkModule, projectsModule, roomsModule, projectResearchModule,readerModule,systemActionsModule,agentAttentionModule]);
     const { preview } = await import(pathToFileURL(webRequire.resolve('vite')).href);
     const hosted = await preview({ root: resolve('../apps/web'), configFile: false, preview: { host: '127.0.0.1', port: 0 } });
     const { chromium } = webRequire('playwright-core');
@@ -66,9 +68,10 @@ it('navigates Project problem workspace, canonical Task backlink and old researc
             const r = route.request(), u = new URL(r.url()), path = u.pathname.replace('/api/v1', '');
             if (r.method() !== 'GET'&&!path.startsWith('/reader/'))
                 writes.push(path);
-            if (path.startsWith('/reader/')||path.startsWith('/rooms/') || path.startsWith('/tasks/') || path.startsWith(`/projects/${project}`)) {
+            // Every write the page makes is one of the person's own actions.
+            if (path.startsWith('/actions/')||path==='/me/agent-attention/item'||path.startsWith('/reader/')||path.startsWith('/rooms/') || path.startsWith('/tasks/') || path.startsWith(`/projects/${project}`)) {
                 console.info('Task browser request', r.method(), path);
-                const response = await app.inject({ method: r.method(), url: u.pathname + u.search, headers: { 'x-rainver-space-id': space, 'content-type': 'application/json' }, payload: r.postData() ?? undefined });
+                const response = await app.inject({ method: r.method(), url: u.pathname + u.search, headers: { 'x-rainver-space-id': space, 'content-type': 'application/json', ...(r.headers()['idempotency-key'] ? { 'idempotency-key': r.headers()['idempotency-key'] } : {}) }, payload: r.postData() ?? undefined });
                 return route.fulfill({ status: response.statusCode, contentType: 'application/json', body: response.body });
             }
             console.info('P5 shell fixture', path);
@@ -83,8 +86,8 @@ it('navigates Project problem workspace, canonical Task backlink and old researc
                 data = [{ id: space, name: 'Task acceptance', type: 'household', role: 'owner' }];
             else if (/^\/spaces\/[^/]+\/members$/.test(path))
                 data = [{ user_id: owner, display_name: 'Task owner', role: 'owner' }];
-            else if (path === '/plugins/effective')
-                data = { plugins: {} };
+            else if (path === '/me/plugins/effective')
+                data = { spaces: [] };
             else if (path === '/agents' || path.startsWith('/model-providers') || path.startsWith('/provider-vendors') || path.startsWith('/providers'))
                 data = [];
             else if (path === '/projects')
@@ -111,7 +114,7 @@ it('navigates Project problem workspace, canonical Task backlink and old researc
         expect(await page.getByRole('button',{name:'Frame',exact:true}).getAttribute('aria-pressed')).toBe('false');
         await page.screenshot({ path: `${shots}/problem-desktop.png`, fullPage: true,animations:'disabled' });
         await page.getByLabel('Work and reason').fill('Compare import strategies');
-        const [recorded]=await Promise.all([page.waitForResponse((r:any)=>r.request().method()==='POST'&&r.url().endsWith('/problem/work')),page.getByRole('button',{name:'Record selected work',exact:true}).click()]);
+        const [recorded]=await Promise.all([page.waitForResponse((r:any)=>r.request().method()==='POST'&&r.url().endsWith('/actions/inquiry.problem.record_work')),page.getByRole('button',{name:'Record selected work',exact:true}).click()]);
         expect(recorded.status()).toBe(201);
         await page.locator('p').filter({hasText:/^Compare import strategies$/}).first().waitFor();
         expect((await db.pool.query(`SELECT count(*)::int AS n FROM inquiry_thread_steps WHERE thread_id=$1 AND note='Compare import strategies'`,[thread])).rows[0].n).toBe(1);
@@ -150,7 +153,7 @@ it('navigates Project problem workspace, canonical Task backlink and old researc
         await page.getByText('Check monitored import evidence',{exact:true}).locator('..').getByRole('button',{name:'Create question',exact:true}).click();
         await page.getByText('Check monitored import evidence',{exact:true}).waitFor({state:'hidden'});
         expect((await db.pool.query(`SELECT status FROM project_research_standing_advice WHERE id=$1`,[standingAdvice])).rows[0].status).toBe('actioned');
-        const [retryResponse]=await Promise.all([page.waitForResponse((r:any)=>r.request().method()==='POST'&&r.url().includes(standingBatch)),page.getByRole('button',{name:'Retry comparison',exact:true}).click()]);
+        const [retryResponse]=await Promise.all([page.waitForResponse((r:any)=>r.request().method()==='POST'&&r.url().endsWith('/actions/research.standing.retry')&&(r.request().postData() ?? '').includes(standingBatch)),page.getByRole('button',{name:'Retry comparison',exact:true}).click()]);
         expect(retryResponse.status()).toBe(200);
         await page.getByRole('button',{name:'Retry comparison',exact:true}).waitFor({state:'hidden'});
         expect((await db.pool.query(`SELECT status FROM project_research_standing_batches WHERE id=$1`,[standingBatch])).rows[0].status).toBe('pending');
@@ -189,8 +192,10 @@ it('navigates Project problem workspace, canonical Task backlink and old researc
         expect(new URL(page.url()).searchParams.get('keep')).toBe('fixture');
         expect(new URL(page.url()).searchParams.get('thread')).toBe(thread);
         await page.setViewportSize({ width: 390, height: 844 });
-        await page.getByRole('button',{name:'Close Project chat',exact:true}).click();
         await page.goto(`${root}/inquiry?thread=${thread}`);
+        // On a phone the chat waits behind its button instead of covering the page.
+        await page.getByRole('button',{name:'Open Project chat',exact:true}).waitFor();
+        expect(await page.getByRole('button',{name:'Close Project chat',exact:true}).count()).toBe(0);
         await page.getByRole('heading', { name: 'Why does the import fail?', exact: true }).waitFor();
         expect(await page.evaluate('document.documentElement.scrollWidth<=innerWidth')).toBe(true);
         await page.screenshot({ path: `${shots}/problem-narrow.png`, fullPage: true,animations:'disabled' });

@@ -9,7 +9,7 @@ import { consumeConnectionQuota } from "../src/modules/sources/sourceQuotaBucket
 import { buildSourceSchedulerTasks, reconcileSourceBackfills } from "../src/modules/scheduler/sourceTasks.js";
 import { SOURCE_EXTRACTION_LOCK_PREFIX, SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
 import { __setArxivThrottleForTests } from "../src/modules/sources/connectors/arxivThrottle.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
 import { retainReaderBody } from "./support/readingMaterial.js";
@@ -117,6 +117,7 @@ describe("SourceBackfillExecutionService shared project budget (real Postgres)",
     await db.pool.query("UPDATE extraction_jobs SET status='running',source_item_id=NULL,completed_at=NULL WHERE id=$1", [jobId]);
     const scheduler = buildSourceSchedulerTasks(config).find((task) => task.name === "source_extraction_scheduler")!;
     const lease = await db.pool.connect();
+    const leasePid = (await lease.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
     try {
       await lease.query("SELECT pg_advisory_lock(hashtextextended($1::text, 0))", [`source-extraction:${SPACE}:${jobId}`]);
       await scheduler.run();
@@ -124,6 +125,8 @@ describe("SourceBackfillExecutionService shared project budget (real Postgres)",
     } finally {
       lease.release(true);
     }
+    // PostgreSQL lets the lock go when it notices that the connection is closed, which can be after `release` returns.
+    await expect.poll(async () => (await db.pool.query("SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='advisory'", [leasePid])).rows, { timeout: 15_000 }).toEqual([]);
 
     await scheduler.run();
     const jobs = await db.pool.query("SELECT id,status,source_item_id FROM extraction_jobs WHERE id=ANY($1)", [[jobId, monitoringJob]]);

@@ -1,12 +1,13 @@
 import { it, expect, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import type { RainverPlugin } from '@rainver/protocol';
+import { serveBuiltWeb, signedInPerson } from './support/builtWeb.js';
+import { webRoot } from './support/webDist.js';
 import { useTestDatabase } from './support/testDatabase.js';
 import { seedSpaceOwnerProject, seedMainlineRoomsForAllProjects } from './support/domainSeeds.js';
 import { buildModuleServer } from './support/moduleServer.js';
@@ -15,14 +16,14 @@ import { projectsModule } from '../src/modules/projects/index.js';
 import { pluginsModule } from '../src/modules/plugins/index.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { proposalsModule, __setProposalIdentityForTests } from '../src/modules/proposals/index.js';
-import { informationDigestModule } from '../src/modules/informationDigest/index.js';
-import { sourcesModule } from '../src/modules/sources/index.js';
-import { roomsModule } from '../src/modules/rooms/index.js';
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { agentsModule } from '../src/modules/agents/index.js';
-import { projectFoldersModule } from '../src/modules/projectFolders/index.js';
+import { projectFoldersModule } from "../src/modules/projectFolders/routeModule.js";
 import { knowledgeModule } from '../src/modules/knowledge/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { PluginHost } from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { BUILT_IN_PLUGINS } from '../src/modules/plugins/builtInPlugins.js';
 import { migrateOperationPlugin } from '../src/modules/plugins/operationMigrations.js';
 
@@ -48,7 +49,7 @@ it('reads Project materials and verified public pages from the PhD Materials ent
   });
   const config = loadConfig({ ...process.env, SERVER_DEBUG: 'false', SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: await mkdtemp(join(tmpdir(), 'rainver-phd-reading-')), PUBLIC_BASE_URL: `http://127.0.0.1:${port}` });
   const app = buildModuleServer(config, [projectsModule, pluginsModule, systemActionsModule, proposalsModule, informationDigestModule, sourcesModule, roomsModule, agentsModule, projectFoldersModule, knowledgeModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   __setAuthIdentityForTests(request => ({ spaceId: String(request.headers['x-rainver-space-id'] ?? request.headers['x-space-id'] ?? space), userId: user }));
   __setProposalIdentityForTests(() => ({ spaceId: space, userId: user }));
   const api = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -72,27 +73,20 @@ it('reads Project materials and verified public pages from the PhD Materials ent
       deadline: { kind: 'fixed', at: '2027-03-01T00:00:00.000Z', evidence: quote('Deadline 1 March 2027') }, conflicts: [] },
   })]);
 
-  const web = join(import.meta.dirname, '../../apps/web'), shots = process.env.APPLICATIONS_VISUAL_OUT ?? '/tmp/rainver-applications-visual';
+  const shots = process.env.APPLICATIONS_VISUAL_OUT ?? '/tmp/rainver-applications-visual';
   await mkdir(shots, { recursive: true });
-  const vite = spawn(process.execPath, [join(web, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
-    cwd: web, env: { PATH: process.env.PATH, API_URL: api }, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let viteLog = '';
-  vite.stdout.on('data', d => { viteLog += d; });
-  vite.stderr.on('data', d => { viteLog += d; });
+  const { chromium } = await import(pathToFileURL(join(webRoot, 'node_modules/playwright-core/index.mjs')).href);
   const base = `http://127.0.0.1:${port}`;
-  const { chromium } = await import(pathToFileURL(join(web, 'node_modules/playwright-core/index.mjs')).href);
+  let web: Awaited<ReturnType<typeof serveBuiltWeb>> | undefined;
   let browser: any;
   try {
-    await expect.poll(async () => { try { return (await fetch(base)).status; } catch { return 0; } }, { timeout: 30000 }).toBe(200);
+    web = await serveBuiltWeb(port, api, signedInPerson(() => ({ userId: user, spaceId: space, spaceType: 'personal', role: 'owner' })));
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
-    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
     page.setDefaultTimeout(60000);
     page.setDefaultNavigationTimeout(60000);
     const pageErrors: string[] = [];
     page.on('pageerror', (e: Error) => { pageErrors.push(e.message); });
-    await page.route('**/api/v1/me', (route: any) => route.fulfill({ json: { id: user, email: 'fixture@test.invalid', display_name: 'Fixture person', default_space_id: space, created_at: new Date().toISOString(), avatar_url: null, last_login_at: null } }));
-    await page.route('**/api/v1/me/spaces', (route: any) => route.fulfill({ json: [{ id: space, name: 'Test Space', type: 'personal', role: 'owner', status: 'active' }] }));
     await page.addInitScript(() => {
       if (!localStorage.getItem('rainver:locale')) localStorage.setItem('rainver:locale', 'en');
       if (!localStorage.getItem('rainver:theme')) localStorage.setItem('rainver:theme', 'dark');
@@ -143,7 +137,7 @@ it('reads Project materials and verified public pages from the PhD Materials ent
     await post(`plugins/${plugin.id}/disable`, {});
     for (const entry of [projectEntry, standaloneEntry]) {
       await page.goto(entry + '?view=reading');
-      await page.waitForTimeout(1500);
+      await page.getByText('This module is disabled or you no longer have access.', { exact: true }).waitFor();
       expect(await page.getByRole('heading', { name: 'Verified public pages', exact: true }).count()).toBe(0);
       expect(await page.getByText('Doctoral funding call 2027').count()).toBe(0);
     }
@@ -165,12 +159,9 @@ it('reads Project materials and verified public pages from the PhD Materials ent
       await shoot(`project-reading-${value}-en`);
     }
     expect(pageErrors).toEqual([]);
-  } catch (error) {
-    console.error(viteLog.slice(-4000));
-    throw error;
   } finally {
     await browser?.close();
-    vite.kill();
+    await web?.close();
     await app.close();
   }
 }, 300000);

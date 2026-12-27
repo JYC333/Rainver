@@ -122,7 +122,7 @@ Rules:
   Agent and runtime a turn runs against remains a per-conversation, per-user
   choice without making the Room session a vendor-state authority.
   Stops share `runs/executionControl.ts`; terminal cleanup shares the durable
-  `runs/runSettlement.ts` ledger. Recovery has one background owner outside
+  `composition/runSettlement.ts` ledger. Recovery has one background owner outside
   the job lanes. Missing local process state never confirms a persisted Host
   launch's exit, and finalization contention defers completion without another
   model attempt. See [RUNS_AND_OUTPUTS](../architecture/RUNS_AND_OUTPUTS.md).
@@ -552,9 +552,10 @@ does not auto-apply them.
 Room agents can explicitly wait for other room results through
 `agent.wait_for_results`. A waiting run uses status `waiting_for_dependency`;
 the worker is released, and the lifecycle projector requeues the same run with
-dependency summaries once all declared dependency runs are terminal. Additional
-input the person sent the parked run meanwhile is appended to that
-continuation and settled with it ([Rooms](rooms.md#ordinary-send-into-an-active-turn)). Delegation
+dependency summaries once all declared dependency runs are terminal. A
+message the person sends the parked run meanwhile wakes it at once for a
+read-only turn, or is appended to that continuation where its Host cannot
+([Rooms](rooms.md#a-message-for-a-coordinator-that-is-waiting)). Delegation
 completion alone does not create an inferred follow-up run.
 
 The CLI tool route flushes a successful `waiting` receipt before asking that
@@ -623,8 +624,9 @@ In an isolated Location-backed Room, an explicit code review uses
 `workspace_access: "read"` and `review: {}`.
 The review prompt carries the usual identity, compact review rules, and the
 tool and workspace guidance needed for the review. A follow-up can set
-`review.previous_run_id` to the same reviewer's completed Run under the same
-coordinator Run. Give the old/new commit, remaining findings, changed files
+`review.previous_run_id` to the same reviewer's completed Run, or to an
+[interrupted one](#interrupted-delegations), from this or an
+[earlier turn](#delegations-across-turns). Give the old/new commit, remaining findings, changed files
 and relevant document sections in `instruction`. Inspect full sources when
 they bear on the finding. Independently requested reviews start fresh.
 The server checks the previous verified review, the audience, identity,
@@ -634,25 +636,93 @@ The new Run always receives its own Host-verified review basis. Audit
 `model_override_json.delegated_review.session` records dispatch intent and the
 runtime usage records whether it actually resumed.
 
-For the same implementation under the same coordinator Run, use
+For the same implementation, use
 `workspace_access: "write"` and `continuation.previous_run_id` to point to the
-same writer's last completed Run. Include remaining changes and checks in the
+same writer's last completed Run, or to an
+[interrupted one](#interrupted-delegations), from this or an
+[earlier turn](#delegations-across-turns). Include remaining changes and checks in the
 instruction. The saved commit and bounded result accompany the follow-up when
 the previous Run is fully readable and its checkpoint belongs to the same open
 batch. A matching session can resume when its recorded context is at most a
 quarter of its window. Other follow-ups start fresh. Independent writes omit
 the continuation field. The ordinary write lease, checkpoint and publication
 rules still apply. `model_override_json.delegated_write.session` records the
-dispatch decision.
+dispatch decision, and `reason` why a verified source's session was not
+resumed (`aged_cache`, `context_too_large`, `used_by_later_run`,
+`session_unavailable`) or that the source did not qualify at all
+(`previous_write_not_continuable`).
+
+A follow-up continues the last Run that worked in the named Run's session,
+recorded as `continued_run_id` when it is another one. A Run that ended before
+its prompt (`endedBeforePromptSql`: it never launched, or its launch was
+refused the session or its model) left the session as it was, so it neither
+blocks the session nor is continued itself, even when it is the one named.
+
+<a id="own-clones"></a>
+**Clones of the same Agent.** A Room Agent can target itself: the child is an
+independent Run of the same Agent (`instructed_by_agent_id = agent_id`), not a
+new Agent or member. It gets the instruction, the Agent's identity and a clone
+notice, its own Host thread and workspace, and the account the Agent is working
+with at that moment. It counts in every existing depth, fan-out, concurrency,
+quota and spend bound. `mayStartOwnClone` (`agentGroups/ownClone.ts`) is the one
+condition: a Room Run bound to a project folder that is not itself a delegated
+child. A managed workspace holds one session per Agent, so it offers none. The
+`agent.delegate` target list includes the Agent itself only then; the policy
+admits a self-target only with the service's own `independent_clone` finding.
+Nothing depends on the CLI: any ACP runtime that can run a delegation can run
+clones.
+
+One clone works at a time by default. While a clone of the same parent Run is
+unfinished, another needs `several_clones_quote`: the person's exact words, from
+their own visible message in this conversation, asking for several or agreeing to
+a proposed split. `assertCloneCountRequested` checks where the words come from,
+not what they mean, and otherwise refuses (409) before a Run exists. A turn no person's
+message opened has no such words and starts one at a time. At most
+`MAX_PARALLEL_CLONES` (4) hold a workspace at once, apart from the places of
+other Agents ([Hosts](hosts.md#bounded-temporary-slots-and-failed-source-preservation)),
+and a collaboration's completion turn counts them apart from its participants.
+
+A clone never stands for its Agent's conversation: live input addressed
+to the Agent, observed session options, the inherited option fallback and a
+collaboration's coordinator cancellation all leave clones out. A clone is
+continued only by a named `previous_run_id`, never by a Task match.
+
+**The model of a delegation** (`agentGroups/delegatedModel.ts`), first match:
+
+1. `model` / `effort` named in the `agent.delegate` call, for any Room target and
+   that delegation only. Matched against what the target's runtime reports, by id
+   or whole display name. An unknown, partial or ambiguous name is refused (422)
+   with the list, before a Run exists, and the live session may not replace it.
+2. For a clone, `session_conversation_backends.clone_config_json`
+   ([Rooms](rooms.md#clone-settings)).
+3. The target's own saved options in this conversation.
+
+Another model drops the effort and model-specific options of the previous one;
+all other options, such as the approval mode, stay the target's.
+
+<a id="interrupted-delegations"></a>
+A child counts as interrupted when it ended `cancelled`, `failed` or
+`orphaned` and its last launched attempt ended with
+`subscription_quota_exhausted` or `execution_controller_lost` (a server restart). Its coordinator is told so with the results,
+with the field and Run id to name. `resolveDelegatedContinuation` holds it to the
+same checks as a completed Run, with two differences: the standing identity is
+sent again instead of being required in the session, and the session's age
+does not disqualify it, because its unfinished work exists nowhere else. It is
+never picked by a Task match.
 
 For a declared Task collaboration, the same writer can automatically receive
 its latest authorized report and saved commit in the same open batch. The
 server matches the admitted Task on both the delegation and the writer Run.
-An explicit previous Run can also identify a saved report across turns.
-A new coordinator Run or an implicit task match always gets a fresh native
-session. The prior coordinator must have succeeded on the visible path with
-the same Agent version and instructor. The batch contributors must be
-readable. A resumed writer receives only the new instruction when its exact
+The match resumes the native session under the same checks as a named Run.
+
+<a id="delegations-across-turns"></a>
+A later turn of the same coordinator can continue what an earlier turn
+delegated, in its session. The earlier coordinator Run must have ended, in any
+way, with its message still on the visible path, and with the same Agent
+version, Project and instructor, and both turns must share the workspace
+generation. The same holds for every Run the session contains. A writer also
+needs the same open batch; after publication a follow-up starts fresh. The
+batch contributors must be readable. A resumed writer receives only the new instruction when its exact
 fallback and standing prefix have been verified.
 
 Isolated Location-backed writers receive the Agent identity and compact
@@ -710,17 +780,18 @@ version (the old route silently dropped them).
 **Version restore — `POST /api/v1/agents/{agent_id}/versions/{version_id}/restore`.**
    Appends a brand-new `AgentVersion` whose config is copied from the selected prior version,
    then advances `current_version_id`. The selected version is never mutated or reactivated;
-   history stays append-only. Restore, like every other Agent mutation (identity,
-   config, runtime-profile writes), passes the one owner gate `assertAgentOwner`
-   (`agents/agentAccess.ts`, 404 on refusal): the owner may; an unowned
-   system-managed Agent (Project Research, source annotation, source
-   post-processing) only the Space's owner or admin may; the Assistant is never
-   changed through these paths — its runtime profiles, like its settings and
-   its agent-scope prompt and workflow versions, are changed only by the
-   person who configures it (`canConfigureAssistant`: the Space creator for
-   the Space Assistant, the Project owner for a Project Assistant). Agent-scope
-   asset versions and pins of any other Agent follow `canChangeAgent`; Space
-   role alone grants neither.
+   history stays append-only. Restore, like the definition edits above, passes
+   `assertAgentOwner` (`agents/agentAccess.ts`, 404 on refusal): the Agent's
+   owner may; for an unowned system-managed Agent such as Project Research, the
+   Space's owner or admin may; for a managed Assistant, no one may.
+
+   Runtime Profile commands (`canWriteRuntimeProfiles`),
+   [resource-only edits](#editing-autonomous-resources) and Agent-scope asset
+   versions and pins follow `canConfigureLoadedAgent` instead: the same people,
+   except that a managed Assistant's belong to the person who configures it
+   (`canConfigureAssistant`, as for its settings), never to a Space admin or
+   Project writer by role. See
+   [Commands on shared records](../architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#commands-on-shared-records).
 
 Project overview **Runtime settings** opens the Project Assistant's reusable
 profiles. The Project owner can add a Host/workspace profile and set its
@@ -830,7 +901,7 @@ visibility. Even a `space_shared` Agent needs this owner confirmation when its
 retained access Project differs. Non-owners cannot add such an Agent merely
 because they can read both Projects.
 
-`rooms/agentUsageSql.ts` is the execution-only predicate for roster dispatch,
+`access/roomExecutionAccess.ts` is the execution-only predicate for roster dispatch,
 Conversation preflight/init, queued binding/authorization and Work Context
 Delivery. It checks active Space/Project/Room authority, active specialist
 membership and a live grant from the Agent's current owner. For cross-Project
@@ -976,7 +1047,7 @@ browser's, and of a transcript its own pages among the messages people wrote:
   author) with text, shown in the conversation (no `room_display` but its own),
   carrying no marker of text a server writer copied from a private source
   (`shared_from`/`sensitive_reads` of a Gmail summary share, `gmail_result`,
-  `gmail_digest`, `gmail_private_read`,
+  `gmail_digest`,
   `source_project_id`, any `source_goal_*` key — the same classification
   `contextTaint` uses for a shared Gmail summary). The judgement is the
   server's own record of the message, never the composer's description of how
@@ -1195,8 +1266,9 @@ a signed-in person with no active Space gets an empty page (`resolvePerson`),
 while a missing, invalid or expired session is still refused.
 An Agent name links to its detail page when the person can open that page.
 The page keeps the Agents scene navigation (desktop sidebar, mobile tabs).
-Its in-Space scene entries and Roles/New agent buttons follow the shell's
-[preferred Space and unavailable-link rules](../architecture/FRONTEND_INFORMATION_ARCHITECTURE.md#3-home-and-space-scope-model).
+`?space=<id>` narrows it to one Space (a Space the person is not in has no
+entries). Its in-Space scene entries and Roles/New agent buttons follow the shell's
+[all-Spaces, choose-a-Space and unavailable-link rules](../architecture/FRONTEND_INFORMATION_ARCHITECTURE.md#3-home-and-space-scope-model).
 It refreshes quietly while visible:
 the refresh re-reads the whole loaded range in server-sized pages (so more
 than 200 loaded entries are never cut back). Each page carries the `revision`
@@ -1869,7 +1941,7 @@ preference is used until the owner saves a preference in that Session.
   model egress (the same setting as managed search). Rows from any other Space
   the person is an active member of — Team or Household alike — return under
   that Space's own model egress setting, judged live at each read
-  (`sourceVerdict` in `agents/personalModelSources.ts`; ADR 0013 decision 15,
+  (`sourceVerdict` in `agents/sourceSpaceEgress.ts`, ADR 0013 decision 15,
   2026-12-06 amendment): the person no longer a member withholds them
   (`not_space_member`), the switch off withholds them (`model_egress_disabled`).
   Nothing is disclosed or confirmed per turn: `GET /api/v1/me/assistant`
@@ -4266,6 +4338,16 @@ Use the normal composer for follow-ups. **Start separate chat** opens a blank
 Web conversation with a **From** link. An existing Run or waiting message
 continues in the source. No message or execution is cloned.
 
+### Questions from the PDF reader
+
+The reader's panel asks the personal Assistant through a closed Run of its own
+([Reader](../architecture/READER.md#questions-about-a-pdf)): the Assistant's Agent, runtime and model,
+without its persona, memory, tools or conversation. The panel can choose another of the runtimes and
+models that the Assistant's settings list; the choice holds for that panel. A Host that cannot mount a workspace
+read-only is not offered. A person who never opened their Assistant has none to ask, and the panel says so. These Runs
+appear in no history, attention or activity list, for their owner and for oversight alike: the content gate withholds them (`withheldPredicate` in
+`ontology/entities.ts`).
+
 ### Private Note access
 
 In My agents, open an Agent, Advanced settings, Tools & permissions. Choose
@@ -4303,7 +4385,8 @@ active standard Agent you own in your Personal Space, outside Projects. The
 Agent needs one usable managed runtime (or one default among several) on the
 conversation Host. Up to eight guests may participate. “Make Ada the chair”
 routes ordinary messages to Ada. “Make Assistant the chair” restores the
-personal Assistant. Change chair before removing it with “Remove Ada from
+personal Assistant. Once a guest has joined, the chair menu above the composer makes
+the same change without touching the draft. Change chair before removing it with “Remove Ada from
 this conversation”. Guests stay until explicitly removed. Changing the chair
 keeps the Host. With no guests the Assistant follows account model changes and fallback.
 The first invitation uses the Host selected by the current account model,

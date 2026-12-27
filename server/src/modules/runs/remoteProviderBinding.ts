@@ -1,3 +1,5 @@
+import { gmailDigestRunContext } from "./gmailDigestContract.js";
+import { closedAnswerModel, isClosedAnswerRun } from "./closedAnswerRun.js";
 import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { resolveProvidersDbPort } from "../providers/dbReader.js";
@@ -33,11 +35,12 @@ import {
   type CredentialSpendAuthorization,
   type CredentialSpendDeps,
 } from "../policy/credentialSpend.js";
+import { installationAccountId } from "@rainver/protocol";
 import type { HostLaunchModelChannel, HostLaunchProviderBinding, RuntimeSessionConfigDroppedSelection } from "@rainver/protocol";
 import { getRuntimeAdapterSpec } from "../runtimeAdapters/index.js";
 import type { AgentRunRecord } from "./repository.js";
 import type { VendorCliRuntimeKey } from "../runtimeAdapters/specs.js";
-import { gmailDigestRunContext } from "../sources/gmail/gmailDigests.js";
+import { nonBlankString, objectValue } from "../routeUtils/values.js";
 
 /**
  * What the executing host is told. The daemon creates a directory, writes
@@ -169,12 +172,17 @@ export async function resolveRuntimeProfileScope(
  * before: it is left as it is (archived and reset with its container), and a
  * session recorded there is not found in the new one, so it starts fresh. A run
  * with no ModelProvider is never isolated: `ambient` stays one directory.
+ *
+ * An added account of the CLI (`own~<id>`) is another login, so it has another
+ * directory, `ambient.<id>`: no session, memory or credential link of one
+ * account is ever read under another, and choosing the first again finds its own.
  */
 export function runtimeProfileKey(
   scope: RuntimeProfileScope,
   runtimeKey: string,
   providerId: string | null,
   isolated = false,
+  nativeAccountId: string | null = null,
 ): string {
   return [
     "agents",
@@ -182,7 +190,7 @@ export function runtimeProfileKey(
     scope.container_kind,
     scope.container_id,
     runtimeKey,
-    providerId === null ? "ambient" : `${providerId}.${isolated ? "isolated" : "network"}`,
+    providerId === null ? (nativeAccountId ? `ambient.${nativeAccountId}` : "ambient") : `${providerId}.${isolated ? "isolated" : "network"}`,
   ].join("/");
 }
 
@@ -205,6 +213,7 @@ export function runtimeProfileKey(
 export function buildUnboundRuntimeProfile(
   runtimeKey: string,
   scope: RuntimeProfileScope,
+  installation = "own",
 ): RemoteProviderBindingFrame {
   const state = getRuntimeAdapterSpec(runtimeKey)?.credentials?.state ?? null;
   // A runtime profile can replace the machine's state root only when its login
@@ -218,7 +227,7 @@ export function buildUnboundRuntimeProfile(
     );
   }
   return {
-    profile_key: runtimeProfileKey(scope, runtimeKey, null),
+    profile_key: runtimeProfileKey(scope, runtimeKey, null, false, installationAccountId(installation)),
     env: {},
     profile_env: state.env,
     files: [],
@@ -420,17 +429,18 @@ export async function resolveRemoteRunBinding(
 
 /**
  * The model a provider-bound Run sends to, in the order the binding resolves
- * it: the frozen Runtime Profile's model, then the Run's own override, then
+ * it: the one a closed Run was queued on, the frozen Runtime Profile's model, then the Run's own override, then
  * the Provider's default, then its first listed model. Egress is judged on
  * this model, never on the Provider's default alone: the same local server
  * may forward another model to its vendor's cloud.
  */
 export function effectiveRunProviderModel(
-  run: { runtime_profile_snapshot_json?: unknown; model_override_json?: unknown },
+  run: { runtime_profile_snapshot_json?: unknown; model_override_json?: unknown; contract_snapshot_json?: unknown },
   provider: { default_model?: string | null; available_models?: unknown },
 ): string | null {
-  return stringValue(recordValue(run.runtime_profile_snapshot_json).model_name)
-    ?? providerLeaseModel(stringValue(recordValue(run.model_override_json).model), provider);
+  return closedAnswerModel(run)
+    ?? nonBlankString(objectValue(run.runtime_profile_snapshot_json).model_name)
+    ?? providerLeaseModel(nonBlankString(objectValue(run.model_override_json).model), provider);
 }
 
 /**
@@ -470,15 +480,15 @@ export function providerLeaseTarget(runtimeKey: string, record: Record<string, u
   // Which endpoint and route the binding uses can depend on the provider: a
   // runtime declaring `vendor` (OpenCode) speaks the bound vendor's own
   // protocol, so the requirement is resolved only once the provider is known.
-  const requirement = adapterProviderRequirement(runtimeKey, stringValue(record.provider_type));
+  const requirement = adapterProviderRequirement(runtimeKey, nonBlankString(record.provider_type));
   if (!requirement) {
     throw new RemoteProviderBindingError(
       "provider_protocol_unsupported",
-      `Runtime adapter '${runtimeKey}' cannot bind a ModelProvider of type '${stringValue(record.provider_type) ?? "unknown"}': `
+      `Runtime adapter '${runtimeKey}' cannot bind a ModelProvider of type '${nonBlankString(record.provider_type) ?? "unknown"}': `
         + "its vendor protocol is neither Anthropic Messages nor OpenAI-compatible.",
     );
   }
-  const upstreamBaseUrl = stringValue(record[requirement.base_url_field]);
+  const upstreamBaseUrl = nonBlankString(record[requirement.base_url_field]);
   if (!upstreamBaseUrl) {
     throw new RemoteProviderBindingError(
       requirement.missing_base_url_code,
@@ -489,7 +499,7 @@ export function providerLeaseTarget(runtimeKey: string, record: Record<string, u
   return {
     requirement,
     upstreamBaseUrl,
-    providerName: stringValue(record.name) ?? "Rainver Provider",
+    providerName: nonBlankString(record.name) ?? "Rainver Provider",
     availableModels,
     model: providerLeaseModel(binding.model, record),
   };
@@ -497,7 +507,9 @@ export function providerLeaseTarget(runtimeKey: string, record: Record<string, u
 
 /**
  * A conversation may name another model of the same bound service. The profile
- * model stays the default. A pinned trial or mail digest is not moved.
+ * model stays the default. A pinned trial or mail digest is not moved. A
+ * closed Run has no conversation: it runs on the model frozen with it,
+ * which must be one the provider lists.
  */
 async function conversationBindingModel(input: {
   config: ServerConfig;
@@ -506,23 +518,28 @@ async function conversationBindingModel(input: {
   runtimeKey: string;
   pinned: boolean;
 }, record: Record<string, unknown>, profileModel: string | null): Promise<string | null> {
+  const frozen = closedAnswerModel(input.run);
+  if (frozen) {
+    if (providerConversationModels({ fixed: profileModel, defaultModel: nonBlankString(record.default_model), configured: stringArray(record.available_models) }).includes(frozen)) return frozen;
+    throw new RemoteProviderBindingError("agent_model_unavailable", `The model chosen for this Run ('${frozen}') is no longer offered by this Agent's model provider; nothing was sent.`);
+  }
   if (input.pinned || !input.run.session_id) return profileModel;
   const selected = conversationSelectedModel(input.run.model_override_json);
   if (!selected) return profileModel;
   const live = await liveMiniMaxConversationModels(input.config, {
     spaceId: input.run.space_id,
     providerId: input.binding.provider_id,
-    providerType: stringValue(record.provider_type),
+    providerType: nonBlankString(record.provider_type),
     spend: { kind: "run", run: input.run },
   });
   const staticModels = providerConversationModels({
     fixed: profileModel,
-    defaultModel: stringValue(record.default_model),
+    defaultModel: nonBlankString(record.default_model),
     configured: stringArray(record.available_models),
   });
   const allowed = new Set(providerConversationModels({
     fixed: profileModel,
-    defaultModel: stringValue(record.default_model),
+    defaultModel: nonBlankString(record.default_model),
     configured: stringArray(record.available_models),
     live: live.models,
   }));
@@ -551,10 +568,10 @@ async function conversationBindingModel(input: {
  */
 function openCodeSelectionProviderIds(runtimeKey: string, record: Record<string, unknown>): string[] {
   if (runtimeKey !== "opencode") return [OPENCODE_PROVIDER_ID];
-  const requirement = adapterProviderRequirement(runtimeKey, stringValue(record.provider_type));
-  const upstreamBaseUrl = requirement ? stringValue(record[requirement.base_url_field]) : null;
+  const requirement = adapterProviderRequirement(runtimeKey, nonBlankString(record.provider_type));
+  const upstreamBaseUrl = requirement ? nonBlankString(record[requirement.base_url_field]) : null;
   const builtIn = requirement && upstreamBaseUrl
-    ? openCodeBuiltInProviderId({ route: requirement.route, providerType: stringValue(record.provider_type), upstreamBaseUrl })
+    ? openCodeBuiltInProviderId({ route: requirement.route, providerType: nonBlankString(record.provider_type), upstreamBaseUrl })
     : null;
   return builtIn ? [OPENCODE_PROVIDER_ID, builtIn] : [OPENCODE_PROVIDER_ID];
 }
@@ -617,7 +634,7 @@ export async function buildRemoteProviderBinding(input: {
     );
   }
   const record = provider as Record<string, unknown>;
-  const profileModel = input.binding.model ?? stringValue(recordValue(input.run.model_override_json).model);
+  const profileModel = input.binding.model ?? nonBlankString(objectValue(input.run.model_override_json).model);
   const bindingModel = await conversationBindingModel({
     config: input.config,
     run: input.run,
@@ -696,15 +713,15 @@ export async function buildRemoteProviderBinding(input: {
   // Otherwise classified on the Provider's own declaration, its home Space and the
   // model this Run sends to — the same judgement egress made at admission.
   const localDestination = network.route === "direct" && runtimeProviderEgressDestination(input.runtimeKey, {
-    space_id: stringValue(record.home_space_id) ?? stringValue(record.space_id) ?? "",
-    provider_type: stringValue(record.provider_type) ?? "",
-    base_url: stringValue(record.base_url),
+    space_id: nonBlankString(record.home_space_id) ?? nonBlankString(record.space_id) ?? "",
+    provider_type: nonBlankString(record.provider_type) ?? "",
+    base_url: nonBlankString(record.base_url),
     deployment: record.deployment === "trusted_local" ? "trusted_local" : "cloud",
     config_json: {
-      claude_compatible_base_url: stringValue(record.claude_compatible_base_url),
-      openai_compatible_base_url: stringValue(record.openai_compatible_base_url),
+      claude_compatible_base_url: nonBlankString(record.claude_compatible_base_url),
+      openai_compatible_base_url: nonBlankString(record.openai_compatible_base_url),
     },
-    default_model: stringValue(record.default_model),
+    default_model: nonBlankString(record.default_model),
     model,
   }, input.run.space_id) === "local_provider";
   // A Run admitted for a local destination only (its execution control snapshot allows no external egress
@@ -729,16 +746,16 @@ export async function buildRemoteProviderBinding(input: {
     launch_id: input.launchId,
     local_destination: localDestination,
     provider_id: input.binding.provider_id,
-    provider_type: stringValue(record.provider_type),
+    provider_type: nonBlankString(record.provider_type),
     provider_name_snapshot: providerName,
     network_profile_id: network.profileId,
     network_profile_digest: network.digest,
     route: requirement.route,
     upstream_base_url: upstreamBaseUrl,
     model,
-    pinned_model: localDestination || input.person || pinnedApplicationModel || pinnedDigestModel
-      || recordValue(input.run.model_override_json).wechat_reply === true
-      || recordValue(input.run.model_override_json).wechat_personal_reply === true ? model : null,
+    pinned_model: localDestination || input.person || pinnedApplicationModel || pinnedDigestModel || isClosedAnswerRun(input.run)
+      || objectValue(input.run.model_override_json).wechat_reply === true
+      || objectValue(input.run.model_override_json).wechat_personal_reply === true ? model : null,
     request_policy: input.modelChannel || input.person ? "model_only" : null,
     runtime_key: input.runtimeKey,
     ...(input.person ? { person_user_id: input.person.user_id, on_trial_event: input.person.on_trial_event } : {
@@ -788,7 +805,7 @@ export async function buildRemoteProviderBinding(input: {
     registry.revoke(lease.id);
     throw new RemoteProviderBindingError("model_channel_unavailable", "The provider proxy address for this Host cannot carry a model-only channel.");
   }
-  const providerType = stringValue(record.provider_type);
+  const providerType = nonBlankString(record.provider_type);
   const runtimeModel = boundAcpModelId(input.runtimeKey as VendorCliRuntimeKey, model, model
     ? openCodeProviderId({ route: requirement.route, providerType, upstreamBaseUrl, model })
     : OPENCODE_PROVIDER_ID);
@@ -963,16 +980,6 @@ function bindingFrame(input: {
     login_link,
     files: [{ relative_path: "opencode.json", contents: JSON.stringify(document, null, 2) }],
   };
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }
 
 function stringArray(value: unknown): string[] {

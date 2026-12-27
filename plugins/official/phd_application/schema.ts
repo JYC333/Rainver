@@ -282,14 +282,17 @@ export const contactEvents = schema.table('application_contact_events', {
 ]);
 
 /**
- * What a Gmail application update did (ADR 0034): one row per message, effect and application,
- * keyed by the mailbox owner. A message processed again (a retry, an overlapping read) returns
- * its first outcome instead of writing twice. Ids, values and fixed codes only; never mail text.
+ * What a Gmail application update did (ADR 0034, ADR 0040 §3): one row per Project, mailbox, message,
+ * effect and application. `source_mailbox_id` is the host's stable mailbox identity (the connection
+ * row, unchanged across a same-account reconnect), so several mailboxes of one person, several Projects of one mailbox and several rules of one
+ * Project never collide, and a retry, an overlapping read, another rule or another operator returns
+ * the first outcome instead of writing twice. Ids, values and fixed codes only; never mail text.
  */
 export const mailFacts = schema.table('application_mail_facts', {
   ...owner,
   id: text('id').notNull(),
   applicationId: text('application_id').notNull(),
+  sourceMailboxId: text('source_mailbox_id').notNull(),
   sourceMessageId: text('source_message_id').notNull(),
   sourceReceivedAt: timestamp('source_received_at', {withTimezone: true}).notNull(),
   /** `status`, `submission` or `deadline:<kind>`: one outcome per message for each. */
@@ -303,7 +306,7 @@ export const mailFacts = schema.table('application_mail_facts', {
   createdAt: timestamp('created_at', {withTimezone: true}).notNull().defaultNow(),
 }, t => [
   primaryKey({columns: [t.spaceId, t.userId, t.projectId, t.id]}),
-  unique('application_mail_facts_source_key').on(t.spaceId, t.userId, t.projectId, t.sourceMessageId, t.effectKey, t.applicationId),
+  unique('application_mail_facts_source_key').on(t.spaceId, t.projectId, t.sourceMailboxId, t.sourceMessageId, t.effectKey, t.applicationId),
   foreignKey({name: 'application_mail_facts_application_fk', columns: [t.spaceId, t.projectId, t.applicationId], foreignColumns: [applications.spaceId, applications.projectId, applications.id]}).onDelete('cascade'),
   index('application_mail_facts_recent_idx').on(t.spaceId, t.userId, t.projectId, t.createdAt),
   check('application_mail_facts_outcome', sql`${t.outcome} IN ('recorded', 'unchanged', 'conflict')`),

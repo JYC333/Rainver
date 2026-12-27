@@ -10,7 +10,7 @@ import {workspaceGitDirectory,workspacePathLeaseKeys} from './readOnlyWorkspace.
 import {repositoryLeaseKey} from './repositoryGate.js';
 import {admitRepositories,alignedStateIs,untrackedFiles,branchAlignFail as fail,branchAlignJournalPath as journalPath,checkoutMatches,commitOf,fingerprintOf,gitOperationInProgress,isQuarantined,journalEnvelopeValid,loadJournal,ownJournal,quarantineRecordOf,quarantineRepository,recordedStateIs,releaseQuarantine,submodulePopulated,untrackedBaseline,
  type BranchAlignJournal as Journal,type BranchAlignMeaning,type BranchAlignReply} from './branchAlignState.js';
-import {checkLocationRepository,listWorktrees,locationWorktreesInUse,withTaskHeld,WORKTREE_TIMEOUT_MS} from './taskWorktree.js';
+import {checkLocationRepository,listWorktrees,withTaskHeld,WORKTREE_TIMEOUT_MS} from './taskWorktree.js';
 
 type Frame=HostServerFrameOf<'git_branch_align'>;
 export type {BranchAlignMeaning,BranchAlignReply} from './branchAlignState.js';
@@ -57,7 +57,7 @@ async function alignUnderGate(locationRoot:string|null,meaning:BranchAlignMeanin
  // (`repositoryGate.ts`); Location gates and path keys only refine it.
  const keys=[repositoryLeaseKey(commonDir),`workspace-git:${commonDir}`,...(await listWorktrees(root)).flatMap(w=>workspacePathLeaseKeys(w.path,roots))];
  // Busy check, gate and keys in one synchronous step: nothing starts in between.
- const release=tryGateLocations(locations,keys,`branch-align:${randomUUID()}`,()=>locations.some(locationWorktreesInUse));
+ const release=tryGateLocations(locations,keys,`branch-align:${randomUUID()}`);
  if(!release)return fail('location_busy');
  try{
   await branchAlignBarriers.afterGate?.();

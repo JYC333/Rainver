@@ -28,7 +28,6 @@ vi.mock('../../../api/client', () => ({
 vi.mock('../sourcesArea/MonitoringPanel', () => ({ default: () => null }))
 vi.mock('../ProjectSourcesPage', () => ({ default: () => null }))
 vi.mock('../reading/ProjectReadingPage', () => ({ default: () => null }))
-vi.mock('../sourcesArea/gmail/ProjectGmailThreads', () => ({ ProjectGmailThreads: () => null }))
 
 function activityRecord(overrides: Partial<ActivityInboxRecord> = {}): ActivityInboxRecord {
   return {

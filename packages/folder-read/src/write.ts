@@ -11,8 +11,10 @@ import { safeOpenCapability } from "./safeOpen.js";
 export type FolderWriteErrorCode = "not_found" | "is_directory" | "too_large" | "path_forbidden" | "not_text" | "stale" | "write_failed";
 
 export class FolderWriteError extends Error {
-  constructor(readonly code: FolderWriteErrorCode, message: string) {
+  readonly code: FolderWriteErrorCode;
+  constructor(code: FolderWriteErrorCode, message: string) {
     super(message);
+    this.code = code;
     this.name = "FolderWriteError";
   }
 }

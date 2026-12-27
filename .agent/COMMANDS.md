@@ -13,7 +13,7 @@ redeploying to apply edits. Both deployment paths can upgrade and migrate.
 ```bash
 # Enable the package-manager version pinned by the root package.json and install
 # every workspace package from the single pnpm lockfile.
-corepack enable
+npm install -g corepack && corepack enable
 pnpm install --frozen-lockfile
 
 # Start everything (Docker Compose). First run creates ~/.rainver-data/dev/.env from template.
@@ -52,7 +52,7 @@ rainver version
 ./ops/scripts/start.sh --prod --detach
 
 # Production images: CI (.github/workflows/ci.yml, publish-images job) builds
-# server, frontend, sandbox-runner, and deployer after the verify job passes
+# server, frontend, sandbox-runner, and deployer after the verify and server test jobs pass
 # and pushes all four by `sha-<commit>` to ghcr.io/jyc333/rainver-<name>.
 # Promotion then advances `edge` for dev or `stable` for master. The
 # production start path resolves the channel from the server and pulls the
@@ -73,6 +73,133 @@ git pull && ./ops/scripts/start.sh --prod --detach
 # inherit its public visibility; a prod machine pulls without logging in.
 ```
 
+## Conversation merge checks
+
+For one merge on a Host with controlled rebase, open **Folder defaults** beside
+**Merge into dev** in the conversation, choose **Git checks**, then click Merge.
+This skips inherited tests and builds for this batch. It does not change the
+Folder, cancel work already started on save or disable checks for future saves.
+Leave **Folder defaults** selected to keep the usual checks.
+
+To make Git checks the default and prevent speculative tests on save, open
+Materials, Files & Code and the folder settings gear after deploying the server,
+worker, web app and migration `0050_conversation_merge_checks`.
+Under Conversation merges, select **Git checks**,
+choose the working copy and enter the local target branch (for example `dev`).
+Save with the command lists empty and background checks off for a fast merge.
+No dependency preparation is needed for that choice. Explicit Run checks still
+apply. Select **Use folder defaults** and save to revert. Existing settings,
+other branches, Task checks, commit requirements and CI stay in effect.
+
+For this checkout on a trusted Linux Host with cached dependencies, enter the
+following lines in **Affected test commands** to also offer affected tests
+at the merge button. In both examples replace `refs/heads/dev` with the actual
+target ref. Commands use argv, one per line, with no shell expansion.
+Use an absolute path to the Host's Node executable if it is absent from PATH.
+
+```sh
+node tools/merge-checks.mjs prepare
+node tools/merge-checks.mjs imports refs/heads/dev
+node tools/merge-checks.mjs affected
+```
+
+`prepare` uses the version in `.nvmrc` (current Node or the Host account's
+NVM installation), the root packageManager pin, an already populated Corepack
+cache in `~/.cache/node/corepack` and pnpm store in `~/.local/share/pnpm/store`.
+It installs offline with the frozen lockfile and builds the shared libraries
+once per clean candidate. Only enable this on a Host where the commands and
+repository code are trusted to use those caches. The affected phase runs
+Vitest `--changed HEAD~1` in touched packages other than the server. Server
+tests are chosen from [what each test ran before](architecture/TESTING_STRATEGY.md#choosing-the-server-tests-of-a-change),
+also for a change of documentation, the web app or a shared library. The web
+app is built first when a chosen test opens it. Load tests are left to the full
+checks. The phase stops and asks for full checks when a changed file belongs to
+no package, or when the records cannot answer: none yet on this machine, or a
+change of something every server test stands on.
+
+The records are kept in `~/.cache/rainver/test-executions`. The `server` and
+`load` phases replace the record of each test file that passes; the affected
+phase adds to it. Run the full checks once to have them, and leave background
+checks on to keep them current. An ordinary run records with
+`TEST_EXECUTION_RECORD=~/.cache/rainver/test-executions pnpm test` in `server/`.
+
+For **Full check commands** use the following as a starting point. Each phase
+has a 300-second Host limit. If needed, replace a web or server line with all
+its shards (for example `node tools/merge-checks.mjs server 1/4` through
+`node tools/merge-checks.mjs server 4/4`, one line per shard). Commands run
+sequentially with at most three Vitest workers. Server tests require Docker
+and shared test PostgreSQL. The load test runs last.
+
+```sh
+node tools/merge-checks.mjs prepare
+node tools/merge-checks.mjs imports refs/heads/dev
+node tools/merge-checks.mjs build
+node tools/merge-checks.mjs packages
+node tools/merge-checks.mjs web
+node tools/merge-checks.mjs server
+node tools/merge-checks.mjs load
+```
+
+Optional post-merge checks use that full list on a disposable copy of the
+latest landed commit after two quiet minutes. Only merges requested by the
+person who saved the setting trigger this work. Selecting full checks before
+publication suppresses a second run. A failed command triggers an alert and
+leaves the merge in place. See [Host integration](modules/hosts.md).
+
+### Affected tests of your own checkout
+
+The same choice for work in progress. Name the commit to compare with; the
+command covers everything that changed since, whether committed, staged, only
+written or new to Git:
+
+```sh
+node tools/merge-checks.mjs affected HEAD        # before a commit: the uncommitted work
+node tools/merge-checks.mjs affected origin/dev  # the whole batch since that ref
+```
+
+It builds the shared libraries, runs Vitest `--changed` in the touched packages
+and the chosen server tests, and builds the web app if one of them opens it. Each
+suite takes the workers it takes in an ordinary run, and its output is shown.
+Uncommitted work of others in the same checkout counts as part of the change.
+Without a base the command is the merge check above. It does not typecheck.
+
+**When to run what.** Before a commit: these affected tests. Before a push, or
+once per batch of commits: the full server suite, then the full web suite, not
+at the same time. Record the server run, which keeps later choices right:
+
+```sh
+cd server && TEST_EXECUTION_RECORD=~/.cache/rainver/test-executions REQUIRE_TEST_POSTGRES=true pnpm test
+cd apps/web && pnpm test
+```
+
+Run the full suites at once when the command stops with `Run the full suites`:
+a file outside the packages changed (lockfile, `tools/`, `ops/`), something every
+server test stands on changed, or most records are missing. It prints the date of
+the oldest record; after many commits without a recorded full run, a choice can
+[miss tests](architecture/TESTING_STRATEGY.md#choosing-the-server-tests-of-a-change).
+
+### Server import check
+
+From the repository root after dependency installation, compare the working
+tree (including new source files) to the intended target. For example, for
+local `dev` use
+
+```sh
+node tools/merge-checks.mjs imports refs/heads/dev
+```
+
+Use a commit or a ref available in that checkout. For uncommitted edits alone,
+use `HEAD`. Running `pnpm exec vitest run test/importRing.test.ts` in `server/`
+defaults to `HEAD`. The check also requires zero runtime import cycles in
+all of `server/src`, including the schema, for every base. See the [rules and baseline](architecture/TESTING_STRATEGY.md#imports-between-modules).
+
+The affected command always includes the import test and the full server
+suite includes it in its normal shard. Both use `HEAD~1`. If a batch retains
+multiple commits, include the explicit `imports` command above after `prepare`
+with the actual target ref to cover the entire batch. Git-only mode runs no
+project tests. CI runs the check independently against the PR base or the
+pre-push commit, falling back to the first parent for events without a base.
+
 ## Test timing semantics
 
 Server/web import, individual-test and cumulative performance budgets are
@@ -86,9 +213,11 @@ reporter warns on completed tests or files (including hooks) exceeding 5s;
 server/web also keep their end-of-run budget warnings. Functional observation waits still fail when their
 expected state never appears. Production safety deadlines are unchanged.
 
-A stuck local test can hang indefinitely. Cancel it with Ctrl-C or the terminal
-tool's existing session cancellation. CI retains its outer job timeouts (verify:
-45 minutes). A cancelled/unfinished run is **incomplete**, never passed and not
+When nothing in a run starts or finishes for 15 minutes, the reporter prints
+`STALLED` with the tests still open, ends their workers and lets the remaining
+files run; the run fails. Cancel sooner with Ctrl-C or the terminal tool's
+existing session cancellation. CI retains its outer job timeouts (45 minutes for
+`verify` and for each of the three `server tests` shards). A cancelled/unfinished run is **incomplete**, never passed and not
 an assertion failure; check the exit/signal even if earlier cases passed. See
 [Testing Strategy](architecture/TESTING_STRATEGY.md#execution-deadlines-are-not-completed-performance-measurements)
 for warning and cancellation limitations.
@@ -96,7 +225,7 @@ for warning and cancellation limitations.
 ```bash
 # Focused budget semantics regression checks, from repository root.
 # Loads the real package configs; build protocol first (pnpm --filter @rainver/protocol build).
-node --test tools/vitest/budgetReporter.test.mjs tools/typescript/prepareIncremental.test.mjs
+node --test tools/vitest/budgetReporter.test.mjs tools/vitest/workerBudget.test.mjs tools/vitest/executedTests.test.mjs tools/typescript/prepareIncremental.test.mjs
 ```
 
 ## Server
@@ -121,29 +250,49 @@ pnpm test
 # serialize with flock and stage compilation before publishing cached files.
 
 # Local iteration: run only the files for the module you touched. The full
-# server suite is ~1:40 (web ~40s); one file is 5–20s. Real-Postgres files
+# server suite takes 7–10 minutes (web ~2); one file is 5–20s. Real-Postgres files
 # work alone — each clones its own database from the shared template.
 pnpm exec vitest run --project pure --project pure-isolated  # reviewed pure files, no Docker/plugin setup
 pnpm exec vitest run test/memoryApply*                 # a file or glob
 pnpm exec vitest run test/roomsDb -t "dedupe"          # one test by name
+# Several checkouts test on one machine at the same time. A run takes as many workers as
+# free memory has room for (about 600 MB each); `--maxWorkers=N` sets the number. Do not split
+# one suite into `--shard` processes running side by side: that multiplies the workers.
 # Context benchmark, no model or vendor CLI. Run after build:workspace-deps.
 # Require the shared test Postgres so a skipped suite cannot look like a baseline.
 REQUIRE_TEST_POSTGRES=true ./node_modules/.bin/vitest run test/contextBenchmarkDb.test.ts
 # Optional diagnostic gate. Known evidence gaps also fail this mode.
 CONTEXT_BENCHMARK_STRICT=true REQUIRE_TEST_POSTGRES=true ./node_modules/.bin/vitest run test/contextBenchmarkDb.test.ts
+# Load tests (`loadFiles` in vitest.config.ts) and everything else, separately. `pnpm test`,
+# `verify` and CI still run both: the load tests last, one at a time. While one runs, database
+# test files of every other run on this machine wait; it waits up to LOAD_TEST_WAIT_SECONDS
+# (default 180) for them, then runs beside them and prints `NOT ISOLATED`. For a merge recipe,
+# declare the two as separate commands in this order: each gets its own time limit, and an
+# interrupted verification resumes between them.
+pnpm run test:functional
+pnpm run test:load
+# Background and user load together: 8 Agents, 3 remote Runs, 10 tabs. Without
+# MIXED_LOAD_SECONDS it only checks correctness (~15s per scenario). With it, each
+# scenario prints one `MIXED_LOAD {...}` line. `MIXED_LOAD_ADMISSION=off` measures the
+# undivided pool. Run arms one after another on a quiet machine: `machine_load` and
+# `cpu_per_second` show whether other programs took the CPU, which voids the figures. A
+# measurement that could not get the machine to itself fails instead of printing figures;
+# MIXED_LOAD_REPORT=1 prints the line of an ordinary check.
+MIXED_LOAD_SECONDS=30 REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/mixedLoadDb -t saturated
+MIXED_LOAD_ADMISSION=off MIXED_LOAD_SECONDS=30 REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/mixedLoadDb -t mixed
 # A long suite split across entry files (roomsDb.1/2/3.test.ts registering
 # roomsDb.suite.ts) is run by its shared prefix, as above.
-# Do not reach for `vitest --changed` / `vitest related` here: the backend
-# import graph is one large cycle, so a single source change selects a
-# quarter of the suite (~70s) — barely faster than running everything.
-# Run the full suite before committing, or leave it to CI, which runs it on
-# every push. Every run prints the ten slowest files by import and test time.
+# Do not reach for `vitest --changed` / `vitest related` here: measured, a
+# source change selects nearly the whole suite. "Affected tests of your own checkout"
+# above chooses from execution records instead: run that before committing, and the full
+# suite before a push or once per batch of commits. CI runs it on every push.
+# Every run prints the ten slowest files by import and test time.
 
-# The full suite includes seven real-Chromium cases. pluginFrontendDb,
-# applicationsMaterialsFrontendDb and applicationsReadingFrontendDb use Vite dev. applicationsPluginFrontendDb,
-# applicationsStandaloneEntryDb, gmailApplicationUpdatesDb (positive supervisor reply)
-# and taskLifecycleOperationsDb's Task Detail
-# case use the built web app.
+# The full suite includes eight real-Chromium cases. pluginFrontendDb uses Vite dev.
+# applicationsMaterialsFrontendDb, applicationsReadingFrontendDb, applicationsPluginFrontendDb,
+# applicationsStandaloneEntryDb, gmailApplicationUpdatesDb (positive supervisor reply),
+# taskLifecycleOperationsDb's Task Detail case and conversationStatusDb's unread case
+# (screenshots: UNREAD_E2E_SHOTS, default /tmp/rainver-unread-e2e) use the built web app.
 # They refuse up front a missing apps/web/dist, or one
 # whose dist/build-inputs.json (the content hash of every file the build read)
 # no longer matches the checkout. Prepare them as CI does: Chromium once per
@@ -159,9 +308,9 @@ TESTCONTAINERS_REUSE_ENABLE=false pnpm test
 # Separate opt-in Chromium journeys, each requiring real PostgreSQL.
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.calendar-browser.config.ts
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.information-alerts-browser.config.ts  # screenshots: INFORMATION_ALERTS_SCREENSHOTS (default /tmp/rainver-information-alerts)
-REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.notes-browser.config.ts
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.notes-browser.config.ts  # build apps/web first; screenshots: WORK_DOCS_SHOTS, NOTES_TREE_SHOTS, READING_NOTES_SHOTS, READER_QUESTIONS_SHOTS
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.problem-workspace-browser.config.ts
-REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.reading-browser.config.ts
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.reading-browser.config.ts  # adding material: build apps/web first; screenshots: ADD_MATERIAL_SCREENSHOTS (default /tmp/rainver-add-material)
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.source-goal-browser.config.ts
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.task-work-browser.config.ts
 
@@ -175,7 +324,7 @@ SERVER_DATABASE_URL=postgresql://... pnpm run migrate
 pnpm run build
 ../ops/scripts/db/squash-migrations.sh --help
 # Prepare a managed source/target pair, selecting the first unpublished migration.
-# prepare and convert --host run on the host and require Node 24.
+# prepare and convert --host run on the host and require Node 26.
 ../ops/scripts/db/squash-migrations.sh prepare --mode dev --from 0001 --name plan_name
 # One-command formal Compose cutover (archives auto-matched by content and the
 # database's applied history; after several squashes an instance on an older
@@ -207,6 +356,9 @@ pnpm run build
 pnpm run schema:generate -- --name add_widget_color
 pnpm run schema:generate -- --custom --name enable_pg_trgm
 pnpm run schema:check
+# Print the access rules that the source writes as database functions, as they
+# are now: a changed rule goes into a new --custom migration.
+pnpm run schema:access-rules
 
 # A migration that removes something the *running* release still reads cannot
 # be applied under a live server. Mark it with `-- rainver:maintenance` on a line of its own near the top
@@ -238,9 +390,6 @@ a recovery.
 ./ops/scripts/start.sh --test --build --maintenance
 ./ops/scripts/start.sh --prod --maintenance
 MAINTENANCE_DRAIN_SECONDS=1800 ./ops/scripts/start.sh --prod --maintenance
-# 0049 retires every pre-upgrade user automation task once (ADR 0039 §4); its
-# check, counts and recovery are in .agent/modules/automations.md
-# ("One-time retirement of pre-upgrade task configuration").
 ```
 
 Default client-facing API (server): http://localhost:3000/api/v1
@@ -357,11 +506,17 @@ cd ops/scripts && python3 -m unittest test_runtime_roles
 #   POST /api/v1/system/backups/manual
 # It is `system.backup.create`: send an Idempotency-Key, then read the receipt's
 #   GET /api/v1/system/commands/<command-id> for the archive name.
-./ops/scripts/system/backup.sh [--mode dev|test|prod] [--include-logs] [--force-running]
+# An archive in backups/ names its stored files, whose bytes are in backups/objects/.
+# --self-contained puts them into the archive; --output DIR always does. Copy one of those off the machine.
+./ops/scripts/system/backup.sh [--mode dev|test|prod] [--self-contained | --output DIR] [--include-logs] [--force-running]
 
 # Full-system restore (database + files) from one archive.
 # Stop frontend, server, and deployer first; postgres must remain running.
-./ops/scripts/system/restore.sh <archive.tar.gz> [--mode dev|test|prod] [--force] [--force-running]
+# --objects DIR: where the stored files of an incremental archive are, if not in objects/ beside it.
+./ops/scripts/system/restore.sh <archive.tar.gz> [--mode dev|test|prod] [--force] [--force-running] [--objects DIR]
+
+# Check a restored instance. --content also reads every stored file and compares its hash.
+./ops/scripts/system/verify-restore.sh [--mode dev|test|prod] [--bundled-postgres] [--content]
 
 # Sensitive credential and deployment environment material is intentionally separate from normal data archives.
 ./ops/scripts/system/backup-credentials.sh [--mode dev|test|prod]
@@ -416,6 +571,50 @@ pnpm run test:layout
 
 After building Web and installing Chromium as above, run the needed fixture
 from `apps/web` with `node --test src/__tests__/<name>.browser.mjs`.
+`pdf-viewer.browser.mjs` (part of `test:layout`) reads generated PDFs in Library
+and Artifact detail under the production CSP, by ranges and with refused or cut ones, an upload under
+way, the inline viewers and covers; it needs a current web build, and screenshots go to `PDF_SHOTS`.
+`pdf-surface.browser.mjs` (part of `test:layout`) compares places and page boxes of the viewer's
+surface with pdf.js.
+`pdf-reader.browser.mjs` (part of `test:layout`) highlights, comments, marks areas, bookmarks, reloads and jumps back in Library and
+Artifact detail in both themes, by touch at 320, 390 and 820 px too, opens a 60 MB file with 3,000 annotations, shares, and loses access, against a server in memory. It needs a current web build;
+`PDF_BROWSER` is `chromium`, `firefox` or `webkit`, `PDF_SHOTS` keeps screenshots, `PDF_DIST` names another build.
+`pdf-annotations.browser.mjs` measures selections and marks against generated PDFs and takes several minutes a
+browser, so run it when `components/pdf` changes, and its tests apart by `--test-name-pattern`. It builds the app
+itself. It takes `PDF_BROWSER` and `PDF_SHOTS` too, and `PDF_FIGURES` names a file for the figures.
+`restyle-cost.browser.mjs` (part of `test:layout`) counts the elements one typed
+character restyles in a 200-message conversation, and checks what an open note and
+hold to talk move, in both themes and widths. `RESTYLE_COUNTS=1` prints the counts,
+`RESTYLE_BUILD_DIR` measures another build and `RESTYLE_SHOTS` keeps screenshots.
+`room-turn-timeline.browser.mjs` (part of `test:layout`) checks that a Room turn's
+work stays in time order around additions and delegated results, live, settled
+and reloaded; screenshots go to `TURN_TIMELINE_SHOTS`
+(default `/tmp/rainver-room-turn-timeline`).
+
+`file-storage.browser.mjs` opens the storage page from Settings, frees and restores space, and changes a
+limit in Instance Settings, in both languages and themes at 320 to 1280 px; screenshots go to
+`FILE_STORAGE_SCREENSHOTS` (default `/tmp/rainver-file-storage`).
+
+`all-spaces.browser.mjs` opens every all-Spaces page in both languages, themes and
+widths, and checks scope in navigation, partial failure, lost membership, badges and
+target Spaces against a built app with synthetic APIs. Screenshots go to
+`ALL_SPACES_SHOTS` (default `/tmp/rainver-all-spaces-shots`). Run one variant with
+`node --test --test-name-pattern="en, light, 1280" src/__tests__/all-spaces.browser.mjs`.
+In server, `REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/allSpacesListsDb.test.ts`
+covers the merged reads.
+
+`unread-prompt.browser.mjs` (part of `test:layout`) checks that rows, the For me
+number and the navigation dot agree while Agents run, when they end and once read,
+that a confirmed reading, a manual refresh and a failed summary behave without
+any push, and that a Task links to its replies it did not show. It watches every painted
+picture while lists come and go after a reading elsewhere, until a new reply lights the
+row, number and dot in one, and opens Recent with one Space that is slow and one that
+fails, recovers and refuses. Screenshots go to `UNREAD_SHOTS` (default `/tmp/rainver-unread-prompt`).
+The Shell navigation journey covers primary and secondary routes, the Space
+picker, account and Agents menus, and mobile shortcut editing in both locales
+and themes. With the built app, run
+`NAVIGATION_SHOTS=/tmp/rainver-navigation-shots node --test src/__tests__/shell-navigation.browser.mjs`
+from `apps/web`. The fixture blocks external requests and uses synthetic data.
 For Browser, build the workspace dependencies and Web first. Run
 `node --test src/__tests__/project-notifications.browser.mjs` in Web with
 `NOTIFICATION_SHOTS` pointing at a temporary directory. Run
@@ -438,6 +637,14 @@ the confirmation, a refused service, and a Host that reported no prices, in both
 languages, both themes and at 390 and 1280 px. Build the web app first;
 screenshots go to `OPENCODE_FREE_MODEL_SHOTS`.
 
+`account-models.browser.mjs` covers one model menu for several accounts in a
+Room conversation: the headings, choosing under automatic choice, and the
+confirmation under a fixed account, and the Usage panel's accounts: each once,
+one line per allowance, exact times and explanation on request, ticked per CLI,
+and one Agent's own in Conversation settings. In both themes
+and at 390 and 1280 px.
+Build the web app first; screenshots go to `ACCOUNT_MODEL_SHOTS`.
+
 `agent-create.browser.mjs` covers New Agent in the same languages, themes and
 widths: from an empty Space (add a service, try it, refusal, lost answer, one
 Agent, first message), from a Host sign-in, and from a Role with a Project
@@ -446,9 +653,20 @@ Create, a running trial that is left by a Space change and by navigation, and
 an Agent made for another Project than the one it was opened from. It checks that no action ends under the Shell's floating buttons, also
 on the conversation it opens. Build first; screenshots go to `AGENT_CREATE_SHOTS`.
 
+`project-tabs.browser.mjs` covers the six Project tabs, the phone frame without the
+bottom bar, and Materials (telling places of one name apart, search with an offline
+computer, and Back one level at a time) in both languages and themes from 320 to
+1440px. It also checks that a phone's file status and last lines stay clear of the floating
+buttons while reading and editing, that the touched controls are 44px targets, that a Folder chosen by hand survives Back, Forward and
+reload, that a conversation initialized after browsing names no browsed Folder, that
+an edit that cannot be kept stays behind a phone's list without its file in the address, that
+a material held at its summary has no way into the Reader, that the overview's chat, note and task starts each act once and run nothing, and that a Project's
+automations list only its own. It uses the same harness and `WORKBENCH_SHOTS` directory;
+notes, private chats and conversations come from `project-tabs.fixture.mjs`.
+
 `project-workbench.browser.mjs` covers the Project frame, the general overview
 and the PhD desk in both entries: the ⋯ menu by permission, the chat's default and
-remembered state, grouped navigation, busy, empty and read-only Projects, and a
+remembered state, tabs and the pages without one, busy, empty and read-only Projects, and a
 PhD Project with 57 open and 94 waiting items under long Chinese and English
 names. The records are synthetic, live only in the two `*-workbench.fixture.mjs`
 files and are served by request mocks. `project-workbench-edges.browser.mjs` uses the
@@ -491,8 +709,10 @@ and `pnpm run schema:check` from Server. With a current Web build, use
 `REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.notes-browser.config.ts`
 for signed-in Notes journeys, including Project list to summary detail and a
 long offline note whose workspace has no scroll range while the note body
-still scrolls.
-Set `NOTES_SHOTS` to an existing directory for screenshots.
+still scrolls, and the Project work-documents folder, menu and dialogs
+(`test/projectWorkDocsBrowser.browser.ts`, isolated sample data, both themes).
+Set `NOTES_SHOTS` to an existing directory for screenshots (`WORK_DOCS_SHOTS`
+for the work-documents check).
 
 The Notes journey uses mocked APIs to check body `@` search, persistence of
 the inserted link, and return to the highlighted source paragraph at 1280 px and
@@ -601,10 +821,10 @@ the current checkout without publishing to GitHub:
 The helper emits the same verified archives and `SHA256SUMS` consumed by the
 normal installer, using a local `file://` release source. Use `--output DIR`
 when the release should remain available for a later manual install.
-The helper uses Node 24 from PATH when available, otherwise reuses the installed
+The helper uses Node 26 from PATH when available, otherwise reuses the installed
 Host's `runtime/node-current/bin/node` (respecting `RAINVER_HOST_INSTALL_ROOT`
 and `XDG_DATA_HOME`). It selects that runtime for pnpm and all build children
-without changing the calling shell. If neither location provides Node 24, it
+without changing the calling shell. If neither location provides Node 26, it
 stops with instructions to install or activate the version in `.nvmrc`.
 
 One current version per adapter per host, plus exactly one kept behind it as
@@ -634,6 +854,9 @@ rainver-host register --server https://rainver.example.com --code <pairing-code>
 rainver-host update --auto-update
 rainver-host update
 rainver-host update --channel edge
+# Memory the Host service may use, Agents and their tests included: 70% of the machine unless set.
+# Takes effect at once and survives updates. Without a value it prints the limit and current use.
+rainver-host memory-limit 50%      # or 24G, default, off
 
 # Disconnect this machine permanently:
 rainver-host unregister
@@ -744,7 +967,7 @@ file; real Git repositories in a temporary Host config for the daemon file):
 
 ```bash
 cd packages/host-daemon
-pnpm exec vitest run test/workspaceRetention.test.ts test/workspaceIgnoredSweep.test.ts test/daemonLease.test.ts test/taskWorktree.test.ts test/workspaceReview.test.ts test/capabilities.test.ts
+pnpm exec vitest run test/workspaceRetention.test.ts test/workspaceIgnoredAdmission.test.ts test/workspaceIgnoredSweep.test.ts test/daemonLease.test.ts test/taskWorktree.test.ts test/workspaceReview.test.ts test/capabilities.test.ts
 cd ../../server
 pnpm exec vitest run test/workspaceRetentionDb.test.ts test/workspaceSourceFenceDb.test.ts test/hostThreadsDb.test.ts test/agentWorkspacesDb.test.ts test/delegatedWorkspacePlacementDb.test.ts test/hostUploads.test.ts
 cd ../apps/web
@@ -764,9 +987,9 @@ Controlled publication, adoption reconciliation and Active management add:
 
 ```bash
 cd packages/host-daemon
-pnpm exec vitest run test/publicationChain.test.ts test/gitBranchAlign.test.ts test/repositoryGate.test.ts test/branchAlignIsolation.test.ts test/branchAlignDurability.test.ts test/workspaceNativeIntegration.test.ts
+pnpm exec vitest run test/publicationChain.test.ts test/gitBranchAlign.test.ts test/repositoryGate.test.ts test/branchAlignIsolation.test.ts test/branchAlignDurability.test.ts test/workspaceNativeIntegration.test.ts test/controlledRebase.test.ts
 cd ../../server
-pnpm exec vitest run test/workspaceActiveManagementDb.test.ts test/operationExecutorDb.test.ts
+pnpm exec vitest run test/workspaceActiveManagementDb.test.ts test/operationExecutorDb.test.ts test/workspaceAutomaticMergeDb.test.ts test/workspacePreverificationDb.test.ts test/workspaceMergeCheckDb.test.ts test/workspaceConflictContinuationDb.test.ts test/workspaceFrozenRetryDb.test.ts test/taskMergeVerification.test.ts
 ```
 
 Browser screenshots go to `/tmp/rainver-workspace-shots` (`WORKSPACE_SHOTS`
@@ -902,8 +1125,9 @@ change its thresholds. It never connects to a running product database.
 
 ### PWA lifecycle browser checks
 
-Regular CI builds Web, installs Chromium with the locked Playwright Core,
-then runs the following from `apps/web`. The command exits nonzero on a
+Regular CI builds Web twice (`dist` and the previous release described below),
+installs Chromium and WebKit with the locked Playwright Core, then runs the
+following from `apps/web` with `PWA_PREVIOUS_BUILD_DIR` set. The command exits nonzero on a
 browser, fixture or assertion failure.
 
 ```bash
@@ -918,7 +1142,11 @@ clears it, and cancelling a required update keeps guarded input. The suite also
 runs the Chromium browser-account switching, sign-out, same-page sign-in and
 late password rotation cases. It also covers recovery after an ambiguous
 WeChat preference save on desktop and mobile without sending a duplicate save.
-Run sign-out on its own with
+The shared-stream cases open several real tabs over HTTP/1.1 and check that they
+keep a connection free, take a stream over from a closed tab, still hear a quiet
+Project beside a busy one, read nothing while hidden, hear nothing of another
+account, show the final Board and Pulse when a stream dies silently or is replaced,
+and drop a reply that may no longer be read. Run sign-out on its own with
 `node --test src/__tests__/browser-account-signout.browser.mjs`.
 The browser gate fails CI and Server tests, Web typechecking and Web unit tests
 still collect results after a browser gate failure.
@@ -927,16 +1155,18 @@ For the manual layout and journey check, dispatch CI with `browser_layouts`
 enabled. That run tests locked ACP dependencies and propagates layout failures.
 Scheduled and default manual runs test current stable ACP candidates.
 
-From `apps/web` with Node 24, after a production build into `dist` and a second
-build of a different checkout into another directory:
+The update cases need two releases. From `apps/web` with Node 26, after a
+production build into `dist`, build the same source again in `pwa-previous`
+mode, which gives the page scripts other names:
 
 ```bash
+pnpm exec vite build --mode pwa-previous --outDir /tmp/<previous-build> --emptyOutDir
 PWA_PREVIOUS_BUILD_DIR=/tmp/<previous-build> node --test src/__tests__/pwa-lifecycle.browser.mjs
 ```
 
 Without `PWA_PREVIOUS_BUILD_DIR` the clean-install, reconnect and live release
-cases run. Use builds with different `ProjectFilesPage` chunks for the
-missing-route cases.
+cases run. A build of another checkout also works if its `ProjectFilesPage`
+chunk differs, which the missing-route cases need.
 `PWA_ENGINES` (default `chromium,webkit`) selects the engines for the cases
 where the person stays at, then leaves, the unsaved-input prompt from Settings
 and from the failed-feature panel. The update
@@ -972,7 +1202,10 @@ the page fails. With `PWA_PREVIOUS_BUILD_DIR` it also fails a device on the prev
 build under the headers without `'wasm-unsafe-eval'` and recovers it through the
 update, then rolls back to that build, lets it answer for the current worker first
 and deploys the current build again. The previous build must have a different
-`sqlite.worker-*.js` address.
+`sqlite.worker-*.js` address. The case that fails a device under the old
+policy also needs one from before `sqliteWorkerBlocked`
+(`apps/web/src/modules/knowledge/offline/workerPolicy.ts`), which no longer keeps
+the refused script.
 
 `notesSignInProxy.browser.ts` runs in the same config with the same Docker
 requirement and needs a current `apps/web/dist`. It puts a local sign-in proxy
@@ -1008,7 +1241,7 @@ instead of one full matrix; each process ends with a terminal state line.
 
 ## Sources execution foundation verification
 
-Select Node 24. The framework comparison installs use fixed candidate locks in
+Select Node 26. The framework comparison installs use fixed candidate locks in
 an external temp directory; they are not the isolated adapter's throughput.
 The actual Host runtime uses pinned BasicCrawler/Cheerio, a serial trusted queue,
 isolated dependency-free handlers, and private checkpoints (ADR 0026).
@@ -1101,7 +1334,7 @@ when Chromium is outside Playwright's default cache. Screenshots default to
 
 ## Operation plugin platform acceptance (isolated tests only)
 
-Use Node 24 and the existing Playwright Chromium (CHROMIUM_EXECUTABLE can select
+Use Node 26 and the existing Playwright Chromium (CHROMIUM_EXECUTABLE can select
 another installed executable); no product DB or role changes are needed.
 
 ```bash
@@ -1116,7 +1349,7 @@ real isolated PG (not cookie/SSO acceptance). Normal frontend builds do not acti
 See [the permanent matrix](architecture/OFFICIAL_OPTIONAL_MODULES.md#operation-platform-acceptance).
 
 Plugin Agent data access and core ports ([ADR 0030](decisions/0030-plugin-agent-data-access.md);
-Node 24, shared real PG, isolated fixture plugins only):
+Node 26, shared real PG, isolated fixture plugins only):
 
 ```bash
 cd server && pnpm exec vitest run test/pluginDataAccessDb.test.ts test/pluginCorePortsDb.test.ts
@@ -1156,7 +1389,7 @@ cd server && MODEL_ONLY_CLI_SMOKE=1 pnpm exec vitest run test/modelOnlyLeaseVend
 
 Idle reclamation focused regressions (same runtime; shared real PG required):
 from `packages/host-daemon`, run `pnpm exec vitest run test/workspaceRetention.test.ts
- test/taskWorktree.test.ts test/daemonLease.test.ts test/config.test.ts`; from `server`, run `REQUIRE_TEST_POSTGRES=true pnpm exec
+ test/workspaceIgnoredAdmission.test.ts test/taskWorktree.test.ts test/daemonLease.test.ts test/config.test.ts`; from `server`, run `REQUIRE_TEST_POSTGRES=true pnpm exec
  vitest run test/workspaceRetentionDb.test.ts test/workspaceSourceFenceDb.test.ts`.
 The retention DB file includes real Host Git capture/lost-reply/acknowledgement/
 idle-expiry cleanup, plus parent pin downgrade and blocked-ref retry checks.
@@ -1203,7 +1436,7 @@ Keep pnpm's store outside the checkout when possible. Rainver ignores a local
 or authorize removal of ignored files from other repositories.
 
 The declaration applies per Location. Capture revalidates paths, sensitive content
-and symlinks. Only matching roots expire in 30 days; mixed unknown siblings remain.
+and symlinks. New captures of explicitly declared directories named `dist` are eligible for the next sweep after 24 hours. Other declared roots and older grants retain their 30-day term. Unknown siblings remain.
 Large explicitly reconstructible roots use same-filesystem moves under the active
 root quota, while unknown content keeps the 1 GiB bound. Snapshot `rebuildable`
 authority applies only to that reviewed snapshot. Unknown assets never expire automatically. Restore refuses
@@ -1217,10 +1450,17 @@ folder-read and agent-cli once, then runs typecheck and tests directly. Separate
 library builds and these hooks share TypeScript incremental metadata in each
 library's `dist`; no environment variable bypasses preparation.
 
+Each test file runs in a process with an empty home of its own and only the
+variables named in `test/support/isolatedMachine.ts`, so a suite started inside
+a Run or beside a live Host never reaches that Host's config, tools or logins.
+Name a new opt-in test variable there, or the test will not see it.
+`acpCleanup.test.ts` prepares the packaged Claude adapter itself when an
+install skipped scripts.
+
 
 ### Workspace retention, slot admission and publication recovery
 
-Use Node 24 and build the same worktree's workspace dependencies. The server
+Use Node 26 and build the same worktree's workspace dependencies. The server
 checks require the shared real PostgreSQL fixture and loopback access. The Host
 checks use temporary Git trees. Package-local runner paths also work in
 worktrees that contain a colon.
@@ -1240,7 +1480,8 @@ From `packages/host-daemon`:
 
 ```bash
 node node_modules/vitest/vitest.mjs run \
-  test/workspaceRetention.test.ts test/workspaceIgnoredSweep.test.ts \
+  test/workspaceRetention.test.ts test/workspaceIgnoredAdmission.test.ts \
+  test/workspaceIgnoredSweep.test.ts \
   test/workspaceRetentionBarriers.test.ts test/workspaceNativeIntegration.test.ts \
   test/taskWorktree.test.ts test/taskMerge.test.ts test/daemonLease.test.ts \
   test/workspaceReview.test.ts test/capabilities.test.ts
@@ -1273,12 +1514,12 @@ themes, English/Chinese, 390/1280; `MY_AGENTS_SHOTS` selects the screenshot dire
 
 ## Gmail acceptance (read-only MVP and V2 monitoring)
 
-Node 24 (for example `PATH=$HOME/.nvm/versions/node/v24.22.2/bin:$PATH`),
+Node 26 (for example `PATH=$HOME/.nvm/versions/node/v26.15.1/bin:$PATH`),
 `pnpm install --frozen-lockfile --offline`, Docker for the shared real-PG test
 container; Google is stubbed at `fetch`, no instance data or real mailbox is
 used. In a colon-containing worktree path use the package-local tools below
 (`node_modules/.bin` is not on PATH). Current behaviour and its tests are in
-[Sources → Personal Gmail connections](modules/sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-legacy-project-selections);
+[Sources → Personal Gmail connections](modules/sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-mail-reads);
 open acceptance items are in the [deferred register](tasks/deferred-register.md#gmail--real-environment-acceptance-and-limits).
 
 ```bash
@@ -1294,15 +1535,19 @@ node node_modules/typescript/bin/tsc -p tsconfig.typecheck.json
 # Production build (`pnpm build`: emits the ignored server/dist).
 node node_modules/typescript/bin/tsc -p tsconfig.json
 node scripts/db/schema-migrations.mjs check && node node_modules/drizzle-kit/bin.cjs check --config=drizzle.config.ts
-REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/gmailAgentReadDb.test.ts test/gmailRoomReadAcceptanceDb.test.ts test/gmailPrivateReadHandoffDb.test.ts test/sensitiveRuntimeProfileDb.test.ts test/pluginDataAccessDb.test.ts test/memoryDirectWritesDb.test.ts test/contextTaint.test.ts test/privateToolCalls.test.ts test/gmailMonitorSyncDb.test.ts test/gmailMonitoringStatusDb.test.ts test/gmailSyncPace.test.ts test/gmailApplicationUpdatesDb.test.ts test/sourceSchedulerTasks.test.ts test/proposalPrivateOwnerGate.test.ts test/policyEnforcementPoints.test.ts test/gmailSyncContract.test.ts test/agentGroupsService.test.ts test/gmailBrokerDb.test.ts test/gmailConnectionDb.test.ts test/gmailMailReadDb.test.ts test/gmailMessageText.test.ts test/gmailOAuthTransport.test.ts test/gmailReadContract.test.ts test/sourceRequestBrokerDb.test.ts test/sourceRequestQuotaDb.test.ts test/sourceRequestReviewDb.test.ts test/sourceCustomSourceCredential.test.ts test/managedSubscriptionOAuth.test.ts test/managedSubscriptionOAuthDb.test.ts test/providersCredentialsAuthority.test.ts test/credentialSpendDb.test.ts test/operationRoutes.test.ts test/operationExecutorDb.test.ts test/projectSourceOperationsDb.test.ts test/agentGuides.test.ts test/config.test.ts test/baselineSchema.test.ts test/leafDomainRepositoryBehavior.test.ts test/jobsSchedulers.test.ts test/hostsRoutes.test.ts test/boundaries.test.ts test/testHygiene.test.ts
+REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/gmailAgentReadDb.test.ts test/gmailRoomReadAcceptanceDb.test.ts test/gmailWithdrawnToolsDb.test.ts test/sensitiveRuntimeProfileDb.test.ts test/pluginDataAccessDb.test.ts test/memoryDirectWritesDb.test.ts test/contextTaint.test.ts test/privateToolCalls.test.ts test/gmailMonitorSyncDb.test.ts test/gmailMonitoringStatusDb.test.ts test/gmailSyncPace.test.ts test/gmailApplicationUpdatesDb.test.ts test/sourceSchedulerTasks.test.ts test/proposalPrivateOwnerGate.test.ts test/policyEnforcementPoints.test.ts test/gmailSyncContract.test.ts test/agentGroupsService.test.ts test/gmailBrokerDb.test.ts test/gmailConnectionDb.test.ts test/gmailMailReadDb.test.ts test/gmailMessageText.test.ts test/gmailOAuthTransport.test.ts test/gmailReadContract.test.ts test/sourceRequestBrokerDb.test.ts test/sourceRequestQuotaDb.test.ts test/sourceRequestReviewDb.test.ts test/sourceCustomSourceCredential.test.ts test/managedSubscriptionOAuth.test.ts test/managedSubscriptionOAuthDb.test.ts test/providersCredentialsAuthority.test.ts test/credentialSpendDb.test.ts test/operationRoutes.test.ts test/operationExecutorDb.test.ts test/projectSourceOperationsDb.test.ts test/agentGuides.test.ts test/config.test.ts test/baselineSchema.test.ts test/leafDomainRepositoryBehavior.test.ts test/jobsSchedulers.test.ts test/hostsRoutes.test.ts test/boundaries.test.ts test/testHygiene.test.ts
 
 cd ../apps/web
 node node_modules/typescript/bin/tsc --noEmit
-node node_modules/vitest/vitest.mjs run src/__tests__/gmail-api.test.ts src/__tests__/api-entrypoint.test.ts src/modules/sources/__tests__/GmailConnectionsCard.test.tsx src/modules/sources/__tests__/GmailMonitorsCard.test.tsx src/modules/projects/__tests__/ProjectGmailThreads.test.tsx src/modules/sources/__tests__/SourceAccessPage.test.tsx src/modules/projects/__tests__/SourcesAreaPage.test.tsx src/modules/sources/__tests__/SourceChannelsPage.test.tsx src/modules/conversation/__tests__/gmailPrivateReadCard.test.tsx src/modules/conversation/__tests__/gmailMonitorInPlace.test.tsx src/modules/memory/__tests__/ProposalDetailPage.test.tsx src/modules/memory/__tests__/ProposalsPage.test.tsx
+node node_modules/vitest/vitest.mjs run src/__tests__/gmail-api.test.ts src/__tests__/api-entrypoint.test.ts src/modules/sources/__tests__/GmailConnectionsCard.test.tsx src/modules/sources/__tests__/GmailMonitorsCard.test.tsx src/modules/sources/__tests__/SourceAccessPage.test.tsx src/modules/projects/__tests__/SourcesAreaPage.test.tsx src/modules/sources/__tests__/SourceChannelsPage.test.tsx src/modules/conversation/__tests__/ownerGmailCard.test.tsx src/modules/conversation/__tests__/gmailMonitorInPlace.test.tsx src/modules/memory/__tests__/ProposalDetailPage.test.tsx src/modules/memory/__tests__/ProposalsPage.test.tsx
 node node_modules/vite/bin/vite.js build
 # Visual check after a presentation change (built app, synthetic APIs; part of
 # test:layout; screenshots in GMAIL_SHOTS, default /tmp/rainver-gmail-shots):
 node --test src/__tests__/gmail-sources.browser.mjs
+# Project Gmail rules on the PhD Application board (ADR 0040: list, new rule on a
+# chosen offer, in-place change); screenshots in GMAIL_RULE_SHOTS (default
+# /tmp/rainver-gmail-rule-shots):
+node --test src/__tests__/project-gmail-rules.browser.mjs
 # A monitor card and the owner's own status panel in a Project mainline conversation
 # (connect in place, choose, accept; page, pause, resume in place; both themes,
 # English/Chinese, 390/1280; element screenshots only when GMAIL_MONITOR_SHOTS is set):
@@ -1316,12 +1561,12 @@ node --test src/__tests__/gmail-monitor-proposal-review.browser.mjs
 ## Project resource grants (ADR 0039 §2)
 
 Offered Gmail mailboxes and Project Sources, their requests, caps and ending
-([Projects](architecture/PROJECTS.md#project-resource-grants)). Node 24, shared
+([Projects](architecture/PROJECTS.md#project-resource-grants)). Node 26, shared
 real PG; Gmail and Source executors are stubbed and no instance data is used.
 
 ```bash
 cd server
-REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/projectSourceGrantsDb.test.ts
+REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/projectSourceGrantsGroup.test.ts
 REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/gmailApplicationUpdatesDb.test.ts -t "ADR 0039"
 cd ../apps/web
 node node_modules/vitest/vitest.mjs run src/modules/projects/__tests__/ProjectResourcesDialog.test.tsx
@@ -1331,7 +1576,7 @@ node node_modules/vitest/vitest.mjs run src/modules/projects/__tests__/ProjectRe
 node node_modules/vite/bin/vite.js build && node --test src/__tests__/project-resources.browser.mjs
 ```
 
-Pre-commit full suites, once each, bounded so a hang ends as **incomplete**:
+Full suites, once each before a push or per batch of commits, bounded so a hang ends as **incomplete**:
 `REQUIRE_TEST_POSTGRES=true timeout --signal=INT --kill-after=60 2700 node node_modules/vitest/vitest.mjs run`
 from `server` (needs the web build and Playwright Chromium for its browser
 cases) and `timeout --signal=INT --kill-after=60 1800 node node_modules/vitest/vitest.mjs run`
@@ -1386,3 +1631,5 @@ build, and uses a local gateway backed by a dedicated clone of the shared
 test database. Both events must appear in the instructing person's Household
 column after reload. The Run tool receipt replays once and is withheld after
 the session is archived.
+
+For Note metadata, run `REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/noteMetadataDb.test.ts test/noteWriterDb.test.ts test/offlineNotesDb.test.ts` from `server/`. Folder homes have `test/noteFolderHomesDb.test.ts` and, among the browser tests, `test/noteFolders.browser.ts`. After building the web app, run `REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run --config vitest.notes-browser.config.ts test/noteMetadata.browser.ts`. Screenshots go to `NOTE_METADATA_SHOTS` (default `/tmp/rainver-note-metadata`).

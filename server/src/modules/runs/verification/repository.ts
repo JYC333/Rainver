@@ -6,6 +6,7 @@ import type {
   ValidationRecipePlan,
   VerificationResultRecord,
 } from "./types.js";
+import { nonBlankStrings, objectValue } from "../../routeUtils/values.js";
 
 export interface VerificationPlanReader {
   getPlan(run: Pick<RunRecord, "space_id" | "project_folder_id" | "contract_snapshot_json">, options?: { include_folder_defaults: boolean }): Promise<ValidationRecipePlan>;
@@ -73,8 +74,8 @@ export class PgVerificationRepository implements VerificationPlanReader {
     // A workflow or plan node may name one or more validation recipes. These are
     // execution inputs, not metadata. Resolve them in the Run's space and
     // merge them into the declaration plan above. Do not build a second plan.
-    const routeHints = recordValue(contractRecord(run.contract_snapshot_json).route_hints_json);
-    const recipeRefs = stringArray(routeHints.verification_recipe_refs);
+    const routeHints = objectValue(contractRecord(run.contract_snapshot_json).route_hints_json);
+    const recipeRefs = nonBlankStrings(routeHints.verification_recipe_refs);
     if (recipeRefs.length === 0) return plan;
     const recipes = await this.db.query<VerificationPlanRow>(
       `SELECT id AS recipe_id, commands_json, required_checks_json,
@@ -187,18 +188,6 @@ function emptyPlan(): ValidationRecipePlan {
     profile_build_commands: null,
     forbidden_paths: null,
   };
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
 }
 
 function mergeRecipeValues(base: unknown, additions: unknown[]): unknown {

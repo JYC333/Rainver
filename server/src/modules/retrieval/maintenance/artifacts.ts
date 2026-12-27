@@ -10,6 +10,7 @@ import {
   type ChildProposalDraft,
 } from "../../proposals/reviewPackets.js";
 import type { MaintenanceReport } from "./service.js";
+import { optionalString } from "../../routeUtils/values.js";
 
 export const RETRIEVAL_MAINTENANCE_REPORT_ARTIFACT_TYPE = "retrieval_maintenance_report";
 export const RETRIEVAL_MAINTENANCE_PACKET_PROPOSAL_TYPE = "retrieval_maintenance_packet";
@@ -86,7 +87,7 @@ function applyRetrievalMaintenancePacketProposal(
     invalidPayload: () => new RetrievalMaintenancePacketApplyError("retrieval maintenance packet payload is invalid"),
     build: (payload, ctx) => {
       const findings = Array.isArray(payload.findings) ? payload.findings : [];
-      const reportArtifactId = stringValue(payload.report_artifact_id);
+      const reportArtifactId = optionalString(payload.report_artifact_id);
       const children: ChildProposalDraft[] = [];
       for (const finding of findings) {
         const action = proposedAction(finding);
@@ -175,8 +176,8 @@ function proposedAction(value: unknown): { proposal_type: string; title: string;
   const action = finding.proposed_action;
   if (!action || typeof action !== "object" || Array.isArray(action)) return null;
   const record = action as Record<string, unknown>;
-  const proposalType = stringValue(record.proposal_type);
-  const title = stringValue(record.title) ?? "Knowledge relation suggestion";
+  const proposalType = optionalString(record.proposal_type);
+  const title = optionalString(record.title) ?? "Knowledge relation suggestion";
   const payload = record.payload;
   if (!proposalType || !payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   return { proposal_type: proposalType, title, payload: payload as Record<string, unknown> };
@@ -198,10 +199,6 @@ function normalizedOwner(ownerUserId: string): string {
   const owner = ownerUserId.trim();
   if (!owner) throw new Error("retrieval maintenance artifacts require owner_user_id");
   return owner;
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 class RetrievalMaintenancePacketApplyError extends Error {

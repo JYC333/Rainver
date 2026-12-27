@@ -1,5 +1,6 @@
 """Verify restored Artifact paths using an isolated fake Compose/Postgres."""
 
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -14,7 +15,8 @@ VERIFY_DOCKER = """#!/usr/bin/env bash
 case "$*" in
   *"context inspect"*) printf '%s\\n' 'unix:///fixture.sock' ;;
   *"config --format json"*) cat "$FAKE_COMPOSE_CONFIG" ;;
-  *"SELECT to_json(storage_path)"*) cat "$FAKE_ARTIFACT_PATHS" ;;
+  *"SELECT json_build_array('artifacts', storage_path)"*) cat "$FAKE_ARTIFACT_PATHS" ;;
+  *"SELECT json_build_array(l.bucket, l.object_key, b.byte_size, b.sha256)"*) cat "$FAKE_LOCATIONS" ;;
   *) exec "$FAKE_RESTORE_DOCKER" "$@" ;;
 esac
 """
@@ -41,6 +43,7 @@ class VerifyRestoreArtifactsTest(unittest.TestCase):
             path.chmod(0o700)
         self.config = self.root / "compose.json"
         self.paths = self.root / "paths.jsonl"
+        self.locations = self.root / "locations.jsonl"
         self.environment = {
             "RAINVER_ROOT": str(self.root),
             "HOME": str(self.root),
@@ -49,10 +52,11 @@ class VerifyRestoreArtifactsTest(unittest.TestCase):
             "FAKE_RESTORE_DOCKER": str(restore_docker),
             "FAKE_COMPOSE_CONFIG": str(self.config),
             "FAKE_ARTIFACT_PATHS": str(self.paths),
+            "FAKE_LOCATIONS": str(self.locations),
         }
         self.default_bind = {"type": "bind", "source": str(self.instance), "target": "/rainver"}
 
-    def run_verify(self, paths, *, artifact_root=None, extra_mounts=(), working_dir=None, bundled=True):
+    def run_verify(self, paths, *, locations=(), artifact_root=None, extra_mounts=(), working_dir=None, bundled=True, content=False):
         environment = {"RAINVER_HOME": "/rainver"}
         if artifact_root is not None:
             environment["ARTIFACT_STORAGE_ROOT"] = artifact_root
@@ -63,9 +67,10 @@ class VerifyRestoreArtifactsTest(unittest.TestCase):
                 "volumes": [self.default_bind, *extra_mounts],
             }},
         }))
-        self.paths.write_text("".join(json.dumps(path) + "\n" for path in paths))
+        self.paths.write_text("".join(json.dumps(["artifacts", path]) + "\n" for path in paths))
+        self.locations.write_text("".join(json.dumps(location) + "\n" for location in locations))
         return subprocess.run(
-            ["bash", str(SCRIPT), "--mode", "test", *(["--bundled-postgres"] if bundled else [])],
+            ["bash", str(SCRIPT), "--mode", "test", *(["--bundled-postgres"] if bundled else []), *(["--content"] if content else [])],
             env=self.environment,
             text=True,
             capture_output=True,
@@ -85,6 +90,35 @@ class VerifyRestoreArtifactsTest(unittest.TestCase):
         self.assertIn("1 total, 1 present, 0 invalid, 0 missing, 0 not checked", result.stdout)
         self.assertIn("artifact content: not verified", result.stdout)
         self.assertNotIn("outside standard offline archive directories", result.stdout)
+
+    def test_shared_files_are_looked_for_in_their_own_bucket(self):
+        self.artifact("test/storage/files/space/present")
+        self.artifact("test/storage/artifacts/space/elsewhere")
+        result = self.run_verify([], locations=[["files", "space/present", 7, None], ["files", "space/elsewhere", 7, None]])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("2 total, 1 present, 0 invalid, 1 missing, 0 not checked", result.stdout)
+
+    def test_stored_files_are_compared_with_what_the_database_recorded(self):
+        content = b"stored content"
+        digest = hashlib.sha256(content).hexdigest()
+        self.artifact("test/storage/files/space/good", content)
+        self.artifact("test/storage/files/space/changed", b"stored_content")
+        self.artifact("test/storage/artifacts/space/unread", b"never hashed")
+        good, changed, unread = (["files", "space/good", len(content), digest], ["files", "space/changed", len(content), digest],
+                                 ["artifacts", "space/unread", None, None])
+        presence = self.run_verify([], locations=[good, changed, unread])
+        self.assertEqual(presence.returncode, 0, presence.stderr)
+        self.assertIn("3 total, 3 present", presence.stdout)
+        whole = self.run_verify([], locations=[good, unread], content=True)
+        self.assertEqual(whole.returncode, 0, whole.stderr)
+        self.assertIn("compared with their recorded hash: 1", whole.stdout)
+        damaged = self.run_verify([], locations=[good, changed, unread], content=True)
+        self.assertEqual(damaged.returncode, 1, damaged.stdout)
+        self.assertIn("'space/changed' has another content", damaged.stderr)
+        self.artifact("test/storage/files/space/good", content[:-1])
+        short = self.run_verify([], locations=[good])
+        self.assertEqual(short.returncode, 1, short.stdout)
+        self.assertIn("has 13 bytes instead of 14", short.stderr)
 
     def test_external_uri_reaches_libpq_client_intact_and_stays_out_of_diagnostics(self):
         uri = "postgresql://reader:fixture%40only@one.invalid,two.invalid/db?sslmode=verify-full&sslrootcert=%2Fcert.pem"

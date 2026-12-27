@@ -1,6 +1,9 @@
 import { z } from "zod";
 
+/** The documents the Reader shows as text. */
 export const ReaderDocumentTypeSchema = z.enum(["source_item", "source_snapshot", "research_report", "research_notebook"]);
+/** Those, and one version of a PDF: what write receipts and the document note name. */
+export const ReaderTargetTypeSchema = z.enum([...ReaderDocumentTypeSchema.options, "file_version"]);
 
 /** Retained readable bodies of one Source item, newest first. Not prompt versions. */
 export const ReaderSourceVersionSchema = z.object({
@@ -11,6 +14,25 @@ export const ReaderSourceVersionsSchema = z.object({
   items: z.array(ReaderSourceVersionSchema), next_offset: z.number().int().nonnegative().nullable(),
 }).strict();
 export type ReaderSourceVersions = z.infer<typeof ReaderSourceVersionsSchema>;
+
+/** The saved PDF original of a Source item. Its version is the raw snapshot; page links bind to it. Independent of any
+ * extracted text: `text` only says how this version's text stands, and is never needed to read the PDF. Another version's
+ * failure or text is never this one's. */
+export const ReaderPdfOriginalSchema = z.object({
+  original: z.object({
+    snapshot_id: z.string(), title: z.string(), captured_at: z.string(), is_current: z.boolean(),
+    /** What annotations and the reading place of this PDF belong to. Null while its bytes have not joined the stored files. */
+    file_version_id: z.string().nullable(),
+  }).strict().nullable(),
+  text: z.enum(["current", "other_version", "none", "pending", "failed"]),
+  /** The extracted text of exactly this version, when there is one. */
+  text_snapshot_id: z.string().nullable(),
+  /** The item shows some other readable text (an earlier version's, or an Agent's), whatever became of this one's. */
+  other_text: z.boolean(),
+  /** The item's latest own fetch, whatever it was for: whether an original may still arrive. */
+  fetch: z.enum(["idle", "pending", "failed"]),
+}).strict();
+export type ReaderPdfOriginal = z.infer<typeof ReaderPdfOriginalSchema>;
 
 export const ReaderAnnotationCreateSchema = z.object({
   document_type: ReaderDocumentTypeSchema,

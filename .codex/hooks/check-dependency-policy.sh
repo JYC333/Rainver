@@ -108,7 +108,7 @@ ${manifest} would gain: ${introduced}
 .agent/architecture/REUSE_AND_DEPENDENCY_POLICY.md applies here. Before re-running
 this edit, complete all three:
 
-  1. §4 evaluation — maturity, maintenance, API stability, Node 24 / ESM-CJS fit,
+  1. §4 evaluation — maturity, maintenance, API stability, Node 26 / ESM-CJS fit,
      security record, license, transitive cost, authority fit, and whether it
      actually deletes maintenance burden. Record the verdict where the change
      lives (plan, ADR, or architecture doc).

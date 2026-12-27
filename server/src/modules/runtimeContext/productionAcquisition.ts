@@ -1,4 +1,10 @@
-import { readTransferMessage } from '../rooms/transferMessage.js';
+import { isRoomConversation } from "./conversationMode.js";
+export { isRoomConversation } from "./conversationMode.js";
+import { isWorkDocsAgentRun } from "../projectWorkDocs/agentRunContract.js";
+import { readerQuestionOf } from "../runs/readerQuestionContract.js";
+import { WORK_DOCS_CONTEXT_TYPE, workDocsHandoff } from "../projectWorkDocs/handoffContext.js";
+import { loadAuthorizedCurrentContextMessage } from './currentMessageRead.js';
+export { loadAuthorizedCurrentContextMessage } from './currentMessageRead.js';
 import { projectBriefContextText } from "../projects/briefConversationProjection.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import { retrievalProjectsByItem, type RetrievalProjectRef } from "./retrievalProjects.js";
@@ -35,7 +41,7 @@ import { projectRetrievalAdapter } from "../projects/retrievalAdapter.js";
 import { sourceRetrievalAdapter } from "../sources/retrievalAdapter.js";
 import { inquiryRetrievalAdapter } from "../inquiry/retrievalAdapter.js";
 import { isContentVisibility } from "../access/contentAccessTypes.js";
-import { contentReadSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
+import { contentReadSql } from "../access/contentAccessSql.js";
 import {
   loadSourcePolicySnapshots,
   sourceEgressPoliciesForSnapshots,
@@ -46,7 +52,7 @@ import {
 } from "../retrieval/egress/egressPolicy.js";
 import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
 import { lineageRelease } from "../retrieval/lineageRelease.js";
-import { sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
+import { sourcedObjectKey } from "../retrieval/objectLineageRead.js";
 import {
   ContentAccessAuditService,
   contentResourceTypeForRetrievalObject,
@@ -87,6 +93,7 @@ import { ACP_RUNTIME_MANAGED_WINDOW } from "../usage/modelCatalog.js";
 import { effectiveRunProviderModel } from "../runs/remoteProviderBinding.js";
 import { availableModels } from "../providers/dbReader.js";
 import { loadConversationMessageContext } from "../sessions/conversationInputService.js";
+import { objectValue, optionalString } from "../routeUtils/values.js";
 
 type SetupRow = {
   id: string;
@@ -143,8 +150,8 @@ class PgAuthorityProvider implements RuntimeContextAuthorityPort {
     );
     if (!agent.rows[0]) throw new Error("Runtime Context Agent authority is no longer active or readable");
     const egressDestination = await revalidateExecutionDestination(this.db, control, run);
-    const modelOverride = record(run.model_override_json);
-    const profileSnapshot = record(run.runtime_profile_snapshot_json);
+    const modelOverride = objectValue(run.model_override_json);
+    const profileSnapshot = objectValue(run.runtime_profile_snapshot_json);
     // The AgentVersion does not carry a deployment model. A per-run model
     // override is honored only when present in the admitted Run; otherwise
     // the immutable Profile snapshot is authoritative. Native runtimes may
@@ -153,8 +160,8 @@ class PgAuthorityProvider implements RuntimeContextAuthorityPort {
       .filter((option) => option.category === "model" && option.type === "select")
       .at(-1)?.value;
     const model = profileSnapshot.backend_mode === "model_provider"
-      ? stringValue(profileSnapshot.model_name)
-      : typeof selectedAcpModel === "string" ? selectedAcpModel : stringValue(modelOverride.model);
+      ? optionalString(profileSnapshot.model_name)
+      : typeof selectedAcpModel === "string" ? selectedAcpModel : optionalString(modelOverride.model);
     if (profileSnapshot.backend_mode === "model_provider" && !model) {
       throw new Error("Runtime Context planning requires the model selected by the Runtime Profile");
     }
@@ -290,18 +297,37 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
       }));
     }
     // Canonical bounded method execution supplies its own approved instruction, not an Agent persona.
-    if ((await import('../prompts/index.js')).isReadingMethodExecutor(run)) {
+    // The same for a work-document Run and a question about a PDF: only the frozen request reaches the Agent.
+    const closedExecutor = (await import('../prompts/reading/closedContextAccess.js')).isReadingMethodExecutor(run) ? "reading_method_executor"
+      : isWorkDocsAgentRun(run) ? "work_docs_executor" : readerQuestionOf(run) ? "reader_question" : null;
+    if (closedExecutor) {
       if (diagnostics) {
         diagnostics.projectContext = {
           project_id: authority.projectId,
           standing_mode: "not_applicable",
-          project_instruction: { status: "omitted", reason: "reading_method_executor", ref: null },
-          project_brief: { status: "omitted", reason: "reading_method_executor", ref: null },
-          agent_instruction: { status: "omitted", reason: "reading_method_executor", ref: null },
-          room_identity: { status: "omitted", reason: "reading_method_executor" },
+          project_instruction: { status: "omitted", reason: closedExecutor, ref: null },
+          project_brief: { status: "omitted", reason: closedExecutor, ref: null },
+          agent_instruction: { status: "omitted", reason: closedExecutor, ref: null },
+          room_identity: { status: "omitted", reason: closedExecutor },
         };
       }
       return items;
+    }
+    // The Project's work documents, for taking its work over: on every turn,
+    // Task and delegated child, as far as everyone who sees the answer reads
+    // them. A resumed session is given only what changed since it last accepted
+    // them, so this is no standing item. Ranked: a small window trims it
+    // before it would refuse the Run.
+    const handoff = authority.projectId && authority.projectId === run.project_id
+      ? await workDocsHandoff(this.db, request.identity.spaceId, run.id) : null;
+    if (handoff) {
+      items.push(normalizeOwned({
+        authority, request,
+        sourceRef: { type: WORK_DOCS_CONTEXT_TYPE, id: handoff.projectId, version: handoff.version },
+        selection: "ranked", rank: 1, semanticRole: "reference_data", trust: "derived",
+        text: handoff.text,
+        structuredPayload: { work_docs: handoff.delivery },
+      }));
     }
     // Standing items: what a vendor session holds for its whole life — the
     // Agent's instruction, the Project's Instruction and Brief, the Skills
@@ -564,9 +590,9 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     request: RuntimeContextPlanningRequest,
     authority: RuntimeContextAuthoritySnapshot,
   ): Promise<ContextItem | null> {
-    const contract = record(run.contract_snapshot_json);
-    const projectResearch = record(record(contract.workflow_input_json).project_research);
-    const artifactId = stringValue(projectResearch.evidence_matrix_artifact_id);
+    const contract = objectValue(run.contract_snapshot_json);
+    const projectResearch = objectValue(objectValue(contract.workflow_input_json).project_research);
+    const artifactId = optionalString(projectResearch.evidence_matrix_artifact_id);
     if (!artifactId || !authority.projectId) return null;
     // The matrix is rewritten in place by every later queue: the Run is given only the version its queue froze
     // (`synthesisCoordinator.queue`). A contract written before that version was frozen cannot say which it was given.
@@ -611,7 +637,7 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
       text: row.content,
       structuredPayload: {
         project_id: authority.projectId,
-        operation_id: stringValue(projectResearch.operation_id),
+        operation_id: optionalString(projectResearch.operation_id),
       },
       revalidation: {
         status: "live",
@@ -691,45 +717,6 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     }
     return items;
   }
-}
-
-export async function loadAuthorizedCurrentContextMessage(
-  db: Queryable,
-  input: { messageId: string; spaceId: string; sessionId: string; userId: string; runId: string },
-): Promise<{ reference?: string | null; content: string; role: string; created_at: unknown; linked_run_id: string | null } | undefined> {
-  // A direct chat message is linked to the Run it started and to every
-  // retry of that turn (`retry_run_ids`, appended by the retry route).
-  const row = (await db.query<{ shared_from: string | null; content: string; role: string; created_at: unknown; linked_run_id: string | null }>(
-    `SELECT message.metadata_json->>'shared_from' AS shared_from, message.content, message.role, message.created_at,
-            CASE WHEN COALESCE(message.metadata_json->'retry_run_ids', '[]'::jsonb) ? $5::text
-                 THEN $5::text ELSE message.run_id END AS linked_run_id
-       FROM messages message
-       JOIN sessions session ON session.id=message.session_id AND session.space_id=message.space_id
-       LEFT JOIN room_user_members room_member
-         ON room_member.room_id=session.room_id AND room_member.space_id=session.space_id
-        AND room_member.user_id=$4 AND room_member.status='active'
-        AND ${roomConversationAudienceSql("session.space_id", "session.id", "$4")}
-      WHERE message.id=$1 AND message.space_id=$2
-        AND message.session_id=$3
-        AND (
-          (message.role='user' AND message.user_id=$4
-            AND session.room_id IS NULL AND session.user_id=$4
-            AND (message.run_id=$5 OR COALESCE(message.metadata_json->'retry_run_ids', '[]'::jsonb) ? $5::text))
-          OR (message.role='user' AND message.user_id=$4
-            AND session.room_id IS NOT NULL AND room_member.user_id IS NOT NULL)
-          OR (message.role='system'
-            AND session.room_id IS NOT NULL AND room_member.user_id IS NOT NULL
-            AND message.metadata_json->>'room_display'='internal'
-            AND message.metadata_json->>'continuation'='true'
-            AND message.metadata_json->>'continuation_requested_by_user_id'=$4)
-        )
-      FOR SHARE OF message`,
-    [input.messageId, input.spaceId, input.sessionId, input.userId, input.runId],
-  )).rows[0];
-  if (!row) return undefined;
-  const { shared_from, ...message } = row;
-  return shared_from === "private_assistant_excerpt"
-    ? { ...message, ...readTransferMessage(message.content) } : message;
 }
 
 export { projectBriefConversationProjection } from "../projects/briefConversationProjection.js";
@@ -858,7 +845,7 @@ class PgCheckpointContinuityProvider implements RuntimeContextChannelProvider {
     }
     // A session summary turn resumes the session that already holds the
     // conversation; a window read now would end in the person's pending turn.
-    if (record(record(run.model_override_json).chat_turn).kind === "handoff") {
+    if (objectValue(objectValue(run.model_override_json).chat_turn).kind === "handoff") {
       if (diagnostics) diagnostics.continuity = { status: "skipped", reason: "handoff_turn" };
       return [];
     }
@@ -1005,7 +992,7 @@ export class PgRetrievalIntentProvider implements RuntimeContextRetrievalIntentP
     diagnostics?: RuntimeContextAcquisitionDiagnosticSink,
   ) {
     const setup = await loadSetup(this.db, request);
-    const preferences = record(setup.retrieval_preferences_json);
+    const preferences = objectValue(setup.retrieval_preferences_json);
     const scope = authority.controlSnapshot.readable_scope;
     if (!workContextRetrievalSwitchedOn(setup.scope_kind, preferences)) {
       if (diagnostics) diagnostics.retrievalSkipReason = "retrieval_switch_off";
@@ -1281,27 +1268,23 @@ function syntheticRunRequestMessage(
   };
 }
 
-export function isRoomConversation(value: unknown): boolean {
-  return record(value).execution_mode === "room_conversation.v1";
-}
-
 /**
  * Whether the Room layer already put this turn's increment — and so its
  * briefing references — into the recipient instruction: only for a resumed
  * host session (`agentGroups/service.ts`; a fresh one is sent no transcript).
  */
 export function briefingReferencesInRecipientInstruction(modelOverride: unknown): boolean {
-  return record(record(modelOverride).host_thread).fresh === false;
+  return objectValue(objectValue(modelOverride).host_thread).fresh === false;
 }
 
 export function roomRoutingInstruction(value: unknown): string | null {
-  const routing = record(record(value).room_turn_routing);
+  const routing = objectValue(objectValue(value).room_turn_routing);
   if (routing.schema_version !== "room_turn_routing.v1") return null;
   const segments = Array.isArray(routing.recipient_segments)
-    ? routing.recipient_segments.map(record)
+    ? routing.recipient_segments.map(objectValue)
     : [];
   const currentIndex = nonnegativeInteger(routing.current_segment_index);
-  const currentRecipient = stringValue(routing.current_recipient_agent_id);
+  const currentRecipient = optionalString(routing.current_recipient_agent_id);
   if (currentIndex === null || !currentRecipient || segments.length === 0) return null;
   // One segment is the whole message, already delivered as the current input
   // and named as the assigned task; there is nothing to route.
@@ -1314,12 +1297,12 @@ export function roomRoutingInstruction(value: unknown): string | null {
       ? segment.recipient_agent_ids.filter((id): id is string => typeof id === "string")
       : [];
     const current = index === currentIndex && recipients.includes(currentRecipient);
-    return `${index + 1}. ${(labels.length ? labels : recipients).join(", ")}${current ? " (this run)" : ""}\n   Task: ${current ? "see [Assigned task for this Room turn]" : stringValue(segment.task) ?? ""}`;
+    return `${index + 1}. ${(labels.length ? labels : recipients).join(", ")}${current ? " (this run)" : ""}\n   Task: ${current ? "see [Assigned task for this Room turn]" : optionalString(segment.task) ?? ""}`;
   });
   return [
     "Room turn routing context:",
     "The user's canonical Room message was split into multiple auditable recipient runs.",
-    `Routing mode: ${stringValue(routing.routing_mode) ?? "direct"}`,
+    `Routing mode: ${optionalString(routing.routing_mode) ?? "direct"}`,
     `Recipient segments:\n${lines.join("\n")}`,
   ].join("\n\n");
 }
@@ -1383,9 +1366,9 @@ function contextEgressEligible(
 }
 
 function supervisorRetryContext(errorJson: unknown): string | null {
-  const error = record(errorJson);
+  const error = objectValue(errorJson);
   if (error.error_code !== "supervisor_retry_scheduled") return null;
-  const reasonCode = stringValue(error.reason_code);
+  const reasonCode = optionalString(error.reason_code);
   const attemptNumber = typeof error.attempt_number === "number"
     && Number.isInteger(error.attempt_number) && error.attempt_number > 0
     ? error.attempt_number
@@ -1411,7 +1394,7 @@ export function groupedAgentIdentityContext(run: {
   agent_name: string | null;
 }): string | null {
   if (!run.run_group_id) return null;
-  const label = stringValue(run.agent_name) ?? "the current room agent";
+  const label = optionalString(run.agent_name) ?? "the current room agent";
   return [
     "Agent room execution context:",
     `- You are ${label} for this run.`,
@@ -1478,7 +1461,7 @@ function effectiveRetrievalMaximum(setupValue: unknown, controlValue: number | n
 export async function revalidateExecutionDestination(
   db: Pool,
   control: Pick<RuntimeContextAuthoritySnapshot["controlSnapshot"], "space_id" | "egress">,
-  run: { runtime_key?: string | null; model_override_json?: unknown; runtime_profile_snapshot_json?: unknown },
+  run: { runtime_key?: string | null; model_override_json?: unknown; runtime_profile_snapshot_json?: unknown; contract_snapshot_json?: unknown },
 ): Promise<RetrievalEgressDestination> {
   const runtimeKey = run.runtime_key ?? null;
   if (control.egress.destination_type !== "model_provider") {
@@ -1545,14 +1528,6 @@ function refKey(ref: { type: string; id: string }): string {
 
 function sensitivityRank(value: string): number {
   return ["normal", "sensitive", "restricted", "highly_restricted"].indexOf(value);
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 function nonnegativeInteger(value: unknown): number | null {

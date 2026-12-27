@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import {linkProposalOperation} from './support/linkedProposalOperation.js';
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -71,7 +72,7 @@ describe("memoryMaintenanceRevisionDb", () => {
       requires_operator_edit: true,
       provenance_entries: [{ source_type: "proposal", source_id: packetId }],
     });
-    const apply = new PgProposalApplyService(config());
+    const apply = new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
 
     await expect(apply.accept(proposalId, { spaceId: SPACE, userId: ADMIN }))
       .rejects.toMatchObject({ statusCode: 409, detail: expect.objectContaining({ code: "memory_operator_edit_required" }) });
@@ -97,7 +98,7 @@ describe("memoryMaintenanceRevisionDb", () => {
       provenance_entries: [{ source_type: "user_confirmation", source_id: OWNER, source_trust: "user_confirmed" }],
     });
 
-    await new PgProposalApplyService(config()).accept(proposalId, { spaceId: SPACE, userId: ADMIN });
+    await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(proposalId, { spaceId: SPACE, userId: ADMIN });
 
     const versions = await db.pool.query<{ id: string; status: string }>(
       `SELECT id, status FROM memory_entries WHERE space_id = $1`,
@@ -169,7 +170,7 @@ describe("linked Memory frozen revision",()=>{
     expect((await db.pool.query("SELECT grantee_user_id,access_level FROM content_access_grants WHERE resource_type='proposal' AND resource_id=$1",[next.id])).rows).toEqual([{grantee_user_id:ADMIN,access_level:'full'}]);
     expect((await db.pool.query('SELECT state,frozen_json,result_json,proposal_id FROM operation_idempotency WHERE id=$1',[request])).rows[0]).toMatchObject({state:'superseded',frozen_json:{payload:before},proposal_id:id,result_json:{proposal_id:id}});
     expect((await db.pool.query('SELECT id FROM proposal_approvals WHERE proposal_id=$1',[next.id])).rows).toEqual([]);
-    await new PgProposalApplyService(config()).accept(next.id,{spaceId:SPACE,userId:ADMIN});
+    await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(next.id,{spaceId:SPACE,userId:ADMIN});
     expect(await activeVersions(memory)).toEqual([{content:'New draft',source_trust:'user_confirmed'}]);
    }
    expect((await db.pool.query('SELECT status,payload_json FROM proposals WHERE id=$1',[id])).rows[0]).toEqual({status:fail?'pending':'superseded',payload_json:before});

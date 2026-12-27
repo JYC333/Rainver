@@ -1,5 +1,6 @@
 import type { Queryable } from "../routeUtils/common.js";
 import { projectReadAccessSql, roomConversationReadAccessSql, roomRunReadAccessSql } from "./contentAccessSql.js";
+import { isRecord } from "../routeUtils/values.js";
 
 /**
  * What one person read in one Space through its Projects and Rooms when its
@@ -172,9 +173,6 @@ export function mergeReaderAuthority(a: ReaderAuthority | null, b: ReaderAuthori
   if (!projects || !rooms) return null;
   return { space: a.space, projects, rooms, runs: [...new Set([...a.runs, ...b.runs])].sort() };
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === "object" && !Array.isArray(value);
 
 const generations = (rows: Array<{ id: string; generation: string }>) =>
   Object.fromEntries(rows.map(row => [row.id, row.generation]));

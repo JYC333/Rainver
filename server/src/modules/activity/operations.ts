@@ -1,5 +1,5 @@
 import type {OperationInput,RegisteredSystemActionDefinition} from '@rainver/protocol';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {projectReadersMissingActivity} from './activityMemoryProposal.js';
 import {HttpError} from '../routeUtils/common.js';
 import {lockSourceRetrievalRelease} from '../sources/retrievalReleaseLocks.js';
@@ -27,7 +27,7 @@ export function activityStatusRegistrations(defs:ReadonlyMap<string,RegisteredSy
   async authorizeResult(db,raw,a){
    if(id==='activity.consolidate'){
     for(const proposal of raw as {id:string;space_id:string}[]){
-     if(proposal.space_id!==a.space_id||await contentDecisionFromDb(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'proposal',proposal.id,{includeOversight:false})!=='full')throw hidden();
+     if(proposal.space_id!==a.space_id||await contentRowDecision(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'proposal',proposal.id,{includeOversight:false})!=='full')throw hidden();
     }
     return;
    }

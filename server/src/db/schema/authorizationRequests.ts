@@ -10,11 +10,8 @@ import {
   type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { agents } from "./agents.js";
-import { actionApprovalGrants } from "./actionApprovalGrants.js";
+import { actionApprovalGrants, agents, projects, runs } from "./coreSchemaTables.js";
 import { policyDecisionRecords } from "./policy.js";
-import { projects } from "./projects.js";
-import { runs } from "./runs.js";
 import { spaces } from "./spaces.js";
 import { users } from "./auth.js";
 import { pluginDataGrants } from "./pluginDataGrants.js";
@@ -89,7 +86,7 @@ export const authorizationRequests = pgTable("authorization_requests", {
   check("ck_authorization_requests_consent_binding", sql`(${table.consentOwnerUserId} IS NULL AND ${table.consentProjectId} IS NULL AND ${table.consentConnectionId} IS NULL AND ${table.consentConnectionGeneration} IS NULL AND ${table.consentPurpose} IS NULL)
     OR (${table.requestKind} = 'plugin_data' AND ${table.consentOwnerUserId} IS NOT NULL AND ${table.consentOwnerUserId} = ${table.instructedByUserId}
       AND ${table.consentProjectId} IS NOT NULL AND ${table.consentConnectionId} IS NOT NULL AND ${table.consentConnectionGeneration} IS NOT NULL
-      AND ${table.consentConnectionGeneration} >= 1 AND ${table.consentPurpose} IS NOT NULL AND ${table.consentPurpose} = 'on_demand_read')`),
+      AND ${table.consentConnectionGeneration} >= 1 AND ${table.consentPurpose} IS NOT NULL AND ${table.consentPurpose} IN ('on_demand_read', 'project_results'))`),
   check("ck_authorization_requests_kind", sql`${table.requestKind} IN ('action_grant', 'plugin_data')`),
   check("ck_authorization_requests_decision", sql`(${table.status} = 'pending' AND ${table.decidedByUserId} IS NULL AND ${table.decidedAt} IS NULL AND ${table.resultingActionGrantId} IS NULL AND ${table.resultingPluginDataGrantId} IS NULL) OR (${table.status} = 'rejected' AND ${table.decidedByUserId} IS NOT NULL AND ${table.decidedAt} IS NOT NULL AND ${table.resultingActionGrantId} IS NULL AND ${table.resultingPluginDataGrantId} IS NULL) OR (${table.status} = 'expired' AND ${table.decidedByUserId} IS NULL AND ${table.decidedAt} IS NOT NULL AND ${table.resultingActionGrantId} IS NULL AND ${table.resultingPluginDataGrantId} IS NULL) OR (${table.status} = 'approved' AND ${table.decidedByUserId} IS NOT NULL AND ${table.decidedAt} IS NOT NULL AND ((${table.requestKind} = 'action_grant' AND ${table.resultingActionGrantId} IS NOT NULL AND ${table.resultingPluginDataGrantId} IS NULL) OR (${table.requestKind} = 'plugin_data' AND ${table.resultingActionGrantId} IS NULL AND ${table.resultingPluginDataGrantId} IS NOT NULL)))`),
 ]);

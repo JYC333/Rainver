@@ -1,15 +1,19 @@
 import { useLocation, useSearchParams } from 'react-router-dom'
 import { NavLinkOrInert } from '../../core/spaceNav'
-import { PanelLeftClose } from 'lucide-react'
+import { Library, PanelLeftClose } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import { spaceHref, stripSpacePrefix, type RouteSceneItem, type Scene } from '../../core/navigation'
+import { stripSpacePrefix, type RouteSceneItem, type Scene } from '../../core/navigation'
+import { informationSceneHref, railHref, type NavigationScope } from '../../core/navigationScope'
+import { spaceHref } from '../../core/spacePath'
 import { useAppTranslation } from '../../i18n'
 
-/** Build the in-space destination for a filter-scene item (value '' clears the filter). */
-function filterItemTo(spaceId: string | null, base: string, filterKey: string, value: string): string | null {
-  const logical = value ? `${base}?${filterKey}=${encodeURIComponent(value)}` : base
-  return spaceHref(spaceId, logical)
+/** A scene's own link in the current scope: over all Spaces its lists stay over all of them. */
+function sceneHref(scope: NavigationScope, to: string): string | null {
+  const [path, query] = to.split('?')
+  const href = railHref({ id: '', label: '', icon: Library, to: path, scope: isUserPath(path) ? 'home' : 'space' }, scope)
+  return href && query ? `${href}${href.includes('?') ? '&' : '?'}${query}` : href
 }
+const isUserPath = (path: string) => spaceHref('x', path) === path
 
 interface ActiveItem {
   /** `null` while no Space is known: shown inert (`NavLinkOrInert`). */
@@ -36,18 +40,21 @@ function sceneItems(
   scene: Scene,
   pathname: string,
   searchValue: string | null,
-  spaceId: string | null,
+  scope: NavigationScope,
   searchParams: URLSearchParams,
+  informationHref: string | null,
 ): ActiveItem[] {
   const logical = stripSpacePrefix(pathname)
   if (scene.kind === 'filter') {
     const current = searchValue ?? scene.defaultValue
     return scene.items.map(it => ({
-      to: filterItemTo(spaceId, scene.base, scene.filterKey, it.value),
+      to: sceneHref(scope, it.value ? `${scene.base}?${scene.filterKey}=${encodeURIComponent(it.value)}` : scene.base),
       label: it.label,
       depth: 0,
       active: logical.startsWith(scene.base) && it.value === current,
-    }))
+    })).concat((scene.links ?? []).map(it => ({
+      to: sceneHref(scope, it.to), label: it.label, depth: 0, active: false,
+    })))
   }
   // Route items may select a server view in the query (e.g. pending/read/all).
   const routeItems = flattenRouteItems(scene.items)
@@ -63,7 +70,7 @@ function sceneItems(
     return { item, isMatch }
   })
   return matched.map(({ item, isMatch }) => ({
-    to: spaceHref(spaceId, item.to), label: item.label, depth: item.depth,
+    to: item.to === '/information' ? informationHref : sceneHref(scope, item.to), label: item.label, depth: item.depth,
     active: isMatch && item.to.length === bestLen,
   }))
 }
@@ -72,17 +79,17 @@ function sceneItems(
 export function SceneSidebar({
   scene,
   onCollapse,
-  spaceId,
+  scope,
 }: {
   scene: Scene
   onCollapse: () => void
-  spaceId: string | null
+  scope: NavigationScope
 }) {
   const { pathname } = useLocation()
   const { t } = useAppTranslation()
   const [searchParams] = useSearchParams()
   const searchValue = scene.kind === 'filter' ? searchParams.get(scene.filterKey) : null
-  const items = sceneItems(scene, pathname, searchValue, spaceId, searchParams)
+  const items = sceneItems(scene, pathname, searchValue, scope, searchParams, informationSceneHref(pathname, searchParams, scope.space?.id ?? null))
   const title = t(`nav.${scene.id}`, { defaultValue: t(`modules.${scene.id}`, { defaultValue: scene.title }) })
   const Icon = scene.icon
 
@@ -127,16 +134,16 @@ export function SceneSidebar({
 /** Mobile second-level navigation — a horizontal scrollable tab strip (no dual sidebars). */
 export function SceneTabs({
   scene,
-  spaceId,
+  scope,
 }: {
   scene: Scene
-  spaceId: string | null
+  scope: NavigationScope
 }) {
   const { pathname } = useLocation()
   const { t } = useAppTranslation()
   const [searchParams] = useSearchParams()
   const searchValue = scene.kind === 'filter' ? searchParams.get(scene.filterKey) : null
-  const items = sceneItems(scene, pathname, searchValue, spaceId, searchParams)
+  const items = sceneItems(scene, pathname, searchValue, scope, searchParams, informationSceneHref(pathname, searchParams, scope.space?.id ?? null))
 
   return (
     <div className="md:hidden flex gap-1.5 overflow-x-auto border-b border-border bg-card px-3 py-2">

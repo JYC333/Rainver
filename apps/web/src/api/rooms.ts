@@ -34,7 +34,7 @@ import type {
 import { commandReceipt, operationAt, queryOperation } from './operations'
 import type { RequestOptions } from './transport'
 import { ApiRequestError, get, pageQuery } from './transport'
-import { ROOM_LIVE_INPUT_CHOICE_REQUIRED, ROOM_LIVE_INPUT_TARGET_UNAVAILABLE, type ConversationInputPart, type OperationOutput, type RunLiveInputResult } from '@rainver/protocol'
+import { ROOM_LIVE_INPUT_CHOICE_REQUIRED, ROOM_LIVE_INPUT_TARGET_UNAVAILABLE, type ConversationInputPart, type DelegatedRunLink, type OperationOutput, type RunLiveInputResult } from '@rainver/protocol'
 
 export function roomSendWasRefused(error: unknown): boolean {
   if (!(error instanceof ApiRequestError)) return false
@@ -112,8 +112,8 @@ export const roomsApi = {
     if (params.offset !== undefined) q.set('offset', String(params.offset))
     return get<RoomPendingApprovalListResponse>(`/rooms/pending-approvals?${q}`)
   },
-  create: async (body: CreateRoomRequest, idempotencyKey: string = crypto.randomUUID()): Promise<CreateRoomResponse> =>
-    roomDetailAfter(await commandReceipt('room.create', body, idempotencyKey)),
+  create: async (body: CreateRoomRequest, idempotencyKey: string = crypto.randomUUID(), options: RequestOptions = {}): Promise<CreateRoomResponse> =>
+    roomDetailAfter(await commandReceipt('room.create', body, idempotencyKey, options)),
   get: (roomId: string, options: RequestOptions = {}) => get<RoomDetail>(`/rooms/${roomId}`, options),
   /** Copy picked content into a conversation that already exists. */
   attachReferences: async (
@@ -163,6 +163,10 @@ export const roomsApi = {
     roomMutationAfter(await commandReceipt('room.agent.reset_context', { room_id: roomId, agent_id: agentId, ...(sessionId ? { session_id: sessionId } : {}) }, options.idempotencyKey ?? crypto.randomUUID(), options), options),
   summarizeAgentContext: async (roomId: string, agentId: string, key: string = crypto.randomUUID()): Promise<RoomAgentMutationResponse> =>
     roomMutationAfter(await commandReceipt('room.agent.summarize_context', { room_id: roomId, agent_id: agentId }, key)),
+  /** The Agent summarizes its session, and its next turn starts from that summary. */
+  compactAgentContext: async (roomId: string, agentId: string, sessionId: string, options: RequestOptions = {}) => {
+    await commandReceipt('room.agent.summarize_context', { room_id: roomId, agent_id: agentId, session_id: sessionId, compact: true }, options.idempotencyKey ?? crypto.randomUUID(), options)
+  },
   restartFromSummary: async (roomId: string, agentId: string, key: string = crypto.randomUUID()): Promise<RoomAgentMutationResponse> =>
     roomMutationAfter(await commandReceipt('room.agent.restart_from_summary', { room_id: roomId, agent_id: agentId }, key)),
   conversations: (roomId: string, params: { limit?: number; offset?: number; status?: 'archived' | 'deleted'; knownRevision?: string } = {}, options: RequestOptions = {}) => {
@@ -234,12 +238,13 @@ export const roomsApi = {
   messages: (
     roomId: string,
     sessionId: string,
-    params: { limit?: number; offset?: number; messageId?: string } = {}, options: RequestOptions = {},
+    params: { limit?: number; offset?: number; messageId?: string; knownRevision?: string } = {}, options: RequestOptions = {},
   ) => {
     const q = new URLSearchParams()
     if (params.limit !== undefined) q.set('limit', String(params.limit))
     if (params.offset !== undefined) q.set('offset', String(params.offset))
     if (params.messageId !== undefined) q.set('message_id', params.messageId)
+    if (params.knownRevision !== undefined) q.set('known_revision', params.knownRevision)
     return (
     get<{
       items: RoomMessage[]
@@ -247,10 +252,16 @@ export const roomsApi = {
       queued?: QueuedRoomMessage[]
       /** Visible active Room Runs across the conversation, on the first page. */
       active_run_ids?: string[]
+      /** The delegated Runs among those the page's messages name, as far as this viewer may read them. */
+      delegated_runs?: DelegatedRunLink[]
       conversation?: RoomConversation
       task_group_ids: string[]
       limit: number
       offset: number
+      /** What `knownRevision` answers, when it was given (empty for none held). */
+      revision?: string
+      /** The page is still the one of `knownRevision`; its content is not repeated. */
+      unchanged?: boolean
     }>(`/rooms/${roomId}/conversations/${sessionId}/messages?${q}`, options)
     )
   },

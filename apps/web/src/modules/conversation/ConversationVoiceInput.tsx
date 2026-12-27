@@ -14,11 +14,18 @@ const maxBytes = 10 * 1024 * 1024
 const maxDuration = 5 * 60_000
 const recordingTypes = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4']
 
-export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, onFinished }: {
+/** The form the voice input takes in its composer: held to talk, or recording over the whole of it. */
+export type VoiceInputForm = 'hold' | 'recording'
+
+export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, onFinished, onForm, onKeyboard }: {
   disabled: boolean
   sendDisabled: boolean
   onTranscript: (text: string, send: boolean) => void
   onFinished: () => void
+  /** Called with every change, and with none when it leaves. */
+  onForm: (form: VoiceInputForm | null) => void
+  /** The person goes back from holding to typing. */
+  onKeyboard: () => void
 }) {
   const { t } = useAppTranslation()
   const scope = useConversationScope()
@@ -40,7 +47,6 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
   transcript.current = onTranscript
   const trigger = useRef<HTMLButtonElement>(null)
   const keyboardMode = useRef<HTMLButtonElement>(null)
-  const restoreKeyboard = useRef(false)
   const recordingArea = useRef<HTMLDivElement>(null)
   const waveform = useRef<HTMLSpanElement>(null)
   const stop = useRef<((send?: boolean) => void) | null>(null)
@@ -309,12 +315,12 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
     if (holdMode) keyboardMode.current?.focus({ preventScroll: true })
   }, [holdMode])
 
+  const form = !available ? null : holdMode ? 'hold' : phase === 'recording' ? 'recording' : null
   useLayoutEffect(() => {
-    if (!holdMode && restoreKeyboard.current) {
-      restoreKeyboard.current = false
-      onFinished()
-    }
-  }, [holdMode, onFinished])
+    if (!form) return
+    onForm(form)
+    return () => onForm(null)
+  }, [form, onForm])
 
   if (!available) return null
   const shortcutText = shortcut ? shortcutLabel(shortcut, (side, key) =>
@@ -345,7 +351,7 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
   if (holdMode) return (
     <div data-voice-stop className="flex w-full items-center gap-1 p-1" data-voice-hold>
       <Button ref={keyboardMode} type="button" variant="ghost" size="icon" className="size-11" disabled={phase !== 'idle'}
-        aria-label={t('conversation_ui.voice.keyboard_mode')} onClick={() => { restoreKeyboard.current = true; setHoldMode(false) }}>
+        aria-label={t('conversation_ui.voice.keyboard_mode')} onClick={() => { onKeyboard(); setHoldMode(false) }}>
         <Keyboard className="size-4" aria-hidden="true" />
       </Button>
       <div className="relative flex min-w-0 flex-1 flex-col">

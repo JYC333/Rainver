@@ -1,10 +1,10 @@
 import {personalReceiptSpace} from '../access/personalSpace.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {resolveContentCreationContext} from '../access/creationContext.js';
 import {holdProjects,lockActiveProjectForMutation,lockProjectAudience} from '../projects/access.js';
 import {lockSourceRetrievalRelease,sourceRetrievalReleaseProjects} from '../sources/retrievalReleaseLocks.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 type Ref=Parameters<typeof lockSourceRetrievalRelease>[3][number];
 export interface FilingTarget {userId:string;activityId:string;targetProjectId:string}
 async function discover(db:Queryable,i:FilingTarget){
@@ -33,7 +33,7 @@ export async function admitFiling(db:Queryable,i:FilingTarget):Promise<string>{
   if(canonical(await discover(db,i))!==canonical(before))throw new HttpError(409,'Filing scope changed');
   for(const s of before.scopes)await lockSourceRetrievalRelease(db,s.space,i.userId,s.refs,s.projects,undefined,[],[],s.exclusive,s.written);
   if(canonical(await discover(db,i))!==canonical(before))throw new HttpError(409,'Filing scope changed');
-  if(await contentDecisionFromDb(db,{spaceId:before.personal,userId:i.userId},'activity',i.activityId,{includeOversight:false})!=='full')throw new HttpError(404,'Capture not found');
+  if(await contentRowDecision(db,{spaceId:before.personal,userId:i.userId},'activity',i.activityId,{includeOversight:false})!=='full')throw new HttpError(404,'Capture not found');
   await resolveContentCreationContext(db,{userId:i.userId,requestSpaceId:before.target.space_id,projectId:i.targetProjectId});
   return before.personal;
  }catch(error){if(error instanceof HttpError&&error.statusCode===403)throw new HttpError(404,'Filing target not found');throw error;}finally{close();}

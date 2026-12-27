@@ -1,4 +1,4 @@
-import type {Queryable} from "../routeUtils/common.js";
+import { bestEffortStep, type Queryable } from "../routeUtils/common.js";
 /**
  * Policy enforcement service. The orchestration lives here; decision logic
  * lives in `gateway.ts` / `decisionCore.ts`.
@@ -106,7 +106,14 @@ export async function enforce(
     const failureMode = resolveFailureMode(defn, decision, req);
     let policyDecisionRecordId: string | null = null;
     try {
-      policyDecisionRecordId = await persistAudit(config, envelope);
+      if (failureMode === "best_effort" && config.auditTransaction) {
+        // A failed audit INSERT must not abort the surrounding business transaction.
+        await bestEffortStep(config.auditTransaction, "policy_allow_audit", async () => {
+          policyDecisionRecordId = await persistAudit(config, envelope);
+        }, () => { policyDecisionRecordId = null; });
+      } else {
+        policyDecisionRecordId = await persistAudit(config, envelope);
+      }
     } catch {
       if (failureMode === "fail_closed") {
         return {

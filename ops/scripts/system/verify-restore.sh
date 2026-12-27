@@ -2,11 +2,13 @@
 # Verify a restored PostgreSQL-backed instance and artifact files.
 #
 # Usage:
-#   ops/scripts/system/verify-restore.sh [--mode dev|test|prod] [--bundled-postgres]
+#   ops/scripts/system/verify-restore.sh [--mode dev|test|prod] [--bundled-postgres] [--content]
 #
-# Checks the restored database/schema and the presence of Artifact files.
-# Exit 2 indicates Artifact paths the verifier could not check. File contents
-# and HTTP liveness require separate checks.
+# Checks the restored database/schema, the presence of Artifact files, and the
+# presence and size of every stored file that the database calls available.
+# --content also reads those stored files and compares their hashes.
+# Exit 2 indicates Artifact paths the verifier could not check. The contents of
+# Artifact files without a recorded hash and HTTP liveness require separate checks.
 # --bundled-postgres verifies the database written by the offline restore tool.
 
 set -euo pipefail
@@ -19,10 +21,12 @@ source "$SCRIPT_DIR/../lib/local-compose.sh"
 
 MODE="${RAINVER_MODE:-dev}"
 BUNDLED_POSTGRES=false
+CONTENT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bundled-postgres) BUNDLED_POSTGRES=true; shift ;;
+    --content) CONTENT=1; shift ;;
     --mode) MODE="$2"; shift 2 ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,2\}//'; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; exit 1 ;;
@@ -82,7 +86,7 @@ psql_query() {
     esac
     return "$status"
   else
-    "${COMPOSE[@]}" exec -T postgres psql -X -v ON_ERROR_STOP=1 -U "$PGUSER" -d "$PGDB" -Atc "$sql"
+    "${COMPOSE[@]}" exec -T postgres psql -X -v ON_ERROR_STOP=1 -U "$PGUSER" -d "$PGDB" -Atc "$sql" </dev/null
   fi
 }
 
@@ -136,8 +140,25 @@ for table in spaces users runs proposals artifacts activity_records; do
   echo "[verify] table $table: $count rows"
 done
 
-if ! artifact_paths="$(psql_query "SELECT to_json(storage_path) FROM artifacts WHERE storage_path IS NOT NULL AND btrim(storage_path) <> '' ORDER BY id;")"; then
+# A backup from before shared files has no locations to check.
+if ! locations_exist="$(psql_query "SELECT to_regclass('public.file_blob_locations') IS NOT NULL;")"; then
+  fatal "failed to query file_blob_locations"
+fi
+# A path that is a stored file's as well is checked as that file, whose size and hash are known.
+not_stored=""
+if [[ "$locations_exist" == "t" ]]; then
+  not_stored="AND NOT EXISTS (SELECT 1 FROM file_blob_locations l WHERE l.state = 'available' AND l.bucket = 'artifacts' AND l.space_id = artifacts.space_id AND l.object_key = artifacts.storage_path) "
+fi
+if ! artifact_paths="$(psql_query "SELECT json_build_array('artifacts', storage_path) FROM artifacts WHERE storage_path IS NOT NULL AND btrim(storage_path) <> '' ${not_stored}ORDER BY id;")"; then
   fatal "failed to query artifact storage paths"
+fi
+if [[ "$locations_exist" == "t" ]]; then
+  if ! location_paths="$(psql_query "SELECT json_build_array(l.bucket, l.object_key, b.byte_size, b.sha256) FROM file_blob_locations l JOIN file_blobs b ON b.id = l.blob_id WHERE l.state = 'available' ORDER BY l.id;")"; then
+    fatal "failed to query shared file locations"
+  fi
+  if [[ -n "$location_paths" ]]; then
+    artifact_paths="${artifact_paths:+$artifact_paths$'\n'}$location_paths"
+  fi
 fi
 
 artifact_status=0
@@ -154,7 +175,8 @@ if [[ -n "$artifact_paths" ]]; then
   else
     echo "[verify] Artifact paths unavailable: the Docker endpoint is not a local Unix socket." >&2
   fi
-  python3 - "$MODE_ROOT" 3<<<"$compose_config" 4<<<"$artifact_paths" <<'PY' || artifact_status=$?
+  python3 - "$MODE_ROOT" "$CONTENT" 3<<<"$compose_config" 4<<<"$artifact_paths" <<'PY' || artifact_status=$?
+import hashlib
 import json
 import os
 import posixpath
@@ -177,25 +199,45 @@ def server_storage(config):
     mounts = [(container_path(m["target"], "/"), m) for m in server.get("volumes", [])]
     for tmpfs in server.get("tmpfs", []):
         mounts.append((container_path(tmpfs.split(":", 1)[0], "/"), {"type": "tmpfs"}))
-    return artifact_dir, sorted(mounts, key=lambda pair: len(pair[0].parts), reverse=True)
+    roots = {"artifacts": artifact_dir, "files": home / "storage/files"}
+    return roots, sorted(mounts, key=lambda pair: len(pair[0].parts), reverse=True)
 
 
 paths = [json.loads(row) for row in os.fdopen(4) if row.strip()]
 mode_root = Path(sys.argv[1]).resolve()
 archive_dirs = [mode_root / name for name in ("storage", "artifacts", "config", "workspaces")]
 try:
-    artifact_dir, mounts = server_storage(os.fdopen(3))
+    roots, mounts = server_storage(os.fdopen(3))
 except (KeyError, TypeError, ValueError):
     print("[verify] Artifact paths unavailable: could not resolve the Compose server configuration.", file=sys.stderr)
-    artifact_dir, mounts = None, []
+    roots, mounts = {}, []
 
-present = missing = invalid = unchecked = external = 0
-for relative in paths:
+compare_content = sys.argv[2] == "1"
+present = missing = invalid = unchecked = external = compared = different = 0
+
+
+def differs(path, found, size, sha256):
+    """What the database recorded of a stored file that is not so on the disk."""
+    global compared
+    if size is not None and found.st_size != size:
+        return f"has {found.st_size} bytes instead of {size}"
+    if compare_content and sha256 is not None:
+        compared += 1
+        digest = hashlib.sha256()
+        with open(path, "rb") as content:
+            while chunk := content.read(1024 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest() != sha256:
+            return "has another content"
+    return None
+
+
+for bucket, relative, *recorded in paths:
     if relative.startswith("/") or ".." in relative.replace("\\", "/").split("/"):
-        print(f"ERROR: invalid Artifact storage_path: {relative!r}", file=sys.stderr)
+        print(f"ERROR: invalid path in {bucket} storage: {relative!r}", file=sys.stderr)
         invalid += 1
         continue
-    target = artifact_dir / relative if artifact_dir is not None else None
+    target = roots[bucket] / relative if bucket in roots else None
     bind = next(((mount, spec) for mount, spec in mounts if target is not None and target.is_relative_to(mount)), None)
     if bind is None or bind[1].get("type") != "bind" or not Path(bind[1].get("source") or "").is_absolute():
         unchecked += 1
@@ -209,28 +251,42 @@ for relative in paths:
             unchecked += 1
             continue
         external += not any(host_file.is_relative_to(directory) for directory in archive_dirs)
-        if stat.S_ISREG(host_file.stat().st_mode):
-            present += 1
+        found = host_file.stat()
+        if stat.S_ISREG(found.st_mode):
+            problem = differs(host_file, found, *recorded) if recorded else None
+            if problem is None:
+                present += 1
+            else:
+                different += 1
+                print(f"ERROR: damaged file in {bucket} storage: {relative!r} {problem}", file=sys.stderr)
             continue
     except FileNotFoundError:
         pass
     except (OSError, RuntimeError):
         unchecked += 1
         continue
-    print(f"ERROR: missing or non-regular Artifact file: {relative!r}", file=sys.stderr)
+    print(f"ERROR: missing or non-regular file in {bucket} storage: {relative!r}", file=sys.stderr)
     missing += 1
 
-print(f"[verify] artifact file refs: {len(paths)} total, {present} present, {invalid} invalid, {missing} missing, {unchecked} not checked")
+print(f"[verify] artifact and shared file refs: {len(paths)} total, {present} present, {invalid} invalid, {missing} missing, {unchecked} not checked")
+if different:
+    print(f"[verify] stored files that are damaged: {different}")
+if compare_content:
+    print(f"[verify] stored file contents compared with their recorded hash: {compared}")
 if external:
     print(f"[verify] artifact archive scope: {external} reference(s) outside standard offline archive directories")
 if unchecked:
     print("[verify] Some Artifact paths could not be checked on a local bind mount. Verify the corresponding storage separately.", file=sys.stderr)
-sys.exit(1 if invalid or missing else 2 if unchecked else 0)
+sys.exit(1 if invalid or missing or different else 2 if unchecked else 0)
 PY
 else
-  echo "[verify] artifact file refs: 0 total, 0 present, 0 invalid, 0 missing, 0 not checked"
+  echo "[verify] artifact and shared file refs: 0 total, 0 present, 0 invalid, 0 missing, 0 not checked"
 fi
-echo "[verify] artifact content: not verified (no general stored checksum)"
+if [[ "$CONTENT" == 1 ]]; then
+  echo "[verify] artifact content: not verified where no hash is recorded"
+else
+  echo "[verify] artifact content: not verified (--content compares stored files with their recorded hash)"
+fi
 
 if (( artifact_status == 1 )); then
   record_failure "artifact file reference checks failed"
@@ -244,4 +300,4 @@ if (( artifact_status != 0 )); then
   exit 2
 fi
 
-echo "[verify] ok (database checks and Artifact file presence)"
+echo "[verify] ok (database checks and Artifact and shared file presence)"

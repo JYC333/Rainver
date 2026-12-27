@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react'
 import { DatabaseBackup, Loader2, RefreshCw, Save } from 'lucide-react'
 import { toast } from 'sonner'
 import { instanceOperationsApi } from '../../api/client'
+import { quotaBytes, quotaText } from '../../api/fileStorage'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card, CardTitle } from '../../components/ui/card'
 import { Input } from '../../components/ui/input'
 import { Label } from '../../components/ui/label'
+import { useAppTranslation } from '../../i18n'
 import { errMsg } from '../../lib/utils'
 import type { InstanceOperationsSettings, InstanceOperationsSettingsUpdate } from '../../types/api'
 
@@ -23,6 +25,7 @@ function draftFrom(settings: InstanceOperationsSettings): Draft {
     managed_host_egress_mode: settings.managed_host_egress_mode,
     managed_host_proxy_url: settings.managed_host_proxy_url,
     managed_host_no_proxy: settings.managed_host_no_proxy,
+    file_storage_default_quota_bytes: settings.file_storage_default_quota_bytes,
   }
 }
 
@@ -48,8 +51,11 @@ function Toggle({ label, checked, disabled, onChange }: {
 }
 
 export function OperationsSettingsPanel() {
+  const { t } = useAppTranslation()
   const [settings, setSettings] = useState<InstanceOperationsSettings | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null)
+  /** As typed; the draft holds the last number it was. */
+  const [quota, setQuota] = useState('')
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
 
@@ -59,6 +65,7 @@ export function OperationsSettingsPanel() {
       const next = await instanceOperationsApi.get()
       setSettings(next)
       setDraft(draftFrom(next))
+      setQuota(quotaText(next.file_storage_default_quota_bytes))
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
@@ -75,6 +82,7 @@ export function OperationsSettingsPanel() {
       const next = await instanceOperationsApi.update(draft)
       setSettings(next)
       setDraft(draftFrom(next))
+      setQuota(quotaText(next.file_storage_default_quota_bytes))
       toast.success('Operations settings saved')
     } catch (error) {
       toast.error(errMsg(error))
@@ -84,6 +92,8 @@ export function OperationsSettingsPanel() {
   }
 
   const busy = loading || saving
+  /** An untouched field shows the current default, which may be one that nobody could type. */
+  const quotaInvalid = quotaBytes(quota, settings?.file_storage_default_quota_bytes) === null
   const dirty = Boolean(settings && draft && JSON.stringify(draft) !== JSON.stringify(draftFrom(settings)))
 
   return (
@@ -102,7 +112,7 @@ export function OperationsSettingsPanel() {
         <Button size="sm" variant="ghost" onClick={load} disabled={busy}>
           {loading ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />} Refresh
         </Button>
-        <Button size="sm" onClick={save} disabled={!dirty || busy || !draft}>
+        <Button size="sm" onClick={save} disabled={!dirty || busy || !draft || quotaInvalid}>
           {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />} Save
         </Button>
       </div>
@@ -125,6 +135,20 @@ export function OperationsSettingsPanel() {
             <div><h3 className="text-sm font-semibold">Access audit retention</h3><p className="text-xs text-muted-foreground">Controls automatic pruning of cross-owner content access records.</p></div>
             <Toggle label="Prune expired access logs" checked={draft.content_access_log_retention_enabled} disabled={busy} onChange={value => setDraft(current => current ? { ...current, content_access_log_retention_enabled: value } : current)} />
             <div className="max-w-xs"><Label htmlFor="access-log-retention">Retention (days)</Label><Input id="access-log-retention" type="number" min={1} max={3650} value={draft.content_access_log_retention_days} disabled={busy || !draft.content_access_log_retention_enabled} onChange={event => setDraft(current => current ? { ...current, content_access_log_retention_days: Number(event.target.value) } : current)} /></div>
+          </section>
+
+          <section className="space-y-3 border-t border-border pt-4">
+            <div><h3 className="text-sm font-semibold">{t('file_storage.admin.default_title')}</h3><p className="text-xs text-muted-foreground">{t('file_storage.admin.default_help')}</p></div>
+            <div className="max-w-xs">
+              <Label htmlFor="file-storage-quota">{t('file_storage.admin.default_label')}</Label>
+              <Input id="file-storage-quota" inputMode="decimal" value={quota} disabled={busy} aria-invalid={quotaInvalid} aria-describedby="file-storage-quota-error"
+                onChange={event => {
+                  const bytes = quotaBytes(event.target.value, settings?.file_storage_default_quota_bytes)
+                  setQuota(event.target.value)
+                  if (bytes !== null) setDraft(current => current ? { ...current, file_storage_default_quota_bytes: bytes } : current)
+                }} />
+              <p id="file-storage-quota-error" role="status" className="mt-1 text-xs text-destructive">{quotaInvalid ? t('file_storage.admin.invalid') : ''}</p>
+            </div>
           </section>
 
           <section className="space-y-3 border-t border-border pt-4">

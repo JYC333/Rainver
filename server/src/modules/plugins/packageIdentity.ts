@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { systemActionInputJsonSchema, PluginOperationManifestSchema, type RainverPlugin } from '@rainver/protocol';
-import { canonical } from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 /** Admission contract identity, not a code signature or a hostile-code sandbox. */
 export function operationPackageIdentity(plugin: RainverPlugin): string {
   const m = PluginOperationManifestSchema.parse(plugin.operationManifest);

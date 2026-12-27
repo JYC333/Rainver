@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ConversationPlanSource } from "@rainver/protocol";
+import { installationNote } from "../../hosts/capabilities.js";
 import type { ServerConfig } from "../../../config.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { linkableProvider, readCliPlanLinksIn } from "./links.js";
@@ -8,6 +9,7 @@ import { listApiPlanUsageSourcesIn } from "./service.js";
 /** Native copies whose own login has no quota reader, so a manual link is the only source. */
 const MANUAL_LINK_HINT_RUNTIMES = new Set(["acp_minimax_code"]);
 
+export type NativeCopy = { agent_id: string; host_id: string; runtime_key: string; installation: string };
 type Backend = { agent_id: string; provider_id: string | null; host_id: string | null; runtime_key: string | null; installation: string | null };
 
 /**
@@ -54,14 +56,16 @@ const opaque = (value: string) => `copy:${createHash("sha256").update(value).dig
  * else's, another vendor's, disabled, deleted or out of grant — yields
  * nothing: no plan is guessed in its place, and no link is written. Sources
  * are grouped by connection across Agents. Never contacts a vendor or Host.
+ * `natives`: the copies Agents are set to run on here, for those with no Run yet.
  */
-export async function conversationPlanSources(db: Queryable, config: ServerConfig, spaceId: string, sessionId: string, viewerUserId: string): Promise<ConversationPlanSource[]> {
-  const backends = await conversationBackends(db, spaceId, sessionId);
+export async function conversationPlanSources(db: Queryable, config: ServerConfig, spaceId: string, sessionId: string, viewerUserId: string, natives: readonly NativeCopy[] = []): Promise<ConversationPlanSource[]> {
+  const recorded = await conversationBackends(db, spaceId, sessionId);
+  const known = new Set(recorded.filter(row => row.provider_id || row.host_id).map(row => row.agent_id));
+  const backends: Backend[] = [...recorded, ...natives.filter(copy => !known.has(copy.agent_id)).map(copy => ({ ...copy, provider_id: null }))];
   if (!backends.length) return [];
   const providers = await listApiPlanUsageSourcesIn(db, spaceId, viewerUserId);
   const usable = new Map(providers.filter(linkableProvider).map(provider => [provider.provider_id, provider]));
-  const natives = backends.filter(row => !row.provider_id && row.host_id && row.runtime_key && row.installation);
-  const links = natives.length
+  const links = backends.some(row => !row.provider_id && row.host_id && row.runtime_key && row.installation)
     ? new Map((await readCliPlanLinksIn(db, config, spaceId, viewerUserId, providers)).map(copy => [copyKey(copy), copy]))
     : new Map();
   const sources = new Map<string, ConversationPlanSource>();
@@ -80,7 +84,8 @@ export async function conversationPlanSources(db: Queryable, config: ServerConfi
     if (!row.host_id || !row.runtime_key || !row.installation) continue;
     const copy = links.get(copyKey({ host_id: row.host_id, runtime_key: row.runtime_key, installation: row.installation }));
     if (!copy) continue; // not a copy the viewer manages, or no longer reported by its Host
-    const label = `${copy.runtime_name} · ${copy.host_name}${copy.installation === "own" ? "" : ` (${copy.installation})`}`;
+    const note = installationNote(copy.installation, copy.account_label);
+    const label = `${copy.runtime_name} · ${copy.host_name}${note ? ` (${note})` : ""}`;
     const provider = copy.state === "linked" && copy.provider_id ? usable.get(copy.provider_id) : undefined;
     if (provider) add(`provider:${provider.provider_id}`, { state: "available", provider_id: provider.provider_id, label: provider.name, revision: provider.revision }, row.agent_id, "cli_link");
     else if (copy.state === "unavailable") add(opaque(copyKey(copy)), { state: "unavailable", provider_id: null, label }, row.agent_id);

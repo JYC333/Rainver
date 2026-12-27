@@ -1,9 +1,10 @@
+import { markContextReset } from "../sessions/accountChoice.js";
 import {publicRoom} from './repository.js';
 import { lockProjectAudience } from "../projects/access.js";
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
 import { validateSessionConfig } from "../sessions/sessionConfig.js";
-import { roomAgentGrantIssuerSql } from "./agentUsageSql.js";
+import { roomAgentGrantIssuerSql } from "../access/roomExecutionAccess.js";
 import type { RoomAgentPresetRequest, RoomDetail } from "@rainver/protocol";
 import { RoomMutationError } from "./roomMutationError.js";
 import { randomUUID } from "node:crypto";
@@ -315,6 +316,7 @@ export class RoomRosterService {
         FROM sessions s WHERE b.space_id=$1 AND b.agent_id=$3 AND b.session_id=s.id AND s.space_id=$1 AND s.room_id=$2 AND b.participating`,[identity.spaceId,room.id,agentId]);
       const threadRepository = new PgHostThreadRepository(client);
       const closedThreads = await threadRepository.closeConversationAgentForRoom(identity.spaceId, room.id, agentId);
+      for (const thread of closedThreads) if (thread.session_id) await markContextReset(client, { spaceId: identity.spaceId, sessionId: thread.session_id, agentId });
       // Every closed thread with a host, not only the managed-workspace ones:
       // the Agent's runtime profile is on that machine either way, and leaving
       // it behind is what would carry this Room's CLI memory into the next.
@@ -390,6 +392,7 @@ export class RoomRosterService {
       const reset = await new PgHostThreadRepository(client).resetConversationAgent(current.id);
       if (!reset) throw new RoomMutationError(409, "Host Agent context changed before it could be reset");
       if (current.session_id) {
+        await markContextReset(client, { spaceId: identity.spaceId, sessionId: current.session_id, agentId });
         await new PgSessionRepository(client).addRoomSystemNotice(
           identity.spaceId,
           identity.userId,
@@ -1042,7 +1045,8 @@ export class RoomRosterService {
           const option=(await new PgConversationBackendRepository(db).listOptions(identity.spaceId,identity.userId,item.agent_id,room.project_id,"room-runtime")).find(option=>option.runtime_profile_id===item.runtime_profile_id);
           if(!option || option.usable===false) throw new RoomMutationError(409,"Room default runtime is unavailable to you");
           validateSessionConfig(item.session_config,option.session_config_options??[]);
-        } else if(item.session_config.length) throw new RoomMutationError(422,"Choose a runtime before saving model defaults");
+          if(item.clone_config) validateSessionConfig(item.clone_config,option.session_config_options??[]);
+        } else if(item.session_config.length||item.clone_config) throw new RoomMutationError(422,"Choose a runtime before saving model defaults");
       }
       await db.query(`UPDATE rooms SET conversation_defaults_json=$3::jsonb,roster_revision=roster_revision+1,updated_at=now() WHERE space_id=$1 AND id=$2`,[identity.spaceId,roomId,JSON.stringify([...(room.conversation_defaults_json??[]).filter(item=>!defaults.some(patch=>patch.agent_id===item.agent_id)),...defaults])]);
       });
@@ -1323,6 +1327,7 @@ export async function lockConversationAgentThread(
   identity: RoomIdentity,
   roomId: string,
   agentId: string,
+  sessionId?: string,
 ): Promise<{
   id: string;
   session_id: string;
@@ -1346,12 +1351,13 @@ export async function lockConversationAgentThread(
        JOIN hosts host ON host.id = thread.execution_host_id
        JOIN agents agent ON agent.id = thread.agent_id
       WHERE conversation.space_id = $3 AND conversation.room_id = $1 AND thread.agent_id = $2
-        AND thread.container_kind = 'conversation'
+        AND ($4::varchar IS NULL OR conversation.id = $4)
+        AND thread.container_kind = 'conversation' AND thread.delegation_id IS NULL
         AND thread.status IN ('active', 'session_reset')
       ORDER BY conversation.updated_at DESC, conversation.created_at DESC, conversation.id DESC
       LIMIT 1
       FOR UPDATE OF thread`,
-    [roomId, agentId, identity.spaceId],
+    [roomId, agentId, identity.spaceId, sessionId ?? null],
   );
   const current = thread.rows[0];
   if (!current) throw new HttpError(404, "Host-bound Conversation Agent thread not found");

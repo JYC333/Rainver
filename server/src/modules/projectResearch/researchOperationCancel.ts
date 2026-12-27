@@ -105,3 +105,8 @@ export class ResearchOperationCancelService {
     });
   }
 }
+
+
+export function stopResearchProjectOperation(db: Queryable, identity: SpaceUserIdentity, projectId: string, operationId: string) {
+  return new ResearchOperationCancelService(db).cancelOperation(identity, projectId, operationId);
+}

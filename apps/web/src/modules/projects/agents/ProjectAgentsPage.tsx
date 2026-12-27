@@ -1,6 +1,7 @@
+import { phoneCompact } from '../../../components/ui/phoneCompact'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
-import { Bot, Loader2, MessageSquare, MoreHorizontal, Plus, RefreshCw, Settings2, UserMinus, Users } from 'lucide-react'
+import { Loader2, MessageSquare, MoreHorizontal, Plus, RefreshCw, Settings2, UserMinus, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, projectsApi } from '../../../api/client'
 import { Badge } from '../../../components/ui/badge'
@@ -18,6 +19,7 @@ import { errMsg } from '../../../lib/utils'
 import type { ProjectAgent, ProjectRoomSummary } from '../../../types/api'
 import { displayRoomTitle } from '../../agent_groups/roomTitle'
 import { CREATED_AGENT_PARAM, newAgentHref } from '../agentCreationReturn'
+import { ProjectConversationsHeader } from '../ProjectConversationsHeader'
 import { AddProjectAgentDialog } from './AddProjectAgentDialog'
 import { JoinRoomDialog } from './JoinRoomDialog'
 import { ProjectAgentDefaultModelDialog } from './ProjectAgentDefaultModelDialog'
@@ -31,8 +33,11 @@ import { PAGE_SIZE, usePageGeneration } from './usePagedSearch'
  * reads Project context and no Room's history — and does not put it on any
  * Room roster. Joining a Room is a separate, explicit step per Room, and
  * leaving a Room keeps it here. The list is filtered by the viewer's own
- * access: a private Agent appears only to people it is shared with, and the
- * Rooms named on a card are only Rooms the viewer is in.
+ * access: an Agent appears in full only to people who can read it, and as a
+ * `room_only` entry to people a Room of this Project lets use it. That entry
+ * has no description; its button opens the Members page of the first Room
+ * listed, or the Rooms index when none is. The Rooms named on a card are only
+ * Rooms the viewer is in.
  */
 export default function ProjectAgentsPage() {
   const { t } = useAppTranslation()
@@ -119,7 +124,8 @@ export default function ProjectAgentsPage() {
   }, [load, query])
 
   // Returned here from "Create new Agent": take the id out of the URL once (a
-  // reload must not offer it again), then name it and offer the add.
+  // reload must not offer it again), then name it. Creation normally linked it
+  // already, so the add is offered to writers only while the loaded list lacks it.
   const [pendingCreatedId, setPendingCreatedId] = useState<string | null>(null)
   useEffect(() => {
     if (!createdAgentId) return
@@ -179,20 +185,11 @@ export default function ProjectAgentsPage() {
 
   return (
     <div className="space-y-4 p-4 md:p-6">
-      <header className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h1 className="flex items-center gap-2 text-xl font-semibold"><Bot className="size-5" />{t('collab_ui.agents.title')}</h1>
-          <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t('collab_ui.agents.subtitle')}</p>
-        </div>
-        {canWrite && (
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" onClick={() => setAdding(true)}><Plus className="size-4" />{t('collab_ui.agents.add_existing')}</Button>
-            <Button asChild size="sm" variant="outline">
-              <Link to={createHref}>{t('collab_ui.agents.create_new')}</Link>
-            </Button>
-          </div>
-        )}
-      </header>
+      <ProjectConversationsHeader current="agents" title={t('collab_ui.agents.title')} description={t('collab_ui.agents.subtitle')}
+        actions={canWrite && <>
+          <Button size="sm" className={phoneCompact} onClick={() => setAdding(true)}><Plus className="size-4" />{t('collab_ui.agents.add_existing')}</Button>
+          <Button asChild size="sm" variant="outline"><Link to={createHref}>{t('collab_ui.agents.create_new')}</Link></Button>
+        </>} />
 
       {created && !alreadyListed.has(created.id) && canWrite && (
         <Card className="flex flex-wrap items-center justify-between gap-3 border-primary/40 bg-primary/5 p-3">
@@ -232,7 +229,7 @@ export default function ProjectAgentsPage() {
             description={query.trim() ? undefined : t('collab_ui.agents.empty_text')}
             action={canWrite && !query.trim() ? (
               <div className="flex flex-wrap justify-center gap-2">
-                <Button size="sm" onClick={() => setAdding(true)}><Plus className="size-4" />{t('collab_ui.agents.add_existing')}</Button>
+                <Button size="sm" className={phoneCompact} onClick={() => setAdding(true)}><Plus className="size-4" />{t('collab_ui.agents.add_existing')}</Button>
                 <Button asChild size="sm" variant="outline"><Link to={createHref}>{t('collab_ui.agents.create_new')}</Link></Button>
               </div>
             ) : undefined}

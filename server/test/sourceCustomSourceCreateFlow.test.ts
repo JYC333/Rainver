@@ -8,6 +8,7 @@ import { seedLegacyCustomSourceVersion, seedCustomSourceWorld, upsertCustomSourc
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { loadConfig, type ServerConfig } from "../src/config.js";
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import {
   CustomSourceCreateFlowService,
   customSourceProposalPayload,
@@ -19,7 +20,7 @@ import { SourceRecipePipelineBridgeService } from "../src/modules/sources/source
 import { listSourceRuns } from "../src/modules/sources/sourceRunReadModel.js";
 import { HttpError } from "../src/modules/routeUtils/common.js";
 import { activateCustomSourceHandlerVersion } from "../src/modules/sources/customSources/customSourceCreateFlowService.js";
-import { createDefaultProposalApplierRegistry } from "../src/modules/proposals/applierRegistry.js";
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { insertProposalRow } from "../src/modules/proposals/reviewPackets.js";
 
@@ -48,12 +49,12 @@ beforeEach(async () => {
   );
   await seedCustomSourceWorld(db.pool, IDENTITY);
   artifactStorageRoot = await mkdtemp(join(tmpdir(), "custom-source-create-flow-artifacts-"));
-  config = {
+  config = runtimeConfig({
     ...loadConfig({}),
     databaseUrl: db.connectionUri,
     artifactStorageRoot,
     customSourceAllowedLanguages: ["typescript_node", "declarative_pipeline_v1"],
-  };
+  });
   service = new CustomSourceCreateFlowService(db.pool, config);
 });
 

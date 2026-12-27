@@ -6,11 +6,11 @@ import { seedSpaceOwnerProject, seedRun } from './support/domainSeeds.js';
 import { linkProposalOperation } from './support/linkedProposalOperation.js';
 import { insertProposalRow } from '../src/modules/proposals/reviewPackets.js';
 import { withCheckpointDecisionOwner } from '../src/modules/systemActions/operations/proposalTransitions.js';
-import { lockRequestKey } from '../src/modules/systemActions/operations/repository.js';
+import { lockRequestKey } from "../src/modules/systemActions/operations/requestIdentity.js";
 import { PgProposalApplyService } from '../src/modules/proposals/applyService.js';
 import { PgRunRepository } from '../src/modules/runs/repository.js';
 import { operationTransaction } from '../src/db/operationTransaction.js';
-import { loadConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import type { Queryable } from '../src/modules/routeUtils/common.js';
 const db = useTestDatabase(import.meta.filename);
 const space = randomUUID(),

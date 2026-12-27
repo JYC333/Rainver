@@ -1,7 +1,7 @@
 import { NoteCitationPicker } from './NoteCitationPicker'
 import { EditorSnapshotPendingContext } from './useFileSnapshotRequest'
-import { ConversationVoiceInput } from './ConversationVoiceInput'
-import { useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
+import { ConversationVoiceInput, type VoiceInputForm } from './ConversationVoiceInput'
+import { useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
 import { Loader2, Paperclip, Send } from 'lucide-react'
 import { ConversationDraftEditor, isLongPaste, withPastedText } from './ConversationDraftEditor'
 import { Button } from '../../components/ui/button'
@@ -77,6 +77,14 @@ export function ConversationComposer({ accountNotes, submitForm = false, editor,
     if (focused !== document.body && !composerRef.current?.contains(focused)) return
     editorRef.current?.querySelector<HTMLElement>('textarea:not(:disabled), [contenteditable="true"]')?.focus()
   }
+  // The editor is out of sight while voice is held to talk, so it takes the focus back only once it shows again.
+  const [voice, setVoice] = useState<VoiceInputForm | null>(null)
+  const typeAgain = useRef(false)
+  useLayoutEffect(() => {
+    if (voice === 'hold' || !typeAgain.current) return
+    typeAgain.current = false
+    restoreEditorFocus()
+  }, [voice])
   const inputDraft = useConversationInputDraft({
     parts: inputParts,
     extraAttachment: pastedText && onPastedTextChange ? <ConversationDraftEditor text={pastedText} onChange={onPastedTextChange} disabled={inputDisabled} /> : null,
@@ -94,7 +102,7 @@ export function ConversationComposer({ accountNotes, submitForm = false, editor,
   const canSend = !sendDisabled && draftCanSend
   const composer = (
     <ConversationInputSendGuardContext.Provider value={() => canSend}>
-      <div ref={composerRef} data-conversation-input
+      <div ref={composerRef} data-conversation-input data-voice={voice ?? undefined}
         className="relative rounded-lg border border-border bg-background focus-within:ring-1 focus-within:ring-ring"
         onPasteCapture={event => {
           if (!onPastedTextChange || inputDisabled || event.currentTarget !== event.target && !event.currentTarget.contains(event.target as Node)
@@ -119,7 +127,7 @@ export function ConversationComposer({ accountNotes, submitForm = false, editor,
           </div>
         </div>
         <div data-conversation-controls className="flex min-h-10 items-end justify-between gap-2 px-2 pb-2">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+          <div data-voice-group className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
             {inputAttachmentsEnabled&&inputDraft.controls}
             {inputAttachmentsEnabled && textAttachmentLimit && <div className="flex items-center">
               <input ref={textFileRef} type="file" accept=".txt,.md,.csv,.json,.log,text/plain,text/markdown,text/csv,application/json"
@@ -140,7 +148,7 @@ export function ConversationComposer({ accountNotes, submitForm = false, editor,
               onTranscript={(text, send) => {
                 if (send && onVoiceSend && !voiceSendDisabled && draftCanSend) onVoiceSend(text)
                 else onTranscript(text)
-              }} onFinished={restoreEditorFocus} />}
+              }} onFinished={restoreEditorFocus} onForm={setVoice} onKeyboard={() => { typeAgain.current = true }} />}
             {controls}
             {sending && <span role="status" className="text-xs text-muted-foreground">{t('conversation_ui.voice.sending')}</span>}
             {note && <span className="text-xs text-muted-foreground">{note}</span>}

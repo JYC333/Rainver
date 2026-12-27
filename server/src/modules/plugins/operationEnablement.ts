@@ -1,6 +1,6 @@
 import type { ServerConfig } from "../../config.js";
 import type { Queryable } from '../routeUtils/common.js';
-import { operationPackageFacts, operationPackages, pluginOperations } from './operationRegistry.js';
+import { operationPackageFacts, operationPackages, pluginOperations } from './registry.js';
 import { getOfficialPlugin } from './registry.js';
 import { pluginServiceFor } from './service.js';
 /** Same canonical guard source, plus manifest/runtime version eligibility for new operations. */

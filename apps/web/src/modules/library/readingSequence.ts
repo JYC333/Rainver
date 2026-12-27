@@ -14,10 +14,11 @@ const RETURN_KEY = 'rainver:reading-return'
 /** Entries kept per list: enough for a session of reading, small in storage. */
 const MAX_ENTRIES = 300
 
-export interface SequenceEntry { source_item_id: string; key: string; reader_origin: ReadingItem['reader_origin']; full: boolean; topic_change_id: string | null; unread: boolean }
+export interface SequenceEntry { source_item_id: string; key: string; reader_origin: ReadingItem['reader_origin']; full: boolean; topic_change_id: string | null; unread: boolean; /** Named when the list is over all Spaces. */ space_id?: string }
 
 export interface ReadingSequence {
   userId: string
+  /** The list's Space, or `ALL_SPACES`. */
   spaceId: string
   projectId: string | null
   /** The list's own address (validated by readingReturnTo when used). */
@@ -29,11 +30,20 @@ export interface ReadingSequence {
   tailTruncated?: boolean
 }
 
-export function sequenceEntry(item: ReadingItem): SequenceEntry {
+export function sequenceEntry(item: ReadingItem & { space_id?: string }): SequenceEntry {
   return {
+    ...(item.space_id ? { space_id: item.space_id } : {}),
     source_item_id: item.source_item_id, key: item.key, reader_origin: item.reader_origin, full: item.access_level === 'full',
     topic_change_id: item.topic_change?.id ?? null, unread: item.read_status !== 'read' && item.read_status !== 'discussed',
   }
+}
+
+/**
+ * One row of a list on this device. The server's `key` groups a material within one Space, so the same link in two
+ * Spaces can have the same one: over all Spaces the Space is part of the row's identity.
+ */
+export function readingRowKey(row: { key: string; space_id?: string }): string {
+  return row.space_id ? `${row.space_id}~${row.key}` : row.key
 }
 
 function read<T>(key: string): T | null {
@@ -44,7 +54,7 @@ function write(key: string, value: unknown): void {
 }
 
 export function saveReadingSequence(sequence: ReadingSequence, anchorKey?: string): ReadingSequence {
-  const anchor = sequence.entries.findIndex(entry => entry.key === anchorKey)
+  const anchor = sequence.entries.findIndex(entry => readingRowKey(entry) === anchorKey)
   let previous = anchor - 1
   while (previous >= 0 && anchor - previous < MAX_ENTRIES && !sequence.entries[previous].full) previous--
   const start = Math.min(Math.max(0, previous >= 0 && anchor - previous < MAX_ENTRIES ? previous : anchor), Math.max(0, sequence.entries.length - MAX_ENTRIES))
@@ -97,7 +107,7 @@ export function neighbours(sequence: ReadingSequence, place: SequencePlace): { p
   return { previous, next, index }
 }
 
-/** Where the list was left: the item opened from it and how many rows were loaded. */
+/** Where the list was left: the row opened from it (`readingRowKey`) and how many rows were loaded. */
 export interface ReadingReturnState { userId: string; spaceId: string; returnTo: string; key: string; loaded: number; at?: number }
 /** A return later than this is a new visit to the list, not a way back. */
 const RETURN_TTL_MS = 30 * 60_000

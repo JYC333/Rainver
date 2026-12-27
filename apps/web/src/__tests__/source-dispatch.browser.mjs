@@ -21,7 +21,7 @@ test('Source entries explain enqueue in place, and the Job Queue stays an instan
    const path=new URL(route.request().url()).pathname.replace('/api/v1','');let data
    if(path==='/me')data={id:user,name:'Source reviewer',default_space_id:space,instance_role:admin?'admin':'member',is_instance_admin:admin}
    else if(path==='/me/spaces')data=[{id:space,name:'Source check',type:'personal',role:'owner'}]
-   else if(path==='/plugins/effective')data={plugins:{}}
+   else if(path==='/me/plugins/effective')data={ spaces: [] }
    else if(path==='/sources/channels')data=[monitor]
    else if(path==='/sources/providers'||path==='/sources/recommendations'||path==='/sources/channels/followed')data=[]
    else if(path==='/actions/source.channel.scan')data={status:'succeeded',data:{id:'extraction'}}
@@ -76,7 +76,7 @@ test('A monitor on its own time rule shows the rule on the Sources list and deta
    const path=new URL(route.request().url()).pathname.replace('/api/v1','');let data
    if(path==='/me')data={id:user,name:'Source reviewer',default_space_id:space,instance_role:'member',is_instance_admin:false}
    else if(path==='/me/spaces')data=[{id:space,name:'Source check',type:'personal',role:'owner'}]
-   else if(path==='/plugins/effective')data={plugins:{}}
+   else if(path==='/me/plugins/effective')data={ spaces: [] }
    else if(path==='/sources/channels')data=[ruled]
    else if(path==='/projects')data=pageOf([])
    else data=[]

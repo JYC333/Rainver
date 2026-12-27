@@ -1,13 +1,13 @@
 import type { ServerConfig } from "../../../config.js";
-import { tryWithSessionBoundAdvisoryLock } from "../../../db/advisoryLock.js";
+import { tryWithSessionBoundJobLock } from "../../jobs/jobLock.js";
 import { JobDeferredError, type JobHandlerRegistry } from "../../jobs/handlerRegistry.js";
 import { dbPool, withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import { ILinkClient } from "../../notifications/ilink.js";
 import { OperationalAlertService } from "../../notifications/operationalAlerts.js";
 import { WechatConnector, wechatDeliveryLock } from "../../notifications/wechatConnector.js";
-import { ALERT_DISPATCH_JOB } from "./queue.js";
+import { ALERT_DISPATCH_JOB } from "./dispatchContract.js";
 import { quietUntil } from "./quiet.js";
-import { settingsRow } from "./store.js";
+import { settingsRow } from "./settingsRead.js";
 import { judgeAlert, type DeliveryRow } from "./assess.js";
 
 type Delivery = DeliveryRow;
@@ -78,7 +78,7 @@ export async function dispatchAlert(db: Queryable, deliveryId: string, userId: s
  * quiet hours stays `queued` until they end (unless it is still high priority and urgent alerts may pass), then resumes.
  */
 export async function deliverWechat(db: ReturnType<typeof dbPool>, connector: WechatConnector, deliveryId: string, userId: string, now: () => Date = () => new Date()) {
-  const result = await tryWithSessionBoundAdvisoryLock(db, wechatDeliveryLock(userId), async (lockDb, signal) => {
+  const result = await tryWithSessionBoundJobLock(db, wechatDeliveryLock(userId), async (lockDb, signal) => {
     const d = (await lockDb.query<Delivery>(
       `SELECT * FROM information_alert_deliveries WHERE id=$1 AND user_id=$2 AND status='sent' AND wechat_status='queued'`, [deliveryId, userId])).rows[0];
     if (!d) return { status: "skipped" as const };

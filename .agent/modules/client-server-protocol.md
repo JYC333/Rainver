@@ -89,8 +89,8 @@ available when configured. Persisted API keys are feature-gated and disabled.
 There is no `api_keys` table. The browser must not keep a leftover key in
 `localStorage` or send it after logout. Internal service routes use the server
 internal token, not browser credentials. The production PWA service worker
-uses NetworkOnly for `/api/v1/*` so authenticated GET bodies are not reused
-across accounts. In-app `href` values from the server must be same-origin
+has no route for `/api/`: the browser sends those requests itself, so
+authenticated GET bodies are not reused across accounts. In-app `href` values from the server must be same-origin
 paths (`/` and not `//`); the browser drops anything else.
 
 Agent, Session, Run, Memory, Proposal and Artifact HTTP routes use the shared
@@ -190,7 +190,10 @@ The latter is one paginated result in review priority order, with an exact total
 
 `POST /api/v1/actions/conversation.session_config.save` accepts
 `{ agent_id, session_id, runtime_profile_id, session_config, allow_quota_model_switch? }`
-and returns a command receipt. The web client then reads the conversation backend
+and returns a command receipt. `account_choice: { choice, save_as_default? }` and
+`idle_summary: { setting, save_as_default? }`, and `clone_config` (null, or one model with an optional effort), are saved alone, without the other fields
+([Conversation accounts](rooms.md#conversation-accounts)); the conversation quota read
+returns the result as `agent_accounts`. The web client then reads the conversation backend
 catalog in the receipt's source Space. If that read fails after the command succeeds,
 the settings editor retains a committed-but-unverified state and retries only the
 catalog read; it blocks sends and further edits until readback succeeds. A backend
@@ -253,6 +256,23 @@ never returned. The Host adapter's result metadata carries the same value as
 The hash names code-owned Skill text rather than Run content, so a summary
 viewer sees it too. The Run detail interface omits this backend identifier.
 
+`GET /api/v1/runs/details?run_id=…&run_id=…` answers for up to
+`RUN_DETAILS_BATCH` (50) Runs at once (`RunDetailsPage`,
+`packages/protocol/src/runDetails.ts`). Each Run named has one item, in the
+order asked, saying what its own `GET /api/v1/runs/{runId}` would have said: the
+`run`, in full or as a summary, or the `error` status and text it is refused or
+fails with. A Run that is not there and one the reader may not see get the same
+404, and no Run's refusal or failure changes another's item. A failure keeps its
+cause in the server log. Both routes read through `readRunDetails`
+(`runs/runDetails.ts`); a single Run is a set of one. One statement applies the
+shared Run read rule to the whole set, then each Run passes its own domain gate,
+so a page of ordinary Runs costs the statements one Run does, one at a time
+(`test/runDetailsDb.test.ts`; measured for 25 of them, 325 statements before and
+12 now). That is not a bound for every set: domain gates may still be read Run
+by Run, and workspace write rights Project by Project, and the answer waits for
+the slowest. The set is the web app's own way to ask for
+several Runs; the registered person read is still `runs.get`, for one.
+
 Summary-only Run IO returns an empty event list without reading Run events.
 Artifact reference visibility is evaluated independently.
 
@@ -272,6 +292,13 @@ place — a tool call finishing updates the part it started as — so a frame's
 `part.index` is where it belongs in the list, not a running counter.
 `turn.state_changed` carries `blocked_on` alongside `state`, because `blocked`
 on its own does not say what the turn is waiting for.
+With `x-rainver-turn-text-appended: 1`, a part whose text only went on arrives as
+`turn.text_appended` instead of the whole part: its `index`, the `text` after the
+first `from` UTF-16 units and the `marks` past those already sent. `streamed: true`
+names the live prose, which has no index of its own. A client that does not hold
+exactly `from` units of that part opens the stream again and starts from the new
+snapshot. Clients released before the header validate frames strictly and get whole
+parts.
 Each server poll also writes an SSE keepalive comment, including when the turn
 has no changes, so long commands and approval waits do not trigger the proxy's
 idle read timeout. These comments create no progress events.
@@ -280,17 +307,17 @@ Access is re-checked for the life of the stream, not only at connect. Every
 write after the opening snapshot — parts, state, live text and keepalives —
 leaves from one serial loop right after it re-resolves the opening session
 (pinned to the Space it resolved) and the Run's current full read
-(`currentTurnStreamAccess`); content is read before that check and written with
-no await after it. Text deltas are only buffered between checks and flushed at
-most every 250 ms, so checks are bounded per connection by time, not by token
-rate. The live text is bounded per stream by the delta bus's own limit
-(`MAX_BUFFERED_CHARACTERS`, 256 Ki UTF-16 units) and is all-or-nothing: if it
-would pass the limit, the bus replay already dropped its head, or a delta index
-is missing, the stream withdraws it (an empty `streamed` text part) and stops
-collecting it, while parts, state and the persisted reply keep arriving through
-the poll — a cut copy is never shown as the text so far. A live flush is
-skipped while the response still needs to drain; the next one carries the
-whole text. A revocation committed before a check starts stops every later byte,
+(`currentTurnAccess`, `runs/turnAccess.ts`); content is read before that check
+and written with no await after it. Text deltas are only buffered between
+checks and flushed at most every 250 ms, so checks are bounded per connection
+by time, not by token rate. The live text is bounded per stream by the delta
+bus's own limit (`MAX_BUFFERED_CHARACTERS`, 256 Ki UTF-16 units) and is
+all-or-nothing: if it would pass the limit, the bus replay already dropped its
+head, or a delta index is missing, the stream withdraws it (an empty `streamed`
+text part) and stops collecting it, while parts, state and the persisted reply
+keep arriving through the poll — a cut copy is never shown as the text so far.
+A live flush is skipped while the response still needs to drain; the next one
+brings the client to the whole text. A revocation committed before a check starts stops every later byte,
 including text already buffered. The stream then ends with a typed `server.error`
 (`TurnStreamErrorSchema`): `status: 401` when the session ended (logout,
 revocation, disabled account, a different person behind the request) and
@@ -307,7 +334,20 @@ verification and recovery](auth.md#session-verification-and-recovery).
 
 `GET /api/v1/runs/{runId}/turn` is the same projection as a plain read, always
 whole: part indices restart at 0 and the reply and Proposals are appended
-unconditionally, so a partial read is not something a client could merge.
+unconditionally, so a partial read is not something a client could merge. With
+`held` it is the read a tab without a stream repeats, and carries only what follows the
+parts that tab already has (`FollowedTurnSchema`; [Conversation](../architecture/CONVERSATION.md#the-turn-stream)).
+Both forms say what a page may acknowledge once it shows the turn:
+
+- `result_version`: the Run's own result, once the turn ended without a reply. Streams
+  carry it only for a client that sends `x-rainver-reading-receipts: 1`.
+- `reading_subject`: the exact version of the reply or result it shows this reader
+  ([what a page may acknowledge](agent-attention.md#reading-automation-and-result-presentation)).
+  Streams omit it, because released clients validate their frames strictly.
+
+Both forms make the stream's access check too, after the turn and the buffered live text
+were read and right before the answer is sent. Access that ended meanwhile answers 401
+or 404 with no part of the turn; a check that fails answers 5xx, also without it.
 
 Assistant Chat is a two-step use of this transport:
 
@@ -380,6 +420,30 @@ CLI retrieves a manual link exactly once.
 
 ## Agent Attention read API
 
+`GET /api/v1/me/lists/:list` (`packages/protocol/src/allSpaces.ts`) answers one of
+`activity`, `proposals`, `tasks`, `boards`, `memory`, `knowledge_items`, `knowledge_sources`,
+`focus_areas`, `source_items`, `artifacts`, `sessions` or `plans` over every active
+membership; another name is 404. It takes that list's own filters plus `limit`
+(1–200, default 50) and `offset` (the two together at most 20,000), and returns
+`{ items, total, limit, offset, has_more, spaces }`. Items carry `space_id` and keep
+the one-Space order across Spaces. `total` is the sum of the Spaces' own totals, or
+null where the list has none (`activity`, `plans`); use `has_more` there. `spaces`
+gives each Space's `status` (`ok` or `failed`) and `total`. To continue, repeat with
+the next `offset`; rows changed between requests can move, as in one Space's list.
+`GET /api/v1/me/plugins/effective` returns `{ spaces: [{ space_id, plugins }] }`, for each
+active membership the map `GET /api/v1/plugins/effective` answers in that Space. The web app
+reads it once for every reader on the page, every 30 seconds while the tab is shown and again
+when a Space is joined or left (`apps/web/src/modules/plugins/useEffectivePlugins.ts`).
+`GET /api/v1/me/reading` takes `view`, `favorite`, `q`, `sort`, `limit` (1–100) and
+the `cursor` it returned. A cursor whose access, or whose filter's rows (favorites, read, given back to pending), changed is 409 and an invalid one
+422: read again from the first page. A cursor of an earlier release, or used with
+other filters, is 409 as well. It is opaque, at most 12,000 characters, and travels in the
+request line, which the frontend's nginx takes up to 8 KB. So it holds one snapshot time
+and the few shared places of the merged order, and per Space 10 bytes, or 26 once the
+Space has shown a row (`frontendSupport/readingCursor.ts`): about 6,000 characters for 161
+Spaces. A list added here needs a one-Space person read
+with a page of up to 200 rows and a unique last sort key.
+
 The session-authenticated `/api/v1/me/agent-attention` list, `/item` reader and
 `PATCH /read-state` use the shared protocol DTOs; see
 [Agent Attention](agent-attention.md) for query fields, child cursors, complete
@@ -395,8 +459,39 @@ replacement 50-work personal page and at most 100 content-free revision notices.
 (optional on the wire for compatibility with older frames). Frames (and the
 `/snapshot` fallback, which clients validate as a frame) omit each Run's
 `status_version`, because clients released before it validate frames strictly;
-the list, item and conversation reads carry it. Invalidation omits
-an unchanged personal window; snapshot/resync includes it. Count changes and
+the list, item and conversation reads carry it. They carry each work's `activity`
+only for a client that sends `x-rainver-work-activity: 1` (`activity=1` on
+`/snapshot`), `active_session_ids` only with `x-rainver-unread-prompt: 1`
+(`unread_prompt=1`), and the page's `conversations` only with
+`x-rainver-attention-conversations: 1` (`conversations=1`), for the same reason. Pages of
+the list carry the first two for every client, and `conversations` only with that header.
+`unread_count` follows
+[When unread is prompted](agent-attention.md#when-unread-is-prompted) for every client. With
+`x-rainver-attention-changes: 1` an invalidation carries the changed works and the
+window's `order` instead of the whole page, with `conversations` only when they moved, and
+an unchanged window is confirmed every 10 s instead of every two; `GET
+/snapshot?known_version=` omits a window the client already holds.
+
+A page's optional `conversations` names the
+[Conversation status](agent-attention.md#conversation-status) of every conversation its
+works name; one it leaves out has nothing to show. `GET .../conversation-status` returns
+the same for up to 50 named conversations. An unread status names its unread versions in
+the optional `unread_states` (at most 20; empty when they cannot all be named). The status
+read sends these, and the `version` of the state it was read in, only with the same header.
+So does the list with the optional `version` and `unread_count` of a page, which every page
+of the viewer's own unfiltered current works then has: the name and the complete count a
+frame of that state has beside its page. Without them a client must not work out the count
+from the difference between two pages.
+Pages,
+frames and status answers are comparable readings: order any two by `as_of`, never by
+arrival ([One reading per conversation](agent-attention.md#one-reading-per-conversation)).
+`x-rainver-work-outline: 1` asks a current list for outlines, up to 2,000 works in one
+page, so a list page may hold more than 100 items only for a client that asked. Outlines
+always come with `conversations`, which name what they leave out.
+`POST .../views` refuses with 409 `attention_scope_changed` when a source joined or left
+while the command was admitted; nothing was written.
+
+Invalidation omits an unchanged personal window; snapshot/resync includes it. Count changes and
 as_of alone do not resend the window. Backpressure waits for drain with at most
 one pending frame; it does not signal disconnection. Non-2xx stream responses
 raise ApiRequestError with the actual HTTP status. `GET /snapshot` returns one
@@ -410,8 +505,7 @@ See [Agent Attention](agent-attention.md#global-aggregation-and-delivery) for th
 connection-owned two-second reread, visibility checks, bounded notices and
 browser delivery/freshness behavior.
 
-Both Agent Work item DTOs and `GET /api/v1/projects/:projectId/conversations`
-may include `workspace_integration_status`. Current values are `waiting`,
+Agent Work items and conversation statuses may include `workspace_integration_status`. Current values are `waiting`,
 `preparing`, `verifying`, `merging`, `merged`, `no_changes` and `needs_attention`.
 The list reports `preparing` while a native prepare is pending and `verifying`
 when its candidate is ready for checks. The shared reader applies workspace
@@ -459,7 +553,14 @@ defines source, Project, source folder, personal folder, hashtag, status, view
 and text filters. The account's favorites are filtered on the server. The page
 holds up to 30 authorized summaries. For the next page send the exact UTC
 microsecond timestamp and Note ID in `before` and `after_id`. An ordered
-personal folder also sends the last row's position in `after_rank`. The
+personal folder also sends the last row's position in `after_rank`.
+The server reads by the same three keys, never by offset: Notes withheld by their
+Source leave before the page is cut, and it reads on after the last row, further
+each time, until the page is full. `readMyNotes` decides `can_edit` for the whole
+page at once (`spaceObjectWriteDecisions`). The graph and a personal folder's order
+take every match in one statement per Space, so their statements do not grow with
+the number of Notes, except that Source lineage is asked for 250 Notes with
+provenance at a time and the graph opens bodies a hundred at a time. The
 organizer returns the personal `inbox` and ordinary team `source_folders`
 separately from personal and Project folders. Restored labels use batches of
 up to 30 IDs in `starred` and match both source and Note ID. Background tabs use the list
@@ -470,6 +571,17 @@ Notes uses `editor=project` for the same authorized detail as the Space
 reader, including oversight and summary levels. Both request
 `current_user_can_edit` from the write gate. A summary returns false for
 both flags and null for `content_json`, `plain_text` and `content_hash`.
+An editor read may add `plain_text=fallback`: `plain_text` is then left out when
+`content_json` is a document with content, which already holds the same words,
+and kept when the editor has to build the document from it. The web client sends
+it with every editor read. Without it the response is unchanged, so a tab still
+running an earlier build keeps the field.
+`body=omit` on an editor read leaves out `content_json` and `plain_text` under
+the same access checks. It is for an editor holding the body it has just saved.
+The `knowledge.note.update` receipt carries `stored_as_submitted` when a body
+was sent: true only if the stored document equals it, false when the server
+added block IDs, removed embedded copies or worked out other text. An earlier
+server omits the field, and a missing or false value means read the whole Note.
 A missing personal row still allows a Project detail check. An HTTP refusal alone
 cannot authorize local draft deletion.
 
@@ -583,10 +695,10 @@ The web client's `fire` method waits through that reader; `requestFire` and
 running turns, owned Tasks, schedules and grants. POST accepts exactly the `BrowserManagementSchema`
 variants in `packages/protocol/src/browserPage.ts`. Detect has only a Host ID.
 Connect, monitor and disconnect take a personal Host and exact channel.
-Grant selects an Agent, optional Run or Task, default browser and HTTPS
+Grant selects an Agent, at most one of Run, Task or Project, default browser and HTTPS
 origin, optional site pairs, schedule and permissions. Commands select an
 approved pair by one-based site number. Run overrides precede Task grants
-and then standing defaults. Only a server Task source with a matching
+then Project grants and then standing defaults. Only a server Task source with a matching
 task_runs link selects its Task. Pause, takeover, resume and revoke take
 an owned grant ID. Pause, takeover and revoke close the server gate before
 contacting the Host. Resume confirms the Host state outside the transaction
@@ -604,8 +716,22 @@ matching `browser_reply` can finish it. Transport loss gives no automatic
 retry. Recheck the live authority and grant at sensitive result release,
 write Run taint and `agent_data_read_logs` and keep images private through
 the existing Run file transport. Control matches are launch and grant scoped.
+`page_changed` may carry a content-free `reason`, naming the rule that held
+the page back (`BrowserPageStopSchema`). A Host sends it only to a server of
+at least the same version: update the server first or together.
 The normal operation policy and audit still apply. Generic action grants
 cannot authorize a browser, a site or an operation on their own.
+
+A Project grant (`project_id`, stored as the grant's `task_key` with
+`settings.project_scope`) returns original content, captures and controls in
+its owner's own manual conversation turns in that Project, Room turns
+included. It holds one site and rejects sharing, scheduling and delegation.
+With `existing_tab`, the grant ID is the Host task for every turn, so the tab
+selected at connection serves successive turns. Heartbeat reconciliation hands
+it back when no turn is running. The grant must name a readable active Project in the
+Agent's Space where the owner is a member. Delegated, Task and scheduled Runs
+skip it. The server removes `project_scope` before dispatch, so a Host needs
+no update. The answer keeps the conversation's audience.
 
 A private manual direct turn or an owned, standalone private Task Run with a
 locally selected tab grant can receive original content. Dispatch takes the
@@ -613,7 +739,7 @@ private Task's visibility for this grant with either Server or remote Runtime
 Profiles. A shared inspection requires opt-in and returns a bounded character count reconstructed
 by the server. Additional summary consent permits bounded link counts
 and fixed keyword flags. Shared control discovery returns only allowlisted
-labels. Captures, point clicks and focused targeting remain private.
+labels. Outside a Project grant, captures, point clicks and focused targeting remain private.
 Delegated operations intersect matching parent and child grants
 and explicit permission at both ends. See [Host constraints](hosts.md#browser-connector)
 and [usage](notifications.md#browser).

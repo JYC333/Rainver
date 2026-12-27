@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import { classifyRuntimeFailure, isRetryableRunErrorCode, SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
 import { quotaVerdict } from "../src/modules/rooms/quotaGate.js";
 import { fullerWindow, liveQuotaSource, refusedWindow, resetsAtOf } from "../src/modules/rooms/subscriptionLogins.js";
-import { runtimeQuotaResetAt } from "../src/modules/runtimeAdapters/quotaReset.js";
+import { namedQuotaResetAt, runtimeQuotaResetAt } from "../src/modules/runtimeAdapters/quotaReset.js";
+import { nextQuotaRecoveryCheck } from "../src/modules/rooms/quotaRecovery.js";
 
 import { hasSubscriptionQuota, hasSubscriptionQuotaAdmission, hasSubscriptionRefusalAdmission, normalizeHostCapabilities } from "../src/modules/hosts/capabilities.js";
 import { refreshHostUsage } from "../src/modules/hosts/usageService.js";
@@ -151,10 +152,21 @@ describe("a CLI refusal as a reading", () => {
   const refusedAt = "2026-09-24T10:00:00.000Z";
   const at = (iso: string) => new Date(iso);
 
-  it("reads the window full until the reading's reset, or one session window when nothing says when", () => {
-    const reading = { window: { kind: "week" as const, utilization: 60, resets_at: "2026-09-26T00:00:00.000Z" }, checked_at: "2026-09-24T09:00:00.000Z" };
-    expect(refusedWindow(reading, refusedAt, at("2026-09-24T11:00:00.000Z")))
+  it("reads the window full until the refusal's own reset, and never holds the account for a window that is not exhausted", () => {
+    // A week at 60 % is not exhausted: it says nothing about when the refused
+    // limit recovers, and must not hold the account for two more days.
+    const notFull = { window: { kind: "week" as const, utilization: 60, resets_at: "2026-09-26T00:00:00.000Z" }, checked_at: "2026-09-24T09:00:00.000Z" };
+    expect(refusedWindow(notFull, refusedAt, at("2026-09-24T11:00:00.000Z")))
+      .toEqual({ kind: "session", utilization: 100, resets_at: "2026-09-24T15:00:00.000Z" });
+    // A window that is itself full keeps its own reset.
+    const full = { window: { kind: "week" as const, utilization: 100, resets_at: "2026-09-26T00:00:00.000Z" }, checked_at: "2026-09-24T09:00:00.000Z" };
+    expect(refusedWindow(full, refusedAt, at("2026-09-24T11:00:00.000Z")))
       .toEqual({ kind: "week", utilization: 100, resets_at: "2026-09-26T00:00:00.000Z" });
+    // The reset the refusal itself named is the trusted one.
+    expect(refusedWindow(notFull, refusedAt, at("2026-09-24T11:00:00.000Z"), "2026-09-24T16:00:00.000Z"))
+      .toEqual({ kind: "session", utilization: 100, resets_at: "2026-09-24T16:00:00.000Z" });
+    // A named reset that has passed no longer holds the account.
+    expect(refusedWindow(notFull, refusedAt, at("2026-09-24T17:00:00.000Z"), "2026-09-24T16:00:00.000Z")).toBeNull();
     const unreadable = { window: null, checked_at: null };
     expect(refusedWindow(unreadable, refusedAt, at("2026-09-24T11:00:00.000Z")))
       .toEqual({ kind: "session", utilization: 100, resets_at: "2026-09-24T15:00:00.000Z" });
@@ -171,6 +183,27 @@ describe("a CLI refusal as a reading", () => {
     const unreadableLater = { window: null, checked_at: "2026-09-24T12:00:00.000Z" };
     expect(refusedWindow(unreadableLater, refusedAt, at("2026-09-24T12:30:00.000Z")))
       .toEqual({ kind: "session", utilization: 100, resets_at: "2026-09-24T15:00:00.000Z" });
+  });
+});
+
+describe("when a refused account looks again", () => {
+  const now = new Date("2026-09-24T10:00:00.000Z");
+
+  it("does not postpone the next look to a window that is not exhausted", () => {
+    // A week at 60 % must not push the next look two days out.
+    const reading = { window: { kind: "week" as const, utilization: 60, resets_at: "2026-09-26T00:00:00.000Z" }, checked_at: "2026-09-24T09:00:00.000Z" };
+    expect(nextQuotaRecoveryCheck(reading, now)).toBe("2026-09-24T10:15:00.000Z");
+    // An exhausted window does.
+    const full = { window: { kind: "week" as const, utilization: 100, resets_at: "2026-09-26T00:00:00.000Z" }, checked_at: "2026-09-24T09:00:00.000Z" };
+    expect(nextQuotaRecoveryCheck(full, now)).toBe("2026-09-26T00:00:00.000Z");
+  });
+
+  it("keeps a refusal's named reset readable after it has passed", () => {
+    const epoch = Date.parse("2026-09-24T12:00:00Z") / 1000;
+    expect(namedQuotaResetAt("claude_code", `Claude AI usage limit reached|${epoch}`, null, now)).toBe("2026-09-24T12:00:00.000Z");
+    // Already behind: still the named time, and what says the window has reset.
+    expect(namedQuotaResetAt("claude_code", `Claude AI usage limit reached|${epoch}`, null, new Date("2026-09-24T13:00:00Z"))).toBe("2026-09-24T12:00:00.000Z");
+    expect(namedQuotaResetAt("claude_code", "You've hit your session limit", null, now)).toBeNull();
   });
 });
 

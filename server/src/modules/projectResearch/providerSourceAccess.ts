@@ -1,14 +1,15 @@
+import { noteAgentReadableIds } from "../access/noteAgentPrivacy.js";
 import type {Queryable,SpaceUserIdentity} from '../routeUtils/common.js';
 import {HttpError} from '../routeUtils/common.js';
 import type {ServerConfig} from '../../config.js';
 import {loadRunProvider,classifyRunDestination} from '../runtimeContext/runDestination.js';
 import {ProjectResearchExecutionProfileService} from './executionProfileService.js';
 import {readableSourceConnectionIds,sourceLineageReadableTargets} from '../retrieval/sourcePolicy.js';
-import {lineageConnectionIds} from '../retrieval/objectSourceConnections.js';
+import { lineageConnectionIds } from "../retrieval/objectLineageRead.js";
 import {assertSourceEgressAllowedForDestination} from '../sources/sourcePromptEgress.js';
 import type {SourceConnectionRow} from '../sources/sourceRepositoryRows.js';
 import {sourceItemFullContentReadClause} from '../sources/sourceItemAccess.js';
-import {contentReadSql,contentAccessLevelSql} from '../access/contentAccessSql.js';
+import {contentFullReadSql, contentReadSql,contentAccessLevelSql} from '../access/contentAccessSql.js';
 import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
 import {projectReaderIds} from '../projects/access.js';
 import {isProviderEligibleForUser,providerCredentialEligibilitySql,type ProviderEligibilityRow} from '../providers/eligibility.js';
@@ -20,6 +21,7 @@ import {isProviderEligibleForUser,providerCredentialEligibilitySql,type Provider
  * the prompt was frozen never drops the original Source's consent.
  */
 export async function assertResearchProviderSourceEgress(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,provider:{providerId:string;modelName:string|null},sourceItemIds:readonly string[],noteIds:readonly string[]=[],pinnedConnectionIds:readonly string[]=[]):Promise<void>{
+ if ((await noteAgentReadableIds(db,identity.spaceId,noteIds)).size !== new Set(noteIds).size) throw new HttpError(403,"Research context Note is unavailable");
  const selected=await new ProjectResearchExecutionProfileService(db,config).resolveProvider(identity,{modelProviderId:provider.providerId,modelName:provider.modelName});
  const facts=(await db.query<ProviderEligibilityRow>(`SELECT p.provider_type,p.enabled AS provider_enabled,g.enabled AS provider_grant_enabled,p.owner_user_id AS provider_owner_user_id,c.credential_type AS provider_credential_type,${providerCredentialEligibilitySql('p.id','p.credential_id','c')} AS provider_has_eligible_credential FROM model_providers p JOIN model_provider_space_grants g ON g.provider_id=p.id LEFT JOIN credentials c ON c.id=p.credential_id WHERE p.id=$1 AND g.space_id=$2 FOR SHARE OF p,g`,[selected.modelProviderId,identity.spaceId])).rows[0];
  if(!facts||!isProviderEligibleForUser(facts,identity.userId))throw new HttpError(403,'Research ProviderTask authorization is no longer available');
@@ -40,7 +42,7 @@ export async function assertResearchProviderSourceEgress(db:Queryable,config:Ser
 /** A direct co-edit may copy selected excerpts only to a Note's current full-content readers. */
 export async function assertResearchNoteSourceAudience(db:Queryable,identity:SpaceUserIdentity,noteId:string,sourceItemIds:readonly string[],contextNoteIds:readonly string[]=[],pinnedConnectionIds:readonly string[]=[]):Promise<void>{
  const ids=[...new Set(sourceItemIds)],notes=[...new Set(contextNoteIds)];if(!ids.length&&!notes.length&&!pinnedConnectionIds.length)return;
- const readers=(await db.query<{user_id:string}>(`SELECT member.user_id FROM space_memberships member JOIN users person ON person.id=member.user_id JOIN space_objects note ON note.space_id=member.space_id AND note.id=$2 WHERE member.space_id=$1 AND member.status='active' AND person.status='active' AND ${contentReadSql('space_object','note','member.user_id',{includeOversight:false})} AND ${contentAccessLevelSql({definition:contentResourceDefinition('space_object')!,alias:'note',userExpr:'member.user_id',includeOversight:false})}='full' ORDER BY member.user_id`,[identity.spaceId,noteId])).rows.map(row=>row.user_id);
+ const readers=(await db.query<{user_id:string}>(`SELECT member.user_id FROM space_memberships member JOIN users person ON person.id=member.user_id JOIN space_objects note ON note.space_id=member.space_id AND note.id=$2 WHERE member.space_id=$1 AND member.status='active' AND person.status='active' AND ${contentFullReadSql('space_object','note','member.user_id',{includeOversight:false})} ORDER BY member.user_id`,[identity.spaceId,noteId])).rows.map(row=>row.user_id);
  await assertResearchAudience(db,identity,readers,ids,notes,pinnedConnectionIds);
 }
 

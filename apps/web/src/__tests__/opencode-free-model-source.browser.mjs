@@ -84,7 +84,7 @@ async function openChat({ locale, theme, width, state }) {
     let data
     if (path === '/me') data = { id: 'user-layout', name: 'Layout tester', email: 'layout@example.test', default_space_id: space, instance_role: 'member' }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Layout Space', type: 'personal', role: 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/me/summary') data = { pending_proposals_count: 0, assigned_tasks_count: 0, recent_runs: [], recent_participation: [], accessible_spaces_count: 1, spaces: [{ space_id: space, name: 'Layout Space', type: 'personal', pending_proposals_count: 0, assigned_tasks_count: 0, recent_failed_runs_count: 0 }] }
     else if (path === '/me/timeline' || path === '/me/pending' || path === '/agents' || path.endsWith('/members')) data = []
     else if (path === '/me/tasks' || path === '/projects' || path === '/rooms' || path === '/proposals') data = pageOf([])

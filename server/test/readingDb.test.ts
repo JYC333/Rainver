@@ -26,10 +26,10 @@ import { PgReaderRepository } from '../src/modules/reader/repository.js';
 import { ReadingRepository } from '../src/modules/informationDigest/readingRepository.js';
 import { ReaderPositionStore } from '../src/modules/reader/positions.js';
 import { seedArxivSourceChain } from './support/researchSeeds.js';
-import { loadConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { ReadingPageSchema, ReadingStateResultSchema } from '@rainver/protocol';
 import { buildModuleServer } from './support/moduleServer.js';
-import { informationDigestModule } from '../src/modules/informationDigest/index.js';
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
 
 const db = useTestDatabase(import.meta.filename);
@@ -67,10 +67,7 @@ async function digest(ids: string[], projectId?: string, date = '2026-01-01') {
 }
 
 describe('unified reading', () => {
-  it.each([
-    ['serendipity', 'mark_selected'], ['serendipity', 'read_later'], ['serendipity', 'mark_discussed'],
-    ['project', 'mark_selected'], ['project', 'read_later'], ['project', 'mark_discussed'],
-  ] as const)('Library %s → %s upgrades origin and enables only the reader’s own interest evidence', async (origin, action) => {
+  it.each(['serendipity','project'] as const)('discussing an item met through %s upgrades its origin and enables only the reader’s own interest evidence', async origin => {
     const source=await item();
     await db.pool.query("UPDATE source_items SET excerpt='Retained body' WHERE id=$1",[source]);
     const annotations=new PgSourceAnnotationRepository(db.pool);
@@ -80,7 +77,7 @@ describe('unified reading', () => {
     await reader.getDocument(identity,'source_item',source,{origin});
     const profile=new PgInterestProfileRepository(db.pool);
     expect(await profile.coverageByDomain(space,owner)).toHaveLength(0);
-    await new PgSourcesRepository(db.pool,config()).itemAction(identity,source,{action});
+    await new PgSourcesRepository(db.pool,config()).itemAction(identity,source,{action:'mark_discussed'});
     expect((await db.pool.query('SELECT read_origin FROM source_item_user_states WHERE source_item_id=$1 AND user_id=$2',[source,owner])).rows[0].read_origin).toBe('library');
     // A later open/completion through the original entry must retain the
     // reader's explicit Library reach, rather than reclassify it as discovery.
@@ -90,9 +87,9 @@ describe('unified reading', () => {
     expect(await new InterestProfileService(db.pool).maturityInputs(space,owner)).toEqual({readItemCount:1,coveredDomainCount:1});
     expect(await profile.coverageByDomain(space,other)).toHaveLength(0);
   });
-  it.each(['mark_selected','read_later','mark_discussed'] as const)('Library %s explicitly assigns library on a new private state', async action => {
+  it('discussing an item explicitly assigns library on a new private state', async () => {
     const source=await item();
-    await new PgSourcesRepository(db.pool,config()).itemAction(identity,source,{action});
+    await new PgSourcesRepository(db.pool,config()).itemAction(identity,source,{action:'mark_discussed'});
     expect((await db.pool.query('SELECT read_origin FROM source_item_user_states WHERE source_item_id=$1 AND user_id=$2',[source,owner])).rows[0].read_origin).toBe('library');
   });
 
@@ -148,7 +145,7 @@ describe('unified reading', () => {
     for(const [id,reason] of editions.map((id,n)=>[id,['Personal reason','A reason','B reason'][n]])) {
       await db.pool.query('UPDATE information_digest_items SET rationale=$2 WHERE digest_id=$1',[id,reason]);
     }
-    await new PgSourcesRepository(db.pool,config()).itemAction(identity,personal,{action:'mark_selected'});
+    await service().state(identity,personal,{read_status:'skimmed'});
     for(const [includeA,includeB] of [[false,false],[true,false],[false,true],[true,true],[false,false]]) {
       await preferences().set(identity,project,includeA);
       await preferences().set(identity,second,includeB);
@@ -159,7 +156,7 @@ describe('unified reading', () => {
       expect(shared[0].contributions.map(c=>c.rationale).sort()).toEqual(['Personal reason',...(includeA?['A reason']:[]),...(includeB?['B reason']:[])].sort());
       expect((await list('all')).items.some(row=>row.source_item_ids.includes(personal))).toBe(true);
     }
-    expect((await db.pool.query('SELECT library_status FROM source_item_user_states WHERE source_item_id=$1 AND user_id=$2',[personal,owner])).rows[0].library_status).toBe('selected');
+    expect((await db.pool.query('SELECT read_status FROM source_item_user_states WHERE source_item_id=$1 AND user_id=$2',[personal,owner])).rows[0].read_status).toBe('skimmed');
     expect((await db.pool.query('SELECT id FROM source_items WHERE id=ANY($1::varchar[])',[[personal,a,b,only]])).rows).toHaveLength(4);
     expect((await db.pool.query('SELECT id FROM information_digest_items WHERE digest_id=ANY($1::varchar[])',[editions])).rows).toHaveLength(4);
   });
@@ -217,12 +214,12 @@ describe('unified reading', () => {
     expect(after).toMatchObject({total:0,items:[]});
     await expect(preferences().get(reader,project)).rejects.toThrow('Project not found');
   });
-  it('personal dismissal does not change library triage or Project feedback', async () => {
+  it('personal dismissal does not change the read state or Project feedback', async () => {
     const a=await item();await digest([a]);
     await service().state(identity,a,{dismissed:true});expect((await list()).total).toBe(0);
     const all=await list('all');expect(all.items[0].dismissed).toBe(true);
     const state=(await db.pool.query('SELECT * FROM source_item_user_states WHERE source_item_id=$1',[a])).rows[0];
-    expect(state.library_status).toBe('new');expect(state.progress_json).toEqual({reading_dismissed:true});
+    expect(state.read_status).toBe('unread');expect(state.progress_json).toEqual({reading_dismissed:true});
     await service().state(identity,a,{dismissed:false});expect((await list()).total).toBe(1);
   });
   it('rolls back every group member when a state write fails', async () => {
@@ -374,6 +371,23 @@ describe('unified reading', () => {
     // Progress is private and never read state.
     expect(mine?.read_status).toBe('unread');
   });
+  it('lists what this reader opened, their latest opening first, and only what they may still read', async () => {
+    const a=await item(),b=await item(),c=await item();
+    await digest([a,b,c]);
+    const opened=(who:string,id:string,at:string)=>db.pool.query(`INSERT INTO source_item_user_states(id,space_id,source_item_id,user_id,read_status,first_opened_at,last_opened_at,progress_json,created_at,updated_at)
+      VALUES(gen_random_uuid()::text,$1,$2,$3,'skimmed',$4,$4,'{}'::jsonb,$4,$4)`,[space,id,who,at]);
+    await opened(owner,a,'2026-03-02T10:00:00Z');await opened(owner,b,'2026-03-01T10:00:00Z');
+    // Someone else's reading is not mine, and what I never opened is not recent, however new it is.
+    await opened(other,c,'2026-03-03T10:00:00Z');
+    const first=await service().list(identity,{view:'all',sort:'opened',limit:1});
+    expect(first).toMatchObject({total:2,items:[{source_item_id:a}]});
+    expect(Date.parse(first.items[0]!.opened_at!)).toBe(Date.parse('2026-03-02T10:00:00Z'));
+    const next=await service().list(identity,{view:'all',sort:'opened',limit:1,cursor:first.next_cursor!});
+    expect(next).toMatchObject({next_cursor:null,items:[{source_item_id:b}]});
+    expect((await list()).items.every(i=>i.opened_at===undefined)).toBe(true);
+    await db.pool.query('UPDATE source_items SET deleted_at=now() WHERE id=$1',[a]);
+    expect((await service().list(identity,{view:'all',sort:'opened'})).items.map(i=>i.source_item_id)).toEqual([b]);
+  });
   it('rejects a retained cursor in another Space even for the same user and reads that Space independently', async () => {
     const a=await item(),b=await item();await digest([a,b]);
     const first=await list('pending',1);expect(first.next_cursor).toBeTruthy();
@@ -463,7 +477,7 @@ describe('unified reading', () => {
     expect((await list()).items).toHaveLength(0);
     await retainReaderBody(db.pool,{space,owner,item:a,text:'Actually revised body'});
     expect((await list()).items).toHaveLength(1);
-    await db.pool.query(`UPDATE source_item_user_states SET library_status='selected',updated_at=clock_timestamp() WHERE source_item_id=$1`,[a]);
+    await db.pool.query(`UPDATE source_item_user_states SET progress_json='{"reader_position":0.4}',updated_at=clock_timestamp() WHERE source_item_id=$1`,[a]);
     expect((await list()).items).toHaveLength(1);
     await db.pool.query(`UPDATE source_item_user_states SET read_status='discussed',updated_at=clock_timestamp() WHERE source_item_id=$1`,[a]);
     expect((await list()).items).toHaveLength(0);
@@ -513,8 +527,6 @@ describe('unified reading', () => {
     await db.pool.query(`UPDATE information_digest_items SET section='serendipity',serendipity_pool_item_id=(SELECT id FROM information_digest_serendipity_pool WHERE source_item_id=$2) WHERE digest_id=$1`,[seren,c]);
     await service().state(identity,c,{read_status:'read'});
     expect((await db.pool.query('SELECT read_origin FROM source_item_user_states WHERE source_item_id=$1',[c])).rows[0].read_origin).toBe('serendipity');
-    const d=await item();await new PgSourcesRepository(db.pool,config()).itemAction(identity,d,{action:'mark_ignored'});
-    expect((await db.pool.query('SELECT read_origin FROM source_item_user_states WHERE source_item_id=$1',[d])).rows[0].read_origin).toBeNull();
     const e=await item();await service().state(identity,e,{dismissed:true});
     expect((await db.pool.query('SELECT read_origin FROM source_item_user_states WHERE source_item_id=$1',[e])).rows[0].read_origin).toBeNull();
     expect((await db.pool.query('SELECT id FROM information_digests WHERE id=$1',[id])).rows).toHaveLength(1);

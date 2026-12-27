@@ -5,6 +5,7 @@ import {
   resolveBudgetSources,
   type RunBudgetSource,
 } from "./contractSnapshot.js";
+import { nonNegativeInteger, nonNegativeNumber, objectValue, positiveInteger, positiveNumber } from "../routeUtils/values.js";
 
 export interface CanonicalBudgetAuthority {
   sources: RunBudgetSource[];
@@ -139,26 +140,4 @@ function isBudgetSource(value: unknown): value is RunBudgetSource {
   const source = objectValue(record.source);
   return ["direct", "space", "task", "automation", "workflow", "delegation", "plan"].includes(String(source.kind))
     && (source.id === null || typeof source.id === "string");
-}
-
-function objectValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function positiveInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
-}
-
-function nonNegativeInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
-}
-
-function positiveNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-}
-
-function nonNegativeNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }

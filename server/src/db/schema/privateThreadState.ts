@@ -1,6 +1,5 @@
 import { pgTable, varchar, timestamp, index } from "drizzle-orm/pg-core";
-import { sessions } from "./sessions.js";
-import { projects } from "./projects.js";
+import { projects, sessions } from "./coreSchemaTables.js";
 
 // Owner-side navigation only. Never part of Session authority or model context.
 export const privateThreadState = pgTable("private_thread_state", {

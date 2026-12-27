@@ -4,7 +4,7 @@ import {READING_METHOD_FIXTURE} from '@rainver/protocol';
 import {useTestDatabase} from './support/testDatabase.js';
 import {briefingWorld,SPACE,OWNER,MEMBER,PROJECT,AGENT,PROFILE} from './support/briefingFixture.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {promptsModule} from '../src/modules/prompts/index.js';
+import { promptsModule } from "../src/modules/prompts/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {readingWorkspace} from '../src/modules/prompts/reading/workspace.js';

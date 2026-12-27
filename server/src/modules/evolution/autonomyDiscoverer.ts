@@ -3,6 +3,7 @@ import {
   autonomyDiscovererRegistry,
   type DiscoveredAutonomyCandidate,
 } from "../autonomy/registry.js";
+import { optionalString } from "../routeUtils/values.js";
 
 interface EvolutionSignalRow {
   id: string;
@@ -135,10 +136,10 @@ export function registerEvolutionReviewAutonomyDiscoverer(): void {
     buildLaunch: ({ discoverySnapshot }) => {
       const signals = arrayRecords(discoverySnapshot.signals);
       const evidence = signals.map((signal) => [
-        `- [${stringValue(signal.severity) ?? "unknown"}]`,
-        stringValue(signal.signal_type) ?? "unknown_signal",
-        `(${stringValue(signal.id) ?? "unknown"}):`,
-        stringValue(signal.summary) ?? "No summary.",
+        `- [${optionalString(signal.severity) ?? "unknown"}]`,
+        optionalString(signal.signal_type) ?? "unknown_signal",
+        `(${optionalString(signal.id) ?? "unknown"}):`,
+        optionalString(signal.summary) ?? "No summary.",
       ].join(" ")).join("\n");
       return {
         capabilityId: "autonomy.evolution_review",
@@ -223,8 +224,4 @@ function arrayRecords(value: unknown): Record<string, unknown>[] {
     ? value.filter((item): item is Record<string, unknown> =>
         item !== null && typeof item === "object" && !Array.isArray(item))
     : [];
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

@@ -10,7 +10,7 @@ import { loadConfig } from "../../dist/config.js";
 import { getDbPool } from "../../dist/db/pool.js";
 import { sharedHostConnectionRegistry as registry } from "../../dist/modules/hosts/connectionRegistry.js";
 import { PgHostRepository } from "../../dist/modules/hosts/repository.js";
-import { startJobsWorker } from "../../dist/modules/jobs/workerRuntime.js";
+import { startJobsWorker } from "../../dist/composition/jobsWorker.js";
 import { buildRunOrchestration } from "../../dist/modules/runs/orchestrationFactory.js";
 import { buildServer } from "../../dist/server.js";
 

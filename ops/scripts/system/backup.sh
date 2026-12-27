@@ -1,23 +1,29 @@
 #!/usr/bin/env bash
-# Full-system backup (offline equivalent of BackupService).
+# Full-system backup while the app services are stopped.
 #
-# Produces the same archive format as the in-process BackupService:
-#   db/rainver.dump   PostgreSQL snapshot (pg_dump custom format)
-#   storage/ artifacts/ config/ workspaces/   non-credential file data
-#   logs/                 only with --include-logs
-#   backup_manifest.json  archive metadata
+# Runs the backup command of the server image, so an offline archive is made as
+# BackupService makes one: from one database snapshot, under the backup lock,
+# and only if every stored file the database names is there.
 #
-# The live PostgreSQL data directory (db/postgres) is never archived — the
-# database is captured as a logical pg_dump snapshot instead. Restore with
-# ops/scripts/system/restore.sh.
+#   no option          an incremental archive in $RAINVER_ROOT/<mode>/backups, or
+#                      where BACKUP_ROOT of the instance says below /rainver. It
+#                      names the files under storage/, whose bytes are kept once
+#                      in backups/objects/. Copy it elsewhere only together with
+#                      that directory.
+#   --self-contained   an archive that holds every file itself, in backups/
+#   --output DIR       always a self-contained archive, in DIR
+#
+# The live PostgreSQL data directory (db/postgres) and credentials are never
+# archived. Run it as the owner of the data root. Restore with ops/scripts/system/restore.sh.
 #
 # Use this when app services are stopped; the script starts PostgreSQL if needed
 # and stops it afterward only when it started it. When the server is
 # running, the scheduled BackupService (or POST /api/v1/system/backups/manual)
-# is canonical.
+# is canonical. In prod mode the image of RAINVER_IMAGE_TAG is used, which is
+# not downloaded when that sha- tag is already on this machine.
 #
 # Usage:
-#   ops/scripts/system/backup.sh [--mode dev|test|prod] [--output DIR] [--include-logs] [--force-running]
+#   ops/scripts/system/backup.sh [--mode dev|test|prod] [--self-contained | --output DIR] [--include-logs] [--force-running]
 
 set -euo pipefail
 
@@ -27,15 +33,16 @@ source "$SCRIPT_DIR/../lib/local-compose.sh"
 
 MODE="${RAINVER_MODE:-dev}"
 OUTPUT_DIR=""
-INCLUDE_LOGS=false
 FORCE_RUNNING=false
+OPTIONS=()
 
 # ── Argument parsing (before computing mode-dependent paths) ───────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode)         MODE="$2"; shift 2 ;;
     --output)       OUTPUT_DIR="$2"; shift 2 ;;
-    --include-logs) INCLUDE_LOGS=true; shift ;;
+    --self-contained) OPTIONS+=(--self-contained); shift ;;
+    --include-logs) OPTIONS+=(--include-logs); shift ;;
     --force-running) FORCE_RUNNING=true; shift ;;
     -h|--help)      grep '^#' "$0" | sed 's/^# \{0,2\}//'; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; exit 1 ;;
@@ -49,164 +56,96 @@ if [[ ! -d "$MODE_ROOT" ]]; then
   exit 1
 fi
 
-PGDB="$(local_compose_setting_or_default POSTGRES_DB rainver)"
+CALLER="$(id -u)"
+if [[ ! -O "$MODE_ROOT" && "$CALLER" != 0 ]]; then
+  echo "ERROR: run this as the owner of $MODE_ROOT: $(id -un) may not read its backups." >&2
+  exit 1
+fi
+if [[ -n "$OUTPUT_DIR" && "$CALLER" == 0 ]]; then
+  echo "ERROR: --output is refused as root: it writes as the user who runs this, and what root leaves in the backup directory locks the server out." >&2
+  echo "       Run this as the owner of $MODE_ROOT, who must be able to write to $OUTPUT_DIR." >&2
+  exit 1
+fi
+
+# The server reads its settings from this file, and sees the data root as /rainver.
+BACKUP_ROOT_INSIDE="$(local_compose_env_value BACKUP_ROOT "$MODE_ROOT/.server.env" || true)"
+BACKUP_ROOT_INSIDE="${BACKUP_ROOT_INSIDE:-/rainver/backups}"
+BACKUP_ROOT_INSIDE="${BACKUP_ROOT_INSIDE%/}"
+# A name that is empty, `.` or `..` could mean the data root itself, or a place outside it.
+if [[ "$BACKUP_ROOT_INSIDE" != /rainver/?* || "$BACKUP_ROOT_INSIDE/" == *//* || "$BACKUP_ROOT_INSIDE/" == */./* || "$BACKUP_ROOT_INSIDE/" == */../* ]]; then
+  echo "ERROR: BACKUP_ROOT is $BACKUP_ROOT_INSIDE, which this script cannot find on this machine. Set a directory below /rainver, which is $MODE_ROOT, or none." >&2
+  exit 1
+fi
+
 PGUSER="$(local_compose_setting_or_default POSTGRES_USER rainver)"
-
-local_compose_validate_pg_identifier "POSTGRES_DB" "$PGDB"
 local_compose_validate_pg_identifier "POSTGRES_USER" "$PGUSER"
-
-# Backup policy values recorded in the manifest (same fields as BackupService).
-BACKUP_INTERVAL_HOURS="$(local_compose_setting_or_default BACKUP_INTERVAL_HOURS 24)"
-BACKUP_RETENTION_COUNT="$(local_compose_setting_or_default BACKUP_RETENTION_COUNT 7)"
-
-if [[ ! "$BACKUP_INTERVAL_HOURS" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: BACKUP_INTERVAL_HOURS must be a non-negative integer" >&2; exit 1
-fi
-if [[ ! "$BACKUP_RETENTION_COUNT" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: BACKUP_RETENTION_COUNT must be a non-negative integer" >&2; exit 1
-fi
-
 
 local_compose_lock_instance "taking an offline backup"
 local_compose_require_stopped_applications "offline full-system backup" "$FORCE_RUNNING"
 
-STAGING=""
-ARCHIVE_TMP=""
 VERIFY_STAGING=""
-trap 'local_compose_stop_postgres_if_started "backup"; [[ -z "$STAGING" ]] || rm -rf "$STAGING"; [[ -z "$VERIFY_STAGING" ]] || rm -rf "$VERIFY_STAGING"; [[ -z "$ARCHIVE_TMP" ]] || rm -f "$ARCHIVE_TMP"' EXIT
+trap 'local_compose_stop_postgres_if_started "backup"; [[ -z "$VERIFY_STAGING" ]] || rm -rf "$VERIFY_STAGING"' EXIT
 
+local_compose_prepare_prod_server_image
 if ! local_compose_ensure_postgres_ready "backup" "$PGUSER"; then
   exit 1
 fi
 
-[[ -z "$OUTPUT_DIR" ]] && OUTPUT_DIR="$MODE_ROOT/backups"
-install -d -m 700 "$OUTPUT_DIR"
-
-TIMESTAMP="$(date -u +%Y%m%d-%H%M%S)"
-ARCHIVE_PATH="$OUTPUT_DIR/system-$TIMESTAMP.tar.gz"
-ARCHIVE_TMP="$(mktemp "$OUTPUT_DIR/.system-$TIMESTAMP-XXXXXX.tmp")"
-chmod 600 "$ARCHIVE_TMP"
-
-STAGING="$(mktemp -d -t rainver-system-backup-XXXXXX)"
-
-echo "[backup] mode:    $MODE"
-echo "[backup] output:  $ARCHIVE_PATH"
-
-# ── PostgreSQL snapshot (custom format, no-owner, no-acl) ──────────────────────
-echo "[backup] dumping database '$PGDB' (pg_dump custom format)..."
-mkdir -p "$STAGING/db"
-"${COMPOSE[@]}" exec -T postgres \
-  pg_dump -U "$PGUSER" -Fc --no-owner --no-acl "$PGDB" > "$STAGING/db/rainver.dump"
-
-# ── File data (db/postgres, cache, sandboxes, backups are never archived) ──────
-INCLUDED=("db/rainver.dump (pg_dump_custom)")
-EXCLUDED=()
-for d in storage artifacts config workspaces; do
-  if [[ -d "$MODE_ROOT/$d" ]]; then
-    cp -a "$MODE_ROOT/$d" "$STAGING/$d"
-    INCLUDED+=("$d/")
-  else
-    EXCLUDED+=("$d/ (not found)")
-  fi
-done
-if [[ "$INCLUDE_LOGS" == "true" && -d "$MODE_ROOT/logs" ]]; then
-  cp -a "$MODE_ROOT/logs" "$STAGING/logs"
-  INCLUDED+=("logs/")
-else
-  if [[ -d "$MODE_ROOT/logs" ]]; then
-    EXCLUDED+=("logs/ (excluded by config (backup_include_logs=false))")
-  else
-    EXCLUDED+=("logs/ (not found)")
-  fi
+RUN=(run --rm -T --no-deps)
+[[ "$MODE" != prod ]] || RUN+=(--pull never)
+ARCHIVE_DIR="$MODE_ROOT/${BACKUP_ROOT_INSIDE#/rainver/}"
+if [[ -n "$OUTPUT_DIR" ]]; then
+  install -d -m 700 "$OUTPUT_DIR"
+  ARCHIVE_DIR="$(cd "$OUTPUT_DIR" && pwd)"
+  # The directory belongs to the caller, and so does the archive in it. The caller owns the data root too.
+  RUN+=(--user "$(id -u):$(id -g)" -v "$ARCHIVE_DIR:/backup-output")
+  OPTIONS+=(--output /backup-output)
 fi
 
-EXCLUDED+=(
-  "backups/ (recursion prevention)"
-  "cache/ (ephemeral)"
-  "sandboxes/ (ephemeral)"
-  "db/postgres/ (live PostgreSQL data)"
-  "secrets/ (credential material; use ops/scripts/system/backup-credentials.sh)"
-)
+echo "[backup] mode:    $MODE"
+echo "[backup] output:  $ARCHIVE_DIR"
+echo "[backup] writing the archive with the server image's backup command..."
+if ! written="$("${COMPOSE[@]}" "${RUN[@]}" server sh -c '
+  if [ ! -f dist/modules/backups/cli.js ]; then
+    echo "ERROR: this server image has no backup command. Build or select the image of this release." >&2
+    exit 1
+  fi
+  exec node dist/modules/backups/cli.js "$@"' sh "${OPTIONS[@]}")"; then
+  echo "ERROR: no archive was written." >&2
+  exit 1
+fi
+ARCHIVE_PATH="$ARCHIVE_DIR/$(basename "$(tail -n 1 <<< "$written")")"
+if [[ ! -f "$ARCHIVE_PATH" ]]; then
+  echo "ERROR: the backup command named no archive in $ARCHIVE_DIR." >&2
+  exit 1
+fi
+if [[ ! -r "$ARCHIVE_PATH" ]]; then
+  echo "ERROR: $ARCHIVE_PATH was written but not checked: $(id -un) may not read it." >&2
+  exit 1
+fi
 
-# ── Version metadata (best-effort; recorded for restore compatibility checks) ──
-# Each value is best-effort and may be empty; gathering it never aborts a backup.
-MANIFEST_APP_VERSION="$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' "$REPO_ROOT/server/package.json" 2>/dev/null | head -1 | grep -oE '"[^"]+"$' | tr -d '"' || true)"
-MANIFEST_GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
-MANIFEST_PG_SERVER_VERSION="$("${COMPOSE[@]}" exec -T postgres \
-  psql -U "$PGUSER" -d "$PGDB" -tAc 'SHOW server_version' 2>/dev/null | tr -d '[:space:]' || true)"
-MANIFEST_SCHEMA_MIGRATION_VERSION="$("${COMPOSE[@]}" exec -T postgres \
-  psql -U "$PGUSER" -d "$PGDB" -tAc 'SELECT version FROM server_schema_migrations ORDER BY version DESC LIMIT 1' 2>/dev/null | tr -d '[:space:]' || true)"
-MANIFEST_SCHEMA_MIGRATION_CHECKSUM="$("${COMPOSE[@]}" exec -T postgres \
-  psql -U "$PGUSER" -d "$PGDB" -tAc 'SELECT checksum FROM server_schema_migrations ORDER BY version DESC LIMIT 1' 2>/dev/null | tr -d '[:space:]' || true)"
-MANIFEST_PG_DUMP_VERSION="$("${COMPOSE[@]}" exec -T postgres \
-  pg_dump --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)*' | head -1 || true)"
-
-# ── Manifest (same schema as BackupService) ────────────────────────────────────
-MANIFEST_APP_VERSION="$MANIFEST_APP_VERSION" \
-MANIFEST_GIT_COMMIT="$MANIFEST_GIT_COMMIT" \
-MANIFEST_PG_SERVER_VERSION="$MANIFEST_PG_SERVER_VERSION" \
-MANIFEST_SCHEMA_MIGRATION_VERSION="$MANIFEST_SCHEMA_MIGRATION_VERSION" \
-MANIFEST_SCHEMA_MIGRATION_CHECKSUM="$MANIFEST_SCHEMA_MIGRATION_CHECKSUM" \
-MANIFEST_PG_DUMP_VERSION="$MANIFEST_PG_DUMP_VERSION" \
-python3 - "$STAGING/backup_manifest.json" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$MODE_ROOT" \
-  "$BACKUP_INTERVAL_HOURS" "$BACKUP_RETENTION_COUNT" \
-  --included "${INCLUDED[@]}" --excluded "${EXCLUDED[@]}" <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
-
-manifest_path = Path(sys.argv[1])
-created_at = sys.argv[2]
-source_root = sys.argv[3]
-backup_interval_hours = int(sys.argv[4])
-backup_retention_count = int(sys.argv[5])
-included_marker = sys.argv.index("--included")
-excluded_marker = sys.argv.index("--excluded")
-included_paths = sys.argv[included_marker + 1:excluded_marker]
-excluded_paths = sys.argv[excluded_marker + 1:]
-
-
-def _opt(name):
-    val = os.environ.get(name, "").strip()
-    return val or None
-
-
-manifest = {
-    "backup_format": "rainver-backup.v1",
-    "kind": "manual",
-    "created_at": created_at,
-    "source_root": source_root,
-    "included_paths": included_paths,
-    "excluded_paths": excluded_paths,
-    "db_snapshot_method": "pg_dump_custom",
-    "backup_interval_hours": backup_interval_hours,
-    "backup_retention_count": backup_retention_count,
-    "warnings": [],
-    "app_version": _opt("MANIFEST_APP_VERSION"),
-    "git_commit": _opt("MANIFEST_GIT_COMMIT"),
-    "schema_migration_version": _opt("MANIFEST_SCHEMA_MIGRATION_VERSION"),
-    "schema_migration_checksum": _opt("MANIFEST_SCHEMA_MIGRATION_CHECKSUM"),
-    "postgres_server_version": _opt("MANIFEST_PG_SERVER_VERSION"),
-    "pg_dump_version": _opt("MANIFEST_PG_DUMP_VERSION"),
-}
-
-with manifest_path.open("w", encoding="utf-8") as fh:
-    json.dump(manifest, fh, indent=2)
-    fh.write("\n")
-PY
-python3 -m json.tool "$STAGING/backup_manifest.json" >/dev/null
-
-# ── Archive ────────────────────────────────────────────────────────────────────
-tar -czf "$ARCHIVE_TMP" -C "$STAGING" .
-tar -tzf "$ARCHIVE_TMP" >/dev/null
+# ── Self-check, with what restore.sh uses ──────────────────────────────────────
 VERIFY_STAGING="$(mktemp -d -t rainver-system-backup-verify-XXXXXX)"
-python3 "$SCRIPT_DIR/safe_extract.py" "$ARCHIVE_TMP" "$VERIFY_STAGING" \
-  db storage artifacts config workspaces logs backup_manifest.json
-rm -rf "$VERIFY_STAGING"
-VERIFY_STAGING=""
-ARCHIVE_PATH="$(python3 "$SCRIPT_DIR/atomic_ops.py" publish "$ARCHIVE_TMP" "$ARCHIVE_PATH")"
-ARCHIVE_TMP=""
+if ! { format="$(python3 "$SCRIPT_DIR/backup_archive.py" extract "$ARCHIVE_PATH" "$VERIFY_STAGING")" &&
+  case "$format" in
+    rainver-backup.v1) ;;
+    rainver-backup.v2) python3 "$SCRIPT_DIR/backup_archive.py" check "$VERIFY_STAGING" "$ARCHIVE_DIR/objects" >/dev/null ;;
+    *) echo "ERROR: unknown backup format '$format'" >&2; false ;;
+  esac; }; then
+  mv "$ARCHIVE_PATH" "$ARCHIVE_PATH.unverified"
+  echo "ERROR: the archive cannot be restored; it is kept as $ARCHIVE_PATH.unverified" >&2
+  exit 1
+fi
+python3 - "$VERIFY_STAGING/backup_manifest.json" <<'PY'
+import json
+import sys
 
-echo "[backup] done: $ARCHIVE_PATH ($(du -sh "$ARCHIVE_PATH" | cut -f1))"
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+for warning in manifest.get("warnings", []):
+    print(f"WARNING: {warning}", file=sys.stderr)
+PY
+
+echo "[backup] done: $ARCHIVE_PATH ($(du -sh "$ARCHIVE_PATH" | cut -f1), $format)"
+[[ "$format" != rainver-backup.v2 ]] ||
+  echo "[backup] its stored files are in $ARCHIVE_DIR/objects; use --self-contained or --output for a copy that needs nothing else"
 echo "[backup] restore with: ops/scripts/system/restore.sh $ARCHIVE_PATH --mode $MODE"

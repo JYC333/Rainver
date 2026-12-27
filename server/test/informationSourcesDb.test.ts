@@ -12,7 +12,8 @@ import {sourcePolicyEnvelope} from './support/customSourceFixtures.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {startMockUpstream} from './support/mockUpstream.js';
 import {fixtureServerGuard} from './support/outboundGuard.js';
-import {loadConfig,type ServerConfig} from '../src/config.js';
+import type { ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import {SourceRecipeCreateService} from '../src/modules/sources/sourceRecipes/recipeCreateService.js';
 import {SourceRecipeDryRunService} from '../src/modules/sources/sourceRecipes/recipeDryRunService.js';
 import {SourceGoalService,type GoalExecutionPort} from '../src/modules/sources/goals/service.js';
@@ -22,7 +23,7 @@ import {goalSourceChoices} from '../src/modules/sources/goals/sourcePreferences.
 import {PgRunRepository} from '../src/modules/runs/repository.js';
 import type {SystemActionExecutor} from '../src/modules/systemActions/gateway.js';
 import type {SystemActionId} from '@rainver/protocol';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {informationCenterModule} from '../src/modules/informationCenter/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';

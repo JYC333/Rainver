@@ -7,7 +7,7 @@ export default defineConfig({
   test: {
     ...base.test,
     projects: undefined, globalSetup: ["./test/setupIntegration.ts"], setupFiles: ["./test/support/sqlCapture.ts"],
-    include: ['test/readingBrowserAcceptance.browser.ts','test/projectReading.browser.ts'],
+    include: ['test/readingBrowserAcceptance.browser.ts','test/projectReading.browser.ts','test/addMaterial.browser.ts'],
     maxWorkers: 1,
   },
 });

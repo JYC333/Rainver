@@ -4,7 +4,7 @@ import { ResearchContextRepository } from "./question/researchContextRepository.
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { createResearchWorkflow,pinnedResearchThreadId } from "./workflowOntology.js";
 import { assertProblemReferences } from "../inquiry/problemReferences.js";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { randomUUID, createHash } from "node:crypto";
 import { ResearchCallSchema, ResearchCallOptionsSchema, type ResearchCall } from "@rainver/protocol";
 import { HttpError, objectValue, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
@@ -12,7 +12,7 @@ import { ProjectOperationService } from "../projects/projectOperationService.js"
 import { assertProjectWriter, lockActiveProjectForMutation } from "../projects/access.js";
 import { lockProblem, problemRound, refreshProblem } from "../inquiry/problemFacts.js";
 import { recordThreadWorkEvent } from "../inquiry/threadWorkEvents.js";
-import { researchState } from "./operationProjection.js";
+import { researchState } from "./operationState.js";
 import { researchPositionHash, assertResearchCallReadable } from "./researchCallAccess.js";
 type ManagedInput=Parameters<ProjectOperationService["createManagedResearch"]>[2];
 /** Admission owns the transaction: execution row, snapshot and originating Step
@@ -25,7 +25,7 @@ export async function createBoundResearchOperation(db:Queryable,identity:SpaceUs
   if(thread.blocked_reason)throw new ResearchWorkspaceMutationError(409,"Unblock the Thread before invoking Research");
   if(thread.version!==pin.version)throw new ResearchWorkspaceMutationError(409,"Research input no longer matches the Thread revision");
   const linked=await pinnedResearchThreadId(tx,{spaceId:identity.spaceId,projectId,workflowId:state.workflow_id});
-  if(linked!==pin.thread_id||await contentDecisionFromDb(tx,identity,"space_object",state.workflow_id)!=="full")throw new HttpError(404,"Research Workflow does not match the problem snapshot");
+  if(linked!==pin.thread_id||await contentRowDecision(tx,identity, "space_object",state.workflow_id)!=="full")throw new HttpError(404,"Research Workflow does not match the problem snapshot");
   const options=state.problem_call?ResearchCallOptionsSchema.parse(state.problem_call):null;
   if(options?.expected_version!==undefined&&options.expected_version!==thread.version||options?.expected_revision!==undefined&&options.expected_revision!==thread.problem_revision)throw new ResearchWorkspaceMutationError(409,"Research input problem revision changed");
   await assertProblemReferences(tx,identity,projectId,options?.input_refs??[]);

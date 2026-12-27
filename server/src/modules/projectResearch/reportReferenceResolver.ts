@@ -1,6 +1,7 @@
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { evidenceProvenanceReadableClause } from "../sources/sourceItemAccess.js";
+import { objectValue, optionalString } from "../routeUtils/values.js";
 
 interface ResolvedResearchReferenceExcerpt { id: string; title?: string }
 interface ResolvedResearchReference { id: string; availability: "available" | "unavailable"; title?: string; authors?: string[]; year?: number | null; library_path?: string; academic_path?: string; external_url?: string; excerpts?: ResolvedResearchReferenceExcerpt[] }
@@ -33,8 +34,8 @@ export async function resolveResearchReportReferences(db: Queryable, identity: S
     let group = groups.get(groupId);
     if (!group) { group = { id: groupId, availability: "unavailable" }; groups.set(groupId, group); }
 
-    const evidenceToken = text(ref.evidence_id)
-    const sourceItemId = text(ref.source_item_id)
+    const evidenceToken = optionalString(ref.evidence_id)
+    const sourceItemId = optionalString(ref.source_item_id)
     let evidence: EvidenceRow | null = null;
     let article: SourceItemMeta | null = null;
     if (evidenceToken) {
@@ -49,7 +50,7 @@ export async function resolveResearchReportReferences(db: Queryable, identity: S
       group.availability = "available";
       groupsWithArticle.add(groupId);
     } else if (!groupsWithArticle.has(groupId)) {
-      const doi = text(ref.doi); const arxiv = text(ref.arxiv_id)
+      const doi = optionalString(ref.doi); const arxiv = optionalString(ref.arxiv_id)
       // DOI/arXiv-only citations have no local ACL-bearing source. When a
       // local id is present, however, never use its embedded metadata as an
       // authorization fallback after that local resource fails its read gate.
@@ -101,7 +102,7 @@ async function readableSourceItem(
   );
   let meta: SourceItemMeta | null = null;
   if (row.rows[0]) {
-    const metadata = object(row.rows[0].metadata_json)
+    const metadata = objectValue(row.rows[0].metadata_json)
     meta = {
       title: row.rows[0].title,
       authors: stringArray(metadata.authors),
@@ -169,8 +170,6 @@ function sanitize(content: Record<string, unknown>): Record<string, unknown> {
   }
   return copy
 }
-function text(value: unknown): string | null { return typeof value === "string" && value.trim() ? value.trim() : null }
-function object(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {} }
 function stringArray(value: unknown): string[] | undefined {
   const values = Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map(item => item.trim()) : []
   return values.length ? values : undefined

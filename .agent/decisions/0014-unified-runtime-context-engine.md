@@ -219,6 +219,13 @@ occupancy either; a person may ask the Agent for a summary of the conversation
 and later restart it from that summary, and the Agent reads the record on
 demand through `conversation.search` / `conversation.read`.
 
+*Amended 2026-12-23.* The Host's owner may opt in to a summary written before a
+long idle session's prompt cache expires, and the next turn opens from it only
+once that cache has expired
+([Idle summary](../modules/rooms.md#idle-summary)). A session that takes over on
+another account opens from the latest summary and the messages after it, as a
+restart does.
+
 ### 12. On the built-in host, every Run gets an isolated runtime
 
 Local coding CLIs executed on the instance's built-in host run under the host

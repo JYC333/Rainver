@@ -1,8 +1,9 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {ProjectResearchOrchestrator} from '../src/modules/projectResearch/orchestrator.js';
 import {operationTransaction} from '../src/db/operationTransaction.js';
 import {AutonomyRecoveryService} from '../src/modules/autonomy/recoveryService.js';
 import {createHash} from 'node:crypto';
-import {lockRequestKey,canonical} from '../src/modules/systemActions/operations/repository.js';
+import { lockRequestKey, canonical } from "../src/modules/systemActions/operations/requestIdentity.js";
 import {enforce} from '../src/modules/policy/service.js';
 import {loadActionRegistry} from '../src/modules/policy/actionRegistry.js';
 import {loadConfig} from '../src/config.js';
@@ -29,13 +30,13 @@ async function fixture(staged=true,context={space,owner,project}){
  const proposal=await insertProposalRow(db.pool,{spaceId:space,createdByRunId:run,proposalType:'memory_create',title:'Linked draft',payload:{proposed_content:'Frozen'},rationale:'test',createdByUserId:owner,visibility:'private'});
  const request=await linkProposalOperation(db.pool,{spaceId:space,userId:owner},proposal.id);
  if(staged)await db.pool.query("UPDATE proposals SET status='staged' WHERE id=$1",[proposal.id]);
- const job=await new PgJobQueueRepository(db.pool).enqueue({job_type:'agent_run',space_id:space,user_id:owner,payload:{run_id:run}});
+ const job=await new PgJobQueueRepository(db.pool, settleRunBehindJob).enqueue({job_type:'agent_run',space_id:space,user_id:owner,payload:{run_id:run}});
  return {run,proposal:proposal.id,request,job:job.id};
 }
 async function state(f:Awaited<ReturnType<typeof fixture>>){return (await db.pool.query(`SELECT r.status AS run,p.status AS proposal,i.state AS request,j.status AS job FROM runs r JOIN proposals p ON p.id=$2 JOIN operation_idempotency i ON i.id=$3 JOIN jobs j ON j.id=$4 WHERE r.id=$1`,[f.run,f.proposal,f.request,f.job])).rows[0];}
 describe('linked Run backing Job transaction owners',()=>{
  it.each(['cancel','exhaust'] as const)('atomically settles linked staged output with the backing Job (%s)',async kind=>{
-  if(!db.available)return;const f=await fixture();const queue=new PgJobQueueRepository(db.pool);
+  if(!db.available)return;const f=await fixture();const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
   if(kind==='exhaust')await db.pool.query("UPDATE jobs SET status='running',attempts=max_attempts,updated_at=now()-interval '2 hours' WHERE id=$1",[f.job]);
   if(kind==='cancel')expect(await queue.cancelJob(f.job,null)).toBe(true);else expect((await queue.reclaimStuckJobs()).exhausted_jobs.map(j=>j.id)).toContain(f.job);
   expect(await state(f)).toEqual({run:kind==='cancel'?'cancelled':'failed',proposal:'rejected',request:'rejected',job:kind==='cancel'?'cancelled':'failed'});
@@ -46,7 +47,7 @@ describe('linked Run backing Job transaction owners',()=>{
   const before=await state(f);
   await db.pool.query("CREATE FUNCTION reject_owner_request() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'owner request refused'; END $$");await db.pool.query('CREATE TRIGGER reject_owner_request BEFORE UPDATE ON operation_idempotency FOR EACH ROW EXECUTE FUNCTION reject_owner_request()');
   try{
-   const q=new PgJobQueueRepository(db.pool);
+   const q=new PgJobQueueRepository(db.pool, settleRunBehindJob);
    // A reclaim sweep reports the failed candidate instead of rejecting the whole sweep.
    if(kind==='cancel')await expect(q.cancelJob(f.job,null)).rejects.toThrow('owner request refused');
    else expect((await q.reclaimStuckJobs()).failures).toEqual(expect.arrayContaining([{job_id:f.job,error:expect.stringContaining('owner request refused')}]));
@@ -61,7 +62,7 @@ describe('linked Run backing Job transaction owners',()=>{
   await db.pool.query(`CREATE FUNCTION reject_one_owner_request() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id='${a.request}' THEN RAISE EXCEPTION 'owner request refused'; END IF; RETURN NEW; END $$`);
   await db.pool.query('CREATE TRIGGER reject_one_owner_request BEFORE UPDATE ON operation_idempotency FOR EACH ROW EXECUTE FUNCTION reject_one_owner_request()');
   try{
-   const result=await new PgJobQueueRepository(db.pool).reclaimStuckJobs();
+   const result=await new PgJobQueueRepository(db.pool, settleRunBehindJob).reclaimStuckJobs();
    expect(result.failures).toEqual([{job_id:a.job,error:expect.stringContaining('owner request refused')}]);
    expect(result.exhausted_jobs.map(j=>j.id)).toContain(b.job);
    expect(await state(a)).toEqual(before);
@@ -69,14 +70,14 @@ describe('linked Run backing Job transaction owners',()=>{
   }finally{await db.pool.query('DROP TRIGGER reject_one_owner_request ON operation_idempotency');await db.pool.query('DROP FUNCTION reject_one_owner_request()');}
  });
  it('keeps existing pending review semantics when cancelling its linked Run',async()=>{
-  if(!db.available)return;const f=await fixture(false);expect(await new PgJobQueueRepository(db.pool).cancelJob(f.job,null)).toBe(true);
+  if(!db.available)return;const f=await fixture(false);expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(f.job,null)).toBe(true);
   expect(await state(f)).toEqual({run:'cancelled',proposal:'pending',request:'pending_approval',job:'cancelled'});
  });
  it('rejects a changed Job Run reference without taking a late key or committing partial cancellation',async()=>{
   if(!db.available)return;const a=await fixture(),b=await fixture();const blocker=await db.pool.connect();let pending:Promise<unknown>|undefined;
   try{
    await blocker.query('BEGIN');await blocker.query('SELECT id FROM jobs WHERE id=$1 FOR UPDATE',[a.job]);
-   pending=new PgJobQueueRepository(db.pool).cancelJob(a.job,null);const result=expect(pending).rejects.toMatchObject({code:'operation_conflict'});
+   pending=new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(a.job,null);const result=expect(pending).rejects.toMatchObject({code:'operation_conflict'});
    await waitForLockWaiter(db.pool);await blocker.query("UPDATE jobs SET payload_json=jsonb_set(payload_json,'{run_id}',to_jsonb($2::text)) WHERE id=$1",[a.job,b.run]);await blocker.query('COMMIT');
    await result;expect((await state(a)).job).toBe('pending');expect((await state(a)).run).toBe('running');expect((await state(b)).run).toBe('running');
   }finally{await blocker.query('ROLLBACK');blocker.release();await pending?.catch(()=>undefined);}
@@ -116,8 +117,8 @@ describe('owner required Job and policy audit recovery',()=>{
    await expect(withRunTerminalOwner(db.pool,async()=>[{id:f.run,space_id:space}],async port=>{
     const decision=await enforce({...loadConfig({SERVER_DATABASE_URL:db.connectionUri}),auditTransaction:port},await loadActionRegistry(),{action:'proposal.create',actor_type:'user',actor_id:owner,space_id:space,run_id:f.run,resource_type:'proposal',force_record:true});
     expect(decision.status).toBe('allow');
-    await new PgJobQueueRepository(port).cancelJob(f.job,null);
-    await new PgJobQueueRepository(port).enqueue({job_type:'fixture.required_owner',space_id:space,user_id:owner,payload:{run_id:f.run}});
+    await new PgJobQueueRepository(port, settleRunBehindJob).cancelJob(f.job,null);
+    await new PgJobQueueRepository(port, settleRunBehindJob).enqueue({job_type:'fixture.required_owner',space_id:space,user_id:owner,payload:{run_id:f.run}});
    })).rejects.toThrow('required owner job refused');
    expect(await state(f)).toEqual(before);
    const audits=(await db.pool.query("SELECT metadata_json FROM policy_decision_records WHERE run_id=$1 AND action='proposal.create'",[f.run])).rows;
@@ -147,7 +148,7 @@ describe('multi-Run admission ordering',()=>{
     }};
     return {...port,release:()=>raw.release()};
   }};
-  expect((await new PgJobQueueRepository(traced).reclaimStuckJobs()).exhausted_jobs).toHaveLength(2);
+  expect((await new PgJobQueueRepository(traced, settleRunBehindJob).reclaimStuckJobs()).exhausted_jobs).toHaveLength(2);
   expect([...keys].sort()).toEqual([...expected].sort());expect(groups).toHaveLength(2);
   for(const group of groups)expect(group).toEqual(expected.filter(key=>group.some(g=>canonical(g)===canonical(key))));
   expect((await state(a)).request).toBe('rejected');expect((await state(b)).request).toBe('rejected');
@@ -157,7 +158,7 @@ describe('multi-Run admission ordering',()=>{
 describe('unprepared owner rejection before domain writes',()=>{
  it('refuses an autocommit checked-out client without partially cancelling its Job',async()=>{
   if(!db.available)return;const f=await fixture(false),before=await state(f),client=await db.pool.connect();
-  try{await expect(new PgJobQueueRepository(client).cancelJob(f.job,null)).rejects.toMatchObject({code:'operation_approval_state_inconsistent'});expect(await state(f)).toEqual(before);}
+  try{await expect(new PgJobQueueRepository(client, settleRunBehindJob).cancelJob(f.job,null)).rejects.toMatchObject({code:'operation_approval_state_inconsistent'});expect(await state(f)).toEqual(before);}
   finally{client.release();}
  });
 });
@@ -175,18 +176,18 @@ describe('independent maintenance progress',()=>{
    if(busy==='row')await blocker.query('SELECT id FROM runs WHERE id=$1 FOR UPDATE',[a.run]);
    else if(busy==='fence')await blocker.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`proposal-run:${space}:${a.run}`]);
    else {const r=(await blocker.query('SELECT * FROM operation_idempotency WHERE id=$1',[a.request])).rows[0]!;await lockRequestKey(blocker,[r.space_id,r.principal_kind,r.principal_id,r.on_behalf,r.authority_scope_id,r.operation_id,r.idempotency_key]);}
-   const result=await new PgJobQueueRepository(db.pool).reclaimStuckJobs();
+   const result=await new PgJobQueueRepository(db.pool, settleRunBehindJob).reclaimStuckJobs();
    expect(result.exhausted_jobs.map(j=>j.id)).toEqual([b.job]);expect(result.reclaimed_count).toBe(1);
    expect((await state(a)).run).toBe('running');expect((await state(a)).job).toBe('running');expect((await state(b)).request).toBe('rejected');
   }finally{await blocker.query('ROLLBACK');blocker.release();}
-  expect((await new PgJobQueueRepository(db.pool).reclaimStuckJobs()).exhausted_jobs.map(j=>j.id)).toEqual([a.job]);
+  expect((await new PgJobQueueRepository(db.pool, settleRunBehindJob).reclaimStuckJobs()).exhausted_jobs.map(j=>j.id)).toEqual([a.job]);
  });
 });
 
 it('refuses a Pool-shaped owner without audit recovery configuration before writing',async()=>{
  if(!db.available)return;const f=await fixture(),before=await state(f);
  const missingConfig={query:db.pool.query.bind(db.pool),connect:db.pool.connect.bind(db.pool)};
- await expect(new PgJobQueueRepository(missingConfig).cancelJob(f.job,null)).rejects.toMatchObject({code:'operation_approval_state_inconsistent'});
+ await expect(new PgJobQueueRepository(missingConfig, settleRunBehindJob).cancelJob(f.job,null)).rejects.toMatchObject({code:'operation_approval_state_inconsistent'});
  expect(await state(f)).toEqual(before);
 });
 
@@ -197,13 +198,13 @@ describe('maintenance requires independent Pool ownership',()=>{
   const port=kind==='branded'?operationTransaction(client):null;
   try{
    const dbPort=port?.db??client;
-   await expect(new PgJobQueueRepository(dbPort).reclaimStuckJobs()).rejects.toMatchObject({statusCode:503});
+   await expect(new PgJobQueueRepository(dbPort, settleRunBehindJob).reclaimStuckJobs()).rejects.toMatchObject({statusCode:503});
    await expect(new AutonomyRecoveryService(dbPort).cancelStaleWaitingForReview({maxAgeSeconds:3600})).rejects.toMatchObject({statusCode:503});
    expect((await client.query('SELECT 1 AS alive')).rows[0]!.alive).toBe(1);expect(await state(f)).toEqual(before);
   }finally{port?.close();if(kind!=='checkout')await client.query('ROLLBACK');client.release();}
  });
  it('reclaims an exhausted Run-backed Job with JSON null run_id once',async()=>{
-  if(!db.available)return;const q=new PgJobQueueRepository(db.pool);
+  if(!db.available)return;const q=new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const job=await q.enqueue({job_type:'agent_run',space_id:space,user_id:owner,payload:{run_id:null}});
   await db.pool.query("UPDATE jobs SET status='running',attempts=max_attempts,updated_at=now()-interval '2 hours' WHERE id=$1",[job.id]);
   expect((await q.reclaimStuckJobs()).exhausted_jobs.map(j=>j.id)).toEqual([job.id]);

@@ -4,6 +4,7 @@ import { useMountedSession } from '../../hooks/useMountedSession'
 import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
 import { useLocation, useParams } from 'react-router-dom'
 import { SpaceLink as Link, useSpaceNavigate } from '../../core/spaceNav'
+import { spacePath } from '../../core/spacePath'
 import { ArrowLeft } from 'lucide-react'
 import { toast } from 'sonner'
 import { proposalsApi } from '../../api/client'
@@ -17,7 +18,7 @@ import { Skeleton } from '../../components/ui/skeleton'
 import { PreviewBadge, UrgencyBadge } from '../../components/PreviewBadge'
 import { EgressReviewNotice, isGrantDerivedProposal } from './EgressReviewNotice'
 import { codePatchAcceptOptions } from './codePatchConfirm'
-import { acceptRefusalKey, CONVERSATION_CARD_ONLY_PROPOSAL_TYPES, decisionOpenOutsideConversation } from './acceptOutcome'
+import { acceptRefusalKey, decisionOpen } from './acceptOutcome'
 import { ContentAccessControl } from '../../components/ContentAccessControl'
 import { notifyReviewAttentionChanged } from '../../core/reviewAttention'
 import SavedRefreshError from '../tasks/SavedRefreshError'
@@ -30,7 +31,8 @@ import { GmailApplicationExecutionChoice, gmailApplicationExecutionAcceptable, t
 import { GmailMonitorMailboxChoice, gmailMonitorMailboxAcceptable, type GmailMonitorMailboxState } from '../sources/gmail/GmailMonitorMailboxChoice'
 import { cardChoiceKind } from './cardChoice'
 import { ScheduleRequestChoice, scheduleRequestAcceptable, type ScheduleRequestChoiceState } from '../conversation/ScheduleRequestChoice'
-import { ApiRequestError } from '../../api/transport'
+import { ApiRequestError, refusalCode } from '../../api/transport'
+import { FileShareCardDetails, fileShareRefusal } from '../conversation/FileShareCardDetails'
 
 export default function ProposalDetailPage() {
   const { proposalId = '' } = useParams()
@@ -46,9 +48,10 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
   const { activeSpaceId, activeSpaceName, userId } = useSpace()
   const { state } = useLocation()
   const origin = state?.proposalList
-  const returnSearch = origin && origin.activeSpaceId === activeSpaceId && origin.userId === userId &&
+  const returnSearch = origin && (origin.allSpaces === true || origin.activeSpaceId === activeSpaceId) && origin.userId === userId &&
     origin.epoch === sessionEpoch() && typeof origin.search === 'string' ? origin.search : ''
-  const listPath = returnSearch ? `/proposals?${returnSearch}` : '/proposals'
+  // Opened from the list over all Spaces, it goes back there: this Proposal's Space alone would be another list.
+  const listPath = spacePath(origin?.allSpaces === true && origin.userId === userId ? null : activeSpaceId, returnSearch ? `/proposals?${returnSearch}` : '/proposals')
   const [p, setP] = useState<Proposal | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -91,7 +94,7 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
   // and the rest are sent here to be decided, and a type the server cannot
   // apply yet is reported by `decide`.
   const patchBusy = Boolean(p?.code_patch_decision && ['pending','applying','compensating','compensation_failed'].includes(p.code_patch_decision.status))
-  const canDecide = !!p && decisionOpenOutsideConversation(p) && !patchBusy
+  const canDecide = !!p && decisionOpen(p) && !patchBusy
   // A maintenance update waits for the person's revision before it can be accepted.
   const awaitingRevision = Boolean(p?.operator_revision && !p.operator_revision.edited_by_user_id)
   // ADR 0036: a card with a choice made on it shows the same choice here, for its owner, and is accepted only on the
@@ -162,7 +165,7 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
     } catch (e) {
       if (!inScope()) return
       readReason = 'refresh'
-      const message = errMsg(e)
+      const message = errMsg(e), shareRefusal = p.file_share ? fileShareRefusal(refusalCode(e), t) : null
       const code = e instanceof ApiRequestError ? (e.payload?.error as { metadata?: { code?: unknown } } | undefined)?.metadata?.code : undefined
       // A refused acceptance of a card chosen on: show it again as it stands now before anything else is accepted.
       if (ownsChoice && action === 'accept') { setExecution(null); setMailbox(null); setExecutionReload(n => n + 1) }
@@ -171,6 +174,8 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
       } else if (choosesMailbox && action === 'accept' && code === 'gmail_monitor_card_outdated') {
         // A monitor card older than a pause of the same monitor never resumes it: say why and what to do instead.
         toast.error(t('gmail_ui.monitors.card_outdated'))
+      } else if (shareRefusal) {
+        toast.error(shareRefusal)
       } else if (message.includes('GrantingUserApprovalRequired') || message.includes('egress_granting_user')) {
         toast.error('Granting-user approval is required before this can be applied.')
       } else if (
@@ -248,9 +253,6 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
               )}
             </div>
           </div>
-          {CONVERSATION_CARD_ONLY_PROPOSAL_TYPES.has(p.proposal_type) && (
-            <p className="text-xs text-muted-foreground">{t(p.proposal_type === 'gmail_private_check' ? 'gmail_ui.private_check.withdrawn' : 'gmail_ui.private_read.withdrawn')}</p>
-          )}
           <div className="flex flex-wrap gap-1.5 items-center">
             <Badge variant="secondary">{p.proposal_type}</Badge>
             <StatusBadge status={p.status} />
@@ -295,6 +297,7 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
               setP(revised)
               if (revised.id !== p.id) navigate(`/proposals/${revised.id}`, { replace: true, state })
             }} />
+            : p.file_share ? <FileShareCardDetails card={p.file_share} pending={decisionOpen(p)} superseded={p.status === 'superseded'} />
             : <p className="text-sm whitespace-pre-wrap">{(choosesExecution && execution?.summary) || (choosesMailbox && mailbox?.summary) || (choosesItem && item?.summary) || p.proposed_content}</p>}
           {p.proposal_type === 'retrieval_maintenance_packet' && (
             <div className="rounded-md border border-border bg-muted/30 p-3 text-sm">

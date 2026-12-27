@@ -9,7 +9,7 @@ import { ReaderPositionStore } from '../src/modules/reader/positions.js';
 import { PgReaderRepository } from '../src/modules/reader/repository.js';
 import { agentReadingDocument, agentReadingMetadata, saveSourceReadingDocument } from '../src/modules/sources/materialProcessing/documents.js';
 import { buildModuleServer } from './support/moduleServer.js';
-import { readerModule } from '../src/modules/reader/index.js';
+import { readerModule } from "../src/modules/reader/routeModule.js";
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
 
 const db = useTestDatabase(import.meta.filename);

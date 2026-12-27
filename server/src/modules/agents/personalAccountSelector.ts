@@ -12,6 +12,7 @@ import { stableJsonStringify } from "../evolution/hash.js";
 import { loadOrCreateModelProviderApiKeyMasterKey } from "../providers/secretRefCrypto.js";
 import { redactSecretPatterns } from "../runs/evidenceRedaction.js";
 import { HttpError } from "../routeUtils/common.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 /**
  * A personal account read's selector identity. A receipt keeps its selector (`account_read`) as Run evidence, which
@@ -51,9 +52,6 @@ const PATH_PARAMS: ReadonlyMap<string, ReadonlySet<string>> = new Map(PERSON_REA
  */
 const secretShapedName = (name: string) => redactSecretPatterns(name) !== name;
 
-const plain = (value: unknown): Record<string, unknown> | null =>
-  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-
 /**
  * The selector an account read runs with, keys and keeps (its receipt's `account_read`): an entry's `params` limited to
  * the path parameters its route names — the browser route is given no other, so the read is unchanged — and a `query`
@@ -79,12 +77,12 @@ export function admittedSelection(selection: PersonalAccountReadRequest): Person
  * an entry selector is returned as it is.
  */
 export function publicAccountSelection<T>(selection: T): T {
-  const entry = plain(selection);
+  const entry = optionalObject(selection);
   if (!entry || entry.kind !== "entry") return selection;
   const declared = typeof entry.read === "string" ? PATH_PARAMS.get(entry.read) : undefined;
   const { params, query, ...rest } = entry;
-  const kept = Object.entries(plain(params) ?? {}).filter(([name]) => declared?.has(name));
-  const named = Object.entries(plain(query) ?? {}).map(([name, value]) => [secretShapedName(name) ? "[REDACTED_SECRET]" : name, value] as const);
+  const kept = Object.entries(optionalObject(params) ?? {}).filter(([name]) => declared?.has(name));
+  const named = Object.entries(optionalObject(query) ?? {}).map(([name, value]) => [secretShapedName(name) ? "[REDACTED_SECRET]" : name, value] as const);
   return {
     ...rest,
     ...(kept.length > 0 && { params: Object.fromEntries(kept) }),
@@ -127,8 +125,8 @@ const RedactedNotesSearchDisplaySchema = z.object({
 }).strict();
 
 function declaredParamsOnly(selection: unknown): unknown {
-  const entry = plain(selection);
-  const params = plain(entry?.params);
+  const entry = optionalObject(selection);
+  const params = optionalObject(entry?.params);
   // Not an entry, or params that are not an object: left for validation to judge as stored.
   if (!entry || entry.kind !== "entry" || !params) return selection;
   const declared = typeof entry.read === "string" ? PATH_PARAMS.get(entry.read) : undefined;
@@ -165,10 +163,10 @@ export function receiptSelectorKey(keyOf: SelectorKeyer, stored: { key: unknown;
 
 /** Whether a stored entry selector holds a param its route does not name (`PATH_PARAMS`): one stored before params were admitted. */
 function undeclaredParams(selection: unknown): boolean {
-  const entry = plain(selection);
+  const entry = optionalObject(selection);
   if (!entry || entry.kind !== "entry") return false;
   const declared = typeof entry.read === "string" ? PATH_PARAMS.get(entry.read) : undefined;
-  return Object.keys(plain(entry.params) ?? {}).some(name => !declared?.has(name));
+  return Object.keys(optionalObject(entry.params) ?? {}).some(name => !declared?.has(name));
 }
 
 /**

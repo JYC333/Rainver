@@ -16,6 +16,12 @@ backend choice is Profile-owned; a selected Profile's authorized provider
 binding may be materialized into the Host launch frame, but Hosts do not
 select or default that binding. **This document describes the current system.**
 
+Server consumers of managed CLI copy and account continuity read
+`hosts/managedCliCopies.ts` and `hosts/managedPlanContinuity.ts` directly.
+The Host route registry keeps its own entry in `hosts/index.ts`.
+The stopped merge status values used by Agent Attention live in
+`hosts/taskMergeStatuses.ts`.
+
 ## Purpose
 
 Paired-Host owners can explicitly update an `own` Claude Code or Codex CLI, or
@@ -68,7 +74,7 @@ its version and checks that the original did not change before atomic promotion.
 Other Antigravity installation methods retain their original updater.
 
 The local release builder (`ops/scripts/host/build-local-release.sh`) selects
-Node 24 from PATH or the installed Host's shared runtime, and uses that selection
+Node 26 from PATH or the installed Host's shared runtime, and uses that selection
 for its build subprocesses and packaged runtime. A shell using another Node
 major does not require a manual PATH prefix when the Host runtime is installed.
 
@@ -80,9 +86,10 @@ any host's real filesystem paths.
 
 Both kinds run the **same** daemon (`packages/host-daemon`), in one of two
 trust modes chosen at registration (ADR 0016 §2). A paired machine is
-`trusted`. Ordinary writes run with native access. A path-bound login adds
-a mount namespace to preserve the installation path. Explicit locally
-verified read-only reviews use the restricted namespace described below. The built-in host is `strict`: the
+`trusted`. It runs natively what may write everywhere it is given. A path-bound
+login adds a mount namespace to preserve the installation path. A Run or command
+with a read-only workspace or attachment gets a
+[restricted namespace](#personal-namespaces) or does not start. The built-in host is `strict`: the
 daemon runs inside the `sandbox-runner` container and wraps every Run in its
 own rootless bubblewrap namespace.
 
@@ -212,7 +219,14 @@ they do not materialize as Host temporary files and do not enter this path
 resolver. Live-folder links use these containment checks: for
 the built-in Host, Location paths are relative to the shared instance workspace
 root and checked lexically and by canonical `realpath`; a paired Host uses only
-its registered local path map.
+its registered local path map. A native Run is given the canonical path. In a
+namespace, a link into the Run's own Location or an attachment is given as the
+same file below the path that is mounted there, because its canonical path need
+not exist in it; this maps a path that passed those checks and mounts nothing
+more. A Run in a worktree (a Task's, an execution workspace, a merge's
+resolution, a review) is given the file in that worktree, never the one in the
+checkout it was made from. For a review that holds for every Location of the
+repository under review ([below](#review-inputs)).
 
 Managed workspaces are daemon-owned directories, not Workspace Locations. A
 launch names an Agent and either a Conversation id (a Room conversation, a
@@ -311,6 +325,10 @@ matching `spaces` routes — hosts are user-scoped, not Space-scoped):
   `POST .../installations/:runtimeKey/:installation/usage` (probe one reported
   copy now, the `host.runtime.usage.refresh` Host command); see "Subscription
   quota" under "Installations" below.
+- `POST …/installations/:runtimeKey/:installation/accounts` `{ label }`,
+  `PATCH …/:installation/account` `{ label?, disabled? }` and
+  `DELETE …/:installation/account` — add, change and remove an
+  [added account](#several-accounts-for-one-copy) (202 Host command receipts).
 - `.../installations/:runtimeKey/:installation/login/stream`, `/login/input`
   and `/login/callback` — the interactive login; see "Installations" below.
   Loss or replacement of the Host connection ends ordinary tool account
@@ -343,7 +361,8 @@ Every person's command about a Host, its Locations or its imported history is
 one operation-core operation (P5 Host block; `packages/protocol/src/hostOperations.ts`).
 Commands with a Host effect — `host.workspace.register`, `host.runtime.install`
 / `.uninstall` / `.own_update` / `.managed_update` / `.rollback` /
-`.usage.refresh`, `host.ordinary_tool.install` / `.register` / `.remove` /
+`.usage.refresh` / `.account.add` / `.account.update` / `.account.remove`,
+`host.ordinary_tool.install` / `.register` / `.remove` /
 `.account.logout`, `agent.host_state.reset` and `host.location.ambient.sync` —
 never reach the Host from their transaction. The transaction locks the Host
 (share lock; `revoke` takes the row) and rechecks the same authority the
@@ -388,6 +407,12 @@ finished by running it again while the fence still holds). The worker repeats a 
 identical frame (same id and fingerprint) after a lost answer, a timeout or a
 disconnect until the receipt arrives. An older Host gets the bare frame at
 most once.
+
+The journal also carries the `command_run` of an automatic merge's checks
+(`verification_command_receipts`), sent by the verification executor rather
+than this worker and without a `host_commands` row. Its receipt holds command
+output, so the Host removes it after 24 hours
+([Interrupted commands](../architecture/VERIFICATION_ENGINE.md#interrupted-commands)).
 
 | Situation | Status |
 |---|---|
@@ -775,7 +800,7 @@ The daemon clears stale Rainver tool-channel settings before composing
 binding and work surface. Native launches overlay this on the base.
 Strict Hosts instead start from allowlisted ambient values even without a
 binding, then apply egress, `derivedEnv` and a per-Run `HOME`. Personal
-read-only Runs and mixed Runs with a read-only execution workspace use the
+read-only Runs and writable Runs with a read-only attachment use the
 same namespace plan (`personalNamespace`) but overlay the selected base
 between egress and `derivedEnv`. They reject non-relocating `host_login`
 and mount the declared login file read-only if present. Retaining a
@@ -844,7 +869,9 @@ path for CLI conversations — the driving need is that subscription quota is
 usable for them — and a login per Agent × container profile would multiply
 logins by Agents × Rooms. So the login stays where it was:
 
-- each host × installation has exactly one **login home** — the machine's own
+- each host × installation has exactly one **login home**
+  ([an added account](#several-accounts-for-one-copy) is an installation with its
+  own) — the machine's own
   `~/.claude` / `~/.codex` / OpenCode data directory for `own`, the adapter's
   stable managed HOME for `managed:<version>` — and login happens there through the
   existing login stream;
@@ -891,7 +918,8 @@ logins by Agents × Rooms. So the login stays where it was:
   registry agent gets it from `acpAgents/stateBoundaries.ts` when its
   product's state layout is known (Antigravity: the Host translates
   `RAINVER_ANTIGRAVITY_STATE_DIR` to `agy acp --gemini-dir`; its credential is
-  `.gemini/antigravity-cli/antigravity-oauth-token`), logging in through ACP
+  `.gemini/antigravity-cli/antigravity-oauth-token`, of which there is
+  [a second kind](#antigravity-login-files)), logging in through ACP
   Agent Auth. The registry itself carries none of this, and nothing infers it;
 - for runtimes without a separate credential-directory selector or path-bound login, a file link,
   never a copy and never a token in the environment. Passing the
@@ -935,6 +963,163 @@ logins by Agents × Rooms. So the login stays where it was:
   configuration and no login link, because linking the machine's subscription
   credential into a profile that is not using it puts a credential where it
   does not belong.
+
+#### Several accounts for one copy
+
+A copy can hold up to eight vendor accounts beside its own login, so two Agents
+can run the same CLI at once on different accounts. An account is an
+installation id of its own: `own~<id>` or `managed:<version>~<id>`
+(`packages/protocol/src/nativeAccounts.ts`). Everything keyed by an
+installation is therefore keyed by the account: the Profile and thread pin,
+login and quota probes, `host_runtime_usage`, plan-usage links and vendor
+sessions. A reader or daemon that does not know the form finds no such
+installation and stops; it never falls back to the copy's own login.
+
+**On the Host** (daemon `src/nativeAccounts.ts`). Each account lives in
+`<config dir>/native-accounts/<runtime>/<own|managed>/<id>/`: `account.json`
+holds its name, disabled flag and a hash of the vendor identity it was first
+used with; `home/` is the login home. The path names no version, so
+upgrade, rollback and removal of the managed copy keep it. The machine's own
+login is never read from, written to or switched. Login, logout, the
+capability probe, the quota probe and a launch all resolve the home through
+`installationHome` in `src/tools.ts`, so a probe cannot describe a different
+login from the one a Run uses. The credential mechanisms above are unchanged;
+only the login home differs.
+
+**Which CLIs.** Linux only, where these logins are files in a directory
+Rainver chooses. `nativeAccountSupport` gives the one reason shown for the
+rest:
+
+| Runtime | Offered | Why |
+|---|---|---|
+| Claude Code, Codex | yes | Credential directory selector, or linked credential file |
+| Cursor | yes | File login selected by `XDG_CONFIG_HOME` |
+| MiniMax Code | yes | Path-bound login projected from the account's home. Its identity is not readable, so a login by someone else is not detected |
+| OpenCode | no, `login_embedded` | Accounts share the store that holds sessions |
+| Antigravity | on Hosts where its login is a file, otherwise `login_not_isolated` | WSL, or Linux without a session bus ([why](#antigravity-login-files)). The daemon decides and lists it in `not_isolated` when it cannot |
+| Other registry Agents | no, `login_not_isolated` | Not checked |
+| macOS, Windows | no, `platform_unsupported` | A login can sit in a machine-wide store such as Keychain |
+| A daemon without `native_accounts` | no, `host_update_required` | It must be updated first |
+
+**Whose login it is** (`nativeAccountLogin`). Claude Code, Codex, Cursor and
+Antigravity name the vendor account in their own files. The first one read is recorded, but only
+while a login is present and no sign-in is running: Claude Code keeps the last
+identity in `.claude.json` after a logout, and until a sign-in ends that file
+can still name the one before. From then on a login is one of four things:
+`signed_in`, `signed_out`, `mismatch` (somebody else, reported as
+`identity_mismatch`) or `unconfirmed` (a login whose owner, or file, cannot be
+read, reported as `identity_unconfirmed`). Unconfirmed is neither taken for the
+known account nor called a different one; it stops work like the others, also
+for an entry that has no recorded identity yet. Signing in again with the
+original account repairs it. MiniMax Code names nobody, so its login counts as
+it is.
+
+**No silent substitute.** A Run launches only when its account exists, is
+enabled and is `signed_in`. Otherwise
+the launch is refused, and availability, Agent settings and the Host page say
+why. A Profile whose account was removed keeps naming it. Defaults
+(`agent.create` without a source, the Space default, the picker's first choice)
+never pick an account. A Provider-bound launch uses no account, whatever the
+Profile names. Another account is used only where the person whose Host this is
+said so for a conversation: by naming it, or by ticking the accounts automatic
+choice may use ([Conversation accounts](rooms.md#conversation-accounts)).
+
+**Sessions stay with their account.** The profile's last segment is
+`ambient.<id>` instead of `ambient`, and the daemon refuses a launch whose
+profile does not match its account. A vendor session is resumed only in the
+profile that recorded it. Switching the account of a Conversation rebinds it
+like any other copy change; a direct chat with no Run in flight closes its
+thread and continues in a new one, and answers 409 while one is running.
+
+**While something is running.** A Run holds its account until it ends. Logging
+out, signing in again and removing are refused during that time, and a launch is
+refused while one of those is in progress. One sign-in or sign-out holds an
+account at a time, until its vendor program has really stopped; other accounts
+are unaffected. Disabling blocks new launches only.
+Removal deletes the account's directory and any private credential copy left in
+an Agent profile. It does not end the session at the vendor.
+
+The daemon's own reads that may reach the vendor, quota (`usage_probe`, so also a
+manual refresh) and options, go through `withAccountProbe` in
+`src/accountProbe.ts`. It asks nothing for an account that is disabled,
+replaced, unconfirmed or, for quota, signed out; it is refused during a sign-in,
+and a sign-in waits for a read already running. The account is judged again
+afterwards, and a reading taken across a change is dropped. For a login that is
+not the account's own the answer carries `account: null`, which ends the cached
+reading.
+
+**Changing accounts.** The person who may manage the Host's copies manages its
+accounts: the owner of a paired Host, an instance admin for the built-in Host.
+They use the `host.runtime.account.*` operations (command kind
+`runtime_account`, daemon frame `native_account`), journaled and safe to
+repeat. The server chooses the random id and freezes it in the intent. Only
+that id, the name, the disabled flag, the sign-in state and `identity_mismatch`
+reach the server. A name is not secret: people in a shared Conversation can see
+it. Signing in uses the existing login stream and guided login with the
+account's installation id. Names are unique per copy, ignoring case. The server
+checks the last heartbeat; the Host checks again where changes are applied one
+at a time, so two quick changes cannot both take a name.
+
+Tests: daemon `test/nativeAccounts.test.ts` and
+`test/antigravityAccounts.test.ts`, server `test/nativeAccountsDb.test.ts`, web `HostNativeAccounts.test.tsx` and
+`native-accounts.browser.mjs`. All use temporary directories and synthetic
+accounts; no real vendor sign-in has been exercised.
+
+#### Antigravity login files
+
+Daemon `src/antigravityLogin.ts`. The facts below were read off CLI 1.6.1 with
+synthetic logins, without a network or against a stand-in for Google's
+endpoints; the vendor documents none of them.
+
+**Two generations.** In `.gemini/antigravity-cli/`, `agy acp --login` and older
+releases write `antigravity-oauth-token`. `agy login` writes
+`antigravity-oauth-token-unified` and an empty
+`antigravity-oauth-token-unified-session`. While that flag exists the CLI uses
+the unified token only, otherwise the first file only. Sign-in state, the
+profile and the credential fingerprint therefore cover all three files. The
+server's state boundary still names the first one, so the wire is the same for
+every daemon.
+
+- **Profile.** At each launch its three files are made the same as those in the
+  login home: linked, or absent. The flag is removed first and linked last. So
+  the Run and the quota probe, which reads the login home, use the same account.
+- **Refresh.** The CLI renames a new file over the link. The next launch hands
+  that private copy back only if it is newer and the same account's (equal
+  email, or equal refresh token when a file has no email). Otherwise the login
+  home wins and the copy is dropped.
+- **Signed out.** With the token gone from the login home, a private copy is
+  removed too. On a Host with a session bus it stays: the login may be in the
+  keyring, and a missing file says nothing.
+- **Signing in again.** While the unified login is active `agy acp --login`
+  refuses, so the terminal login runs `agy login --no-browser` instead.
+  An added account with another or no known identity is signed out first: the
+  Host probes no login method for it, so the page shows only Log out.
+- **Signing out** runs `agy logout`, for the copy and for its accounts. The
+  daemon offers it as `logout_available` from CLI 1.5.28, the first with that command.
+
+**Where it is a file.** Under WSL (recognised by the kernel name) and where no
+session bus answers. Elsewhere the CLI uses the Secret Service, with one entry
+for the whole machine user whatever the directory is, so a directory alone
+separates nothing. `antigravityUsesFiles` checks the kernel,
+`DBUS_SESSION_BUS_ADDRESS` and the bus sockets at every use.
+
+**Added accounts** are offered only there. Every process of one (sign-in,
+sign-out, options, quota, Run) also gets `ANTIGRAVITY_ACCOUNT_ENV`: the CLI's
+file-storage switch, which is undocumented and which some releases are reported
+to ignore, and a session bus address that cannot be reached, which holds without it. The
+tools of such a Run therefore have no session bus either. That cost is why a
+desktop Linux Host is refused rather than cut off from its bus. The copy's own
+login and Runs get neither value.
+
+If a session bus appears later, launches, sign-in and probes for these accounts
+are refused with that reason, and the account shows as unconfirmed. Signing out,
+renaming, disabling and removing still work. Identity is the email in the token
+files: both sign-ins write it and a refresh keeps it. When two are present they must agree. A quota reading counts only if the
+status line names that same email.
+
+Limits: a release older than the unified login (for example after a rollback)
+cannot use a home that has only the unified one. On a strict Host the hand-back
+relies on the email a Run's own file states.
 
 #### Embedded logins (OpenCode 2.x)
 
@@ -1294,7 +1479,7 @@ one by default: a new Task has no `max_duration_seconds` unless someone sets
 it, and AgentVersion `max_run_time_seconds` is legacy metadata, not a limit.
 At the limit orchestration aborts the attempt's deadline signal, then stops the
 runtime through the same terminate → wait 5 s → force → wait 2 s sequence an
-explicit stop uses (`RunExecutionControl.stop`, `runs/executionControl.ts`). If the host has still not confirmed
+explicit stop uses (`RunExecutionControl.stop`, one stop per launch below). If the host has still not confirmed
 the stop ten seconds after the limit, `RemoteWsCliCommandExecutor` sends a
 forced `terminate`, settles its own dispatch (`run_time_limit_reached`), and so
 frees the Host slot and stops the credential renewals; the daemon's late
@@ -1432,9 +1617,13 @@ sends a heartbeat immediately after the ack rather than an interval later.
 A cold daemon sends `runtime_probes_applied: false` until it receives the
 catalog. A probed reconnect or heartbeat sends true even for an empty catalog.
 For older daemons, an empty hello is provisional and a heartbeat is complete.
-During discovery the server keeps only the prior copy identifiers in
-`capabilities_json.last_probed_cli_ids` for plan links. Wire normalization
-drops this server-only field. Dispatch and login readers see only the current
+During discovery the server keeps prior copy identifiers in
+`capabilities_json.last_probed_cli_ids` for plan links. The separate server-only
+`managed_plan_boundaries` map holds a marker, account-set digest and login
+status for each single managed runtime. A complete report with no such copy
+drops its baseline. Reappearance or a change in reported account facts starts
+a new marker. Cold hellos retain the comparison baseline without offering
+login or launch capabilities. Wire normalization discards both fields. Dispatch and login readers see only the current
 capabilities. Managed binding updates and generation changes wait for a complete
 inventory, which also clears the provisional identifiers.
 
@@ -1563,11 +1752,22 @@ way, deletes the current binaries, and promotes the previous version without
 rewinding user data. The host reports only the current
 copy plus `rollback_version`, so an Agent has one version per host and one
 place to undo it. During a replacement — install, rollback or removal — that
-adapter's door is held closed on the host: a launch, a verification command
-and a usage probe are all refused with "being upgraded, retry in a moment"
+adapter's door is held closed on the host: a launch, a `command_run` that uses
+it and a usage probe are all refused with "being upgraded, retry in a moment"
 rather than started against a directory about to be renamed away. Draining
 alone would not do it, because a drain reports quiet and the download that
 follows takes long enough for the next dispatch to arrive.
+A `command_run` can use a runtime in two ways, and a replacement waits for
+either as for a Run. `runtime_key` is the runtime it starts. It always counts,
+also for a native command and for `own`: the door is per runtime, not per copy.
+`runtime_tree_key` with `runtime_installation` names a copy for its versioned
+tree alone, without changing the argv. It counts only when the command's
+namespace binds that managed tree: on a strict Host, or on a paired one when the
+workspace or an attachment is read-only. For a native command or `own` nothing
+is bound, so this pair neither delays a replacement nor gets the command
+refused. The verification executor (`runs/verification/hostCommandExecutor.ts`)
+sends a direct argv with only this second pair, for the copy of the Run being
+checked.
 Runtime artifact downloads stream into a temporary file, using one request
 while it succeeds. A broken connection retries within the bounded download
 deadline, resuming from the last written byte when a checksum or HTTP validator
@@ -1740,6 +1940,17 @@ Missing login, unavailable native measurements and an unsupported terminal
 utility remain explicit unavailable results; direct Cloud Code HTTP is not a
 fallback.
 
+Google may hold an account back until its owner verifies it: the login is good,
+yet every request is refused with `VALIDATION_REQUIRED`, and signing in again
+changes nothing. The CLI writes the reason and the verification link only to its
+own log, which the probe reads before it is removed
+(`parseAntigravityVerification`). The reading is then `error:
+account_verification_required` with `verification_url`, accepted at every
+boundary only as an `https://accounts.google.com` page. It replaces an earlier
+reading, is never logged, and is returned only to those who may manage the Host:
+on the Host's row, the Usage page and the conversation's accounts. A new reading
+after the verification clears it.
+
 The status-line contract gives the Host structured measurements without parsing
 terminal output. QuotaKit was evaluated, but the native CLI already supplies
 the lifecycle and keeps credential refresh with the selected installation.
@@ -1819,12 +2030,13 @@ and no `auth.json` has no managed login at all. Until MiniMax publishes a
 supported quota interface for the CLI login, the copy stays unsupported
 rather than showing guessed or zero usage; its manager may explicitly link it
 to their own Token Plan connection as its stated billing source (read on the
-control plane by `providers/planUsage`, never through the Host; the link holds
-only while the copy's `host_cli_copy_generations` marker is unchanged, which
-`recordHeartbeat` rotates under the Host row lock when a complete report brings
-back a copy the previous complete report lacked, and drops when a complete report omits it; only
-linkable ids — trimmed, 1–64 characters, once per runtime + installation — get
-a marker, and other reported ids never fail the heartbeat). The control plane caches the answer in
+control plane by `providers/planUsage`, never through the Host). Per-copy
+generations rotate under the Host row lock on complete inventory changes.
+The [plan link rules](provider-policy.md) also recognize continuous managed
+upgrades and rollbacks through `managedPlanContinuity.ts`. The command journal
+distinguishes package replacements from PATH updates and native CLI updates
+that share the runtime change log. This leaves session generation checks,
+dispatch, login and native quota probes unchanged. The control plane caches the answer in
 `host_runtime_usage` and folds in the live reading a finished Run carries
 back, and shows it beside the copy on the host card. The scheduler task
 `host_usage_quota_refresh` runs the regular sweep. Every
@@ -1897,11 +2109,24 @@ finds out on the request it is waiting for rather than on someone's laptop
 minutes later. Admission does not publish a separate option-list endpoint.
 
 A thread pins its copy (`host_threads.runtime_installation`, default
-`own`) the way it pins its adapter: the vendor session lives in that copy's
-login state. Dispatch takes `installation` on a new thread, validates it
-against the host's `installations`, and stamps it into the Run's
-`model_override_json` so the launch frame names it; the daemon launches a
-managed copy from its manifest with `HOME` set to that copy's home.
+`own`) the way it pins its adapter: own and managed copies have separate
+login state. A new thread takes the selected Runtime Profile's
+`runtime_installation`, which Task and Conversation admission refuse if the
+Host does not report it; a Task request may not name an `installation`
+itself (422). A managed upgrade or rollback moves live pins (above).
+Otherwise a dispatch whose Profile names another copy than the thread's is
+refused, unless a Conversation first replaced the thread, for
+[a Profile edit](#the-runtime-profile-one-per-agent--container) or
+[another account](#several-accounts-for-one-copy).
+
+`routeRun` checks the pin again and writes the thread's copy, or the
+Profile's for a Run without a thread, to the Run's
+`runtime_profile_snapshot_json`. `dispatchInstallation` picks the copy the
+launch frame names: an `installation` a Run still carries in
+`model_override_json`, else the snapshot's, else `own`. `createQueuedRun`
+drops that key from the override it is given. The daemon launches a managed
+copy from its manifest; for the `HOME` a Run gets, see
+[one profile per Agent × container](#the-runtime-profile-one-per-agent--container).
 
 **Login** follows the runtime's declared mechanism: `GET
 /api/v1/hosts/:hostId/installations/:runtimeKey/:installation/login/stream`
@@ -1911,7 +2136,9 @@ ACP `initialize.authMethods` is exposed without a vendor allowlist: missing
 type is normalized to Agent Auth, which invokes ACP `authenticate` with the
 advertised method id; Terminal Auth appends the advertised args and env to
 the installed Agent's normal command and runs it to completion before the
-capability is probed again. The daemon advertises ACP Terminal Auth only when
+capability is probed again. An ACP or CLI login that fails or is abandoned
+reports an unknown login state, since an earlier login may still be there; the
+next probe says which. The daemon advertises ACP Terminal Auth only when
 the host can actually provide the required PTY. Terminal commands use a PTY
 from `script(1)` (no native addon on the host; Windows does not provide that PTY), with `HOME`
 set to that copy's home and the same per-runtime vendor credential filter a
@@ -2011,8 +2238,9 @@ server-side login engine that once owned the server host's own profiles is
 gone (ADR 0016 §7), and the built-in host logs in through this same terminal.
 The daemon terminal never reads or copies credential contents.
 
-**Guided sign-in (Codex, Claude Code).** A daemon that declares the
-`guided_login` capability accepts `guided_flow` on the same login stream and,
+**Guided sign-in (Codex, Claude Code, Antigravity).** A daemon that declares the
+`guided_login` capability (`antigravity_guided_login` for Antigravity, which
+came later) accepts `guided_flow` on the same login stream and,
 instead of a terminal, sends typed prompts (`packages/protocol/src/guidedLogin.ts`).
 Codex runs its own `codex app-server` and calls `account/login/start`:
 `chatgptDeviceCode` always first. `chatgpt`, which ends on a loopback address
@@ -2021,13 +2249,29 @@ a `localhost` address bar proves nothing, and a version without device codes
 is reported (`unsupported`), never switched over. Claude Code runs its own
 `claude auth login --claudeai` over plain pipes: the link that ends in a code
 is read from its output, and `BROWSER` points at a scratch script that records
-the loopback link instead of opening a window on the Host. On the Host that
+the loopback link instead of opening a window on the Host. The printed link is
+taken in both official forms: older versions name the official code page
+(`/oauth/code/callback`) in `redirect_uri`, newer ones (2.1.341 on) print a
+short link on the official authorize page that names no return address. A link
+that names any other address, or is not on an authorize path, is not offered. On the Host that
 loopback callback finishes it; elsewhere the person enters the one code Claude
-shows. Both run in the copy's login HOME, so the CLI alone receives and stores
+shows. Antigravity runs `agy acp --login` over plain pipes, or `agy login
+--no-browser` while its newer kind of session is active: it prints a Google link
+that ends on Google's own `antigravity.google/oauth-callback` page, which shows
+the code. The person enters the code or that page's whole address; the browser
+and the daemon each take the code out of it only when page and `state` are this
+sign-in's (`codeOfReturnPage`), because the CLI itself treats any address as a
+code. The ACP method `oauth-personal` needs a browser on the Host's own screen,
+so the page offers the guided one in its place and keeps the CLI's terminal
+method as the terminal. All run in the copy's login HOME, so the CLI alone receives and stores
 the credential. The daemon, the server's login stream and the browser each
 refuse a link that is not the vendor's official page (`isOfficialLoginPrompt`);
 the server then closes the session and reports `unavailable`.
 
+What the person brings back is either a code or an address, and the two never
+mix (`looksLikeLoginAddress`): the page sends a code through `login/input` and
+an address through `login/callback`, and the daemon judges an address that
+arrives as input as an address too, so the CLI never receives one as a code.
 A pasted return address is delivered only when it is the one this
 authorization named in its `redirect_uri`: the same host as written
 (`127.0.0.1`, `localhost` or `[::1]`), port, path and `state`, with a `code`
@@ -2041,6 +2285,13 @@ existing owner/admin-gated channel once; it, the links and the program's own
 response are never logged, and vendor output is shown only as a classified
 outcome. After the vendor reports success the Host
 re-reads the copy's login state, and only that answer marks it signed in.
+When it cannot read the credential the state stays unknown (`logged_in: null`,
+`not_verified`), never signed out. `unsupported` means the program itself said
+it has no such login; one that did not start, answer or finish its support
+check is `unavailable`, with its redacted reason, and can be retried. A cancel
+stops the program first, waits for it to exit (bounded), then re-reads the
+login and heartbeats, since the credential may have been stored just before;
+the page therefore claims nothing about the copy after a cancel.
 Refusal, expiry, cancel and a lost connection end the attempt; Retry starts a
 new one. A daemon without the capability, or a CLI too old for it, offers the
 terminal above, which stays one press away in every case.
@@ -2058,7 +2309,9 @@ the bytes.
 from the login spec (`logout_command`, or `managed_logout_command` inside a
 managed tree: `claude /logout`, `codex logout`, `opencode auth logout`), or —
 for a registry agent Rainver logs in through its fixed `<entry> login` — that
-same entry's `logout`; anything else is refused (422), never guessed. It runs
+same entry's `logout`, or the copy's own where the Host reports
+`logout_available` ([Antigravity](#antigravity-login-files)); anything else is
+refused (422), never guessed. It runs
 in the copy's HOME on the same PTY terminal, so OpenCode's picker over stored
 providers works as the "remove one account" it is. A CLI whose credential
 file holds several accounts declares `accounts_format` in its login spec
@@ -2078,7 +2331,10 @@ dynamic adapter `acp_<id>` (`runtimeAdapters/dynamicSpecs.ts`) whose command
 is its adapter type and whose only copies are managed ones
 (`remote_host_only`, low trust, `credential_mode: "cli_profile"`, so
 `supportsRuntimeBackendMode` admits only `runtime_native`). Every process
-reloads the enabled set at startup and every 60s. Disabling is refused (409)
+loads the enabled set and the last stored registry answer before it listens
+(`acpAgents/specRefresh.ts`; a Host connected earlier would not be asked about
+these agents and would report their copies gone), then refreshes both every 60s,
+reading the registry itself in the background. Disabling is refused (409)
 while any host still reports a copy (`GET /api/v1/acp-agents` lists
 `installed_on`), so nothing is orphaned on a machine and no pinned thread
 stalls silently. Managed copies follow ADR 0016 §7; the
@@ -2197,7 +2453,10 @@ before prompting. A Run whose selections came from saved settings rather than
 its request carries `acp_session_config_source: "saved"`; for those the
 controller can skip a non-model option or value the live session no longer
 offers or does not apply, keeps the runtime default for that option, and lists it in the protocol result's
-`dropped_session_config` instead of failing the Run. A conversation’s model
+`dropped_session_config` instead of failing the Run. An option the runtime sends
+without a `category` is compared as `category: null`, the shape the picker saves.
+A saved toggle that is off is not reported when the current model has no such
+toggle (Claude offers `fast` only on models that support it). A conversation’s model
 stays in the request even when the Host’s cached picker omits it. If the live
 session cannot honour it, the Run stops before prompting. Each response replaces the option snapshot because a model
 change may change available reasoning levels. There are no `set_model`,
@@ -2664,13 +2923,41 @@ The Agent uses its normal terminal. No new command tool is added.
   - A runtime's exit does not end a background command it started with
     redirected stdio.
   - The remaining members get SIGTERM, then SIGKILL after 5 s.
-  - On Linux, liveness is read from `/proc` and ignores zombies.
+  - It is over once nothing of it is left, or only zombies, which run nothing
+    and may never be reaped. The kernel answers the first for the whole group at
+    once (`kill(-pgid, 0)`). The second is read from `/proc`, one process after
+    the other, and a member can meanwhile start another one and then end or leave
+    the group. So it holds only if every listed process was there at its turn and
+    could be read, and each zombie, and each process that could have left the
+    group (it leads a session, or is in the group's), was already that at the look
+    before.
+  - It also needs a `/proc` that lists every process, which its mount tells
+    (`/proc/self/mountinfo`), not what it lists: a procfs of the daemon's own PID
+    namespace in a `hidepid` mode known to list them all. That a process is
+    listed and that it can be read are two conditions:
+
+    | `hidepid` (systemd `ProtectProc=`) | Lists every process | Only zombies left |
+    |---|---|---|
+    | none, `0`/`off` (`default`) | yes | over |
+    | `1`/`noaccess` (`noaccess`) | yes, but may refuse to have some read | over if each could be read, as when the daemon is in the group of the `gid` option; otherwise asked again |
+    | `2`/`invisible`, `4`/`ptraceable`, any other | not provably: process 1 and a zombie can be listed while a member that runs is not | asked again, also if the `gid` option would show all |
+  - What was sent proves nothing. `kill` succeeds if it reached one member, and
+    another user's (such as one started with `sudo`) may not be the daemon's to
+    signal. A member that `SIGKILL` did not reach is waited for.
+  - Whatever cannot be told counts as running and is asked again:
+    - Processes that come and go elsewhere on the machine only delay the answer,
+      until a look at which none was gone before its turn. Many thousands started
+      per second can delay it by seconds.
+    - Zombies that nobody reaps keep the group open where `/proc` does not
+      provably list every process or refuses to have one read, and on another
+      system than Linux.
   - Stop, failure and reconnect go through the same two paths.
   - In a strict namespace, bwrap's PID namespace already ends everything
     inside it.
   - On a trusted Host, a process that leaves the group on purpose (`setsid`,
-    double fork into a new session) is outside what the daemon can see or end.
-    This is not containment against a hostile process.
+    double fork into a new session) is outside what the daemon can see or end,
+    and may be missed if it comes back. This is not containment against a
+    hostile process.
 - While held:
   - install, registration and removal of lark-cli are refused;
   - the account's setup, login and logout are refused with
@@ -2753,7 +3040,11 @@ capabilities, applies the daemon's complete workspace Location reports, and
 answers `hello_ack { host_id, runtime_probes, host_liveness: true }`)
 and `heartbeat` (refreshes `last_heartbeat_at`, reported capabilities, and
 Location branch/head/dirty/readiness). A remote Location omitted from a
-heartbeat is marked `execution_ready = false`. On socket close, the host is
+heartbeat is marked `execution_ready = false`. A daemon repeats its whole
+report every 15 seconds. What says the same as before is not written again: the
+capabilities and managed workspaces keep the stored value, and an unchanged
+Location is only marked as seen (`last_seen_at`) every 5 minutes. So nothing
+that differs at every heartbeat belongs in `capabilities_json`. On socket close, the host is
 marked `offline` immediately; Host liveness remains distinct from Location
 readiness.
 A `hello` reporting a daemon older than `MIN_HOST_DAEMON_VERSION`
@@ -2898,6 +3189,11 @@ otherwise succeeded, it attempts to write `verdict.json` with
 `state: "unconfirmed"` immediately. Lack of confirmation alone neither
 triggers a retry nor fails the Run. Failed delivery sets the Run's exit
 code to 1.
+The control plane keeps the first `HOST_RUN_DIFF_MAX_CHARS` of a diff's text,
+so the daemon sends no more than that, marked `truncated`; such a diff is
+never confirmed. Its recovery copy holds the whole text in `diff.patch`,
+outside the receipt's JSON. A refusal is read from the response status also
+when a proxy answers with a page: 413 is final, 502 is retried.
 `deliveryRecovery.ts` delivers kept copies again at each connection
 (`hello_ack`), one pass at a time and at most 100 copies per pass,
 skipping copies under 60 s old. A copy is removed only when every part lands
@@ -2907,7 +3203,7 @@ refuses (`attempt_ended`, `attempt_superseded`, `run_not_on_host`, an
 invalid payload) or accepts without confirming — it gets `verdict.json`
 `{version: 2, state: "refused"|"unconfirmed", reasons, pending_diff,
 pending_files, output_files, reclaimable: false}` naming what is still only
-there, and is not retried again, but is kept: no copy is removed by age. A
+there, and is not retried or read again, but is kept: no copy is removed by age. A
 verdict written before receipts existed (no `version`) is judged again
 without an upload: an empty copy is removed, and one with diff text or files
 is kept with `reclaimable: false`.
@@ -2992,7 +3288,7 @@ a rotation or reset, run after it — held for the subscription window, say)
 records only that it was the last Run: the retired session is never written
 back, nor its identity digest or occupancy. Clearing the id matters: retrying
 an already-broken vendor session id does not recover the session. It is called
-from the durable `host_thread` step in `runs/runSettlement.ts` (via
+from the durable `host_thread` step in `composition/runSettlement.ts` (via
 `server/src/modules/hosts/threadOutcome.ts`'s `recordHostThreadOutcome`)
 when the Run is hard terminal, through `PgHostThreadRepository.settleRunOutcome`:
 the outcome is written only if no newer Run reported, and the Run's own claim
@@ -3050,7 +3346,10 @@ window (`handoffBudgetTokens`), carrying `manual_summary` and the
 (`selected_users` inheriting the Run's grants). A second `handoff.write` in the
 same turn replaces the first. When the turn ends, `runs/chatTurnFinalizer.ts`
 posts a Room system notice (`host_thread_event: context_summary`,
-`execution_details.artifact_id`). The session continues unchanged; the
+`execution_details.artifact_id`). It also says when the turn wrote no summary, was
+stopped or failed, then with the reason: the transcript shows this turn nowhere else, so
+it is [never unread](agent-attention.md#opening-it-clears-it). An idle summary, which
+nobody asked for just then, says nothing either way. The session continues unchanged; the
 summary ends with a pointer to `conversation.search` / `conversation.read` for
 what it left out.
 
@@ -3060,7 +3359,8 @@ session that summary describes, `last_run_ended_at` and the runtime's declared
 `prompt_cache_ttl_seconds` (`RuntimeAdapterSpec.usage`). The conversation
 preflight turns these into two notices before a send — continuing resumes the
 full session, and the vendor's prompt cache has gone cold so the next turn
-rewrites its context — and acts on neither.
+rewrites its context — and acts on neither. The owner may have a long idle
+session summarized before that happens ([Idle summary](rooms.md#idle-summary)).
 
 Restart from summary (`RoomRosterService.restartFromSummary`, `POST
 .../restart-from-summary`, same guards, 409 when the current session has no
@@ -3101,8 +3401,28 @@ for a known native Claude model change. The Host must support read-only
 workspace access. Delegated work reaches this path after the quota and turn
 gates, before its first execution attempt. Admission checks whole-thread
 read access and bounds source occupancy to 65,536 tokens and half its
-observed window. It budgets the pending request and standing context before
-asking for a bounded summary. The original Run waits without an execution job while
+observed window. Before asking for a bounded summary it checks two separate
+limits. The request must fit the summary budget, and the summary and the
+request together must fit twice that budget at settlement. The request is what this
+turn alone delivers: a Room message as its launch renders it, with attachment
+descriptors and quoted history, or a delegation's instruction. The links and path
+lines the launch attaches for referenced files and input resources count there too,
+from stored paths, with each file's link in the encoded form the Host gives it and a
+reserve for the Host's own root (`loadConversationLinkBlocks`); no file content is
+read. A manual retry attaches stored snapshots instead and never replaces its
+session. The Room standing
+context is not counted there, because every fresh session receives it. The
+whole opening (standing context, summary and request) must fit the target
+model's window after the output reserve, provider overhead and optional
+Runtime Context allowance (`replacementFitsWindow`). It also counts what the
+launch adds: Agent and Project instructions, the Project brief, declared Data
+Packs, briefing references and a framing reserve (`replacementInputs`). Staged
+Note material is reserved by its stored length and is not released before
+launch (`stagedPromptReserve`). An opening that cannot be bounded, with an image
+in its message or references pinned in the Setup, keeps the source session. The standing
+context is sent once, rendered for the new session. Admission, settlement and summary
+reuse all check the window. An opening that does not fit keeps the source
+session. The original Run waits without an execution job while
 a separate Run, with only the handoff tool, writes the summary. Durable
 settlement checks the source session and current Room audience, stages the
 replacement and enqueues the original Run once. A failed summary leaves
@@ -3433,10 +3753,10 @@ Task's declared outputs.
 **`required_sandbox_level`** affects both routing and launch.
 [`dispatchIsolation`](#dispatch-egress) maps the Run's `read_only` to
 `isolation.sandbox_mode = read_only` and every other level to `read_write`.
-On a paired Host, `read_only` selects `personalRead`. With `read_write`, a read
-attachment carrying `execution_workspace` selects `personalMixed` despite the
-writable main workspace. Both [personal namespace paths](#personal-namespaces)
-require verified read-only mounts and leave the Host's trust mode unchanged.
+On a paired Host, `read_only` selects `personalRead`. With `read_write`, a
+`read` attachment still selects a namespace, in which the main workspace is
+writable. Both [personal namespace paths](#personal-namespaces) require verified
+read-only mounts and leave the Host's trust mode unchanged.
 
 `projectFolders/sandbox.ts` and its B62 guard stay, because code-patch apply
 and rollback still touch server-host
@@ -3462,13 +3782,34 @@ An enforced read-only launch mounts all workspace attachments read-only, even
 with a write grant. Both [personal namespace modes](#personal-namespaces)
 require verified support and refuse native fallback.
 [`launchLeasePlan`](../../packages/host-daemon/src/execution.ts) receives
-`config.trust === "strict" || personalRead`, so `personalMixed` uses writer leases.
+`config.trust === "strict" || personalRead`, so a writable Run in a personal
+namespace uses writer leases.
 Readers share the primary Location id (when present and no `taskKey`) and
 ordinary attachment ids. Writers take those ids exclusively for the primary
 and write-granted attachments only. A primary
 [`review_commit`](../../packages/host-daemon/src/workspaceReview.ts)
 review on a capable personal Host also shares the existing worktree key, waits
 for active commands and verifies the frozen branch tip, HEAD and clean tree.
+An observing launch (`isolation.observe`, a coordinator woken while its Agents
+write) takes only the shared repository gate: it starts beside the writer in the
+same worktree, enforced read-only, and records no diff or baseline. The worktree
+must be the Location repository's own, as for any other Run in one, until the
+launch starts. A Host
+declares support as `workspace_read_only.observe = 1`.
+<a id="worktree-lease"></a>*The worktree itself* has a lease of its own beside
+the Task or workspace key, `worktreeLeaseKey`, which orders its changes and the
+host commands that look for it. A command shares it from before it looks for
+the worktree until it is over. Whatever makes, replaces or removes the worktree
+has it exclusively: a launch from when it holds everything else until the
+worktree is prepared, or for a review verified, and `withTaskHeld` and a
+publication into another workspace throughout, refused rather than waiting. So
+a command never finds a worktree half made or gone for the moment, nor takes
+its absence for a Task that was worked on in place, and none is changed under a
+command. A command does not wait for a Run, which has given this lease back
+before it starts, and can run beside it in its worktree. Waiting is in order of
+arrival and ends with a stop or a revocation like any other lease. The key sorts
+behind all others, so who holds it waits for nothing else;
+`prepareExecutionWorkspace` gives it back while it waits to capture a baseline.
 A regular `taskKey` replaces the primary id. It and every `execution_workspace`
 attachment worktree key stay exclusive even on a read-only launch.
 The primary path (including managed roots) and its `workspace-git` key
@@ -3480,6 +3821,180 @@ keys require explicit `read_only` to share. Launches share the separate
 repository reached. Branch alignment takes it exclusively.
 [Lease acquisition](../../packages/host-daemon/src/locationLease.ts)
 sorts and deduplicates each set of requests, with exclusive taking precedence.
+
+<a id="launch-place"></a>*Where a Run works is found once*
+([`locationPlace.ts`](../../packages/host-daemon/src/locationPlace.ts)), before
+its leases are decided: the path as registered, the directory it leads to with
+no link left in it, and what Git says there: the canonical repository and, for
+a Task, what kind of checkout it is (`IdentifiedPlace`).
+`canonicalPath` has the system resolve the links: `..` in one is the parent of
+the directory reached so far, which can be another than its text folds to. A
+path that is not there yet keeps its name, for leases to be planned on it. One
+that goes back up from something that is not there leads nowhere: it has no
+directory, a Run or command there does not start, and it overlaps no other. The
+Run is told that path. The Host uses that directory for everything else: leases,
+the check for a repository, the process's own working directory, what a
+namespace mounts at the path (`StrictBind.source`), inputs, the baseline and
+what is delivered at exit. It never goes through the link again. Two looks
+(`lookAgain`) compare the place with what the registration names by then. Git
+is asked first and the registration read last. That what Git was asked about is
+still on disk as it was is checked after both, without a wait, so a repository
+that comes or goes during a look is a change too. `repositoryMarks` tells for
+that what Git finds from the directory, by its rules: the first one, there or
+above, with a `.git` that is a repository, or a file, as in a linked worktree of
+this Host's or a person's, or that is itself a bare one. A repository has a HEAD
+that can name something, and objects and refs in the directory that is its own or
+its `commondir` leads to. A `.git` that is a file and leads to none fails, as it
+does for Git. Which directories these are counts, not how a path to them is
+written, nor what a commit changes. Nothing else does: no file of a project
+whatever its name, no empty `.git`, and nothing above the repository found. Only
+where a Task was to get a worktree is any `.git` directory that comes or goes a
+change, as a checkout by it is not to be worked in (`checkLocationRepository`).
+Where a Task is to work in the checkout because that has no commit, so is
+anything that could give it one (`unbornMarks`: HEAD, the refs it leads to, and
+where refs are packed):
+- With the leases held, after every wait and before anything is prepared. A
+  Location that leads to another directory, or is no longer registered, is
+  refused with `workspace_location_changed`, also when it leads to a repository
+  held for an attachment. The same directory with another answer from Git is
+  no refusal: the Run it waited for may have run `git init` or made the first
+  commit. What to hold is then decided anew, below.
+- As the last wait of every launch, together with all of its attachments
+  ([the last look](#last-look)). By then any difference is refused, the first
+  commit of a checkout a Task was to work in included. For a Run in a worktree,
+  a merge's included, the place is its working directory there; its Location no
+  longer matters. The worktree must still be one Git can use, and the
+  repository's by the entry found when it was prepared (else
+  `execution_workspace_git_entry_unverified`), which is also the one mounted.
+
+<a id="last-look"></a>*The last look.* `refusedUse` (`src/worktreePlace.ts`) is
+the last wait before anything is started, a Run or a command. It is given all
+that is about to be used (`PlaceUse`), each with what it is refused with: the places it rests on and,
+of a worktree, what one look at it found (`WorktreePlace`: its root, its entry,
+the directory used). Mounts, `RAINVER_WORKSPACE_ACCESS` and the roots of inputs
+come from the same records. Looks taken one after another would let the first go
+stale during the next. So there is one (`lookAgain`), for every place and the
+top of every worktree, and after that, without a wait, what Git does not tell of
+a worktree: it is still the repository's by the same entry, as another worktree
+of that repository would not be, and the directory used is still one in it and
+no link. The first that is not so is what the refusal names.
+
+To recognise a worktree is less than to use it. `ownEntry` compares the paths
+between worktree, entry and repository as text, and allows an entry without
+`commondir`: upkeep must also find a worktree that Git can do nothing with, to
+keep what is in it. For what is to be started in one, the same paths are
+followed on disk (`leadsFrom`), and the last look has Git's answer for it.
+
+*Deciding anew.* [`planLaunch`](../../packages/host-daemon/src/launchPlan.ts)
+decides the leases and whether a Task gets a worktree, from what was found and
+without looking anything up. When Git's answer changed, the launch gives all its
+leases back and queues again behind whoever waits: taking more beside those it
+holds could have two launches wait for each other. Its own directory and those
+of its attachments stay the ones first found. Only Git is asked again, in those
+directories. An ordinary attachment that was in the same repository as the
+workspace, or like it in none, and is again, goes with it. Any other keeps the
+repository it was admitted with, and the later looks refuse it if that is no
+longer so. A launch decides at most `LAUNCH_PLANS` times (no repository, one
+without a commit, one with), then it is refused with
+`workspace_location_changed`. It can be stopped throughout, while it queues
+again included.
+
+<a id="command-place"></a>*Where a command runs* is held to the same record
+([`commandPlace.ts`](../../packages/host-daemon/src/commandPlace.ts)).
+`commandLocation` is the one reading of which Location a `command_run` names,
+in its `workspace` or by `workspace_location_id` alone; a `scratch_workspace`
+or managed one names none. Once the command is let into that Location it is
+looked up in what is registered by then, and its repository is held. All else
+follows from that one look, not from the Location again:
+- *In place* the command is told the path as registered. The directory found
+  is its working directory, what a namespace mounts at that path, and what
+  `report_entries` lists. It need not be in a repository.
+- *In a worktree* it runs in that of the repository held, looked for in the
+  directory found (`findCommandPlace`), first of all and again at the end.
+  Without one a Task's command runs in place and that of an
+  `execution_workspace` is refused with `execution_workspace_missing`. A Task's
+  worktree that is there but broken, or whose Location leads to another
+  repository or to none, is refused (`existingTaskWorktree`), never replaced by
+  the checkout. So is a command whose Task gets or loses its worktree in between.
+  This Host does neither while the command is there
+  ([its lease](#worktree-lease)); others can, so that there still is none is
+  checked with the last look, after its last wait.
+
+`confirmCommandPlaces` is the last wait of every command, native or in a
+namespace, and supplies what it is told and what is mounted, of where it runs
+and of its [attachments](#command-attachments) alike. It finds all of them again
+as at first, which takes several waits, and then compares all they rest on
+together, by [the last look](#last-look). Only the check for a revocation, which
+comes before any other refusal, and the spawn follow, without a wait.
+
+A Location that leads to another directory or repository, or is no
+longer registered, is refused with `workspace_location_changed`, also when it
+leads to a repository held for an attachment; a command in an
+`execution_workspace` keeps `execution_workspace_repository_unavailable` for
+it, or `execution_workspace_missing` if the look for its worktree finds no
+repository there. Unlike a launch, a command never decides anew what to hold.
+
+A review is held to two places at both looks: what it works in, and the
+Location its worktree is of, as registered now. That must also lead to the
+repository held, and the worktree be that repository's own, at the last look by
+the entry found when its version was verified. Any difference is refused with
+exactly `execution_workspace_review_unavailable`, with no guidance
+after it: the server records a refusal only by its bare name
+(`recordReviewRefusal`) and would otherwise leave the review pending.
+
+<a id="review-inputs"></a>*A review in a subdirectory* has the whole worktree
+mounted read-only, as a Run in a worktree of its own has. Git finds its entry at
+the top, and the frozen version was verified for the whole worktree. This grants
+nothing new: the server scopes a Run to a subdirectory only under a grant of the
+repository's root, and the frame names the root's Location.
+
+That grant's other names, the root's Location and any directory of the
+repository attached beside it, are the worktree under review too. The server
+sends no workspace for them (see "Delegated workspace placement"). A frame can
+still name a fork for one: an older server's, or one that an earlier dispatch
+bound and no Host launched. The Host recognises these by the Location of the
+workspace they are sent with (`underReview` in `src/workspaceReview.ts`), and
+resolves each in the verified worktree while it prepares the attachments. The
+read-only mount, the path in `RAINVER_WORKSPACE_ACCESS` and an input by that
+Location are all that one directory. The fork is prepared and its launch
+reported, because the server waits for that before it can save it, but the Run
+is given nothing of it, so what becomes of it later does not keep the Run from
+starting. The worktree under review is itself never prepared. An
+attachment of any other Location keeps its own fork and its own errors, even if
+that Location leads to the same repository.
+
+All the directories attached of the reviewed version are looked up at once,
+before any fork is prepared (`reviewedDirectories`), and the review is refused as
+above if it lacks one, whether or not an input is in it. The forks the frame
+names, those of other repositories too, are still launched and reported with that
+refusal (`execution_workspace_reports`). The server settles a delegated fork by
+its launch receipt and takes no missing receipt as proof that nothing ran, so one
+that was never launched would stay pending and keep its slot from later forks.
+
+That is all these forks are launched for (`launchBoundForks` in
+`src/workspaceAttachments.ts`). Nothing is mounted, so no attached directory is
+looked up in them. Each is launched on its own: one that cannot be is logged by
+its id, has no receipt, and does not keep the others from theirs. It is tried
+once, whatever number of names it is attached by. A repository stays that of the
+first fork launched or tried in it; another fork there is refused as for any Run.
+The last wait before one is launched is a single look (`lookAgain`), after Git was
+asked of its repository: at where the review was admitted, and at whether the
+fork's Location is still registered as the directory Git was asked of. Nothing
+else is awaited before `prepareExecutionWorkspace` reserves the launch. Once the
+Run is stopped, or the review's Location is not what it was, neither that fork
+nor a later one is launched. If only the fork's own Location is not, that fork is
+logged and the others go on. A stop is also looked for before each step towards a
+fork (reading what is registered, asking Git, that look), as each can take as long
+as Git is given: what is under way is not interrupted, but nothing more is begun
+before the stop is answered. Those launched by then are reported with the stop as
+with the refusal; `inspect` answers with their receipts if that frame is lost.
+
+The review's Location is looked at again right before the attachments are
+prepared, and again when one cannot be. If it was unregistered or leads
+elsewhere, the review is refused as above. In the first case nothing is
+prepared, and a fork that was never launched stays pending. If it is what it
+was, the failure is answered by its own name. A stop comes before either.
+
 [Workspace preparation](../../packages/host-daemon/src/executionWorkspace.ts)
 briefly shares the source Location, path and Git keys only when capturing a
 baseline without an existing branch or supplied base, or refreshing an eligible
@@ -3488,20 +4003,47 @@ idle workspace against its target.
 Holders and waiters are launch attempts (`launch_id`), not logical Run ids.
 A waiting attempt emits `waiting_for_workspace`; cancellation removes only that
 attempt. Leases release in `finally` after the exit tree and diff are captured,
-or on launch failure. A queued attempt counts toward `hasInFlightRuns` but not
-`launchingRuns`; revocation also cancels waiters. Physical-path and git-common keys also serialize configured overlapping
-roots and aliases; these supplement the same attempt-scoped FIFO leases.
+or on launch failure. An attempt queued for the leases it is decided on
+(`LaunchAttempt.waiting`) counts toward `hasInFlightRuns` but does not hold up
+the replacement of a runtime. Physical-path and git-common keys also serialize
+configured overlapping roots and aliases; these supplement the same
+attempt-scoped FIFO leases.
+
+<a id="launch-stop"></a>*A stop* is a state of the attempt, not of one wait.
+`launchAttempts` has every attempt from its frame until its child is registered,
+and a `terminate` or a revocation aborts its `stopped` signal. Each request for
+a lease in its name is given that signal, also those made while its worktree or
+those of its attachments, forks of a refused review included, are prepared.
+`acquireLocationLeases` ends a wait under way with it, gives back what was
+just granted, and begins none after it. So a stopped attempt never queues again,
+whatever it was reading when it was stopped, and does not have to be looked for
+in a queue. Git that is already running is let finish. What was launched by then
+keeps its receipt, and the answer is that the Run was stopped.
+
+<a id="launch-answer"></a>*The answer* of an attempt, its `complete`, is sent by
+one function (`completionOf` in `src/execution.ts`) from when the attempt holds
+anything until its child has exited. The attempt has the attachments prepared for
+it (`LaunchHold.attachedWorktrees`) each from when that one's receipt is written,
+not once all of them are, and the answer has the receipts of those
+(`execution_workspace_reports`) however it ends: refused, stopped, failed at a
+later step, or run. A repository attached by several names is there once. One that
+was not prepared is not, nor is the worktree the Run itself works in, which is
+reported as `execution_workspace` and only by a Run that ran.
 
 <a id="review-diffs"></a>Read-only reviews observe Git-visible content.
 Ignored files can escape detection and external writers can change the tree.
-When `taskWorktree` exists, its `startCommit` supplies the baseline.
-Otherwise the daemon tries to capture the starting tree.
+`personalRead` always tries to capture the starting tree, in a `taskWorktree`
+of its own too. For any other Run, an existing `taskWorktree`'s `startCommit`
+supplies the baseline. Without one the daemon tries to capture the starting tree.
 
 - On a personal Host, `personalRead` captures tree IDs in a read-only
   namespace with a disposable index and object store outside the repository.
+  In a worktree that is the tree of all of it, also for a Run that works in a
+  subdirectory.
   Clean filters cannot write back to the workspace. Comparing the baseline
   and exit IDs yields `""` for a match, `External workspace change during read-only review`
-  for a mismatch and `null` if either is unavailable.
+  for a mismatch and `null` if either is unavailable. A commit never stands in
+  for an unavailable tree.
 - A strict Host can collect actual diff text from the baseline to the exit
   tree. Without a baseline, `captureWorkspaceDiff` falls back to HEAD or
   the empty tree if HEAD cannot be verified. This can include pre-existing changes.
@@ -3520,17 +4062,42 @@ Review reports go to `RAINVER_OUTPUT_DIR` as ordinary outputs.
 the daemon cancels that attempt's wait or signals that attempt's process and
 nothing else; a `terminate` without one cancels every queued attempt of the
 run and signals its running one. An attempt still being prepared — resolving
-its workspace, or between being granted its leases and spawning — is marked
-stopped and completes without starting (`launchingRuns` and the stop marks are
+its workspace, or between being granted its leases and spawning — is
+[stopped](#launch-stop) and completes without starting (`launchAttempts` is
 kept per launch attempt, so a retry's cleanup never clears an earlier
-attempt's entry). `HostConnectionRegistry` owes a host every
-stop it could not deliver — a `terminate` while the host was offline, and a
-forced stop for each dispatch given up as `host_disconnected` after the
-reconnect grace window — and sends them, by launch, when the host
-reconnects, so a launch the daemon still had queued for its directory never
-starts after the server reported it failed. A revoked host is owed nothing
-(`forgetRevokedHost`): it never reconnects, and its daemon stops its own Runs
-on the revocation close.
+attempt's entry). A host is owed every stop it was not handed, at its own
+strength, graceful or forced (`LaunchStops`): one asked for while the host was
+offline, one whose send threw on a connection still counted online, one whose
+connection was lost before the host answered, and the forced stop of each
+dispatch given up on: `host_disconnected` after the reconnect grace window, a
+time limit, or a launch frame whose hand-over threw (the host may have it). They are sent, by launch, when the host reconnects, so a launch
+the daemon still had queued for its directory never starts after the server
+reported it failed; one that cannot leave then stays owed and holds up none of
+the others. A graceful stop is owed as graceful: the daemon escalates it itself
+5 s after its signal. `sendTerminate` returns false for a stop that is only owed.
+The daemon's `complete` for the launch ends the debt. Up to 500 are kept for one
+host; past that the oldest graceful one is lost before any forced one. A revoked
+host is owed nothing (`forgetRevokedHost`): it never reconnects, and its daemon stops its own
+Runs and ordinary host commands (`runHostCommand`) on the revocation close.
+
+A launch has one stop at a time, whoever asks for it: a person, the Run's
+cancellation Job, a time limit, checkpoint recovery or the launch's own adapter
+(`hosts/launchStops.ts`, behind `HostConnectionRegistry.stopAttempt` and
+`sendTerminate`). It sends one graceful `terminate`, waits 5 s, sends one forced
+`terminate` and waits 2 s. A request that arrives meanwhile joins it, gets the
+same outcome and can only move it forward: one that asks for a forced stop ends
+the grace at once, and none restarts or shortens it otherwise. Only the Host's
+own `complete` for that launch confirms the stop, or the launch turning out
+never to have left this server; `endDispatch`, where the server gives up on a
+dispatch, confirms nothing. Before forcing, a launch given back unsent ends the
+stop without a signal. On a new connection the current signal is sent again,
+since the last one may have been lost with the old socket, and the time already
+waited still counts. A stop whose signal cannot leave ends unconfirmed at once.
+Every step has a timer, so no stop outlives its seven seconds by more than the
+bounded two-second reading above; `RunExecutionControl.stop` gives each of its own
+readings of the attempt 5 s, and one that takes longer leaves the stop
+unconfirmed. After a server restart nothing is under way, and the cancellation Job starts a new stop from
+the recorded launch.
 
 Server side, `HostConnectionRegistry.receiveWaitingForWorkspace` marks the
 live dispatch (nonce-checked) until `launched` or `complete`;
@@ -3571,7 +4138,9 @@ subdirectory, a `.git` file pointing elsewhere) or an unborn HEAD (a freshly
 `git init`ed managed folder) runs the Run in place under the Location's lease,
 with `git_before`/`git_after` as for any in-place Run; a real `.git` directory
 that is git's common directory with a commit gets the worktree; a real `.git`
-directory git fails or refuses on (a planted `core.worktree`, a broken HEAD)
+directory git fails or refuses on (a planted `core.worktree`, a broken HEAD, a
+branch whose commit cannot be read, or a ref Git skips as broken with no more
+than a warning: `readRefsUnder`), or a Location that cannot be looked at,
 fails the launch ("This Location is a git checkout Rainver cannot make a Task
 worktree of: …"), as does a worktree that cannot be prepared — a Task never
 falls back to writing a checkout that is a repository. The branch is never
@@ -3675,7 +4244,9 @@ the worktree, and the worktree is kept after `complete`.
 *Verification.* The server verifies in the Task worktree — a `command_run`
 whose workspace names the Task runs there when the worktree exists (a
 read-only check: it changes nothing in the repository), in the Location when
-none does, and errors when an unrecognised directory is there — and git-backed verifiers diff against the reported start commit
+none does, and errors when an unrecognised directory is there, also when the
+Location is no longer in its repository ([where a command
+runs](#command-place)) — and git-backed verifiers diff against the reported start commit
 (`base_commit_sha`).
 
 *Settle.* After verification, whatever the Run's outcome — also for a Run
@@ -3726,7 +4297,10 @@ how long to wait (`deferForHostAnswer`), whether a Location can still answer
 resolves it (`taskWorkspace`), the owed-settle predicate — is
 `hosts/taskBranchRequests.ts`, which neither imports. The daemon
 removes the worktree, deletes exactly `refs/heads/rainver/task-<task_id>` by
-compare-and-swap and drops the Task's record.
+compare-and-swap and drops the Task's record. The worker registers the shared
+`task_merge` job in `composition/taskMergeHandler.ts`. It checks the stored merge row
+to dispatch to the Task branch merge or workspace integration and routes exhausted
+attempts to the corresponding finalizer.
 
 *Sweep.* On connect (after `hello_ack`) and every 24 hours the daemon sweeps
 Task worktrees last used more than a day ago (the record's `updated_at`, else
@@ -3980,7 +4554,8 @@ around it. The namespace uses `--die-with-parent
 through `sh -c` so it can report `ready` on fd 3 before `exec`ing the runtime:
 "the namespace could not be built" and "the runtime exited immediately" are
 the same exit code otherwise, and the daemon says which in the `complete`
-frame's error.
+frame's error. One reader (`onNamespaceReport`) takes that report for a Run and
+for an [ordinary host command](#ordinary-host-command-answer) alike.
 
 Each path is bound **at its own path**. The daemon is the only component that
 resolves paths at all (B64), and everything it has already materialized for
@@ -4090,9 +4665,31 @@ When a namespace launch omits `isolation`, the daemon defaults to a read-only
 workspace and `none` egress. Ordinary native launches on personal Hosts use
 the machine's network and take exclusive write leases even without `isolation`.
 Two personal launch paths use the namespace builder instead. An explicit
-`read_only` selects `personalRead`. Otherwise a read attachment with
-`execution_workspace` selects `personalMixed`. Both require verified read-only
-mount support and fail without a native fallback. Both apply `--unshare-net`
+`read_only` selects `personalRead`; otherwise any `read` attachment takes the
+Run, writable main workspace included, into a namespace (`needsReadOnlyNamespace`,
+the same condition as for a [host command](#ordinary-host-command-answer)). Both
+require verified read-only mount support and fail without a native fallback.
+
+What is used in place keeps the Git it has natively, also as a linked worktree,
+whose repository is elsewhere: the namespace mounts the Git directory of the
+main workspace and of each ordinary attachment, writable where the checkout is
+(`repositoryBinds`). It is mounted read-only where it shares a directory with a
+`read` attachment, as when the Run works in a linked worktree of the checkout it
+may only read, and where it is the Git directory of a checkout attached as
+`read`, also one kept elsewhere (`--separate-git-dir`). The Git entry of a
+linked worktree attached as `read` is read-only in any case. A Location below
+the top of a checkout has no Git in a namespace: the rest of the checkout is not
+mounted, so Git stops at the mount, and would otherwise take the rest for deleted.
+
+A directory the Run may write in must not overlap one attached as `read` or the
+Git directory of a checkout attached as `read`, nor have a file that is by hard
+link also in one attached as `read`, as two installations from one package store
+can (`sharedFile`): each refuses the launch. Other hard links in it, and
+symlinks, do not matter. In the Run's own profile, HOME and output any hard link
+refuses it (`assertReadOnlyBinds`). A host command is not checked for shared
+files.
+
+Both apply `--unshare-net`
 for `none` and share the machine's network for `default` and `install`,
 without the daemon's proxy.
 
@@ -4195,9 +4792,48 @@ the Run cannot write, with no error.
   for a launch still queued for its Location's lease removes it from the
   queue and answers `complete` without starting it; a `terminate` naming a
   `launch_id` reaches only that attempt.
-  A `host_revoked` or `invalid_token` policy close is terminal rather than a
-  reconnect: the daemon removes its local registration, terminates active Run
-  process groups, and exits successfully so systemd does not restart it.
+  On a paired Host a `host_revoked` or `invalid_token` policy close is terminal
+  rather than a reconnect: the daemon removes its local registration, terminates
+  the process groups of active Runs and ordinary host commands
+  (`runHostCommand`), starts none that still waits or is being prepared, and
+  exits successfully so systemd does not restart it. A `command_run` with
+  `development_verification` is not such a command; it ends with its Run (see
+  [Development verification](#development-verification)).
+  <a id="ordinary-host-command-answer"></a>
+  The answer of an ordinary host command says what it was stopped for. Its time
+  limit is `timed_out`, its output limit (256 KiB) the error
+  `command_output_limit_exceeded`, and it can meet both. A revocation closes
+  this record: a limit met before stays in it, and nothing that comes later
+  changes the answer. The revocation is itself the error only if neither limit
+  had been met; the command then fails, whatever its main process exited with.
+  A command in a namespace that never reported `ready` was not executed. Its
+  error is `This command's isolation namespace failed to start.`, whatever
+  bubblewrap exited with. Too much output is not the command's then: it stops
+  bubblewrap, and is that same error instead of the output limit's. What
+  stopped it first decides:
+  - Its time limit: `timed_out` and not that error, whatever is printed or
+    reported afterwards.
+  - Too much output, or a report other than `ready`: that error. A time limit met
+    afterwards is `timed_out` besides it, and a revocation changes nothing.
+  - A revocation: the revocation.
+
+  Whether it reported `ready` is judged only when all of the report has been
+  read. It comes on a stream of its own, so the daemon can read it after the
+  output, the time limit or a revocation. What bubblewrap printed stays in the
+  output; the report itself does not get there. `ready` comes right before the
+  `exec`: a command that then cannot be executed ends with the shell's own exit
+  code (126 or 127) and no error.
+
+  An ordinary host command is over only when nothing of its process group runs
+  any more. What its main process leaves behind, such as a background process
+  with redirected output, is ended as after a
+  [Run with ordinary tools](#ordinary-tools-in-runs-runsordinarytoollaunchts-daemon-srcordinarytoolrunaccessts)
+  (`settleProcessGroup`: `SIGTERM`, then `SIGKILL` after 5s). Until that is
+  confirmed the command keeps what it holds, gives no answer and can still be
+  stopped by a revocation; its exit code stands and its time limit no longer
+  counts. So a command cannot leave a server running for a later one, on a
+  paired Host no more than in a namespace. A process that left the group
+  (`setsid`) is not reached.
 
 Linux distribution uses immutable `host-build-<sha>` assets for build-matched
 adapter installation and three rolling public GitHub Releases: `host-stable`
@@ -4264,10 +4900,22 @@ archive's `BUILD_ID` appends the publishing commit to `daemon_version`, so the
 rolling channel remains diagnosable without numbered release tags. See
 `packages/host-daemon/README.md`.
 
+The Linux unit limits the service, which holds the daemon, every Agent and what
+they run, to 70% of the machine's memory and 4 GiB of swap (`OOMPolicy=continue`:
+systemd does not stop the service because one process in it was ended).
+`rainver-host memory-limit <percent|size|default|off>` changes the memory limit in the drop-in
+`rainver-host.service.d/memory.conf`, which installs and updates never write
+(`src/memoryLimit.ts`). The machine's user sets it there; the server neither knows nor
+changes it. The daemon marks each launched process so that Linux ends an Agent or
+its children before the daemon. macOS and Windows have no such limit; the built-in
+Host has its container's `mem_limit`.
+
 The base release excludes both vendor CLI binaries and ACP adapter packages.
-It prefers a compatible system Node.js 24 and downloads a single shared Node
+It prefers a compatible system Node.js 26 and downloads a single shared Node
 fallback only when required, so retained daemon builds do not duplicate the
-runtime. When heartbeat discovery later finds `codex` or `claude` on the
+runtime. When the user has moved to another Node of nvm, the install puts its
+directory before the old one in the service's `PATH` (`service.env`); the old one
+stays while it exists, since CLIs installed with that Node live in it. When heartbeat discovery later finds `codex` or `claude` on the
 captured PATH, the daemon invokes the installed updater to download and verify
 the channel's separate adapter pack before reporting that runtime. The bridges
 then use the PATH-resolved vendor executable (`CODEX_PATH` and
@@ -4417,10 +5065,10 @@ installation independently of its CLI release.
 
 The Host translates the profile selector `RAINVER_ANTIGRAVITY_STATE_DIR` into
 `--gemini-dir <profile>/.gemini`. The CLI keeps sessions, settings and built-in
-skills there; its OAuth token file is linked from the selected installation’s
-`.gemini/antigravity-cli/antigravity-oauth-token`. Authentication uses the
+skills there; its [login files](#antigravity-login-files) are linked from the
+selected installation’s `.gemini/antigravity-cli/`. Authentication uses the
 advertised ACP methods, including terminal authentication (`--login`) when
-available. Credentials are neither rewritten nor imported from another store.
+available. Credentials are never edited or imported from another store.
 An installation without a current native CLI login requires authentication.
 
 The profile’s `config/skills.json` uses the official discovery manifest to
@@ -4490,7 +5138,7 @@ Claude refresh still retains omitted model windows only until their explicit
 reset and only for the same identified login (legacy unidentified reads remain
 connection-local). Antigravity identity comes from native statusLine `email`
 alongside quota, hashed locally and marked as email-based rather than a permanent
-Google subject; it imports no extra credential or browser state.
+Google subject. For an added account it must equal the email in its login file. It imports no extra credential or browser state.
 
 Antigravity quota fractions retain measured precision in transport. Command
 Center formats usage below 1% with one decimal place and usage at or above 1%
@@ -4634,7 +5282,7 @@ The own-install HOME is not mounted wholesale: only the runtime definition's
 login credential file is bound RO; executable/dependency trees and configured CA
 files are separate RO binds. Executable roots and aliases are checked against
 both the daemon login HOME and the effective HOME; neither HOME nor an ancestor
-can become an executable bind. The same bound applies to the daemon runtime
+can become an executable bind, nor can `/`. The same bound applies to the daemon runtime
 installation root (both node_modules-prefix and directory-layout ancestry),
 managed tool roots and configured CA roots in personal read plans. A whole-HOME
 CA directory is refused, not silently mounted or ignored. Ordinary strict Host
@@ -4648,9 +5296,122 @@ link would mount the target at the alias, where the runtime sees itself
 (`/proc/self/exe`) and looks for helpers it ships beside its real executable
 — Codex's `codex-code-mode-host`, without which a code-mode-only model has no
 tools. A link whose target is not otherwise visible keeps the file bind.
+
+A path is not given another name for the namespace (`readOnlyExecutables.ts`).
+The system and Node follow the same text differently: the system takes `..` in a
+path or a link from the directory reached so far, Node takes it as text, for the
+packages it loads and for a script it runs, given to it or by its `#!` line. For
+`mid/../tool`, where `mid` is a link, that can be two files. The system then reads
+the first line of one script and Node loads the other. A script that is given to
+Node (`node <path>`) the system never looks for by that text, only by what Node
+makes of it, so only that one is there. A command is Node by its name (`node`,
+`nodejs`) or by that of the file it leads to (`launchRoots`); a `#!` line names it
+by one of the two. The system can also take the
+manifest of a dependency from one package and the code from the other. So each
+file is bound where it really is, for the one who gets there. The links on the way
+are made with the Host's own text, and the directories that a `..` goes back from,
+or that Node looks for behind a link, are made with nothing in them, unless what
+is mounted has them already (`links`, `directories` in `strictNamespace.ts`). The
+command, PATH, `CODEX_PATH` and `CLAUDE_CODE_EXECUTABLE` stay as they are. A
+command is the first file of the name in PATH that can be run. A path that leads
+nowhere on the Host leads nowhere in the namespace, and what needs it fails there
+as it does outside: no other file is run instead.
+
+A link gives nothing to see: only binds do. Beyond the package or directory of an
+executable these are, where the two differ, the script that the system finds, and
+the package that a dependency link leads the system to; and the `node` that PATH
+has for a script, if that is not the daemon's. Every bind, a Run's own directories
+too, is mounted where such a link leads, as when `/home` is one, and found there
+by its own name. `/bin` is then the link that it is on the Host. A strict
+ServerHost passes no links, so its layout is not changed by this.
+
+A dependency is each package of its name that Node can get to, not only the
+nearest. For `name/file` Node goes on to the next `node_modules` up while the
+nearest has no such file, and ends at a package that says in `exports` what it
+has, or whose manifest it cannot read. Which files the code asks for is not known
+before it runs, so all up to that end are bound, each with its own dependencies.
+In a pnpm tree that can add another version of a declared dependency, which pnpm
+hoists; never a package of another name, nor a `node_modules` itself.
+
+**What a Run starts.** `node <path>`, a path without its extension, a `#!` script and
+a command found in PATH are all handled in one place (`addScript`). Node first looks
+for a file at that path, then with `.js`, `.json` or `.node` added. If there is none
+and the path is a directory, it uses `main` from the directory's `package.json`, then
+the index. The script is bound with its own package, or with its directory if it has no
+package. The `main` of a directory can name a script outside it. That script is bound
+the same way, but a package or directory that also contains the given directory is never
+bound for it. In that case only the script (or the directory it is in), the
+`package.json` that applies to it and the dependencies declared there are bound. A
+directory whose `package.json` cannot be parsed here is refused.
+
+**What a dependency gets.** The package itself is bound, or the single file if the
+dependency is `node_modules/name.js`. Nothing is bound because a dependency's `main`
+names it, since a third party wrote that and it could name any file.
+
+In both cases, a `package.json` that is a link to a file outside its package is not
+followed to bind that file. Such files are present only if the Run has them anyway,
+for example through an attachment.
+
+**The check before launch.** A missing file must not make Node silently run something
+else. Before launch, the Host therefore works out what Node would load, once from the
+Host's files and once from the finished `bwrap` arguments, and compares the two
+(`needed`, `takenByNode` and `namespaceKeeps` in `namespacePaths.ts`). A started path is
+checked as given. A dependency is checked both as `name`, which can be a file
+`name.js`, and as `name/`, which cannot, through every `node_modules` directory that
+Node would search. This includes packages behind the nearest one, because another
+package there can ask for them. The result is one of these:
+
+- **Same file, loaded in the same way:** the Run starts.
+- **No file in the namespace:** the Run starts, and Node reports `MODULE_NOT_FOUND`
+  when it needs the file. For a started path this happens immediately. For a dependency
+  it happens only when the code asks for it, and optional dependencies often handle it.
+- **Another file, or the same file loaded in another way:** the launch is refused.
+  Examples of another file are the next extension, the index, or a package of the same
+  name further up.
+- **Cannot be determined:** the launch is refused. This applies to paths in `/dev` or
+  `/proc`, and to a package whose `exports` would decide only in the namespace.
+
+**How a file is loaded.** Whether Node runs a `.js` file as an ES module or as CommonJS
+depends on the nearest `package.json` at or above the file it finally loads, after
+links are resolved, and the search stops at a `node_modules` directory
+(`manifestFor`). The directory where Node began looking does not matter. The check
+compares what that `package.json` says on each side (`saidOf`):
+
+- `type` is compared, and a missing `type` counts the same as a missing `package.json`.
+  It is ignored for `name.cjs` and `name.mjs`, whose names already decide. A file called
+  just `.cjs` or `.mjs` has no extension for Node's ES module loader, which then uses the
+  `type`. So `type` is ignored for a started `.cjs`, which never reaches that loader, but
+  compared for a started `.mjs` and for either as a dependency, which code can `import`.
+- A `package.json` with `imports` or `exports`, or one that cannot be parsed, only
+  matches itself, because their effect on the script is not evaluated.
+
+`.json` and `.node` files are not scripts, and what applies to them depends on how Node
+comes to the file. The caller states that (`LoadedAs`):
+
+- **As a dependency** they are not compared. `require` gives the code the data or the
+  addon whatever a `package.json` says.
+- **As the started path** (`entry`) only `"type": "module"`, or a `package.json` that
+  cannot be parsed, is compared. For `"type": "module"` Node uses its ES module loader.
+  That always refuses `.json` here (`ERR_IMPORT_ATTRIBUTE_MISSING`). It refuses `.node`
+  (`ERR_UNKNOWN_FILE_EXTENSION`) unless addon modules are enabled, which depends on the
+  Node version and its options, so `.node` is treated the same. If the namespace lacked
+  that `package.json`, a Run that fails on the Host could succeed.
+
+**Limits.** The check covers the file that Node loads first for a started path or a
+declared dependency. It does not cover what that code loads afterwards by its own paths,
+a subpath such as `name/file`, a script given as a relative path, or one that follows
+Node options. An attachment is mounted at the path it is registered by. If that path is
+a link, the directory it leads to is not available under its own path, and nothing is
+added to change that.
+
+The way is made for the executables, PATH and the declared dependencies. A link
+that only the code of a package follows, to somewhere outside what is bound, is
+there with its text and leads nowhere, as an undeclared dependency does.
+
 Node packages use their concrete package roots and installed declared dependency
 closure via Node lookup (bounded to 1024 packages), never the prefix before
-`node_modules`. An unsafe dependency alias fails closed; undeclared dynamic
+`node_modules`. A dependency that leads to a login HOME or above it, also one
+without a manifest, fails closed; undeclared dynamic
 plugins are not supplied by mounting the whole HOME. A host-login runtime without a declared relocatable
 state/login boundary refuses rather than discarding its login. Codex, Claude
 and Antigravity use their existing declared state boundaries. The Host prepares
@@ -4738,7 +5499,9 @@ version, then adapts it per CLI in `handleLaunch`. Trust is never inferred from
 what a process can read. It covers only a directory this Host prepared or
 verified for the Run's `execution_workspace` grant: a new or resumed writable
 worktree, an integration resolution, a Task worktree, or a read-only review
-whose frozen basis was just verified. The grant is the physical (`realpath`)
+whose frozen basis was just verified, or the existing worktree an observing Run
+looks into (`isolation.observe`), once its Git entry is verified. An observing
+Run is trusted as `execution_workspace`, like the Runs that work there. The grant is the physical (`realpath`)
 launch cwd, which must stay inside the prepared root. A symlinked
 `cwd_subpath` that leaves the root gets no trust. Plain Locations, managed
 workspaces, Run-scoped scratch directories, attachments, extra roots, probes,
@@ -4819,6 +5582,8 @@ budgets, cancellation, Project/Host authority and provenance still apply. Final
 answer handling launches the adapter once. The old same-Run phase driver and
 read-only summary invocation are removed. Legacy Task/candidate verification
 continues through `workspaceIntegrations.ts`; native records bypass that engine.
+`workspaceIntegrationQueue.ts` admits the saved change, locks the workspace before
+the change set, and enqueues the job in the same transaction.
 
 `localChangeReconciliation.ts` carries the person's uncommitted edits on files the
 publication also changes onto the published content: a three-way merge per file
@@ -4864,7 +5629,16 @@ read-only (`execution_workspace_review_requires_read_only`). It is not a Task
 worktree launch: no preparation, settle or checkpoint. The server freezes the
 review once in `execution_workspace_reviews` (`expected_commit`) and replays
 reuse it verbatim (`projectFolders/delegatedWorkspaceReview.ts`); a Host capability
-downgrade refuses the replay rather than placing it again. Nothing is
+downgrade refuses the replay rather than placing it again. A replay also comes
+before any workspace the Run is bound to. Attachments that are other names of the
+repository under review bind nothing: admission skips them, and dispatch only
+tells the Run where they are in its worktree (`reviewedAttachmentInstruction`).
+Earlier dispatches bound them to one fork. That fork keeps its batch and
+checkpoint Job; if no Host launched it (`bindsUnlaunchedFork`), it is sent once
+more with the review, since a fork without a launch can never be saved. That holds
+for a review refused over a directory its version lacks too
+([Review inputs](#review-inputs)). Attached
+workspaces of other repositories are bound as for any Run. Nothing is
 marked reviewed before the Host verifies and starts it. The Host's read-only
 basis upload (only sent after a verified start) sets `verified` when its HEAD
 is the expected commit (otherwise `refused`); a refusal code returned at launch
@@ -4946,7 +5720,10 @@ oversized files are not silently omitted.
 explicitly granted to the Run. A root grant is required for subdirectory use;
 overlapping read/write aliases are refused. A root chosen by an existing owner
 is preferred across attachment changes. Workspace refs can carry a validated
-`cwd_subpath`; physical roots and source paths stay Host-owned. Read-only mounts
+`cwd_subpath`; physical roots and source paths stay Host-owned. The Host looks
+that up in one place (`scopedDirectory`) for launches, reviews, attachments and
+commands: a link, a path out of the root and anything that is not a directory
+(`workspace_scope_not_a_directory`) are refused. Read-only mounts
 on a trusted personal Host use the existing verified bubblewrap/IPC boundary;
 there is no writable fallback. Verification mounts other repositories as pinned
 read-only mirrors with durable cleanup intent recorded before allocation.
@@ -5116,10 +5893,37 @@ still block the shared workspace. Change views derive their existing recovery
 summary from pending bindings; it is a projection, never a dispatch gate.
 
 Host `workspaceLaunchIdentity.ts` stores immutable per-sequence launch receipts
-and retains the latest pointer for legacy readers. Task settlement keys include
-the launch sequence, so a parent's earlier receipt cannot settle a later resume.
-Checkpoint commands name that sequence; a mismatched legacy latest receipt
-causes the server to recover the newer launch evidence and schedule its own Job.
+and retains the latest pointer for legacy readers. The same receipt directory
+keeps a durable first-launch record scoped to the Run and workspace. Launch
+reports, including `inspect` replies, carry the first start when it is proven
+in the current launch's history. The server uses that evidence to establish
+the batch base if the first reply was lost. A retry's own start identifies
+its checkpoint and can include prior work that still belongs to the batch.
+Missing evidence leaves the batch awaiting recovery. A binding created before
+the upgrade for a non-reclaim Host can still lack a sequence floor while it has
+no recorded launch. Upgrading does not reconstruct that floor. If there is no
+trusted first-launch receipt, the legacy fallback can only prove sequence 1
+for such a binding. A later sequence alone cannot establish the batch base,
+so checkpoint recovery or integration stops when that evidence is required.
+
+A damaged or invalid first-launch record stops preparation with
+`workspace_first_launch_identity_missing`. If it is absent, surviving
+per-sequence receipts can prove the first start, even without the latest
+pointer. Preparation syncs the receipt before relying on it. If preparation
+stopped after recording the first worktree owner, a retry can persist that
+owner's original start before taking over, provided it has the first possible
+sequence after admission and that start is in the workspace branch history.
+A sequence gap without a first-start receipt remains unproven. Surviving
+launch or settlement records prevent a retry from being treated as fresh.
+
+Preparation publishes the launch receipt before restoring ignored files.
+Checkpoint commands name their launch sequence. Under the worktree lease, the
+Host checks the latest launch and current owner before replaying or settling.
+For an older interruption that left the current owner ahead of the latest
+receipt, the Host can repair the pointer or reconstruct the launch from the
+matching prior settlement and the current owner's start at the workspace branch
+tip. This returns a moved result for the older request. The server inspects
+the newer receipt and schedules its existing checkpoint Job for that sequence.
 A no-op/takeover receipt with a null delta commit and branch still has an exact
 saved tree (`start_commit`); checkpointing returns it as a valid unchanged result.
 An absent receipt never uses that fallback. Delayed saves, failures and safety
@@ -5326,7 +6130,10 @@ require verification and CAS before publication. See
 ### Checking adopted workspace changes
 
 “Check whether already integrated” compares the entire frozen change with its
-target without inference. The card polls the accepted check and explains an
+target. This read requires the visible origin and contributors. A background
+Agent may have checkpointed its preparation into the next turn, so the check
+does not require its Run to be bound to the original batch or a chain ready for
+publication. The card polls the accepted check and explains an
 unmatched result; later edits or retired files can prevent exact adoption proof.
 After verifying that later commits adopted or superseded the work, the owner can
 use “Keep without merging” to close the old batch and retain its saved evidence.
@@ -5869,6 +6676,13 @@ loss. No idempotent path trusts what is visible: a replay, an unchanged keeper
 epoch, an equal admission, a cleaned journal and the keeper epochs and epoch
 fence an inventory reports are first fsynced (`syncExistingDurable`: file,
 chain, directory); a legacy record matched by its v1 digest is rewritten.
+`writeJsonDurableHeld` and `syncDurableHeld` do the same in a directory that the caller
+holds open (Linux): the record goes by that handle and never into another directory that
+took its path, and a directory that is gone is not made again but fails with
+`durable_directory_changed`. A record that is to be new never replaces one (`EEXIST`);
+the caller confirms either right before the record gets its name, after the file sync, and
+keeps the synced file open from then on, to tell it from a copy. An existing record is synced
+through the file that the caller opened and checked, not by its name.
 Other Host receipts keep the plain atomic `writeJson` (crash-safe, not
 power-safe).
 
@@ -5992,9 +6806,10 @@ The daemon offer → normalization → stored heartbeat → conversation admissi
 chain is covered by real-PostgreSQL acceptance, including future cleanup offers.
 
 The Changes card starts a merge of a saved conversation batch with
-`workspace.change.complete` and `background:true`. The operation queues the
-original conversation Agent and freezes the saved source and target in the same
-transaction. A click records merge intent without posting a chat message.
+`workspace.change.complete` and `background:true`. The operation freezes the
+saved source and target and queues the integration in the same transaction:
+automatically when the Job can do it alone, otherwise with the original
+conversation Agent. A click records merge intent without posting a chat message.
 Every Run bound to the batch must have settled and saved its checkpoint, not
 only the Run the card reads it through. Otherwise the click is refused with
 `run_waiting_for_review`, `run_active` or `checkpoint_pending`. The batch read
@@ -6007,6 +6822,211 @@ requester, Run contract, live integration and separate worktree binding; the
 merge authority covers only that batch and is not available to a chat retry.
 A preparation recorded by an earlier build in a Host journal of its own keeps
 that journal for publication and receipt inspection.
+
+*Conversation merge settings* ([configuration](../COMMANDS.md#conversation-merge-checks)).
+Each controlled root integration takes a nonblocking PostgreSQL session lock
+on Location and target ref before preparing the candidate. A busy Job defers
+without spending a retry. The lock is released on exit, including a handoff
+to an Agent. A native editor or outside Git process may still move the target,
+so publication still needs the final compare-and-swap.
+
+A matching Folder policy supplies a Git command even in quick mode. Without a
+match, a human Project writer can declare the same fixed Git check for this
+Folder and batch by explicitly choosing Git checks beside Merge. This one-time
+choice never writes settings, adopts speculative results or starts a regression.
+It leaves the preverification policy for other saves intact. Both paths require
+controlled rebase and replace inherited checks for the background click only.
+The selected mode and policy version stay with the attempt through recovery.
+Only a replay conflict can hand these merges to an Agent, and only to resolve
+it for system verification. Failed checks stop the merge. The general fallback
+rules below apply to inherited settings.
+
+Optional `execution_workspace_regression` Jobs use the preverification lane.
+Pending Jobs for the same requester, Location, branch and policy are combined
+until two minutes after the last landing. A Host session lock limits running
+regressions to one per Host. The worker rechecks access, policy, contributors,
+egress and target tip before mirroring the landed commit. It registers cleanup
+before allocation and runs the full commands there. Failure is reported to
+the requester without changing publication. A stale tip is skipped.
+
+*Automatic background merge* (`workspaceAutomaticMerge.ts`). No model Run is
+created when all of these hold at the click: the plan is `rebase`, the Host
+reports `controlled_workspace_rebase`, the Folder or Run contract declares at
+least one command check, and no Agent has worked on this integration (its
+worktree may hold an unfinished resolution), except one that completed the
+preparation the Job was to verify (below). The existing `task_merge` Job then
+sends the ordinary `prepare` with `publication_strategy:'rebase'`. The Host
+replays the recorded commits onto the target tip in the object store with the
+native rebase's own functions and chain rules, refuses saved conflict markers,
+and builds the integration candidate from the replayed tree. The conversation
+worktree is never touched. The answer names the chain; the candidate commit
+keeps it reachable as second parent until the candidate is cleaned up, and is
+never published itself. Verification, seal, the authority and egress rechecks,
+and `finish` with its chain check and target CAS are the ones every controlled
+integration uses. A moved target prepares and verifies again (at most
+`targetMoves`).
+
+A replay conflict, refused chain, failed or lost check configuration, changed
+candidate or refused publish passes the attempt to the original Agent
+(`restartBackgroundMerge`), with the reason, files and bounded check output in
+its private prompt, where repository output is marked as untrusted data.
+Authority and egress are checked again after verification and preservation,
+immediately before that Run is created: lost authority fails the Job and a
+required review stops for the person, both without a Run. The candidate is preserved and queued for cleanup. If no
+Agent is available the batch is blocked with the actual reason. The person's
+overlapping local edits, a required egress review, and a target or check
+configuration that keeps changing stop with a notice and no Agent, because an Agent cannot resolve them.
+Lost authority fails the Job. A new click, or the person's integration retry,
+starts another automatic attempt from the currently saved commits.
+
+*After a conflict* (`systemVerifies`, `preparedResolution`). An Agent that
+receives the attempt for a replay conflict only resolves it: it prepares until
+`prepared` and ends. `publish` by that Run is refused with
+`integration_system_verifies`, and its reply states that the batch is not
+merged yet. When the Run has ended and its workspace is saved, the same
+`task_merge` Job requeues the batch as an automatic attempt
+(`integration_resolution_prepared`; the checkpoint wakes the waiting Job) and
+replays, verifies, seals and publishes as for any click. Only the saved commits
+and the frozen plan carry over. The Agent's own report, progress and recorded
+chain are never evidence, and every declared command runs under the
+configuration of that moment.
+
+It continues this way only when the recorded chain is complete, the batch and
+the integration both name it, and the Run's workspace was saved exactly at its
+tip. A Run that timed out or failed recoverably after such a preparation
+therefore costs no further Run. The same applies once per click to an Agent
+that was to verify by itself and timed out (`run_timed_out`) after a complete
+preparation, if the Folder declares a command: the Job takes it over
+(`background_merge_taken_over`) instead of a second Agent repeating the checks.
+If verification then fails, the click stops with the failed checks and their
+diagnostics. It cannot start another verification Agent. A new click can
+select Git checks after a stopped background preparation when the saved
+checkpoint, batch and recorded rebase tip still agree. The Job builds a clean
+candidate and checks it under that click's policy. Subsequent edits outside
+the preparation remain private and prevent this shortcut.
+An open conflict, or edits after the
+preparation, are not a finished resolution: one recovery Agent continues, as
+below. A cancelled Run stops for the person, whose next click verifies the
+kept resolution without an Agent. Authority, visibility, workspace and Host
+support are read again before the batch is requeued.
+
+A new conflict on a target that moved again goes back to the Agent at most
+`conflictHandoffs` times per click; after that, and whenever the checks failed
+rather than the replay, the Agent verifies and publishes itself, because only
+its own workspace holds what such checks may need. The Runs of one click share
+one cost allowance (`background_merge_cost_left`).
+
+Command results are reused only from commands this server ran, in this
+integration or in its checks before the click
+([Verification Engine](../architecture/VERIFICATION_ENGINE.md#reuse-in-automatic-merges)).
+`verification.coverage` in the integration's result says how many commands were
+reused and why the others ran.
+Candidates start without dependencies (above): a recipe that needs them must
+install them. Under inherited settings a failure may pass to the Agent. Every declared
+command runs, one after another, in one candidate worktree: recipes whose
+commands each install and build again pay that each time, and a verification
+that then fails is added to the Agent's own time.
+
+*Conflict check while developing* (`workspaceMergeCheck.ts`,
+`workspaceMergeCheckJob.ts`). An `execution_workspace_merge_check` Job asks the
+Host whether an open root conversation batch still replays onto its target:
+
+- when a Run's checkpoint is saved and when a running Agent calls
+  `action=checkpoint`;
+- when a turn launches on the batch, which also finds a target that moved
+  outside Rainver;
+- when a publication lands on the same Location and target, for the twenty most
+  recently changed other batches.
+
+It runs in the ordinary lanes and does not wait for the conversation to be
+idle. The Host's `preview` (`workspace_merge_preview`) applies the rules of the
+controlled `prepare` to saved commits in the object store. It takes no lease
+and creates no ref, merge record or worktree, so it can run beside an active
+Agent and never reads or touches unsaved files. The Job needs the same
+visibility, contributor, Project-write and Host-owner conditions as other
+workspace reads for the person; it starts no Agent and changes neither the
+batch's state nor its revision.
+
+The result is `merge_check` on the Changes read model and in
+`workspace.change.get`: `checking`, `clean`, `conflict` (the first commit that
+stops, at most 50 paths), `already_in_target`, `unavailable` with a reason, or
+`outdated`. It names the source and target commits it describes. `outdated` is
+derived on read when the source, base or target differs, or when a later
+publication landed on that target; an answer for a replaced save is dropped.
+A target moved outside Rainver shows only at the next turn or save.
+
+Clean replays, changes the target already has and empty commits need nobody:
+the merge itself drops or replays them. Everything else is a content decision.
+The next turn on the batch is told of a known conflict and how to replay its own
+unpublished commits (a merge commit cannot carry a resolution, because replay
+leaves merge commits out); it is told not to prepare or publish without a
+request. The record is advice only: a click always prepares and verifies again.
+
+Reuse / Dependency Check: replay, chain and marker rules, Job queue and
+advisory lock are the existing ones; the only additions are the read-only Host
+action and the JSON record. No new dependency or table.
+
+*Checks before the click* (`workspacePreverification.ts`,
+`workspacePreverificationJob.ts`). A matching independent conversation policy
+disables enqueue, admission and adoption of these speculative checks. Otherwise,
+when a Run's checkpoint saves new content in
+an open root conversation batch, the same transaction enqueues one
+`execution_workspace_preverify` Job (a waiting one is reused). Once the
+conversation is idle it prepares the integration candidate the click would,
+runs the declared commands in it and seals it. It never publishes, creates a
+merge, changes the batch's state or revision, or starts an Agent. The record is
+private in `workspace_change_sets.verification_json.preverification`.
+
+Nobody has clicked yet, so admission is stricter than the click's. It needs the
+click's Project, visibility, Host-owner, taint and egress conditions, and also:
+
+- every contributing Run was instructed by the same person;
+- no attached workspace takes part;
+- that person already has a published (`merged`) automatic merge whose checks
+  passed with exactly this check configuration on this Location and Host. A
+  merge that passed its checks but did not publish does not count. New or
+  changed commands, including another member's, first run at a click.
+
+All of this is asked again before every command, so lost access, a changed
+recipe, a newer save or a click stops the Job after the current command. The
+engine also compares the declarations it reads with the admitted ones before it
+sends anything, so a recipe that changes in between, even briefly, never runs.
+
+The click takes over the candidate in its own transaction by withdrawing the
+candidate's pending cleanup under the workspace lock. The merge waits for a
+command that is still running, then prepares, checks and publishes as always
+and runs only the commands the receipt does not answer. It continues in the
+candidate only when everything that ran there passed and is still the leading
+part of the current command list: commands may have been appended, not removed,
+replaced or reordered. Otherwise (a failed check or seal, an unknown end, a Job
+that died, an expired or inapplicable receipt, another list) files left in the
+worktree, including ignored ones, could turn a failure into a pass. The merge
+then removes that candidate, defers once with `integration_candidate_replaced`
+and runs every command in a new, clean one; a failure there hands over as
+usual. When the target moved, the Host rebuilds the candidate clean and every
+command runs again.
+
+A merge that resumes after a server restart follows the same rule for its own
+commands: it stays in the candidate when the stop fell between two commands,
+and replaces it when a command had failed. A command that was still running is
+asked for again under its identity, so its result counts and only the rest run;
+when its end cannot be learned, the checks start over in a clean candidate
+without an Agent ([Interrupted commands](../architecture/VERIFICATION_ENGINE.md#interrupted-commands)).
+A click takes over an interrupted check before the click by the same rule. If the Host cannot
+name the candidate's tree, no command runs; after three such reads
+the merge stops for the person (`integration_candidate_unidentified`).
+
+Candidate cleanup is recorded before the Host allocates anything. It is due
+after 45 minutes, and at once when checks fail or stop, a newer save replaces
+the candidate, or the batch is discarded (after a command that is still
+running). Removing a failed or stopped
+candidate leaves the usual recovery ref. One dedicated worker lane runs these
+Jobs one at a time, so they take no lane from conversations or merges. Nothing
+repeats the checks when the target moves later or the receipt expires.
+
+Reuse / Dependency Check: the existing Job queue, Host `prepare`/`seal`,
+verification engine, receipt and candidate cleanup are reused; no new
+dependency, table or Host command.
 
 The Agent uses the same native prepare, conflict resolution, exact-candidate
 verification and publication path. The existing target-busy handoff can
@@ -6073,7 +7093,7 @@ batch bound to this worktree at the replaced source to the replayed tip.
 Hosts report `native_workspace_rebase`; an older Host refuses a rebase plan with
 `execution_host_native_rebase_update_required`, never a silent squash. The
 person's retry (controlled Job) publishes a recorded rebase chain like a
-fast-forward and cannot start a replay.
+fast-forward; only an automatic background merge replays without an Agent.
 When a queued native rebase publication finds a moved target, the worker
 queues one continuation in the requesting conversation after rechecking
 authority. The Agent uses the native retry path to replay and resolve conflicts,
@@ -6189,6 +7209,13 @@ gate (below). Limit: Git processes outside Rainver (a terminal, an IDE) take no
 lease. Against them the move relies on Git's ref transaction (CAS on both refs)
 and on refusing a dirty or busy checkout; a change made in the checkout during
 the short worktree step is detected (`recovery_required`), not prevented.
+A revocation cancels a wait for the repository key: the ordinary host command
+(`runHostCommand`) or registration that waited is refused
+(`workspace_repository_wait_cancelled`) before admission, so it runs or
+registers nothing and holds nothing. A command that has not begun this wait yet
+does not begin it after the revocation: it gives up its Location and is refused
+with the revocation as its error. Its wait at a Location gate is not cancelled,
+so there the refusal comes once the gate opens.
 
 *Repository quarantine.* Isolation is one state machine (`gitBranchAlign.ts`
 `settle`, `branchAlignState.ts`). An alignment makes its repository's
@@ -6298,9 +7325,49 @@ isolated execution workspace attachments included, whatever Location id or
 alias names it — before anything is prepared, holds them all shared and asks
 admission once, so a healthy primary never takes a quarantined attachment's
 repository into a Run; an execution attachment whose repository identity
-cannot be read is refused, and `prepareWorkspaceAttachments` refuses to
-prepare a repository the caller did not gate. Host commands resolve the same
-way.
+cannot be read is refused. Host commands resolve the same way, once they are
+let into their Locations.
+`identifyWorkspaceAttachments` (`workspaceAttachments.ts`) is that one
+resolution. It answers with the attachments, not with a set of repositories:
+each keeps the canonical directory and repository found for it, and every later
+look is compared with its own. The repository gate still takes each repository
+once. A place that changed since, for example a link led elsewhere while the
+Run waited, is refused with `workspace_attachment_repository_changed`, also when
+it leads to a repository held for another attachment or for the workspace
+itself. Leading there by another link is no change. The looks are:
+- Isolated, in a launch: right before `prepareWorkspaceAttachments` makes or
+  resumes its worktree. From then on its Location no longer matters. The entry
+  and the directory found in the worktree right after are what the Run gets, and
+  must still be so at [the last look](#last-look) of the launch: another entry,
+  none, or one Git cannot use, is refused with `execution_workspace_attachment_git_entry_unverified`,
+  and a directory that is a link, a file or gone with
+  `workspace_attachment_repository_changed`. Each name of one worktree is held to
+  its own directory. The receipts of those prepared are sent with the refusal.
+- <a id="command-attachments"></a>Isolated, in a command: when
+  `existingWorkspaceAttachments` finds its worktree, before the command is
+  prepared, and again as [the last wait](#command-place) before it starts,
+  together with where it runs, also when that is no Location. The last look
+  supplies the path in `RAINVER_WORKSPACE_ACCESS`, the directory and the Git
+  entry that is mounted. Its Location must still lead to the directory and the
+  repository it was identified as, and the worktree be that repository's own;
+  what changes too late for the look at the worktree itself is refused with
+  `workspace_attachment_repository_changed` too. A worktree that is not there is
+  never replaced by the checkout. A command accepts no other kind.
+- Ordinary, which is used in place: once, at the last look, together with the
+  [Run's own place](#launch-place), of every launch, native or in a namespace.
+  Only the last check for a
+  stop, the paths of the Run's inputs and the spawn follow, without a wait. It
+  need not be in a repository, but then it must still be the same directory and
+  in none.
+
+An ordinary attachment is never looked up in between: what is delivered comes
+from what was identified. The Run is told the path found then (the registered
+one as registered), and the directory found then is what a namespace mounts at
+that path (`StrictBind.source`) and where the Run's inputs are looked up. One
+record per attachment (`AttachmentMount`) carries both to the access list, the
+mounts and `resolveInputResourcePaths`. A
+Location that led elsewhere for part of the preparation therefore delivers
+nothing of that other place, even when it is back by the last look.
 
 *Move.* It refuses a Rainver-managed/invalid/same branch, moved tips, a source
 checked out in more than one worktree, or a checked-out source with any staged,
@@ -6372,6 +7439,18 @@ no integration or other unfinished batch, not blocked or quarantined):
   are cached for six hours for the same base, source and target tip. Older
   refusals without a base are rechecked on the next pass; Host faults defer.
 
+For stopped root conversation merges (background attempts and explicit
+adoption checks), the same proof can settle a blocked batch and its integration
+together. A historical content match must descend from the batch base. An
+older version cannot prove a pending revert. The responsible writer must own
+the attempt and be able to read all contributors. The Host rechecks reachability
+and the transaction rechecks the workspace, attempt, revisions and saved
+input. Active writers, unsettled contributor checkpoints and pending native
+operations prevent settlement. A separate turn's unrelated pending checkpoint
+is left alone. The result is `no_changes` with the observed commit, without a
+publication or a passing verification receipt. Stopped notices leave the
+transcript and prior failure details stay private. Cleanup keeps its own gates.
+
 Limit: a delta beyond the proof bound (more than 500 paths or 128 KiB of path
 list, or any unsafe/credential-like path) is never closed automatically, however
 it was adopted; the bound is not widened for large batches. It stays an open
@@ -6424,6 +7503,15 @@ read models (`currentRetention`: overview, change views, Active & pending,
 `workspace.change.list`) do not apply a missing reading assessed before an open
 batch's latest update to that work, which then reads as saved/unsaved. A
 reading with no newer open work, or without an assessment time, still stands.
+Only the workspace's own source inspection may say its branch is gone. The
+cleanup reply of an integration or preverification candidate inspects that
+candidate and never replaces the workspace inventory. For a ready workspace the
+reconciler records a missing reading only after the same pass inspected the
+source. `acknowledge_missing` asks the Host again before its transaction
+(`workspaceSourceCheck.ts`, the operation's `prepare`): a branch that is still
+there refuses with `workspace_branch_present` and corrects the record; an
+unreachable Host refuses with `workspace_branch_unconfirmed`. Nothing closes
+in either case.
 
 ### Active management
 
@@ -6540,14 +7628,14 @@ build directory use one root, rather than exceeding a 2000-file listing limit.
 The 128 KiB/2000 bound applies to roots. Unknown assets have a 1 GiB/depth-64
 streaming fsync budget. At most 128 active preserving/preserved/frozen manifests
 per Location admit further preservation; retired directories, rollback shells
-and blocked-status receipts consume no active slots. Admission reads at most 256
-manifests per attempt and durably resumes its quota frontier. Incomplete passes
-return `workspace_ignored_scan_pending`, retaining source bytes for the next
-cleanup attempt without consuming the transport failure budget. Directory changes do not rewind a pass; after its tail a changed
-directory requires a fresh complete quota proof before admission. Quota failures
+and blocked-status receipts consume no active slots. An attempt reads at most 512
+manifests and remembers nothing for the next one; if that does not settle the
+count, it admits nothing and the source bytes stay
+([admission](#ignored-snapshot-admission)). Quota failures
 appear in owner `list`. Corrupt manifests are retained and isolated.
 Rollback and successful restore durably mark rolled_back then remove the empty
-base. Legacy UUID snapshot keys remain governable.
+base; an interruption between the two, or unknown content, leaves a rollback shell. Legacy UUID
+snapshot keys remain governable.
 
 A stable manifest per generation precedes no-follow fd-anchored rename, ancestor
 and leaf inode checks, and rollback. Linux is required for preservation. Ordinary
@@ -6598,10 +7686,14 @@ rechecks descendants against the shared credential-path policy, no-follow types,
 depth 64 and 100,000 entries; it fsyncs files and directories. A declaration is
 never inferred from a name. Matching roots move on the same filesystem without
 copying, including roots larger than 1 GiB; the unknown-byte cap is unchanged,
-and the active-root quota and 30-day retirement remain finite. Mixed ignored
+and the active-root quota remains bounded. Mixed ignored
 ancestors are split at declaration boundaries: only authorized paths receive a
 retirement timestamp. The existing quarantine sweep expires those exact paths
-after 30 days, preserving unknown siblings indefinitely. The sweep validates the
+after 30 days by default. For new captures under an exact owner declaration
+whose final component is `dist`, the manifest also records `build_paths`.
+Those paths are eligible after 24 hours. The sweep requires membership in
+`retired_paths` too. Earlier manifests keep their term and unknown siblings
+remain protected indefinitely. The sweep validates the
 whole manifest grant (identity, version, paths and finite retirement time) before
 any deletion. Manifest and individual path errors are diagnosed and isolated;
 other paths and snapshots continue. Successful removals are journaled, missing
@@ -6706,17 +7798,94 @@ uses O(slice size) memory; selecting each slice still streams O(directory size) 
 because portable readdir has no durable offset. No full-directory array is loaded.
 Failures isolate each item, and a lost cursor write safely repeats its page.
 
+<a id="ignored-snapshot-admission"></a>
 Admission uses the existing FIFO lease per Location across every manifest
 mutation, including commit/rollback and owner/sweep retirement. The exact active
-count still saturates at 128; each slice reads at most 512 active/legacy manifests.
+count still saturates at 128; each attempt reads at most 512 manifests with the
+`-preserved-ignored` suffix, in the order the file system lists them.
 Fully declared retired snapshots move to the distinct `-retired-ignored` suffix
-at commit, outside that inventory. Compatibility admission migrates verified
-legacy retired manifests under the same lease; a finite scan-pending slice makes
-durable migration progress rather than permanently blocking behind 512 retired
-snapshots. List, exact-key restore/governance, inventory and expiry recognize
+at commit, outside that inventory. Once an attempt has read, it settles its count: a
+legacy retired snapshot under the active suffix whose new name is already taken
+stays where it is and keeps its slot. At 128 the answer is
+`workspace_ignored_quota`, and nothing is renamed, so a failing migration cannot
+hide a full quota. Below that, compatibility admission migrates the other verified
+legacy retired snapshots it found, under the same lease. Of each it kept only a short
+fingerprint: device, inode and change time of the directory and of the manifest, and a
+digest of the text. It opens them again one at a time, and renames one only if right before
+the rename it still has its name, its manifest and that fingerprint. So it is noticed if
+an entry of the directory itself was replaced, like `files/`, but not what changed deeper
+in there. One that is anything else by now stays as it is. That, or a new name taken since
+then, keeps the slot too and is no progress, and the migration stops if that fills the quota. So a migrated
+snapshot has its manifest, of 2 MiB at most, read four times, and never more than one of
+them is open. An I/O error is reported as it is, once what was renamed before it is
+durable. If more than 512 were there, the answer depends on that migration:
+
+- `workspace_ignored_scan_pending` only if it durably migrated at least one. The
+  server repeats it after a second without spending a cleanup attempt; each
+  repetition has fewer to read, so this ends.
+- `workspace_ignored_quota_inventory_limit` if it migrated none. The cleanup is
+  blocked like a full quota and looked at again after a minute. This takes more
+  than 384 rollback shells: they use no slot, but have to be read, and are never
+  removed but by their owner (`ignored list`, then `ignored discard`) or by the
+  next preparation of their own workspace.
+
+List, exact-key restore/governance, inventory and expiry recognize
 both suffixes. A malformed/unreadable manifest conservatively consumes one
 active slot and stays visible in list errors; it does not poison remaining free
-capacity. Unknown neighbours are never overwritten or deleted.
+capacity.
+
+A key has one snapshot, under one of the two names; under both, it reaches neither
+(`workspace_ignored_identity_ambiguous`). What else has one of its names is unknown, and
+is kept. Under one lease, a preparation and its commit take three steps:
+
+1. **Identify** what an earlier attempt left. Only a missing manifest counts as none;
+   one that is not an object is invalid (`workspace_ignored_manifest_invalid`). A manifest
+   must name this Location, key and root. A rolled-back shell, or a directory under the
+   active suffix without a manifest, is removed if it holds no more than empty directories
+   and the start of this key's manifest in a temporary file. Anything else is
+   `workspace_ignored_identity`, and the source stays.
+2. **Take** the active name, once the count is known, by making a directory that must not
+   exist yet. It can only be opened by its name, so it also has to be empty then; anything else
+   got the name in between, and is refused before a byte is written there. It is kept open to
+   the end. The files, the manifest and their syncs go by that handle; the first manifest never
+   replaces one, and a later one only the very file that this transaction wrote before, which
+   it still holds open, with the same text, compared right before the rename. The directory
+   itself gets another name, retired or by the owner's `rebuildable`, only after the same look
+   at its inode and its manifest, and only if that name is free (`workspace_ignored_identity_ambiguous` otherwise).
+3. **Confirm**, as the last thing a commit does, that the key reaches this very directory, that
+   nothing has the other name, and that the manifest is the committed one: the file that was
+   synced, held open until then, by its device and inode, with the committed text. A copy with
+   the same bytes is another file, which nobody synced, and is refused. Until then the caller
+   can roll back: the source gets its bytes back, and the lease is released. The record of a
+   rollback follows the same rule: if the directory or its manifest is not ours any more, it is
+   left as it is.
+
+A replay, with an empty source and a committed snapshot of this key, holds that snapshot from
+the moment it is identified, with its manifest file open, makes that very file durable, and
+ends in the same confirmation of it. A link there is not followed, and a FIFO is refused without
+waiting for a writer. A replay never changes the snapshot: rolling it back only closes the handle
+and releases the lease.
+
+Migration in admission leaves a retired snapshot whose new name is taken under the active
+suffix, where it keeps its slot. Rollback, restore and resume remove a shell like step 1,
+never recursively: with unknown content in it, it stays, with its `rolled_back` manifest.
+Cleanup works again once the owner has moved the unknown entry away, or discarded that shell.
+
+The lease keeps Host writers out between these steps. Something outside the lease is noticed
+by the next check, but a check and the call after it are not one: Node has no atomic
+no-replace rename of a directory, so an empty directory created right between the last look at
+the new name and the rename is replaced, a manifest put there right between the last comparison
+and the rename of the next one is replaced, a directory that takes the active name right between
+the last look at it and its rename gets the new name, with its content, and is then refused (or,
+in a migration, counted as active by that attempt; the next one no longer sees it), a `files/`
+that is replaced right between the last look at the fingerprint and the rename goes along, and counts as migrated, and
+what changes after the confirmation is found only by the next use of the key. A snapshot taken
+away as a whole leaves nothing to find: the next cleanup sees an empty source and no snapshot, as for a workspace without ignored files.
+The confirmation does not look into `files/`, nor does it see that the manifest file itself was
+written again with the same bytes.
+The kernel refuses to replace a file or a directory with content.
+An empty directory under the active suffix cannot be told from an interrupted attempt's, and is
+removed; nor can one that takes the name of a new one before that is opened, and it is used instead.
 
 Source launches carry their admitted epoch. Integration prepare/continue/repair
 and resolution launches carry the epoch frozen in that attempt's persisted
@@ -6758,7 +7927,7 @@ real PostgreSQL fixture; no live unknown assets are inventoried or reclaimed:
 
 | Invariant | Permanent evidence |
 | --- | --- |
-| More than 4096 snapshots; restart, inserts/deletes, bad manifests, cursor write failure | `workspaceIgnoredSweep.test.ts`: 10050 real snapshots, child-process sweeps, tail deletion and unknown-byte reads |
+| More than 4096 snapshots; restart, inserts/deletes, bad manifests, cursor write failure | `workspaceIgnoredSweep.test.ts`: 10050 real snapshots, child-process sweeps that follow the saved cursor at any disk speed, the exact names left after each cycle, unknown-byte reads; a page is repeated after a failed cursor write, and a damaged cursor starts over from the first name |
 | Capture admission progresses past both directory and retry limits | `workspaceRetention.test.ts`: 4100 shells, concrete uncertain-inventory block and owner-governed recovery; `workspaceRetentionDb.test.ts`: 4100 shells, complete serialized census, no retry-budget loss, actual branch/tree removal with unique bytes retained |
 | Terminal receipt expiry is bounded and replay-safe | `workspaceRetention.test.ts`: 4200 native replies, malformed/interrupted journal, candidate live-tree hold, metadata expiry, owner epoch replay refusal, lock-time receipt rewrite, stale/epoch-less launch refusal |
 | Proof movement wakes actual cleanup and pin release | `workspaceRetentionDb.test.ts`: external ff merge in the next pass, target/source movement resets pin waits, physical ref/tree deletion or readable retained Git bytes |
@@ -6836,7 +8005,9 @@ declared collaboration participants bound temporary slots: the coordinator
 occupies the permanent primary, and each other declared participant contributes
 one temporary slot. A larger Room roster cannot widen a fixed collaboration.
 Without a collaboration, the active Room roster bounds the total including the
-primary (one temporary slot only when no roster exists). Running coordinators, started children, pending Runs
+primary (one temporary slot only when no roster exists). Clones of the coordinator
+([Agents](agents.md#own-clones)) have a separate bound of four: they take no other Agent's
+slot, no other Agent takes theirs, and a released slot is reused only by its own kind. Running coordinators, started children, pending Runs
 and delegation history never enlarge that bound. Capacity
 waits use existing deferred Jobs. A released idle slot is preferred over a new
 identity, with a fresh batch, monotonically fenced epoch/launch floor and the
@@ -6961,8 +8132,11 @@ An old scan cannot update inventory, retire an owner or close a newly live threa
 Checkpoint recovery now separates operation retries from execution preconditions
 through `projectFolders/workspaceCheckpointRecovery.ts`. Admission and periodic
 reconciliation use one coordinator for pending obligations. Capability/transport
-waits and missing launch identity defer the existing Job, including at its final
-attempt; they do not become exhausted checkpoint debts. Historical exhausted
+waits defer the existing Job even at its final attempt. Missing launch or
+first-launch identity consumes a separate budget of five observations on the
+exact binding. The fifth leaves it pending with `proof_paused` and an exhausted
+recovery state. New admissions return `workspace_checkpoint_recovery_required`.
+Only targeted recovery starts another budget. Historical exhausted
 environment waits get a fresh recovery nonce automatically. A new turn can also
 retry exhausted operational work, committing its Job before parking instead of
 returning a terminal runtime failure. Blocked safety evidence remains protected.
@@ -7106,6 +8280,26 @@ and whole-tree quarantines cannot close attention. See project-files for the sha
 missing-child dependency disposition and Agent retry contract.
 
 
+### Reviewing protected workspace directories
+
+Source inspection can return `quarantine_review` for the oldest canonical
+whole directory. The token binds the Location, directory identity and saved
+branch tip. The worker rechecks the person's current authority, change revision,
+generation and materialization before Host work. `restore_quarantine` moves an
+exact directory into private Host recovery storage. `cleanup_quarantine`
+requires matching Git blobs and executable bits for all surviving source files.
+Dependency directories follow the existing dependency rule. Declared caches
+are validated, and only an identical managed Git pointer is accepted. Unknown
+files, links outside dependencies, different contents and scan limits prevent
+deletion. An isolated staging rename and second proof precede removal. The
+server re-inspects and refreshes the cleanup summary after a decision.
+
+For a terminal unlaunched binding, only the exit-confirmed recovery request
+sets `resolve_duplicate`. With a clean managed source at the expected commit
+and no unsettled records, the Host may remove a proven duplicate under the
+same lease. Ordinary inspection never requests removal. Any remaining whole
+directory still prevents an unchanged receipt.
+
 ### Dependency-only interrupted-removal remnants
 
 The existing quarantine sweep recognizes daemon-owned, timestamped whole-directory
@@ -7163,7 +8357,10 @@ collection uses the same private-index mechanism as review diffs.
 
 The existing `command_run` channel carries a typed verification payload. Only
 a currently active matching write launch can use it, and only its own Run
-output directory receives files. See [verification
+output directory receives files. It is not an ordinary host command
+(`runHostCommand`): it takes no Location or repository of its own, and it is
+cancelled (`verification_run_ended`) once that launch is stopped or ends, so
+also when the Host is revoked. See [verification
 evidence](../architecture/VERIFICATION_ENGINE.md#verification-during-development-conversations).
 
 ### Agent subscription quota read
@@ -7186,7 +8383,7 @@ prompts locally. A create/close probe tests the connection, which stays
 available across Runs until disconnect, transport loss or daemon exit.
 The ordinary mode keeps the selected tab as an anchor and opens a separate
 background page for each task, exact origin and audience mode. The owner
-may instead grant one private task or private Run the sole tab they selected
+may instead grant one private task, private Run or Project the sole tab they selected
 in the local extension approval. This mode requires an explicit connection
 and one origin. It excludes standing, scheduled, delegated and shared
 grants. A selected page stays open at release, and a second grant cannot
@@ -7224,7 +8421,10 @@ pause work. Inspection and interaction stay in the main frame, and capture
 refuses embedded surfaces if they cannot be safely excluded. The shared
 profile cannot block service worker installation. Documents with an active
 controller or any registration visible to the page are refused, as are
-navigations that bypass the guarded route. The connector never unregisters
+navigations that bypass the guarded route. The one exception is the tab the
+person selected locally: its site may have a worker, which can then answer
+same-site loads itself, from its cache too. Its origin, frame, popup,
+download and takeover rules stay in force. The connector never unregisters
 workers. Site JavaScript and its own network activity remain outside this boundary. See [Playwright routing](https://playwright.dev/docs/api/class-page#page-route).
 
 Trusted input outside the expected action pauses the affected page.

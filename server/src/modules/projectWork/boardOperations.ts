@@ -2,8 +2,7 @@ import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} fro
 import type {ServerConfig} from '../../config.js';
 import {resolveAgentActorId} from '../../db/actorResolver.js';
 import {dbPool,HttpError,type Queryable} from '../routeUtils/common.js';
-import {contentReadSql,contentAccessLevelSql} from '../access/contentAccessSql.js';
-import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
+import {contentFullReadSql} from '../access/contentAccessSql.js';
 import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,lockAgentRunProjectBeforeActor} from '../projects/access.js';
 import {PgTaskRepository} from '../tasks/repository.js';
 import {BoardMutationError,readProjectColumns,selectBoardColumn} from '../tasks/boardColumns.js';
@@ -40,7 +39,7 @@ async function authority(db:Queryable,id:string,actor:OperationActor,taskId?:str
   await assertProjectWriterForMutation(db,person.spaceId,id,person.userId);
   if(taskId){
     const task=(await db.query<{status:string}>(`SELECT t.status FROM tasks t WHERE t.id=$1 AND t.space_id=$2 AND t.project_id=$3 AND t.deleted_at IS NULL
-      AND ${contentReadSql('task','t','$4')} AND ${contentAccessLevelSql({definition:contentResourceDefinition('task')!,alias:'t',userExpr:'$4'})}='full' FOR UPDATE OF t`,[taskId,person.spaceId,id,person.userId])).rows[0];
+      AND ${contentFullReadSql('task','t','$4')} FOR UPDATE OF t`,[taskId,person.spaceId,id,person.userId])).rows[0];
     if(!task)throw hidden();return task;
   }
 }

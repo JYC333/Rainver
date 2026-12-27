@@ -49,10 +49,10 @@ export {
   completeProviderEmbedding,
   completeProviderRerank,
   completeProviderText,
-  ProviderInvocationError,
   type ProviderRerankResult,
   type ProviderHttpClient,
 } from "./invocation/invocation.js";
+export { ProviderInvocationError } from "./invocation/invocationError.js";
 export { classifyProviderFailure } from "./invocation/resilience.js";
 export {
   emptyQuota,

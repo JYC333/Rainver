@@ -53,9 +53,13 @@ artifact's production context remains unchanged.
   are readable through linked Projects where the user is the project owner or
   an active project member. Project Folders with no readable linked Project
   fail closed for non-owner reads.
-- Ordinary export downloads nonempty inline content when available. Otherwise
-  it downloads the file at `storage_path` if it resolves to an allowed file in
-  managed artifact storage. If neither body is available, export returns 404.
+- Ordinary export downloads nonempty inline content when available. Otherwise it
+  downloads the stored file: the version of `file_version_id` through the
+  [files module](../modules/files.md), or, for an Artifact without one, the file at
+  `storage_path` if it resolves to an allowed file in managed artifact storage. If no
+  body is available, export returns 404. `has_file` in list and detail tells whether
+  there is a stored file. The web client looks at the name in `storage_path` only to
+  recognise a PDF whose recorded type is generic.
 - Artifact Detail exposes identity, scope, permissions, producing Run, storage
   provenance, and export. The list's title links and the detail page's
   **Artifacts** link carry the current `project_folder_id` filter when present.
@@ -77,26 +81,66 @@ artifact's production context remains unchanged.
 
 ## Project document originals
 
-A person who can write an active Project can submit one PDF or DOCX up to
-10 MiB to `POST /api/v1/projects/{project_id}/artifacts/documents` with the
-`file` multipart field and an idempotency key. The route checks Project read and
-write access before requesting the multipart file. The user-only
-`artifact.document.upload` command rechecks authority under the Project write
-lock, records the policy audit, writes the exact bytes under managed Artifact
-storage and registers a private `project_document` Artifact. File names are display metadata.
-The receipt contains only the Artifact ID.
+`PgArtifactFileReader` opens and exports stored bytes after the Artifact
+repository's full detail read. A Source capture opens through the Reader's
+exact captured version and its live Source gate.
+
+A person who can write an active Project can add a file of any type and of any size
+their quota allows. It goes through the shared [upload](../modules/files.md#upload) with
+the target `project_document`, or comes from an existing file (`file.add`,
+`file.copy_to_space`), an address or another Artifact ([`file.import`](../modules/files.md#imports)). The result is a private `project_document` Artifact of that person
+that shows a [file](../modules/files.md) held by the Project; its owner may share it with the
+Artifact's access settings. The file, its versions and its removal belong to `files`; the
+Artifact's own site (`artifacts/documentFiles.ts`) answers who may read and manage it. A
+document whose use was removed is readable to nobody.
+
+The recorded type is that of the bytes. Only a `.docx` name on bytes that look like a ZIP
+records the Word type, which is a label: what is served keeps the type of the bytes.
 
 The `project_id` and `documents_only=true` list filters find file-backed
-originals in a readable Project, including previously produced files with
+originals in a readable Project: every `project_document`, and previously produced files with
 matching MIME types or generic MIME and a PDF/DOCX storage extension.
 `GET /api/v1/artifacts/{artifact_id}/export?project_id=...` checks exact Project
 scope, current Project access and the Artifact's full-content access, then
 returns the original as an attachment. The new Artifact type requires current
-Project read access even on an unscoped Artifact URL. Uploads are neither
-rendered nor extracted. Storage follows the existing Artifact backup path.
-A server interruption before the row commits may leave an unreachable file
-under a generated name. This upload path provides no delete or replace action,
-per-Project original-file quota, or orphan-file collection.
+Project read access even on an unscoped Artifact URL.
+`GET /api/v1/artifacts/{artifact_id}?project_id=...` likewise answers 404 for an
+Artifact of another Project.
+`GET /api/v1/artifacts/{artifact_id}/content[?project_id=...&version_id=...]` returns the
+stored file for the in-app [viewer](READER.md#pdf-originals), with `HEAD` and one byte
+range. A PDF is shown in place; a picture, sound, video or text when the request has
+`disposition=inline`. Anything else is a download, so it needs
+`exportable`. The route requires the same
+full-content read as the Artifact body, and with `project_id` also that the
+Artifact belongs to that Project and the reader may read it; to look at a file `exportable` is not
+required. An Artifact that a raw snapshot names is also checked as its Source item's exact
+version. `version_id`, here and on the export, opens another version of a Project
+document that its use shows; any other version is 404. The page takes it from
+`/artifacts/{artifact_id}?version=...`; without it the newest version opens. Viewing never grants the export,
+which still requires `exportable`. That is no protection of the bytes: whoever may view a type that is shown in
+place has received the file and can save it. `exportable` only decides whether a download is offered. When the reader is not the owner, one read is logged
+for all requests of ten minutes (B11). Uploads are not extracted.
+
+The page asks for the type with `HEAD` and shows the file in the page (`components/file/InlineFile.tsx`): pictures,
+sound and video by address, so the browser reads them in parts, and the first 2 MiB of any text as
+text, HTML and SVG included. A DOCX and every other type is only downloaded. A download goes
+from the server to the browser's own download and is never held in the page. A stored PDF opens with
+[marks, areas, bookmarks, a note and the person's place](READER.md#marks-comments-and-place-in-the-pages), and `?annotation=<id>` beside
+`version` opens it at an annotation; a PDF of a Run without a stored version has the viewer alone. The browser fetches a download, a picture, a sound
+and a video itself ([what that means](SECURITY_AND_ACCESS_BOUNDARIES.md#shared-file-bytes)), so the page asks with `HEAD` first.
+
+`GET /api/v1/artifacts/{artifact_id}/cover[?project_id=...&version_id=...]` gives a small picture of
+page 1 of a PDF through the same gate, or 404 while there is none; `has_cover` of an Artifact says
+whether to ask. It is not logged as a read. `components/file/FileCover.tsx` shows it in lists, with an
+icon in its place.
+
+A file can be read while it uploads, at `/artifacts/uploads/{upload_id}` (`UploadReaderPage.tsx`). The
+sending tab reads its own local file. Another tab or device of the same person reads what has arrived
+and waits for the rest; a picture, sound or video opens there when all of it has. After the commit
+the page goes on at the Artifact's address without opening the file again. The upload goes on
+when the person leaves the page that started it, as long as the tab is open. An interrupted upload can go on for 72 hours and
+counts toward the quota until then. A new version (`file.upload.commit`), removal and restore
+have no control on a page yet.
 
 ## Plugin core port
 
@@ -130,6 +174,14 @@ Artifact commits or rolls back with the plugin command
   readable but withhold the body. Reader document loading applies these same
   origin gates plus the artifact's own full-content and Room gates, so opening
   a document cannot bypass an export refusal.
+- The rules that only some Artifacts have (a research call's output, a deep read, an analysis, a named reading
+  history, a body copied from a Source) nest the gates of what the Artifact was made from. Each is one database
+  function (`access_research_outputs`, `access_source_context`, `access_source_origin_level`), asked behind the
+  condition that picks those Artifacts, so a gate on any Artifact names all of them and stays short
+  ([how access rules are written](SECURITY_AND_ACCESS_BOUNDARIES.md#how-the-sql-form-is-written)).
+  The Artifacts repository and Shared for Good use the same candidate classification in `access/artifactGateCandidates.ts`.
+  Cross-Space Artifact release uses the saved-pointer reader in `crossSpaceRetrieval/service.ts`. Retrieval requests,
+  persisted results and disclosures are handled by `crossSpaceRetrieval/requestService.ts`.
 - A Source post-processing output (`metadata_json.generated_by =
   'source_post_processing'`: a per-item summary or batch digest) restates its
   input items and evidence, its retrieval context and the Project summary

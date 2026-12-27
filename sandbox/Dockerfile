@@ -13,33 +13,40 @@
 # process.
 #
 # Vendor CLIs are not baked in. The daemon installs a managed copy on the
-# instance admin's request, into its own config directory.
+# instance admin's request, into its own config directory. The ACP adapters are,
+# without the vendor binaries their packages list as optional dependencies: a
+# managed Run always points its adapter at the managed copy.
 
-# ---- deps: workspace install + build the packages the daemon depends on -------
-FROM node:24.18.0-slim AS deps
+# ---- pnpm-base: the pinned pnpm and the workspace manifests --------------------
+FROM node:26.15.1-slim AS pnpm-base
 WORKDIR /app
 
 ENV PNPM_HOME=/pnpm \
     PATH=/pnpm:$PATH \
+    PNPM_CONFIG_STORE_DIR=/pnpm/cache/store \
+    PNPM_CONFIG_CACHE_DIR=/pnpm/cache/metadata \
     PNPM_CONFIG_FETCH_RETRIES=5 \
     PNPM_CONFIG_FETCH_RETRY_MINTIMEOUT=20000 \
     PNPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=120000
-RUN corepack enable
+COPY package.json ./
+# Node no longer ships Corepack; `packageManager` still names the one version.
+RUN npm install -g "$(node -p "require('./package.json').packageManager.split('+')[0]")"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
+COPY pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
 COPY packages/protocol/package.json ./packages/protocol/
 COPY packages/agent-cli/package.json ./packages/agent-cli/
 COPY packages/folder-read/package.json ./packages/folder-read/
 COPY packages/outbound-guard/package.json ./packages/outbound-guard/
 COPY packages/host-daemon/package.json ./packages/host-daemon/
-COPY tools/acp ./tools/acp
-COPY packages/protocol/src/acpAdapters.json ./packages/protocol/src/acpAdapters.json
-COPY packages/host-daemon/src/acpAdapterCompatibility.ts ./packages/host-daemon/src/acpAdapterCompatibility.ts
-RUN pnpm install --frozen-lockfile \
+COPY packages/host-adapters/package.json ./packages/host-adapters/
+
+# ---- deps: workspace install + build the packages the daemon depends on -------
+# The server, web and sandbox images share one cache by its id. It keeps the
+# downloads and pnpm's record that this lockfile passed the supply-chain check,
+# which otherwise asks the registry about every package in it on each install.
+FROM pnpm-base AS deps
+RUN --mount=type=cache,id=rainver-pnpm,target=/pnpm/cache \
+    pnpm install --frozen-lockfile \
     --filter @rainver/protocol \
     --filter @rainver/agent-cli \
     --filter @rainver/folder-read \
@@ -67,8 +74,24 @@ COPY packages/host-daemon/tsconfig.json packages/host-daemon/tsconfig.build.json
 COPY packages/host-daemon/src ./packages/host-daemon/src
 RUN pnpm --filter @rainver/host-daemon build
 
+# ---- prod-deps: what the daemon loads, and the ACP adapters ---------------------
+# The same selection as the Host release packs (build-local-release.sh).
+FROM pnpm-base AS prod-deps
+RUN --mount=type=cache,id=rainver-pnpm,target=/pnpm/cache \
+    pnpm install --prod --no-optional --frozen-lockfile \
+    --filter @rainver/protocol \
+    --filter @rainver/agent-cli \
+    --filter @rainver/folder-read \
+    --filter @rainver/outbound-guard \
+    --filter @rainver/host-daemon \
+    --filter @rainver/host-adapters
+COPY tools/acp ./tools/acp
+COPY packages/protocol/src/acpAdapters.json ./packages/protocol/src/acpAdapters.json
+COPY packages/host-daemon/src/acpAdapterCompatibility.ts ./packages/host-daemon/src/acpAdapterCompatibility.ts
+RUN node tools/acp/prepare-adapters.mjs packages/host-adapters
+
 # ---- runtime -----------------------------------------------------------------
-FROM node:24.18.0-slim
+FROM node:26.15.1-slim
 
 # bubblewrap builds the per-Run namespace; `script` gives the daemon a PTY for
 # an interactive vendor login without a native addon to compile. git, curl and
@@ -89,23 +112,25 @@ RUN usermod -l sandbox -d /home/sandbox -m node \
     && groupmod -n sandbox node
 
 WORKDIR /app
-COPY --from=deps /app/node_modules ./node_modules
+COPY --from=prod-deps /app/node_modules ./node_modules
 # Each package brings its own `node_modules` as well as the workspace root's:
 # pnpm resolves a dependency (protocol's `zod`, say) through the package's own
 # tree, and a daemon that starts without it fails at the first import.
 COPY packages/protocol/package.json ./packages/protocol/package.json
 COPY --from=deps /app/packages/protocol/dist ./packages/protocol/dist
-COPY --from=deps /app/packages/protocol/node_modules ./packages/protocol/node_modules
+COPY --from=prod-deps /app/packages/protocol/node_modules ./packages/protocol/node_modules
 COPY packages/agent-cli/package.json ./packages/agent-cli/package.json
 COPY --from=deps /app/packages/agent-cli/dist ./packages/agent-cli/dist
 COPY packages/folder-read/package.json ./packages/folder-read/package.json
 COPY --from=deps /app/packages/folder-read/dist ./packages/folder-read/dist
 COPY packages/outbound-guard/package.json ./packages/outbound-guard/package.json
 COPY --from=deps /app/packages/outbound-guard/dist ./packages/outbound-guard/dist
-COPY --from=deps /app/packages/outbound-guard/node_modules ./packages/outbound-guard/node_modules
+COPY --from=prod-deps /app/packages/outbound-guard/node_modules ./packages/outbound-guard/node_modules
 COPY packages/host-daemon/package.json ./packages/host-daemon/package.json
 COPY --from=deps /app/packages/host-daemon/dist ./packages/host-daemon/dist
-COPY --from=deps /app/packages/host-daemon/node_modules ./packages/host-daemon/node_modules
+COPY --from=prod-deps /app/packages/host-daemon/node_modules ./packages/host-daemon/node_modules
+COPY packages/host-adapters/package.json ./packages/host-adapters/package.json
+COPY --from=prod-deps /app/packages/host-adapters/node_modules ./packages/host-adapters/node_modules
 
 # Everything the daemon owns lives under one persisted mount: its registration,
 # managed copies of runtimes, each Agent's runtime profile, managed workspaces,
@@ -122,6 +147,12 @@ USER sandbox
 ENV HOME=/runner/host/home \
     RAINVER_HOST_CONFIG_DIR=/runner/host \
     RAINVER_HOST_WORKSPACES_ROOT=/runner/workspaces \
+    RAINVER_HOST_ADAPTER_ROOT=/app/packages/host-adapters \
     RAINVER_BUILTIN_HOST_CREDENTIAL=/runner/builtin-host/registration.json
+
+# Load the daemon's dependencies and find both adapters as the runtime user, so
+# a dependency missing from prod-deps fails the build instead of the first Run.
+RUN node /app/packages/host-daemon/dist/cli.js version \
+    && node --input-type=module -e "const { resolvePackagedAdapter } = await import('/app/packages/host-daemon/dist/adapterInstallation.js'); for (const name of ['claude-agent-acp', 'codex-acp']) if (!resolvePackagedAdapter(name)) throw new Error(name + ' is missing')"
 
 CMD ["node", "/app/packages/host-daemon/dist/daemon.js"]

@@ -4,7 +4,7 @@ import type { Queryable } from "../../routeUtils/common.js";
 import { authorizeVersion, visibleResult, inputDeps } from "./authorization.js";
 import { type BriefingScopeAdapter } from "./contract.js";
 import type { BriefingRow, PgBriefingRepository } from "./repository.js";
-import { sharedOriginalVersions } from '../../sources/index.js';
+import { sharedOriginalVersions } from "../../sources/retainedOriginals.js";
 
 const iso = (value: string | null): string | null => (value ? new Date(value).toISOString() : null);
 

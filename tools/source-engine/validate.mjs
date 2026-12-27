@@ -1,5 +1,5 @@
 /** Selected BasicCrawler fallback: HTTP client/HTML/retry + durable queue restart.
- * Run after benchmark: Node 24 validate.mjs /absolute/temp-root
+ * Run after benchmark: Node 26 validate.mjs /absolute/temp-root
  * The only network server is this test fixture. Product quotas are tested in server real-PG tests.
  */
 import { createServer } from 'node:http';
@@ -8,7 +8,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root=process.argv[2];
-if(!root || process.versions.node.split('.')[0]!=='24')throw new Error('Node 24 and benchmark root required');
+if(!root || process.versions.node.split('.')[0]!=='26')throw new Error('Node 26 and benchmark root required');
 const state=await mkdtemp(join(root,'checkpoint-'));
 const hits={};
 const server=createServer((req,res)=>{

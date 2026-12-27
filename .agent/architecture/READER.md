@@ -26,7 +26,8 @@ by its author only as far as the document's own visibility (ADR 0013 decision
 oversight) sees it listed with its quote, anchor, and label withheld; its
 comment threads need `full` access, and commenting, evidence, and proposals
 from an annotation need `full` access as the person alone, without oversight.
-Artifact annotations
+One version of a PDF is a document of its own kind, `file_version`; see
+[Annotations in a PDF](#annotations-in-a-pdf). Annotations of an Artifact's text
 and `/api/v1/sources/reader/*` do not exist.
 
 The frontend `ReaderWorkspace` owns the document canvas, annotation layer,
@@ -190,7 +191,8 @@ navigation, metadata, and domain actions.
   press on it does not let a collapsing browser selection discard the stored one.
 - Shortcuts (`readerShortcuts.ts` holds the help table; the handler is in
   `ReaderWorkspace`): ↑/↓, H, N, `[` contents, `]` inspector, `/` find in this
-  document, F focus mode, Esc, `?`. Every one has a visible button in the
+  document, F focus mode, Esc, `?`, and in a PDF also A for an area and B for a bookmark. The table names the actions
+  that work in one kind of document only. Every one has a visible button in the
   Reader's tool row (touch has no keyboard). They are ignored during IME
   composition (`isComposing`/keyCode 229), in editable fields, with
   Ctrl/Meta/Alt, for already-handled events, for targets outside the Reader,
@@ -271,6 +273,245 @@ version while pretending the requested version was opened. If the specified
 snapshot is missing, the Reader shows the missing-document state with
 **Back to latest**. Selecting it clears `version` and loads the current item.
 
+### PDF originals
+
+A saved PDF is read in Rainver, without text extraction, an iframe or an external
+preview. `components/pdf/PdfViewer.tsx` is the one viewer: Rainver controls over
+pdf.js's display layer and `pdf_viewer` (`pdfEngine.ts`, loaded on first use). It
+takes a `source` (`{ byteLength(signal), readRange(start, end, signal) }` of
+`api/fileContent.ts`: `contentSource` for a content route, `localSource` for a local file)
+and knows nothing about permissions.
+It offers paging, page jump, zoom, fit width, selectable text, find, outline and
+a page link; a scan without a text layer reads normally and says that find and
+selection do not apply. The wheel with Ctrl or Command, a pinch on a touchpad and two fingers
+zoom the pages around the pointer and not the app (`zoomGestures.ts`); the browser's own zoom stays
+on the keyboard and outside the viewer. What a person keeps in a PDF is not the viewer's: `PdfReader` adds it around a stored
+version ([below](#marks-comments-and-place-in-the-pages)). A PDF that is no stored version has the viewer alone.
+
+- **Parts, never the whole file.** `pdfFeed.ts` hands pdf.js the parts it asks for, 64 KiB
+  or a few of them at a time, without reading ahead. A 126.7 MB file of 600 pages shows page 1 after 1.83 MB. A
+  file with a flat page tree or a damaged index needs more, and find reads the text of all pages.
+- **A part that fails** is decided by its status. 401, 403 and 404 close the document with "no
+  access"; 410 says missing; 416 and 422 say damaged; 412 or another `ETag` says that a newer version is
+  there. None is repeated. A server or connection error is repeated twice; then the drawn pages stay
+  and **Load again** asks for the missing parts of the same document.
+- **`onSurface`** gives a host the open document (`pdfSurface.ts`): page boxes and labels, going to
+  a place, the current place, find and outline, the selected text, presses on a page, and marks to draw
+  (`annotations/annotationSurface.ts`). It gives null before that document is closed. Hosts never touch pdf.js.
+- **While it uploads** a file can already be read, at `/artifacts/uploads/:uploadId`
+  ([Project document originals](ARTIFACTS.md#project-document-originals)).
+
+- `GET /api/v1/reader/source-items/:itemId/original[?snapshot_id]`
+  (`reader/originals.ts`) describes the PDF to open: `original` is the exact
+  snapshot or null, `text` how the text of exactly that version stands (a failure
+  or a text of another version is never this one's), `text_snapshot_id` that text,
+  `other_text` whether the item shows some other text this person may open, and `fetch` the state of a
+  pending or failed download.
+  `GET .../original/:snapshotId/content` returns that snapshot's bytes with
+  `no-store`, answers `HEAD` and one byte range, and serves them through the
+  [files module](../modules/files.md#serving). Its version must be one that the item's
+  active use shows, else 404. Both recheck the item, Source policy, snapshot and Artifact on every
+  request, under the same rule as reading the body. They grant no export.
+  `GET .../original/:snapshotId/cover` gives a small picture of page 1 through the same check, or 404 while
+  there is none; a Reading item names the snapshot to ask for in `cover_snapshot_id`.
+  The text taken from a PDF is never more readable than that PDF is now, in the
+  Reader, its versions, the Artifact detail and its export
+  ([PDF text](../modules/sources.md#pdf-text-on-request)).
+- `sources/pdfOriginals.ts` chooses the version. The current original is the
+  item's newest raw capture only if that capture is a PDF; an older
+  `raw_artifact_id` never opens a PDF that a newer page replaced. A text snapshot
+  finds its PDF through its `raw_source_snapshot_id`. A missing file answers 410
+  and unreadable bytes 422; neither falls back to another version.
+- Library and Project reading open the PDF first. **Text version** keeps the
+  extracted body with its annotations; `?view=text` selects it. An earlier
+  version's or an Agent's text stays offered as **Other text version** while this
+  version's own is missing, pending or failed. A page link
+  carries `pdf=<snapshot>&page=N`, or `&annotation=<id>`, so it stays on the version it was copied from;
+  an impossible page opens the nearest real one.
+- An item with a source address but no text opens as an empty Reader document,
+  so an unextracted original remains reachable.
+- PDF Artifacts, including task outputs, use
+  `GET /api/v1/artifacts/:artifactId/content`. A Source's raw capture is read there
+  through the same item and version checks as above; see
+  [Project document originals](ARTIFACTS.md#project-document-originals).
+
+`apps/web/pdfjsAssets.ts` serves the worker, character maps, standard fonts and
+image decoders from Rainver under a path carrying the installed pdf.js version, so
+the worker always matches the library. No PDF data or font request leaves Rainver.
+
+### Annotations in a PDF
+
+People keep annotations, comments, a reading place and a note for **one version of a stored file**
+(`document_type = 'file_version'`, `document_id` = the version's id; [ADR 0043](../decisions/0043-file-version-annotations.md)).
+Both descriptions of a PDF name it: `original.file_version_id` of a Source item's original, and
+`file_version_id` in the detail of an Artifact. Nothing is written into the PDF, and nothing moves to
+another version or into a copy.
+
+**Gate** (`fileVersions.ts`). `readableFileVersion` asks `files.readVersion`: some active place shows
+this version and gives the person a full read of it. It always asks for the person alone. An owner or
+admin who sees the pages by oversight gets 404 for all of this. Every write holds the version first
+(`holdFileVersion` → `files.lockVersionForUse`), once per transaction, before any row of the Reader is
+locked; its answer is the document gate of the write fence.
+
+| Route | |
+| --- | --- |
+| `GET /reader/file-versions/:versionId/annotations` | In the order of the pages. `limit` (200, at most 500), `cursor`, `pages=<from>-<to>` counted from 1: everything with any part in the range. The first page has `summary`: the total, how many the person may only know of, and other readable versions with annotations |
+| `GET …/annotations/:annotationId` | One, with its anchor and whole quote |
+| `POST /reader/annotations` | `highlight`, `area` or `bookmark`, optionally with a first `comment`; both are written or neither |
+| `PATCH`, `DELETE /reader/annotations/:id`, comment and thread routes | As for a text. A change names `expected_revision` |
+| `GET`, `PUT …/position` | The person's place. Without one, `earlier` offers the page of the newest earlier version that has one |
+| `GET`, `POST /reader/documents/file_version/:id/note` | The document's note, below |
+
+The text routes of a document answer 400 for this type, and what takes a quote by the rules of a text
+(range, Evidence, Memory and Knowledge proposals) 422 `reader_document_unsupported`, before a Job.
+
+- **Anchor** (`PdfAnchorSchema`, checked further in `pdfAnchor.ts`): one or two pages that follow each
+  other, rectangles in unrotated PDF user space, and for text its range and the raw page text with some
+  context. The server brings rectangles that lie up to one unit outside back onto their page and rounds
+  them. The state is `unverified` until the server has [proven the quote](#proof-of-a-quote). It computes `quote_text` for reading and
+  the order columns (`@rainver/reader-document`: `pdfDisplayQuote`, `pdfOrder`); no client sends them.
+- **Private or shared with the Project.** A new one is private, in the Project of its file.
+  `content.access.update` can set `space_shared` when a place shared in full with the Project shows this
+  very version (`can_share` in the list), and `private` always. Chosen people, a summary, grants or another
+  Project are 422 `annotation_sharing_not_allowed`. Only the author changes, shares or removes one; readers
+  of a shared one may comment. If the document becomes private, its shared annotations are hidden with it
+  and keep their state. `writeAuthority.ts` registers the
+  [guard](SECURITY_AND_ACCESS_BOUNDARIES.md#types-with-a-guard) that enforces this wherever access is decided or changed.
+- **Codes** a client acts on, in `error.metadata.code`: 409 `annotation_changed` (another revision) and
+  `bookmark_exists` (a removed bookmark returns to a page that has a new one); 422
+  `expected_revision_required`, `anchor_invalid` with `field`, and `bookmark_comment_unsupported`. A person
+  has one bookmark on a page: making it again gives the one there is.
+- **Place.** By the rules of every reading position, but synchronous and without hashes, since a version
+  never changes. The receipt says with `accepted` whether the report became the current place.
+- **Life.** In the recycle bin everything is hidden, and a restore returns it unchanged. A purge deletes
+  annotations, comments, places and the file's note bindings in its transaction (`fileContributions.ts`);
+  the notes themselves stay.
+- **Models** get it through [one door](#proof-of-a-quote) only. Every other read of an Agent gives none of it:
+  `WITHHELD_READER_DOCUMENTS` names the type, discussion threads are withheld
+  row by row, and `directContentRootGrants` refuses such an annotation. `boundaries.test.ts` lists the files
+  that could meet one, so that a new one has to say what it does with it.
+- **Origin.** Annotations, comments and references carry `origin` (`person` or `agent`) and `origin_run_id`, which the
+  API does not return. The person stays the author. What a model wrote is marked *AI-generated*, also after the person edited it.
+
+### Proof of a quote
+
+`files` reads the text items of pages in the limited process of the covers (`readPdfPages`, [files](../modules/files.md#pages-for-the-server)).
+`quoteProof.ts` builds the page text as the browser does and compares, unit for unit, the quote at the stored offsets and the 80 characters before and
+after it. When every part agrees and the pages have the anchor's boxes, `anchor_state` becomes `verified`, for good, since a version never changes. Areas and
+bookmarks need only the page. What is not proven stays usable by the person and is left out for a model, which is told how many were left out.
+A proof that failed is written down in `anchor_tried` with its rule and pdf.js version and not repeated by the next read; a PDF that could not be
+read at all, or that another pdf.js version than the expected one read, is tried again on another day. Whoever changes the rule changes its name there and resets `verified` in a migration, as 0048 did.
+
+`agentReading.ts` is the **one door** by which annotations of a file version, or quotes from a Note's references, reach
+a model (B73). In the transaction that releases them it asks the Space's model egress and holds it, the document gate for the
+person alone, the annotation's own access in full, and the proof; then it records the Run in `agent_data_read_logs`. The Runs
+recorded there count when a shared annotation is made private: they are named, and their outputs join the exposure, as those of the context Snapshots do
+(`releasedBy` of the guard, `prepareDemotionReleaseClosure`).
+
+### Marks, comments and place in the pages
+
+`components/pdf/PdfReader.tsx` puts these around the viewer, the same on the Library and Project reading
+pages, on an Artifact's page and on an upload under way. It takes the version's id, or null while an upload has
+none: then the pages can be read, and the tools say that they come after the upload. The version it works on is the one
+that the file's `ETag` tells, which may be newer than the page's own description.
+
+- **Selecting** (`components/pdf/annotations/`). A mouse drag over upright text is followed by Rainver, not by the browser,
+  so that a gutter, a margin or the space under a short line takes the line meant. Touch, the keyboard, a double
+  click and turned text stay the browser's. The settled selection becomes an anchor in the coordinates of
+  the page, the same at every zoom and turn. A toolbar offers five colours, a comment and a copy. Text over more than two
+  pages, or without readable letters, can only be copied, and the toolbar says so. Tab leads from the pages to the toolbar and the
+  arrow keys along it; afterwards the keyboard is in the pages again. The colours are tokens (`--annotation-*` in `index.css`), the same in both
+  themes because a page is white in both.
+- **Areas** (`areaSelection.ts`). A toolbar button or `A` waits for one area: drawn, tapped or clicked at two opposite corners, or
+  placed with Enter, moved with the arrows, resized with Shift and an arrow, and saved with Enter. Escape or **Cancel**
+  ends it. What is too small, or on a page that is not there, marks nothing, and the hint below the pages says so. Until then every press on the pages belongs to it, so a finger does not scroll and no link opens. An area stays
+  on the page where it began, has at least 10 pt a side, and stands in the order of the pages beside the closest text.
+- **Bookmarks.** One of each person for a page: the button or `B` sets it on the page that the page field names, and takes it
+  away again. It has no colour, no comments and no mark on the page.
+- **Pages without text** keep areas, bookmarks and the note; the panel and the keys for a highlight say why text cannot be marked.
+- **Marks** are drawn on a layer of their own over each page and never written into the file. Pressing one
+  selects it; where several lie, each further press takes the next. An area is drawn as a frame.
+- **Panel.** `ReaderInspector`, as in the text reader, in the order of the pages. It takes presentational entries
+  (`InspectorEntry`), and what a PDF cannot do (Evidence, proposals, range changes) is not drawn. Its
+  writer can change the colour, share it with the Project, make it private and remove it. Undo brings it back from the revision that the
+  removal's receipt names, and says so when somebody else's change made that impossible. Making
+  one private first names who has already read it. `useAnnotationComments` keeps comments and unsent drafts for both readers. The
+  annotations around the opening page are read first, then all others; until then no draft counts as orphaned. A list that is read again
+  replaces the one before, but for what was made or removed here meanwhile.
+  The document note is opened from the panel's head.
+- **Other versions.** Annotations stay on the version they were made on. A line in the panel counts those on earlier
+  versions and opens the list of these versions, each with its own address; there they can still be changed. A version that is
+  not the newest says so in the panel.
+- **Focus mode** is that of the text reader (`readerFocus.tsx`), and it also hides what the host page has around the PDF
+  (`data-reader-frame`). It is never switched on by itself. The panel closes with it and comes back after it; asked for meanwhile,
+  it opens all the same.
+- **Where it opens:** a linked annotation, else a linked page, else the person's saved place, else page 1. Without a place in this version, the page read in the
+  newest earlier version is offered in a line, and nobody is taken there unasked. The place is saved
+  only after the person moved the pages, and after a link only once they have got there and stayed
+  (`usePdfPosition.ts`, with the delays of `useReaderPosition`). A place that the person did not reach never replaces it:
+  only a report of pdf.js counts, and only after the person moved the pages or when it is of the page that a jump asked for.
+  One function decides that for every report, and the list above the hook names every way the pages come to stand somewhere, each with a
+  case in `usePdfPosition.test.tsx`. A jump while no page is in view gets nowhere, also not later. Jumps from the panel therefore go through
+  the hook (`go`) and not to the surface. The place belongs to the version and
+  the Space: in another Space the same open pages go to what is linked or saved there.
+- **Keys** are those of the text reader except the paragraph focus, with `A` and `B`; `?` shows and changes them.
+- **Touch.** With a coarse pointer the selection toolbar is docked at the bottom, away from the system's own menu, and every
+  control is at least 44 px. A swipe over a mark scrolls, and two fingers zoom the pages, except while an area is marked.
+- **Refused.** When the list or the place answers 401, 403 or 404 for the version, marks, panel and drafts
+  go at once, and nothing more is written, not even on leaving; a new annotation that fails makes the list ask again. The page then asks one time whether the file itself may still be read: if so, the pages stay
+  with a line that says annotations are not available, and otherwise the PDF closes.
+
+### Questions about a PDF
+
+A person asks their personal Assistant about selected text (explain, translate, summarise, ask), an area (explain, ask) or the
+whole PDF (summarise, ask). The [design](../plans/pdf-annotation-design.md#the-panels-questions) has the reasons.
+
+| Route | |
+| --- | --- |
+| `POST /reader/questions/preview` | Exactly what would be sent, whether a picture goes along, who answers and who else could |
+| `POST /reader/questions` (`reader.question.ask`) | Queues it |
+| `GET /reader/questions/:id` | State, answer, the pages that were sent and those cited |
+| `POST …/:id/forget` (`reader.question.forget`) | Removes what was sent and answered; 409 `reader_question_working` while the Run has not ended |
+| `POST …/:id/save` (`reader.answer.save`) | As a comment on a new annotation at the asked place, or as a reference in the document's note |
+
+- **The server builds the text** (`questionText.ts`): it reads the pages, proves the selection and takes the context itself.
+  Preview and Run use the same function. Of an area the browser sends the picture, drawn anew from the PDF
+  (`annotations/regionImage.ts`), and only to a runtime that says it takes images; otherwise the words of the area go alone and the panel says so.
+  Question admission and remote Host dispatch share the pending PNG check in the Conversation Input service.
+- **The Run** (`questionRun.ts`, `runs/closedAnswerRun.ts`) is private, lies in the Personal Space and is closed: no tools, memory,
+  conversation or retrieval, a read-only empty workspace, one attempt, 300 seconds. Document gate, the model egress of both Spaces and the
+  consent of a Source connection are asked when it is queued and again before the launch. Budget, funding, provider and Host checks are those of every Run.
+- **Nothing is kept.** The panel asks the server to forget as soon as it has the answer, and the job `reader_question_forget` does it one hour after the question.
+  While the Run still works, and once more right after its end, the job looks again after a minute. Nobody can cancel it (409, `NEVER_CANCELLED_JOB_TYPES` in
+  `jobs/repository.ts`), and one that failed for good is opened again every minute (`reopenQuestionForgetting`, the scheduled task `reader_question_forget_reopen`).
+  The Run stays as a record without its words: only what `questionForgetting.ts` names survives, so a column or JSON key added later is forgotten, and of that
+  only numbers, times, our ids and values the code lists, never a text that only looks like a code. Its jobs, decisions, plans of what to send and cost are treated the same.
+  Until then the Run is *withheld* (`withheldPredicate`, `ontology/entities.ts`): no list, detail, trace or attention read shows it, to nobody; its owner
+  follows and stops its turn by `getFollowedRun`. Its jobs say nothing either (`jobs/withheldJobs.ts`). The words that arrive meanwhile are only in memory (`streaming/conversationDeltaBus.ts`), and forgetting drops them.
+- **Refused** with `error.code`: `reader_model_withheld`, `reader_source_withheld`, `reader_quote_unproven`, `reader_no_text`,
+  `reader_document_too_long`, `reader_document_unreadable`, `reader_image_missing`, `reader_no_responder`, `reader_no_answer`,
+  `reader_answer_place`, `reader_question_invalid`.
+- **The panel** (`components/pdf/questions/`) opens from the toolbar, the selection toolbar and the annotation panel, in whose place it stands.
+  It shows what is sent before **Send**, and one act never does both. Up to six earlier questions of the panel go along, and it says so. Citations
+  of pages that were sent are links; any other is left out. Of the links the model writes only an outside address can be followed, after a question; every other, also a path of this app, is its words. An answer can be edited before it is saved. The text reader has no such panel.
+- `server/test/readerQuestions.browser.ts` runs it in the real pages against a synthetic Host; no model is called.
+
+### What an Agent can do with annotations
+
+`agentOperations.ts`: `reader.annotation.list`, `.add`, `.comment`, `.note`, `reader.note.read` and `reader.note.organise`, only in the
+person's own direct turn, admitted as the [file actions](../modules/files.md#agents) are, only on the newest version, twenty writes a
+turn. What it adds is private and marked. It finds a quote itself (`quotePlace.ts`): on the named page, exactly once, else
+422 `quote_not_found` or `quote_ambiguous`. Which writings are equal is one rule, `pdfReadText` of `reader-document`, which also makes the quote that people read.
+It writes only to the person's own private annotations: 409 `annotation_shared`, `annotation_of_earlier_version`; of anybody else's it is told 404. In a conversation that others read it lists only what is shared with the Project, and comments and the note are refused.
+Nothing removes, archives or shares. See [System actions](SYSTEM_ACTIONS.md#annotations-and-the-note-of-a-document).
+
+### Searching annotations and the text of PDFs
+
+`GET /reader/search` finds words in the quotes, labels and comments that a person may see, and in the titles and text of their Notes
+(`annotationSearch.ts`), for one Space. `GET /reader/searchable-texts` lists the PDFs they read in full with the state of their extracted
+text (`searchableText.ts`). Both take a `project_id`. They stand below the search of Reading, of a Project's Materials and of
+[My library](../modules/information-center.md#information-library). Extracted text has one search, My library's; the other two ask it for `match=text`.
+
 ### Reading position, appearance and reading tools
 
 **First screen of a source item.** The text leads: when the material has text
@@ -292,11 +533,13 @@ that fits on screen is read through (100%) — a different case.
 
 **Scope.** Everything below belongs to `ReaderWorkspace`, so it applies to every
 document shown in it: Library source items (`source_item`) and Project research
-reports (`research_report`). The position API and its gate also accept
+reports (`research_report`). A PDF has a position API of its own ([above](#annotations-in-a-pdf)). The position API and its gate also accept
 `source_snapshot` and `research_notebook`, and the Source history surface now shows `source_snapshot` with its own
 position. No web Reader surface shows `research_notebook` (a Note opens in the
 Notes editor), so no position is recorded for it. Reading-list progress, previous/next and "mark read and next" are Library
-features over the unified Reading list (source items only).
+features over the unified Reading list (source items only). An item's progress there and in Library
+search is that of whichever the person read last, its text or a version of the PDF it shows
+(`readingProgress` in `positions.ts`).
 
 - **Document body for the personal Assistant** (`GET /api/v1/reader/documents/:type/:id`,
   `reader.documents.get`, `modules/reader/personReads.ts`): the browser route is
@@ -576,7 +819,9 @@ features over the unified Reading list (source items only).
   then the position row `FOR UPDATE`; the current version is read on that
   transaction after the first lock. Content writers update that row (the
   canonical `saveSourceReadingDocument` locks it `FOR UPDATE`), so a rewrite
-  either commits before the check (and the report is judged against it) or
+  either commits before the request (and the report is judged against it), or
+  commits while the request waits (a 409, and the next try is judged against it:
+  no writer locks a second time, which could be in another order), or
   waits until the position is stored; writers never lock positions, so the
   order has no cycle. Every stored change increments `revision`. `client_at`
   is the clients' own clock: it orders reports of one version, a clock more
@@ -690,7 +935,7 @@ features over the unified Reading list (source items only).
   which searches titles, summaries and sources.
 - **Focus mode** toggles from the Reader toolbar or its configurable shortcut
   (default `F`). It hides Shell chrome, Project navigation and side chat (all
-  marked `data-shell-chrome`), the Reader header and banner, the restore notice,
+  marked `data-shell-chrome`), what a host page has around a PDF (`data-reader-frame`), the Reader header and banner, the restore notice,
   Contents and the inspector. The Project area layout uses one column. The
   document lead, any open Find bar and the dimmed Reader toolbar stay visible.
   The research report's separate contents and references sidebar also stays
@@ -732,7 +977,7 @@ features over the unified Reading list (source items only).
 - **Touch and narrow screens**: under `(pointer: coarse), (max-width: 768px)`
   the Reader's tools, header, selection toolbar, find bar, contents,
   inspector, popovers and the Reading list (`.reading-touch`) get 44 CSS-pixel
-  hit areas, set in px so a smaller root font cannot shrink them; the shared
+  hit areas, buttons, links and text fields alike, by one rule in `index.css`, set in px so a smaller root font cannot shrink them; the shared
   `Button` is unchanged. Popovers (Aa, progress) are placed inside the visual
   viewport, at most 320px wide, and scroll when taller than the room left;
   checked at 320px and at 640 CSS px (a 1280px window at 200% zoom — an
@@ -793,8 +1038,9 @@ selection/comments/actions and notebook copy use the shared browser locale catal
 Annotation/open-thread counts use i18next plural rules (English one/other; Chinese
 uses the same count wording for every number). User-authored text and recorded
 server error details retain their original content.
-The mobile Inspector header reserves room for Shell’s floating capture action
-so its close control remains clickable.
+A panel (`.reader-inspector`, annotations or questions) scrolls in `.reader-inspector-body`
+and ends above a strip in which Shell’s floating buttons stand, as the assistant beside a note does. The
+phone's drawer covers them together with the navigation bar, and is never lower than they reach.
 
 Agent-assisted Source collections can supply literal source text or Agent synthesis
 with supporting links. Both retain the Agent-provided/unverified label; synthesis
@@ -829,7 +1075,8 @@ not found and cannot confer access.
 下载动作不表示浏览器已将文件成功写入磁盘，因此不显示虚假的保存成功提示。
 
 Reader 的键盘执行、帮助及已绑定动作的提示共用 readerShortcuts 动作表。
-帮助弹窗可在本浏览器重设高亮/评论/目录/批注栏/查找/专注的单键；
+帮助弹窗可在本浏览器重设高亮/评论/区域/书签/目录/批注栏/查找/专注的单键，也可清空（显示“未设置”）；
+已保存的键位表缺少某个动作时，该动作取默认键；默认键已被用户分配给其他动作时则留空。
 只接受无修饰的英文字母和 [ ] / ; , .，按 event.key 遵循当前布局。
 重复或无效键拒绝保存，默认键不再执行，可恢复默认；方向键、Esc、? 保留。
 输入框、IME、已处理事件和模态保护在改键后仍有效。无新增远端设置或依赖。
@@ -862,19 +1109,78 @@ never update a new editor; access refusals clear the preview.
 ### Independent document notes
 
 `GET/POST /reader/documents/:type/:id/note` resolves a private per-user association.
+A PDF and the text of a Source item that shows it have **one** note: it is bound to the file (`file`) and
+to the item it was opened from, and found through the file or any Source item that ever showed it. With
+several bindings the file's wins, then the oldest, so the answer is always the same; an unavailable note is a
+409 and never replaced by another. It stays with the file and with the item when they part.
 GET creates nothing. Explicit POST is serialized per person/document and reuses
 canonical Notes creation with access-owned Personal Space resolution. The note is
 private, separate from quote annotations, with no copied article title/text. Its
 body, editing, revisions, folders, sharing and deletion remain Notes-owned.
-Reader stores only `reader_document_notes` (typed document in its original Space,
+Reader stores only `reader_document_notes` (typed document or file in its original Space,
 owner, Note id and Note Space). Each read checks both current document and Note
 access. Rename does not break the association; deleting a document cannot cascade
 into the person's note. Deleting the Note root removes only the binding. No
 implicit Project sharing or widening of the generic `note_links` endpoint occurs.
 The Reader dialog requires confirmation before creation and opens the existing
-Notes editor in its actual Personal Space. Lost responses reconcile via a fresh
+Notes editor in its actual Personal Space. In Notes the note is found under
+[*Reading notes*](#reading-notes), with its document. Lost responses reconcile via a fresh
 GET; unmount, scope/ABA and session changes drop stale links.
 
+
+### Reading notes
+
+What a person marked and the notes they wrote, gathered by document, and references to it in Notes. The
+[annotation design](../plans/pdf-annotation-design.md#54-reading-notes-31) has the reasons.
+
+- **Gathered** (`reader/readingNotes.ts`): `GET /reader/reading-notes` pages the documents
+  of one Space, the one last annotated or written about first, and `GET /reader/reading-notes/annotations` the
+  annotations of one, pages before texts, each in its own order. A document is there for its annotations or
+  for its note alone, then as the newest version of its file. Shown is what the person
+  can read in full, made themselves or shared in a Project they read, on a document they can
+  read now as the person alone (`documentAccess.ts`, one question per kind of document for a
+  whole page). `documentKeySql` groups as `ReaderDocumentNotes` binds. Nothing is stored. The
+  cursor of the documents is sealed (`sealPlace` of `files`), as every reader list's that leaves
+  out rows after finding them. Asked about a document the person cannot read, the annotations are
+  empty, and a note that they cannot open now or that is in the trash is not named and lists nothing.
+- **The note** is the document note above; a retained version of an item's text now shares it.
+- **References** (`reader/noteExcerpts.ts`): `POST /reader/annotations/:id/note` creates the
+  note when there is none and appends a `readingExcerpt` atom through the Note writer. The
+  server copies quote, page and title into `reader_note_excerpts`; the request can name none
+  of them. Removing the annotation or the file changes nothing there.
+- **Who sees one**: `GET /reader/notes/:noteId/excerpts` shows it to whoever inserted it, to
+  who can read the original now, and to every reader of the Note when it is `shared`; to
+  others it is `{ id, hidden: true }`. An address comes only with access to the original.
+- **Sharing and converting** (`PUT /reader/note-excerpts/:id/sharing`,
+  `POST /reader/note-excerpts/:id/convert`) need write access to the Note. To share, or to turn
+  the reference into ordinary text, the person must also manage the original
+  (`mayShareOriginal`: a Source item, or a place that shows this version of a PDF, and
+  `deliveredByConnection` finds no connection at the item, a capture or an origin). Otherwise `convert` marks the row `plain`: shown as text with its
+  source, still hidden from who may not read the original. `lockReaderWriteTarget` takes the Note's
+  Project in one phase with the document's Projects, before the document; when the Note is in another
+  Space, both Spaces are locked in the order of every release across Spaces
+  (`lockSourceRetrievalReleaseBatch`). A right to share that came while the request waited is a 409.
+- To a model a reference shows its quote only in `reader.note.read` and only through the door above; everything else that
+  reads a Note says nothing of it. The gathered view has no person-read entry for the Assistant.
+- **An answer** that the person added from the [panel](#questions-about-a-pdf) is a reference of kind `answer`: question, answer and
+  pages are kept in `reader_note_excerpts` under the same rules.
+- **In the pages**: *Reading notes* is a view of the Notes workbench
+  (`modules/knowledge/ReadingNotes.tsx`), online only, each Space for itself. The note of a document
+  has a line of its own below it, *Document note*, which opens it. That note is in the Personal Space, whose
+  list therefore has the documents of every Space, each asked for itself. Opening a note
+  keeps the list it was reached from, which tells whose note is open. Both Readers offer *Add to note* on a selected annotation
+  (`AddToNoteButton`), also on one of another person. `?annotation=` selects and shows it in
+  the text Reader as in the PDF Reader, once, so a later choice stays.
+- **In a Note** (`components/editor/ReadingExcerpt.tsx`): one request per open Note, asked
+  when a reference is on the page and again when the person returns or the Note changes; a
+  refusal takes the quotes off the screen. One that is hidden, belongs to another Note or was
+  refused reads the same. A trusted device opens personal Notes in its own editor, also while it is
+  connected, and keeps no quote: that editor asks too, and says that a quote is shown online only
+  without a connection or when the server does not answer. The clipboard, the saved body and a manuscript export carry no quote.
+  A reference is selected, dragged, moved and removed as a whole
+  ([Input and reading](../modules/knowledge-base.md#input-and-reading)); that never touches the annotation or `reader_note_excerpts`,
+  so undo and an earlier version of the Note show the quote again.
+- `server/test/readingNotes.browser.ts` runs this in the real pages over the real API.
 
 ### Final responsive/interaction acceptance additions
 
@@ -935,7 +1241,9 @@ retained original is a separate snapshot reference, not a silent replacement of
 that legacy body's identity. Existing `/versions` remains extracted-body history;
 new analysis summary snapshots do not enter its body-version sequence. The
 Project Reader switches between original and analysis versions through these
-records (`ProjectReaderTools`); see [Library](../modules/library.md#project-reading-four-views-r5).
+records (`ProjectReaderTools`). Records list texts and analyses, so a saved PDF
+without text yields `unknown` here; the Reader calls the original available while it
+has that PDF open. See [Library](../modules/library.md#project-reading-four-views-r5).
 
 R4 private Project investigations are ordinary private `source_snapshot` analysis
 versions. Their operation returns the exact report snapshot and supplied-original
@@ -963,15 +1271,14 @@ ACL and full-content gate; opening an archive ID cannot bypass a withheld report
 
 ### Write operations (operation core)
 
-All twelve retained Reader write URLs are formal core adapters (human session
+The Reader write URLs are formal core adapters (human session
 only, explicit `Idempotency-Key`, strict input, no Agent visibility, no approval
 mapping), registered in `server/src/modules/reader/operations.ts` and
-`operationRoutes.ts`. Thirteen operations, because the proposals URL serves two
-proposal kinds:
+`operationRoutes.ts`. The proposals URL serves two proposal kinds:
 
 | URL | Operation | Writer |
 | --- | --- | --- |
-| `POST /reader/annotations` | `reader.annotation.create` | `PgAnnotationRepository.createAnnotation` |
+| `POST /reader/annotations` | `reader.annotation.create` | `PgAnnotationRepository.createAnnotation`; in a PDF `PgFileAnnotationRepository.create` |
 | `PATCH /reader/annotations/:id` | `reader.annotation.update` | `updateAnnotation` (author only; Undo restore) |
 | `DELETE /reader/annotations/:id` | `reader.annotation.archive` | `archiveAnnotation` (author only) |
 | `PATCH /reader/annotations/:id/range` | `reader.annotation.range.replace` | Reader write Job → `replaceAnnotationRange` |
@@ -981,6 +1288,7 @@ proposal kinds:
 | `POST /reader/annotations/:id/evidence` | `reader.evidence.create` | `createEvidence` (candidate Evidence) |
 | `POST /reader/annotations/:id/proposals` | `reader.memory.propose` / `reader.knowledge.propose` | `createProposal` (pending proposal only) |
 | `PUT /reader/documents/:type/:id/position` | `reader.position.write` | Reader write Job → `ReaderPositionStore.write` |
+| `PUT /reader/file-versions/:id/position` | `reader.file_position.write` | `ReaderFilePositionStore.write`, without a Job |
 | `PUT /reader/preferences/appearance` | `reader.appearance.set` | `ReaderAppearanceSettings.set` |
 | `POST /reader/documents/:type/:id/note` | `reader.document_note.create` | `ReaderDocumentNotes.create` (canonical Note writer) |
 
@@ -993,20 +1301,23 @@ proposal kinds:
   no active Memory or accepted Knowledge is written here.
 - Admission: `resolve` binds the authority-free target lineage
   (comment → thread → annotation → document); `authorize` runs the Reader target
-  fence below and refuses a changed lineage. Domain 400/409/422 refusals are
+  fence below, before the person is locked (`domainAuthorizationFirst`: Projects come before people),
+  and refuses a changed lineage. Domain 400/409/422 refusals are
   cached as `operation_conflict`/`operation_invalid_input` (domain `reader`)
   without reflecting server text; 403/404 are `operation_not_found`.
 - Receipts are identity/kind only (`ReaderWriteReceipt`), never a quote, comment
   or position. Every fresh or replayed release reruns the current document gate
   and the annotation/comment/thread, Evidence, proposal, note or Job identity as
-  the person alone; lost access replays as `operation_not_found`. The web client
+  the person alone; lost access replays as `operation_not_found`. A note's receipt needs one of the
+  document's bindings to name that Note, not that it is still the one chosen. The web client
   rereads bodies through the ordinary Reader GET readers.
 - Reader target fence (`writeAuthority.ts`, also used by direct repository
   callers): discovery, then `lockReaderDocumentClosure` (`provenance.ts`), the
   document-version row and annotation/thread/comment rows, rediscovery, then
   `assertDocumentReadable` and the annotation's own `full` decision (an author's
   own archived annotation passes so Undo works; the writer still enforces
-  authorship). The closure is exactly what the document gate consults: retained
+  authorship). For a version of a PDF `holdFileVersion` stands in for the closure, the version row and
+  the document gate. The closure is exactly what the document gate consults: retained
   Source bodies and their Source/connection/channel/subscription locks; for a
   research report, its operation, research call Thread, requesting Run, typed
   input references (Note/Thread, Task and its grants, Artifact) and Source
@@ -1048,3 +1359,10 @@ called with a Pool and join a caller transaction (including the operation core)
 through `withQueryableTransaction`. Admission, row writes and inherited grants
 commit or roll back together. Comment authorship alone no longer authorizes
 editing after document or annotation access is lost.
+
+### Document and annotation dependencies
+
+`documentAccess.ts` owns document and retained-version read admission.
+`writeAuthority.ts` uses those gates in the existing lock order and registers
+the PDF annotation policy guard beside its lock callback. Repositories call
+that lock path before mutating annotations or comments.

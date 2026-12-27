@@ -35,7 +35,11 @@ document. The account fixture drives the built UI and verifies account-scoped
 requests, cross-tab draft clearing, refusal of stale tabs, switch races and
 sign-out with late session rotation. The Project notifications fixture covers
 WeChat preference recovery after an ambiguous save on desktop and mobile,
-including the absence of a duplicate write. APIs are synthetic. The Server's real PostgreSQL browser-account
+including the absence of a duplicate write. The shared-streams fixture opens
+several tabs against a real HTTP/1.1 server with open streams: a browser's six
+connections, hidden tabs, take-over and a stream that goes silent without
+closing cannot be shown in jsdom, and Playwright's routed answers use no
+connection. APIs are synthetic. The Server's real PostgreSQL browser-account
 suite separately exercises the gateway, cookies, concurrent session operations
 and stale-account rejection. See COMMANDS for the sign-out and two-build cases.
 
@@ -106,6 +110,12 @@ domain, before writing setup; promote setup that appears a second time into
 - Invalid states are explicit in the test body or the factory name.
 - A factory creates proposals, memories, artifacts, or approval events only if
   its name says so; assertion helpers never create data.
+- Runtime ports are bound to the object, not to its contents
+  ([read authority](DATABASE_AND_TRANSACTIONS.md#read-authority-at-server-entry-points)).
+  Give a fake database or a wrapper around a connection its own binding with
+  `composeDatabaseReadPort`. Compose the final configuration object with
+  `runtimeConfig`: a copy (`{ ...config }`) is not composed. `vi.resetModules()`
+  splits the module graph, and what one half composed the other half cannot see.
 - Cross-space and cross-user variants stay easy to create.
 
 Runtime and provider execution are external boundaries: use deterministic fakes
@@ -114,6 +124,27 @@ responses and structured failures), never live providers, CLIs, or sandboxes in
 the canonical suite. Workflow tests may fake that boundary but use real services
 and database state around it. Runtime adapter behavior and model provider
 behavior stay separate, in tests as in production.
+
+Host daemon tests work on real Git repositories. That package's global setup
+(`packages/host-daemon/test/support/isolateGit.ts`) gives the run an environment
+apart from the machine's: no inherited `GIT_*` variable, its own HOME and
+repository template, and ceilings that hide a repository around the temporary
+directory. There, Git that inherits this environment finds only the fixtures'
+repositories, even when a Git hook starts the run, and the machine's signing,
+hooks and template do not change its results. Each test file then gets a home and
+environment of its own (`isolatedMachine.ts`), which keeps these Git settings.
+Nothing else is covered: a child
+given an environment built from scratch and the `test/*.acceptance.mjs` scripts
+inherit none of this, and Git started in the checkout still finds the checkout.
+The daemon's lookup of a workspace's repository is such a child: when the
+temporary directory is inside a repository, plain test directories count as that
+repository, and Runs that may write in them take turns. A test that needs two
+such Runs at once, or leaves one holding its workspace, puts its Runs in
+different repositories (`git init`); outside a repository it passes without that.
+Do not isolate again in a test; a case about one of these settings sets it
+itself. The run refuses a temporary directory whose real path contains the
+path-list separator (`:`), and a killed run can leave its `rainver-host-tests-*`
+directory there.
 
 ## Shared PostgreSQL
 
@@ -169,11 +200,11 @@ reset; tests must not depend on sequence values.
 `wal_level=minimal`, a one-hour checkpoint horizon, `max_locks_per_transaction=512`
 (applying the baseline in one transaction takes thousands of lock slots, and the
 default 64 runs the shared lock table out when migration-chain tests overlap),
-and the PostgreSQL 18 tmpfs mount at `/var/lib/postgresql`. Local runs on the
-same migration fingerprint reuse the container and its migrated template across
-invocations. The fingerprint is part of the container reuse key, so worktrees
-on different baselines use distinct containers. Setup leaves templates in
-place. `TESTCONTAINERS_REUSE_ENABLE=false` disables reuse and tears down on exit. Per-file databases are always recreated, and setup
+and the PostgreSQL 18 tmpfs mount at `/var/lib/postgresql`. Local runs of every
+worktree reuse one container. A template is named by its migration fingerprint, so
+worktrees on different baselines keep separate templates in it, and setup drops a
+template no run used for a day (`test/support/templateDatabases.ts`). Roles are
+cluster-wide: a test gives each one it creates a unique name. `TESTCONTAINERS_REUSE_ENABLE=false` disables reuse and tears down on exit. Per-file databases are always recreated, and setup
 reclaims databases left by runs killed before teardown once they are older than
 two hours (younger ones may belong to a concurrent run).
 
@@ -197,6 +228,8 @@ before writing setup.
 | `testDatabase` | `useTestDatabase(import.meta.filename)` — the file's real-Postgres database |
 | `sharedPostgres` | The shared container handle behind it; not called from tests directly |
 | `resetTables` | `resetTables(pool, tables, { cascade })` between tests |
+| `runtimeConfig` | `runtimeConfig(config)` composes the runtime ports for direct service calls with no HTTP app or worker entry |
+| `fakePool` | `fakeDbPool(fake)` — a fake database in the place of a mocked `getDbPool()`, bound as the app shell expects |
 | `moduleServer` | `buildModuleServer(config, [xModule])` — the app shell with only the modules under test |
 | `domainSeeds` | Space/owner/project (with its mainline Room), member, agent + version, run, server host; `seedMainlineRoomsForAllProjects` for files that insert Projects directly |
 | `researchSeeds` | arXiv source chain, relevant corpus item, research Operation, screening gate, question Thread |
@@ -211,12 +244,17 @@ before writing setup.
 | `contextTraceRoom`, `contextBenchmarkCases` | Fresh Room with an in-process ACP host and authorized trace reads, plus synthetic Note evidence cases for the [Context benchmark](../modules/runtime-context.md#automatic-note-benchmark) |
 | `mockUpstream`, `piAiHttp` | Provider HTTP fakes (proxy upstream, Pi SSE wire) |
 | `sourceFiles` | `listTsFiles` for meta-tests that scan the source tree |
+| `executionRecord` | Records what each test file runs when `TEST_EXECUTION_RECORD` is set ([below](#choosing-the-server-tests-of-a-change)) |
+| `planReuse` | Loaded for every database test except the load test: names repeated statements and has PostgreSQL plan each once per connection; planning took most of the database time |
 | `sqlCapture` | Records executed SQL when `SQL_CAPTURE_DIR` is set (see COMMANDS.md) |
 | `agentAttentionSeeds` | `seedAttentionRun` — a real Agent Run/Attempt on the canonical Agent/Profile fixture |
 | `baselineSql` | Reads `0000_baseline.sql` with normalized identifiers for schema-decision assertions |
 | `briefingFixture`, `briefingQualityCorpus` | Project briefing world (team Space, writer/viewer, consenting Source, Agent) and a synthetic briefing-quality corpus |
 | `briefingWorkerHarness`, `briefingWorkerProcess`, `briefingWorkerProtocol` | A real jobs-worker OS process from the built server with a synthetic Host, for restart/stop tests; `await buildServerDist()` builds `dist` once per run |
 | `syntheticAcpHost` | `SyntheticAcpHost` — an in-process daemon on a `HostConnectionRegistry` that speaks the launch/stdin/complete frames and a minimal ACP agent, records every `launch` frame and `session/prompt` it receives, and answers or fails each turn as the test says (an answer may make the Run's own tool calls with the token its launch frame carried) |
+| `mixedLoad`, `mixedLoadWorld` | Background Agents, remote Run callbacks and browser tabs against the real app over TCP, a real Host WebSocket and the production Job lanes, with synthetic models; reports latency, errors, pool and transaction figures, the work that really took place and what was lost or done twice ([COMMANDS](../COMMANDS.md)) |
+| `machineTurn` | The machine-wide lock behind `useTestDatabase(…, { wholeMachine: true })`: a load test keeps other database test files out while it runs |
+| `mainPool` | `holdMainPool(pool, { roomFor })` takes every connection of the main pool as saturation does, `critical` included, and gives back what it took when it fails part-way. A test that takes 20 plain connections waits for ever: ordinary work gets 16 |
 | `promptProvenance` | `joinedInvocation(pool, host, runId)` — matches one Run's canonical current input, persisted Delivery and Invocation Snapshot, and the ACP prompt the synthetic Host received |
 | `testPartition` | `partitionTests(part, parts, routes)` — deals one long `<name>.suite.ts` across `<name>.N.test.ts` entry files |
 | `builtinSkillFixture` | The sample built-in Skill package (test data only) |
@@ -276,6 +314,31 @@ existing shared-Postgres setup; Vitest remains the external runner. No new
 runner or container manager. A small coordinator reference count prevents two
 integration projects from starting two containers when reuse is disabled.
 
+**Load tests run last and alone.** A test that keeps the CPU, the database and
+the pool busy on purpose starves the tests beside it, and their work distorts
+what it judges. Such files are listed in `loadFiles` (`server/vitest.config.ts`)
+and form the `load` project: one worker, after every other project
+(`sequence.groupOrder`). No unfiltered run leaves them out; `test:functional` and
+`test:load` split the same set, and the hygiene test keeps both statements true.
+
+Separate runs on one machine see each other through a lock file in the
+temporary directory (`support/machineTurn.ts`): every file that uses
+`useTestDatabase` holds it shared, a `wholeMachine` file exclusively. A waiting
+load test holds nobody up; after 180 seconds it runs beside the others with a
+`NOT ISOLATED` warning and the same assertions. Only its share of "try again"
+answers depends on the machine. If that alone exceeds its limit while the
+process did not get the CPU it asked for (`starved`), the scenario is repeated
+once and then fails, naming the cause.
+
+This covers database test files of checkouts that have this lock. It does not
+cover web, protocol and Host suites, builds, browsers, running instances, a
+checkout without the lock, a sandbox with its own temporary directory, or macOS
+(no `flock`). Functional tests can still be slowed by those.
+
+Reuse / Dependency Check: Vitest projects and `groupOrder`, and the `flock` the
+plugin build already uses. A PostgreSQL advisory lock was tried and dropped:
+checkouts with different migrations use different containers.
+
 Sharing a worker means module-level state outlives a file. Three rules follow,
 all enforced by the hygiene test: a file that sets a `__set*ForTests` seam
 resets it (`null`) in `afterEach`/`afterAll`; a file that fakes timers restores
@@ -332,20 +395,33 @@ The existing reporter also uses Vitest's `onTestCaseResult` and
 than 5s. Packages without committed aggregate budgets use this same reporter for
 these warnings only. Server/web retain their existing end-of-run budgets.
 Worker events can be buffered, so warnings use Vitest's completed measurements
-rather than promising an exact mid-test alarm. No custom timers, runner or
-supervisor are added. An unfinished test/hook cannot produce its completed
-measurement warning; lack of a warning is not evidence of completion.
+rather than promising an exact mid-test alarm. An unfinished test/hook cannot
+produce its completed measurement warning; lack of a warning is not evidence of
+completion.
+
+**A run that stops moving is ended, a slow one is not.** The same reporter
+restarts one 15-minute clock whenever any test, hook or file of the run starts
+or finishes. When it runs out, everything still open waits for something that
+never comes. The reporter prints `STALLED` with those files and the test or hook
+each is at, and ends their workers. Vitest reports the files as failed and goes
+on with the files that are left, load tests included; the run exits nonzero. A
+second stall with no worker left ends the run as incomplete. The clock is off
+under `--inspect`. It is no budget: a single test or hook may take up to that
+long, and more while others still move.
+
+A test that stops an operation half-way waits for the pause and the operation
+together (`await Promise.race([reached, operation])`), so an operation that
+fails before the pause fails the test at once.
 
 Testing Library's 15s DOM waits, Playwright observations, `expect.poll`,
 `vi.waitFor` / `vi.waitUntil` and fixture waits for an expected state retain their
 assertion timeouts: an observation that never appears is a real unmet condition.
 Production API, network, DB and execution safety deadlines are unchanged.
 
-CI retains its existing outer job deadlines (verify: 45 minutes). Local commands
-have no uniform outer supervisor: with `testTimeout: 0`, a stuck test or hook can
-hang indefinitely. Use the terminal tool's existing session cancellation or
-Ctrl-C to stop it; do not add an inner hard failure to compensate. Report a
-cancelled run as **incomplete**, separately from assertion failures and completed
+CI retains its outer job deadlines (45 minutes for `verify` and for each of the
+three `server tests` shards). To stop a stuck local run sooner than the stall
+clock does, use the terminal tool's session cancellation or Ctrl-C; do not add an
+inner hard failure to compensate. Report a cancelled run as **incomplete**, separately from assertion failures and completed
 passes. The reporter labels a runner-reported interruption incomplete; abrupt
 process termination may prevent any final reporter output. Inspect the terminal
 exit/signal and unfinished work, never interpret absent errors or partial passed
@@ -364,14 +440,17 @@ existing state-observation helper, not a whole-test runtime deadline.
 
 Reporter regression checks: `node --test tools/vitest/budgetReporter.test.mjs`
 from the repository root (requires the server's installed Vitest dependency).
-They exercise budget/import warnings and a failing assertion in real Vitest
+They exercise budget/import warnings, a failing assertion and a stalled test in real Vitest
 subprocesses, plus deterministic threshold details and browser timing warnings. They also load
 all eight package configs and every discovered server browser config to protect unlimited
 test/hook runtime and budget reporter registration.
 
 Wall clock has two floors: total work divided by workers, and the slowest
 single file, whose tests run one after another. The server config caps workers
-at 16 (CI's smaller runners keep Vitest's default): past that, every worker
+at 16, and `tools/vitest/workerBudget.mjs` lowers that to what free memory has room for, so
+runs of several checkouts on one machine do not exhaust it together. It also passes
+`--maxWorkers` on to the server's projects, which Vitest does not, and marks test
+processes as the first to end when memory runs out. Past 16, every worker
 contends for one PostgreSQL container and the forked worker processes, per-file
 time more than doubles and the run gets slower, not faster. A file that becomes
 the long pole is split rather than tolerated: its body moves unchanged into
@@ -382,6 +461,61 @@ database. Tests are dealt round-robin in registration order; a `describe` too
 small to appear in every part is routed to explicit parts. Run all parts by the
 shared prefix (`vitest run test/roomsDb`). A suite file must not `vi.mock`, since
 the config decides isolation from the entry files.
+
+## Choosing The Server Tests Of A Change
+
+Nearly every server test imports nearly every module, so imports do not say what
+a change can break. The affected check, [at a merge](../COMMANDS.md#conversation-merge-checks)
+or [in one's own checkout](../COMMANDS.md#affected-tests-of-your-own-checkout), goes by
+what each test file ran the last time it passed.
+
+- **Recording** (`server/test/support/executionRecord.ts`, only with
+  `TEST_EXECUTION_RECORD`): the functions a file's tests ran, by source file,
+  from V8's own call counts; the repository files it read or listed; and the
+  programs it started. A failed file keeps its earlier record.
+- **Choosing** (`tools/vitest/executedTests.mjs`): a changed function selects the
+  test files that ran it. A changed constant, schema, SQL fragment or
+  registration, which no test calls, is followed by name to the functions that
+  mention it, through other modules. A migration selects what mentions its
+  tables. A changed test or helper selects itself and its importers. A test
+  without a record is always selected. Types, comments and layout select nothing.
+- **Limits**: a child process is not recorded, so a test that starts the built
+  server is selected by every server change. State that one module registers in
+  another while loading is followed only by name. What a module computes once and
+  keeps is recorded for the first file of a worker that needs it (0.4% of the
+  calls, measured against a module graph per file). Records age until a test runs
+  again. The full run after the merge, before a push or per batch of commits covers
+  what this misses; it is not optional where the affected check is used.
+
+Reuse / Dependency Check: Vitest `--changed` was measured and selects 98% of the
+suite's time. `testpick` (npm) does the same by file, but is an unproven 0.1
+release without upkeep; Datadog's Test Impact Analysis is a hosted service. This
+uses V8 through `node:inspector`, and Vitest's own Vite to compare code.
+
+## Imports Between Modules
+
+[Run the import check](../COMMANDS.md#server-import-check) for backend dependency
+changes. `server/test/importRing.test.ts` compares the working tree to a Git
+commit. The target itself records existing direction exceptions; cycles have
+none. A missing Git base fails the check.
+
+- Parse relative runtime imports in `server/src/**/*.ts`, including re-exports
+  and literal dynamic imports. Explicit type-only dependencies are erased.
+  Computed imports fail except for the official plugin loader's external URL.
+- Compare the directed file edges in strongly connected components, including
+  self-imports. Any newly cyclic edge fails, even if a larger cycle shrank,
+  or both modules were already connected.
+  Diagnostics show a path back to the importing file.
+- Independently reject new imports from kernel to product (kinds in
+  [MODULES](MODULES.md)), from `db/` or `config.ts` to modules, from a module
+  to `index.ts`, `server.ts`, `gateway/routeRegistry.ts` or the top-level
+  `composition/` directory at the source root,
+  and from peers into a module's `internal/`, `routes.ts` or `*Routes.ts`.
+  [B33](../BOUNDARIES.md#module--plugin-boundaries) also requires review of
+  the public service boundary. A file name alone cannot establish it.
+- Require zero cyclic edges in the whole graph, including `server/src/db/schema/`,
+  whatever the base contains. The Git baseline still guards every file edge and
+  dependency direction. A removed edge leaves the target graph when the change lands.
 
 ## Product Rules Tests Protect
 

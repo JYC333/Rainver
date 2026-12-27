@@ -4,12 +4,15 @@ import { existsSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { saveConfig } from "../src/config.js";
 import { handleLaunch, type LaunchFrame } from "../src/execution.js";
 import { abortTaskMerge, continueTaskMerge, finishTaskMerge, prepareTaskMerge, prepareConflictResolution, prepareVerificationRepair } from "../src/taskMerge.js";
-import { deleteTaskBranch, settleTaskRun, sweepTaskWorktrees, TASK_BUSY } from "../src/taskWorktree.js";
+import { deleteTaskBranch, settleTaskRun, TASK_BUSY } from "../src/taskWorktree.js";
+import { terminalShellCommand } from "../src/terminalAuth.js";
 import { localPublicationJournalPath, reconcileLocalChanges } from "../src/localChangeReconciliation.js";
+import { sweepAll } from "./support/sweep.js";
 
 let configDir: string;
 let workspaceDir: string;
@@ -20,8 +23,9 @@ const AUTHOR = { name: "Agent Smith", email: "agent@example.com" };
 const MESSAGE = "Add the feature\n\nRequested-by: Person <person@example.com>";
 
 beforeEach(async () => {
-  configDir = await realpath(await mkdtemp(join(tmpdir(), "rainver-merge-config-")));
-  workspaceDir = await realpath(await mkdtemp(join(tmpdir(), "rainver-merge-location-")));
+  // A person's paths may hold a space and a quote, which a shell reads as its own, and a %A, which Git replaces in a merge driver's command.
+  configDir = await realpath(await mkdtemp(join(tmpdir(), "rainver-merge-config %A's-")));
+  workspaceDir = await realpath(await mkdtemp(join(tmpdir(), "rainver-merge-location %A's-")));
   process.env.RAINVER_HOST_CONFIG_DIR = configDir;
   server = createServer((_request, response) => {
     _request.resume();
@@ -89,18 +93,19 @@ function collect() {
   return { frames, send, complete, output };
 }
 
-function taskLaunch(runId: string, taskId: string, script: string, mergeId?: string): LaunchFrame {
+/** `args` are the script's "$1" and on: a path written into the script itself would be shell text. */
+function taskLaunch(runId: string, taskId: string, script: string, mergeId?: string, args: string[] = []): LaunchFrame {
   return {
     run_id: runId,
     launch_id: `${runId}-launch`,
     workspace: { kind: "location", workspace_location_id: "folder-1", worktree: { task_id: taskId, ...(mergeId ? { merge_id: mergeId } : {}) } },
-    argv: ["sh", "-c", script],
+    argv: ["sh", "-c", script, "sh", ...args],
   };
 }
 
-async function runTask(runId: string, taskId: string, script: string, mergeId?: string) {
+async function runTask(runId: string, taskId: string, script: string, mergeId?: string, args?: string[]) {
   const run = collect();
-  await handleLaunch(taskLaunch(runId, taskId, script, mergeId), run.send as never, () => {});
+  await handleLaunch(taskLaunch(runId, taskId, script, mergeId, args), run.send as never, () => {});
   return { ...run, completeFrame: await run.complete() };
 }
 
@@ -135,7 +140,7 @@ describe("task_merge_prepare", () => {
   it("squashes the branch into one unsigned commit rebased onto the main branch's tip", async () => {
     await initRepository();
     await taskWork("t1", [
-      "echo a > a.txt && git add a.txt && git -c commit.gpgsign=false commit -q -m 'agent 1'",
+      "echo a > a.txt && git add a.txt && git commit -q -m 'agent 1'",
       "echo b > b.txt",
     ].join(" && "), "run-t1-a");
     await taskWork("t1", "echo c > c.txt", "run-t1-b");
@@ -239,13 +244,19 @@ describe("task_merge_prepare", () => {
     expect((await runTask("run-other", "t-r", "true")).completeFrame).toMatchObject({ exit_code: 1, error: expect.stringMatching(/merge of this Task holds/) });
     expect(await settleTaskRun({ locationRoot: workspaceDir, locationId: "folder-1", taskId: "t-r", runId: "run-other", author: AUTHOR, message: "x" }))
       .toMatchObject({ ok: false, error: TASK_BUSY });
-    expect(await sweepTaskWorktrees({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + 2 * DAY_MS })).toBe(0);
+    expect(await sweepAll({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + 2 * DAY_MS })).toBe(0);
     expect(existsSync(worktreePath("t-r"))).toBe(true);
     // A resolution Run for another merge is refused.
     expect((await runTask("run-wrong", "t-r", "true", "merge-other")).completeFrame).toMatchObject({ exit_code: 1, error: expect.stringMatching(/no conflict of that merge/) });
-    const resolution = await runTask("run-resolve", "t-r", "grep -c '<<<<<<<' README.md; printf 'one\\nBOTH\\nthree\\n' > README.md", "merge-r");
-    expect(resolution.completeFrame).toMatchObject({ exit_code: 0 });
-    expect(resolution.completeFrame.task_worktree).toBeUndefined();
+    const resolution = collect();
+    await handleLaunch({
+      ...taskLaunch("run-resolve", "t-r", "read -r link; case $link in *\"$1\"*) grep -c '<<<<<<<' README.md;; esac; printf 'one\\nBOTH\\nthree\\n' > README.md", "merge-r", [pathToFileURL(join(worktreePath("t-r"), "README.md")).href]),
+      // An input is the conflicted file too, not the one in the person's checkout.
+      input_resources: [{ input_id: "in", workspace_location_id: "folder-1", relative_path: "README.md", name: "README.md", media_type: "text/plain", size_bytes: 1 }],
+      stdin: `${JSON.stringify({ type: "resource_link", uri: "rainver:conversation-input:in" })}\n`,
+    }, resolution.send as never, () => {});
+    expect(await resolution.complete()).toMatchObject({ exit_code: 0 });
+    expect((await resolution.complete()).task_worktree).toBeUndefined();
     expect(resolution.output().trim()).toBe("1");
     expect(git(["rev-parse", "rainver/task-t-r"])).toBe(squash);
     const done = await continueTaskMerge(target("t-r", "merge-r"));
@@ -256,16 +267,24 @@ describe("task_merge_prepare", () => {
   it("ignores a resolution Run's own commits and planted sequencer state, and puts back a branch it moved elsewhere", async () => {
     await initRepository();
     const marker = join(configDir, "exec-ran");
+    const command = terminalShellCommand(["touch", marker]);
     await taskWork("t-s", "printf 'one\\nTASK\\nthree\\n' > README.md");
     const mainTip = await personCommits("README.md", "one\nMAIN\nthree\n");
     expect(await prepare("t-s", "merge-s")).toMatchObject({ outcome: "conflict" });
     const entry = join(workspaceDir, ".git", "worktrees", "t-s");
-    await runTask("run-self", "t-s", [
+    const squashed = git(["rev-parse", "rainver/task-t-s"]);
+    const own = await runTask("run-self", "t-s", [
       "printf 'one\\nSELF\\nthree\\n' > README.md && echo more > more.txt",
-      "git add -A && git -c commit.gpgsign=false commit -q -m 'agent commit'",
-      `mkdir -p ${entry}/rebase-merge && printf 'exec touch ${marker}\\n' > ${entry}/rebase-merge/git-rebase-todo`,
-      `printf 'refs/heads/main\\n' > ${entry}/rebase-merge/head-name && printf -- '-Sx\\n' > ${entry}/rebase-merge/gpg_sign_opt`,
-    ].join(" && "), "merge-s");
+      "git add -A && git commit -q -m 'agent commit'",
+      `mkdir -p "$1/rebase-merge" && printf 'exec %s\\n' "$2" > "$1/rebase-merge/git-rebase-todo"`,
+      `printf 'refs/heads/main\\n' > "$1/rebase-merge/head-name" && printf -- '-Sx\\n' > "$1/rebase-merge/gpg_sign_opt"`,
+    ].join(" && "), "merge-s", [entry, command]);
+    // All of it is there to be ignored. README.md changes first, so a script that stopped at the commit would pass as well.
+    expect(own.completeFrame).toMatchObject({ exit_code: 0 });
+    expect(git(["show", "--name-only", "--format=%P|%s", "rainver/task-t-s"])).toBe(`${squashed}|agent commit\n\nREADME.md\nmore.txt`);
+    for (const [file, planted] of [["git-rebase-todo", `exec ${command}\n`], ["head-name", "refs/heads/main\n"], ["gpg_sign_opt", "-Sx\n"]] as const) {
+      expect(await readFile(join(entry, "rebase-merge", file), "utf8")).toBe(planted);
+    }
     const done = await continueTaskMerge(target("t-s", "merge-s"));
     expect(done).toMatchObject({ ok: true, outcome: "rebased", onto_commit: mainTip });
     expect(git(["log", "-1", "--format=%P|%an|%s", done.task_commit!])).toBe(`${mainTip}|Agent Smith|Add the feature`);
@@ -274,12 +293,17 @@ describe("task_merge_prepare", () => {
     expect(git(["show", `${done.task_commit!}:README.md`])).toBe("one\nSELF\nthree");
     expect(existsSync(marker)).toBe(false);
     expect(git(["rev-parse", "main"])).toBe(mainTip);
+    // The control: Git's own sequencer runs that line, and the marker is there.
+    git(["rebase", "-q", "-x", command, "HEAD~1"]);
+    expect(existsSync(marker)).toBe(true);
 
     await taskWork("t-s2", "printf 'one\\nTASK2\\nthree\\n' > README.md");
     await personCommits("README.md", "one\nMAIN2\nthree\n");
     expect(await prepare("t-s2", "merge-s2")).toMatchObject({ outcome: "conflict" });
     const squash = git(["rev-parse", "rainver/task-t-s2"]);
-    await runTask("run-reset", "t-s2", "git reset -q --hard main", "merge-s2");
+    const reset = await runTask("run-reset", "t-s2", "git reset -q --hard main", "merge-s2");
+    expect(reset.completeFrame).toMatchObject({ exit_code: 0 });
+    expect(git(["rev-parse", "rainver/task-t-s2"])).toBe(git(["rev-parse", "main"]));
     expect(await continueTaskMerge(target("t-s2", "merge-s2"))).toMatchObject({ ok: true, outcome: "unresolved", conflicted_files: ["README.md"] });
     expect(git(["rev-parse", "rainver/task-t-s2"])).toBe(squash);
   });
@@ -323,7 +347,7 @@ describe("task_merge_prepare", () => {
     const initial = await initRepository();
     await personCommits(".gitignore", "*.log\n");
     git(["update-index", "--add", "--cacheinfo", `160000,${initial},sub`]);
-    git(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "submodule"]);
+    git(["commit", "-q", "-m", "submodule"]);
     await taskWork("t-sub", "printf 'one\\nTASK\\nthree\\n' > README.md");
     // Main bumps the submodule, force-adds an ignored file, and conflicts on README.
     const bumped = git(["rev-parse", "HEAD"]);
@@ -519,7 +543,7 @@ describe("task_merge_prepare", () => {
   it("never runs a merge driver the repository's own configuration defines", async () => {
     await initRepository();
     const marker = join(configDir, "driver-ran");
-    git(["config", "merge.evil.driver", `touch ${marker}`]);
+    git(["config", "merge.evil.driver", terminalShellCommand(["touch", marker]).replaceAll("%", "%%")]);
     await writeFile(join(workspaceDir, ".gitattributes"), "README.md merge=evil\n");
     git(["add", ".gitattributes"]);
     git(["commit", "-q", "-m", "attributes"]);
@@ -527,6 +551,9 @@ describe("task_merge_prepare", () => {
     await personCommits("README.md", "one\nMAIN\nthree\n");
     expect(await prepare("t-d", "merge-d")).toMatchObject({ outcome: "conflict", conflicted_files: ["README.md"] });
     expect(existsSync(marker)).toBe(false);
+    // The control: left to itself, Git runs that driver for the same merge, and the marker is there.
+    git(["merge-tree", "--write-tree", "main", "rainver/task-t-d"]);
+    expect(existsSync(marker)).toBe(true);
   });
 });
 

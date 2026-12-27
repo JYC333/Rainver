@@ -10,8 +10,14 @@ export const EMBED_DIMENSIONS = DEFAULT_EMBED_DIMENSIONS;
 /** Provider task policy used to route embedding generation (ADR 0008 channel). */
 export const RETRIEVAL_EMBEDDING_TASK = "retrieval_embedding";
 
-/** Job type for the async embedding backfill worker. */
+/** Embeds every chunk of a Space that has no vector. */
 export const RETRIEVAL_EMBEDDING_JOB = "retrieval_embedding_backfill";
+
+/**
+ * Embeds the chunks without a vector of the objects an edit changed, and of nothing else. A type of its own, so that
+ * neither this nor the backfill of the whole Space is ever taken for the other when a waiting Job is reused.
+ */
+export const RETRIEVAL_EMBEDDING_AFTER_EDIT_JOB = "retrieval_embedding_after_edit";
 
 /** Default chunks embedded per backfill invocation. */
 export const DEFAULT_EMBED_BATCH = 128;
@@ -22,7 +28,8 @@ export const EMBED_CLAIM_TTL_MS = 15 * 60 * 1000;
 /**
  * Max embedding attempts per chunk before it is left out of future claims. A
  * chunk only burns an attempt on a per-chunk failure (e.g. a wrong-dimension
- * vector); a transient batch failure releases the claim without burning one.
+ * vector), or when it is taken over from a worker that died holding it; a
+ * transient batch failure releases the claim without burning one.
  * This caps the "poison chunk" retry loop — a permanently un-embeddable chunk
  * (e.g. model dim ≠ column dim) stops being re-sent to the provider.
  */

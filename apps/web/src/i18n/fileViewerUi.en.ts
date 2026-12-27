@@ -1,0 +1,23 @@
+/** Files that are no PDF (components/file/), and a file that is read while it uploads. */
+export const fileViewerUiEn = { file_viewer: {
+  loading: 'Opening the file…', retry: 'Try again', empty: 'This file is empty.',
+  text_cut: 'Only the first 2 MB are shown. Download the file to read all of it.',
+  no_access: 'You cannot open this file', no_access_hint: 'It may have been removed, or you may not have access in this Space.',
+  missing: 'The saved file is missing', missing_hint: 'Its record is still here, but the file is no longer in storage.',
+  damaged: 'The saved file is damaged', damaged_hint: 'Its contents no longer match what was saved. Nothing else was changed.',
+  changed: 'This file has a newer version', changed_hint: 'The file was replaced while you were reading. Open it again to see the current one.',
+  failed: 'The file could not be opened', failed_hint: 'Check your connection and try again.',
+  unplayable: 'This browser cannot show this file', unplayable_hint: 'The file itself is still there. You can download it and open it in another program.',
+  download_only: 'This kind of file cannot be shown here', download_only_hint: 'Download it to open it in another program.',
+  not_exportable: 'This file cannot be shown here, and it is not available to download.',
+  download: 'Download', download_failed: 'The file could not be downloaded. Try again.', details: 'Details',
+  upload_receiving: 'Still uploading: {{done}} of {{total}}', upload_verifying: 'Uploaded. Checking the file…', upload_received: 'Uploaded and checked. It is not saved in its place yet.',
+  upload_saved: 'The upload is finished and the file is saved.', upload_progress: 'Upload progress',
+  upload_waiting: 'This file can be shown once more of it has arrived.', upload_after: 'This kind of file cannot be shown here. You can download it when the upload is finished.',
+  upload_open: 'Open the saved file',
+  upload_ended: 'The upload has ended', upload_ended_hint: 'It was cancelled, it expired, or you signed out. If the file was not saved, upload it again.',
+  upload_failed: 'The upload did not succeed', upload_failed_check: 'The file that arrived is not the file that was sent. Nothing was saved.',
+  upload_failed_lost: 'Part of the upload was lost on the server. Nothing was saved.', upload_failed_place: 'The file could not be saved in its place: {{reason}}',
+  upload_failed_here: 'The file is still on this device, so it can be sent again.', upload_failed_elsewhere: 'Upload it again from the device that has the file.',
+  back: 'Back',
+} }

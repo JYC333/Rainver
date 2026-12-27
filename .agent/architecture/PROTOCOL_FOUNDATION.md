@@ -58,6 +58,10 @@ the server defaults.
   `streaming`. Shared frames carry connection-local sequence, replacement window,
   counts and exact-revision notice identities, never Turn bodies. Reading CAS and
   immutable enablement baseline persist only in the owning Agent Attention module.
+  `conversationActivity.ts` defines the one meaning and order of conversation activity
+  and the status read ([Conversation status](../modules/agent-attention.md#conversation-status)).
+  A page and a status read are readings of the same conversations at one server moment
+  (`as_of`); `namedConversations` says which ones a page speaks for.
   A descriptor locates an existing domain operation; it grants no permission and
   carries no arbitrary command URL or input body. Source commands retain their
   owning authorization and explicit Space. See [Agent Attention](../modules/agent-attention.md).

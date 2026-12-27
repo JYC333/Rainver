@@ -9,7 +9,11 @@ import SourceGoalPage from '../SourceGoalPage'
 import {ApiRequestError,sourceGoalsApi,agentsApi,runsApi,proposalsApi,informationDigestsApi} from '../../../api/client'
 vi.mock('../../../contexts/SpaceContext',()=>({useSpace:()=>({activeSpaceId:'s',userId:'u'})}))
 vi.mock('../../../api/client',async importOriginal=>({ApiRequestError:(await importOriginal<typeof import('../../../api/client')>()).ApiRequestError,proposalsApi:{get:vi.fn(),accept:vi.fn(),reject:vi.fn()},agentsApi:{get:vi.fn(async (id:string)=>({id,name:'Research Agent',status:'active'})),list:vi.fn(),listRuntimeProfiles:vi.fn(),conversationBackends:vi.fn(),saveConversationSessionConfig:vi.fn()},sourceGoalsApi:{edit:vi.fn(async()=>({id:'edited',revision:2})),follow:vi.fn(async()=>({})),feedback:vi.fn(async()=>({applied:true})),nativeAvailability:vi.fn(async()=>({supported:false})),read:vi.fn(),begin:vi.fn(),message:vi.fn(),action:vi.fn(),check:vi.fn(),findLegacy:vi.fn(),sourceConfirmation:vi.fn(),confirmSource:vi.fn()},runsApi:{streamTurn:vi.fn(),requestStop:vi.fn(async()=>({}))},informationDigestsApi:{reading:vi.fn(),readingState:vi.fn()}}))
-vi.mock('../../conversation/ConversationView',()=>({ConversationView:(p:{entries:{id:string;role:string;content:string;extra:import('react').ReactNode}[];input:string;onInputChange:(s:string)=>void;onSend:()=>void;composerDisabled:boolean;pendingControls?:import('react').ReactNode})=><div>{p.entries.map(e=><div key={e.id} data-role={e.role}>{e.content}{e.extra}</div>)}{p.pendingControls}<input aria-label="Goal message" value={p.input} onChange={e=>p.onInputChange(e.target.value)} disabled={p.composerDisabled}/><button disabled={p.composerDisabled} onClick={p.onSend}>Send goal</button></div>}))
+const drawnRows=vi.hoisted(()=>[] as string[])
+vi.mock('../../conversation/ConversationView',()=>({
+ ConversationEntryView:({entry:e}:{entry:import('../../conversation/ConversationView').ConversationEntry})=>{drawnRows.push(e.id);return <div data-role={e.role}>{e.content}{e.turn?.parts.map(part=>part.type==='text'&&<p key={part.index}>{part.text}</p>)}{e.extra}</div>},
+ ConversationView:(p:{children?:import('react').ReactNode;input:string;onInputChange:(s:string)=>void;onSend:()=>void;composerDisabled:boolean;pendingControls?:import('react').ReactNode})=><div>{p.children}{p.pendingControls}<input aria-label="Goal message" value={p.input} onChange={e=>p.onInputChange(e.target.value)} disabled={p.composerDisabled}/><button disabled={p.composerDisabled} onClick={p.onSend}>Send goal</button></div>,
+}))
 const results=(over:Partial<SourceGoalFollowState['results']>={}):SourceGoalFollowState['results']=>({items_total:2,important_total:1,unjudged_total:0,not_selected_total:1,judgment_failed_total:0,baseline_total:1,new_publication_total:1,evidenced_change_total:0,unknown_freshness_total:0,changes_total:0,last_outcome:'new_items',last_new_items:1,last_checked_at:'2026-10-28T10:00:00Z',last_success_at:'2026-10-28T10:00:00Z',next_check_at:'2026-10-29T10:00:00Z',...over})
 const following=(over:Partial<SourceGoalFollowState>={}):SourceGoalFollowState=>({intent:'following',collections:{queued:0,running:0},pending_adjustment:false,phase:'scheduled',blocked_reason:null,health:'ok',sources:[{binding_id:'b',source_connection_id:'c',status:'active',health:'ok',error:null,failures:0,last_success_at:'2026-10-28T10:00:00Z',retry_at:null}],results:results(),...over})
 const spec={source_connection_id:'c',source_channel_id:'ch',reason:'Robotics research feed',supports_history:false,implementation:{kind:'connector' as const}}
@@ -306,6 +310,25 @@ it('keeps the stream across Run success until the canonical reply arrives',async
  const working=detail();working.messages=[{id:'human',role:'user',content:'Refine robotics',run_id:'reply-run'}];working.agent_runs=[{id:'reply-run',status:'running',chat_completed:false}];working.goal.execution={run_id:'reply-run',status:'running',phase:'working',last_action:null,failure_reason:null,pending_approvals:0,updated_at:'2026-10-27T15:00:00Z'}
  let finish!:()=>void;vi.mocked(runsApi.streamTurn).mockImplementation(()=>new Promise<void>(resolve=>{finish=resolve}));vi.mocked(sourceGoalsApi.read).mockResolvedValue(working);show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();await screen.findByText('Agent is working on this goal');await waitFor(()=>expect(runsApi.streamTurn).toHaveBeenCalledTimes(1));expect(screen.getByRole('button',{name:'Send goal'})).toBeDisabled()
  const done={...working,messages:[...working.messages!,{id:'reply',role:'assistant',content:'Here is your focused robotics plan.',run_id:'reply-run'}],agent_runs:[{id:'reply-run',status:'degraded',chat_completed:true}]};vi.mocked(sourceGoalsApi.read).mockResolvedValue(done);finish();await screen.findByText('Here is your focused robotics plan.');expect(screen.getByRole('button',{name:'Send goal'})).toBeEnabled()
+})
+it('draws no message again for a typed draft, and only the running turn for a streamed frame',async()=>{
+ const d=detail();d.messages=[{id:'human',role:'user',content:'Refine robotics',run_id:'old-run'},{id:'reply',role:'assistant',content:'Refined.',run_id:'old-run'}];vi.mocked(sourceGoalsApi.read).mockResolvedValue(d)
+ const {unmount}=show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();expect(await screen.findByText('Refined.')).toBeInTheDocument()
+ drawnRows.length=0
+ for(const value of ['F','Fo','Focus'])fireEvent.change(screen.getByRole('textbox',{name:'Goal message'}),{target:{value}})
+ expect(screen.getByRole('textbox',{name:'Goal message'})).toHaveValue('Focus');expect(drawnRows).toEqual([]);unmount()
+ const working={...d,messages:[...d.messages,{id:'again',role:'user',content:'Focus',run_id:'reply-run'}],agent_runs:[{id:'reply-run',status:'running',chat_completed:false}]};vi.mocked(sourceGoalsApi.read).mockResolvedValue(working)
+ let frame!:(words:string)=>void;vi.mocked(runsApi.streamTurn).mockImplementation((_id,options)=>{frame=words=>options.onTurn({...collectionTurn([{type:'text',index:0,text:words}]),run_id:'reply-run'});return new Promise(()=>{})})
+ show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();await waitFor(()=>expect(frame).toBeDefined())
+ drawnRows.length=0
+ act(()=>frame('Planning'));act(()=>frame('Planning further'));expect(screen.getByText('Planning further')).toBeInTheDocument();expect(drawnRows).toEqual(['run:reply-run','run:reply-run'])
+})
+it.each([[502,true],[403,false],[404,false]])('keeps the work of a planning turn whose connection broke, and none of one it is refused (%d)',async(status,kept)=>{
+ const working=detail();working.messages=[{id:'human',role:'user',content:'Refine robotics',run_id:'reply-run'}];working.agent_runs=[{id:'reply-run',status:'running',chat_completed:false}];vi.mocked(sourceGoalsApi.read).mockResolvedValue(working)
+ let end!:(error:unknown)=>void;vi.mocked(runsApi.streamTurn).mockImplementation((_id,options)=>{options.onTurn({...collectionTurn([{type:'text',index:0,text:'Private planning words'}]),run_id:'reply-run'});return new Promise((_resolve,reject)=>{end=reject})})
+ show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();await screen.findByText('Private planning words')
+ await act(async()=>end(new ApiRequestError('Ended',status)))
+ expect(screen.queryAllByText('Private planning words')).toHaveLength(kept?1:0);expect(screen.getByText('Refine robotics')).toBeInTheDocument()
 })
 it('decides one live Source proposal inside the conversation without another continuation',async()=>{const d=detail();d.action_previews=[{action_id:'source.channel.propose_activation',proposal_id:'proposal',proposal_type:'source_channel_activation',status:'proposed',title:'Review new robotics Source'}];vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();await screen.findByText('Review new robotics Source');const accept=await screen.findByRole('button',{name:'Accept'});await waitFor(()=>expect(accept).toBeEnabled());fireEvent.click(accept);await waitFor(()=>expect(proposalsApi.accept).toHaveBeenCalledWith('proposal',expect.objectContaining({spaceId:'s'})));expect(sourceGoalsApi.message).not.toHaveBeenCalled()})
 it('explains exhausted trials and prepares an adjustment without starting another Run',async()=>{const d=detail();const p=d.previews[0];d.previews=[1,2,3].map(n=>({...p,id:'p'+n,status:'partial',result_json:{contributions:[{source_connection_id:'c',status:'failed',error:'source_execution_refused'}]}}));vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();expect(screen.getByText(/This version has used its three preview attempts/)).toBeInTheDocument();expect(screen.getByRole('button',{name:'Try this plan'})).toBeDisabled();fireEvent.click(screen.getByRole('button',{name:'Adjust this plan'}));expect((screen.getByRole('textbox',{name:'Goal message'}) as HTMLInputElement).value).toContain('Please fix this plan');expect(sourceGoalsApi.action).not.toHaveBeenCalled()})
@@ -613,7 +636,7 @@ it('updates preview timestamps when the interface language changes',async()=>{
  }
 })
 
-it('explains a Channel topic in its own terms: held paused, a refused slot checked again, its Source as the one source',async()=>{
+it('explains a Channel topic in its own terms: paused, a refused slot checked again, its Source as the one source',async()=>{
  const channelTopic=(state:Partial<SourceGoalFollowState>):SourceGoalDetail=>{
   const d=detail()
   d.goal={...d.goal,display:{version_id:null,title:'arXiv — Monitor',summary:null},agent_id:null as never,runtime_profile_id:null as never,current_version_id:null,active_version_id:null,follow_json:null,
@@ -621,10 +644,9 @@ it('explains a Channel topic in its own terms: held paused, a refused slot check
     results:results({important_total:0,unjudged_total:2,last_outcome:'no_new',last_new_items:0}),...state})}
   return {...d,versions:[],previews:[],bindings:[]}
  }
- vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({intent:'paused',phase:'stopped',blocked_reason:'legacy_schedule_paused'}))
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({intent:'paused',phase:'stopped',blocked_reason:null}))
  show()
- expect(await screen.findByText('Its earlier schedule had been stopped while the Source stayed on, so it stays paused until you resume it.')).toBeInTheDocument()
- expect(screen.getByText('Collected by its Source’s own connector, on the Source’s schedule')).toBeInTheDocument()
+ expect(await screen.findByText('Collected by its Source’s own connector, on the Source’s schedule')).toBeInTheDocument()
  expect(screen.getByRole('link',{name:'Open source details'})).toHaveAttribute('href',expect.stringContaining('/sources/c'))
  cleanup()
 

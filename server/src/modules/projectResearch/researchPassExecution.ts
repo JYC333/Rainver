@@ -1,3 +1,4 @@
+import type { ProjectResearchOrchestrator } from "./orchestrator.js";
 import {withRunTerminalOwner} from '../systemActions/operations/proposalTransitions.js';
 import {researchGraphRunRefs} from './graphRuns.js';
 import { reconcileResearchCall } from "./researchProblemCalls.js";
@@ -19,7 +20,7 @@ import {
 } from "../automations/actionNodeRegistry.js";
 import { workflowExecutionOutcomeHandlerRegistry } from "../automations/workflowExecutionOutcomeRegistry.js";
 import { findOrCreateResearchAutomation } from "./synthesisOnlyExecution.js";
-import { researchState } from "./operationProjection.js";
+import { researchState } from "./operationState.js";
 import { isRetryableRunErrorCode } from "../runs/retryPolicy.js";
 
 const RESEARCH_PASS_WORKFLOW_ID = "project_research.reconcile_pass";
@@ -294,14 +295,15 @@ async function findOrCreateResearchPassTemplateVersion(
   return raced.rows[0]!.id;
 }
 
-export function registerResearchPassExecutionHandlers(): void {
+export function registerResearchPassExecutionHandlers(createOrchestrator: (db: Queryable, config: ServerConfig) => Pick<
+  ProjectResearchOrchestrator, "executeCompletedRunPass" | "executeCheckpointPass" | "executeRetryPass" | "executeEmptyScanPass" | "executeReconcilePass"
+>): void {
 actionNodeHandlerRegistry.register(RESEARCH_PASS_ACTION_KEY, async (context) => {
   const operationId = optionalString(context.metadata.operation_id);
   if (!operationId) {
     throw new ActionNodeHandlerError("Research reconcile pass is missing operation_id");
   }
-  const { ProjectResearchOrchestrator } = await import("./orchestrator.js");
-  const orchestrator = new ProjectResearchOrchestrator(context.db, context.config);
+  const orchestrator = createOrchestrator(context.db, context.config);
   const event = objectValue(context.metadata.event) as Partial<ResearchPassEvent>;
   if (event.kind === "run_terminal" && optionalString(event.runId)) {
     await orchestrator.executeCompletedRunPass(
@@ -390,8 +392,7 @@ actionNodeHandlerRegistry.register(RESEARCH_APPLY_RUN_ACTION_KEY, async (context
   ))) {
     return { output: { operation_id: operationId, applied: false } };
   }
-  const { ProjectResearchOrchestrator } = await import("./orchestrator.js");
-  await new ProjectResearchOrchestrator(context.db, context.config).executeCompletedRunPass(
+  await createOrchestrator(context.db, context.config).executeCompletedRunPass(
     context.identity.spaceId,
     sourceRunId,
     context.container.id,

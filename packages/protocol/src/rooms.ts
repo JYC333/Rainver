@@ -1,12 +1,11 @@
 import { z } from "zod";
-import { WorkspaceIntegrationStatusSchema } from "./executionWorkspaces.js";
 import { ConversationInputPartsSchema } from "./conversationInput.js";
 import { IdSchema, ISODateTimeSchema, SecretResponseGuards } from "./common.js";
 import {
   AgentRunMessageRecipientSegmentSchema,
   AgentRunMessageRoutingModeSchema,
 } from "./agentGroupRuns.js";
-import { ConversationMessageInputPartsSchema, MessageMetadataSchema } from "./memorySessions.js";
+import { ConversationCloneConfigSchema, ConversationMessageInputPartsSchema, MessageMetadataSchema } from "./memorySessions.js";
 import { RuntimeSessionConfigSelectionSchema } from "./hosts.js";
 import { RuntimeKeySchema } from "./runtimeAuthority.js";
 import { RoomDiscussionSchema } from "./roomDiscussions.js";
@@ -16,6 +15,7 @@ export const RoomConversationDefaultSchema = z.object({
   participating: z.boolean(),
   runtime_profile_id: IdSchema.nullable(),
   session_config: z.array(RuntimeSessionConfigSelectionSchema).max(32),
+  clone_config: ConversationCloneConfigSchema.nullable().optional(),
 }).strict();
 export type RoomConversationDefault = z.infer<typeof RoomConversationDefaultSchema>;
 
@@ -284,6 +284,11 @@ export const RoomConversationSchema = z.object({
   updated_at: ISODateTimeSchema,
   can_delete_empty: z.boolean().optional(),
   last_message_at: ISODateTimeSchema.nullable().optional(),
+  /**
+   * An unfinished Agent Run holds this conversation, so archiving and deleting
+   * it are refused. A command hint only: what a list shows comes from
+   * `ConversationStatusSchema`.
+   */
   is_running: z.boolean().optional(),
   /**
    * The conversation's actual audience. `restricted` when it was frozen to an
@@ -306,7 +311,6 @@ export type RoomConversation = z.infer<typeof RoomConversationSchema>;
  * all of it has to exist — and it has to be one list, not one Room at a time.
  */
 export const ProjectConversationSchema = z.object({
-  workspace_integration_status: WorkspaceIntegrationStatusSchema.optional(),
   id: IdSchema,
   room_id: IdSchema,
   room_title: z.string(),
@@ -330,23 +334,31 @@ export const ProjectConversationSchema = z.object({
   last_message_preview: z.string().nullable(),
   last_message_notice: z.object({ kind: z.enum(["failed", "review"]), error_code: z.string().nullable() }).nullable().optional(),
   message_count: z.number().int().nonnegative(),
-  is_running: z.boolean().optional(),
-  /**
-   * The unfinished Runs (not held for review) that make `is_running` true,
-   * read together with it, each with its database-owned `status_version` in
-   * that read. A client clears `is_running` only on a later state of one of
-   * these Runs (a higher version), never on whichever response arrived last.
-   * Null when the viewer cannot read every one of them: only `is_running` is
-   * said then.
-   */
-  running_runs: z.array(z.object({
-    run_id: IdSchema,
-    status_version: z.number().int().nonnegative(),
-  }).strict()).nullable().optional(),
   /** This conversation's own audience; narrower than its Room's when frozen. */
   audience: ConversationAudienceSchema.optional(),
 }).strict();
 export type ProjectConversation = z.infer<typeof ProjectConversationSchema>;
+
+/** A directory row, without transcript previews or roster data. */
+export const RecentConversationSchema = ProjectConversationSchema.pick({
+  id: true, title: true,
+}).extend({
+  room_id: IdSchema.nullable(),
+  project_id: IdSchema.nullable(),
+  project_name: z.string().nullable(),
+  agent_id: IdSchema.nullable(),
+  notebook_chat: z.boolean().optional(),
+  activity: ISODateTimeSchema,
+}).strict();
+export type RecentConversation = z.infer<typeof RecentConversationSchema>;
+export const RecentConversationPageSchema = z.object({
+  space_id: IdSchema, user_id: IdSchema,
+  items: z.array(RecentConversationSchema),
+  total: z.number().int().nonnegative(),
+  list_version: z.string().nullable(),
+}).strict();
+export type RecentConversationPage = z.infer<typeof RecentConversationPageSchema>;
+
 
 /**
  * A Room of the viewer's that holds no conversation yet.

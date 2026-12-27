@@ -308,6 +308,8 @@ export interface PluginOperationContext {
   readonly suppressApplicationHistory?: true;
   /** The accepted Gmail rule covers new contact details on shared applications. */
   readonly gmailProjectContacts?: true;
+  /** The stable mailbox a Gmail application fact comes from (host-derived from the admitted delivery, never the Agent's input). */
+  readonly gmailMailboxId?: string;
   /** Host-supplied scope and read attribution for the bundled Applications queries. */
   readonly applicationRead?: {
     readonly projectOnly: boolean;

@@ -43,7 +43,7 @@ export function preparePathBoundLogin(
     throw new Error("A path-bound login needs a Linux Host with bubblewrap and an installation login");
   }
   const spec = PATH_BOUND_LOGINS[layout];
-  if (!binding.profile_key.endsWith(`/${runtime}/ambient`) || binding.files.length || Object.keys(binding.env).length
+  if (!new RegExp(`/${runtime}/ambient([.][a-f0-9]{10})?$`, "u").test(binding.profile_key) || binding.files.length || Object.keys(binding.env).length
       || Object.keys(binding.profile_env).length !== spec.selectors.length
       || !spec.selectors.every(key => binding.profile_env[key] === spec.root)) {
     throw new Error("Invalid path-bound profile");

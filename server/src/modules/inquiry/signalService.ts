@@ -22,6 +22,7 @@ import {
   threadReadableSql,
   type ThreadAccessPurpose,
 } from "./threadAccess.js";
+import { isRecord } from "../routeUtils/values.js";
 
 const SIGNAL_CLASSIFICATIONS = ["supports", "contradicts", "adds_context", "adds_method", "fills_gap", "raises_gap", "unrelated"] as const;
 type SignalClassification = (typeof SIGNAL_CLASSIFICATIONS)[number];
@@ -997,10 +998,6 @@ function candidateTitle(candidateKind: string, classification: string): string {
   if (classification === "raises_gap") return "New gap identified";
   if (classification === "fills_gap") return "A known gap may now be resolved";
   return "Material change needs review";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function corpusItemIds(signals: Array<{ corpus_item_id: string | null }>): string[] {

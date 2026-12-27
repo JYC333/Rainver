@@ -1,10 +1,13 @@
+import { MAX_PARALLEL_CLONES } from "../projectFolders/delegatedWorkspaceCapacity.js";
+import {
+  prepareHostConversationDispatch, recordHostDispatch, unavailableGitSnapshot, type PreparedRoomHostDispatch,
+} from "./hostDispatch.js";
+export { prepareHostConversationDispatch, recordHostDispatch } from "./hostDispatch.js";
 import { lockGroupLifecycleScope } from "./lifecycleLocks.js";
-import {isolatedWorkspaceContract} from '../projectFolders/executionWorkspaces.js';
-import { lockScopedNoteSession, stageScopedPrompt, scopedRunHasNotes, scopedNoteRelease, scopedVendorRuns } from "../agents/scopedNoteContext.js";
-import { lockNoteAudienceRows } from "../agents/conversationNotes.js";
-import { conversationCarriesIsolatingReads, pointerInSharedProfile, sensitiveThreadResumable, vendorSessionHeldIsolated } from "../runs/sensitiveRuntimeProfile.js";
-import { enqueueAgentGroupResumeWake } from "./resumeWakeJob.js";
-import { AgentGroupRefusal, HostDispatchRefusal } from "./hostDispatchErrors.js";
+import {isolatedWorkspaceContract} from '../projectFolders/workspaceContract.js';
+import { stageScopedPrompt, scopedRunHasNotes } from "../agents/scopedNoteContext.js";
+import { enqueueAgentGroupResumeWake } from "./resumeWakeRequest.js";
+import { AgentGroupRefusal } from "./hostDispatchErrors.js";
 import type {Queryable} from '../routeUtils/common.js';
 import { assertExplicitFreeSelection } from "../sessions/conversationModelSource.js";
 import {
@@ -17,7 +20,7 @@ import {
   sessionConfigRunOverride,
   type ResolvedSessionConfig,
 } from "../sessions/sessionConfig.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { loadActionRegistry } from "../policy/actionRegistry.js";
@@ -33,13 +36,12 @@ import {
   type ResolvedConversationBackend,
 } from "../sessions/conversationBackendRepository.js";
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
-import { isLocalCliRuntimeAdapter } from "../runtimeAdapters/index.js";
-import { hostInstallationIds } from "../hosts/capabilities.js";
-import { hostIsOnline } from "../sessions/executionContextRepository.js";
 import { locationIsOnline } from "../sessions/executionContextService.js";
 import { PgHostThreadRepository, type HostThread } from "../hosts/threadRepository.js";
 import { renderRoomStandingContext, roomExecutionRules, standingContextRequired } from "./roomStandingContext.js";
-import { delegationAudienceDigest, lockDelegatedContinuation, resolveWriterSource } from "./delegatedContinuation.js";
+import { assertCloneCountRequested, mayStartOwnClone } from "./ownClone.js";
+import { delegatedSessionConfig } from "./delegatedModel.js";
+import { delegationAudienceDigest, resolveDelegatedContinuation } from "./delegatedContinuation.js";
 import { chargeContainer, containerGroupOf } from "../rooms/discussionService.js";
 import { noteRoomDelegationUsage, roomBudgetLimits } from "../rooms/delegationBudget.js";
 import { admitAgentOriginRun } from "../rooms/quotaGate.js";
@@ -49,18 +51,19 @@ import {
   HANDOFF_TOOL_ALLOWANCE,
   handoffBudgetTokens,
   handoffPromptBlock,
-  reusableModelHandoff,
   loadHandoffText,
   renderHandoffPrompt,
 } from "./sessionHandoff.js";
+import { carriedContext } from "./carriedContext.js";
+import { summaryCoversUntil } from "./conversationSummaryRead.js";
 import { containsRunChangeLink } from "./runChangeBlock.js";
-import { PgWorkspaceLocationRepository } from "../projectFolders/workspaceLocations.js";
 import { readOnlyWorkspaceHostRefusal } from "../runs/workspaceAccessPolicy.js";
 import { contractWorkspaceAccess, type RunGitSnapshot } from "../runs/contractSnapshot.js";
 import { RUN_REQUEST_INCLUDES_INSTRUCTION } from "../runtimeContext/runRequest.js";
-import { resolveModelWindow } from "../usage/modelCatalog.js";
+import { estimateModelTokens, resolveModelWindow } from "../usage/modelCatalog.js";
 import { roomAudience } from "../rooms/threadReferences.js";
 import { enqueueAutomaticHandoff, prepareAutomaticHandoff } from "./autoHandoff.js";
+import { replacementInputs } from "./replacementInputs.js";
 import { handedOverInstruction } from "./delegationBrief.js";
 import {
   conversationToolGrantInput as conversationToolGrantInputFor,
@@ -75,6 +78,7 @@ import {
 
 import type { ConversationInputPart, LaunchWorkspace, PolicyCheckRequest, RuntimeSessionConfigSelection } from "@rainver/protocol";
 import { DelegationWorkspaceAccessSchema } from "@rainver/protocol";
+import { objectValue } from "../routeUtils/values.js";
 
 export interface AgentGroupIdentity {
   spaceId: string;
@@ -132,6 +136,7 @@ export interface SendAgentGroupMessageInput {
    */
   unattended?: UnattendedTurn | null;
   wechat_reply?: true;
+  external_input?: true;
   wechat_model_alternatives?: string[];
   parent_message_id?: string | null;
   routing_mode?: "direct" | "agent_coordination" | null;
@@ -161,6 +166,8 @@ export interface SendAgentGroupMessageInput {
    * by a rotation. Set by `RoomService.summarizeAgentContext`.
    */
   summary_agent_id?: string | null;
+  /** What the summary is for: the next turn opens from it, or it was written before an idle session's cache expired. */
+  summary?: { compact?: true; idle?: true };
   /**
    * Precomputed Project state context text (mode projection + attention),
    * prefixed onto the assigned task for a Room-dispatched run. Built once per dispatch by the caller — not here — so a
@@ -205,6 +212,11 @@ export interface SpawnChildRunInput {
   workspace_access: "read" | "write";
   review?: { previous_run_id?: string };
   continuation?: { previous_run_id: string };
+  /** For this delegation only (`delegatedModel.ts`). */
+  model?: string;
+  effort?: string;
+  /** The person's words asking for several clones at once (`ownClone.ts`). */
+  several_clones_quote?: string;
   /**
    * The originating tool call's canonical id. When set, a delegation request
    * carrying the same (space, parent_run, tool_call_id) replays the prior
@@ -496,9 +508,17 @@ export class AgentGroupRunService {
             requested: input.backends ?? [],
             handoffAudience,
             wechatReply: input.wechat_reply,
+            externalInput: input.external_input,
             wechatModelAlternatives: input.wechat_model_alternatives,
             deferRoomResume: input.defer_room_resume === true,
             projectStateContext: input.project_state_context ?? null,
+            // The whole message as one task is delivered only as the message. A part of a divided one is its recipient's task
+            // and is named again in the routing.
+            assignments: [
+              ...routingSegments.length > 1 ? routingSegments.flatMap(segment => [segment.content, segment.content])
+                : routingSegments.map(segment => segment.content.trim() === content.trim() ? "" : segment.content),
+              roomCoordinationSection(coordinationTargets),
+            ].filter(Boolean).join("\n\n"),
             reuseHandoff: !input.wechat_reply && !unattended && !input.summary_agent_id && !input.retry_of_run_id,
             generateHandoff: !input.wechat_reply && !unattended && !input.agent_origin && !input.summary_agent_id
               && !input.retry_of_run_id && plannedRecipientRunCount === 1,
@@ -558,12 +578,12 @@ export class AgentGroupRunService {
             model_override_json: {
               ...(defaults.model_override_json ?? {}),
               chat_turn: {
-                ...recordValue(defaults.model_override_json?.chat_turn),
+                ...objectValue(defaults.model_override_json?.chat_turn),
                 kind: "handoff",
                 assigned_task: "Write a summary of this conversation for its record.",
               },
-              host_thread: { ...recordValue(defaults.model_override_json?.host_thread), identity_sent: false },
-              handoff: summaryTurn.handoff,
+              host_thread: { ...objectValue(defaults.model_override_json?.host_thread), identity_sent: false },
+              handoff: { ...summaryTurn.handoff, ...input.summary },
             },
             capabilities_json: [...HANDOFF_TOOL_ALLOWANCE],
             scenario_tool_allowance: HANDOFF_TOOL_ALLOWANCE,
@@ -575,8 +595,8 @@ export class AgentGroupRunService {
       const roomRunVisibility = group.room_id
         ? "selected_users" as const
         : undefined;
-      const groupPolicy = recordValue(group.policy_snapshot_json);
-      const contextPolicy = recordValue(groupPolicy.context_policy_json);
+      const groupPolicy = objectValue(group.policy_snapshot_json);
+      const contextPolicy = objectValue(groupPolicy.context_policy_json);
       let rootRunId: string;
       const recipientRuns: Array<{
         run: RunRecord;
@@ -1193,6 +1213,7 @@ export class AgentGroupRunService {
     }
     const childAccess = delegatedWorkspaceAccessFor(parentRun, input.workspace_access);
     assertDelegationContinuity(input, childAccess, group.room_id, parentRun);
+    const ownClone = input.target_agent_id === input.requesting_agent_id;
 
     if (input.tool_call_id) {
       const existing = await repos.groups.findDelegationByToolCallId(
@@ -1214,6 +1235,10 @@ export class AgentGroupRunService {
       input.requesting_agent_id,
       input.target_agent_id,
     ], group.room_id);
+    if (ownClone) await assertCloneCountRequested(repos.db, {
+      space_id: input.space_id, parent_run_id: input.parent_run_id, user_id: identity.userId, quote: input.several_clones_quote,
+      outstanding: await repos.groups.countOutstandingClonesForParent(input),
+    });
     if (input.request_message_id) {
       const requestMessage = await repos.groups.getMessage(
         input.space_id,
@@ -1240,6 +1265,7 @@ export class AgentGroupRunService {
       const backend = await new PgConversationBackendRepository(repos.db, this.config).resolveBinding({
         space_id: input.space_id, user_id: identity.userId,
         session_id: parentRun.session_id, agent_id: input.target_agent_id, requested: null,
+        ...(ownClone ? { usePinnedRuntime: true as const } : {}),
       });
       const host = backend.execution_host_id
         ? (await repos.db.query<{ kind: string; capabilities_json:unknown }>("SELECT kind,capabilities_json FROM hosts WHERE id=$1", [backend.execution_host_id])).rows[0]
@@ -1359,14 +1385,13 @@ export class AgentGroupRunService {
     const roomRunGranteeUserIds = group.room_id
       ? await repos.groups.listActiveRoomUserIds(input.space_id, group.room_id)
       : [];
-    let delegatedSessionConfig: ResolvedSessionConfig = NO_SESSION_CONFIG;
+    let delegatedConfig: ResolvedSessionConfig = NO_SESSION_CONFIG;
     let delegatedBackend: ResolvedConversationBackend | null = null;
     let delegatedHostDispatch: PreparedRoomHostDispatch | null = null;
     let delegatedStanding: { text: string; digest: string; sent: boolean } | null = null;
     let delegatedHandoff: string | null = null;
-    let previousRunId = input.review?.previous_run_id ?? input.continuation?.previous_run_id;
-    let sourceParentId = parentRun.id;
-    let prior: Awaited<ReturnType<typeof lockDelegatedContinuation>> = null;
+    const previousRunId = input.review?.previous_run_id ?? input.continuation?.previous_run_id;
+    let prior: Awaited<ReturnType<typeof resolveDelegatedContinuation>> = null;
     let previousResult: {runId: string; text: string} | null = null;
     let delegatedAudience: string | null = null;
     let writeContinuity = false;
@@ -1407,6 +1432,8 @@ export class AgentGroupRunService {
       }
       {
         delegatedBackend = await backendRepository.resolveBinding({
+          // A clone starts on the account its Agent is working with now; that turn must not be moved under it.
+          ...(ownClone ? { usePinnedRuntime: true as const } : { turn: true as const, model: input.model }),
           space_id: input.space_id,
           user_id: identity.userId,
           session_id: parentRun.session_id,
@@ -1417,18 +1444,15 @@ export class AgentGroupRunService {
           throw new AgentGroupRefusal(409, `Conversation runtime for Agent '${input.target_agent_id}' is unavailable`);
         }
         // Read the delegated member’s own saved selections.
-        delegatedSessionConfig = {
-          ...reconcileSavedSessionConfig(
-            await backendRepository.sessionConfig(input.space_id, parentRun.session_id, input.target_agent_id),
-            delegatedBackend.session_config_options ?? [],
-            savedModelRuntime(delegatedBackend),
-            retainsBoundServiceModel(delegatedBackend),
-          ),
-          source: "saved",
-        };
+        delegatedConfig = delegatedSessionConfig({
+          backend: delegatedBackend,
+          own: await backendRepository.sessionConfig(input.space_id, parentRun.session_id, input.target_agent_id),
+          clone: ownClone ? await backendRepository.cloneConfig(input.space_id, parentRun.session_id, input.target_agent_id) : null,
+          named: { model: input.model, effort: input.effort },
+        });
         await assertExplicitFreeSelection(repos.db, {
           spaceId: input.space_id, sessionId: parentRun.session_id, agentId: input.target_agent_id,
-        }, delegatedSessionConfig.selections);
+        }, delegatedConfig.selections);
         const thread = await executionContexts.getConversationThread(
           input.space_id,
           parentRun.session_id,
@@ -1454,26 +1478,18 @@ export class AgentGroupRunService {
         const standing = await renderRoomStandingContext(repos.db, {
           spaceId: input.space_id, agentId: input.target_agent_id, roomId: group.room_id, sessionId: group.session_id ?? null, review: Boolean(input.review), writer: writeContinuity,
         });
-        if (writeContinuity && (input.continuation || collaborationAdmission?.permitted)) {
-          const source = await resolveWriterSource(repos.db, {
-            space: input.space_id, session: parentRun.session_id, parent: parentRun.id,
-            writer: input.target_agent_id, user: identity.userId, requested: previousRunId,
-            task: input.continuation ? undefined : collaborationAdmission?.task_id,
-          });
-          previousRunId = source?.id;
-          sourceParentId = source?.parent_run_id ?? parentRun.id;
-        }
-        if (previousRunId && targetVersionId && delegatedAudience
+        // Clones can work side by side on one Task, so only a named Run says which of them to continue.
+        const continuedTaskId = writeContinuity && !ownClone && collaborationAdmission?.permitted ? collaborationAdmission.task_id : undefined;
+        if ((previousRunId || continuedTaskId) && targetVersionId && delegatedAudience
           && delegatedBackend.workspace_mode === "location" && delegatedBackend.workspace_location_id
-          && !delegatedBackend.model_provider_id && delegatedWorkspaceAccess.length === 0
-          && delegatedSessionConfig.dropped.length === 0) {
-          prior = await lockDelegatedContinuation(repos.db, {
-            previousRunId, spaceId: input.space_id, parentRunId: sourceParentId,
+          && !delegatedBackend.model_provider_id && delegatedWorkspaceAccess.length === 0) {
+          prior = await resolveDelegatedContinuation(repos.db, {
+            requested: previousRunId, task: continuedTaskId, spaceId: input.space_id, parentRunId: parentRun.id,
             sessionId: parentRun.session_id, agentId: input.target_agent_id, agentVersionId: targetVersionId,
             userId: identity.userId, profileId: delegatedBackend.runtime_profile_id,
             hostId: thread.execution_host_id, locationId: delegatedBackend.workspace_location_id,
             runtimeKey: thread.runtime_key, installation: thread.runtime_installation,
-            config: delegatedSessionConfig.selections, granteeIds: roomRunGranteeUserIds,
+            config: delegatedConfig.selections, granteeIds: roomRunGranteeUserIds,
             audienceDigest: delegatedAudience, identityDigest: standing.digest,
             ...(childAccess === "read" ? { access: "read" as const } : {
               access: "write" as const, modelName: delegatedBackend.model_name,
@@ -1482,10 +1498,7 @@ export class AgentGroupRunService {
             }),
           });
           if (prior && writeContinuity) {
-            // ADR 0029 reserves native reuse for an explicit same-Run continuation.
-            // A task match alone qualifies only for authorized saved progress.
-            if (!input.continuation || sourceParentId !== parentRun.id) prior.thread_id = null;
-            const visible = await repos.runs.getVisibleRun(input.space_id, identity.userId, previousRunId);
+            const visible = await repos.runs.getVisibleRun(input.space_id, identity.userId, prior.run_id);
             if (visible?.effective_access_level === "full") previousResult = {runId:visible.id,text:terminalRunResultSummary(visible)};
             else prior = null;
           }
@@ -1502,9 +1515,17 @@ export class AgentGroupRunService {
           agentId: input.target_agent_id,
           userId: identity.userId,
           modelHandoff: {
-            config: delegatedSessionConfig,
+            config: delegatedConfig,
             audience: handoffAudience,
             generate: true,
+            opening: async () => {
+              const inputs = await replacementInputs(repos.db, {
+                spaceId: input.space_id, sessionId: parentRun.session_id!, userId: identity.userId,
+                agentId: input.target_agent_id, projectId: parentRun.project_id, messageId: null, agentVersionId: targetVersionId,
+              });
+              return inputs && inputs.standing + estimateModelTokens(
+                [standing.text, READ_ONLY_REVIEW_NOTICE, previousResult?.text, instruction].filter(Boolean).join("\n\n"));
+            },
           },
         });
         // An explicit continuation may have to start fresh at Host placement.
@@ -1535,7 +1556,7 @@ export class AgentGroupRunService {
       : null;
     const childInstruction = await stageScopedPrompt(repos.db,input.space_id,parentRun.id,instruction);
     const writeHandoff = writeContinuity && prior && previousReport ? [
-      `The previous writer saved commit ${prior.old_commit}. Check the current assigned workspace and focus on the remaining changes and verification. Use previous readings of unchanged files when available.`,
+      `${prior.interrupted ? "The previous writer was interrupted by a usage limit or a server restart before it finished. It" : "The previous writer"} saved commit ${prior.old_commit}. Check the current assigned workspace and focus on the remaining changes and verification. Use previous readings of unchanged files when available.`,
       `Previous Run report (evidence for the current task):\n${previousReport}`,
     ].join("\n\n") : null;
     const childRun = await repos.runs.createDelegatedChildRun({
@@ -1573,7 +1594,9 @@ export class AgentGroupRunService {
         ? [
           delegatedStanding?.sent ? delegatedStanding.text : null,
           delegatedHandoff ? handoffPromptBlock(delegatedHandoff) : null,
+          ownClone ? CLONE_NOTICE : null,
           childAccess === "read" ? READ_ONLY_REVIEW_NOTICE : null,
+          input.review && prior?.interrupted ? "The prior review was interrupted by a usage limit or a server restart before it finished. Complete what it had not covered." : null,
           input.review && prior ? `The prior review covered ${prior.old_commit}. Inspect the delta to the newly assigned version and recheck the listed findings. The current Host-verified commit governs this review.` : null,
           writeHandoff,
           input.review?.previous_run_id && !prior
@@ -1594,10 +1617,11 @@ export class AgentGroupRunService {
           delegatedHostDispatch,
           delegatedWorkspaceAccess,
           delegatedStanding,
-          delegatedSessionConfig,
+          delegatedConfig,
         ), ...(input.review ? { delegated_review: {
           previous_run_id: input.review.previous_run_id ?? null,
           ...(prior ? { previous_commit: prior.old_commit } : {}),
+          ...(prior && prior.run_id !== previousRunId ? { continued_run_id: prior.run_id } : {}),
           audience_digest: delegatedAudience,
           session: delegatedHostDispatch?.host_resume_attempted ? "resume_requested" : "fresh",
           ...(input.review.previous_run_id && !delegatedHostDispatch?.host_resume_attempted
@@ -1606,8 +1630,9 @@ export class AgentGroupRunService {
           audience_digest: delegatedAudience,
           ...(collaborationAdmission?.permitted ? { task_id: collaborationAdmission.task_id } : {}),
           previous_run_id: input.continuation?.previous_run_id ?? previousResult?.runId ?? null,
-          ...(previousResult && (!input.continuation || sourceParentId !== parentRun.id) ? { handoff: "saved_progress" }
-            : prior?.aged_cache ? { handoff: "aged_cache" } : {}),
+          ...(prior && previousRunId && prior.run_id !== previousRunId ? { continued_run_id: prior.run_id } : {}),
+          ...(prior?.refusal ? { handoff: prior.aged_cache ? "aged_cache" : "saved_progress", reason: prior.refusal }
+            : input.continuation && !prior ? { reason: "previous_write_not_continuable" } : {}),
           session: delegatedHostDispatch?.host_resume_attempted ? "resume_requested" : "fresh",
           ...(prior?.thread_id && delegatedHostDispatch?.host_resume_attempted ? {
             resume_workspace: { id: prior.workspace_id, generation: prior.generation },
@@ -1704,13 +1729,18 @@ export class AgentGroupRunService {
     // excludes a discussion, as the usage notice does.
     const personAuthorized = Boolean(collaboration || container?.person_authorized);
     if (personAuthorized) {
-      const outstanding = await repo.countOutstandingDelegationsForParent({ space_id: input.space_id, parent_run_id: input.parent_run_id });
+      const all = await repo.countOutstandingDelegationsForParent({ space_id: input.space_id, parent_run_id: input.parent_run_id });
       // A collaboration's completion subgroup reaches each declared
       // participant at most once at a time; every other turn keeps its own
       // group bound (zero when its continuation closed fan-out), never wider
       // than its container's.
-      const perTurn = collaboration && typeof group.budget_json?.container_group_id === "string"
-        ? collaboration.participants : Math.min(limits.max_fanout, container ? containerLimits.hard : limits.max_fanout);
+      // There the coordinator's clones are counted apart: they are no participant and take none's place.
+      const perParticipant = Boolean(collaboration && typeof group.budget_json?.container_group_id === "string");
+      const ownClone = input.target_agent_id === input.requesting_agent_id;
+      const clones = perParticipant ? await repo.countOutstandingClonesForParent(input) : 0;
+      const outstanding = !perParticipant ? all : ownClone ? clones : all - clones;
+      const perTurn = perParticipant
+        ? (ownClone ? MAX_PARALLEL_CLONES : collaboration!.participants) : Math.min(limits.max_fanout, container ? containerLimits.hard : limits.max_fanout);
       // Three children in a row without a result stop temporary delegation
       // as they stop a collaboration (whose projection already judged them).
       const stalled = !collaboration && container
@@ -1798,6 +1828,8 @@ export class AgentGroupRunService {
         root_run_id: input.root_run_id,
         requesting_agent_id: input.requesting_agent_id,
         target_agent_id: input.target_agent_id,
+        // The one self-target the policy admits: a clone with its own session and workspace.
+        ...(input.target_agent_id === input.requesting_agent_id && group.room_id && mayStartOwnClone(parentRun) ? { independent_clone: true } : {}),
         manager_user_id: input.manager_user_id,
         group_status: group.status,
         requesting_agent_status: requestingMember?.agent_status ?? "missing",
@@ -1965,304 +1997,6 @@ interface PreparedRoomConversationBackend extends ResolvedConversationBackend {
   git_snapshot: RunGitSnapshot;
 }
 
-interface PreparedRoomHostDispatch {
-  project_folder_id: string | null;
-  host_is_remote: boolean;
-  host_thread: HostThread;
-  workspace: LaunchWorkspace;
-  host_prompt_fresh: boolean;
-  host_resume_attempted: boolean;
-  automatic_handoff: Awaited<ReturnType<typeof prepareAutomaticHandoff>>;
-  dispatch_lock_id: string;
-  git_snapshot: RunGitSnapshot;
-}
-
-export async function recordHostDispatch(
-  threads: PgHostThreadRepository,
-  thread: HostThread,
-  input: { lastRunId: string; sessionId: string; dispatchLockId: string },
-): Promise<void> {
-  if (thread.container_kind === "conversation") {
-    await threads.recordConversationDispatch(thread.id, input);
-  } else {
-    await threads.recordDirectDispatch(thread.id, input);
-  }
-}
-
-export async function prepareHostConversationDispatch(input: {
-  deferRoomResume?: boolean;
-  delegationId?: string;
-  continuationThreadId?: string;
-  db: Queryable;
-  backend: ResolvedConversationBackend;
-  /**
-   * `direct: true` marks a person's direct conversation in its own
-   * Conversation container (thread, managed cwd, runtime profile and archive
-   * keys are this Session's): one placed in a Project, so one Agent's chats in
-   * two Projects never share host state, or (`sensitive: true`) a non-Project
-   * one that may read sensitive data (ADR 0032). A privateChat also owns its
-   * container without requiring a sensitive launch solely for Note access.
-   * The Room-only Location rules
-   * below (stale Location admission, isolated-workspace rebinding) stay
-   * Room-only.
-   */
-  container: { kind: "conversation"; conversation_id: string; direct?: true; sensitive?: true; privateChat?: true; wechatPersonal?: true } | { kind: "direct"; user_id: string };
-  sessionId: string;
-  spaceId: string;
-  projectId: string | null;
-  agentId: string;
-  userId: string;
-  freshWeChatReply?: true;
-  modelHandoff?: { config: ResolvedSessionConfig; audience: readonly string[]; generate?: boolean };
-}): Promise<PreparedRoomHostDispatch | null> {
-  const hostFields = [
-    input.backend.execution_host_id,
-    input.backend.workspace_mode,
-    input.backend.runtime_installation,
-  ];
-  const hostBound = hostFields.every(Boolean);
-  if (!hostBound) {
-    if (hostFields.some(Boolean)) {
-      throw new HostDispatchRefusal(409, `Room agent '${input.agentId}' has an incomplete host execution binding`);
-    }
-    return null;
-  }
-  if (!isLocalCliRuntimeAdapter(input.backend.runtime_key)) {
-    throw new HostDispatchRefusal(409, `Room agent '${input.agentId}' has a host binding for an unsupported runtime`);
-  }
-
-  // A Project Room can contain several Conversations. Runtime continuity and
-  // the managed cwd therefore belong to this Conversation, not to the Room.
-  const conversationScoped = input.container.kind === "conversation";
-  const direct = input.container.kind === "conversation" && input.container.direct ? input.container : null;
-  const projectDirect = !!direct;
-  const sensitiveDirect = direct?.sensitive === true;
-  if (direct && (input.sessionId !== direct.conversation_id ||
-    (!input.projectId && !sensitiveDirect && !direct.privateChat && !direct.wechatPersonal))) {
-    throw new HostDispatchRefusal(422, "A Project direct conversation is its own Session's container");
-  }
-  const directUserId = input.container.kind === "direct" ? input.container.user_id : null;
-
-  const target = input.backend.workspace_mode === "location"
-    ? await new PgWorkspaceLocationRepository(input.db).resolveDispatchTarget(
-        input.backend.workspace_location_id!,
-        { allowStale: conversationScoped && !projectDirect },
-      )
-    : (await input.db.query<{
-        host_id: string;
-        host_kind: string;
-        host_owner_user_id: string | null;
-        host_status: string;
-        last_heartbeat_at: string | null;
-        capabilities_json: Record<string, unknown> | null;
-      }>(
-        `SELECT id AS host_id, kind AS host_kind, owner_user_id AS host_owner_user_id,
-                status AS host_status, last_heartbeat_at, capabilities_json
-           FROM hosts WHERE id = $1 LIMIT 1`,
-        [input.backend.execution_host_id],
-      )).rows[0];
-  const hostKind = target && "execution_host_kind" in target
-    ? target.execution_host_kind
-    : target && "host_kind" in target
-      ? target.host_kind
-      : null;
-  if (!target || target.host_id !== input.backend.execution_host_id || (hostKind !== "remote" && hostKind !== "server")) {
-    throw new HostDispatchRefusal(409, `Room agent '${input.agentId}' has an invalid host execution target`);
-  }
-  if (!conversationScoped && !directUserId) {
-    throw new HostDispatchRefusal(422, "Direct host dispatch requires a user-scoped container");
-  }
-  if (
-    input.backend.workspace_mode === "location"
-    && (!("project_id" in target) || target.project_id !== input.projectId)
-  ) {
-    throw new HostDispatchRefusal(409, `Location-bound Agent '${input.agentId}' requires its Project context`);
-  }
-  if (hostKind === "remote" && target.host_owner_user_id !== input.userId) {
-    throw new HttpError(403, `Room agent '${input.agentId}' can only be triggered by its host owner`);
-  }
-  // Same predicate for both host kinds. `markOffline` only fires on a
-  // WebSocket close, so a restart can leave `status = 'online'` against a
-  // stale heartbeat. Do not skip the staleness term for the built-in host.
-  const hostOnline = "host_online" in target
-    ? target.host_online
-    : hostIsOnline({ kind: hostKind, status: target.host_status, last_heartbeat_at: target.last_heartbeat_at });
-  const executionReady = "execution_ready" in target ? target.execution_ready : true;
-  // The built-in host runs the copies its daemon installed and has no vendor
-  // CLI on PATH. Do not skip the installation check for it: a Room turn would
-  // dispatch to a runtime that is not there and fail at the spawn.
-  const runtimeAvailable = hostInstallationIds(target.capabilities_json, input.backend.runtime_key)
-    .includes(input.backend.runtime_installation!);
-  if (!hostOnline || !executionReady || !runtimeAvailable) {
-    throw new HostDispatchRefusal(409, `Room agent '${input.agentId}' host is offline or its runtime is unavailable`);
-  }
-
-  // Ordinary Room sends reserve the thread here. The Worker checks its
-  // previous context under the execution claim before composing the prompt.
-  const deferResume = input.deferRoomResume && conversationScoped && !projectDirect
-    && !input.delegationId && !input.continuationThreadId;
-  const selection = input.modelHandoff?.config.selections.find(option => option.category === "model");
-  const targetModel = selection?.value;
-  const advertisedModel = input.backend.session_config_options?.some(option =>
-    option.id === selection?.id && option.category === "model" && option.type === "select"
-      && option.options.some(choice => choice.value === targetModel));
-  const mayHandoff = input.modelHandoff && !input.backend.model_provider_id && input.backend.runtime_key === "claude_code"
-    && advertisedModel && typeof targetModel === "string";
-  if (input.projectId && (!deferResume || mayHandoff)) {
-    await lockNoteAudienceRows(input.db, { space_id: input.spaceId, session_id: input.sessionId });
-  }
-  const threads = new PgHostThreadRepository(input.db);
-  let hostThread = (input.continuationThreadId ? await threads.getById(input.continuationThreadId) : null)
-    ?? (input.delegationId && conversationScoped && input.backend.workspace_mode === 'location'
-    ? await threads.getOrCreateForDelegation({delegationId:input.delegationId,
-        executionHostId:input.backend.execution_host_id!,workspaceLocationId:input.backend.workspace_location_id!,
-        spaceId:input.spaceId,sessionId:input.sessionId,agentId:input.agentId,runtimeKey:input.backend.runtime_key,
-        runtimeInstallation:input.backend.runtime_installation!,createdByUserId:input.userId})
-    : conversationScoped
-    ? await threads.getOrCreateForConversationAgent({
-        executionHostId: input.backend.execution_host_id!,
-        workspaceMode: input.backend.workspace_mode!,
-        workspaceLocationId: input.backend.workspace_location_id,
-        spaceId: input.spaceId,
-        sessionId: input.sessionId,
-        agentId: input.agentId,
-        runtimeKey: input.backend.runtime_key,
-        runtimeInstallation: input.backend.runtime_installation!,
-        createdByUserId: input.userId,
-      })
-    : input.backend.workspace_mode === "managed"
-      ? await threads.getOrCreateForDirect({
-          workspaceMode: "managed",
-          executionHostId: input.backend.execution_host_id!,
-          userId: directUserId!,
-          agentId: input.agentId,
-          runtimeKey: input.backend.runtime_key,
-          runtimeInstallation: input.backend.runtime_installation!,
-          createdByUserId: input.userId,
-        })
-      : await threads.getOrCreateForDirect({
-          workspaceMode: "location",
-          workspaceLocationId: input.backend.workspace_location_id!,
-          executionHostId: input.backend.execution_host_id!,
-          userId: directUserId!,
-          agentId: input.agentId,
-          runtimeKey: input.backend.runtime_key,
-          runtimeInstallation: input.backend.runtime_installation!,
-          createdByUserId: input.userId,
-        }));
-  if (
-    hostThread.execution_host_id !== input.backend.execution_host_id
-    || hostThread.workspace_location_id !== input.backend.workspace_location_id
-    || hostThread.workspace_mode !== input.backend.workspace_mode
-    || hostThread.runtime_key !== input.backend.runtime_key
-    || hostThread.runtime_installation !== input.backend.runtime_installation
-  ) {
-    throw new HostDispatchRefusal(
-      409,
-      `Room agent '${input.agentId}' has an existing host session pinned to a different runtime; remove and re-add it before changing the binding`,
-    );
-  }
-  // Reset before rendering the prompt: a fresh private cwd needs the standing
-  // context as well as a fresh vendor session.
-  if(!input.freshWeChatReply && conversationScoped && !projectDirect && !input.delegationId && input.backend.workspace_mode==='location' && hostThread.vendor_session_id && (target.capabilities_json as {execution_workspaces?:{version:number}}|null)?.execution_workspaces?.version===2){
-    const current=(await input.db.query<{id:string;generation:number}>(`SELECT id,generation FROM execution_workspaces WHERE session_id=$1 AND space_id=$2 AND workspace_location_id=$3 AND owner_kind='conversation' ORDER BY generation DESC LIMIT 1`,[input.sessionId,input.spaceId,input.backend.workspace_location_id])).rows[0];
-    const binding=(await input.db.query<{execution_workspace_json:{id:string;generation:number}|null}>('SELECT execution_workspace_json FROM host_threads WHERE id=$1',[hostThread.id])).rows[0]?.execution_workspace_json;
-    if(!current||current.id!==binding?.id||current.generation!==binding.generation)hostThread=await threads.resetConversationAgent(hostThread.id)??hostThread;
-  }
-  const dispatchLockId = randomUUID();
-  const claimed = conversationScoped
-    ? await threads.claimConversationDispatch(hostThread.id, dispatchLockId)
-    : await threads.claimDirectDispatch(hostThread.id, dispatchLockId);
-  if (!claimed) {
-    const detail = `Room agent '${input.agentId}' is already handling another Room turn; wait for it to finish before sending another message`;
-    throw new HostDispatchRefusal(409, detail, { detail, code: "room_agent_turn_in_progress" });
-  }
-  // The thread is re-read under the claim: a turn that settled between the read above and the claim
-  // may have moved the pointer, and only the current one is judged and handed to the launch.
-  const claimedThread = await threads.getById(hostThread.id);
-  if (!claimedThread) throw new HostDispatchRefusal(409, "Conversation Agent thread disappeared during dispatch");
-  hostThread = claimedThread;
-  // A conversation that may read sensitive data resumes only a vendor session bound
-  // to an isolated launch of this thread. The launch re-checks the exact profile.
-  if (!input.freshWeChatReply && sensitiveDirect && hostThread.vendor_session_id
-    && !await sensitiveThreadResumable(input.db, hostThread.id, { vendorSessionId: hostThread.vendor_session_id })) {
-    hostThread = await threads.resetConversationAgent(hostThread.id, hostThread.vendor_session_id) ?? hostThread;
-  } else if (!input.freshWeChatReply && !sensitiveDirect && hostThread.vendor_session_id
-    && await vendorSessionHeldIsolated(input.db, hostThread.id, hostThread.vendor_session_id)
-    // A turn that launches isolated or not at all (its conversation holds a plugin's sensitive read, ADR 0030) keeps the
-    // session for its launch to judge (`sensitiveThreadResumable`); any other turn may launch with network.
-    && !await conversationCarriesIsolatingReads(input.db, input.spaceId, input.sessionId)) {
-    // A session an isolated launch held — a provider-bound Gmail automation's mail, say — is never resumed by a launch
-    // with network (ADR 0036 §11): reset here, before the prompt is rendered, so this turn replays fresh.
-    hostThread = await threads.retireVendorSession(hostThread.id, hostThread.vendor_session_id) ?? hostThread;
-  } else if (!input.freshWeChatReply && hostThread.vendor_session_id && await pointerInSharedProfile(input.db, hostThread.id, hostThread.vendor_session_id)) {
-    // A session in the ModelProvider directory both channels shared before they were kept apart (ADR 0036 §11): no launch
-    // uses that directory now, so it replays fresh here rather than fail at launch on a session its CLI cannot find.
-    hostThread = await threads.retireVendorSession(hostThread.id, hostThread.vendor_session_id) ?? hostThread;
-  }
-  let automaticHandoff: Awaited<ReturnType<typeof prepareAutomaticHandoff>> = null;
-  let artifact: string | null = null;
-  if (mayHandoff && input.modelHandoff && hostThread.vendor_session_id && hostThread.last_session_id === input.sessionId) {
-    artifact = await reusableModelHandoff(input.db, {
-      thread: hostThread, model: targetModel, userIds: [input.userId, ...input.modelHandoff.audience],
-    });
-    if (!artifact && input.modelHandoff.generate && input.backend.workspace_mode === "managed"
-      && !readOnlyWorkspaceHostRefusal("read", input.backend.runtime_key, hostKind, target.capabilities_json)) {
-      automaticHandoff = await prepareAutomaticHandoff(input.db, hostThread, targetModel,
-        [input.userId, ...input.modelHandoff.audience]);
-    }
-  }
-  // Recheck the old grant before constructing a prompt that assumes the
-  // vendor still has its context. The launch repeats this for its actual route.
-  if ((!deferResume || artifact || automaticHandoff) && hostThread.vendor_session_id) {
-    const vendor = hostThread.vendor_session_id;
-    const held = await scopedVendorRuns(input.db,input.spaceId,hostThread.id,vendor);
-    if (held.length) {
-      const run = {id:held[0]!,space_id:input.spaceId,session_id:input.sessionId};
-      // The dispatch can stage a prompt in this same Session after recheck.
-      await lockScopedNoteSession(input.db,run);
-      if (!await scopedNoteRelease(input.db,run,held)) {
-        const fresh = await threads.retireVendorSession(hostThread.id,vendor);
-        if (!fresh) throw new HostDispatchRefusal(409, "Conversation changed during dispatch");
-        hostThread = fresh;
-      }
-    }
-  }
-  if (artifact && hostThread.vendor_session_id) {
-    if (!await threads.stageHandoff(hostThread.id, artifact, hostThread.vendor_session_id, dispatchLockId)) {
-      throw new HostDispatchRefusal(409, "Conversation changed during handoff");
-    }
-    hostThread = { ...hostThread, status: "session_reset", handoff_artifact_id: artifact };
-  }
-  // A thread with no vendor session is fresh whatever its status says: a
-  // first turn after a rotation or reset that failed before the runtime
-  // started one leaves `active` with nothing to resume, and must still replay.
-  const hostPromptFresh = Boolean(input.freshWeChatReply) || hostThread.status === "session_reset"
-    || hostThread.last_session_id !== input.sessionId
-    || !hostThread.vendor_session_id;
-  const gitSnapshot = await readRunGitSnapshot(
-    input.db,
-    input.spaceId,
-    input.backend.workspace_mode === "location" ? input.backend.workspace_location_id : null,
-    input.backend.workspace_mode === "managed",
-  );
-  return {
-    project_folder_id: "project_folder_id" in target ? target.project_folder_id : null,
-    host_is_remote: hostKind === "remote",
-    workspace: input.backend.workspace_mode === "managed"
-      ? { kind: "managed", agent_id: input.agentId, container: conversationScoped
-          ? { kind: "conversation", conversation_id: input.sessionId }
-          : { kind: "direct", user_id: directUserId! } }
-      : { kind: "location", workspace_location_id: input.backend.workspace_location_id! },
-    host_thread: { ...hostThread, dispatch_lock_id: dispatchLockId },
-    host_prompt_fresh: hostPromptFresh,
-    host_resume_attempted: Boolean(hostThread.vendor_session_id) && !hostPromptFresh,
-    automatic_handoff: hostPromptFresh ? null : automaticHandoff,
-    dispatch_lock_id: dispatchLockId,
-    git_snapshot: gitSnapshot,
-  };
-}
-
 async function handoffRoomAudience(db: Queryable, spaceId: string, roomId: string): Promise<string[]> {
   const room = (await db.query<{ id: string; project_id: string; is_mainline: boolean }>(
     "SELECT id, project_id, is_mainline FROM rooms WHERE space_id = $1 AND id = $2",
@@ -2284,11 +2018,14 @@ async function prepareRoomConversationBackends(input: {
   requested: NonNullable<SendAgentGroupMessageInput["backends"]>;
   handoffAudience: readonly string[];
   wechatReply?: true;
+  externalInput?: true;
   wechatModelAlternatives?: string[];
   deferRoomResume: boolean;
   projectStateContext: string | null;
   reuseHandoff: boolean;
   generateHandoff: boolean;
+  /** What the prompt says about the message being sent: each recipient's part of it and whom to arrange it with. */
+  assignments: string;
   /**
    * A scheduled turn on a setup its owner confirmed (a Room or mainline Gmail digest, ADR 0035 §3): the saved
    * selection is applied only when it is exactly the confirmed one with nothing dropped, and then strictly, so the
@@ -2362,6 +2099,7 @@ async function prepareRoomConversationBackends(input: {
       session_id: input.sessionId,
       agent_id: agentId,
       usePinnedRuntime: input.wechatReply,
+      turn: true,
       requested: requested ? { runtime_profile_id: requested.runtime_profile_id } : null,
     });
     const thread = await executionContexts.getConversationThread(
@@ -2426,9 +2164,21 @@ async function prepareRoomConversationBackends(input: {
         agentId,
         userId: input.identity.userId,
         freshWeChatReply: input.wechatReply,
+        externalInput: input.externalInput,
         deferRoomResume: input.deferRoomResume,
         ...(input.reuseHandoff ? { modelHandoff: {
           config: sessionConfig, audience: input.handoffAudience, generate: input.generateHandoff,
+          opening: async () => {
+            const standing = await renderRoomStandingContext(input.db, {
+              spaceId: input.identity.spaceId, agentId, roomId: input.roomId, sessionId: input.sessionId,
+            });
+            const inputs = await replacementInputs(input.db, {
+              spaceId: input.identity.spaceId, sessionId: input.sessionId, userId: input.identity.userId,
+              agentId, projectId: input.projectId, messageId: input.messageCursorId,
+            });
+            return inputs && inputs.message + inputs.standing
+              + estimateModelTokens([input.projectStateContext, standing.text, input.assignments].filter(Boolean).join("\n\n"));
+          },
         } } : {}),
       });
       if (!hostDispatch) throw new AgentGroupRefusal(409, `Room agent '${agentId}' has an incomplete host execution binding`);
@@ -2446,16 +2196,31 @@ async function prepareRoomConversationBackends(input: {
         pendingPrompt = { title: turnSource.conversation_title, project_context: input.projectStateContext };
       } else {
         const artifact = !input.wechatReply && hostThread.status === "session_reset" ? hostThread.handoff_artifact_id : null;
-        const handoffText = hostPromptFresh && artifact
-          ? await loadHandoffText(input.db, input.identity.spaceId, artifact, [input.identity.userId, ...input.handoffAudience])
+        const audience = [input.identity.userId, ...input.handoffAudience];
+        let handoffText = hostPromptFresh && artifact
+          ? await loadHandoffText(input.db, input.identity.spaceId, artifact, audience)
           : null;
         if (hostPromptFresh && artifact && !handoffText) {
           throw new AgentGroupRefusal(409, "The conversation summary is unavailable to this turn's audience");
         }
+        let history: { after: string | null } | null = null;
+        if (hostPromptFresh && artifact) {
+          history = { after: await summaryCoversUntil(input.db, input.identity.spaceId, artifact) };
+        } else if (hostPromptFresh && !input.wechatReply) {
+          const carried = await carriedContext(input.db, {
+            spaceId: input.identity.spaceId, sessionId: input.sessionId, agentId, thread: hostThread, audience,
+            // What a message from outside Rainver starts is not told what a session with the Project's documents wrote.
+            withoutSummary: input.externalInput,
+          });
+          if (carried) {
+            handoffText = carried.summaryText;
+            history = { after: carried.historyAfter };
+          }
+        }
         const prompt = await prepareRoomPrompt(input.db, {
           spaceId: input.identity.spaceId, agentId, roomId: input.roomId, sessionId: input.sessionId,
           currentMessageId: input.messageCursorId, threadId: hostThread.id, threadDigest: hostThread.identity_digest,
-          resume: hostResumeAttempted, title: turnSource.conversation_title, handoffText,
+          resume: hostResumeAttempted, title: turnSource.conversation_title, handoffText, history,
         });
         standingContext = prompt.identity;
         hostPromptContext = prompt.context;
@@ -2631,8 +2396,8 @@ function delegatedRoomModelOverride(
   standing: { text: string; digest: string; sent: boolean } | null = null,
   sessionConfig: ResolvedSessionConfig = NO_SESSION_CONFIG,
 ): Record<string, unknown> {
-  const parent = recordValue(parentRun.model_override_json);
-  const parentTurn = recordValue(parent.chat_turn);
+  const parent = objectValue(parentRun.model_override_json);
+  const parentTurn = objectValue(parent.chat_turn);
   return {
     execution_mode: "room_conversation.v1",
     ...sessionConfigRunOverride(sessionConfig),
@@ -2857,6 +2622,7 @@ function roomRunPrompt(
   ].filter(Boolean).join("\n\n");
 }
 
+const CLONE_NOTICE = "[Clone] You are an independent clone of this Agent, started for the one task below. You do not have the conversation so far or the work of other clones, and you cannot delegate further. Read what the task and the project's rules need, by section where a file is long, rather than everything related: all you read stays in your context and is paid for again at every later step. Do the task, then reply with the result: it goes back to the Agent that started you.";
 /** Told to a review: the workspace is mounted read-only, so it reports instead of editing. */
 const READ_ONLY_REVIEW_NOTICE = "[Read-only review] Your workspace is mounted read-only for this turn: you cannot change, create or delete its files, and other Agents may be reviewing it at the same time. Reply with your findings; a longer report can go in $RAINVER_OUTPUT_DIR.";
 
@@ -2876,14 +2642,20 @@ async function assertReplayedDelegationAccess(
 }
 
 function assertDelegationContinuity(
-  input: Pick<SpawnChildRunInput, "review" | "continuation">,
+  input: Pick<SpawnChildRunInput, "review" | "continuation" | "requesting_agent_id" | "target_agent_id" | "model" | "effort">,
   access: "read" | "write",
   roomId: string | null,
-  parent: Pick<RunRecord, "contract_snapshot_json">,
+  parent: Pick<RunRecord, "contract_snapshot_json" | "workspace_location_id" | "delegation_id">,
 ): void {
   const isolatedRoom = Boolean(roomId) && isolatedWorkspaceContract(parent.contract_snapshot_json);
   if (input.review && (access !== "read" || !isolatedRoom)) {
     throw new AgentGroupRefusal(422, "Code review requires a read-only delegation in an isolated Location-backed Room");
+  }
+  if (input.target_agent_id === input.requesting_agent_id && !(roomId && mayStartOwnClone(parent))) {
+    throw new AgentGroupRefusal(422, "An Agent can start a clone of itself only in a Room conversation that works in a project folder. Nothing was started. Do this work yourself, or delegate it to another Agent.");
+  }
+  if ((input.model !== undefined || input.effort !== undefined) && !roomId) {
+    throw new AgentGroupRefusal(422, "A model or effort can be named only when delegating in a Room conversation");
   }
   if (input.continuation && (access !== "write" || !isolatedRoom)) {
     throw new AgentGroupRefusal(422, "Write continuation requires a write delegation in an isolated Location-backed Room");
@@ -2974,61 +2746,6 @@ function roomRunContract(
       room_id: group.room_id,
       session_id: group.session_id,
     },
-  };
-}
-
-function unavailableGitSnapshot(): RunGitSnapshot {
-  return {
-    source: "unavailable",
-    workspace_location_id: null,
-    branch: null,
-    commit_sha: null,
-    dirty: null,
-    execution_ready: false,
-    observed_at: new Date().toISOString(),
-  };
-}
-
-async function readRunGitSnapshot(
-  db: Queryable,
-  spaceId: string,
-  workspaceLocationId: string | null,
-  managed: boolean,
-): Promise<RunGitSnapshot> {
-  if (managed) {
-    return {
-      source: "managed_workspace",
-      workspace_location_id: null,
-      branch: null,
-      commit_sha: null,
-      dirty: null,
-      execution_ready: true,
-      observed_at: new Date().toISOString(),
-    };
-  }
-  if (!workspaceLocationId) return unavailableGitSnapshot();
-  const result = await db.query<{
-    branch: string | null;
-    git_head: string | null;
-    dirty: boolean | null;
-    execution_ready: boolean;
-  }>(
-    `SELECT branch, git_head, dirty, execution_ready
-       FROM workspace_locations
-      WHERE space_id = $1 AND id = $2
-      LIMIT 1`,
-    [spaceId, workspaceLocationId],
-  );
-  const location = result.rows[0];
-  if (!location) return unavailableGitSnapshot();
-  return {
-    source: "workspace_location",
-    workspace_location_id: workspaceLocationId,
-    branch: location.branch,
-    commit_sha: location.git_head,
-    dirty: location.dirty,
-    execution_ready: location.execution_ready,
-    observed_at: new Date().toISOString(),
   };
 }
 
@@ -3201,12 +2918,6 @@ function hasAnyNonEmptyValue(value: unknown, keys: readonly string[]): boolean {
 
 function hasBooleanTrue(value: unknown, keys: readonly string[]): boolean {
   return keys.some((key) => valuesForKey(value, key).some((candidate) => candidate === true));
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }
 
 function hasBooleanFalse(value: unknown, keys: readonly string[]): boolean {

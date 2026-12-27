@@ -50,6 +50,7 @@ export interface ValidationRecipePlan {
   required_checks: unknown;
   artifact_expectations: unknown;
   timeout_seconds: number | null;
+  merge_commands?: string[];
   profile_test_commands: unknown;
   profile_build_commands: unknown;
   forbidden_paths: unknown;

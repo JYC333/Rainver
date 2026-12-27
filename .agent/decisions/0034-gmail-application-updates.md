@@ -300,13 +300,12 @@ signed-in owner, from which they also manage their own monitors. Saying
 When Google refuses the mailbox or the consent ends, a shared rule ends, and
 for 30 days (until a live shared rule of the same owner replaces it) Project readers
 see that it ended, whose it was and what comes next: reconnect if stopped, or —
-once the mailbox is connected again — confirm a new card (or, under
-[ADR 0039](0039-project-collaboration-scheduled-work.md) §2–3, recover an unreplaced
-authorization-lost shared rule via `schedule.update` within a live current-generation
-Project offer, or send a private owner request when outside it). They get no time,
-address or count. Reconnecting itself never restarts anything, and nothing ended or
-revoked is restored without either that live current-generation Project offer or the
-owner's fresh confirmation/approval. The owner sees the connection's own
+once the mailbox is connected again — its owner confirms a new card (the
+[ADR 0039](0039-project-collaboration-scheduled-work.md) §2–3 recovery by Project
+writers was withdrawn by [ADR 0040](0040-project-work-authority.md) §1: an ended rule
+stays its owner's). They get no time, address or count. Reconnecting itself never
+restarts anything, and nothing ended or revoked is restored without the owner's fresh
+confirmation. The owner sees the connection's own
 fault history (when, which class, what it stopped, how it ended), kept after
 recovery, a restart or a reconnect.
 

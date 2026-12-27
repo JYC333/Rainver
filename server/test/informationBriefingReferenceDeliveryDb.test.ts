@@ -21,6 +21,8 @@ import { ExecutionControlSnapshotRepository } from "../src/modules/policy/execut
 import { WorkContextService } from "../src/modules/runtimeContext/workContextService.js";
 import { createProductionRuntimeContextPlanningService } from "../src/modules/runtimeContext/productionAcquisition.js";
 import { createProductionRuntimeContextInvocationGateway } from "../src/modules/runtimeContext/gateway.js";
+import { composeServerRuntime } from "../src/composition/runtime.js";
+import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { buildRunOrchestration } from "../src/modules/runs/orchestrationFactory.js";
 import { PgHostThreadRepository } from "../src/modules/hosts/threadRepository.js";
 import { hasPendingRoomPrompt } from "../src/modules/hosts/threadDispatchInputs.js";
@@ -44,6 +46,7 @@ const LOCAL_ONLY = `'{"allow_external_model_egress":false,"allow_local_provider_
 const ALLOW_ALL = `'{"allow_external_model_egress":true,"allow_local_provider_egress":true}'::jsonb`;
 let home: string;
 let rooms: RoomService;
+let config: ReturnType<typeof loadConfig>;
 
 beforeAll(async () => { home = await mkdtemp(join(tmpdir(), "rainver-briefing-delivery-")); });
 afterAll(async () => { if (home) await rm(home, { recursive: true, force: true }); });
@@ -51,7 +54,9 @@ beforeEach(async () => {
   if (!db.available) return;
   await resetTables(db.pool, ["invocation_snapshots", "invocation_deliveries", "activity_records", "project_work_events", "settings", "messages", "sessions", "room_agent_members", "model_provider_space_grants", "model_providers"], { cascade: true });
   await w.seed();
-  rooms = new RoomService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home }), db.pool);
+  config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home });
+  composeServerRuntime(config);
+  rooms = new RoomService(config, db.pool);
   await db.pool.query(`UPDATE space_memberships SET role='admin' WHERE space_id=$1 AND user_id=$2`, [SPACE, OWNER]);
   await new RuntimeContextPolicyRepository(db.pool).write(owner, "space", SPACE, { base_version_id: null, policy: { constraints: {}, preferences: {} }, reason: "Isolated synthetic default policy" });
 });
@@ -131,13 +136,12 @@ async function sendAndPrepare(room: string, conversation: string, content: strin
   let routed = (await w.runs().getRun(SPACE, runId))!;
   // The worker assembles a resumed Room's increment under the execution claim.
   if (hasPendingRoomPrompt(routed)) {
-    const claim = await w.runs().claimRunExecution({
+    const claim = await new PgRunRepository(db.pool, config).claimRunExecution({
       space_id: SPACE, run_id: runId, started_at: new Date().toISOString(), pendingRoomPrompt: true,
     });
     expect(claim.outcome).toBe("started");
     routed = (await w.runs().getRun(SPACE, runId))!;
   }
-  const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home });
   const orchestration = buildRunOrchestration(config).orchestration as unknown as { executionControlSnapshotWriter: (run: unknown, inputs: unknown) => Promise<{ id: string; work_context_setup_ref: { id: string } }> };
   const bindings = await new ExecutionControlSnapshotRepository(db.pool).resolveEffectiveBindingsForRun(routed);
   await new WorkContextService(db.pool).ensureForInvocation(owner, bindings.workContextScopeId, { agentId: AGENT, runtimeProfileId: route.profile });

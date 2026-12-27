@@ -14,7 +14,7 @@ import {
   type SpaceUserIdentity,
   type Queryable,
 } from "../routeUtils/common.js";
-import { proposalToOut } from "../proposals/repository.js";
+import { proposalToOut } from "../proposals/rowProjection.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import { assertProjectReadable } from "../projects/access.js";
 import type { ProposalOut } from "@rainver/protocol";
@@ -24,7 +24,7 @@ import {
   projectReadersMissingActivity,
   TRUST_BY_SOURCE_TYPE,
 } from "./activityMemoryProposal.js";
-import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
+import { contentFullReadSql, contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
 import { recordDetailRead } from "../contentAccess/audit.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import {
@@ -37,7 +37,6 @@ import { evidenceProvenanceReadableClause, sourceItemReadableClause } from "../s
 import { enforceSourceDerivedImportTarget } from "../sources/sourceConsent.js";
 import { publicActivityPayload } from "../sourceAnnotation/recoveryOrigins.js";
 
-const ACTIVITY_SUMMARY_EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
 const ACTIVITY_SUMMARY_SOURCE_ACCESS = contentResourceDefinition("source_item")!;
 const ACTIVITY_SUMMARY_ACTIVITY_ACCESS = contentResourceDefinition("activity")!;
 
@@ -377,8 +376,7 @@ export class PgActivityRepository {
              FROM activity_records
             WHERE space_id = $1
               AND id::text = ANY($2::text[])
-              AND ${contentReadSql("activity", "activity_records", "$3")}
-              AND ${contentAccessLevelSql({ definition: ACTIVITY_SUMMARY_ACTIVITY_ACCESS, alias: "activity_records", userExpr: "$3" })} = 'full'`,
+              AND ${contentFullReadSql("activity", "activity_records", "$3")}`,
           [identity.spaceId, input.activityIds, identity.userId],
         )
       : { rows: [] };
@@ -394,8 +392,7 @@ export class PgActivityRepository {
               AND evidence_source.space_id=ee.space_id
               AND evidence_source.deleted_at IS NULL
             WHERE ee.space_id = $1 AND ee.id::text = ANY($2::text[]) AND ee.deleted_at IS NULL
-              AND ${contentReadSql("extracted_evidence", "ee", "$3")}
-              AND ${contentAccessLevelSql({ definition: ACTIVITY_SUMMARY_EVIDENCE_ACCESS, alias: "ee", userExpr: "$3" })} = 'full'
+              AND ${contentFullReadSql("extracted_evidence", "ee", "$3")}
               AND ${evidenceProvenanceReadableClause("ee", "$3", true)}`,
           [identity.spaceId, input.evidenceIds, identity.userId],
         )

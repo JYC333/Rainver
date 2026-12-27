@@ -5,6 +5,8 @@ import {
   extractStructuredReaderContent,
   excerpt,
   fetchedTextSyntax,
+  bookmarkMetadataParser,
+  pageBookmarkMetadata,
   parseStructuredReaderContent,
   readerContentFromFetchedText,
   type ReaderPmNode,
@@ -403,4 +405,14 @@ it("does not split a surrogate pair when truncating an excerpt", () => {
   const prefix = "a".repeat(2047);
   expect(excerpt(`<p>${prefix}😀</p>`)).toBe(prefix);
   expect(excerpt(prefix.slice(1) + "😀b")).toBe(prefix.slice(1) + "😀");
+});
+
+it("stops bookmark metadata at the head and decodes entity text exactly once", () => {
+  const parser = bookmarkMetadataParser();
+  expect(parser.write('<head><meta property="og:title" content="A &amp;amp; B"><ti')).toBe(false);
+  expect(parser.write('tle>Fallback</title></head><meta name="description" content="Body"></body>')).toBe(true);
+  expect(parser.result()).toEqual({ title: "A &amp; B", description: null });
+  const prefix = "a".repeat(511);
+  expect(pageBookmarkMetadata(`<head><title>${prefix}🤔</title></head>`).title).toBe(prefix);
+  expect(pageBookmarkMetadata('<head>' + '<meta a="'.repeat(30_000))).toEqual({ title: null, description: null });
 });

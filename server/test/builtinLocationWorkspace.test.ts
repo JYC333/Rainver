@@ -1,5 +1,6 @@
+import { executionTaskId } from "../src/modules/runs/taskWorktreeContract.js";
 import { describe, expect, it } from "vitest";
-import { executionTaskId, launchWorkspaceForTest, withTaskWorktree } from "../src/modules/runs/remoteHostCliAdapter.js";
+import { launchWorkspaceForTest, withTaskWorktree } from "../src/modules/runs/remoteHostCliAdapter.js";
 import { verificationTargetForTest } from "../src/modules/runs/orchestrationService.js";
 
 /**

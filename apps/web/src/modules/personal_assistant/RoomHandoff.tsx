@@ -9,6 +9,7 @@ import { Select } from '../../components/ui/select'
 import { useSpace } from '../../contexts/SpaceContext'
 import { SpaceLink } from '../../core/spaceNav'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { displayRoomTitle } from '../agent_groups/roomTitle'
 import { ROOM_RECIPIENT_PARAM } from '../agent_groups/roomRecipient'
 
@@ -46,7 +47,10 @@ const nextOffset = (offset: number, page: { items: unknown[]; total: number }) =
  */
 export function RoomHandoff({ source, onNavigate }: { source?: PersonalAssistantConversation; onNavigate: () => void }) {
   const { t } = useAppTranslation()
-  const { spaces } = useSpace()
+  const spaceLabel = useSpaceLabel()
+  const { spaces: mine } = useSpace()
+  // Rooms of several Spaces are listed together, so each is told apart by label.
+  const spaces = useMemo(() => mine.map(space => ({ ...space, name: spaceLabel(space.id) ?? space.name })), [mine, spaceLabel])
   const [bySpace, setBySpace] = useState<Record<string, SpaceRooms>>({})
   const [roomId, setRoomId] = useState('')
   const [conversationId, setConversationId] = useState('')

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
+import { managedPlanBoundaries, managedPlanBoundaryKey } from "./managedPlanContinuity.js";
 import { normalizeHostCapabilities } from "./capabilities.js";
 import { getRuntimeAdapterSpec } from "../runtimeAdapters/specs.js";
 
@@ -11,6 +12,9 @@ import { getRuntimeAdapterSpec } from "../runtimeAdapters/specs.js";
  */
 export interface ManagedCliCopy {
   host_id: string; host_name: string; runtime_key: string; runtime_name: string; installation: string; generation: string | null;
+  planEpoch: string | null;
+  /** The name of an added account; null for the copy's own login. */
+  accountLabel: string | null;
 }
 
 /**
@@ -66,9 +70,13 @@ function reportedCopies(capabilities: unknown): Array<{ runtime_key: string; ins
 }
 
 function copiesOf(host: HostCopiesRow): ManagedCliCopy[] {
+  const boundaries = managedPlanBoundaries(host.capabilities_json);
+  const live = normalizeHostCapabilities(host.capabilities_json).installations;
   return reportedCopies(host.capabilities_json).map(({ runtime_key, installation }) => ({
     host_id: host.id, host_name: host.name, runtime_key,
     runtime_name: getRuntimeAdapterSpec(runtime_key)?.display_name ?? runtime_key, installation,
+    planEpoch: installation.startsWith("managed:") ? boundaries.get(managedPlanBoundaryKey(runtime_key, installation))?.epoch ?? null : null,
+    accountLabel: live[runtime_key]?.find(copy => copy.id === installation)?.native_account?.label ?? null,
     generation: host.generations?.find(g => g.runtime_key === runtime_key && g.installation === installation)?.generation ?? null,
   }));
 }

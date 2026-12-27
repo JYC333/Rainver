@@ -2,6 +2,7 @@ import { isAcpAuthRequiredError, type RuntimeFailureEvidence } from "@rainver/pr
 import { redactEvidenceText } from "../runs/evidenceRedaction.js";
 import { classifyRuntimeFailure } from "../runs/retryPolicy.js";
 import { runtimeQuotaResetAt, validQuotaResetAt } from "./quotaReset.js";
+import { objectValue } from "../routeUtils/values.js";
 
 /** Safe, bounded failure evidence; never persist the vendor's raw error.data. */
 export type AcpRuntimeFailure = RuntimeFailureEvidence;
@@ -15,7 +16,17 @@ export function retainedModelHandoffRequired(code: unknown, message: unknown): b
 }
 
 const HUMAN_FIELDS = ["message", "details", "detail", "error", "additionalDetails", "additional_details"];
-const ANTIGRAVITY_QUOTA_REPLY = /^⚠\uFE0F? Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in (\d{1,3})h([0-5]?\d)m([0-5]?\d)s\.$/u;
+// One notice per allowance: the account's own, and the separate one third-party models spend.
+const ANTIGRAVITY_QUOTA_REPLY = new RegExp("^\u26A0\uFE0F? (?:"
+  + "Individual quota reached\\. Please upgrade your subscription to increase your limits\\."
+  + "|Third-party quota reached\\. Please switch to Gemini models[^.]*\\."
+  + "|(?:5-hour|weekly) (?:third-party |Gemini )?usage limit reached\\. (?:Switch to [^.]+ models or w|W)ait for your limit to reset\\."
+  + ") Resets in (?=\\d)(?:(\\d{1,3})h)?(?:([0-5]?\\d)m)?(?:([0-5]?\\d)s)?\\.$", "u");
+/** All it says over ACP when Google holds the account back until its owner verifies it; the link is only in its own log. */
+const ANTIGRAVITY_VERIFICATION_REPLY = /^\u26A0\uFE0F? Verification Required\.?$/u;
+/** Google's own reason for it, as `vendor_code`. */
+export const ANTIGRAVITY_VERIFICATION_REASON = "VALIDATION_REQUIRED";
+export const RUNTIME_ACCOUNT_VERIFICATION_REQUIRED = "runtime_account_verification_required";
 const CODEX_CATEGORIES: Record<string, AcpRuntimeFailure["category"]> = {
   usageLimitExceeded: "quota", usage_limit_reached: "quota",
   unauthorized: "auth", rateLimitExceeded: "rate_limit",
@@ -40,7 +51,7 @@ const CLAUDE_CATEGORIES: Record<string, AcpRuntimeFailure["category"]> = {
 };
 
 export function normalizeAcpFailure(runtimeKey: string, value: unknown, now = new Date()): AcpRuntimeFailure {
-  const error = record(value);
+  const error = objectValue(value);
   const messages: string[] = [];
   const codes: string[] = [];
   const statuses: number[] = [];
@@ -65,12 +76,12 @@ export function normalizeAcpFailure(runtimeKey: string, value: unknown, now = ne
       if (!messages.includes(safe)) messages.push(safe);
       return;
     }
-    const obj = record(value);
+    const obj = objectValue(value);
     for (const key of ["codexErrorInfo", "errorKind", "startupFailureReason", "code", "type"]) {
       const code = obj[key];
       if (typeof code === "string" && /^[A-Za-z_][\w.-]{0,95}$/.test(code)) codes.push(code);
       else if (key === "codexErrorInfo" && code && typeof code === "object") {
-        for (const [name, detail] of Object.entries(record(code)).slice(0, 8)) {
+        for (const [name, detail] of Object.entries(objectValue(code)).slice(0, 8)) {
           if (Object.hasOwn(CODEX_CATEGORIES, name)) codes.push(name);
           visit(detail, depth + 1);
         }
@@ -116,13 +127,20 @@ export function normalizeAcpFailure(runtimeKey: string, value: unknown, now = ne
 }
 
 /** A complete, otherwise successful ACP reply can itself be a vendor refusal. */
-export function quotaFailureFromCompletedAcpReply(runtimeKey: string, text: string, now: Date): AcpRuntimeFailure | undefined {
+export function refusalFromCompletedAcpReply(runtimeKey: string, text: string, now: Date): AcpRuntimeFailure | undefined {
   if (runtimeKey !== "acp_antigravity_acp") return;
   const message = text.trim();
+  if (ANTIGRAVITY_VERIFICATION_REPLY.test(message)) {
+    return {
+      rpc_code: null, vendor_code: ANTIGRAVITY_VERIFICATION_REASON, category: "auth", phase: "prompt",
+      message: "Google asks the owner of this Antigravity account to verify it before it answers. The login itself is fine.",
+      occurred_at: now.toISOString(), resets_at: null,
+    };
+  }
   const refusal = ANTIGRAVITY_QUOTA_REPLY.exec(message);
   if (!refusal) return;
   const [, hours, minutes, seconds] = refusal;
-  const delaySeconds = Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds);
+  const delaySeconds = Number(hours ?? 0) * 3600 + Number(minutes ?? 0) * 60 + Number(seconds ?? 0);
   return {
     rpc_code: null,
     vendor_code: null,
@@ -144,13 +162,9 @@ export function acpFailureRunCode(failure: AcpRuntimeFailure | undefined, provid
   if (!failure) return null;
   switch (failure.category) {
     case "quota": return providerBound ? null : "subscription_quota_exhausted";
-    case "auth": return "runtime_auth_required";
+    case "auth": return failure.vendor_code === ANTIGRAVITY_VERIFICATION_REASON ? RUNTIME_ACCOUNT_VERIFICATION_REQUIRED : "runtime_auth_required";
     case "rate_limit": return "provider_rate_limit";
     case "transient": return "adapter_runtime_error";
     default: return null;
   }
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

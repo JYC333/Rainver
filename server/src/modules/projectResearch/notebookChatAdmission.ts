@@ -1,20 +1,20 @@
+import { publicToAgentsNoteSql } from "../access/noteAgentPrivacy.js";
 import {lockSourceLineageEntries,sourceLineageReadableTargets} from '../retrieval/sourcePolicy.js';
-import {lineageConnectionIds} from '../retrieval/objectSourceConnections.js';
+import { lineageConnectionIds } from "../retrieval/objectLineageRead.js";
 import type {ServerConfig} from '../../config.js';
 import {assertFrozenSourcesReadable,assertResearchProviderSourceEgress,frozenResearchSourcePins} from './providerSourceAccess.js';
 import type {Queryable,SpaceUserIdentity} from '../routeUtils/common.js';
 import {HttpError} from '../routeUtils/common.js';
-import {contentReadSql,contentAccessLevelSql} from '../access/contentAccessSql.js';
-import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
+import {contentFullReadSql} from '../access/contentAccessSql.js';
 import {sourceItemFullContentReadClause} from '../sources/sourceItemAccess.js';
 import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation} from '../projects/access.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {OperationError} from '../systemActions/operations/errors.js';
 import {PgSessionRepository} from '../sessions/repository.js';
 import {lockSourceReadClosure} from './researchArtifactClosure.js';
-const strings=(value:unknown)=>Array.isArray(value)?value.filter((v):v is string=>typeof v==='string'):[];
+import { stringArray } from '../routeUtils/values.js';
 export async function discoverNotebookChat(db:Queryable,identity:SpaceUserIdentity,projectId:string,sourceIds:string[],pinnedNotes?:string[]){
- const candidates=(await db.query<{id:string;primary_project_id:string|null;folder_id:string|null;folder_project_id:string|null}>(`SELECT so.id,so.primary_project_id,so.project_folder_id AS folder_id,(SELECT f.project_id FROM project_folders f WHERE f.id=so.project_folder_id AND f.space_id=so.space_id) AS folder_project_id FROM notes n JOIN space_objects so ON so.id=n.object_id AND so.space_id=n.space_id WHERE so.space_id=$1 AND so.primary_project_id=$2 AND n.status='active' AND so.deleted_at IS NULL AND ($4::varchar[] IS NULL OR so.id=ANY($4::varchar[])) AND ${contentReadSql('space_object','so','$3')} AND ${contentAccessLevelSql({definition:contentResourceDefinition('space_object')!,alias:'so',userExpr:'$3'})}='full' ORDER BY so.id`,[identity.spaceId,projectId,identity.userId,pinnedNotes??null])).rows;
+ const candidates=(await db.query<{id:string;primary_project_id:string|null;folder_id:string|null;folder_project_id:string|null}>(`SELECT so.id,so.primary_project_id,so.project_folder_id AS folder_id,(SELECT f.project_id FROM project_folders f WHERE f.id=so.project_folder_id AND f.space_id=so.space_id) AS folder_project_id FROM notes n JOIN space_objects so ON so.id=n.object_id AND so.space_id=n.space_id WHERE so.space_id=$1 AND so.primary_project_id=$2 AND n.status='active' AND ${publicToAgentsNoteSql('n.space_id','n.object_id')} AND so.deleted_at IS NULL AND ($4::varchar[] IS NULL OR so.id=ANY($4::varchar[])) AND ${contentFullReadSql('space_object','so','$3')} ORDER BY so.id`,[identity.spaceId,projectId,identity.userId,pinnedNotes??null])).rows;
  // A Note's Source lineage answers for its body as in Knowledge's Note detail (getNoteRow):
  // a Note derived from a Source this person no longer reads is not context, here or at a
  // queued Run's attempt and publication rechecks (a pinned Note then fails as unreadable).
@@ -59,7 +59,7 @@ export class NotebookSessionProjectError extends HttpError {}
  * item rebound or detached after queueing never drops its original Source's read or consent.
  */
 export async function authorizeNotebookChatAttempt(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,projectId:string,contract:Record<string,unknown>){
- const sourceIds=strings(contract.source_item_ids),notes=Array.isArray(contract.note_refs)?contract.note_refs.flatMap(r=>r&&typeof r==='object'&&typeof r.id==='string'?[r.id]:[]):[];
+ const sourceIds=stringArray(contract.source_item_ids),notes=Array.isArray(contract.note_refs)?contract.note_refs.flatMap(r=>r&&typeof r==='object'&&typeof r.id==='string'?[r.id]:[]):[];
  const frozen=frozenResearchSourcePins(contract,sourceIds,{noteConnections:true});
  if(!frozen)throw new HttpError(409,'Notebook context Sources were not frozen; ask again');
  const before=await discoverNotebookChat(db,identity,projectId,sourceIds,notes);

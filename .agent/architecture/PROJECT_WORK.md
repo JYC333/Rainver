@@ -311,6 +311,19 @@ count. An optimistic move adjusts column totals and the viewer's Needs me
 count by the moved card's change in membership. The last read supplies its
 responsible actor until a successful refresh reconciles the server's decision.
 
+The overview does not read the Board. Two views of the same endpoint give it
+glances of Tasks (`ProjectTaskGlance`): `view=pulse`, the six Tasks that move
+most, and `view=ahead` (`getProjectTasksAhead`), every open Task due in the days
+it shows and the reader's own in progress without a date there, no more of the
+latter than the page can list. The days are the reader's: a due that is a date is
+compared with `first_day` and `last_day`, a due with a time with `starts_at` and
+`ends_at`, the moments those days begin and end where the reader is, over at most
+31 days. The hundred due soonest are listed, in one day the reader's own first;
+`more_ahead` says that more are due, and the page then points to the Board. An
+attention item about a Task carries that Task's `due_date_only` and
+`active_run_count` itself. All of them count Runs and name who is responsible
+with the Board's own SQL; `projectTasksAheadDb.test.ts` compares them with it.
+
 Person-facing writes:
 
 - `PATCH /tasks/:taskId` records `task.flow_changed`, and `task.accepted` when
@@ -351,7 +364,9 @@ only the page count for that entry, Project, Space, user and session.
 On the ordinary Updates page, a failed first-page read shows “Could not load
 this Project's updates.” with **Try again** in place of the list. That button
 requests only the first page, using the server default page size and no cursor.
-“Nothing reported yet” is shown when the read succeeds with no items. If an
+“Nothing reported yet” is shown when the read succeeds with no items and no
+older page; with an older page, it says that none of the most recent updates can
+be shown to this reader. If an
 append request fails, the page shows an error toast and keeps the displayed
 entries. **Load more** becomes available again and retries the same cursor.
 
@@ -398,6 +413,22 @@ half of the page just read and making everything below the cut unreachable. A
 cursor the endpoint did not issue is refused with 422 rather than silently
 restarting, which would loop "load more" over page one forever.
 
+The read finds events first and asks who may read them second, in one
+`REPEATABLE READ` snapshot (`withReadSnapshot`): a permission taken away in
+between never shows the event it covered. The rules are the shared generators',
+asked of the events in hand, one statement per kind of thing that occurs among
+them: the Runs they come from, each subject type, each kind of reference
+(`readableReferences`, the list form of `referenceReadableSql`; also what
+`assertProblemReferences` asks). In one statement
+every rule for every kind was planned on each read, about 75–90 ms against less
+than 1 ms of reading. Only a research call's output is asked the research-output
+gate, which is most of an Artifact's rules. `projectUpdatesPagesDb.test.ts` holds
+the pages to that one statement, kept under `test/support`.
+
+A page is filled past events its reader may not see, in steps of growing size,
+and stops after 2,000 of them. It then ends where it got to: `items` may be short
+or empty while `next_cursor` goes on, so only a null cursor means the end.
+
 The response carries `viewer_can_write`, because reading the account and adding
 to it are different permissions: `GET` needs Project read, `POST
 /projects/:projectId/updates` takes the Project lock and requires a writer. The
@@ -442,6 +473,10 @@ is on a dispatched Run's only, for the reason its own paragraph below gives:
 | `task.complete` | `status = done` (refused while a declared output is missing) | `task.flow_changed` + `task.reported` |
 | `task.request_review` | `status = waiting_for_review` | `task.flow_changed` + `task.reported` |
 | `artifact.submit` | a `run_artifact_declarations` row | `task.reported` |
+
+Task creation and Inquiry linking share the entity binding and content guard
+in `projectWork/taskLinks.ts`. Board status changes call the canonical Task
+update through `projectWork/taskActions.ts`.
 
 `artifact.submit` (`projectWork/artifactDeclarations.ts`) is what lets a Task
 with declared required outputs close at all when an Agent did the work.
@@ -804,38 +839,106 @@ the card exists and why it did not move.
 
 ## Live Project read invalidation
 
-`projects/liveUpdates.ts` serves an authenticated, Project-reader SSE at
-`GET /api/v1/projects/:projectId/updates/stream`. Frames are only ready/changed/
-denied: they carry no work content, object identifiers, counts or revisions.
-Every subscriber uses its normal readers after an invalidation. Identity and
-Project authority are checked on notification and the 30-second connection
-heartbeat; denial closes the stream. Notifications are coalesced and slow clients
+`projects/liveUpdates.ts` serves one authenticated SSE for all the Projects a
+browser shows:
+`GET /api/v1/me/project-updates/stream?watch=<space id>:<project id>`, with
+`watch` repeated for up to 32 of them. Each frame (`ProjectUpdateFrameSchema`)
+names its Project:
+
+- `ready`: its changes are heard from now on.
+- `changed`: `project` says that the Project's own facts, or who may read one of
+  its conversations, moved. `conversations` lists the Room conversations whose
+  messages, queue, discussions or title moved.
+- `denied`: the person does not read it, or no longer does.
+
+Frames carry no work content, counts or revisions, and a conversation's id only
+to somebody who reads that conversation. Losing one is announced as a change of
+its Project, without the id. Every subscriber uses its normal readers after an
+invalidation.
+
+Before anything is said the server checks the session, the Space membership,
+each Project's read gate and the audience of every conversation it names; the
+first three also on the 30-second heartbeat. A Project the person lost is denied
+once and no longer watched while the others go on. A lost session denies them
+all and ends the stream. Changes are gathered for half a second, and slow clients
 reconnect rather than accumulating output. The stream shares one PostgreSQL
 LISTEN client per database pool, releases it when its last viewer leaves, and
 ends on listener failure. Initial ready/reconnect triggers a fresh read, so no
 historical event replay is needed.
+
+This address replaces a stream per Project. A tab of a release before it gets a
+404 there, rereads once and stops listening: until it is reloaded, its Project
+surfaces refresh when it returns to the foreground.
 
 Migration `0018_workspace_operation_core` emits transaction-scoped PostgreSQL
 notifications for Tasks, workspace generations/batches/integrations, Run status,
 Project work events, Project metadata/membership and the built-in attention sources (proposals,
 Inquiry candidates, decisions, operational activity, Project memory and Folders).
 Rollbacks emit nothing.
+Migration `0041_conversation_live_updates` adds what a Room conversation shows on
+the same channel: messages, queued messages, discussions, a queued Run's wait for
+quota or its turn, conversation title and state, Room state, rosters, audiences
+and Space memberships. A payload holds ids only.
 Run output/token/heartbeat-only writes are excluded. A Project reassignment
 invalidates both old and new Project scopes. No background query polls data.
 Apply the appended migration through the normal migration runner; no startup
 DDL or independent writer path is introduced.
 
-`useProjectLiveRefresh` shares one browser SSE connection per session epoch,
-Space and Project between navigation attention, Pulse, Board, workspaces and
-open Applications views. The plugin host exposes the invalidation as a revision
+One visible tab holds the stream for all visible tabs of its account
+(`lib/projectUpdates.ts` over [`TabFeed`](../modules/product-shell.md#connections-shared-by-the-tabs-of-a-browser)).
+It watches what those tabs show and tells them which Projects and conversations
+moved; each tab reads for itself. When it stops watching a Project, every tab is
+told, so none goes on trusting a stream that no longer covers what it shows. A tab
+that still shows it asks again at once and reads once when it is heard again.
+
+**A stream that stopped working.** That the holding tab answers the others says
+nothing about its connection, so the stream proves itself. It is closed and replaced
+when it has not answered for all its Projects 30 s after the request, or when nothing
+came for 75 s; the server's heartbeat is a comment every 30 s. The pause before the next
+attempt doubles from 1 s to 60 s, with jitter, and only a stream that lasted 10 s
+starts it over.
+
+The pause holds whatever the tabs do. A Project opened or left meanwhile, in any of
+them, neither shortens it nor replaces an attempt under way, and leaving the last
+Project does not end it. A stream that still works goes on beside it. When it is over,
+one request asks for what the tabs show by then, or none if that stream covers it.
+A stream that is answered ends the pause, as does the browser coming back online; the
+next failure still waits twice as long. A tab that comes to show a Project in a pause is
+told that it is not heard, so its first read waits for no handshake. A tab that is hidden or gives the stream to
+another one asks for nothing more, and whichever holds it next begins afresh.
+
+**What is not heard.** While a visible tab shows a Project it does not hear of,
+because the stream is down or already watches 32 others, the readers mounted for it
+read again about once a minute (45 to 75 s) through their normal authorized reads.
+One clock per tab covers all such Projects; those the stream does watch are left
+alone. Hearing the Project again ends this with one read. A hidden tab reads nothing
+this way, nor does a surface that was refused or shows a refusal (`enabled: 'heard'`).
+A stream that dies without closing is noticed within about 76 s. If no new one
+is answered either, a view can be two and a half minutes old once, then about one.
+
+**Watching more Projects.** A stream that also watches a newly shown Project opens
+beside the current one and takes over Project by Project. When it says `ready` for
+one that was heard already, every tab showing that Project reads once more: a change
+committed before then is in this read, even if the former stream was still checking
+who may hear of it. What the former says of the Project afterwards is older and
+is dropped, and it closes when the new one has answered for all its Projects, never
+after a fixed time. A Project heard for the first time is read once, as after any
+handshake.
+
+`useProjectLiveRefresh` hands a Project's
+invalidations to navigation attention, Pulse, Board, workspaces and
+open Applications views, and `useConversationLiveRefresh` to an open Room
+conversation. The plugin host exposes the invalidation as a revision
 so bundled views reread through the scoped operation port without remounting.
 Applications durable commands emit the same invalidation in their operation
 transaction, including when the Agent turn itself has no Project field.
 Bursts collapse into one read per subscriber; overlapping invalidations queue
-one catch-up read. Hidden tabs disconnect, return/focus revalidate, failures
+one catch-up read. Hidden tabs take no part, return/focus revalidate, failures
 reconnect with capped jittered backoff and authorization refusals stop retry.
 There is no per-keystroke request and these surfaces no longer poll every five
 seconds. Existing review-decision notifications still refresh attention locally.
+`projectStreamRecovery.test.tsx` checks the final Board and Pulse through each of
+these cases, and `shared-streams.browser.mjs` in real tabs.
 
 Reuse / Dependency Check:
 - Existing capability: SSE headers/reader, Project read gate and session cleanup.
@@ -844,6 +947,8 @@ Reuse / Dependency Check:
 - Chosen approach: extend these mechanisms with content-free Project notifications.
 - Why: catches Agent, UI and background writes after commit across server processes
   without repeated full-data reads or a new authority/storage subsystem.
+- Stream health: `lib/deadline.ts`, the check Agent Attention already made, over the
+  heartbeat the server already sends. No dependency.
 
 ## Task text edits
 

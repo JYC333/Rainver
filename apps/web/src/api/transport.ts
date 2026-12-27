@@ -65,6 +65,8 @@ export function noteAccountSwitched(status: number, switchedHeader: string | nul
  */
 let accountStreams = new AbortController()
 export function endAccountStreams(): void { accountStreams.abort() }
+/** For a transfer that is no `fetch`: it ends with this tab's account too. */
+export const accountStreamsSignal = (): AbortSignal => accountStreams.signal
 /** Exported for tests: a fresh page's streams. */
 export function __resetAccountStreamsForTests(): void { accountStreams = new AbortController() }
 /** `fetch` for a control-plane stream or download, closed with this tab's account (`endAccountStreams`). */
@@ -98,6 +100,8 @@ export interface RequestOptions {
   signal?: AbortSignal
   /** Lets a small write finish while the page is being left (the Reader's last position). */
   keepalive?: boolean
+  /** What this read opts in to; never identity, scope or credentials, which have their own options. */
+  headers?: Readonly<Record<string, string>>
 }
 
 export class ApiRequestError extends Error {
@@ -169,7 +173,7 @@ export async function request<T = unknown>(method: string, path: string, body?: 
   // FormData (file/voice upload) must keep the browser-set multipart boundary, so
   // we do not force a Content-Type for it and pass the body through unserialized.
   const isForm = typeof FormData !== 'undefined' && body instanceof FormData
-  const headers: Record<string, string> = { ...(isForm ? {} : { 'Content-Type': 'application/json' }), ...accountHeaders() }
+  const headers: Record<string, string> = { ...options.headers, ...(isForm ? {} : { 'Content-Type': 'application/json' }), ...accountHeaders() }
   if (options.includeSpaceContext ?? true) headers['X-Rainver-Space-Id'] = options.spaceId ?? _spaceId
   if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey
 

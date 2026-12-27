@@ -290,7 +290,7 @@ exit 1
       await new Promise(resolve => setTimeout(resolve, 100));
       session.close();
       await waitFor(() => frames.some(frame => frame.type === "login_exit"), 5_000);
-      expect(frames.find(frame => frame.type === "login_exit")).toMatchObject({ session_id: "agent-expired", logged_in: false });
+      expect(frames.find(frame => frame.type === "login_exit")).toMatchObject({ session_id: "agent-expired", logged_in: null });
     } finally {
       __setAgentAuthDetachedGraceMsForTests(null);
     }

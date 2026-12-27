@@ -1,24 +1,30 @@
 import {AGENT_OPERATION_SCHEMAS, agentMentionRoute, parseAgentMentions} from '@rainver/protocol'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter, useLocation, useNavigate } from 'react-router-dom'
+import { Link, MemoryRouter, Outlet, Route, RouterProvider, Routes, createMemoryRouter, useLocation, useNavigate } from 'react-router-dom'
+import { useState } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
 import { flushSync } from 'react-dom'
 import { ConversationSurface } from '../../conversation/ConversationSurface'
 import AgentGroupsPage from '../AgentGroupsPage'
+import ProjectAreaLayout from '../../projects/ProjectAreaLayout'
+import { deferred } from '../../projects/__tests__/deferred.test-support'
 import {
   ApiRequestError,
   agentsApi,
   conversationInputApi,
   hostsApi,
+  pluginsApi,
   projectFoldersApi,
   projectsApi,
   proposalsApi,
+  queryOperation,
   roomsApi,
   runsApi,
   sessionsApi,
   spacesApi, runtimeContextApi } from '../../../api/client'
 import type { AgentOut, Project, Room, RoomConversation, RoomDetail, RoomDiscussion, RoomMessage, Run, RunTurn, TurnPart } from '../../../types/api'
+import { fakeProjectStream } from '../../../test/projectStream'
 
 /** A turn in progress, for the stream mock. */
 async function openEnvironmentSettings() {
@@ -66,8 +72,11 @@ vi.mock('../../../api/client', async () => {
     setRetrievalSwitch: vi.fn(),
   },
   agentsApi: { saveConversationSessionConfig: vi.fn(async (_agent, data) => ({ session_config: data.session_config })), list: vi.fn(), conversationBackends: vi.fn(), listRuntimeProfiles: vi.fn() },
-  projectsApi: { list: vi.fn(), getOverview: vi.fn(), readers: vi.fn(), hostExecutionTargets: vi.fn(), rooms: vi.fn(), conversations: vi.fn() },
+  projectsApi: { get: vi.fn(), list: vi.fn(), getOverview: vi.fn(), readers: vi.fn(), hostExecutionTargets: vi.fn(), rooms: vi.fn(), conversations: vi.fn(), streamUpdates: vi.fn() },
   hostsApi: { listRuntimeDefinitions: vi.fn() },
+  // Read by the Project layout around the page.
+  pluginsApi: { effectiveBySpace: vi.fn() },
+  queryOperation: vi.fn(),
   projectFoldersApi: { list: vi.fn(), listExecutionReady: vi.fn() },
   roomsApi: {
     list: vi.fn(),
@@ -123,7 +132,7 @@ vi.mock('../../../api/client', async () => {
 vi.mock('../RoomMessageComposer', async () => {
   const { useEffect, useRef } = await import('react')
   // The real value shape and route helpers; only the editor is stood in for.
-  const actual = await vi.importActual<typeof import('../RoomMessageComposer')>('../RoomMessageComposer')
+  const actual = await vi.importActual<typeof import('../roomMessageDraft')>('../roomMessageDraft')
   type Value = ReturnType<typeof actual.emptyRoomMessageComposerValue>
   // Typed `@Name` text routes as the editor's mention atoms would.
   const textValue = (text: string, agents: Array<{ id: string; name: string }> = []): Value => {
@@ -133,9 +142,6 @@ vi.mock('../RoomMessageComposer', async () => {
     return { text, mentionIds, mentionRoute: agentMentionRoute(tokens), routeChoice: null }
   }
   return {
-    emptyRoomMessageComposerValue: actual.emptyRoomMessageComposerValue,
-    roomMessageRoute: actual.roomMessageRoute,
-    roomMessageRecipientIds: actual.roomMessageRecipientIds,
     // Reflects `value` as well as reporting changes: a seeded draft arrives
     // through that prop, so a write-only stand-in could not see one. Clears on
     // a new `resetToken` and fills from `restore`, as the editor does.
@@ -314,12 +320,18 @@ const polarsMessages = {
   total: 1, limit: 50, offset: 0,
 }
 
+let projectStream: ReturnType<typeof fakeProjectStream>
+/** A committed change of the Project reaches the page, and is read. For a faked clock. */
+const announceChange = () => act(async () => { projectStream.say('changed'); await vi.advanceTimersByTimeAsync(200) })
+
 describe('Rooms page', () => {
   beforeEach(() => {
     // Reset queued one-shot implementations as well as call history. Several
     // catalog race tests intentionally install response sequences, and a
     // leftover sequence must not change the next test's page state.
     vi.resetAllMocks()
+    // Open the transcript on the Project stream handshake, including under fake timers.
+    projectStream = fakeProjectStream(projectsApi.streamUpdates, { ready: true })
     vi.mocked(runsApi.authorizationRequests).mockResolvedValue([])
     sessionStorage.clear()
     mockedSpaceContext.activeSpaceId = 'space-1'
@@ -2385,6 +2397,33 @@ describe('Rooms page', () => {
     expect(roomsApi.sendMessage).not.toHaveBeenCalled()
   })
 
+  it('changes the chair from the line that names it, keeping the draft and sending nothing', async () => {
+    const preflight = await sessionsApi.executionContext('session-1')
+    const summary = { ...preflight.summary, participants_revision: 'v1', participant_agent_ids: ['agent-1', 'agent-2'] }
+    vi.mocked(sessionsApi.executionContext).mockResolvedValue({ ...preflight, summary })
+    vi.mocked(sessionsApi.initializeExecution).mockResolvedValue(summary)
+    render(<MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
+      spaceId="space-1" detail={detailWithReviewer} variant="panel" /></MemoryRouter>)
+    const editor = await screen.findByLabelText('Room message')
+    fireEvent.change(editor, { target: { value: 'Unsent draft' } })
+    const chair = screen.getByRole('button', { name: 'Change the chair of this conversation' })
+    await waitFor(() => expect(chair).toBeEnabled())
+    fireEvent.click(chair)
+    fireEvent.click(await screen.findByRole('option', { name: 'Critical Reviewer' }))
+    await waitFor(() => expect(sessionsApi.initializeExecution).toHaveBeenCalledWith('session-1',
+      expect.objectContaining({ participants_revision: 'v1', chair_agent_id: 'agent-2' }), expect.anything()))
+    expect(vi.mocked(sessionsApi.initializeExecution).mock.calls.at(-1)![1]).not.toHaveProperty('participant_changes')
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+    expect(editor).toHaveValue('Unsent draft')
+  })
+
+  it('names the chair without offering a change to someone who may only read', async () => {
+    render(<MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
+      spaceId="space-1" detail={{ ...detailWithReviewer, viewer_can_write: false }} variant="panel" /></MemoryRouter>)
+    expect(await screen.findByText(/^Chair · /)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Change the chair of this conversation' })).toBeNull()
+  })
+
   it('keeps an accepted Room message when a pre-send poll returns an older page', async () => {
     const message = { id: 'accepted', session_id: 'session-1', role: 'user', content: 'Accepted message' }
     vi.mocked(roomsApi.sendMessage).mockResolvedValueOnce({
@@ -2699,9 +2738,8 @@ describe('Rooms page', () => {
     expect(screen.queryByText('New conversation')).not.toBeInTheDocument()
   })
 
-  it('a poll delivers a newer reply without pulling back a reader scrolled up', async () => {
-    // The subject is the conversation poll, not a Refresh click and not a
-    // five-second real sleep. The clock is faked and advanced past it.
+  it('an announced change delivers a newer reply without pulling back a reader scrolled up', async () => {
+    // The subject is the conversation's own re-read, not a Refresh click.
     let resolveMessages!: (value: Awaited<ReturnType<typeof roomsApi.messages>>) => void
     vi.mocked(roomsApi.messages).mockImplementationOnce(() =>
       new Promise(resolve => { resolveMessages = resolve }))
@@ -2731,7 +2769,7 @@ describe('Rooms page', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(16) })
       expect(screen.getByText('Latest reply')).toBeInTheDocument()
 
-      // The reader scrolls up to read history; the next poll brings a reply.
+      // The reader scrolls up to read history; then a reply arrives.
       conversation.style.overflow = 'auto'
       fireEvent.wheel(conversation, { deltaY: -100 })
       conversation.scrollTop = 100
@@ -2744,7 +2782,7 @@ describe('Rooms page', () => {
         }],
         task_group_ids: [], limit: 200, offset: 0,
       })
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      await announceChange()
       expect(screen.getByText('A newer reply')).toBeInTheDocument()
       expect(conversation.scrollTop).toBe(100)
       expect(roomsApi.messages).toHaveBeenCalledTimes(2)
@@ -2984,7 +3022,7 @@ describe('Rooms page', () => {
     expect(screen.getByTestId('conversation-run-controls-run-new')).toBeInTheDocument()
   })
 
-  it('puts a backfilled delegated reply above the newest request when a poll overtakes Retry', async () => {
+  it('puts a backfilled delegated reply above the newest request when an announced change overtakes Retry', async () => {
     const request: RoomMessage = {
       id: 'message-user', session_id: 'session-1', space_id: 'space-1',
       user_id: 'user-1', sender_agent_id: null, role: 'user', content: 'Retry this merge.',
@@ -3028,7 +3066,7 @@ describe('Rooms page', () => {
     })
     vi.mocked(runsApi.get).mockImplementation(async id => ({
       id, agent_id: 'agent-1', status: id === 'run-new' ? 'running' : id === 'run-child' ? 'succeeded' : 'failed',
-      ...(id === 'run-child' ? { parent_run_id: 'run-yesterday', delegation_id: 'delegation-1' } : {}),
+      ...(id === 'run-child' ? { parent_run_id: 'run-yesterday', delegation_id: 'delegation-1', created_at: '2026-11-26T20:30:00.000Z' } : {}),
     }) as Run)
     vi.mocked(runsApi.turn).mockImplementation(async id => id === 'run-failed'
       ? { ...workingTurn(id, []), state: 'failed' } : doneTurn(id, []))
@@ -3041,9 +3079,13 @@ describe('Rooms page', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
       await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry turn' })))
       expect(latestReads).toBe(2)
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      // A slow read is not overtaken by the periodic check, but by what has changed since.
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+      expect(latestReads).toBe(2)
+      await announceChange()
+      expect(latestReads).toBeGreaterThan(2)
       expect(screen.queryByText(failed.content)).not.toBeInTheDocument()
-      const result = screen.getByText('Delegated result · expand to read')
+      const result = within(screen.getByTestId('delegation-card')).getAllByText('Yesterday’s delegation.')[0]!
       const current = screen.getByText(request.content)
       expect(result.compareDocumentPosition(current) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
       expect(screen.getByTestId('conversation-run-controls-run-new')).toBeInTheDocument()
@@ -3053,7 +3095,7 @@ describe('Rooms page', () => {
         finishRetryRead(refreshed)
       })
       expect(screen.queryByText('Stale version from the earlier page.')).not.toBeInTheDocument()
-      expect(screen.getAllByText('Delegated result · expand to read')).toHaveLength(1)
+      expect(screen.getAllByTestId('delegation-card')).toHaveLength(1)
     } finally {
       vi.useRealTimers()
     }
@@ -3107,14 +3149,15 @@ describe('Rooms page', () => {
   })
 
   it('asks once for a terminal Run\'s turn, and tries again if that ask fails', async () => {
-    vi.mocked(roomsApi.messages).mockResolvedValue({
+    // Each poll receives a newly decoded page, even with unchanged messages.
+    vi.mocked(roomsApi.messages).mockImplementation(async () => ({
       items: [{
         id: 'message-retry',
         session_id: 'session-1',
         space_id: 'space-1',
         user_id: 'user-1',
         sender_agent_id: null,
-        role: 'user',
+        role: 'user' as const,
         content: 'Do the thing.',
         metadata_json: { run_ids: ['run-retry'] },
         created_at: '2026-07-26T00:00:02.000Z',
@@ -3122,7 +3165,7 @@ describe('Rooms page', () => {
       task_group_ids: ['group-1'],
       limit: 200,
       offset: 0,
-    })
+    }))
     vi.mocked(runsApi.get).mockResolvedValue({ id: 'run-retry', status: 'failed' } as unknown as Run)
     // One blip, then it works. Holding the "already asked" mark through a
     // failure would make that blip permanent — and this Run's turn is the
@@ -3139,14 +3182,16 @@ describe('Rooms page', () => {
 
     renderRooms('/rooms?room=room-1&conversation=session-1')
 
-    expect(await screen.findByText(/This request did not finish/)).toBeInTheDocument()
+    // Its message says it never arrived; the turn read after the blip says so in its place too.
+    await waitFor(() => expect(within(screen.getByTestId('turn-run-retry')).getByText(/This request did not finish/)).toBeInTheDocument())
+    expect(screen.getByTestId('delivery-message-retry')).toHaveTextContent('Not delivered')
     // Twice: the blip, then the retry. The in-flight mark this asserts is
     // released on failure — held, it would make one blip permanent, and this
     // Run's turn is the only account of why it failed.
     expect(runsApi.turn).toHaveBeenCalledTimes(2)
   })
 
-  it('asks for a terminal turn once, not once per poll', async () => {
+  it('asks for a terminal turn once, not once per page read', async () => {
     vi.mocked(roomsApi.messages).mockResolvedValue({
       items: [{
         id: 'message-once',
@@ -3166,15 +3211,16 @@ describe('Rooms page', () => {
     vi.mocked(runsApi.get).mockResolvedValue({ id: 'run-once', status: 'failed' } as unknown as Run)
     // Never resolving: the window this guards is the one before the first
     // answer lands, when `liveTurns` cannot yet absorb a repeat. Only a
-    // driven poll opens it — a `waitFor` does not.
+    // further page read opens it — a `waitFor` does not.
     vi.mocked(runsApi.turn).mockReturnValue(new Promise(() => {}))
 
     vi.useFakeTimers()
     try {
       renderRooms('/rooms?room=room-1&conversation=session-1')
       await act(async () => { await vi.advanceTimersByTimeAsync(16) })
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      await announceChange()
+      await announceChange()
+      expect(roomsApi.messages).toHaveBeenCalledTimes(3)
       expect(runsApi.turn).toHaveBeenCalledTimes(1)
     } finally {
       vi.useRealTimers()
@@ -3318,9 +3364,9 @@ describe('Rooms page', () => {
     }
   })
 
-  it('forgets a paused Run whose turn this viewer may no longer read, without asking every poll', async () => {
+  it('forgets a paused Run whose turn this viewer may no longer read, without asking at every read', async () => {
     // A refusal is not a dropped connection: the Run was made private, the
-    // viewer removed. The approval link and the turn go, and the next poll
+    // viewer removed. The approval link and the turn go, and the next read
     // must not reopen the same refused stream with a notice each time.
     vi.mocked(roomsApi.messages).mockResolvedValue({
       items: [{
@@ -3355,8 +3401,10 @@ describe('Rooms page', () => {
       expect(screen.getByText('approval needed')).toBeInTheDocument()
 
       await act(async () => { refuse() })
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      const reads = vi.mocked(roomsApi.messages).mock.calls.length
+      await announceChange()
+      await announceChange()
+      expect(roomsApi.messages).toHaveBeenCalledTimes(reads + 2)
 
       expect(screen.queryByText('approval needed')).not.toBeInTheDocument()
       expect(screen.queryByRole('button', { name: 'Approve authorization' })).not.toBeInTheDocument()
@@ -3398,7 +3446,7 @@ describe('Rooms page', () => {
       const roomReads = vi.mocked(roomsApi.get).mock.calls.length
 
       refused = true
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      await announceChange()
       await act(async () => { await vi.advanceTimersByTimeAsync(50) })
 
       expect(screen.queryByText('Protected words.')).not.toBeInTheDocument()
@@ -3443,7 +3491,7 @@ describe('Rooms page', () => {
       </MemoryRouter>)
       await act(async () => { await vi.advanceTimersByTimeAsync(50) })
       refused = true
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      await announceChange()
       expect(reread.first).not.toBeNull()
 
       await act(async () => { go('/spaces/space-1/projects/project-1/rooms?room=room-2') })
@@ -3490,7 +3538,7 @@ describe('Rooms page', () => {
       </MemoryRouter>)
       await act(async () => { await vi.advanceTimersByTimeAsync(50) })
       refused = true
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      await announceChange()
       expect(rejectReread).not.toBeNull()
 
       await act(async () => { go('/spaces/space-1/projects/project-1/board') })
@@ -3526,12 +3574,12 @@ describe('Rooms page', () => {
       vi.mocked(roomsApi.messages).mockImplementation((async () => { throw refusal() }) as never)
       vi.mocked(roomsApi.conversations).mockImplementation((async () => { throw refusal() }) as never)
       vi.mocked(roomsApi.get).mockImplementation((async () => { throw refusal() }) as never)
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      await announceChange()
       await act(async () => { await vi.advanceTimersByTimeAsync(50) })
 
       expect(screen.queryByText('Protected words.')).not.toBeInTheDocument()
       expect(screen.getByText(/Room details could not be loaded/)).toBeInTheDocument()
-      // Both polls lost access at once; the person is told once.
+      // Both the conversation and the Room's list lost access at once; the person is told once.
       expect(toastError).toHaveBeenCalledTimes(1)
       // Neither the conversation nor the Room's list is asked for again.
       const messageReads = vi.mocked(roomsApi.messages).mock.calls.length
@@ -3773,8 +3821,8 @@ describe('Rooms page', () => {
   })
 
   it.each([
-    { parent: 'running', quiet: true }, { parent: 'succeeded', quiet: true }, { parent: 'failed', quiet: false },
-  ])('treats a delegated failure by what became of its parent ($parent)', async ({ parent, quiet }) => {
+    { parent: 'running' }, { parent: 'succeeded' }, { parent: 'failed' },
+  ])('keeps a delegated failure on its row, with the reason, whatever became of its parent ($parent)', async ({ parent }) => {
     const row = (id: string, content: string, metadata: Record<string, unknown>) => ({
       id: `m-${id}`, session_id: 'session-1', space_id: 'space-1', user_id: null, sender_agent_id: 'agent-1', role: 'assistant',
       content, metadata_json: metadata, run_id: id, created_at: '2026-07-26T00:00:03.000Z',
@@ -3791,11 +3839,13 @@ describe('Rooms page', () => {
     vi.mocked(runsApi.streamTurn).mockImplementation(() => new Promise(() => {}))
     renderRooms('/rooms?room=room-1&conversation=session-1')
 
-    const useful = await screen.findByText('Two sources checked before it stopped.')
-    // A real reply is never hidden: while the lead has the work it folds like any delegated result.
-    await waitFor(() => expect(Boolean(useful.closest('details'))).toBe(quiet))
-    if (quiet) expect(screen.queryByText(/lost its connection/)).not.toBeInTheDocument()
-    else expect(screen.getAllByText(/lost its connection/).length).toBeGreaterThan(0)
+    const card = await screen.findByTestId('delegation-card')
+    await waitFor(() => expect(card.querySelectorAll('[data-state="failed"]')).toHaveLength(2))
+    expect(within(card).getAllByText(/lost its connection/).length).toBeGreaterThan(0)
+    // What it said before it stopped is read by opening its row, not in the conversation.
+    expect(screen.queryByText('Two sources checked before it stopped.')).not.toBeInTheDocument()
+    fireEvent.click(card.querySelector('[data-delegated-run="useful"]')!)
+    expect(await within(screen.getByTestId('delegated-run-pane')).findByText('Two sources checked before it stopped.')).toBeInTheDocument()
     expect(document.body.textContent).not.toContain('ACP exited')
     // The same words in a finished Agent's own reply are its reply.
     expect(screen.getByText(/quoted by the lead/)).toBeInTheDocument()
@@ -3872,7 +3922,7 @@ describe('Rooms page', () => {
       renderRooms('/rooms?room=room-1&conversation=session-1')
       await act(async () => { await Promise.resolve() })
       fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
-      await act(() => vi.advanceTimersByTimeAsync(5_000))
+      await announceChange()
       const refreshedText = latest.items[0]!.content
       expect(screen.getByText(refreshedText)).toBeInTheDocument()
 
@@ -4164,8 +4214,9 @@ describe('Rooms page', () => {
     })
     vi.mocked(proposalsApi.get).mockResolvedValue({ status: 'accepted' } as Awaited<ReturnType<typeof proposalsApi.get>>)
     vi.mocked(roomsApi.continueAfterProposal).mockReturnValue(continuationRequest)
-    vi.mocked(runsApi.streamTurn).mockImplementation(async (_runId, options) => {
+    vi.mocked(runsApi.streamTurn).mockImplementation((_runId, options) => {
       finalizeRun = () => options.onTurn({ ...workingTurn('run-1', []), state: 'done' })
+      return new Promise(() => {})
     })
 
     renderRooms('/rooms?room=room-1&conversation=session-1')
@@ -4381,9 +4432,9 @@ describe('Rooms page', () => {
     expect(screen.getByLabelText('Room message')).toHaveTextContent('Also check the migration')
     await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenLastCalledWith('room-1', 'session-1',
       expect.objectContaining({ live_target: { run_id: 'run-parked' } }), expect.any(Object)))
-    // Named as the person chose it, with what was sent, so several additions can be told apart.
-    expect(await screen.findByText('Saved for Manager. It is delivered with the results it is waiting for.')).toBeInTheDocument()
-    expect(screen.getByTestId('live-input-m-live')).toHaveTextContent('Also check the migration')
+    // Said under the message itself; the strip above the composer is for what needs the person.
+    expect(await screen.findByTestId('delivery-m-live')).toHaveTextContent('Delivering · at the latest with the results it waits for')
+    expect(screen.queryByTestId('live-input-m-live')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Manager · running now' })).not.toBeInTheDocument()
     expect(roomsApi.sendMessage).toHaveBeenCalledTimes(2)
   })
@@ -5172,7 +5223,7 @@ describe('Rooms page', () => {
     await waitFor(() => expect(within(notice).queryByRole('button')).not.toBeInTheDocument())
   })
 
-  it('shows a delegated child Run live as its own named turn, delegated by the Manager', async () => {
+  it('shows a delegated child Run live on a row, and its process beside the conversation', async () => {
     vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
     vi.mocked(roomsApi.messages).mockResolvedValue({
       items: [{
@@ -5199,10 +5250,18 @@ describe('Rooms page', () => {
 
     renderRooms('/rooms?room=room-1&conversation=session-1')
 
-    expect(await screen.findByText('run-child started')).toBeInTheDocument()
-    await waitFor(() => expect(within(screen.getByTestId('turn-run-child')).getByText('Critical Reviewer')).toBeInTheDocument())
-    expect(within(screen.getByTestId('turn-run-child')).getByText('delegated by Space Assistant')).toBeInTheDocument()
+    const card = await screen.findByTestId('delegation-card')
+    expect(card).toHaveAccessibleName('Space Assistant delegated 1 task')
+    expect(await within(card).findByText('run-child started')).toBeInTheDocument()
+    expect(screen.queryByTestId('turn-run-child')).not.toBeInTheDocument()
     expect(within(screen.getByTestId('turn-run-manager')).queryByText(/delegated by/)).not.toBeInTheDocument()
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Show the work of Critical Reviewer' }))
+    const pane = screen.getByTestId('delegated-run-pane')
+    expect(within(pane).getByText('delegated by Space Assistant')).toBeInTheDocument()
+    expect(within(within(pane).getByTestId('turn-run-child')).getByText('run-child started')).toBeInTheDocument()
+    fireEvent.click(within(pane).getByRole('button', { name: 'Back' }))
+    expect(screen.queryByTestId('delegated-run-pane')).not.toBeInTheDocument()
     expect(roomsApi.discussions).not.toHaveBeenCalled()
   })
 
@@ -5258,15 +5317,16 @@ describe('Rooms page', () => {
     vi.mocked(runsApi.streamTurn).mockImplementation(() => new Promise(() => {}))
     renderRooms('/rooms?room=room-1&conversation=session-1')
     expect(within(await screen.findByRole('status', { name: 'Current activity' })).getByRole('button', { name: /Waiting for other Agents/ })).toBeInTheDocument()
+    act(() => projectStream.say('changed'))
     await waitFor(() => {
       const activity = screen.getByRole('status', { name: 'Current activity' })
       expect(within(activity).getByRole('button', { name: /· Working/ })).toBeInTheDocument()
       expect(within(activity).queryByRole('button', { name: /Waiting for other Agents/ })).not.toBeInTheDocument()
       expect(oldReads).toBeGreaterThan(1)
-    }, { timeout: 6500 })
+    })
   })
 
-  it('groups consecutive settled delegation results with live work and phase boundaries outside', async () => {
+  it('puts delegated work on cards, and only what needs the person in the conversation', async () => {
     vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
     const children = ['first', 'middle', 'second', 'single', 'question', 'live']
     const message = (id: string, content: string, metadata_json: RoomMessage['metadata_json'] = {}) => ({
@@ -5301,22 +5361,19 @@ describe('Rooms page', () => {
     })
     renderRooms('/rooms?room=room-1&conversation=session-1')
 
-    const summary = await screen.findByText('3 delegated results · expand')
-    const group = summary.closest('details')!
-    expect(group).not.toHaveAttribute('open')
-    expect(group).not.toContainElement(screen.getByText('Phase summary'))
-    expect(group).not.toContainElement(screen.getByText('Question for you'))
-    expect(group).not.toContainElement(await screen.findByTestId('turn-live'))
-    expect(within(group).getAllByText('Delegated result · expand to read')).toHaveLength(3)
-    expect(screen.getAllByText('Delegated result · expand to read')).toHaveLength(4)
+    await waitFor(() => expect(screen.getAllByTestId('delegation-card')).toHaveLength(2))
+    const cards = screen.getAllByTestId('delegation-card')
+    const rows = (card: HTMLElement) => [...card.querySelectorAll<HTMLElement>('[data-delegated-run]')].map(row => row.dataset.delegatedRun).sort()
+    expect(cards.map(rows).sort((a, b) => a.length - b.length || (a[0]! < b[0]! ? -1 : 1))).toEqual([['first', 'middle', 'second'], ['live', 'question', 'single']])
+    const inCard = (text: string) => screen.getAllByText(text).every(node => node.closest('[data-testid="delegation-card"]'))
+    for (const text of ['First result', 'Middle result', 'Second result', 'Another result']) expect(inCard(text)).toBe(true)
+    expect(inCard('Phase summary')).toBe(false)
+    // A question for the person stays in the conversation too.
+    expect(inCard('Question for you')).toBe(false)
+    expect(screen.queryByTestId('turn-live')).not.toBeInTheDocument()
     expect(screen.queryByText('Completed lookup')).not.toBeInTheDocument()
     expect(screen.queryByText('Private proposal')).not.toBeInTheDocument()
-    const diagnostic = within(group).getByText('Workspace lookup failed')
-    expect(diagnostic.closest('details')).not.toBe(group)
-    expect(diagnostic.closest('details')).not.toHaveAttribute('open')
-    expect(diagnostic).not.toBeVisible()
-    fireEvent.click(summary)
-    expect(group).toHaveAttribute('open')
+    expect(screen.queryByText('Workspace lookup failed')).not.toBeInTheDocument()
   })
 
   it('clears Stop when a saved final reply arrives before the cached Run state settles', async () => {
@@ -5341,17 +5398,17 @@ describe('Rooms page', () => {
   })
 
   it.each([
-    { childStatus: 'succeeded', childState: 'done', awaitingAnswer: false, folded: true },
-    { childStatus: 'failed', childState: 'failed', awaitingAnswer: false, folded: true },
-    { childStatus: 'failed', childState: 'done', awaitingAnswer: false, folded: true },
-    { childStatus: 'cancelled', childState: 'done', awaitingAnswer: false, folded: true },
-    { childStatus: 'waiting_for_review', childState: 'blocked', awaitingAnswer: false, folded: false },
-    { childStatus: 'running', childState: 'working', awaitingAnswer: false, folded: false },
-    { childStatus: 'queued', childState: 'working', awaitingAnswer: false, folded: false },
-    { childStatus: 'waiting_for_dependency', childState: 'working', awaitingAnswer: false, folded: false },
-    { childStatus: 'cancelling', childState: 'working', awaitingAnswer: false, folded: false },
-    { childStatus: 'succeeded', childState: 'done', awaitingAnswer: true, folded: false },
-  ] as const)('keeps activity below delegated replies ($childStatus, question=$awaitingAnswer)', async ({ childStatus, childState, awaitingAnswer, folded }) => {
+    { childStatus: 'succeeded', childState: 'done', awaitingAnswer: false, asks: false },
+    { childStatus: 'failed', childState: 'failed', awaitingAnswer: false, asks: false },
+    { childStatus: 'failed', childState: 'done', awaitingAnswer: false, asks: false },
+    { childStatus: 'cancelled', childState: 'done', awaitingAnswer: false, asks: false },
+    { childStatus: 'waiting_for_review', childState: 'blocked', awaitingAnswer: false, asks: true },
+    { childStatus: 'running', childState: 'working', awaitingAnswer: false, asks: false },
+    { childStatus: 'queued', childState: 'working', awaitingAnswer: false, asks: false },
+    { childStatus: 'waiting_for_dependency', childState: 'working', awaitingAnswer: false, asks: false },
+    { childStatus: 'cancelling', childState: 'working', awaitingAnswer: false, asks: false },
+    { childStatus: 'succeeded', childState: 'done', awaitingAnswer: true, asks: true },
+  ] as const)('keeps activity below delegated replies ($childStatus, question=$awaitingAnswer)', async ({ childStatus, childState, awaitingAnswer, asks }) => {
     vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
     vi.mocked(roomsApi.messages).mockResolvedValue({
       items: [{
@@ -5401,15 +5458,11 @@ describe('Rooms page', () => {
     const transcript = screen.getByRole('log', { name: 'Conversation messages' })
     expect(transcript).not.toContainElement(activity)
     expect(transcript.compareDocumentPosition(activity) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    const findings = await screen.findByText('Specialist findings')
-    await waitFor(() => expect(Boolean(findings.closest('details'))).toBe(folded))
-    if (folded) {
-      const disclosure = findings.closest('details')!
-      expect(disclosure.open).toBe(false)
-      fireEvent.click(within(disclosure).getByText('Delegated result · expand to read'))
-      expect(disclosure.open).toBe(true)
-      expect(activity).not.toHaveTextContent('Critical Reviewer')
-    }
+    // The result is on the Agent's row; only what asks the person something is a message here as well.
+    const row = () => transcript.querySelector<HTMLElement>('[data-delegated-run="run-child"]')
+    await waitFor(() => expect(row()).toBeInTheDocument())
+    await waitFor(() => expect(screen.queryAllByText('Specialist findings').some(node => !row()!.contains(node))).toBe(asks))
+    if (!multiActive) expect(activity).not.toHaveTextContent('Critical Reviewer')
     act(() => updateManager?.(doneTurn('run-manager', [])))
     await waitFor(() => {
       const remaining = screen.queryByRole('status', { name: 'Current activity' })
@@ -5628,6 +5681,130 @@ describe('Rooms page', () => {
     await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledWith(
       'room-1', 'session-1', expect.not.objectContaining({ references: expect.anything() }), expect.any(Object),
     ))
+  })
+
+  it('shows the overview its Project layout read instead of reading it again, and follows it as it changes', async () => {
+    const attention = (title: string) => ({
+      project: { id: 'project-1', name: 'Project One', status: 'active' }, brief: null,
+      definition_status: { status: 'initialized', basis: 'published_brief_goal', goal_or_problem: 'Understand memory quality' },
+      attention: [{ id: 'attention-1', title, summary: null, href: '/projects/project-1/inquiry' }],
+    }) as unknown as Awaited<ReturnType<typeof projectsApi.getOverview>>
+    function Layout() {
+      const [overview, setOverview] = useState<ReturnType<typeof attention> | null>(() => attention('Read by the layout'))
+      return <>
+        <button onClick={() => setOverview(attention('Refreshed by the layout'))}>Refresh layout</button>
+        <Outlet context={{ snapshot: { project: null, overview, setProject: vi.fn(), setOverview } }} />
+      </>
+    }
+    render(
+      <MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1']}>
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId" element={<Layout />}>
+            <Route path="rooms" element={<AgentGroupsPage />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    )
+    expect((await screen.findAllByText('Read by the layout')).length).toBeGreaterThan(0)
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh layout' }))
+    expect((await screen.findAllByText('Refreshed by the layout')).length).toBeGreaterThan(0)
+    expect(screen.queryByText('Read by the layout')).toBeNull()
+    expect(projectsApi.getOverview).not.toHaveBeenCalled()
+  })
+
+  describe('beside a Room opened after one of another Project', () => {
+    type Overview = Awaited<ReturnType<typeof projectsApi.getOverview>>
+    const overviewOf = (n: number, title: string) => ({
+      project: { id: `project-${n}`, name: `Project ${n}`, status: 'active' }, brief: null,
+      definition_status: { status: 'initialized', basis: 'published_brief_goal', goal_or_problem: 'Goal' },
+      attention: [{ id: `attention-${n}`, title, summary: null, href: `/projects/project-${n}/inquiry` }],
+    }) as unknown as Overview
+    let reads: { id: string; answer: ReturnType<typeof deferred<Overview>> }[]
+    const asked = (id: string, times: number) => waitFor(() => expect(reads.filter(read => read.id === id)).toHaveLength(times))
+    /** Answers the newest read of a Project's overview. */
+    const answer = (id: string, settle: (read: ReturnType<typeof deferred<Overview>>) => void) =>
+      act(async () => settle(reads.filter(read => read.id === id).at(-1)!.answer))
+    /** Every copy of the panel, which stand beside, under and in the navigation of the conversation. */
+    const panels = () => [...new Set(screen.getAllByRole('complementary', { name: 'Project state' }).map(panel => panel.textContent))]
+    const header = () => screen.queryByTestId('project-attention')?.getAttribute('aria-label') ?? null
+    const unavailable = 'Project state unavailable.'
+    const saying = (title: string) => `Project stateProject initializedNeeds attention${title}`
+
+    beforeEach(() => {
+      reads = []
+      vi.mocked(projectsApi.getOverview).mockImplementation(id => { const read = deferred<Overview>(); reads.push({ id, answer: read }); return read.promise })
+      vi.mocked(projectsApi.get).mockImplementation(async id => ({ id, space_id: 'space-1', owner_user_id: 'user-1', name: `Project ${id.at(-1)}`, status: 'active', current_user_can_read: true }) as Project)
+      vi.mocked(pluginsApi.effectiveBySpace).mockResolvedValue({ spaces: [] })
+      vi.mocked(queryOperation).mockResolvedValue({ status: 'succeeded', data: { project_id: 'project-1', can_manage: false, items: [] } } as never)
+      vi.mocked(roomsApi.get).mockImplementation(async id => ({ ...detail, room: { ...room, id, project_id: `project-${id.at(-1)}`, title: `Room ${id.at(-1)}` } }))
+      vi.mocked(roomsApi.conversations).mockImplementation(async id => ({
+        items: [{ ...initialConversation, id: `session-${id.at(-1)}`, room_id: id, project_id: `project-${id.at(-1)}` }], total: 1, limit: 50, offset: 0,
+      }) as never)
+      vi.mocked(roomsApi.messages).mockImplementation(async (id, sessionId) => ({
+        items: [{
+          id: `message-${sessionId}`, session_id: sessionId, space_id: 'space-1', user_id: null, sender_agent_id: 'agent-1', role: 'assistant',
+          content: `Said in ${id}`, created_at: '2026-07-26T00:00:03.000Z',
+          metadata_json: id === 'room-1' ? { action_previews: [{
+            action_id: 'project.propose_definition', status: 'proposed', proposal_id: 'proposal-1', proposal_type: 'project_brief_publish', title: 'Define Project', summary: null, risk_level: 'medium',
+          }] } : {},
+        }], task_group_ids: [], limit: 200, offset: 0,
+      }) as never)
+      vi.mocked(proposalsApi.get).mockResolvedValue({ status: 'pending' } as Awaited<ReturnType<typeof proposalsApi.get>>)
+      vi.mocked(proposalsApi.accept).mockResolvedValue({} as Awaited<ReturnType<typeof proposalsApi.accept>>)
+    })
+    /** Room 1 with its overview read, and a decision taken there that reads it again: that read is still out. */
+    const decideInRoom1 = async (path: (n: number) => string, routes: React.ReactNode, listed: string) => {
+      render(<MemoryRouter initialEntries={[path(1)]}><Link to={path(1)}>Open room 1</Link><Link to={path(2)}>Open room 2</Link><Routes>{routes}</Routes></MemoryRouter>)
+      await asked('project-1', 1); await answer('project-1', read => read.resolve(overviewOf(1, 'First waits')))
+      expect(await screen.findByText('Said in room-1')).toBeInTheDocument()
+      expect(panels()).toEqual([listed])
+      fireEvent.click(await screen.findByRole('button', { name: 'Accept' }))
+      await asked('project-1', 2)
+    }
+    const openRoom2 = async () => {
+      fireEvent.click(screen.getByText('Open room 2'))
+      expect(await screen.findByText('Said in room-2')).toBeInTheDocument()
+      expect(screen.queryByText('Said in room-1')).toBeNull()
+    }
+    const inProject = (n: number) => `/spaces/space-1/projects/project-${n}/rooms?room=room-${n}&conversation=session-${n}`
+    const projectRoutes = <Route path="/spaces/:spaceId/projects/:projectId" element={<ProjectAreaLayout />}><Route path="rooms" element={<AgentGroupsPage />} /></Route>
+
+    it.each([
+      ['is still to come', null],
+      ['could not be read', (read: ReturnType<typeof deferred<Overview>>) => read.reject(new Error('Service unavailable'))],
+    ])('says nothing of the first Project while its own overview %s, in the header and the panel', async (_what, own) => {
+      await decideInRoom1(inProject, projectRoutes, saying('First waits'))
+      expect(header()).toBe('Needs attention 1')
+      await openRoom2(); await asked('project-2', 1)
+      expect(panels()).toEqual([unavailable]); expect(header()).toBeNull()
+      if (own) await answer('project-2', own)
+      // The read the decision asked for ends now, in another Project.
+      await answer('project-1', read => read.resolve(overviewOf(1, 'First waits longer')))
+      expect(panels()).toEqual([unavailable]); expect(header()).toBeNull()
+      expect(screen.queryByText(/First waits/)).toBeNull()
+      if (own) return
+      await answer('project-2', read => read.resolve(overviewOf(2, 'Second waits')))
+      expect(panels()).toEqual([saying('Second waits')]); expect(header()).toBe('Needs attention 1')
+    })
+
+    it('is brought up to date by a decision taken there', async () => {
+      await decideInRoom1(inProject, projectRoutes, saying('First waits'))
+      await answer('project-1', read => read.resolve(overviewOf(1, 'First waits longer')))
+      expect(panels()).toEqual([saying('First waits longer')])
+      await waitFor(() => expect(roomsApi.continueAfterProposal).toHaveBeenCalledTimes(1))
+      expect(projectsApi.getOverview).toHaveBeenCalledTimes(2)
+    })
+
+    it('keeps its own on the Rooms page, outside a Project', async () => {
+      const rooms = (n: number) => `/rooms?room=room-${n}&conversation=session-${n}`
+      await decideInRoom1(rooms, <Route path="/rooms" element={<AgentGroupsPage />} />, saying('First waits'))
+      await openRoom2(); await asked('project-2', 1)
+      await answer('project-1', read => read.resolve(overviewOf(1, 'First waits longer')))
+      expect(panels()).toEqual([unavailable])
+      await answer('project-2', read => read.resolve(overviewOf(2, 'Second waits')))
+      expect(panels()).toEqual([saying('Second waits')])
+    })
   })
 
   it('renders the Project state panel beside the conversation, deep-linking into the owning Area', async () => {

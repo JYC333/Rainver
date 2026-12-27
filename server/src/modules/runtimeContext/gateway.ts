@@ -1,4 +1,12 @@
-import { assertResumedBriefsAuthorized, assertResumedSkillsAndDataPacksAuthorized, discoverResumedResources, resumedBriefIds } from "./resumedResources.js";
+import { requireReadingRunAuthority } from "./readingReadLocks.js";
+import {
+  authorizeReferencedProject, lockContentAclDependencies,
+  lockRequiredRow, lockSourceConnectionDependencies, lockSourceItemDependencies,
+} from "./deliveryReadLocks.js";
+import { briefingRunContext } from "../runs/briefingRunContract.js";
+import { isPendingLiveInputMessage, readRunRecord } from "../runs/runRecordRead.js";
+import { WORK_DOCS_CONTEXT_TYPE, authorizeWorkDocsHandoff } from "../projectWorkDocs/handoffContext.js";
+import { assertResumedWorkDocsAuthorized, assertResumedBriefsAuthorized, assertResumedSkillsAndDataPacksAuthorized, discoverResumedResources, resumedBriefIds } from "./resumedResources.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import { randomUUID } from "node:crypto";
 import { retryTaskInstruction } from "../runs/retryPolicy.js";
@@ -10,11 +18,10 @@ import { HttpError } from "../routeUtils/common.js";
 import { contentReadSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { isExplicitReferenceType, roomScopedAgentReadSql } from "./workContextService.js";
 import { projectBriefContextText, projectBriefVersionFields } from "../projects/briefConversationProjection.js";
-import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { projectFolderReadAccessSql } from "../projectFolders/access.js";
 import { retrievalEgressAllowed, type RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
 import { lineagesRelease, releasedConnectionIds } from "../retrieval/lineageRelease.js";
-import type { ObjectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import type { ObjectSourceLineage } from "../retrieval/objectLineageRead.js";
 import { prepareProjectSourceDelivery } from "./summaryDeliveryAuthority.js";
 import { excerptAroundQuery } from "../retrieval/normalize.js";
 import { RetrievalRegistry } from "../retrieval/registry.js";
@@ -62,11 +69,12 @@ import { trimContextText } from "./windowPlanner.js";
 import { PgRuntimeContextAcquisitionRepository } from "./acquisitionRepository.js";
 import { PgRuntimeSkillProvider } from "../skills/runtimeSkillProvider.js";
 import { getRuntimeAdapterSpec, isVendorCliAdapter } from "../runtimeAdapters/specs.js";
-import { assertBriefingReferencesDeliverable, lockBriefingReferenceClosure, lockBriefingVersionClosure, pendingBriefingReferences } from "../informationDigest/briefing/referenceDelivery.js";
+import { assertBriefingReferencesDeliverable, lockBriefingGenerationAuthority, lockBriefingReferenceClosure, pendingBriefingReferences } from "../informationDigest/briefing/referenceDelivery.js";
 import { classifyRoutedRunDestination, loadRunProvider } from "./runDestination.js";
 import { assertProjectHeld, holdProjects, lockProjectAudience } from "../projects/access.js";
 import type { ReleaseGroup, RetrievalReleaseOptions } from "../retrieval/releaseClosure.js";
-import { assertRoomsHeld, discoverEnvelopeProjects, readingRunAuthority, type EnvelopeRun } from "./envelopeAuthority.js";
+import { isClosedAnswerRun } from "../runs/closedAnswerRun.js";
+import { assertRoomsHeld, discoverEnvelopeProjects, type EnvelopeRun } from "./envelopeAuthority.js";
 import { loadConversationMessageContext } from "../sessions/conversationInputService.js";
 
 type PreviewRelease<T> = {
@@ -351,6 +359,12 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       if (items.some(isRoleSystemResourceItem)) {
         await lockRoleSystemResourceAdmission(db, this.config, { spaceId: input.spaceId, runId: input.invocationId });
       }
+      // A closed Run's own fence takes its setting and job after the Project and before the Run (the module's lock order).
+      if (isClosedAnswerRun(unlockedRun)) {
+        const full = await readRunRecord(db, input.spaceId, input.invocationId);
+        if (!full) throw new HttpError(404, "Runtime Context Run authority is no longer readable");
+        await (await import("../runs/closedAnswerRun.js")).assertClosedAnswerDispatch(db, full, this.config);
+      }
       const runResult = await db.query<{
         runtime_key: string | null;
         model_provider_id: string | null;
@@ -422,6 +436,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       // A refused Brief already in the runtime must retire its session, even
       // when the same Brief also appears among this envelope's inputs.
       await assertResumedBriefsAuthorized(db, input.spaceId, heldResources, resumeScope, briefLineages);
+      if (isVendorCliAdapter(run.runtime_key)) await assertResumedWorkDocsAuthorized(db, input.spaceId, input.invocationId);
       const summaryLineages = await pinned?.validateSummaries() ?? [];
       if (summaryLineages.length) {
         const verdicts = await lineagesRelease(db, input.spaceId, summaryLineages, {
@@ -552,7 +567,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     // A Room grant authorizes execution, never the retained Agent content.
     // Room and audience locks are already held by the outer delivery fence.
     if (row.scope_kind !== "room_recipient") {
-      await this.lockContentAclDependencies(db, input.spaceId, "agent", agentId, viewerUserId);
+      await lockContentAclDependencies(db, input.spaceId, "agent", agentId, viewerUserId);
     }
     const reauthorizedAgent = await db.query<{ name: string | null }>(
       `SELECT agent.name FROM agents agent
@@ -622,7 +637,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     db: Queryable,
     input: InvocationAttemptInput,
     control: ExecutionControlSnapshot,
-    run: { runtime_key: string | null; model_provider_id: string | null; model_override_json: unknown; runtime_profile_snapshot_json: unknown },
+    run: { runtime_key: string | null; model_provider_id: string | null; model_override_json: unknown; runtime_profile_snapshot_json: unknown; contract_snapshot_json: unknown },
   ): Promise<{ destination: RetrievalEgressDestination; externalEgressEnabled: boolean }> {
     const cli = isVendorCliAdapter(run.runtime_key);
     // A bound runtime this server does not know cannot be shown to stay in
@@ -733,6 +748,8 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         await this.authorizeRuntimeSkill(db, input, control, item);
       } else if (isRoleSystemResourceItem(item)) {
         await this.authorizeRoleSystemResource(db, input, control, item);
+      } else if (item.acquisition === "direct" && item.source_ref.type === WORK_DOCS_CONTEXT_TYPE) {
+        await authorizeWorkDocsHandoff(db, { spaceId: input.spaceId, runId: input.invocationId, agentId: control.agent_id, item, mode });
       } else if (item.acquisition === "continuity") {
         await this.authorizeContinuitySource(db, input, item, run, egress.destination);
       } else if (item.acquisition === "runtime_event") {
@@ -843,8 +860,8 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
   private async lockBriefingReferences(db: Queryable, spaceId: string, messages: ReadonlyArray<{ id: string; metadata_json?: unknown }>): Promise<void> {
     const closure = await lockBriefingReferenceClosure(db, spaceId, messages);
     for (const attacher of closure.attachers) {
-      for (const itemId of closure.itemIds) await this.lockSourceItemDependencies(db, spaceId, itemId, attacher);
-      for (const connectionId of closure.connectionIds) await this.lockSourceConnectionDependencies(db, spaceId, connectionId, attacher);
+      for (const itemId of closure.itemIds) await lockSourceItemDependencies(db, spaceId, itemId, attacher);
+      for (const connectionId of closure.connectionIds) await lockSourceConnectionDependencies(db, spaceId, connectionId, attacher);
     }
   }
 
@@ -864,11 +881,11 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     run: { prompt: string | null; instruction: string | null; contract_snapshot_json?: unknown; root_run_id?: string | null },
     destination: RetrievalEgressDestination,
   ): Promise<void> {
-    const settlement = await import("../informationDigest/briefing/settlement.js");
-    const context = settlement.briefingRunContext(run);
+    const context = briefingRunContext(run);
     if (!context) return;
-    await this.lockBriefingGenerationAuthority(db, { ...run, id: input.invocationId, space_id: input.spaceId, root_run_id: run.root_run_id ?? null });
-    await settlement.assertBriefingVersionDispatchable(db, {
+    await lockBriefingGenerationAuthority(db, { ...run, id: input.invocationId, space_id: input.spaceId, root_run_id: run.root_run_id ?? null });
+    const { assertBriefingVersionDispatchable } = await import("../informationDigest/briefing/settlement.js");
+    await assertBriefingVersionDispatchable(db, {
       id: input.invocationId,
       space_id: input.spaceId,
       prompt: run.prompt,
@@ -878,57 +895,12 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     }, { destination });
   }
 
-  /** Canonical whole-version fence, shared by physical Delivery and theme
-   * publication. The caller re-authorizes its actual destination after locking. */
-  async lockBriefingGenerationAuthority(db: Queryable, run: import('../informationDigest/briefing/settlement.js').BriefingDispatchRun): Promise<void> {
-    const {briefingRunContext}=await import('../informationDigest/briefing/settlement.js');
-    const context=briefingRunContext(run);if(!context)return;
-    const requester = (await db.query<{ requested_by_user_id: string }>(
-      `SELECT requested_by_user_id FROM information_briefings WHERE space_id=$1 AND id=$2`,
-      [run.space_id, context.id],
-    )).rows[0]?.requested_by_user_id;
-    if (requester) {
-      const closure = await lockBriefingVersionClosure(db, run.space_id, context.id, requester);
-      for (const itemId of closure.itemIds) await this.lockSourceItemDependencies(db, run.space_id, itemId, requester);
-      for (const connectionId of closure.connectionIds) await this.lockSourceConnectionDependencies(db, run.space_id, connectionId, requester);
-    }
-  }
-
   private async authorizeReadingMethod(db:Queryable,input:InvocationAttemptInput,request:{contract_snapshot_json?:unknown}):Promise<void>{
     const workflow=(request.contract_snapshot_json as {workflow_input_json?:{source_collection?:unknown;reading_method?:unknown;reading_method_trial?:unknown;reading_method_generation?:unknown}}|null)?.workflow_input_json;
     if(!workflow?.source_collection&&!workflow?.reading_method&&!workflow?.reading_method_trial&&!workflow?.reading_method_generation)return;
-    const {PgRunRepository}=await import('../runs/repository.js');
-    const full=await new PgRunRepository(db).getRun(input.spaceId,input.invocationId);if(!full)throw new HttpError(403,'Reading Run missing');
-    await this.lockReadingRunAuthority(db,full);
+    const full=await readRunRecord(db, input.spaceId, input.invocationId);if(!full)throw new HttpError(403,'Reading Run missing');
+    await requireReadingRunAuthority(this.config)(db,full);
     await (await import('../prompts/reading/dispatch.js')).assertReadingRunDispatch(db,full);
-  }
-
-  /** Same canonical Source/Project ACL locks at Delivery and Source commit boundaries. */
-  /** One Source connection's read authority for a viewer, FOR SHARE and in Delivery order: the row, the viewer's subscriptions, its content ACL. */
-  async lockSourceConnectionAuthority(db:Queryable,spaceId:string,connectionId:string,viewerUserId:string):Promise<void>{
-    await this.lockSourceConnectionDependencies(db,spaceId,connectionId,viewerUserId);
-    await this.lockContentAclDependencies(db,spaceId,'source_connection',connectionId,viewerUserId);
-  }
-  async lockReadingRunAuthority(db:Queryable,full:import('../runs/repository.js').RunRecord):Promise<void>{
-    await (await import('../sourceAnnotation/dispatch.js')).lockAnnotationRunAuthority(db,full);
-    const authority=await readingRunAuthority(db,full);
-    if(authority.assetId)await (await import('../evolution/assetLocks.js')).lockEvolutionAssets(db,[authority.assetId]);
-    const spaceId=full.space_id;
-    if(authority.deep?.original)await db.query('SELECT id FROM source_snapshots WHERE id=$1 AND space_id=$2 FOR SHARE',[authority.deep.original.snapshot_id,spaceId]);
-    const {lockProjectAudience,projectReaderIds}=await import('../projects/access.js');
-    // Canonical closure order: every Project audience (the Following goals' own
-    // Projects included) before the goals, as Goal writers lock them (`lockGoal`).
-    for(const id of authority.audienceProjects)await lockProjectAudience(db,spaceId,id);
-    for(const ref of authority.following)await db.query(`SELECT g.id FROM source_goals g JOIN source_goal_versions v ON v.goal_id=g.id AND v.space_id=g.space_id WHERE g.id=$1 AND v.id=$2 AND g.space_id=$3 FOR SHARE OF g,v`,[ref.goal_id,ref.version_id,full.space_id]);
-    for(const deps of authority.dependencies){
-      const readers=deps.projectId?await projectReaderIds(db,spaceId,deps.projectId):[deps.readerUserId??full.instructed_by_user_id!];
-      if(deps.caseId)await db.query(`SELECT id FROM evaluation_cases WHERE id=$1 AND space_id=$2 FOR SHARE`,[deps.caseId,spaceId]);
-      for(const reader of readers.sort()){
-        if(deps.itemId){await this.lockSourceItemDependencies(db,spaceId,deps.itemId,reader);await this.lockContentAclDependencies(db,spaceId,'source_item',deps.itemId,reader);}
-        if(deps.connectionId){await this.lockSourceConnectionDependencies(db,spaceId,deps.connectionId,reader);await this.lockContentAclDependencies(db,spaceId,'source_connection',deps.connectionId,reader);}
-        if(deps.artifactId)await this.lockContentAclDependencies(db,spaceId,'artifact',deps.artifactId,reader);
-      }
-    }
   }
 
   private async authorizePersonalMemoryGrant(
@@ -1060,7 +1032,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     if (frozen.sourceConnectionIds.some(id => !released.has(id))) {
       throw new HttpError(409, "Invocation Delivery Project Research Matrix Source is not released to this destination");
     }
-    await this.authorizeReferencedProject(db, input.spaceId, control.project_id, input.viewerUserId);
+    await authorizeReferencedProject(db, input.spaceId, control.project_id, input.viewerUserId);
   }
 
   private async authorizeRuntimeSkill(
@@ -1167,7 +1139,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     });
     const canonicalMessageId = chatTurnMessageId(run.model_override_json);
     const liveInput = canonicalMessageId !== item.source_ref.id
-      && await new (await import("../runs/repository.js")).PgRunRepository(db).isPendingLiveInputMessage(input.spaceId, input.invocationId, item.source_ref.id, input.viewerUserId);
+      && await isPendingLiveInputMessage(db, input.spaceId, input.invocationId, item.source_ref.id, input.viewerUserId);
     const quoted = item.source_ref.type === "room_quoted_history";
     if (!row || (canonicalMessageId !== item.source_ref.id && !liveInput)
       || item.trust !== (quoted ? "external_untrusted" : row.role === "system" ? "system_approved" : "user_confirmed")
@@ -1347,7 +1319,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       if (!briefTextMatchesVersion(contextItemText(item), row)) {
         throw new HttpError(409, "Invocation Delivery Project Brief text does not match its version");
       }
-      await this.authorizeReferencedProject(db, input.spaceId, row.project_id, input.viewerUserId!);
+      await authorizeReferencedProject(db, input.spaceId, row.project_id, input.viewerUserId!);
       // A Brief restates what it cites: its whole Source lineage must still
       // reach this person, this Run's Agent and its actual model destination.
       const [verdict] = await lineagesRelease(db, input.spaceId, [briefLineages.get(id) ?? null], {
@@ -1372,7 +1344,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       if (!row || row.project_id !== control.project_id || (version != null && version !== row.version)) {
         throw new HttpError(409, "Invocation Delivery Project Instruction reference is no longer current");
       }
-      await this.authorizeReferencedProject(db, input.spaceId, row.project_id, input.viewerUserId!);
+      await authorizeReferencedProject(db, input.spaceId, row.project_id, input.viewerUserId!);
       return;
     }
     throw new HttpError(409, `Invocation Delivery explicit source type '${type}' is not reauthorizable`);
@@ -1453,121 +1425,6 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     }
   }
 
-  private async authorizeReferencedProject(
-    db: Queryable,
-    spaceId: string,
-    projectId: string,
-    viewerUserId: string,
-  ): Promise<void> {
-    if (!await this.lockReadableProject(db, spaceId, projectId, viewerUserId)) {
-      throw new HttpError(404, "Invocation Delivery referenced Project is no longer readable");
-    }
-  }
-
-  /** Locks the Project and the viewer's membership in it; true when the viewer may read it. */
-  private async lockReadableProject(
-    db: Queryable,
-    spaceId: string,
-    projectId: string,
-    viewerUserId: string,
-  ): Promise<boolean> {
-    assertProjectHeld(db, projectId);
-    const project = await db.query<{ owner_user_id: string | null; space_type: string }>(
-      `SELECT project.owner_user_id,space.type AS space_type
-         FROM projects project JOIN spaces space ON space.id=project.space_id
-        WHERE project.id=$1 AND project.space_id=$2 AND project.deleted_at IS NULL
-        FOR SHARE OF project,space`,
-      [projectId, spaceId],
-    );
-    const row = project.rows[0];
-    if (!row) return false;
-    if (row.space_type === "personal" || row.owner_user_id === viewerUserId) return true;
-    const member = await db.query(
-      `SELECT 1 FROM project_members
-        WHERE space_id=$1 AND project_id=$2 AND user_id=$3 AND status='active' FOR SHARE`,
-      [spaceId, projectId, viewerUserId],
-    );
-    return Boolean(member.rows[0]);
-  }
-
-  async lockContentAclDependencies(
-    db: Queryable,
-    spaceId: string,
-    resourceType: string,
-    resourceId: string,
-    viewerUserId: string,
-  ): Promise<void> {
-    await db.query(`SELECT id FROM spaces WHERE id=$1 FOR SHARE`, [spaceId]);
-    const definition = contentResourceDefinition(resourceType);
-    if (!definition) throw new HttpError(409, `Invocation Delivery content type '${resourceType}' is not lockable`);
-    const projectSelection = definition.projectColumn
-      ? `${definition.projectColumn} AS project_id`
-      : "NULL::varchar AS project_id";
-    const accessProjectSelection = definition.accessProjectColumn
-      ? `${definition.accessProjectColumn} AS access_project_id`
-      : "NULL::varchar AS access_project_id";
-    const folderSelection = definition.projectFolderColumn
-      ? `${definition.projectFolderColumn} AS project_folder_id`
-      : "NULL::varchar AS project_folder_id";
-    const scope = await db.query<{ project_id: string | null; access_project_id: string | null; project_folder_id: string | null }>(
-      `SELECT ${projectSelection},${accessProjectSelection},${folderSelection}
-         FROM ${definition.tableName}
-        WHERE space_id=$1 AND id=$2 FOR SHARE`,
-      [spaceId, resourceId],
-    );
-    const row = scope.rows[0];
-    if (!row) throw new HttpError(409, "Invocation Delivery content authority no longer exists");
-    // The viewer's grant after the resource root, the order every audience writer
-    // (`content.access.update`, the egress-review applier) takes them: root
-    // `FOR UPDATE`, then the grant rows. Grant first would let a reader holding the
-    // grant and a writer holding the root wait on each other.
-    await db.query(
-      `SELECT id FROM content_access_grants
-        WHERE space_id=$1 AND resource_type=$2 AND resource_id=$3
-          AND grantee_user_id=$4 AND revoked_at IS NULL FOR SHARE`,
-      [spaceId, resourceType, resourceId, viewerUserId],
-    );
-    // The read rule's Project scope is an OR: no Project, the object's own
-    // Project, or any Project it is shared to. The share rows are locked
-    // either way; one readable Project is enough.
-    const sharedProjectIds = definition.projectShare
-      ? (await db.query<{ project_id: string }>(
-          `SELECT ${definition.projectShare.projectColumn} AS project_id FROM ${definition.projectShare.tableName}
-            WHERE space_id=$1 AND ${definition.projectShare.resourceColumn}=$2 AND ${definition.projectShare.revokedColumn} IS NULL
-            ORDER BY ${definition.projectShare.projectColumn}
-            FOR SHARE`,
-          [spaceId, resourceId],
-        )).rows.map((share) => share.project_id)
-      : [];
-    // The retained access Project is mandatory, independent of Project shares.
-    if (row.access_project_id) {
-      await this.authorizeReferencedProject(db, spaceId, row.access_project_id, viewerUserId);
-    }
-    if (row.project_id) {
-      let readable = false;
-      for (const projectId of [row.project_id, ...sharedProjectIds]) {
-        if (await this.lockReadableProject(db, spaceId, projectId, viewerUserId)) {
-          readable = true;
-          break;
-        }
-      }
-      if (!readable) throw new HttpError(404, "Invocation Delivery referenced Project is no longer readable");
-    }
-    if (row.project_folder_id) {
-      const folder = await db.query<{ project_id: string | null }>(
-        `SELECT folder.project_id FROM project_folders folder
-          WHERE folder.id=$1 AND folder.space_id=$2 AND folder.status='active'
-            AND ${projectFolderReadAccessSql({ spaceExpr: "folder.space_id", projectFolderExpr: "folder.id", userExpr: "$3" })}
-          FOR SHARE OF folder`,
-        [row.project_folder_id, spaceId, viewerUserId],
-      );
-      if (!folder.rows[0]) throw new HttpError(409, "Invocation Delivery content Folder is no longer readable");
-      if (folder.rows[0].project_id) {
-        await this.authorizeReferencedProject(db, spaceId, folder.rows[0].project_id, viewerUserId);
-      }
-    }
-  }
-
   private async lockSourceRetrievalDependencies(
     db: Queryable,
     spaceId: string,
@@ -1576,7 +1433,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     viewerUserId: string,
   ): Promise<void> {
     if (objectType === "source_item") {
-      await this.lockSourceItemDependencies(db, spaceId, objectId, viewerUserId);
+      await lockSourceItemDependencies(db, spaceId, objectId, viewerUserId);
       return;
     }
     const evidence = await db.query<{
@@ -1597,8 +1454,8 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         [spaceId, row.source_item_id],
         "Invocation Delivery Evidence Source Item is no longer readable",
       );
-      await this.lockContentAclDependencies(db, spaceId, "source_item", row.source_item_id, viewerUserId);
-      await this.lockSourceItemDependencies(db, spaceId, row.source_item_id, viewerUserId);
+      await lockContentAclDependencies(db, spaceId, "source_item", row.source_item_id, viewerUserId);
+      await lockSourceItemDependencies(db, spaceId, row.source_item_id, viewerUserId);
     }
     if (row.source_snapshot_id) {
       const snapshot = await db.query<{ connection_id: string | null }>(
@@ -1607,9 +1464,9 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         [spaceId, row.source_snapshot_id],
       );
       if (!snapshot.rows[0]) throw new HttpError(409, "Invocation Delivery Evidence Snapshot is no longer readable");
-      await this.lockContentAclDependencies(db, spaceId, "source_snapshot", row.source_snapshot_id, viewerUserId);
+      await lockContentAclDependencies(db, spaceId, "source_snapshot", row.source_snapshot_id, viewerUserId);
       if (snapshot.rows[0].connection_id) {
-        await this.lockSourceConnectionDependencies(db, spaceId, snapshot.rows[0].connection_id, viewerUserId);
+        await lockSourceConnectionDependencies(db, spaceId, snapshot.rows[0].connection_id, viewerUserId);
       }
     }
     if (row.source_object_id) {
@@ -1619,62 +1476,9 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         [spaceId, row.source_object_id],
       );
       if (object.rows[0]) {
-        await this.lockContentAclDependencies(db, spaceId, "space_object", row.source_object_id, viewerUserId);
+        await lockContentAclDependencies(db, spaceId, "space_object", row.source_object_id, viewerUserId);
       }
     }
-  }
-
-  /** Canonical Source/Artifact locks for an explicitly bounded reading investigation. */
-  async lockSourceReadingReferences(db:Queryable,spaceId:string,refs:readonly {item_id:string;artifact_id:string}[],userId:string,targetItemId?:string){
-    // Lock publication and history items in one order before any shared locks
-    // are upgraded by the Source writer (two articles may cite each other).
-    if(targetItemId)await db.query(`SELECT id FROM source_items WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR UPDATE`,[spaceId,[...new Set([targetItemId,...refs.map(ref=>ref.item_id)])].sort()]);
-    if(targetItemId)await db.query(`SELECT id FROM source_snapshots WHERE space_id=$1 AND artifact_id=ANY($2::varchar[]) ORDER BY id FOR SHARE`,[spaceId,refs.map(ref=>ref.artifact_id)]);
-    for(const ref of [...refs].sort((a,b)=>a.item_id.localeCompare(b.item_id))){
-      await this.lockSourceItemDependencies(db,spaceId,ref.item_id,userId);
-      await this.lockContentAclDependencies(db,spaceId,'source_item',ref.item_id,userId);
-      await this.lockContentAclDependencies(db,spaceId,'artifact',ref.artifact_id,userId);
-    }
-  }
-
-  private async lockSourceItemDependencies(
-    db: Queryable,
-    spaceId: string,
-    sourceItemId: string,
-    viewerUserId: string,
-  ): Promise<void> {
-    const item = await db.query<{ connection_id: string | null }>(
-      `SELECT connection_id FROM source_items
-        WHERE space_id=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE`,
-      [spaceId, sourceItemId],
-    );
-    if (!item.rows[0]) throw new HttpError(409, "Invocation Delivery Source Item is no longer readable");
-    if (item.rows[0].connection_id) {
-      await this.lockSourceConnectionDependencies(db, spaceId, item.rows[0].connection_id, viewerUserId);
-    }
-  }
-
-  private async lockSourceConnectionDependencies(
-    db: Queryable,
-    spaceId: string,
-    connectionId: string,
-    viewerUserId: string,
-  ): Promise<void> {
-    await lockRequiredRow(db,
-      `SELECT id FROM source_connections
-        WHERE space_id=$1 AND id=$2 AND status<>'archived' AND deleted_at IS NULL FOR SHARE`,
-      [spaceId, connectionId],
-      "Invocation Delivery Source connection is no longer readable",
-    );
-    await db.query(
-      `SELECT subscription.id FROM source_channel_user_subscriptions subscription
-        JOIN source_channels channel ON channel.id=subscription.source_channel_id
-          AND channel.space_id=subscription.space_id
-       WHERE subscription.space_id=$1 AND channel.source_connection_id=$2
-         AND subscription.user_id=$3 AND subscription.status='subscribed'
-       FOR SHARE OF subscription,channel`,
-      [spaceId, connectionId, viewerUserId],
-    );
   }
 
   private async lockRetrievalAclDependencies(
@@ -1695,7 +1499,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     };
     const contentType = contentTypes[objectType];
     if (contentType) {
-      await this.lockContentAclDependencies(db, spaceId, contentType, objectId, viewerUserId);
+      await lockContentAclDependencies(db, spaceId, contentType, objectId, viewerUserId);
     }
     const projectSql: Partial<Record<RetrievalObjectType, string>> = {
       knowledge_item: "SELECT folder.project_id FROM space_objects object LEFT JOIN project_folders folder ON folder.id=object.project_folder_id AND folder.space_id=object.space_id WHERE object.space_id=$1 AND object.id=$2",
@@ -1711,7 +1515,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     if (!query) return;
     const projectId = (await db.query<{ project_id: string | null }>(query, [spaceId, objectId])).rows[0]?.project_id;
     if (!projectId) return;
-    await this.authorizeReferencedProject(db, spaceId, projectId, viewerUserId);
+    await authorizeReferencedProject(db, spaceId, projectId, viewerUserId);
   }
 }
 
@@ -1734,16 +1538,6 @@ function supervisorRetryContext(errorJson: unknown): string | null {
     `The previous attempt did not complete acceptably (${reasonCode}).`,
     retryTaskInstruction(reasonCode),
   ].join("\n");
-}
-
-async function lockRequiredRow(
-  db: Queryable,
-  sql: string,
-  params: unknown[],
-  message: string,
-): Promise<void> {
-  const result = await db.query(sql, params);
-  if (!result.rows[0]) throw new HttpError(409, message);
 }
 
 async function lockRetrievalAuthority(
@@ -1825,10 +1619,6 @@ async function envelopeRunRoom(db: Queryable, spaceId: string, runId: string): P
   return row?.room_id ?? null;
 }
 
-function stringOrNull(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
-}
-
 function chatTurnMessageId(value: unknown): string | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const chatTurn = (value as Record<string, unknown>).chat_turn;
@@ -1837,10 +1627,6 @@ function chatTurnMessageId(value: unknown): string | null {
   return record.schema_version === "chat_turn.v1"
     ? stringOrNull(record.user_message_id)
     : null;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
 
 function messageRefs(item: ContextItem): string[] {
@@ -1880,6 +1666,7 @@ import { loadRoleSystemResources, lockRoleSystemResourceAdmission, roleSystemSki
 import {
   UNAVAILABLE_DATA_PACK_VERSION, dataPackDeliveryVersion, renderDataPack, renderHeldDataPack, renderUnavailableDataPack,
 } from "../dataPacks/catalog.js";
+import { stringArray, stringOrNull } from "../routeUtils/values.js";
 
 function isRoleSystemResourceItem(item: ContextItem): boolean {
   return item.acquisition === "direct"
@@ -1887,16 +1674,10 @@ function isRoleSystemResourceItem(item: ContextItem): boolean {
 }
 
 /** Caller must hold a transaction through the Source writer/Delivery commit. */
-export async function lockSourceConnectionAuthority(db:Queryable,spaceId:string,connectionId:string,viewerUserId:string){await new PgInvocationDeliveryAuthorizer().lockSourceConnectionAuthority(db,spaceId,connectionId,viewerUserId);}
-
-/** One content object's read authority for a viewer, FOR SHARE and in Delivery order: the Space, the viewer's grant, the root, its Project scope, shares and Folder. Refuses (404/409) when the viewer no longer reads it. */
-export async function lockContentReadAuthority(db:Queryable,spaceId:string,resourceType:string,resourceId:string,viewerUserId:string){await new PgInvocationDeliveryAuthorizer().lockContentAclDependencies(db,spaceId,resourceType,resourceId,viewerUserId);}
-
-export async function lockReadingRunAuthority(db:Queryable,run:import('../runs/repository.js').RunRecord){await new PgInvocationDeliveryAuthorizer().lockReadingRunAuthority(db,run);}
-
-export async function lockSourceReadingReferences(db:Queryable,spaceId:string,refs:readonly {item_id:string;artifact_id:string}[],userId:string,targetItemId?:string){await new PgInvocationDeliveryAuthorizer().lockSourceReadingReferences(db,spaceId,refs,userId,targetItemId);}
-
-export async function lockBriefingGenerationAuthority(db:Queryable,run:import('../informationDigest/briefing/settlement.js').BriefingDispatchRun){await new PgInvocationDeliveryAuthorizer().lockBriefingGenerationAuthority(db,run);}
+export {
+  lockSourceConnectionAuthority, lockContentAclDependencies as lockContentReadAuthority,
+  lockSourceReadingReferences,
+} from "./deliveryReadLocks.js";
 
 /**
  * Whether Brief context text is exactly its version's one canonical text
@@ -1906,3 +1687,4 @@ export async function lockBriefingGenerationAuthority(db:Queryable,run:import('.
 function briefTextMatchesVersion(text: string, row: Record<string, unknown>): boolean {
   return text === projectBriefContextText(projectBriefVersionFields(row));
 }
+export { lockBriefingGenerationAuthority };

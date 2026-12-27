@@ -26,12 +26,15 @@ import { PgAgentGroupRepository } from "../agentGroups/repository.js";
 import { collaborationContainer, collaborationContinuation } from "../agentGroups/collaborationBudgetRepository.js";
 import { noteRoomDelegationUsage, roomBudgetBounds, roomBudgetContainer, roomBudgetLimits } from "./delegationBudget.js";
 import { RoomService, type ContinuationCause, type RoomDelegationBudget, type RoomDispatchDiscussion, type RoomIdentity } from "./service.js";
-import { hasQueuedRoomMessage, isTransientDatabaseError, lockRoomConversationQueue, RoomMessageQueue } from "./messageQueue.js";
+import { isTransientDatabaseError } from "../../db/postgresErrors.js";
+import { RoomMessageQueue } from "./messageQueue.js";
+import { hasQueuedRoomMessage, lockRoomConversationQueue } from "./messageQueueState.js";
 import { admitTurnParkedRuns, discussionQuotaHold } from "./quotaGate.js";
-import { accountLabel, cachedQuotaReading, refusedWindow, subscriptionLoginOfRun } from "./subscriptionLogins.js";
+import { accountLabel, cachedQuotaReading, refusedWindow, refusalEvidenceOfRun, subscriptionLoginOfRun } from "./subscriptionLogins.js";
 import { SUBSCRIPTION_QUOTA_EXHAUSTED } from "../runs/retryPolicy.js";
 import { nextRecoveryCursor, type RecoveryCursor } from "../runs/recoveryCursor.js";
 import type { AgentGroupMessageRecipientSegment } from "../agentGroups/service.js";
+import { objectValue } from "../routeUtils/values.js";
 
 /**
  * Bounded discussion among a Room conversation's Agents
@@ -326,8 +329,8 @@ export class RoomDiscussionService {
    */
   async afterTurnFinalized(run: { space_id: string; session_id?: string | null; run_group_id?: string | null; model_override_json?: unknown }): Promise<void> {
     if (!run.run_group_id) return;
-    const chatTurn = record(record(run.model_override_json).chat_turn);
-    if (chatTurn.kind === "handoff" || !record(run.model_override_json).chat_turn) return;
+    const chatTurn = objectValue(objectValue(run.model_override_json).chat_turn);
+    if (chatTurn.kind === "handoff" || !objectValue(run.model_override_json).chat_turn) return;
     await this.advanceGroup(run.space_id, run.run_group_id);
     // Then a person's message that waited for this turn boundary, when the
     // advance did not already post it.
@@ -1024,7 +1027,7 @@ export async function agentOriginContinuation(
     // after it stopped or reached a cap still reports into it, but delegates
     // nothing and opens nothing new — its @-mentions meet the ended
     // discussion and are only named in a notice.
-    const wave = record(source.metadata_json).wave;
+    const wave = objectValue(source.metadata_json).wave;
     const discussion = { id: source.discussion_id, wave: typeof wave === "number" ? wave : 0 };
     const charged = (await client.query<{ turns_used: number; spend_usd: string; spend_cap_usd: string | null }>(
       `UPDATE room_discussions SET turns_used = turns_used + 1, updated_at = GREATEST(updated_at, now())
@@ -1121,7 +1124,7 @@ async function discussionCauseRunId(client: Queryable, discussion: Pick<Discussi
 
 /** The group whose `container_turns_used` counts this group's chain. */
 export function containerGroupOf(groupId: string, budgetJson: unknown): string {
-  const pointer = record(budgetJson).container_group_id;
+  const pointer = objectValue(budgetJson).container_group_id;
   return typeof pointer === "string" && pointer ? pointer : groupId;
 }
 
@@ -1151,7 +1154,7 @@ async function containerTurns(client: Queryable, spaceId: string, groupId: strin
 }
 
 export function containerTurnsUsed(budgetJson: unknown): number {
-  const value = record(budgetJson).container_turns_used;
+  const value = objectValue(budgetJson).container_turns_used;
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
 }
 
@@ -1180,7 +1183,11 @@ async function quotaExhaustion(client: Queryable, spaceId: string, groupIds: rea
   const login = await subscriptionLoginOfRun(client, spaceId, run.id);
   if (!login) return { account_label: "The subscription", window: "session", resets_at: null };
   const refusedAt = run.refused_at instanceof Date ? run.refused_at.toISOString() : String(run.refused_at);
-  const window = refusedWindow(await cachedQuotaReading(client, login), refusedAt);
+  // The reset the refusal itself named, read from the attempt that refused
+  // it: the notice must name the time the CLI was told, not a window's
+  // guess a whole session window away.
+  const evidence = await refusalEvidenceOfRun(client, spaceId, run.id);
+  const window = refusedWindow(await cachedQuotaReading(client, login), refusedAt, new Date(), evidence?.resets_at ?? null);
   if (!window) return null;
   return { account_label: accountLabel(login), window: window.kind, resets_at: window.resets_at };
 }
@@ -1299,7 +1306,7 @@ async function loadWaveGroup(client: Queryable, spaceId: string, groupId: string
     [spaceId, groupId],
   )).rows[0];
   if (!row) return null;
-  const metadata = record(row.metadata_json);
+  const metadata = objectValue(row.metadata_json);
   const { metadata_json: _metadata, ...group } = row;
   return {
     ...group,
@@ -1495,7 +1502,7 @@ async function listNonResponders(
     `SELECT metadata_json FROM messages
       WHERE space_id = $1 AND discussion_id = $2 AND metadata_json->'discussion_notice'->>'kind' = 'not_admitted'`,
     [discussion.space_id, discussion.id],
-  )).rows.map((row) => record(record(row.metadata_json).discussion_notice));
+  )).rows.map((row) => objectValue(objectValue(row.metadata_json).discussion_notice));
   const reasons = new Map<string, string>();
   for (const notice of notices) {
     const ids = Array.isArray(notice.agent_ids) ? notice.agent_ids as string[] : [];
@@ -1572,10 +1579,6 @@ function capNoticeText(discussion: DiscussionRecord, reason: string | null, name
 function agentName(roster: RoomAgentMemberRecord[], agentId: string | undefined): string {
   if (!agentId) return "An Agent";
   return roster.find((member) => member.agent_id === agentId)?.agent_name ?? agentId;
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 export async function heldClosingRunRefs(db:import('../routeUtils/common.js').Queryable,spaceId:string,sessionId:string){

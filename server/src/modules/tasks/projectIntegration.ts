@@ -5,6 +5,7 @@ import {
   type ProjectAttentionItem,
 } from "../projects/attentionRegistry.js";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
+import { activeRunCounts } from "../projectWork/boardReadModel.js";
 import { responsibleUserSql } from "../projectWork/responsibility.js";
 import { mergeFailureText } from "../hosts/taskMerges.js";
 
@@ -132,7 +133,7 @@ const deliveryAttentionAdapter: ProjectAttentionAdapter = {
 async function taskAttentionItems(db: Queryable, identity: SpaceUserIdentity, projectId: string): Promise<ProjectAttentionItem[]> {
   const now = Date.now();
   const open = (task: DeliveryTask): boolean => !["done", "cancelled"].includes(task.status);
-  return (await deliveryTasks(db, identity, projectId))
+  const waiting = (await deliveryTasks(db, identity, projectId))
     // `waiting_for_review` is the state that means a person has to decide.
     // `blocked` is set only deliberately. A Run ending badly is not the same
     // fact as work being held up by something else. Do not write `blocked`
@@ -144,25 +145,28 @@ async function taskAttentionItems(db: Queryable, identity: SpaceUserIdentity, pr
         : Date.parse(task.due_at) < now)))
     // Only the responsible person is interrupted. Everyone else still sees
     // the Task on the Board and can take it over; they just are not told to.
-    .filter((task) => task.responsible_user_id === identity.userId)
-    .map((task) => ({
-      id: `task:${task.id}`,
-      attention_class: "gate",
-      project_id: projectId,
-      area_kind: "delivery",
-      source_type: "task",
-      source_id: task.id,
-      severity: task.status === "waiting_for_review" || task.status === "blocked" ? "high" : "normal",
-      title: task.title,
-      summary: task.blocked_reason,
-      reason: task.status === "waiting_for_review"
-        ? "waiting_for_review"
-        : task.status === "blocked" ? "blocked" : "overdue",
-      due_at: task.due_at,
-      blocking_refs: [],
-      action_descriptors: [{ label: "Open task", href: `/tasks/${task.id}` }],
-      href: `/tasks/${task.id}`,
-    } satisfies ProjectAttentionItem));
+    .filter((task) => task.responsible_user_id === identity.userId);
+  const running = await activeRunCounts(db, identity, waiting.map((task) => task.id));
+  return waiting.map((task) => ({
+    id: `task:${task.id}`,
+    attention_class: "gate",
+    project_id: projectId,
+    area_kind: "delivery",
+    source_type: "task",
+    source_id: task.id,
+    severity: task.status === "waiting_for_review" || task.status === "blocked" ? "high" : "normal",
+    title: task.title,
+    summary: task.blocked_reason,
+    reason: task.status === "waiting_for_review"
+      ? "waiting_for_review"
+      : task.status === "blocked" ? "blocked" : "overdue",
+    due_at: task.due_at,
+    due_date_only: task.due_date_only,
+    active_run_count: running.get(task.id) ?? 0,
+    blocking_refs: [],
+    action_descriptors: [{ label: "Open task", href: `/tasks/${task.id}` }],
+    href: `/tasks/${task.id}`,
+  } satisfies ProjectAttentionItem));
 }
 
 export function registerTasksProjectIntegration(): void {

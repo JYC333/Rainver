@@ -11,7 +11,7 @@ import { Card } from '../../components/ui/card'
 import { EmptyState } from '../../components/ui/empty-state'
 import { Skeleton } from '../../components/ui/skeleton'
 import { ConversationScope } from '../conversation/ConversationScope'
-import { useOptionalAttention } from '../agent_work/AgentAttentionProvider'
+import { useAttentionChange } from '../agent_work/useAttentionChange'
 import { failureKind } from '../agent_work/attentionStore'
 import { useNarrowViewport } from '../agent_work/useNarrowViewport'
 import { WorkDetail } from '../agent_work/WorkDetail'
@@ -46,8 +46,6 @@ function WorkLocator({ spaceId, runId }: { spaceId: string; runId: string }) {
   const [found, setFound] = useState<Found | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [revision, setRevision] = useState(0)
-  const store = useOptionalAttention()?.store
-  const version = useRef(store?.state.version)
   const goRef = useRef(go)
   goRef.current = go
   useEffect(() => {
@@ -77,20 +75,17 @@ function WorkLocator({ spaceId, runId }: { spaceId: string; runId: string }) {
     })().then(next => { if (next && !controller.signal.aborted) setFound(next) })
     return () => controller.abort()
   }, [spaceId, runId, attempt])
-  // Committed source changes reread the open work, as they do beside the list.
-  useEffect(() => store?.subscribe(() => {
-    if (version.current && store.state.version !== version.current) setRevision(value => value + 1)
-    version.current = store.state.version
-  }), [store])
   const retry = useCallback(() => setAttempt(value => value + 1), [])
   const refresh = useCallback(() => setRevision(value => value + 1), [])
+  // Committed source changes reread the open work, as they do beside the list.
+  useAttentionChange(refresh)
   if (!found || spacesLoading) return <div className="max-w-4xl space-y-4 p-3 md:p-6">
     <p role="status" className="text-sm text-muted-foreground">{t('work_ui.finding')}</p>
     <Skeleton className="h-40 w-full" />
   </div>
   if (found.kind === 'work') return <div data-work-page className="h-full min-h-0">
     <WorkDetail source={found.item} revision={revision} refreshToken={0} compact={narrow} listError={null} loading={false}
-      onDenied={ignore} onReadPreviewCancelled={ignore} onReadState={ignore} onRefresh={refresh} onChanged={refresh}
+      onDenied={ignore} onReadState={ignore} onRefresh={refresh} onChanged={refresh}
       onClose={() => navigate('/agent-work')} onUnread={() => navigate('/agent-work')} />
   </div>
   if (found.kind === 'background') return <BackgroundWork run={found.run} onRefresh={retry} />

@@ -1,3 +1,4 @@
+import { NOTE_BODY_SCHEMA_VERSION } from "@rainver/reader-document"
 import * as Y from 'yjs'
 import {
   OFFLINE_ATTACHMENT_MAX_BYTES,
@@ -20,19 +21,20 @@ import { folderBlocked, folderFailure, folderId, folderParent, projectFolders, s
 type WithoutBase<T> = T extends { base: unknown } ? Omit<T, 'base'> : T
 export type Intent =
   | WithoutBase<Exclude<OfflineChange, { kind: 'edit' }>>
-  | { kind: 'edit'; body: OfflineBody; resolve?: boolean }
+  | { kind: 'edit'; body: OfflineBody; schemaVersion?: 1 | typeof NOTE_BODY_SCHEMA_VERSION; resolve?: boolean }
 type TemporaryFailure = { kind: 'http'; status: number } | { kind: 'timeout' | 'transport' }
 type ReadFailure = TemporaryFailure | { kind: 'denied' | 'body'; status: number }
 type Backoff = { failure: TemporaryFailure | { kind: 'folderMissing' }; attempts: number; retryAt: number }
 type Pending = { operation: string; intent: Intent; sent?: OfflineChange; reviewed?: boolean; backoff?: Backoff; folderName?: string }
 export type EditorRecovery =
-  | { note: string; original?: OfflineBody; body: OfflineBody; title?: undefined }
+  | { note: string; original?: OfflineBody; body: OfflineBody; schemaVersion?: 1 | typeof NOTE_BODY_SCHEMA_VERSION; title?: undefined }
   | { note: string; originalTitle?: string; title: string; body?: undefined }
 export interface LocalNote {
   server?: OfflineNote
   queue: Pending[]
   conflict?: OfflineNote | 'unavailable'
   rejection?: number
+  attachmentUnavailable?: boolean
   downloads?: Record<string, string>
   editedAt?: string
   bodyReceipt?: string
@@ -95,11 +97,12 @@ export function editSlots(state: string, body: OfflineBody) {
 }
 
 function prepare(intent: Intent, server?: OfflineNote): OfflineChange {
-  if (intent.kind === 'create') return intent
+  if (intent.kind === 'create') return { ...intent, schemaVersion: intent.schemaVersion ?? 1 }
   if (!server) throw new Error('Missing baseline')
   if (intent.kind === 'edit')
     return {
       kind: 'edit',
+      schemaVersion: intent.schemaVersion ?? 1,
       base: server.base,
       resolve: intent.resolve,
       ...editSlots(server.state, intent.body),
@@ -365,7 +368,8 @@ export class OfflineNotes {
       return entry && { key, ...entry }
     }))
     this.checkSession()
-    return drafts.filter(draft => draft !== null)
+    // Keys are random; a body is reviewed before a title, in the same order every time.
+    return drafts.filter(draft => draft !== null).sort((a, b) => Number(!a.value.body) - Number(!b.value.body))
   }
   async retainDraft(id: string, editor: string, value: EditorRecovery, accessEpoch?: string) {
     this.checkSession()
@@ -393,7 +397,7 @@ export class OfflineNotes {
     const row = await this.get(id)
     if (draft && row && row.value.conflict !== 'unavailable') {
       // Include the online editor's account-scoped journal if this tab held it.
-      await this.retainDraft(id, draft.editId, { note: id, body: draft.document as OfflineBody }, row.value.accessEpoch)
+      await this.retainDraft(id, draft.editId, { note: id, body: draft.document as OfflineBody, schemaVersion: draft.schemaVersion ?? 1 }, row.value.accessEpoch)
         .catch(() => {})
     }
     const result = await this.store.quarantine(id)
@@ -441,7 +445,7 @@ export class OfflineNotes {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const entry = await this.get(id)
       if (!entry || !matches(entry)) throw new Error('Changed body')
-      try { return await this.writeIntent(id, entry, { kind: 'edit', body }) }
+      try { return await this.writeIntent(id, entry, { kind: 'edit', body, schemaVersion: NOTE_BODY_SCHEMA_VERSION }) }
       catch (error) { if (!staleRevision(error)) throw error }
     }
     throw new Error('Stale local revision')
@@ -453,6 +457,7 @@ export class OfflineNotes {
     return { revision, value: record }
   }
   private queueIntent(previous: Entry<LocalNote> | null, intent: Intent, folderName?: string) {
+    if ((intent.kind === 'edit' || intent.kind === 'create') && intent.schemaVersion === undefined) intent = { ...intent, schemaVersion: NOTE_BODY_SCHEMA_VERSION }
     const record: LocalNote = previous?.value ?? { queue: [], accessEpoch: crypto.randomUUID() }
     if ((intent.kind === 'create') === Boolean(previous) || record.conflict === 'unavailable' ||
         ((record.conflict || record.rejection) && intent.kind !== 'edit'))
@@ -507,6 +512,7 @@ export class OfflineNotes {
     if ((row.queue[0]?.intent.kind === 'create') !== (replacement?.kind === 'create'))
       throw new Error('Check creation')
     delete row.rejection
+    delete row.attachmentUnavailable
     return this.replaceHead(id, revision, row, replacement)
   }
   // Only locally authored creations can be copied without a live read.
@@ -575,7 +581,9 @@ export class OfflineNotes {
       row.queue.unshift({
         operation: crypto.randomUUID(),
         reviewed: true,
-        intent: replacement.kind === 'create' ? replacement : { ...replacement, resolve: true },
+        intent: replacement.kind === 'create' ? { ...replacement, schemaVersion: NOTE_BODY_SCHEMA_VERSION }
+          : replacement.kind === 'edit' ? { ...replacement, resolve: true, schemaVersion: NOTE_BODY_SCHEMA_VERSION }
+          : { ...replacement, resolve: true },
         folderName: previous?.folderName,
       })
     const next = await this.store.save(id, revision, row)
@@ -613,6 +621,16 @@ export class OfflineNotes {
     if (fresh?.result !== 'read' || fresh.note?.id !== id || !hasBody(fresh.note))
       throw new SyntaxError('Invalid note')
     return fresh.note
+  }
+  refreshNote(id: string) {
+    return this.withSyncLock(async () => {
+      const entry = await this.get(id)
+      if (!entry || entry.value.queue.length || entry.value.conflict || entry.value.rejection) {
+        throw new Error('The note has a pending local change')
+      }
+      const server = await this.read(id)
+      await this.store.save(id, entry.revision, { ...entry.value, server })
+    })
   }
   private async inventory() {
     const list = await this.send({ action: 'list' })
@@ -698,6 +716,7 @@ export class OfflineNotes {
         } else {
           delete head.backoff
           latest.value.rejection = status
+          latest.value.attachmentUnavailable = error instanceof ApiRequestError && error.code === 'note_attachment_unavailable' || undefined
         }
         if (noteDenied(error) && job.intent.kind !== 'create') {
           // A missing folder also returns 404. Hide all content until a

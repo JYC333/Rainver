@@ -25,6 +25,14 @@ export class OperationBusinessError extends OperationError {
     super(code, status, false, domain);
   }
 }
+/**
+ * Thrown by a command's `execute` when it was admitted in full and only lacks work its transaction must not hold. The
+ * executor rolls the attempt back, runs the registration's `prepare`, and executes once more. Never an answer: a caller
+ * that did not offer `mayPrepare` must not be thrown it.
+ */
+export class OperationPreparationNeeded extends Error {
+  constructor() { super('The operation needs preparation outside its transaction'); this.name = 'OperationPreparationNeeded'; }
+}
 export const hidden = () => new OperationError('operation_not_found', 404);
 /** Denials about identity, Space or an undisclosed scenario: naming them would confirm what the caller may not see. */
 const HIDDEN_POLICY_RULES: ReadonlySet<string> = new Set([
@@ -72,6 +80,21 @@ export class OperationRefusal extends OperationBusinessError {
   }
 }
 /**
+ * A refusal as clear as `OperationRefusal`, for an answer that may be another one a moment later: it is never kept under
+ * the idempotency key, so the same call is decided anew.
+ */
+export class OperationUnkeptRefusal extends OperationError {
+  constructor(status: 409 | 429 | 503, domain: string, private readonly detail: string, private readonly reason: string) {
+    super(status === 409 ? 'operation_conflict' : status === 429 ? 'operation_limit_exceeded' : 'operation_temporarily_unavailable', status, status === 503, domain);
+  }
+  override body(requestId: string): OperationErrorBody {
+    const body = super.body(requestId);
+    body.error.message = this.detail;
+    body.error.metadata = {code: this.reason};
+    return body;
+  }
+}
+/**
  * A release gate's deliberate refusal: the result is withheld (the gate's audit
  * transaction rolls back, so nothing it wrote remains) and this fixed domain
  * refusal answers instead of the generic `operation_audit_unavailable`. Only a
@@ -80,7 +103,7 @@ export class OperationRefusal extends OperationBusinessError {
  * generic.
  */
 export class OperationReleaseRefusal extends Error {
-  constructor(readonly refusal: OperationRefusal) {
+  constructor(readonly refusal: OperationError) {
     super('operation_release_refused');
   }
 }

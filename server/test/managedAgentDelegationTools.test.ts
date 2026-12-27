@@ -192,6 +192,7 @@ describe("ACP agent delegation tools", () => {
     let parkedSqlSeen = false;
     const pool = {
       async query<Row = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) {
+        if (sql.includes("SELECT output_json FROM runs")) return { rows: [{ output_json: null }] as Row[], rowCount: 1 };
         if (sql.includes("SELECT id, status") && sql.includes("FOR UPDATE")) {
           return { rows: [{ id: "run-reviewer", status: "running" }] as Row[], rowCount: 1 };
         }
@@ -236,7 +237,7 @@ describe("ACP agent delegation tools", () => {
       service: { async spawnChildRun() { throw new Error("delegate should not be called"); } },
     });
 
-    expect(binding?.toolDefinitions.map((tool) => tool.name)).toEqual(["agent.wait_for_results", "agent.list_runs", "agent.cancel_run"]);
+    expect(binding?.toolDefinitions.map((tool) => tool.name)).toEqual(["agent.wait_for_results", "agent.list_runs", "agent.message_run", "agent.cancel_run"]);
     const invalid = await runAgentRoomToolCall({
       id: "wait-call-invalid",
       name: "agent.wait_for_results",
@@ -282,6 +283,7 @@ describe("ACP agent delegation tools", () => {
     let parkedSqlSeen = false;
     const pool = {
       async query<Row = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) {
+        if (sql.includes("SELECT output_json FROM runs")) return { rows: [{ output_json: null }] as Row[], rowCount: 1 };
         if (sql.includes("SELECT id, status") && sql.includes("FOR UPDATE")) {
           return { rows: [{ id: "run-reviewer", status: "running" }] as Row[], rowCount: 1 };
         }

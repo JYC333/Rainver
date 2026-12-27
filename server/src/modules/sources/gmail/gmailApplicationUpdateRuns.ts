@@ -1,3 +1,5 @@
+import { GMAIL_DIGEST_READ_ACTION } from "../../systemActions/gmailDigestToolAllowance.js";
+export { APPLICATION_UPDATE_RUN_TOOLS, GMAIL_APPLICATION_FLAG_ACTION } from "../../systemActions/gmailDigestToolAllowance.js";
 /**
  * The Run side of the owner's application-update automation (ADR 0034), a Gmail digest of kind
  * `application`: what its Run may call, what it is asked to do, the Agent and model it is pinned
@@ -6,11 +8,11 @@
  * Kept apart from `gmailDigests.ts` (which imports it) and from the Agent tools in
  * `gmailApplicationUpdates.ts` (which import the digest module), so neither import cycle exists.
  */
-import { GMAIL_APPLICATION_FACT_ACTION, GMAIL_DIGEST_LIMITS, type GmailApplicationUpdateEffect, type GmailDigestRuntimeBinding } from "@rainver/protocol";
+import { GMAIL_DIGEST_LIMITS, type GmailApplicationUpdateEffect, type GmailDigestRuntimeBinding } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
 import { modelFallbackOf, runModelFallback, type RuntimeModelFallback } from "../../runs/runtimeModelFallback.js";
 import { retainedModelHandoffRequired } from "../../runtimeAdapters/acpFailure.js";
-import { ensureGmailSyncState } from "./gmailMonitors.js";
+import { ensureGmailSyncState } from "./gmailSyncRequests.js";
 import { requestGmailMailboxSync } from "./gmailSyncRequests.js";
 
 /** One bounded Gmail read per Run. The scheduler takes any remaining mail in the next batch. */
@@ -22,21 +24,6 @@ export const GMAIL_APPLICATION_MESSAGES_PER_RUN = GMAIL_DIGEST_LIMITS.messagesPe
 export const GMAIL_APPLICATION_BATCH_INTERVAL_MS = 60_000;
 /** Failed deliveries one message survives before it is given up alone (`failed`), so the others go on. */
 export const GMAIL_APPLICATION_MAX_ATTEMPTS = 3;
-export const GMAIL_APPLICATION_FLAG_ACTION = "source.gmail.application_updates.flag" as const;
-/** `GMAIL_DIGEST_READ_ACTION` of `gmailDigests.ts` (not imported: that module imports this one). */
-const DIGEST_READ_ACTION = "source.gmail.digest.read";
-
-/**
- * Everything an automation Run may call: its frozen mail, the Project's applications (to find the one a
- * message concerns), the dedicated fact command and the review flag. Nothing else; no general write.
- */
-export const APPLICATION_UPDATE_RUN_TOOLS: readonly string[] = Object.freeze([
-  DIGEST_READ_ACTION,
-  "plugin.phd_application.application.list",
-  "plugin.phd_application.application.get",
-  GMAIL_APPLICATION_FACT_ACTION,
-  GMAIL_APPLICATION_FLAG_ACTION,
-]);
 const EFFECT_TEXT: Record<GmailApplicationUpdateEffect, string> = {
   under_review: "status under_review (the institution says the application is being reviewed)",
   interview: "status interview (an interview or a conversation about the application is actually offered, whatever the subject line says)",
@@ -309,7 +296,7 @@ export async function applicationMailReleasedToRun(db: Queryable, input: {
       WHERE l.space_id=$1 AND l.run_id=$2 AND l.action_id=$3 AND l.resource_type IN ('gmail_message','gmail_sent_message') AND l.launch_id IS NOT NULL
         AND m.id=ANY($4::varchar[])
         AND (NOT $5::boolean OR l.launch_id=(SELECT a.launch_id FROM run_attempts a WHERE a.run_id=$2 AND a.space_id=$1 ORDER BY a.attempt_number DESC LIMIT 1))`,
-    [input.spaceId, input.runId, DIGEST_READ_ACTION, [...input.messageIds], input.lastLaunchOnly === true])).rows;
+    [input.spaceId, input.runId, GMAIL_DIGEST_READ_ACTION, [...input.messageIds], input.lastLaunchOnly === true])).rows;
   return rows.map((row) => row.id);
 }
 
@@ -319,14 +306,6 @@ export async function applicationMailReleasedToRun(db: Queryable, input: {
  * conversation launch mode. A Run that fails these checks cannot read, record or settle the mail, and ending its
  * delivery counts no mail attempt (ADR 0034 §7, ADR 0037 §6).
  */
-export function applicationRunUnderCurrentRule(
-  context: { rule_version: string | null; pinned_model: string | null; conversation_launch: boolean },
-  digest: { proposal_id: string; runtime_binding: GmailDigestRuntimeBinding | null },
-): boolean {
-  return context.rule_version !== null && context.rule_version === digest.proposal_id && context.conversation_launch
-    && digest.runtime_binding?.conversation_launch === true
-    && context.pinned_model !== null && context.pinned_model === (digest.runtime_binding?.pinned_model ?? null);
-}
 
 /**
  * Before an automation round is queued in the owner's private execution conversation (ADR 0037 §3, §9, §12), its

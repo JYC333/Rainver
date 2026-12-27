@@ -1,3 +1,5 @@
+import { composeServerRuntime } from "../src/composition/runtime.js";
+import { observeScanCompletion } from "../src/modules/sources/scanCompletion.js";
 import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -147,7 +149,8 @@ describe("ProjectResearchRepository (real Postgres)", () => {
          '{"source_channel_id":"channel-1","source_backfill_plan_id":"another-plan"}', now())`,
       [SPACE],
     );
-    await new ProjectResearchOrchestrator(db.pool, CONFIG).onSourceScanCompleted({
+    composeServerRuntime(CONFIG);
+    await observeScanCompletion(CONFIG, db.pool, {
       spaceId: SPACE, sourceChannelId: "channel-1", scanJobId: "scan-job-1",
       scannedAt: "2026-07-18T08:00:00.000Z", scanWindowStart: "2026-07-17T00:00:00.000Z",
       scanWindowEnd: "2026-07-18T00:00:00.000Z", newItemCount: 0,
@@ -182,7 +185,8 @@ describe("ProjectResearchRepository (real Postgres)", () => {
       [SPACE, workflowId, JSON.stringify({ channel_ids: ["channel-1"], monitoring: { active: true } })],
     );
     for (const [jobId, scannedAt] of [["scan-job-a", "2026-07-18T08:00:00.000Z"], ["scan-job-b", "2026-07-18T20:00:00.000Z"]] as const) {
-      await new ProjectResearchOrchestrator(db.pool, CONFIG).onSourceScanCompleted({
+      composeServerRuntime(CONFIG);
+    await observeScanCompletion(CONFIG, db.pool, {
         spaceId: SPACE, sourceChannelId: "channel-1", scanJobId: jobId,
         scannedAt, scanWindowStart: "2026-07-17T00:00:00.000Z",
         scanWindowEnd: "2026-07-18T00:00:00.000Z", newItemCount: 0,

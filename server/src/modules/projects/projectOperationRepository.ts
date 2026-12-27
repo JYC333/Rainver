@@ -10,6 +10,10 @@ export class ProjectOperationTerminalConflict extends HttpError {
   constructor() { super(409, "Operation is already terminal"); }
 }
 
+export type StopResearchOperation = (
+  db: Queryable, identity: SpaceUserIdentity, projectId: string, operationId: string,
+) => Promise<{ already_terminal: boolean }>;
+
 const KINDS = new Set(["source_setup", "source_backfill", "research", "custom"]);
 
 interface ProjectOperationRecord extends Record<string, unknown> {
@@ -152,11 +156,11 @@ export class ProjectOperationRepository {
     return { ...row, progress_json: withheldStagedComparisons(row.progress_json), steps: steps.rows, links: links.rows };
   }
 
-  async cancel(identity: SpaceUserIdentity, projectId: string, operationId: string) {
-    return withQueryableTransaction(this.db, db => new ProjectOperationRepository(db).cancelLocked(identity, projectId, operationId));
+  async cancel(identity: SpaceUserIdentity, projectId: string, operationId: string, stopResearch: StopResearchOperation) {
+    return withQueryableTransaction(this.db, db => new ProjectOperationRepository(db).cancelLocked(identity, projectId, operationId, stopResearch));
   }
 
-  private async cancelLocked(identity: SpaceUserIdentity, projectId: string, operationId: string) {
+  private async cancelLocked(identity: SpaceUserIdentity, projectId: string, operationId: string, stopResearch: StopResearchOperation) {
     await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
     await this.assertOperationInProject(operationId, identity.spaceId, projectId);
     const kind = (await this.db.query<{ kind: string }>(
@@ -164,12 +168,8 @@ export class ProjectOperationRepository {
       [operationId, identity.spaceId, projectId],
     )).rows[0]?.kind;
     if (kind === "research") {
-      // Research owns its stop: the queued process kill, the bound call/Step
-      // reconciliation and the Thread change gate. A bare status write here
-      // would leave Runs spending and the invocation Step running. Loaded
-      // lazily because that module's import chain extends this class.
-      const { ResearchOperationCancelService } = await import("../projectResearch/researchOperationCancel.js");
-      const stopped = await new ResearchOperationCancelService(this.db).cancelOperation(identity, projectId, operationId);
+      // Research settles child Runs and the bound Thread step before returning.
+      const stopped = await stopResearch(this.db, identity, projectId, operationId);
       if (stopped.already_terminal) throw new ProjectOperationTerminalConflict();
       const row = (await this.db.query<ProjectOperationRecord>(
         `SELECT * FROM project_operations WHERE id=$1 AND space_id=$2 AND project_id=$3`,

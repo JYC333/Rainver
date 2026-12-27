@@ -1,4 +1,5 @@
 import type { Queryable } from "../routeUtils/common.js";
+import { optionalString } from "../routeUtils/values.js";
 
 /** Who decides a Memory proposal by identity, when anyone does. */
 export type MemoryProposalDecider = { required: true; userId: string | null } | { required: false };
@@ -8,10 +9,6 @@ interface MemoryProposalShape {
   proposal_type: string;
   payload_json: Record<string, unknown> | null;
   created_by_agent_id?: string | null;
-}
-
-function text(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 /**
@@ -31,7 +28,7 @@ export async function memoryProposalDecider(
 ): Promise<MemoryProposalDecider> {
   if (!proposal.proposal_type.startsWith("memory_")) return { required: false };
   const payload = proposal.payload_json ?? {};
-  const targetMemoryId = text(payload.target_memory_id);
+  const targetMemoryId = optionalString(payload.target_memory_id);
   let agentId: string | null;
   if (targetMemoryId) {
     const target = await db.query<{ scope_type: string; agent_id: string | null }>(
@@ -42,9 +39,9 @@ export async function memoryProposalDecider(
     if (!row || row.scope_type !== "agent") return { required: false };
     agentId = row.agent_id;
   } else {
-    const scope = text(payload.target_scope) ?? text(payload.scope_type) ?? "user";
+    const scope = optionalString(payload.target_scope) ?? optionalString(payload.scope_type) ?? "user";
     if (scope !== "agent") return { required: false };
-    agentId = text(payload.agent_id) ?? proposal.created_by_agent_id ?? null;
+    agentId = optionalString(payload.agent_id) ?? proposal.created_by_agent_id ?? null;
   }
   if (!agentId) return { required: true, userId: null };
   const owner = await db.query<{ owner_user_id: string | null }>(

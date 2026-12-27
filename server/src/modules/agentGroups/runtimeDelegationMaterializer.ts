@@ -9,6 +9,7 @@ import { getDbPool } from "../../db/pool.js";
 import { PgRunRepository, type AgentRunRecord } from "../runs/repository.js";
 import { assembleRunInputEnvelope } from "../runs/runInputEnvelope.js";
 import { AgentGroupRunService } from "./service.js";
+import { objectValue } from "../routeUtils/values.js";
 
 export interface RuntimeDelegationMaterializationResult {
   items: RunMaterializationItemSummary[];
@@ -59,7 +60,7 @@ export class AgentGroupRuntimeDelegationMaterializer
     run: AgentRunRecord;
     output_json: unknown;
   }): Promise<RuntimeDelegationMaterializationResult> {
-    const raw = recordValue(input.output_json);
+    const raw = objectValue(input.output_json);
     if (!Object.prototype.hasOwnProperty.call(raw, "delegations")) {
       return { items: [], errors: [] };
     }
@@ -132,6 +133,9 @@ export class AgentGroupRuntimeDelegationMaterializer
           workspace_access: entry.workspace_access,
           ...(entry.review ? { review: entry.review } : {}),
           ...(entry.continuation ? { continuation: entry.continuation } : {}),
+          ...(entry.model ? { model: entry.model } : {}),
+          ...(entry.effort ? { effort: entry.effort } : {}),
+          ...(entry.several_clones_quote ? { several_clones_quote: entry.several_clones_quote } : {}),
           tool_call_id: toolCallId,
         },
       );
@@ -280,6 +284,9 @@ function runtimeOutputDelegationKey(
       context: objectValue(entry.context),
       ...(entry.review ? { review: entry.review } : {}),
       ...(entry.continuation ? { continuation: entry.continuation } : {}),
+      ...(entry.model ? { model: entry.model } : {}),
+      ...(entry.effort ? { effort: entry.effort } : {}),
+      ...(entry.several_clones_quote ? { several_clones_quote: entry.several_clones_quote } : {}),
     })))
     .digest("hex");
   return `runtime_output:${digest}`;
@@ -316,16 +323,4 @@ function failedItem(
 
 function errorText(item: RunMaterializationItemSummary): string {
   return `${item.kind}:${item.error_code ?? item.status}:${item.error_message ?? ""}`;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function objectValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }

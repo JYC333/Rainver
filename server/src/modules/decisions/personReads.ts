@@ -4,10 +4,9 @@ import {
   givenOrSummary, ownGatedSummary, personReadEntry, pointerAt, projectParam, referenceOnly, type PersonReadInput, type ReadPointer,
 } from "../systemActions/personReadEntry.js";
 import { DecisionCaseService } from "./caseService.js";
+import { optionalObject, stringArray } from "../routeUtils/values.js";
 
 const deps = (db: Queryable) => new DecisionCaseService(db);
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 const project = (params: PersonReadInput["params"]) => requiredString(params.projectId, "project_id");
 const caseId = (params: PersonReadInput["params"]) => requiredString(params.caseId, "case_id");
 
@@ -18,15 +17,15 @@ const caseId = (params: PersonReadInput["params"]) => requiredString(params.case
  * `modelRow` drops it; the browser never receives it. A row without it is given as a summary-level one.
  */
 const MODEL = "model_content_released";
-const released = (row: unknown) => record(row)?.[MODEL] === true;
+const released = (row: unknown) => optionalObject(row)?.[MODEL] === true;
 /** Beside a Case detail on the model path alone (`modelPage`): the `derived_from` relation naming each source Thread it keeps. */
 const RELATIONS = "source_relation_ids";
 
 /** The model path's mark on Case rows: released when served in full and held so through the Case's own gate (`MODEL`). */
 async function caseModelBody(db: Queryable, reader: { spaceId: string; userId: string }, body: unknown) {
   const rows = Array.isArray(body) ? body : [body];
-  const full = await heldInFull(db, reader, rows.flatMap(row => typeof record(row)?.id === "string" ? [record(row)!.id as string] : []));
-  const mark = (row: unknown) => ({ ...record(row), [MODEL]: record(row)?.effective_access_level === "full" && full.has(record(row)?.id as string) });
+  const full = await heldInFull(db, reader, rows.flatMap(row => typeof optionalObject(row)?.id === "string" ? [optionalObject(row)!.id as string] : []));
+  const mark = (row: unknown) => ({ ...optionalObject(row), [MODEL]: optionalObject(row)?.effective_access_level === "full" && full.has(optionalObject(row)?.id as string) });
   return Array.isArray(body) ? rows.map(mark) : mark(body);
 }
 
@@ -36,7 +35,7 @@ async function caseModelBody(db: Queryable, reader: { spaceId: string; userId: s
  * when, and the source Threads it names.
  */
 function caseModelRow(row: unknown) {
-  const { [MODEL]: _released, [RELATIONS]: _relations, ...rest } = record(row) ?? {};
+  const { [MODEL]: _released, [RELATIONS]: _relations, ...rest } = optionalObject(row) ?? {};
   if (released(row)) return rest;
   const content = Object.fromEntries(["options", "criteria", "scores", "commitments"].filter(key => key in rest).map(key => [key, []]));
   return { ...rest, framing: null, ...content, effective_access_level: "summary" };
@@ -59,15 +58,15 @@ const input = (pointer: ReadPointer | null): ReadPointer | null => pointer && { 
  * Case's Commitments name the delivery Task each created by id alone.
  */
 function detailPointers(row: unknown): Array<ReadPointer | null> {
-  const relations = record(record(row)?.[RELATIONS]);
+  const relations = optionalObject(optionalObject(row)?.[RELATIONS]);
   return [
     casePointer(row),
-    ...strings(record(row)?.source_thread_ids).flatMap(thread => [
+    ...stringArray(optionalObject(row)?.source_thread_ids).flatMap(thread => [
       ownGatedSummary(typeof relations?.[thread] === "string" ? { resource_type: "object_relation", id: relations[thread] as string } : null),
       input(ownGatedSummary(pointerAt("inquiry_thread", { id: thread }))),
     ]),
-    ...(released(row) && Array.isArray(record(row)?.commitments) ? (record(row)!.commitments as unknown[]) : [])
-      .flatMap(commitment => record(commitment)?.created_delivery_task_id ? [referenceOnly(pointerAt("task", commitment, "created_delivery_task_id"))] : []),
+    ...(released(row) && Array.isArray(optionalObject(row)?.commitments) ? (optionalObject(row)!.commitments as unknown[]) : [])
+      .flatMap(commitment => optionalObject(commitment)?.created_delivery_task_id ? [referenceOnly(pointerAt("task", commitment, "created_delivery_task_id"))] : []),
   ];
 }
 
@@ -88,7 +87,7 @@ export const decisionPersonReads = {
     modelBody: caseModelBody, modelRow: caseModelRow,
     // Each Case served in full is recorded once per card, at the first display that serves it so (`recordsRowReads`).
     recordsRowReads: body => (Array.isArray(body) ? body : [])
-      .flatMap(row => record(row)?.effective_access_level === "full" && typeof record(row)?.id === "string" ? [record(row)!.id as string] : []),
+      .flatMap(row => optionalObject(row)?.effective_access_level === "full" && typeof optionalObject(row)?.id === "string" ? [optionalObject(row)!.id as string] : []),
     read: (service, identity, { params, query: q, redisplay, recordedRows }) =>
       service.listCases(identity, project(params), q.status || undefined, { record: !redisplay, recorded: recordedRows }),
   }),
@@ -99,12 +98,12 @@ export const decisionPersonReads = {
   case: personReadEntry({
     id: "decisions.cases.get", resource: "space_object", url: "/api/v1/projects/:projectId/decision-cases/:caseId", deps,
     pointers: detailPointers, modelBody: caseModelBody, modelRow: caseModelRow,
-    recordsReads: body => record(body)?.effective_access_level === "full",
+    recordsReads: body => optionalObject(body)?.effective_access_level === "full",
     read: (service, identity, { params, redisplay }) => service.getCase(identity, project(params), caseId(params), { record: !redisplay }),
     modelPage: async (service, identity, { params }, releasable) => {
       // The card's read already recorded this read; the model's copy records nothing again.
       const body = await service.getCase(identity, project(params), caseId(params), { record: false });
-      const threads = strings(body.source_thread_ids);
+      const threads = stringArray(body.source_thread_ids);
       const relations = await service.sourceRelations(identity.spaceId, caseId(params), threads);
       const named = (kept: readonly string[]) => Object.fromEntries(kept.flatMap(thread => relations.has(thread) ? [[thread, relations.get(thread)!]] : []));
       // Each Thread judged as the Case naming it alone.

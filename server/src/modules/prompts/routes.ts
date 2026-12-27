@@ -1,6 +1,7 @@
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import { readingGeneratedVersionReadable } from "./reading/generationAuthority.js";
+import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import { HttpError, dbPool, optionalString, params, query, resolveIdentity, sendRouteError } from "../routeUtils/common.js";
+import { dbPool, optionalString, query, resolveIdentity, sendRouteError, requireParam    } from "../routeUtils/common.js";
 import { PromptRepository } from "./repository.js";
 import { registerPromptOperationRoutes } from "./operations.js";
 
@@ -14,13 +15,7 @@ export function __setPromptRepositoryFactoryForTests(
 
 function repository(context: ModuleContext): PromptRepository {
   if (repositoryFactoryOverride) return repositoryFactoryOverride(context);
-  return new PromptRepository(dbPool(context.config));
-}
-
-function requireParam(request: FastifyRequest, name: string): string {
-  const value = params(request)[name];
-  if (!value) throw new HttpError(422, `${name} is required`);
-  return value;
+  return new PromptRepository(dbPool(context.config), readingGeneratedVersionReadable);
 }
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {

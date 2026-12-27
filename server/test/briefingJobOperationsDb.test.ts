@@ -3,7 +3,7 @@ import {afterEach,beforeEach,it,expect} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {briefingWorld,SPACE,PROJECT,OWNER,MEMBER,AGENT,PROFILE} from './support/briefingFixture.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {informationDigestModule} from '../src/modules/informationDigest/index.js';
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {ReadingPreferences} from '../src/modules/informationDigest/readingPreferences.js';

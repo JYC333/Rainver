@@ -1,3 +1,4 @@
+import { noteAtomText } from "./noteContentText.js";
 /**
  * The Reader document tree: the Tiptap/ProseMirror JSON that the server's
  * canonical reading writer stores and the web Reader (`ReadOnlyTiptapReader`)
@@ -122,6 +123,8 @@ function nodeText(node: unknown, depth: number): string {
   if (!takeNode() || !isRecord(node)) return "";
   if (typeof node.text === "string") return node.text;
   if (node.type === "hardBreak") return "\n";
+  const label = noteAtomText(node);
+  if (label !== undefined) return label;
   if (!Array.isArray(node.content)) return "";
   if (depth >= READER_MAX_NESTING_DEPTH) return flatText(node.content);
   return mapWithinBudget(node.content, child => nodeText(child, depth + 1)).join(node.type === "doc" ? "\n\n" : "");

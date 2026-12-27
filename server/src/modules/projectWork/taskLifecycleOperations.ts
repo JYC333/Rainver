@@ -3,8 +3,7 @@ import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} fro
 import type {ServerConfig} from '../../config.js';
 import {resolveAgentActorId} from '../../db/actorResolver.js';
 import {dbPool,HttpError,type Queryable} from '../routeUtils/common.js';
-import {contentReadSql,contentAccessLevelSql} from '../access/contentAccessSql.js';
-import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
+import {contentFullReadSql} from '../access/contentAccessSql.js';
 import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,lockAgentRunProjectBeforeActor} from '../projects/access.js';
 import {PgTaskRepository} from '../tasks/repository.js';
 import {deleteTask} from '../tasks/deleteTask.js';
@@ -27,8 +26,7 @@ class CompletionRefusal extends OperationBusinessError {
 async function readTask(db:Queryable,id:string,actor:OperationActor,deleted:boolean,lock=false):Promise<Task>{
   const row=(await db.query<Task>(`SELECT t.id,t.project_id FROM tasks t
     WHERE t.id=$1 AND t.space_id=$2 ${deleted?'':'AND t.deleted_at IS NULL'}
-    AND ${contentReadSql('task','t','$3')}
-    AND ${contentAccessLevelSql({definition:contentResourceDefinition('task')!,alias:'t',userExpr:'$3'})}='full'
+    AND ${contentFullReadSql('task','t','$3')}
     ${lock?'FOR UPDATE OF t':''}`,[id,actor.space_id,actor.on_behalf_of_user_id])).rows[0];
   if(!row)throw hidden();
   if(actor.run_id){

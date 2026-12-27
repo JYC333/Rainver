@@ -64,7 +64,6 @@ export interface SourceItemRow {
   last_seen_at: unknown;
   content_hash: string | null;
   excerpt: string | null;
-  library_status?: string | null;
   read_status?: string | null;
   first_opened_at?: unknown;
   last_opened_at?: unknown;

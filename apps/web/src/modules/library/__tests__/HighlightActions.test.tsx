@@ -57,7 +57,7 @@ it('takes a personal highlight only to a private Room in the Project the reader 
   fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'p2' } })
   fireEvent.click(screen.getByRole('button', { name: 'Open draft' }))
   await waitFor(() => expect(navigate).toHaveBeenCalledWith('/projects/p2/rooms?room=room-mine&new=1&reference=1'))
-  expect(rooms.create).toHaveBeenCalledWith({ project_id: 'p2', title: 'Briefing follow-up', personal: true })
+  expect(rooms.create).toHaveBeenCalledWith({ project_id: 'p2', title: 'Briefing follow-up', personal: true }, undefined, { spaceId: undefined })
   expect(projects.mainlineRoom).not.toHaveBeenCalled()
 })
 

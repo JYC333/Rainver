@@ -24,7 +24,9 @@
  *   read multiple pages.
  * - **Execute**: the bounded Gmail read (`gmailAgentReads.ts`) with the
  *   consent, the owner's current Project access, connection generation and
- *   running Run rechecked before every physical send.
+ *   running Run rechecked before every physical send. Where the owner alone
+ *   reads the answer, that consent comes with the connection
+ *   (`ensureGmailOwnerOnlyRead`) and nothing is asked.
  * - **Release gate** (separate audit transaction, must commit before the
  *   result leaves): rechecks the owner's Project access, person, Run, the
  *   audience (every reader reads the consent's Project), connection authority
@@ -39,28 +41,29 @@
  */
 import { GMAIL_AGENT_PAGE_SIZE, type GmailAgentReadInput, type GmailAgentReadOutput, type OperationActor, type RegisteredSystemActionDefinition } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
-import { getDbPool } from "../../../db/pool.js";
+import { getDbPool, getOperationAuditPool } from "../../../db/pool.js";
 import { runHostWorkOutsideOperation } from "../../../db/operationTransaction.js";
 import { lockActivePeople } from "../../access/activePerson.js";
 import { recordAgentDataRead } from "../../contentAccess/agentReads.js";
 import { audienceWithinProject, pluginDataFacts } from "../../plugins/dataAccess.js";
 import { actorReaders } from "../../plugins/releaseGate.js";
-import type { Queryable } from "../../routeUtils/common.js";
+import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import { persistRunContextTaint } from "../../runs/contextTaint.js";
 import { assertCurrentActor } from "../../systemActions/operations/actor.js";
 import { hidden, OperationError, OperationRefusal } from "../../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../../systemActions/operations/types.js";
 import { gmailAgentReadAvailable } from "./gmailAgentReadAvailability.js";
 import { gmailAgentTransportFailure } from "./gmailAgentReadErrors.js";
-import { runCarriesWithdrawnPrivateReadBinding } from "./gmailPrivateReadBinding.js";
 import { runToolRequest } from "../../runs/runToolRequest.js";
 import { runLaunchIsCurrent } from "./gmailApplicationUpdateRuns.js";
 import { readGmailForAgent, type GmailBackfillItem } from "./gmailAgentReads.js";
 import { GmailReadError, recheckGmailRead, type GmailReadSnapshot } from "./gmailReadAuthority.js";
-import { GMAIL_CONSENT_ID, gmailAgentReadConsentLive, gmailAgentReadConsentProject } from "./gmailAgentReadGrants.js";
+import { ensureGmailOwnerOnlyRead, GMAIL_CONSENT_ID, gmailAgentReadAdmitsSend, gmailAgentReadConsentProject } from "./gmailAgentReadGrants.js";
 import { assertProjectReadableLocked } from "../../projects/access.js";
 
-export const GMAIL_AGENT_READ_ACTION = "source.gmail.mail.read" as const;
+import { gmailReadDescriptor } from '../../plugins/coreDataToolDescriptors.js';
+
+export const GMAIL_AGENT_READ_ACTION = gmailReadDescriptor.pin.action_id;
 const CONSENT_ID = GMAIL_CONSENT_ID;
 const FACTS = Symbol("rainver.gmail.agent_read_facts");
 
@@ -82,8 +85,18 @@ const MESSAGES: Partial<Record<string, string>> = {
   gmail_agent_read_unavailable: "Gmail reading is not available in this conversation any more (the owner revoked it or turned it off, or the connection changed).",
   gmail_agent_read_audience_outside_project: "Someone who can read this conversation does not work in this Project, so mail is not read here. Ask in a conversation of the Project whose readers all work in it.",
   gmail_agent_read_mailbox_ambiguous: "The owner has several Gmail connections that allow Agent reads; ask which mailbox and pass mailbox_email.",
-  gmail_not_connected: "No Gmail connection here allows Agent reads. The owner connects Gmail and turns on Agent reads under Sources → Gmail.",
+  gmail_not_connected: "No Gmail connection here allows Agent reads. The owner connects Gmail, or turns Agent reads on, under Connectors → Gmail.",
+  gmail_agent_read_off: "The owner turned Agent reads off for this mailbox. They turn them on again under Connectors → Gmail.",
+  gmail_reauth_required: "Google no longer accepts this Gmail connection. The owner reconnects it under Connectors → Gmail; nothing else needs setting up for reads only they see.",
+  gmail_connection_changed: "The Gmail connection changed while it was being read. Read again; if others read this conversation, the owner allows this Project once more.",
 };
+
+/** Why no mailbox of the owner's can be read here, as something they can act on. Content-free. */
+async function unavailableReason(db: Queryable, spaceId: string, person: string): Promise<string> {
+  const rows = (await db.query<{ status: string }>(`SELECT status FROM gmail_connections WHERE space_id=$1 AND owner_user_id=$2`, [spaceId, person])).rows;
+  if (rows.some(row => row.status === "active")) return "gmail_agent_read_off";
+  return rows.some(row => row.status === "reauth_required") ? "gmail_reauth_required" : "gmail_not_connected";
+}
 
 function refuse(status: 409 | 422 | 429, code: string, extra: Record<string, unknown> = {}): OperationRefusal {
   return new OperationRefusal(status, "sources", MESSAGES[code] ?? code.replaceAll("_", " "), { code, ...extra });
@@ -116,11 +129,9 @@ async function candidateConnections(db: Queryable, spaceId: string, person: stri
 /**
  * The one connection the call reads, or a fixed refusal the model may see. Its reply reaches the whole
  * conversation, so the owner's mailbox addresses are listed only when the audience is the owner alone; a
- * Room or the mainline gets the fixed code without them. A Run a withdrawn private-read card started reads
- * nothing (`gmailPrivateReadBinding.ts`).
+ * Room or the mainline gets the fixed code without them.
  */
 async function chooseConnection(db: Queryable, actor: OperationActor, input: GmailAgentReadInput, audience: readonly string[] | null): Promise<{ id: string; mailbox_email: string }> {
-  if (await runCarriesWithdrawnPrivateReadBinding(db, actor)) throw refuse(409, "gmail_agent_read_unavailable");
   const chosen = await candidateConnections(db, actor.space_id, actor.on_behalf_of_user_id!, input.mailbox_email);
   if (!chosen.length) throw refuse(409, "gmail_not_connected");
   if (chosen.length > 1) {
@@ -137,8 +148,7 @@ export function gmailAgentReadRegistration(definitions: ReadonlyMap<string, Regi
     async resolve(db, raw, actor) {
       // The connection the call reads is the resource a consent request names (ADR 0033); unresolved stays null.
       const person = actor.principal.kind === "agent" ? actor.on_behalf_of_user_id : null;
-      const withdrawn = person ? await runCarriesWithdrawnPrivateReadBinding(db, actor) : false;
-      const chosen = withdrawn || !person ? [] : await candidateConnections(db, actor.space_id, person, (raw as GmailAgentReadInput).mailbox_email);
+      const chosen = !person ? [] : await candidateConnections(db, actor.space_id, person, (raw as GmailAgentReadInput).mailbox_email);
       return { authority: `gmail_agent_read:${actor.run_id ?? "none"}`, targets: { run_id: actor.run_id }, resourceType: "gmail_connection", resourceId: chosen.length === 1 ? chosen[0]!.id : null };
     },
     async authorize(db, raw, actor, scope) {
@@ -151,17 +161,25 @@ export function gmailAgentReadRegistration(definitions: ReadonlyMap<string, Regi
       // with the fixed code whatever the connections are.
       if (available && probe.withinProject === false) throw refuse(409, "gmail_agent_read_audience_outside_project");
       // The consent is per mailbox: decide which one before asking whether the owner allowed it.
-      const facts = available
-        ? await pluginDataFacts(db, config, actor, GMAIL_AGENT_READ_ACTION, false, (await chooseConnection(db, actor, raw as GmailAgentReadInput, probe.audience)).id)
-        : probe;
+      if (!available) throw refuse(409, await unavailableReason(db, actor.space_id, actor.on_behalf_of_user_id));
+      const connectionId = (await chooseConnection(db, actor, raw as GmailAgentReadInput, probe.audience)).id;
+      const factsNow = () => pluginDataFacts(db, config, actor, GMAIL_AGENT_READ_ACTION, false, connectionId);
+      let facts = await factsNow();
+      // Where the owner alone reads the answer, a connected mailbox needs no further choice. Its consent is written in a
+      // transaction of its own (this one is read-only), on the pool that never waits for operations to finish.
+      if (facts && facts !== "pin_mismatch" && facts.requestable && facts.audience?.length === 1) {
+        const [spaceId, ownerUserId, runId] = [actor.space_id, actor.on_behalf_of_user_id, actor.run_id];
+        if (await runHostWorkOutsideOperation(() => withQueryableTransaction(getOperationAuditPool(config.databaseUrl!), tx =>
+          ensureGmailOwnerOnlyRead(tx, config, { spaceId, ownerUserId, runId, connectionId })))) facts = await factsNow();
+      }
       if (!facts || facts === "pin_mismatch") throw new OperationError("operation_not_granted", 403);
       // A reader of this conversation is outside the consent's Project (or, with no consent yet, the conversation's
       // Project, which a new consent would bind): refused with a fixed code, never a new card.
-      if (available && facts.withinProject === false) throw refuse(409, "gmail_agent_read_audience_outside_project");
+      if (facts.withinProject === false) throw refuse(409, "gmail_agent_read_audience_outside_project");
       scope.policyFacts = {
         plugin_data_class: "sensitive",
-        plugin_data_consent: available && facts.consent,
-        plugin_data_requestable: available && facts.requestable,
+        plugin_data_consent: facts.consent,
+        plugin_data_requestable: facts.requestable,
         ...(facts.isolated === false ? { plugin_data_isolated: false } : {}),
       };
     },
@@ -190,7 +208,8 @@ export function gmailAgentReadRegistration(definitions: ReadonlyMap<string, Regi
             query: input.query ?? null, max: input.max_messages ?? GMAIL_AGENT_PAGE_SIZE.default,
             pageToken: input.page_token, prepareBackfill: input.prepare_application_backfill,
             signal: invocation?.signal ?? new AbortController().signal,
-            // Revocation, the opt-out, a changed connection, the owner losing the Project or the Run ending
+            // Revocation, the opt-out, a changed connection, the owner losing the Project, another reader of the
+            // conversation (or, for a read only the owner hears, any other reader) or the Run ending
             // stops the read before its next send. Order: each of those takes effect when its transaction
             // commits; every physical send is admitted by a fresh read of committed state immediately before
             // it leaves, and no lock is held across the network call. A change committed before that read
@@ -199,7 +218,7 @@ export function gmailAgentReadRegistration(definitions: ReadonlyMap<string, Regi
             // takes, so it withholds it.
             authorizeSend: async (db) => {
               const running = (await db.query(`SELECT 1 FROM runs WHERE id=$1 AND space_id=$2 AND status='running'`, [actor.run_id, actor.space_id])).rows.length > 0;
-              if (!running || !await gmailAgentReadConsentLive(db, { spaceId: actor.space_id, ownerUserId: person, grantId })) throw new GmailReadError(409, "gmail_agent_read_unavailable");
+              if (!running || !await gmailAgentReadAdmitsSend(db, { spaceId: actor.space_id, ownerUserId: person, runId: actor.run_id!, connectionId: connection.id, grantId, projectId })) throw new GmailReadError(409, "gmail_agent_read_unavailable");
             },
           });
         });
@@ -250,7 +269,6 @@ export async function releaseGmailAgentRead(db: Queryable, config: ServerConfig,
   const readers = (await actorReaders(db, actor)).readers;
   if (!readers.includes(person) || !await audienceWithinProject(db, actor.space_id, facts.projectId, readers)) throw withheld();
   try { await recheckGmailRead(db, facts.snapshot); } catch { throw withheld(); }
-  if (await runCarriesWithdrawnPrivateReadBinding(db, actor)) throw withheld();
   if (!await gmailAgentReadAvailable(db, { spaceId: actor.space_id, userId: person, sessionId: run.session_id, runId: run.id })) throw withheld();
   const consent = await pluginDataFacts(db, config, actor, GMAIL_AGENT_READ_ACTION, true, facts.snapshot.connectionId);
   if (!consent || consent === "pin_mismatch" || !consent.consent || consent.grantId !== facts.grantId) throw withheld();
@@ -270,9 +288,9 @@ export async function releaseGmailAgentRead(db: Queryable, config: ServerConfig,
     resourceType: "gmail_message", resourceIds: facts.messageIds, dataClass: "sensitive", grantId: facts.grantId,
   });
   await db.query(
-    `INSERT INTO gmail_read_audit_events (id,space_id,owner_user_id,actor_user_id,gmail_connection_id,project_id,selection_id,operation,backfill_selection,
-       google_thread_id,item_count,truncated,request_id,run_id,agent_id,accessed_at)
-     VALUES (gen_random_uuid()::text,$1,$2,$2,$3,$9,NULL,'agent_read',$10::jsonb,NULL,$4,$5,$6,$7,$8,clock_timestamp())`,
+    `INSERT INTO gmail_read_audit_events (id,space_id,owner_user_id,actor_user_id,gmail_connection_id,project_id,operation,backfill_selection,
+       item_count,truncated,request_id,run_id,agent_id,accessed_at)
+     VALUES (gen_random_uuid()::text,$1,$2,$2,$3,$9,'agent_read',$10::jsonb,$4,$5,$6,$7,$8,clock_timestamp())`,
     [actor.space_id, person, facts.snapshot.connectionId, facts.messageIds.length, facts.truncated, facts.requestId.slice(0, 128) || run.id, run.id, actor.agent_id ?? actor.principal.id, facts.projectId, facts.backfill ? JSON.stringify(facts.backfill) : null],
   );
 }

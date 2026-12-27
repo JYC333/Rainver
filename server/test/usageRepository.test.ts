@@ -164,10 +164,10 @@ describe("usage repository", () => {
     await new PgUsageRepository(db).aggregate({ ...baseFilters, view: "all_visible" });
 
     const sql = db.calls[0]!.sql;
-    expect(sql).toContain("FROM space_memberships content_member");
-    expect(sql).toContain("FROM content_access_grants content_grant");
+    expect(sql).toContain("access_spaces($4)");
+    expect(sql).toContain("access_grants($4, 'token_usage_event')");
     expect(sql).toContain("ELSE 'summary' END AS group_key");
-    expect(sql.indexOf("FROM space_memberships content_member")).toBeLessThan(sql.indexOf("GROUP BY GROUPING SETS"));
+    expect(sql.indexOf("access_spaces($4)")).toBeLessThan(sql.indexOf("GROUP BY GROUPING SETS"));
     expect(db.calls[0]!.params?.slice(0, 4)).toEqual([
       baseFilters.from,
       baseFilters.to,
@@ -187,9 +187,7 @@ describe("usage repository", () => {
     await new PgUsageRepository(db).aggregate({ ...baseFilters, view: "all_visible" });
 
     const sql = db.calls[0]!.sql;
-    expect(sql).toContain("spaces content_oversight_space");
-    expect(sql).toContain("content_oversight_space.oversight_mode <> 'none'");
-    expect(sql).toContain("content_oversight_member.role IN ('owner', 'admin')");
+    expect(sql).toContain("access_overseen_spaces($4)");
   });
 
   it("parameterizes subject, session, and custom dimension filters", async () => {

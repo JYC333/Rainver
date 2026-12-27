@@ -1,8 +1,7 @@
 import type { ReaderSourceVersions as VersionsPage } from '@rainver/protocol';
 import type { ServerConfig } from '../../config.js';
 import { HttpError, dateIso, type Queryable, type SpaceUserIdentity } from '../routeUtils/common.js';
-import { contentAccessLevelSql, contentReadSql, roomRunReadAccessSql } from '../access/contentAccessSql.js';
-import { contentResourceDefinition } from '../access/contentAccessRegistry.js';
+import { contentFullReadSql, roomRunReadAccessSql } from '../access/contentAccessSql.js';
 import { sourceDerivedArtifactReadableClause } from '../sources/sourceItemAccess.js';
 import { PgReaderRepository } from './repository.js';
 
@@ -22,7 +21,7 @@ export class ReaderSourceVersions {
   async list(identity: SpaceUserIdentity, itemId: string, offset: number): Promise<VersionsPage> {
     const current = await this.parent(identity, itemId);
     const full = (type: 'source_snapshot' | 'artifact', alias: string) =>
-      `${contentReadSql(type, alias, '$3')} AND ${contentAccessLevelSql({ definition: contentResourceDefinition(type)!, alias, userExpr: '$3' })} = 'full'`;
+      `${contentFullReadSql(type, alias, '$3')}`;
     const rows = (await this.db.query<{ id: string; captured_at: Date | string; artifact_id: string }>(
       `SELECT ss.id, ss.captured_at, ss.artifact_id FROM source_snapshots ss
        JOIN artifacts a ON a.space_id = ss.space_id AND a.id = ss.artifact_id

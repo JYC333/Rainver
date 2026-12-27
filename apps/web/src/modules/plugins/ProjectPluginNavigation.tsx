@@ -47,11 +47,13 @@ export function projectNavClass(isActive: boolean, className?: string) {
 }
 
 export function ProjectPluginNavLink({
-  pluginId, entryId, onNavigate, to, className, icon: Icon,
+  pluginId, entryId, onNavigate, to, className, plain, icon: Icon,
 }: {
   pluginId: string;
   entryId: string;
-  onNavigate: () => void;
+  onNavigate?: () => void;
+  /** `className` is the whole look, for a row that is not the vertical list. */
+  plain?: boolean;
   /** Another route for the same entry (the standalone entry); the Project's own route by default. */
   to?: string;
   className?: string;
@@ -61,15 +63,30 @@ export function ProjectPluginNavLink({
   const { t } = useAppTranslation();
   const entry = projectPluginEntry(pluginId, entryId);
   if (!entry) return null;
-  return <NavLink onClick={onNavigate} to={to ?? spacePath(spaceId, `/projects/${projectId}${entry.path}`)} className={({ isActive }) => projectNavClass(isActive, className)}>
+  return <NavLink onClick={onNavigate} to={to ?? spacePath(spaceId, `/projects/${projectId}${entry.path}`)} className={({ isActive }) => plain ? className ?? '' : projectNavClass(isActive, className)}>
     {Icon && <Icon className="size-4 shrink-0" aria-hidden />}{t(`modules.${entry.module_id}`, { defaultValue: entry.label })}
   </NavLink>;
+}
+
+/** The Project-area entries every enabled package offers here, for a menu or a list of links. */
+export function useProjectPluginEntries(projectId: string, exclude?: string) {
+  const { spaceId = '' } = useParams();
+  const { t } = useAppTranslation();
+  const reaches = useProjectPluginReach(projectId || null);
+  return bundledOperationPlugins.filter(p => p.manifest.id !== exclude && reaches(p.manifest)).flatMap(p =>
+    p.manifest.web?.entries.filter(e => e.placements.includes('project.area')).flatMap(e => {
+      const entry = projectPluginEntry(p.manifest.id, e.id);
+      return entry ? [{
+        id: `${p.manifest.id}:${e.id}`, to: spacePath(spaceId, `/projects/${projectId}${entry.path}`),
+        label: t(`modules.${entry.module_id}`, { defaultValue: entry.label }),
+      }] : [];
+    }) ?? []);
 }
 
 function EnabledProjectPluginNavigation({
   onNavigate, exclude
 }: {
-  onNavigate: () => void;
+  onNavigate?: () => void;
   exclude?: string;
 }) {
   const { projectId = '' } = useParams();
@@ -84,7 +101,7 @@ function EnabledProjectPluginNavigation({
 export function ProjectPluginNavigation({
   onNavigate, exclude
 }: {
-  onNavigate: () => void;
+  onNavigate?: () => void;
   exclude?: string;
 }) {
   if (!bundledOperationPlugins.some(p => p.manifest.web?.entries.some(e => e.placements.includes('project.area')))) return null;

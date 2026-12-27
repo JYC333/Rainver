@@ -1,31 +1,35 @@
-import { STOPPED_MERGE_STATUSES } from "../hosts/index.js";
+import { STOPPED_MERGE_STATUSES } from "../hosts/taskMergeStatuses.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentAttentionQuery, AgentAttentionPage, AgentAttentionRevision, AgentAttentionReadRequest, AgentWorkItem, WorkspaceIntegrationNotice } from "@rainver/protocol";
-import { attentionUnreadBadge } from "@rainver/protocol";
+import { ATTENTION_RETENTION_HOURS, workPromptsUnread, RUN_STATUS_VALUES, RUN_TERMINAL_STATUS_VALUES } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { HttpError } from "../routeUtils/common.js";
-import { contentReadSql, contentAccessLevelSql, runReadSql, proposalReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
+import { contentReadSql, contentAccessLevelSql, runReadSql, runRowReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { responsibleUserSql, responsibleAgentSql } from "../projectWork/index.js";
-import { visibleRoomTranscriptAgainstHeadSql, openHumanQuestionSql, attentionSessionReadSql } from "../sessions/index.js";
+import { visibleRoomTranscriptAgainstHeadSql, messageStartedRunSql, openHumanQuestionSql, attentionSessionReadSql, replyRevisionSql } from "../sessions/index.js";
 import { conversationIntegrationSummaries, integrationSessionKey, type ConversationIntegrationSummary } from "../projectFolders/workspaceIntegrationSummary.js";
 import { firstWorkPage } from "./readModel.js";
-import type { WorkRunFacts } from "./semantics.js";
+import { currentRunRules, type CurrentRunFacts } from "./semantics.js";
+import { subjectId } from "./subjectIdentity.js";
 export interface WorkTarget {
   space_id: string;
   identity: AgentWorkItem["identity"];
 }
-export interface RunFact extends WorkRunFacts {
+export interface RunFact extends CurrentRunFacts {
   /** Database-owned status change counter (`runs.status_version`). */
   status_version?: number;
   reading_background?: boolean;
+  /**
+   * Its conversation's transcript shows this Run's reply, or its turn when it
+   * ended without one: opening the conversation is what reads it.
+   */
+  in_transcript?: boolean;
   workspace_merge_run?: boolean;
   workspace_merge_outcome?: Exclude<WorkspaceIntegrationNotice["outcome"], "repair_started"> | null;
   agent_name?: string | null;
   runtime_key?: string | null;
   automation_id: string | null;
-  routine_background?: boolean;
-  is_workspace_merge?: boolean;
   workflow_execution_id: string | null;
   autonomy_tick_id: string | null;
   autonomy_candidate_id: string | null;
@@ -46,7 +50,6 @@ export interface RunFact extends WorkRunFacts {
   started_at: string | null;
   attempt_id: string | null;
   result_at: string | null;
-  retry_superseded: boolean;
   retry_of_run_id: string | null;
   run_role: "execution" | "coordinator";
   task_run_role: string | null;
@@ -69,7 +72,17 @@ export interface RunFact extends WorkRunFacts {
   is_chat_turn: boolean;
   pending_delegations: boolean;
   superseded_by_delegation_continuation: boolean;
+  /** Digest of the row as the database returned it; see `previousRuns` of `facts`. */
+  fact_version?: string;
 }
+/** A Run's dependencies before the ones the viewer may not read are left out. */
+const declaredDependencies = new WeakMap<RunFact, readonly string[]>();
+/** A conversation the viewer reads in which an Agent Run they may not read is unfinished. Carries nothing of the Run. */
+export interface ActiveSession {
+  space_id: string;
+  session_id: string;
+}
+const UNFINISHED_STATUSES = RUN_STATUS_VALUES.filter(status => !(RUN_TERMINAL_STATUS_VALUES as readonly string[]).includes(status));
 export interface TaskFact {
   id: string;
   space_id: string;
@@ -112,28 +125,67 @@ export interface OwnActivity {
   session_id: string;
   at: string;
 }
-export function subjectId(subject: AgentAttentionRevision): string {
-  switch (subject.kind) {
-    case "message":
-      return subject.message_id;
-    case "run_result":
-    case "run_decision":
-      return subject.run_id;
-    case "authorization":
-      return subject.authorization_request_id;
-    case "proposal":
-      return subject.proposal_id;
-    case "task":
-      return subject.task_id;
-    case "task_merge":
-      return subject.merge_id;
-  }
-}
 const level = (kind: string, alias: string) => contentAccessLevelSql({
   definition: contentResourceDefinition(kind)!,
   alias,
   userExpr: "$1"
 });
+
+// The persisted facts `currentRunRules` reads, selected the same way for the
+// Runs a viewer reads and for the ones they do not. `r` is the Run row (after
+// BACKGROUND_FIELDS for ROUTINE_BACKGROUND_SQL), `fields.contract` its contract.
+const BACKGROUND_FIELDS = `COALESCE(
+        -- Tidying a Project's documents: after a turn captured something, or asked for by hand.
+        fields.contract #>> '{policy_context_json,managed_execution}'='project_work_docs'
+        -- A question about a PDF is answered where it was asked.
+        OR fields.contract #>> '{policy_context_json,managed_execution}'='reader_question'
+        OR r.trigger_origin IN ('system','job') AND (
+          fields.contract #>> '{workflow_input_json,gmail_digest,delivery_id}' IS NOT NULL
+          OR fields.contract #>> '{policy_context_json,managed_execution}'='gmail_digest'
+          OR fields.contract #>> '{workflow_input_json,phd_search,revision}' IS NOT NULL
+          OR (fields.contract #>> '{policy_context_json,managed_execution}'='source_annotation'
+            AND fields.contract #>> '{source,id}'='source_annotation:' || r.space_id)
+        ),false) AS domain_background,
+        COALESCE(r.trigger_origin IN ('system','job') AND (
+          fields.contract->'workflow_input_json'->'source_goal'->>'purpose'='collect'
+          OR fields.contract->'workflow_input_json'->'information_briefing'->>'scope_key' LIKE 'following:%'
+        ),false) AS reading_background`;
+const ROUTINE_BACKGROUND_SQL = `(r.reading_background OR r.domain_background OR r.trigger_origin='autonomous' OR
+        (r.trigger_origin='automation' AND COALESCE(origin.trigger_type,workflow_origin.trigger_type) IS DISTINCT FROM 'manual'))
+        AND NOT r.is_workspace_merge`;
+const RETRY_SUPERSEDED_SQL = `EXISTS (SELECT 1 FROM messages superseded WHERE superseded.space_id=r.space_id AND superseded.run_id=r.id AND superseded.role='assistant' AND superseded.metadata_json->>'retry_superseded'='true')`;
+const ORIGIN_JOINS = `LEFT JOIN LATERAL (
+      SELECT ar.automation_id,ar.workflow_execution_id,ar.trigger_type FROM automation_runs ar
+      JOIN automations auto ON auto.id=ar.automation_id AND auto.space_id=r.space_id
+      WHERE ar.run_id=r.id ORDER BY ar.created_at DESC,ar.id LIMIT 1
+    ) origin ON true
+    LEFT JOIN LATERAL (
+      SELECT linked.id,linked.automation_id,linked.trigger_type FROM (
+        SELECT execution.id,execution.automation_id,execution.trigger_type
+        FROM workflow_executions execution
+        WHERE execution.space_id=r.space_id AND execution.root_run_id=r.id
+        UNION ALL
+        SELECT execution.id,execution.automation_id,execution.trigger_type
+        FROM workflow_execution_node_runs node_run
+        JOIN workflow_execution_nodes node ON node.id=node_run.node_id AND node.space_id=node_run.space_id
+        JOIN workflow_executions execution ON execution.id=node.execution_id AND execution.space_id=node.space_id
+        WHERE node_run.run_id=r.id AND node_run.space_id=r.space_id
+      ) linked ORDER BY linked.id LIMIT 1
+    ) workflow_origin ON true`;
+const TASK_LINK_JOINS = `LEFT JOIN LATERAL (SELECT array_agg(DISTINCT tr.task_id) AS task_ids,min(tr.role) AS role
+      FROM task_runs tr WHERE tr.run_id=r.id AND tr.space_id=r.space_id) links ON true
+    LEFT JOIN LATERAL (
+      SELECT linked.source_task_id,linked.plan_id,linked.plan_node_id FROM (
+        SELECT p.source_task_id,p.id AS plan_id,pnr.plan_node_id,0 AS priority
+        FROM plan_node_runs pnr JOIN plan_nodes pn ON pn.id=pnr.plan_node_id AND pn.space_id=pnr.space_id
+        JOIN plan_versions pv ON pv.id=pn.plan_version_id AND pv.space_id=pn.space_id
+        JOIN plans p ON p.id=pv.plan_id AND p.space_id=pv.space_id
+        WHERE pnr.run_id=r.id AND pnr.space_id=r.space_id
+        UNION ALL
+        SELECT p.source_task_id,p.id,NULL::varchar,1 FROM plans p
+        WHERE p.root_run_id=r.id AND p.space_id=r.space_id
+      ) linked ORDER BY linked.priority,linked.plan_id,linked.plan_node_id LIMIT 1
+    ) plan_link ON true`;
 
 /** Batched source queries and one neighbor query per frontier; no trace/event bodies. */
 export class AgentAttentionRepository {
@@ -270,7 +322,13 @@ export class AgentAttentionRepository {
     userId: string,
     target?: WorkTarget,
     purpose: "display" | "read_state" = "display",
-    options?: { selectedRunIds?: readonly string[]; includeReads?: boolean },
+    options?: {
+      selectedRunIds?: readonly string[]; includeReads?: boolean;
+      /** Runs already loaded for this viewer. The whole query still runs, with every
+       * access predicate, but a row it returns unchanged is not sent and parsed
+       * again: the object given here stands for it. */
+      previousRuns?: readonly RunFact[];
+    },
   ): Promise<{
     runs: RunFact[];
     tasks: TaskFact[];
@@ -278,14 +336,17 @@ export class AgentAttentionRepository {
     extras: ExtraSubject[];
     activity: OwnActivity[];
     integrations: Map<string, ConversationIntegrationSummary>;
+    /** Only Runs absent from `runs`: they are never named past this point. */
+    unreadable: ActiveSession[];
   }> {
     const selectedIds = options?.selectedRunIds !== undefined
       ? [...options.selectedRunIds]
       : target ? await this.targetRunIds(userId, target) : null;
     if (selectedIds && selectedIds.length === 0) {
-      return { runs: [], tasks: [], reads: [], extras: [], activity: [], integrations: new Map() };
+      return { runs: [], tasks: [], reads: [], extras: [], activity: [], integrations: new Map(), unreadable: [] };
     }
-    const runs = await this.db.query<RunFact>(`WITH readable AS MATERIALIZED (
+    const previous = new Map(options?.previousRuns?.map(run => [run.id, run]));
+    const loaded = await this.db.query<RunFact & { fact_ids: string[] | null }>(`WITH readable AS MATERIALIZED (
       SELECT r.id,r.space_id,r.execution_kind,r.agent_id,r.status,r.status_version,r.owner_user_id,r.instructed_by_user_id,
         r.project_id,r.session_id,r.parent_run_id,r.root_run_id,r.cause_run_id,r.delegation_id,
         r.trigger_origin,r.run_role,r.run_group_id,r.created_at,r.started_at,r.ended_at,r.runtime_key,
@@ -295,20 +356,11 @@ export class AgentAttentionRepository {
         fields.output->'waiting_for_results'->>'scope' AS wait_scope,
         fields.output->'waiting_for_results'->'depends_on_run_ids' AS dependencies,
         CASE WHEN fields.contract->'source'->>'kind' IS NOT NULL THEN jsonb_build_object('kind',fields.contract->'source'->>'kind','id',fields.contract->'source'->>'id') END AS contract_source,
-        COALESCE(r.trigger_origin IN ('system','job') AND (
-          fields.contract #>> '{workflow_input_json,gmail_digest,delivery_id}' IS NOT NULL
-          OR fields.contract #>> '{policy_context_json,managed_execution}'='gmail_digest'
-          OR fields.contract #>> '{workflow_input_json,phd_search,revision}' IS NOT NULL
-          OR (fields.contract #>> '{policy_context_json,managed_execution}'='source_annotation'
-            AND fields.contract #>> '{source,id}'='source_annotation:' || r.space_id)
-        ),false) AS domain_background,
-        COALESCE(r.trigger_origin IN ('system','job') AND (
-          fields.contract->'workflow_input_json'->'source_goal'->>'purpose'='collect'
-          OR fields.contract->'workflow_input_json'->'information_briefing'->>'scope_key' LIKE 'following:%'
-        ),false) AS reading_background,
+        ${BACKGROUND_FIELDS},
         fields.contract->>'workspace_merge_change_set_id' AS workspace_merge_change_set_id,
         fields.turn->>'retry_of_run_id' AS retry_of_run_id,
         fields.turn->>'schema_version'='chat_turn.v1' AS is_chat_turn,
+        fields.turn->>'user_message_id' AS asked_message_id,
         r.error_json->>'authorization_request_id' AS authorization_request_id,
         r.error_json->>'supervisor_review'='true' AS supervisor_review,
         ${level("run", "r")} AS effective_level
@@ -319,7 +371,7 @@ export class AgentAttentionRepository {
         SELECT r.output_json #> '{}' AS output, r.model_override_json->'chat_turn' AS turn,
                r.contract_snapshot_json #> '{}' AS contract OFFSET 0
       ) fields
-      WHERE ${runReadSql("$1")} AND ($2::varchar[] IS NULL OR r.id=ANY($2))
+      WHERE ${runRowReadSql("$1")} AND ($2::varchar[] IS NULL OR r.id=ANY($2))
     ),
     session_refs AS (
       SELECT DISTINCT r.space_id,r.session_id
@@ -345,19 +397,17 @@ export class AgentAttentionRepository {
         ON path_head.id=s.head_message_id
        AND path_head.space_id=s.space_id
        AND path_head.session_id=s.id
-    )
-    SELECT r.id,r.space_id,r.execution_kind,r.agent_id,r.status,r.status_version,r.owner_user_id,r.instructed_by_user_id,
+    ),
+    facts AS MATERIALIZED (SELECT r.id,r.space_id,r.execution_kind,r.agent_id,r.status,r.status_version,r.owner_user_id,r.instructed_by_user_id,
       CASE WHEN r.effective_level='full' THEN left(agent.name,500) END AS agent_name,r.runtime_key,
       COALESCE(r.project_id,g.project_id,s.project_id) AS project_id,project.name AS project_name,r.session_id,r.parent_run_id,r.root_run_id,r.cause_run_id,r.delegation_id,
-      r.trigger_origin,r.run_role,r.run_group_id,r.contract_source,r.reading_background,
+      r.trigger_origin,r.run_role,r.run_group_id,r.contract_source,r.reading_background,r.domain_background,
       r.workspace_merge_change_set_id IS NOT NULL AS workspace_merge_run,
       COALESCE(origin.automation_id,workflow_origin.automation_id) AS automation_id,COALESCE(origin.workflow_execution_id,workflow_origin.id) AS workflow_execution_id,ac.id AS autonomy_candidate_id,ac.launch_tick_id AS autonomy_tick_id,
       COALESCE((r.wait_flags->>'waiting_for_quota')::boolean,false) AS wait_quota,COALESCE((r.wait_flags->>'waiting_for_turn')::boolean,false) AS wait_turn,
       r.wait_scope,
       r.is_workspace_merge,
-      (r.reading_background OR r.domain_background OR r.trigger_origin='autonomous' OR
-        (r.trigger_origin='automation' AND COALESCE(origin.trigger_type,workflow_origin.trigger_type) IS DISTINCT FROM 'manual'))
-        AND NOT r.is_workspace_merge AS routine_background,
+      ${ROUTINE_BACKGROUND_SQL} AS routine_background,
       CASE WHEN jsonb_typeof(r.dependencies)='array' THEN r.dependencies ELSE '[]'::jsonb END AS dependency_run_ids,
       r.effective_level AS access_level,r.created_at::text,r.started_at::text,r.ended_at::text,
       CASE WHEN g.id IS NOT NULL THEN jsonb_build_object('id',g.id,'session_id',g.session_id) END AS "group",
@@ -372,13 +422,15 @@ export class AgentAttentionRepository {
       plan_link.source_task_id AS plan_task_id,plan_link.plan_id,plan_link.plan_node_id,
       gm.role AS task_role,a.id AS attempt_id,a.ended_at::text AS result_at,
       r.retry_of_run_id,
-      EXISTS (SELECT 1 FROM messages superseded WHERE superseded.space_id=r.space_id AND superseded.run_id=r.id AND superseded.role='assistant' AND superseded.metadata_json->>'retry_superseded'='true') AS retry_superseded,
+      ${RETRY_SUPERSEDED_SQL} AS retry_superseded,
       pending_authorization.id AS authorization_request_id,
       (r.authorization_request_id IS NULL OR pending_authorization.id IS NOT NULL) AS authorization_pending,
       COALESCE(r.supervisor_review,false) AS supervisor_review,
       COALESCE(m.id,merge_notice.id) AS message_id,COALESCE(m.created_at,merge_notice.created_at)::text AS message_at,
+      CASE WHEN m.id IS NOT NULL THEN m.session_id=COALESCE(r.session_id,g.session_id)
+           ELSE COALESCE(merge_notice.id,asked.id) IS NOT NULL END AS in_transcript,
       CASE WHEN m.id IS NULL THEN merge_notice.outcome END AS workspace_merge_outcome,
-      CASE WHEN m.id IS NOT NULL THEN md5(COALESCE(a.id,'') || m.content || COALESCE(m.metadata_json->>'awaiting_answer','false'))
+      CASE WHEN m.id IS NOT NULL THEN ${replyRevisionSql("m", "a.id")}
            WHEN merge_notice.id IS NOT NULL THEN merge_notice.revision END AS message_revision,
       ${openHumanQuestionSql("m", "r")} AS question_open,
       COALESCE(r.instructed_by_user_id,r.owner_user_id) AS question_user_id,
@@ -415,43 +467,13 @@ export class AgentAttentionRepository {
     ) room_handoff ON true
     LEFT JOIN projects project ON project.id=COALESCE(r.project_id,g.project_id,s.project_id)
       AND project.space_id=r.space_id AND ${projectReadAccessSql("project.space_id", "project.id", "$1")}
-    LEFT JOIN LATERAL (
-      SELECT ar.automation_id,ar.workflow_execution_id,ar.trigger_type FROM automation_runs ar
-      JOIN automations auto ON auto.id=ar.automation_id AND auto.space_id=r.space_id
-      WHERE ar.run_id=r.id ORDER BY ar.created_at DESC,ar.id LIMIT 1
-    ) origin ON true
-    LEFT JOIN LATERAL (
-      SELECT linked.id,linked.automation_id,linked.trigger_type FROM (
-        SELECT execution.id,execution.automation_id,execution.trigger_type
-        FROM workflow_executions execution
-        WHERE execution.space_id=r.space_id AND execution.root_run_id=r.id
-        UNION ALL
-        SELECT execution.id,execution.automation_id,execution.trigger_type
-        FROM workflow_execution_node_runs node_run
-        JOIN workflow_execution_nodes node ON node.id=node_run.node_id AND node.space_id=node_run.space_id
-        JOIN workflow_executions execution ON execution.id=node.execution_id AND execution.space_id=node.space_id
-        WHERE node_run.run_id=r.id AND node_run.space_id=r.space_id
-      ) linked ORDER BY linked.id LIMIT 1
-    ) workflow_origin ON true
+    ${ORIGIN_JOINS}
     LEFT JOIN LATERAL (SELECT candidate.id,candidate.launch_tick_id FROM autonomy_candidates candidate
       WHERE candidate.run_id=r.id AND candidate.space_id=r.space_id ORDER BY candidate.id LIMIT 1) ac ON true
     LEFT JOIN authorization_requests pending_authorization ON pending_authorization.id=r.authorization_request_id
       AND pending_authorization.space_id=r.space_id AND pending_authorization.run_id=r.id AND pending_authorization.status='pending'
     LEFT JOIN agent_run_group_members gm ON gm.group_id=r.run_group_id AND gm.agent_id=r.agent_id AND gm.space_id=r.space_id
-    LEFT JOIN LATERAL (SELECT array_agg(DISTINCT tr.task_id) AS task_ids,min(tr.role) AS role
-      FROM task_runs tr WHERE tr.run_id=r.id AND tr.space_id=r.space_id) links ON true
-    LEFT JOIN LATERAL (
-      SELECT linked.source_task_id,linked.plan_id,linked.plan_node_id FROM (
-        SELECT p.source_task_id,p.id AS plan_id,pnr.plan_node_id,0 AS priority
-        FROM plan_node_runs pnr JOIN plan_nodes pn ON pn.id=pnr.plan_node_id AND pn.space_id=pnr.space_id
-        JOIN plan_versions pv ON pv.id=pn.plan_version_id AND pv.space_id=pn.space_id
-        JOIN plans p ON p.id=pv.plan_id AND p.space_id=pv.space_id
-        WHERE pnr.run_id=r.id AND pnr.space_id=r.space_id
-        UNION ALL
-        SELECT p.source_task_id,p.id,NULL::varchar,1 FROM plans p
-        WHERE p.root_run_id=r.id AND p.space_id=r.space_id
-      ) linked ORDER BY linked.priority,linked.plan_id,linked.plan_node_id LIMIT 1
-    ) plan_link ON true
+    ${TASK_LINK_JOINS}
     LEFT JOIN LATERAL (SELECT ra.id,ra.ended_at FROM run_attempts ra
       WHERE ra.space_id=r.space_id AND ra.run_id=r.id ORDER BY ra.attempt_number DESC LIMIT 1) a ON true
     LEFT JOIN messages m ON m.run_id=r.id AND m.space_id=r.space_id AND m.role='assistant'
@@ -486,6 +508,19 @@ export class AgentAttentionRepository {
         })}
       ORDER BY notice.path_depth DESC,notice.id DESC LIMIT 1
     ) merge_notice ON true
+    -- A turn without a reply is shown under the message that asked for it, and only there.
+    LEFT JOIN LATERAL (
+      SELECT message.id FROM messages message
+      WHERE r.effective_level='full' AND m.id IS NULL AND COALESCE(s.readable,false)
+        AND message.id=r.asked_message_id AND message.space_id=r.space_id AND message.session_id=r.session_id
+        AND ${messageStartedRunSql("message", "r.id")}
+        AND ${visibleRoomTranscriptAgainstHeadSql({
+          alias: 'message',
+          headDepthExpr: 'r_session.head_path_depth',
+          headBranchExpr: 'r_session.head_branch_path'
+        })}
+      LIMIT 1
+    ) asked ON true
     LEFT JOIN LATERAL (SELECT e.status FROM run_events e
       WHERE r.is_chat_turn AND r.status IN ('succeeded','degraded')
         AND e.space_id=r.space_id AND e.run_id=r.id
@@ -493,17 +528,33 @@ export class AgentAttentionRepository {
     -- Only the Run's own Session controls exclusion. A detached Run or
     -- missing flag still participates, regardless of the group Session.
     WHERE r_session.excluded IS NOT TRUE
-    ORDER BY r.id`, [userId, selectedIds]);
+    ), versioned AS MATERIALIZED (SELECT facts.*,md5(facts::text) AS fact_version FROM facts)
+    -- The complete order is one value on the first row. Joined to every row it would be
+    -- sorted with each of them, which grows with the square of the history.
+    SELECT changed.*,CASE WHEN row_number() OVER (ORDER BY changed.id)=1
+      THEN (SELECT COALESCE(jsonb_agg(id ORDER BY id),'[]') FROM versioned) END AS fact_ids
+    FROM (SELECT 1) one
+    LEFT JOIN versioned changed ON ($3::jsonb->>changed.id) IS DISTINCT FROM changed.fact_version
+    ORDER BY changed.id`, [userId, selectedIds, JSON.stringify(Object.fromEntries([...previous].map(([id, run]) => [id, run.fact_version])))]);
+    const { fact_ids: order, ...first } = loaded.rows[0]!;
+    // Without a changed row the one row returned carries only the order.
+    const changed = new Map<string, RunFact>((first.id ? [first, ...loaded.rows.slice(1)] : []).map(run => [run.id, run]));
+    const runs = { rows: order!.map(id => changed.get(id) ?? previous.get(id)!) };
     // Authorize referenced dependencies in one batch, independently of target membership.
-    const dependencyIds = [...new Set(runs.rows.flatMap(run => run.dependency_run_ids))];
+    const declared = (run: RunFact) => declaredDependencies.get(run) ?? run.dependency_run_ids;
+    const dependencyIds = [...new Set(runs.rows.flatMap(declared))];
     if (dependencyIds.length) {
       const dependencies = await this.db.query<{ id: string; space_id: string }>(
         `SELECT r.id,r.space_id FROM runs r WHERE r.id=ANY($2::varchar[]) AND ${runReadSql("$1")}`,
         [userId, dependencyIds]);
       const readableDependencies = new Map(dependencies.rows.map(run => [run.id, run.space_id]));
-      for (const run of runs.rows) {
-        run.dependency_run_ids = run.dependency_run_ids.filter(id => readableDependencies.get(id) === run.space_id);
-      }
+      runs.rows = runs.rows.map(run => {
+        const all = declared(run);
+        if (!all.length) return run;
+        const checked = { ...run, dependency_run_ids: all.filter(id => readableDependencies.get(id) === run.space_id) };
+        declaredDependencies.set(checked, all);
+        return checked;
+      });
     }
     const runIds = runs.rows.map(run => run.id);
     const taskIds = [...new Set(runs.rows.flatMap(run => [...(run.task_ids ?? []), ...(run.plan_task_id ? [run.plan_task_id] : [])]))];
@@ -523,14 +574,18 @@ export class AgentAttentionRepository {
       jsonb_build_object('kind','proposal','proposal_id',p.id,'responsible',
         jsonb_build_object('kind',CASE WHEN COALESCE(r.instructed_by_user_id,r.owner_user_id) IS NOT NULL THEN 'user' END,
           'id',COALESCE(r.instructed_by_user_id,r.owner_user_id),'display_name',NULL)) AS reason,p.updated_at::text AS at,p.expires_at::text AS expires_at
-      FROM proposals p JOIN runs r ON r.id=p.created_by_run_id AND r.space_id=p.space_id
+      -- Drive from pending proposals. The joined Run supplies the inherited
+      -- Room gate for both the proposal and its authorizing Run.
+      FROM proposals p JOIN LATERAL (
+        SELECT * FROM runs WHERE id=p.created_by_run_id AND space_id=p.space_id OFFSET 0
+      ) r ON true
       WHERE p.created_by_run_id=ANY($3::varchar[]) AND p.status='pending' AND (p.expires_at IS NULL OR p.expires_at>now())
         AND (p.proposal_type <> 'gmail_digest_create' OR p.payload_json->>'kind' IS DISTINCT FROM 'application'
           OR EXISTS (SELECT 1 FROM gmail_connections c
             WHERE c.id=p.payload_json->>'connection_id' AND c.space_id=p.space_id
               AND c.status='active' AND c.agent_read_enabled
               AND c.generation::text=p.payload_json->>'connection_generation'))
-        AND ${proposalReadSql("$1")} AND ${runReadSql("$1")}
+        AND ${contentReadSql("proposal", "p", "$1")} AND ${runRowReadSql("$1")}
         AND ${level("proposal", "p")}='full' AND ${level("run", "r")}='full'
       UNION ALL
       SELECT NULL,m.task_id,m.space_id,
@@ -546,7 +601,7 @@ export class AgentAttentionRepository {
     // Read receipts need the authorized subjects and their revisions. Neither the
     // activity ordering nor the workspace badge contributes to a read decision.
     const subjects = { runs: runs.rows, tasks: tasks.rows, reads, extras: extras.rows };
-    if (purpose === "read_state") return { ...subjects, activity: [], integrations: new Map() };
+    if (purpose === "read_state") return { ...subjects, activity: [], integrations: new Map(), unreadable: [] };
     const sessionKeys = [...new Map(runs.rows.flatMap(run => [run.session_id, run.group?.session_id]
       .flatMap(id => id ? [[`${run.space_id}:${id}`, [run.space_id, id]] as const] : []))).values()];
     // Keyed by (space_id, session_id) so each Session probes ix_messages_space_session_created.
@@ -556,25 +611,108 @@ export class AgentAttentionRepository {
       JOIN messages m ON m.space_id=k.space_id AND m.session_id=k.session_id AND m.user_id=$1 AND m.role='user'
         AND NOT (COALESCE(m.metadata_json,'{}'::jsonb) ? 'gmail_digest')
       GROUP BY k.space_id,k.session_id`, [userId, sessionKeys.map(([space]) => space), sessionKeys.map(([, session]) => session)]) : { rows: [] as OwnActivity[] };
-    const integrationSessions = [...new Map(runs.rows.flatMap(run => {
-      const session = run.group?.session_id ?? run.session_id;
-      return session && run.session_readable && run.project_id
-        ? [[integrationSessionKey(run.space_id, session), [run.space_id, session]] as const] : [];
-    })).values()];
-    const integrations = await conversationIntegrationSummaries(this.db, userId, integrationSessions);
     return {
       ...subjects,
       activity: activity.rows,
-      integrations
+      integrations: await this.integrations(userId, runs.rows),
+      unreadable: await this.unreadableActiveSessions(userId, target?.space_id ?? null, runs.rows)
     };
   }
 
-  /** Sort/count/page over application-projected summaries; source eligibility is not pushed down. */
-  async page(candidates: AgentWorkItem[], query: AgentAttentionQuery, now: string): Promise<AgentAttentionPage> {
-    return (await this.pageWithSignals(candidates, query, now, false)).page;
+  /** The merge each readable Project conversation of these Runs has to name. */
+  integrations(userId: string, runs: readonly RunFact[]) {
+    return conversationIntegrationSummaries(this.db, userId, [...new Map(runs.flatMap(run => {
+      const session = run.group?.session_id ?? run.session_id;
+      return session && run.session_readable && run.project_id
+        ? [[integrationSessionKey(run.space_id, session), [run.space_id, session]] as const] : [];
+    })).values()]);
   }
 
-  async pageWithSignals(candidates: AgentWorkItem[], query: AgentAttentionQuery, now: string, includeSignals = true) {
+  /**
+   * What the authorized Runs cannot say about a readable conversation: that an
+   * Agent the viewer may not read is still unfinished there. The Session gate
+   * decides which conversations are looked at; Runs already in `known` are
+   * dropped, and so are the ones that are not current work (`hiddenCurrentRuns`).
+   * No status or reason leaves here, so a caller learns nothing but that a
+   * conversation is active.
+   */
+  async unreadableActiveSessions(userId: string, spaceId: string | null, known: readonly RunFact[]): Promise<ActiveSession[]> {
+    const result = await this.db.query<ActiveSession & { id: string }>(`SELECT r.id,r.space_id,s.id AS session_id
+      FROM runs r
+      LEFT JOIN agent_run_groups g ON g.id=r.run_group_id AND g.space_id=r.space_id
+      JOIN sessions s ON s.space_id=r.space_id AND s.id=COALESCE(g.session_id,r.session_id)
+      WHERE r.status=ANY($2::varchar[]) AND r.execution_kind='agent' AND ($3::varchar IS NULL OR r.space_id=$3)
+        AND EXISTS (SELECT 1 FROM space_memberships viewer
+          WHERE viewer.space_id=r.space_id AND viewer.user_id=$1 AND viewer.status='active')
+        AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
+        AND s.metadata_json->'private_participant' IS DISTINCT FROM 'true'::jsonb
+        AND ${attentionSessionReadSql("s", "$1")}
+      ORDER BY r.id`, [userId, UNFINISHED_STATUSES, spaceId]);
+    const readable = new Set(known.map(run => run.id));
+    const hidden = result.rows.filter(run => !readable.has(run.id));
+    if (!hidden.length) return [];
+    const current = await this.hiddenCurrentRuns(userId, hidden.map(run => run.id));
+    return hidden.flatMap(({ id, ...session }) => current.has(id) ? [session] : []);
+  }
+
+  /**
+   * Which of these unreadable Runs are current work, by the rules readable ones
+   * follow. Reads only origin and lineage: the Runs, their direct retries and
+   * every ancestor, whoever may read those. A Task counts only when the viewer
+   * can read it, as in their list, and an unreadable Run never needs the viewer.
+   */
+  private async hiddenCurrentRuns(userId: string, ids: readonly string[]): Promise<Set<string>> {
+    const { rows } = await this.db.query<CurrentRunFacts & { readable_task_ids: string[] }>(`WITH RECURSIVE lineage(id) AS (
+      SELECT seed.id FROM (
+        SELECT unnest($2::text[]) AS id
+        UNION SELECT retry.id::text FROM unnest($2::text[]) replaced(id)
+          JOIN runs origin ON origin.id=replaced.id
+          CROSS JOIN LATERAL (SELECT id FROM runs WHERE space_id=origin.space_id
+            AND model_override_json->'chat_turn'->>'retry_of_run_id'=origin.id OFFSET 0) retry
+      ) seed
+      UNION
+      SELECT ancestor.id FROM lineage
+      CROSS JOIN LATERAL (SELECT * FROM runs WHERE id=lineage.id OFFSET 0) r
+      CROSS JOIN LATERAL unnest(ARRAY[r.parent_run_id,r.root_run_id,r.cause_run_id,
+        r.model_override_json->'chat_turn'->>'retry_of_run_id']::text[]) ancestor(id)
+      WHERE ancestor.id IS NOT NULL
+    ), members AS MATERIALIZED (
+      SELECT r.id,r.space_id,r.execution_kind,r.session_id,r.parent_run_id,r.root_run_id,r.cause_run_id,r.delegation_id,
+        r.trigger_origin,r.run_group_id,r.model_override_json->'chat_turn'->>'retry_of_run_id' AS retry_of_run_id,
+        fields.contract->>'workspace_merge_change_set_id' IS NOT NULL AS is_workspace_merge,
+        CASE WHEN fields.contract->'source'->>'kind'='task' THEN fields.contract->'source'->>'id' END AS contract_task_id,
+        ${BACKGROUND_FIELDS}
+      FROM lineage JOIN runs r ON r.id=lineage.id
+      CROSS JOIN LATERAL (SELECT r.contract_snapshot_json #> '{}' AS contract OFFSET 0) fields
+    )
+    SELECT r.id,r.space_id,r.execution_kind,r.session_id,r.parent_run_id,r.root_run_id,r.cause_run_id,r.delegation_id,
+      r.trigger_origin,r.retry_of_run_id,r.is_workspace_merge,r.contract_task_id,
+      CASE WHEN g.id IS NOT NULL THEN jsonb_build_object('id',g.id,'session_id',g.session_id) END AS "group",
+      COALESCE(links.task_ids,'{}') AS task_ids,plan_link.source_task_id AS plan_task_id,
+      ARRAY(SELECT t.id FROM tasks t WHERE t.space_id=r.space_id AND t.deleted_at IS NULL
+        AND (t.id=ANY(links.task_ids) OR t.id=plan_link.source_task_id)
+        AND ${contentReadSql("task", "t", "$1")}) AS readable_task_ids,
+      r.domain_background,${ROUTINE_BACKGROUND_SQL} AS routine_background,
+      ${RETRY_SUPERSEDED_SQL} AS retry_superseded
+    FROM members r
+    LEFT JOIN agent_run_groups g ON g.id=r.run_group_id AND g.space_id=r.space_id
+    ${ORIGIN_JOINS}
+    ${TASK_LINK_JOINS}
+    ORDER BY r.id`, [userId, ids]);
+    const readableTasks = new Set(rows.flatMap(run => run.readable_task_ids.map(id => `${run.space_id}:${id}`)));
+    const rules = currentRunRules(rows, {
+      hasWork: (run, identity) => identity.kind !== "task" || readableTasks.has(`${run.space_id}:${identity.source_id}`),
+      needsViewer: () => false,
+    });
+    return new Set(ids.filter(id => { const run = rules.byId.get(id); return run && rules.current(run); }));
+  }
+
+  /** Sort/count/page over application-projected summaries; source eligibility is not pushed down. */
+  async page(candidates: AgentWorkItem[], query: AgentAttentionQuery, now: string, shape = firstWorkPage): Promise<AgentAttentionPage> {
+    return (await this.pageWithSignals(candidates, query, now, false, shape)).page;
+  }
+
+  async pageWithSignals(candidates: AgentWorkItem[], query: AgentAttentionQuery, now: string, includeSignals = true, shape = firstWorkPage) {
     const filter = createHash("sha256").update(JSON.stringify({
       scope: query.scope,
       space: query.space_id ?? null,
@@ -602,7 +740,7 @@ export class AgentAttentionRepository {
     const ordering = candidates.map(item => {
       const { work_key, identity, group, mine, last_activity_at, unread, space_id, project_id } = item;
       return { work_key, kind: identity.kind, group, mine, last_activity_at, unread, space_id, project_id,
-        ...(includeSignals ? { unread_badge: attentionUnreadBadge(item) } : {}) };
+        ...(includeSignals ? { unread_prompt: workPromptsUnread(item) } : {}) };
     });
     const result = await this.db.query<{
       items: string[];
@@ -619,7 +757,7 @@ export class AgentAttentionRepository {
         FROM candidates WHERE ($3::text IS NULL OR item->>'space_id'=$3)
           AND ($4::text IS NULL OR item->>'project_id'=$4)
           AND ($5::text='history' OR item->>'group' IN ('needs_you','working','waiting') OR (item->>'unread')::boolean
-            OR (item->>'kind' <> 'run' AND (item->>'last_activity_at')::timestamptz >= $6::timestamptz - interval '24 hours'))
+            OR (item->>'kind' <> 'run' AND (item->>'last_activity_at')::timestamptz >= $6::timestamptz - interval '${ATTENTION_RETENTION_HOURS} hours'))
           AND ($7::timestamptz IS NULL OR (item->>'last_activity_at')::timestamptz >= $7)
           AND ($8::timestamptz IS NULL OR (item->>'last_activity_at')::timestamptz < $8)
       ), eligible AS MATERIALIZED (
@@ -636,12 +774,12 @@ export class AgentAttentionRepository {
           'working',count(*) FILTER(WHERE item->>'group'='working'),
           'waiting',count(*) FILTER(WHERE item->>'group'='waiting'),
           'idle',count(*) FILTER(WHERE item->>'group'='idle')) FROM eligible) AS counts,
-        ${includeSignals ? `(SELECT count(*)::int FROM eligible WHERE (item->>'unread_badge')::boolean) AS unread_count,
-        COALESCE((SELECT jsonb_agg(key) FROM visible),'[]') AS visible_keys,
+        ${includeSignals ? `(SELECT count(*)::int FROM eligible WHERE (item->>'unread_prompt')::boolean) AS unread_count,
+        COALESCE((SELECT jsonb_agg(key ORDER BY key) FROM visible),'[]') AS visible_keys,
         COALESCE((SELECT jsonb_agg(key ORDER BY key) FROM eligible),'[]') AS eligible_keys` : "0 AS unread_count, '[]'::jsonb AS eligible_keys"}`, [JSON.stringify(ordering), query.scope, query.space_id ?? null, query.project_id ?? null, query.view, now, query.since ?? null, query.until ?? null, query.group ?? null, cursor?.rank ?? null, cursor?.at ?? null, cursor?.key ?? null, query.limit + 1]);
     const { items: keys, counts } = result.rows[0]!;
     const hasMore = keys.length > query.limit;
-    const items = keys.slice(0, query.limit).map(key => firstWorkPage(byKey.get(key)!));
+    const items = keys.slice(0, query.limit).map(key => shape(byKey.get(key)!));
     const last = items.at(-1);
     const next = hasMore && last ? Buffer.from(JSON.stringify({
       rank: ["needs_you", "recently_finished", "working", "waiting", "idle"].indexOf(last.group) + 1,

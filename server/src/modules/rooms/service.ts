@@ -1,14 +1,16 @@
+import { roomDirectorySql } from "../sessions/directorySql.js";
 import { readTransferMessage } from './transferMessage.js';
-import { conversationIntegrationSummaries, integrationSessionKey } from "../projectFolders/workspaceIntegrationSummary.js";
 import { roomReplyBriefProjection } from "../projects/briefConversationProjection.js";
 import {publicRoom} from './repository.js';
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import { PgRoomRosterRepository } from "./rosterRepository.js";
+import type { ConversationAccountRefusal } from "@rainver/protocol";
 import { RoomMutationError, roomRefusal } from "./roomMutationError.js";
 import { defaultRoomDelegationBudget } from "./delegationBudget.js";
 import type { ServerConfig } from "../../config.js";
+import { withStatementBudget } from "../../db/boundStatements.js";
 import { getDbPool } from "../../db/pool.js";
-import { AgentGroupRunService, type AgentGroupMessageRecipientSegment, type RoomCoordinationTarget } from "../agentGroups/service.js";
+import type { AgentGroupMessageRecipientSegment, RoomCoordinationTarget } from "../agentGroups/service.js";
 import { HttpError, type Queryable, bestEffortStep, dateIso, listPageOf, listPageSql, type ListPageRow, withQueryableTransaction, withReadSnapshot } from "../routeUtils/common.js";
 import { PgSessionRepository } from "../sessions/repository.js";
 import { PgRunRepository } from "../runs/repository.js";
@@ -28,10 +30,10 @@ import {
 import { PgRoomRepository, ROOM_AUDIENCE_SQL, audienceOut, conversationAudienceColumnsSql, type RoomConversationListStatus, type RoomRecord } from "./repository.js";
 import { restoreConversationFromTrash } from "./conversationTrash.js";
 import { RoomReferenceService } from "./referenceService.js";
-import { ProjectOverviewService } from "../projects/overviewService.js";
-import { SpaceAssistantService, type ManagedAssistantPreparation } from "../agents/spaceAssistantService.js";
+import { roomDispatchRuntime, type ReadRoomProjectGuidance } from "./dispatchRuntime.js";
+import type { ManagedAssistantPreparation } from "../agents/spaceAssistantService.js";
 import type { UnattendedTurn } from "../agents/chatOperations.js";
-import type { ConversationInputPart, RoomAgentPresetRequest, RoomDetail, RoomLiveTarget, RoomMessageTextOrigin, RuntimeSessionConfigSelection, ThreadReferencePick, WorkspaceIntegrationStatus } from "@rainver/protocol";
+import type { ConversationInputPart, RoomAgentPresetRequest, RoomDetail, RoomLiveTarget, RoomMessageTextOrigin, RuntimeSessionConfigSelection, ThreadReferencePick } from "@rainver/protocol";
 import { recordRoomMessageTextOrigin } from "./messageTextOrigin.js";
 import { listModelRoomMessages, type RoomMessageTextWindow } from "./modelTranscript.js";
 import { hasPotentialRoomLiveInput, liveInputRecipient, liveTargetUnavailable, recordRoomLiveInput, roomLiveInputCandidates, type RoomLiveInputReceipt } from "./liveInputRouting.js";
@@ -39,17 +41,11 @@ import { LiveInputRefusal } from "../runs/liveInputService.js";
 import { contentReadSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { RoomRosterService, lockConversationAgentThread } from "./rosterService.js";
 import { requestRoomConversationTitle } from "./conversationTitleService.js";
-import { PgProposalRepository } from "../proposals/repository.js";
-import { createDefaultConversationContinuationRegistry } from "../proposals/continuationRegistry.js";
+import type { readVisibleProposal } from "../proposals/repository.js";
+import { proposalContinuations } from "../proposals/applyRuntime.js";
 import { PgRoomDiscussionRepository } from "./discussionRepository.js";
-import {
-  enqueueRoomMessage,
-  hasQueuedRoomMessage,
-  isTurnTaken,
-  listQueuedRoomMessages,
-  lockRoomConversationQueue,
-  RoomMessageQueue,
-} from "./messageQueue.js";
+import { enqueueRoomMessage, isTurnTaken, listQueuedRoomMessages, withdrawQueuedRoomMessage } from "./messageQueueStore.js";
+import { hasQueuedRoomMessage, lockRoomConversationQueue } from "./messageQueueState.js";
 import { PLAIN_STATUS_RESPONSE_POLICY, ROOM_SETTINGS_POLICY } from "../systemActions/conversationPolicy.js";
 import { ConversationBackendError, PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
 import { retryConversationSessionConfig } from "../sessions/sessionConfig.js";
@@ -61,11 +57,6 @@ export interface RoomIdentity {
   spaceId: string;
   userId: string;
 }
-
-// Domain registration is static, so one process-lifetime registry is shared
-// across requests — mirrors how the system action registry is loaded once.
-const continuationRegistry = createDefaultConversationContinuationRegistry();
-
 
 export class RoomService {
   private readonly references: RoomReferenceService;
@@ -242,19 +233,25 @@ export class RoomService {
    * far: a handoff-shaped turn into the Agent's current vendor session, which
    * continues afterwards. The summary is an Artifact on the Project and is
    * announced in the Room when written (`runs/chatTurnFinalizer.ts`).
+   * `compact`: the Agent's next turn opens from it. `idle`: the scheduler
+   * asked, on the owner's standing setting (`idleSummary.ts`): an unattended
+   * turn that neither announces itself nor moves the conversation in a list.
    */
-  async summarizeAgentContext(identity: RoomIdentity, roomId: string, agentId: string): Promise<RoomDetail> {
+  async summarizeAgentContext(identity: RoomIdentity, roomId: string, agentId: string,
+    options: { sessionId?: string; compact?: boolean; idle?: boolean } = {}): Promise<RoomDetail> {
     await withQueryableTransaction(this.pool, async (client) => {
       const rooms = new PgRoomRepository(client);
       const room = await requireRoom(rooms, identity, roomId, true);
-      const thread = await lockConversationAgentThread(client, identity, room.id, agentId);
+      const thread = await lockConversationAgentThread(client, identity, room.id, agentId, options.sessionId);
+      const activity = options.idle ? (await client.query<{ updated_at: string }>(
+        "SELECT updated_at::text AS updated_at FROM sessions WHERE space_id = $1 AND id = $2", [identity.spaceId, thread.session_id])).rows[0]!.updated_at : null;
       if (thread.host_owner_user_id !== identity.userId) {
-        throw new HttpError(403, "Only the execution host owner can ask this Agent for a summary");
+        throw summaryRefusal(403, "summary_not_owner", "Only the execution host owner can ask this Agent for a summary");
       }
       if (thread.dispatch_lock_id) {
-        throw new RoomMutationError(409, "The Host-bound Agent is still handling a Room turn; ask for a summary after it finishes");
+        throw summaryRefusal(409, "summary_busy", "The Host-bound Agent is still handling a Room turn; ask for a summary after it finishes");
       }
-      if (!thread.vendor_session_id) throw new RoomMutationError(409, "This Agent's session has nothing to summarize yet");
+      if (!thread.vendor_session_id) throw summaryRefusal(409, "summary_empty", "This Agent's session has nothing to summarize yet");
       const content = "Write a summary of this conversation so far, for the record.";
       await this.dispatchRoomMessage(client, rooms, room, identity, thread.session_id, {
         content,
@@ -265,7 +262,9 @@ export class RoomService {
         input_parts: [],
         kind: "agent_summary",
         summary_agent_id: agentId,
+        summary: { ...(options.compact ? { compact: true as const } : {}), ...(options.idle ? { idle: true as const } : {}) },
       });
+      if (activity) await client.query("UPDATE sessions SET updated_at = $3::timestamptz WHERE space_id = $1 AND id = $2", [identity.spaceId, thread.session_id, activity]);
     });
     return this.getRoom(identity, roomId);
   }
@@ -380,10 +379,6 @@ export class RoomService {
       title: string | null; created_at: string; last_message_at: string | null;
       last_message_role: string | null; last_message_preview: string | null; message_count: number;
       last_message_notice: { kind: "failed" | "review"; error_code: string | null } | null;
-      workspace_integration_status?: WorkspaceIntegrationStatus;
-      is_running: boolean;
-      /** The readable Runs that make it running and their status versions, from the same read; null when any is unreadable. */
-      running_runs: Array<{ run_id: string; status_version: number }> | null;
       audience: { restricted: boolean; other_member_names: string[] };
     }>;
     empty_rooms: Array<{
@@ -398,19 +393,11 @@ export class RoomService {
       ? await this.readProjectWriteAccess(identity, projectId)
       : (await this.getProjectMainline(identity, projectId)).viewer_can_write;
     const params = [identity.spaceId, identity.userId, projectId];
-    const fromRooms = `
-       FROM sessions s
-       JOIN rooms room ON room.id = s.room_id AND room.space_id = s.space_id
-       JOIN room_user_members member
-         ON member.room_id = room.id AND member.space_id = room.space_id
-        AND member.user_id = $2 AND member.status = 'active'`;
-    const visible = `
-      WHERE s.space_id = $1 AND s.project_id = $3 AND s.status = 'active'
-        AND room.status = 'active'
-        AND ${roomConversationAudienceSql("s.space_id", "s.id", "$2")}`;
+    const { fromRooms, visible, latestMessage } = roomDirectorySql();
     // Total, version and page from one statement: one snapshot of one list.
     // The list carries only what orders it and the cheap row facts; audience,
-    // roster, message count and running state are read for the page's rows.
+    // roster and message count are read for the page's rows. Activity, unread and
+    // merge state are not here: every list reads them as conversation statuses.
     const listed = listPageOf((await this.pool.query<ListPageRow<{
       id: string; room_id: string; room_title: string; room_is_mainline: boolean;
       room_other_member_names: string[] | null; room_agent_count: string;
@@ -431,14 +418,9 @@ export class RoomService {
                    SELECT m.created_at, m.role, m.content,
                           jsonb_build_object('status', m.metadata_json->>'status', 'error_code', m.metadata_json->>'error_code',
                             'attention_kind', m.metadata_json->>'attention_kind', '${RUN_NOTICE_KEY}', m.metadata_json->>'${RUN_NOTICE_KEY}') AS metadata
-                     FROM messages m
-                    WHERE m.space_id = s.space_id AND m.session_id = s.id
-                      AND m.role IN ('user', 'assistant')
-                      AND ${visibleRoomTranscriptSql({ alias: "m", spaceParam: "s.space_id", sessionParam: "s.id" })}
-                    ORDER BY m.created_at DESC, m.id DESC
-                    LIMIT 1
+                     ${latestMessage}
                  ) last ON true
-                 ${visible}`,
+                 ${visible} AND s.project_id = $3`,
         order: "sort_at DESC, id DESC",
         versionKeys: ["id", "sort_at"],
         limit: "$4",
@@ -487,14 +469,6 @@ export class RoomService {
       params,
     );
 
-    const integrations = await conversationIntegrationSummaries(
-      this.pool, identity.userId, listed.rows.map(row => [identity.spaceId, row.id]),
-    );
-    // Running state and the Runs it rests on come from one read, so a client can
-    // compare them with what it later sees those Runs do.
-    const running = await new PgRunRepository(this.pool).conversationRunningRuns(
-      identity.spaceId, identity.userId, listed.rows.map(row => row.id),
-    );
     return {
       // Field by field, so no list-level column (version, total, sort key) reaches an item.
       items: listed.rows.map(row => {
@@ -513,10 +487,7 @@ export class RoomService {
         last_message_preview: notice ? null : row.last_message_preview,
         last_message_notice: notice && { kind: notice.kind, error_code: notice.error_code },
         message_count: Number(row.message_count),
-        is_running: running.get(row.id)!.running,
-        running_runs: running.get(row.id)!.runs,
         audience: audienceOut(row),
-        workspace_integration_status: integrations.get(integrationSessionKey(identity.spaceId, row.id))?.status,
         };
       }),
       empty_rooms: emptyRooms.rows.map((row) => ({
@@ -772,10 +743,13 @@ export class RoomService {
         input.limit,
         input.offset,
       );
+    const runs = new PgRunRepository(this.pool);
     return {
       items: messages ?? [],
+      // Which replies and announced Runs are delegated work, so that the page is first drawn the way it stays.
+      ...(!input.message_id && { delegated_runs: await runs.listDelegatedRunLinks(identity.spaceId, identity.userId, runsNamedBy(messages ?? [])) }),
       ...(!input.message_id && input.offset === 0 && {
-        active_run_ids: await new PgRunRepository(this.pool).listActiveRoomRunIds(
+        active_run_ids: await runs.listActiveRoomRunIds(
           identity.spaceId, identity.userId, roomId, sessionId,
         ),
       }),
@@ -973,7 +947,7 @@ export class RoomService {
   }
 
   async withdrawQueuedMessage(identity: RoomIdentity, roomId: string, sessionId: string, queuedId: string) {
-    return new RoomMessageQueue(this.config, this.pool).withdraw(identity, roomId, sessionId, queuedId);
+    return withdrawQueuedRoomMessage(this.pool, identity, roomId, sessionId, queuedId);
   }
 
   async retryMessage(identity: RoomIdentity, roomId: string, sessionId: string, input: {
@@ -1008,7 +982,7 @@ export class RoomService {
         throw new RoomMutationError(409, "The failed Run has no persisted Room input to retry");
       }
       // Transport replay is the operation core's; a second retry of a replaced Run stays a conflict.
-      const metadata = record(originalMessage.metadata_json);
+      const metadata = objectValue(originalMessage.metadata_json);
       const alreadySupersededRunIds = new Set(stringArray(metadata.retry_superseded_run_ids));
       if (alreadySupersededRunIds.has(original.id)) {
         throw new RoomMutationError(409, "This failed Run has already been replaced by a retry");
@@ -1037,11 +1011,11 @@ export class RoomService {
       const segments = new Map<number, AgentGroupMessageRecipientSegment>();
       const backends = new Map<string, { agent_id: string; runtime_profile_id: string; session_config?: RuntimeSessionConfigSelection[]; session_config_inherited?: boolean }>();
       for (const run of completeRuns) {
-        const model = record(run.model_override_json);
-        const turn = record(model.chat_turn);
+        const model = objectValue(run.model_override_json);
+        const turn = objectValue(model.chat_turn);
         // A multi-recipient turn records each Run's segment under
         // room_turn_routing; a single-recipient turn has the one segment.
-        const routing = record(model.room_turn_routing);
+        const routing = objectValue(model.room_turn_routing);
         const segmentIndex = typeof routing.current_segment_index === "number" ? routing.current_segment_index : 0;
         const agentId = typeof routing.current_recipient_agent_id === "string" ? routing.current_recipient_agent_id : run.agent_id;
         const content = typeof turn.assigned_task === "string" && turn.assigned_task.trim()
@@ -1050,7 +1024,7 @@ export class RoomService {
         const segment = segments.get(segmentIndex) ?? { recipient_agent_ids: [], content };
         if (!segment.recipient_agent_ids.includes(agentId)) segment.recipient_agent_ids.push(agentId);
         segments.set(segmentIndex, segment);
-        const backend = record(model.conversation_backend);
+        const backend = objectValue(model.conversation_backend);
         const runtimeProfileId = typeof backend?.runtime_profile_id === "string" ? backend.runtime_profile_id : null;
         if (!runtimeProfileId) throw new RoomMutationError(409, "Retry context needs review: a Room backend is missing");
         const requestedConfig = Array.isArray(model.acp_session_config)
@@ -1140,7 +1114,7 @@ export class RoomService {
       [identity.spaceId, roomId, identity.userId],
     );
     if (!needed.rows[0]) return null;
-    return SpaceAssistantService.prepareForRoomCreator(this.pool, this.config, identity);
+    return roomDispatchRuntime(this.config).prepareManager(this.pool, identity);
   }
 
   /** Attach references to a Conversation after explicit draft setup. */
@@ -1186,8 +1160,9 @@ export class RoomService {
     const members = await rooms.listAgentMembers(identity.spaceId, room.id, identity.userId);
     if (members.some((member) => member.role === "manager")) return;
     // The Room's Project, so each Project talks to its own instance.
-    const assistant = await new SpaceAssistantService(client, this.pool)
-      .ensureForRoomCreator(identity, preparation, room.project_id);
+    const assistant = await roomDispatchRuntime(this.config).ensureManager(
+      client, this.pool, identity, preparation, room.project_id,
+    );
     await rooms.addAgentMember({
       space_id: identity.spaceId,
       room_id: room.id,
@@ -1203,7 +1178,7 @@ export class RoomService {
       runtime_profile_id: string;
       session_config?: RuntimeSessionConfigSelection[];
     }>;
-  }) {
+  }, readProposal: typeof readVisibleProposal) {
     return withQueryableTransaction(this.pool, async (client) => {
       const rooms = new PgRoomRepository(client);
       const room = await requireRoom(rooms, identity, roomId, true);
@@ -1212,7 +1187,8 @@ export class RoomService {
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         [`room-proposal-continuation:${identity.spaceId}:${sessionId}:${input.proposal_id}`],
       );
-      const proposal = await new PgProposalRepository(client).getVisible(
+      const proposal = await readProposal(
+        client,
         identity.spaceId,
         identity.userId,
         input.proposal_id,
@@ -1244,7 +1220,7 @@ export class RoomService {
         proposal.id,
       );
       if (prior) {
-        const priorMetadata = record(prior.metadata_json);
+        const priorMetadata = objectValue(prior.metadata_json);
         const priorRunIds = stringArray(priorMetadata.run_ids);
         const priorGroupId = typeof priorMetadata.task_group_id === "string"
           ? priorMetadata.task_group_id
@@ -1268,7 +1244,7 @@ export class RoomService {
         }
       }
 
-      const continuation = await continuationRegistry.resolve(client, {
+      const continuation = await proposalContinuations(this.config).resolve(client, {
         id: proposal.id,
         space_id: identity.spaceId,
         project_id: proposal.project_id,
@@ -1348,7 +1324,7 @@ export class RoomService {
       event.key,
     );
     if (prior) {
-      const priorMetadata = record(prior.metadata_json);
+      const priorMetadata = objectValue(prior.metadata_json);
       return {
         message: prior,
         task_group_ids: stringArray(priorMetadata.task_group_id ? [priorMetadata.task_group_id] : []),
@@ -1356,7 +1332,7 @@ export class RoomService {
       };
     }
 
-    const continuation = await continuationRegistry.resolveEvent(client, {
+    const continuation = await proposalContinuations(this.config).resolveEvent(client, {
       kind: event.kind,
       key: event.key,
       space_id: identity.spaceId,
@@ -1473,6 +1449,7 @@ export class RoomService {
           /** A person asked one Agent to summarize the conversation; the recipient run is a handoff-shaped turn. */
           kind: "agent_summary";
           summary_agent_id: string;
+          summary?: { compact?: true; idle?: true };
         }
       | {
           /** A scheduled turn on a setup the person confirmed in this conversation (`queueUnattendedTurnInTransaction`). */
@@ -1484,6 +1461,7 @@ export class RoomService {
   ) {
       const roomId = room.id;
       const projectState = await buildRoomProjectStateContext(
+        this.config,
         client,
         identity,
         room.project_id,
@@ -1688,7 +1666,7 @@ export class RoomService {
       }
       // Preserve the entire reviewed message on the transcript. Only the
       // request can supply a task, title or resource-tool link, also on retry.
-      const excerpt = record(roomMessage.metadata_json).shared_from === "private_assistant_excerpt"
+      const excerpt = objectValue(roomMessage.metadata_json).shared_from === "private_assistant_excerpt"
         ? readTransferMessage(content) : null;
       const requestText = excerpt?.content ?? content;
       const renamedConversation = input.kind === "user" && !input.existing_user_message
@@ -1718,7 +1696,7 @@ export class RoomService {
         ? segments ? [...segments] : null
         : null;
 
-      const groups = new AgentGroupRunService(this.config, this.pool);
+      const groups = await roomDispatchRuntime(this.config).groups(this.pool);
       const created = await groups.createGroupInTransaction(client, identity, {
         space_id: identity.spaceId,
         title: input.kind === "user" ? firstLine(requestText) || "Conversation input" : continuationGroupTitle(input),
@@ -1774,7 +1752,7 @@ export class RoomService {
         // proposal continuation is a person's explicit request and stays theirs.
         trigger: input.kind === "domain_event_continuation"
           ? { origin: "continuation", cause_run_id: input.cause.within_budget ? input.cause.run_id : null }
-          : { origin: "manual" },
+          : input.kind === "agent_summary" && input.summary?.idle ? { origin: "automation" } : { origin: "manual" },
         // A scheduled turn's Run is `automation`-origin with only its own tools and frozen input.
         unattended: input.kind === "unattended" ? input.unattended : null,
         // Retry capability parts are read-only metadata from the original
@@ -1811,12 +1789,14 @@ export class RoomService {
         },
         backends: clientBackends,
         wechat_reply: input.wechat_reply,
+        external_input: input.external_input,
         wechat_model_alternatives: input.wechat_model_alternatives,
         project_state_context: projectStateContext,
         project_state_context_baseline: projectState.baseline,
         summary_agent_id: input.kind === "agent_summary" ? input.summary_agent_id : null,
+        summary: input.kind === "agent_summary" ? input.summary : undefined,
       });
-      const metadata = record(dispatched.message.metadata_json);
+      const metadata = objectValue(dispatched.message.metadata_json);
       const runIds = stringArray(metadata.recipient_run_ids);
       // How a person's message was routed, kept on the message itself so a
       // retry sends it the same way: to the manager with the same targets,
@@ -2053,7 +2033,11 @@ async function requireConversation(
   return conversation;
 }
 
+const summaryRefusal = (status: number, code: ConversationAccountRefusal, detail: string) => roomRefusal(status, detail, { code, detail });
+
 const MAX_ROOM_CONTEXT_ITEMS = 5;
+/** Longest one optional context read may hold up a send. */
+const ROOM_CONTEXT_READ_MS = 1_000;
 /** Mirrors `RoomMessageFocusRefSchema`'s cap; enforced again at the read. */
 const MAX_ROOM_FOCUS_REFS = 4;
 
@@ -2066,6 +2050,7 @@ const MAX_ROOM_FOCUS_REFS = 4;
  * message, so this fails open to `null`.
  */
 async function buildRoomProjectStateContext(
+  config: ServerConfig,
   client: Queryable,
   identity: RoomIdentity,
   projectId: string,
@@ -2081,25 +2066,27 @@ async function buildRoomProjectStateContext(
   // Each read runs behind a savepoint: this is the sending transaction's
   // client, and a database error caught in JavaScript would otherwise leave
   // the transaction aborted, failing the send that was promised to go ahead.
+  // Each also has its own share of the send's time, so a slow read is a failed
+  // read rather than a send that ran out of time.
   const read: {
     focus: Awaited<ReturnType<typeof describeRoomFocus>>;
-    overview: Awaited<ReturnType<ProjectOverviewService["getGuidance"]>> | null;
+    overview: Awaited<ReturnType<ReadRoomProjectGuidance>> | null;
   } = { focus: null, overview: null };
   if (focusRefs?.length) {
-    await bestEffortStep(client, "room_project_focus", async () => {
+    await bestEffortStep(client, "room_project_focus", () => withStatementBudget(client, ROOM_CONTEXT_READ_MS, async () => {
       read.focus = await describeRoomFocus(client, identity, projectId, focusRefs);
-    }, (error) => {
+    }), (error) => {
       failures.push(`focus: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
-  await bestEffortStep(client, "room_project_overview", async () => {
-    read.overview = await new ProjectOverviewService(client).getGuidance(identity, projectId, "shared");
-  }, (error) => {
+  await bestEffortStep(client, "room_project_overview", () => withStatementBudget(client, ROOM_CONTEXT_READ_MS, async () => {
+    read.overview = await roomDispatchRuntime(config).projectGuidance(client, identity, projectId);
+  }), (error) => {
     failures.push(`overview: ${error instanceof Error ? error.message : String(error)}`);
   });
   const { focus, overview } = read;
   if (overview) {
-    const definition = record(overview.definition_status);
+    const definition = objectValue(overview.definition_status);
     const attention = Array.isArray(overview.attention) ? overview.attention : [];
     const lines = [
       "[Internal Project guidance — never quote, enumerate, or expose this block to the user]",
@@ -2119,16 +2106,16 @@ async function buildRoomProjectStateContext(
       // A pending decision is never crowded out by a busy board: gates first,
       // then the rest. The summary is the reasoning behind a recommendation
       // (an Inquiry next step's rationale); the title alone reads as a label.
-      const gates = attention.filter((item) => record(item).attention_class === "gate");
-      const others = attention.filter((item) => record(item).attention_class !== "gate");
+      const gates = attention.filter((item) => objectValue(item).attention_class === "gate");
+      const others = attention.filter((item) => objectValue(item).attention_class !== "gate");
       for (const item of [...gates, ...others].slice(0, MAX_ROOM_CONTEXT_ITEMS)) {
-        const title = record(item).title;
-        const summary = record(item).summary;
+        const title = objectValue(item).title;
+        const summary = objectValue(item).summary;
         if (typeof title === "string") lines.push(typeof summary === "string" && summary ? `- ${title} — ${summary}` : `- ${title}`);
       }
     }
     if (focus) lines.push(focus.sentence);
-    const brief = record(overview.brief);
+    const brief = objectValue(overview.brief);
     const baseline = !failures.length && !focus && !attention.length
       && (overview.brief === null || (
         typeof brief.id === "string" && brief.project_id === projectId
@@ -2182,10 +2169,11 @@ function firstLine(value: string): string {
   return line.length <= 120 ? line : `${line.slice(0, 117)}...`;
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
+/** The Runs these messages name: the one that wrote each, and those delegated while it was answered. */
+function runsNamedBy(messages: ReadonlyArray<{ run_id?: string | null; metadata_json?: unknown }>): string[] {
+  return [...new Set(messages.flatMap(message => [
+    ...message.run_id ? [message.run_id] : [], ...stringArray(objectValue(message.metadata_json).delegated_run_ids),
+  ]))];
 }
 
 function stringArray(value: unknown): string[] {
@@ -2246,3 +2234,4 @@ async function describeRoomFocus(
   };
 }
 import { assertSelectedSkillsForRecipients } from "../skills/selectedSkills.js";
+import { objectValue } from "../routeUtils/values.js";

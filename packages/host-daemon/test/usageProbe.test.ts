@@ -191,6 +191,16 @@ describe("probing one copy on this host", () => {
       expect(JSON.stringify(quota)).not.toContain(token);
     });
 
+    it("reports Cursor's own models and the others apart where the plan meters them apart", async () => {
+      await installCursor();
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+        individualUsage: { plan: { totalPercentUsed: 40, autoPercentUsed: 12.4, apiPercentUsed: 91 } }, billingCycleEnd: "2099-12-01T00:00:00Z",
+      })));
+      expect((await probeUsage(frame)).windows?.map(window => [window.id, window.scope, window.used_pct])).toEqual([
+        ["cursor_billing_cycle", "account", 40], ["cursor_own_models", "family", 12], ["cursor_other_models", "family", 91],
+      ]);
+    });
+
     it("takes the start from each summary and never reuses an earlier cycle", async () => {
       await installCursor();
       const fetchMock = vi.fn();

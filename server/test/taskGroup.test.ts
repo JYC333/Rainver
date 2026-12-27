@@ -57,7 +57,7 @@ describe("taskArtifactsRepository", () => {
         const queries = db.queries.filter((query) => query.sql.includes(table));
         expect(queries.length, table).toBeGreaterThan(0);
         for (const query of queries) {
-          expect(query.sql, table).toContain("room_user_members room_member");
+          expect(query.sql, table).toMatch(/access_refusing_room\(\$|access_run_room\(\$/);
         }
       }
     });
@@ -77,11 +77,11 @@ describe("taskArtifactsRepository", () => {
       expect(artifactQueries).toHaveLength(2);
       for (const query of artifactQueries) {
         expect(query.sql).toContain("JOIN tasks t ON t.id = ta.task_id AND t.space_id = ta.space_id");
-        expect(query.sql).toContain("space_memberships content_member");
+        expect(query.sql).toContain("access_spaces($3)");
         expect(query.sql).toContain("a.visibility = 'space_shared'");
-        expect(query.sql).toContain("content_access_grants content_grant");
+        expect(query.sql).toContain("access_grants($3, 'artifact')");
         expect(query.sql).toContain("project_folders");
-        expect(query.sql).toContain("project_members");
+        expect(query.sql).toContain("access_projects($3)");
       }
     });
   });

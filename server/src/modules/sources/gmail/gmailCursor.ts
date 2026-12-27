@@ -1,10 +1,9 @@
 /**
  * Gmail page cursors: `base64url(JSON payload).base64url(HMAC-SHA256)` under a
  * key derived from the instance master key (HKDF "gmail-cursor-v1"). A cursor
- * binds the owner, Space, connection and its generation, the Project, and either
- * the exact effective search (query + window digest) or the selection, its
- * thread and read window, plus the Google page token / the last released
- * message's (internal date, id) boundary, and an expiry. It is
+ * binds the owner, Space, connection and its generation, the Project, and the
+ * reader's own position (the Agent read's query and remaining ids, or the
+ * digest delivery's page), and an expiry. It is
  * never a URL and authorizes nothing by itself: every use reruns the full read
  * admission, and a mismatch in any bound field refuses it.
  *
@@ -20,13 +19,11 @@ import { loadOrCreateModelProviderApiKeyMasterKey } from "../../providers/secret
 export const GMAIL_CURSOR_TTL_SQL = "interval '15 minutes'";
 
 interface CursorBase { v: 1; o: string; s: string; c: string; g: number; p: string; e: string }
-/** `th` the selection's thread; `ba`/`bi` the last released message's internal date (ISO) and id (newest-first order). */
-export interface GmailReadCursor extends CursorBase { k: "read"; sel: string; w: string; th: string; ba: string; bi: string }
 export interface GmailDigestCursor extends CursorBase { k: "digest"; delivery: string; page: string; index: number }
 export interface GmailAgentCursor extends CursorBase {
   k: "agent"; query: string | null; max: number; remaining: string[]; next: string | null;
 }
-export type GmailCursor = GmailReadCursor | GmailDigestCursor | GmailAgentCursor;
+export type GmailCursor = GmailDigestCursor | GmailAgentCursor;
 
 export class GmailCursorError extends Error {
   constructor() { super("gmail_cursor_invalid"); this.name = "GmailCursorError"; }
@@ -35,11 +32,6 @@ export class GmailCursorError extends Error {
 async function cursorKey(config: ServerConfig): Promise<Buffer> {
   const masterKey = await loadOrCreateModelProviderApiKeyMasterKey(config.rainverHome);
   return Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), "gmail-cursor-v1", 32));
-}
-
-/** The selection's window as one comparable string; a changed window invalidates outstanding cursors. */
-export function gmailWindowKey(readAfter: string | null, readBefore: string | null): string {
-  return `${readAfter ? new Date(readAfter).toISOString() : ""}|${readBefore ? new Date(readBefore).toISOString() : ""}`;
 }
 
 /** The database's expiry instant for a cursor issued now. */
@@ -72,8 +64,6 @@ export async function openGmailCursor<K extends GmailCursor["k"]>(
   const c = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
   const str = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 1024;
   if (c.v !== 1 || c.k !== kind || !str(c.o) || !str(c.s) || !str(c.c) || !str(c.p) || !str(c.e) || !Number.isInteger(c.g)) throw new GmailCursorError();
-  if (kind === "read" && (!str(c.sel) || typeof c.w !== "string" || !str(c.th) || typeof c.ba !== "string" || Number.isNaN(Date.parse(c.ba))
-    || new Date(c.ba).toISOString() !== c.ba || typeof c.bi !== "string" || !/^[0-9a-f]{1,64}$/.test(c.bi))) throw new GmailCursorError();
   if (kind === "digest" && (!str(c.delivery) || !Number.isSafeInteger(c.index) || Number(c.index) < 1 || typeof c.page !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(c.page))) throw new GmailCursorError();
   if (kind === "agent" && ((c.query !== null && !str(c.query)) ||
     typeof c.max !== "number" || !Number.isInteger(c.max) || c.max < 1 || c.max > GMAIL_AGENT_PAGE_SIZE.maximum ||

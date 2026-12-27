@@ -1,3 +1,4 @@
+import { asNoteAgentReader } from "../access/noteAgentPrivacy.js";
 import {safeInputErrors} from './inputErrors.js';
 import type { SystemActionActorType, RegisteredSystemActionDefinition as SystemActionDefinition, SystemActionId } from "@rainver/protocol";
 import { loadSystemActionRegistry } from "./registry.js";
@@ -91,7 +92,15 @@ export class SystemActionGateway {
     }
     const executor = this.executors.get(definition.id as SystemActionId);
     if (!executor) throw new SystemActionGatewayError("system_action_not_implemented", `No executor registered for '${actionId}'`);
-    const output = await executor(parsedInput.data, { ...context, policy_decision: policy });
+    const call = () => executor(parsedInput.data, { ...context, policy_decision: policy });
+    const noteId = (parsedInput.data as { note_id?: unknown } | null)?.note_id;
+    const explicit = (actionId === "conversation.notes.read" || actionId === "knowledge.note.update") &&
+      typeof noteId === "string" && context.actor.run_id
+      ? { spaceId: context.actor.space_id, id: noteId, runId: context.actor.run_id }
+      : undefined;
+    const output = context.actor.type === "agent"
+      ? await asNoteAgentReader({ explicitNote: explicit }, call)
+      : await call();
     const parsedOutput = definition.output_schema.safeParse(output);
     if (!parsedOutput.success) throw new SystemActionGatewayError("system_action_invalid_output", "Action output could not be validated.");
     const executorDecisionId = policyDecisionRecordIdFromOutput(parsedOutput.data);

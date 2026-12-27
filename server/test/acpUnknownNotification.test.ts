@@ -25,12 +25,16 @@ describe("ACP live input and owned native child sessions", () => {
     await expect(delivery).resolves.toBe("injected");
     expect(s.controller.result().completed).toBe(false);
   });
-  it("does not close the stream before an in-flight steering acknowledgement arrives", async () => {
+  it("submits an addition the ended turn did not take as the next prompt of the same Run", async () => {
     const s = opened(), delivery = s.controller.steer!([{ type: "text", text: "More" }]), id = s.sent.at(-1)!.id;
     s.receive({ id: 4, result: { stopReason: "end_turn" } });
     expect(s.closed()).toBe(false);
     s.receive({ id, result: { outcome: "promptRequired" } });
-    await expect(delivery).resolves.toBe("promptRequired");
+    const next = s.sent.at(-1)!;
+    expect(next).toMatchObject({ method: "session/prompt", params: { sessionId: "parent", prompt: [{ type: "text", text: "More" }] } });
+    expect(s.closed()).toBe(false);
+    s.receive({ id: next.id, result: { stopReason: "end_turn" } });
+    await expect(delivery).resolves.toBe("injected");
     expect(s.closed()).toBe(true);
   });
   it("keeps the original turn working after an uncertain delivery and ignores its late acknowledgement", async () => {
@@ -52,11 +56,76 @@ describe("ACP live input and owned native child sessions", () => {
     await expect(delivery).rejects.toThrow("Run cancelled");
     expect(s.controller.canSteer?.()).toBe(false);
   });
-  it("does not send live input when the current runtime does not advertise it", async () => {
+  const say = (text: string) => [{ type: "text" as const, text }];
+  const words = (text: string) => ({ method: "session/update", params: { sessionId: "parent",
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+  it("hands an addition to a runtime without the extension at once, and leaves the running work to it", async () => {
     const s = opened(false);
-    expect(s.controller.canSteer?.()).toBe(false);
-    await expect(s.controller.steer!([{ type: "text", text: "More" }])).resolves.toBe("promptRequired");
-    expect(s.sent.some(frame => frame.method === "_session/steering")).toBe(false);
+    expect(s.controller.canSteer?.()).toBe(true);
+    const delivery = s.controller.steer!(say("Use blue"));
+    const next = s.sent.at(-1)!;
+    expect(next).toMatchObject({ method: "session/prompt", params: { sessionId: "parent", prompt: say("Use blue") } });
+    // Cursor's own design: it ends the running turn for the new message. The late answer order is its business.
+    s.receive(words("half an ans"));
+    s.receive({ id: 4, result: { stopReason: "cancelled" } });
+    expect(s.closed()).toBe(false);
+    s.receive(words("It is blue."));
+    s.receive({ id: next.id, result: { stopReason: "end_turn" } });
+    await expect(delivery).resolves.toBe("injected");
+    expect(s.controller.result()).toMatchObject({ completed: true, error: null, text: "It is blue." });
+    expect(s.sent.some(frame => frame.method === "session/cancel" || frame.method === "_session/steering")).toBe(false);
+  });
+  it("accepts the superseded turn's answer after the new message's own", async () => {
+    const s = opened(false), delivery = s.controller.steer!(say("Use blue")), id = s.sent.at(-1)!.id;
+    s.receive({ id, result: { stopReason: "end_turn" } });
+    await expect(delivery).resolves.toBe("injected");
+    expect(s.closed()).toBe(false);
+    s.receive({ id: 4, result: { stopReason: "cancelled" } });
+    expect(s.controller.result()).toMatchObject({ completed: true, error: null });
+  });
+  it("keeps an addition the runtime refuses while busy and sends it as soon as that turn ends", async () => {
+    const s = opened(false), delivery = s.controller.steer!(say("Use blue")), refused = s.sent.at(-1)!.id;
+    s.receive({ id: refused, error: { code: -32600, message: "Session already has an active prompt" } });
+    expect(s.controller.result().error).toBeNull();
+    const before = s.sent.length;
+    s.receive({ id: 4, result: { stopReason: "end_turn" } });
+    expect(s.closed()).toBe(false);
+    expect(s.sent).toHaveLength(before + 1);
+    const again = s.sent.at(-1)!;
+    expect(again).toMatchObject({ method: "session/prompt", params: { prompt: say("Use blue") } });
+    s.receive({ id: again.id, result: { stopReason: "end_turn" } });
+    await expect(delivery).resolves.toBe("injected");
+    expect(s.closed()).toBe(true);
+  });
+  it("says an addition still held was not delivered when the turn stops", async () => {
+    const s = opened(false), delivery = s.controller.steer!(say("Use blue"));
+    s.receive({ id: s.sent.at(-1)!.id, error: { code: -32600, message: "busy" } });
+    s.controller.reject("Run cancelled");
+    await expect(delivery).resolves.toBe("promptRequired");
+  });
+  it("still fails the turn when the runtime cancels the message it is working on", async () => {
+    const s = opened(false), delivery = s.controller.steer!(say("Use blue")), id = s.sent.at(-1)!.id;
+    s.receive({ id: 4, result: { stopReason: "cancelled" } });
+    s.receive({ id, result: { stopReason: "refusal" } });
+    await expect(delivery).resolves.toBe("injected");
+    expect(s.controller.result().error).toContain("refusal");
+  });
+  it("accepts input while the runtime starts and delivers it once the turn's own prompt is out", async () => {
+    const sent: Record<string, unknown>[] = [];
+    const controller = createCliConversationController({ runtime_key: "codex_cli", cwd: "/workspace", prompt: "continue" })!;
+    const receive = (value: Record<string, unknown>) => controller.receive({ jsonrpc: "2.0", ...value }, value => { sent.push(value); }, () => {});
+    controller.start(value => { sent.push(value); });
+    expect(controller.canSteer?.()).toBe(true);
+    const delivery = controller.steer!(say("Use blue"));
+    receive({ id: 1, result: { protocolVersion: 1 } });
+    receive({ id: 2, result: { sessionId: "parent" } });
+    await vi.waitFor(() => { expect(sent.filter(frame => frame.method === "session/prompt")).toHaveLength(2); });
+    const [first, second] = sent.filter(frame => frame.method === "session/prompt");
+    expect(second).toMatchObject({ params: { prompt: say("Use blue") } });
+    receive({ id: first!.id, result: { stopReason: "cancelled" } });
+    receive({ id: second!.id, result: { stopReason: "end_turn" } });
+    await expect(delivery).resolves.toBe("injected");
+    expect(controller.result()).toMatchObject({ completed: true, error: null });
   });
   it("keeps declared child work alive, scopes its output, and waits for it to end", () => {
     const s = opened();

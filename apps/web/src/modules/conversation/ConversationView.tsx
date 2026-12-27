@@ -1,3 +1,4 @@
+import { useConversationScroll } from './mobile/useConversationScroll'
 import { useAppTranslation } from '../../i18n'
 import { ConversationTextEditor } from './ConversationTextEditor'
 import { useVoiceContinuation, VoiceDestinationContext, type VoiceDestination } from './VoiceContinuation'
@@ -13,6 +14,7 @@ import {
 import { Message, MessageContent, MessageResponse } from '../../components/ai-elements/message'
 import { EmptyState } from '../../components/ui/empty-state'
 import { ConversationTurn } from './ConversationTurn'
+import { unreadTurn } from './settledTurn'
 import { ConversationComposer } from './ConversationComposer'
 import { ConversationUserText } from './ConversationDraftEditor'
 import { KnowledgeRetrievalToggle } from './KnowledgeRetrievalToggle'
@@ -20,14 +22,14 @@ import type { ConversationInputPart, RuntimePromptCapabilities } from '@rainver/
 import { ConversationInputPartsView, type ConversationInputFileSource } from './ConversationInputComposer'
 
 /**
- * What a surface hands this view for one entry in the transcript.
+ * What a surface gives for one message of its transcript.
  *
  * A person's message is text. An Agent's is a turn — the parts it produced —
  * or, once it is history, the text it settled on. A surface that has the turn
  * passes it; one reading persisted messages back does not, and the reply
  * renders as prose.
  */
-interface ConversationEntry {
+export interface ConversationEntry {
   id: string
   role: 'user' | 'assistant'
   content: string
@@ -36,6 +38,8 @@ interface ConversationEntry {
   outputRef?: string
   /** The live or replayed turn, when this surface has it. */
   turn?: RunTurn | null
+  /** That turn is being read: the reply keeps the line its work folds into. */
+  turnReading?: boolean
   error?: boolean
   inputParts?: ConversationInputPart[]
   /** Rendered after the body — a reference card, an edit summary. */
@@ -45,15 +49,19 @@ interface ConversationEntry {
 }
 
 /**
- * The message list and composer every conversation surface shares.
+ * The frame around a transcript and its composer, shared by the direct chat,
+ * the notebook and the source goal. Callers own session, history and send
+ * state; this is presentational.
  *
- * It renders a person's message as a bubble and an Agent's through
- * `ConversationTurn`, so the same turn looks the same in the Room, in a chat
- * panel, and beside a notebook. Callers own session, history and send state;
- * this is presentational.
+ * It is drawn again with every keystroke, because the draft is a prop. The
+ * messages are not: the caller gives them as rows it keeps between keystrokes,
+ * each a `ConversationEntryView`, so what a row is drawn from is decided where
+ * its facts, permissions and commands are known.
  */
 export function ConversationView({
-  entries,
+  children,
+  empty,
+  awaitingTurn,
   sending,
   awaitingReceipt = sending,
   loadingHistory,
@@ -83,7 +91,17 @@ export function ConversationView({
   skillAgentId,
   pendingControls,
 }: {
-  entries: ConversationEntry[]
+  /** The messages, in reading order. */
+  children?: ReactNode
+  /** Whether there is no message to show. */
+  empty: boolean
+  /**
+   * A turn was asked for and nothing of it is on screen yet. Only until *this*
+   * turn appears: a turn renders what it is doing, including that it has
+   * stopped and is waiting on the person, and an indicator beside it would say
+   * the opposite. An older reply that carries a turn is not this one.
+   */
+  awaitingTurn: boolean
   sending: boolean
   awaitingReceipt?: boolean
   loadingHistory: boolean
@@ -115,6 +133,7 @@ export function ConversationView({
   inputCapabilities?: RuntimePromptCapabilities | null
 }) {
   const continuation = useVoiceContinuation()
+  const scrolling = useConversationScroll(sessionId ?? 'draft', !empty || !loadingHistory)
   const appendVoice = useRef<(text: string) => boolean>(() => false)
   appendVoice.current = text => {
     const combined = [input, text].filter(Boolean).join('\n\n')
@@ -136,31 +155,19 @@ export function ConversationView({
         go the moment the reader scrolls up — which a plain scroll-on-update
         does not, and which matters most in the turn that is still growing.
       */}
-      <Conversation className="flex-1 rounded-lg border border-border bg-card">
+      <Conversation instance={scrolling} className="min-h-0 flex-1 rounded-lg border border-border bg-card">
         <ConversationContent className="p-4">
-        {loadingHistory && entries.length === 0 ? (
+        {loadingHistory && empty ? (
           <div className="flex h-full min-h-[220px] items-center justify-center text-sm text-muted-foreground">
             <Loader2 className="mr-2 size-4 animate-spin" /> Loading conversation…
           </div>
-        ) : entries.length === 0 && !sending && !pendingControls ? (
+        ) : empty && !sending && !pendingControls ? (
           <EmptyState title={emptyTitle} description={emptyDescription} />
         ) : (
           <div className="flex flex-col gap-4">
-            {entries.map(entry => (
-              <ConversationEntryView key={entry.id} entry={entry} />
-            ))}
+            {children}
             {pendingControls}
-            {/*
-              Only until *this* turn appears. A turn renders what it is doing
-              — including that it has stopped and is waiting on the person —
-              and a spinner beside it would say the opposite.
-
-              The last entry, not any entry: once history reads its turns
-              back, an older reply carrying one would otherwise suppress the
-              indicator for every new message, leaving nothing at all between
-              the send and the first frame.
-            */}
-            {sending && !entries[entries.length - 1]?.turn && (
+            {awaitingTurn && (
               <Message from="assistant">
                 <MessageContent>
                   <span className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -214,12 +221,19 @@ export function ConversationView({
   )
 }
 
-function ConversationEntryView({ entry }: { entry: ConversationEntry }) {
+/**
+ * One message: a person's as a bubble, an Agent's through `ConversationTurn`,
+ * so the same turn looks the same in the Room, in a chat panel, and in the
+ * source goal.
+ */
+export function ConversationEntryView({ entry }: { entry: ConversationEntry }) {
   const { t } = useAppTranslation()
-  if (entry.role === 'assistant' && entry.turn) {
+  const turn = entry.role !== 'assistant' ? undefined : entry.turn
+    ?? (entry.runId && entry.content && !entry.error && !entry.systemMessage && !entry.inputParts?.length ? unreadTurn(entry.runId, entry.content, entry.outputRef) : undefined)
+  if (turn) {
     return (
       <div className="min-w-0" data-message-id={entry.id}>
-        <ConversationTurn turn={entry.turn} />
+        <ConversationTurn turn={turn} unread={entry.turn ? undefined : entry.turnReading ? 'reading' : 'not_read'} />
         {entry.extra}
         {entry.runControls && <div className="w-fit min-w-0 max-w-[95%]">{entry.runControls}</div>}
       </div>

@@ -6,11 +6,10 @@ import {
 import { runOutputModelInputs } from "../runs/runModelClosure.js";
 import type { RunModelInputs } from "../runs/runModelProjection.js";
 import { PgPlanRepository } from "./repository.js";
+import { nonEmptyString, optionalObject } from "../routeUtils/values.js";
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const nested = (row: unknown, key: string) => record(row)?.[key];
+const nested = (row: unknown, key: string) => optionalObject(row)?.[key];
 const rows = (value: unknown) => Array.isArray(value) ? value : [null];
-const text = (value: unknown) => typeof value === "string" && value ? value : null;
 const deps = (db: Queryable, config?: ServerConfig) => new PgPlanRepository(db, config ?? loadConfig({}));
 
 /**
@@ -22,7 +21,7 @@ const PLAN_MODEL_INPUTS = "__plan_model_inputs";
 
 /** A Plan as its readers receive it: the origin planning Run's id is kept for attribution only (`getPlan`). */
 export const withoutPlanOrigin = (row: unknown) => {
-  const plan = record(row);
+  const plan = optionalObject(row);
   if (!plan || !("origin_planning_run_id" in plan)) return row;
   const { origin_planning_run_id: _origin, ...rest } = plan;
   return rest;
@@ -30,7 +29,7 @@ export const withoutPlanOrigin = (row: unknown) => {
 
 /** The current version's nodes are on the row (a Plan's detail, not a listed Plan's counts). */
 const hasNodes = (row: unknown) => {
-  const version = record(nested(row, "current_version"));
+  const version = optionalObject(nested(row, "current_version"));
   return !!version && "nodes" in version;
 };
 
@@ -41,13 +40,13 @@ const hasNodes = (row: unknown) => {
  * written: its origin unknown (a Plan written before agent planning recorded it, or by another path).
  */
 function planWriterRuns(row: Record<string, unknown>): string[] | null {
-  const origin = text(row.origin_planning_run_id);
+  const origin = nonEmptyString(row.origin_planning_run_id);
   if (!origin) return null;
   if (!hasNodes(row)) return [origin];
   // A current version whose planning Run is not recorded (a version written before it was, or by another path):
   // its nodes, budget and definition are nobody's attributable output, so the row keeps its own record alone —
   // never released under the first version's Run.
-  const current = text(nested(row.current_version, "planning_run_id"));
+  const current = nonEmptyString(nested(row.current_version, "planning_run_id"));
   if (!current) return null;
   return current !== origin ? [origin, current] : [origin];
 }
@@ -63,7 +62,7 @@ export async function annotatePlanModelInputs(db: Queryable, identity: { spaceId
   // One after another: the read may run on one transaction's connection.
   // A Plan, the browser's bare array of them, or the model's page of it (`modelOffsetPage`).
   for (const value of modelBodyRows(body) ?? [body]) {
-    const row = record(value);
+    const row = optionalObject(value);
     if (!row) continue;
     const writers = planWriterRuns(row);
     row[PLAN_MODEL_INPUTS] = writers ? await runOutputModelInputs(db, identity, writers) : null;
@@ -72,7 +71,7 @@ export async function annotatePlanModelInputs(db: Queryable, identity: { spaceId
 }
 
 function modelInputs(row: unknown): RunModelInputs | null {
-  const inputs = record(record(row)?.[PLAN_MODEL_INPUTS]);
+  const inputs = optionalObject(optionalObject(row)?.[PLAN_MODEL_INPUTS]);
   return inputs && Array.isArray(inputs.pointers) && Array.isArray(inputs.gates) ? inputs as unknown as RunModelInputs : null;
 }
 
@@ -84,7 +83,7 @@ function modelInputs(row: unknown): RunModelInputs | null {
  * planning Runs as before.
  */
 export function planPointers(row: unknown): Array<ReadPointer | null> {
-  const value = record(row);
+  const value = optionalObject(row);
   const self = pointerAt("plan", value);
   if (!value || !self) return [null];
   const version = nested(row, "current_version");
@@ -127,7 +126,7 @@ const PLANNED_NODE_FIELDS = [
   "created_at", "updated_at", "latest_run",
 ] as const;
 const plannedNode = (node: unknown) => {
-  const value = record(node);
+  const value = optionalObject(node);
   if (!value) return node;
   const out: Record<string, unknown> = {};
   for (const field of PLANNED_NODE_FIELDS) if (field in value) out[field] = value[field];
@@ -147,9 +146,9 @@ const VERSION_RECORD_FIELDS = new Set([
  * Task contracts, Workflow versions) the planner did not write and the reader need not read.
  */
 const declaredCap = (budget: unknown, planId: unknown) => {
-  const sources = record(budget)?.sources;
+  const sources = optionalObject(budget)?.sources;
   const own = Array.isArray(sources)
-    ? sources.find(source => nested(source, "source") && text(nested(nested(source, "source"), "kind")) === "plan"
+    ? sources.find(source => nested(source, "source") && nonEmptyString(nested(nested(source, "source"), "kind")) === "plan"
       && nested(nested(source, "source"), "id") === planId)
     : undefined;
   const cap = nested(own, "max_cost");
@@ -167,7 +166,7 @@ const plannedVersion = (version: Record<string, unknown>, planId: unknown) => {
   const out: Record<string, unknown> = Object.fromEntries(Object.entries(version).filter(([key]) => VERSION_RECORD_FIELDS.has(key)));
   if ("budget_json" in version) out.budget_json = { cap: declaredCap(version.budget_json, planId) };
   if ("definition_json" in version) {
-    const definition = record(version.definition_json);
+    const definition = optionalObject(version.definition_json);
     out.definition_json = definition
       ? Object.fromEntries(Object.entries(definition).filter(([key]) => key === "graphVersion" || key === "definition"))
       : null;
@@ -182,10 +181,10 @@ const plannedVersion = (version: Record<string, unknown>, planId: unknown) => {
  * that Run is carried (and audited) only beside them (`planPointers`), so its id is not given without them.
  */
 const planWithoutText = (row: unknown) => {
-  const plan = record(withoutPlanOrigin(row));
+  const plan = optionalObject(withoutPlanOrigin(row));
   if (!plan) return row;
   const { name: _name, description: _description, [PLAN_MODEL_INPUTS]: _inputs, current_version: version, ...rest } = plan;
-  const current = record(version);
+  const current = optionalObject(version);
   return {
     ...rest,
     current_version: current
@@ -200,17 +199,17 @@ const planWithoutText = (row: unknown) => {
  * planner wrote it (`plannedVersion`); otherwise its own record alone (`planWithoutText`).
  */
 export function planModelRow(row: unknown): unknown {
-  const value = record(row);
+  const value = optionalObject(row);
   if (!value) return row;
   if (!modelInputs(value)) return planWithoutText(value);
-  const { [PLAN_MODEL_INPUTS]: _inputs, ...plan } = record(withoutPlanOrigin(value))!;
-  const version = record(plan.current_version);
+  const { [PLAN_MODEL_INPUTS]: _inputs, ...plan } = optionalObject(withoutPlanOrigin(value))!;
+  const version = optionalObject(plan.current_version);
   return version ? { ...plan, current_version: plannedVersion(version, plan.id) } : plan;
 }
 
 /** The row when the release refuses what its words were derived from: its own record alone. */
 const planWithoutBody = (row: unknown) => {
-  const value = record(row);
+  const value = optionalObject(row);
   return value ? { ...value, [PLAN_MODEL_INPUTS]: null } : row;
 };
 
@@ -222,7 +221,7 @@ export const planModel = {
   modelRow: (row: unknown) => planModelRow(row),
   modelWithoutBody: (row: unknown) => planWithoutBody(row),
   // A Plan given as its own record alone (`planWithoutText`): the receipt counts it, so the card says so.
-  modelNarrowed: (row: unknown) => record(row)?.text_withheld === true,
+  modelNarrowed: (row: unknown) => optionalObject(row)?.text_withheld === true,
   // The reduction names the Plan and what it only names: a Plan whose words cannot be attributed keeps its own record.
   reducesUnverifiable: true as const,
 };

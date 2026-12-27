@@ -41,7 +41,7 @@ vi.mock('../../../core/spaceNav', async () => {
 vi.mock('../../../api/client', () => ({
   readingMethodsApi: { entry: vi.fn().mockResolvedValue({ can_manage: false, project_id: null }) },
   notesApi: { jot: vi.fn() },
-  projectReadingApi:{records:vi.fn(),record:vi.fn()},
+  projectReadingApi:{records:vi.fn(),record:vi.fn(),favoriteStatus:vi.fn(async()=>({favorite:false}))},
   informationDigestsApi:{readingState:vi.fn()},
   sourcesApi: {
     itemAction: vi.fn(),
@@ -51,6 +51,7 @@ vi.mock('../../../api/client', () => ({
     briefing: vi.fn(),
   },
   readerApi: {
+    original: vi.fn(), originalContentPath: (item: string, snapshot: string) => `/${item}/${snapshot}/content`,
     getDocument: vi.fn(), sourceVersions: vi.fn(), sourceVersion: vi.fn(),
     listAnnotations: vi.fn(),
     createAnnotation: vi.fn(),
@@ -62,6 +63,18 @@ vi.mock('../../../api/client', () => ({
     createProposal: vi.fn(),
     getAppearance: vi.fn(async () => ({ font_size: null, line_height: 'normal', width: 'medium', font: 'sans', theme: 'app' })), getPosition: vi.fn(async () => ({ position: null, accepted: true })), putPosition: vi.fn(async () => ({ position: null, accepted: true })), putAppearance: vi.fn(async (value: unknown) => value), updateAnnotation: vi.fn(),
   },
+}))
+
+// pdf.js needs a real browser (pdf-viewer.browser.mjs); here the page is tested against the contract of the reader around the viewer.
+vi.mock('../../../components/pdf/PdfReader', async () => {
+  const { PdfViewer } = await import('../../../components/pdf/PdfViewer')
+  return { PdfReader: ({ versionId, annotationId, annotationLink, confirmAccess, ...viewer }: import('../../../components/pdf/PdfReader').PdfReaderProps) =>
+    <div data-testid="pdf-reader" data-version={versionId} data-annotation={annotationId ?? ''} data-link={annotationLink?.('note', versionId!)}><PdfViewer {...viewer} />
+      <button onClick={event => { const button = event.currentTarget; void confirmAccess().then(reads => { button.textContent = reads ? 'may read' : 'may not read' }) }}>ask</button></div> }
+})
+vi.mock('../../../components/pdf/PdfViewer', () => ({
+  PdfViewer: ({ documentKey, page, pageLink, source }: { documentKey: string; page?: number; pageLink: (page: number) => string; source: import('../../../api/fileContent').FileSource }) =>
+    <div data-testid="pdf-viewer" data-key={documentKey} data-page={page ?? ''} data-link={pageLink(4)}><button onClick={() => void source.byteLength(new AbortController().signal).catch(() => {})}>load</button></div>,
 }))
 
 // The page is tested against the reader's contract: capture the props the page
@@ -183,6 +196,7 @@ function makeThread(overrides: Partial<ReaderCommentThread> = {}): ReaderComment
       thread_id: 'thread-1',
       body: 'Existing comment body',
       status: 'active',
+      origin: 'person',
       created_by_user_id: 'user-1',
       created_at: '2026-07-01T00:00:00.000Z',
       updated_at: '2026-07-01T00:00:00.000Z',
@@ -240,7 +254,6 @@ function makeDecision(
       source_uri: null,
       source_domain: null,
       author: null,
-      library_status: 'new',
       read_status: 'unread',
       content_state: 'excerpt_saved',
     },
@@ -264,6 +277,7 @@ function simulateSelection(selection: TextSelection | null) {
 }
 
 beforeEach(() => {
+  vi.mocked(readerApi.original).mockResolvedValue({ original: null, text: 'none', text_snapshot_id: null, other_text: false, fetch: 'idle' })
   // Most cases exercise an already-open notebook; its state is an explicit preference.
   window.localStorage.setItem('rainver:reader-layout', JSON.stringify({ inspector: true }))
   vi.clearAllMocks()
@@ -522,6 +536,7 @@ describe('LibraryItemReaderPage', () => {
           thread_id: 'thread-1',
           body: 'A fresh thought',
           status: 'active',
+          origin: 'person',
           created_by_user_id: 'user-1',
           created_at: '2026-07-01T00:00:00.000Z',
           updated_at: '2026-07-01T00:00:00.000Z',
@@ -1431,3 +1446,271 @@ it('drops the Project Reader surface during a Project switch while the next docu
 it('preserves a dated legacy Project edition Reader for an authorized item from another Source Project',async()=>{
  mockedApi.getDocument.mockResolvedValue({...docPayload,project_id:'source-project'});await renderPage('/library/items/item-1?from=project&projectId=edition-project&returnTo='+encodeURIComponent('/projects/edition-project/sources?tab=digest&date=2026-10-31'));expect(projectReadingApi.record).not.toHaveBeenCalled();expect(projectReadingApi.records).not.toHaveBeenCalled();expect(screen.getByRole('link',{name:'Daily editions'})).toHaveAttribute('href','/projects/edition-project/sources?tab=digest&date=2026-10-31');
 });
+
+describe('PDF originals', () => {
+  const saved = (over: object = {}) => ({ original: { snapshot_id: 'raw-2', title: 'Paper', captured_at: '2026-12-01T00:00:00Z', is_current: true, file_version_id: 'version-2', ...over }, text: 'none' as const, text_snapshot_id: null, other_text: false, fetch: 'idle' as const })
+  const at = async (url: string) => { render(<MemoryRouter initialEntries={[url]}><Routes><Route path="/library/items/:itemId" element={<><LibraryItemReaderPage /><Where /></>} /></Routes></MemoryRouter>) }
+  function Where() { return <output data-testid="where">{useLocation().search}</output> }
+
+  it('opens the saved PDF by default without any text, bound to its version, and asks for text only on request', async () => {
+    mockedApi.getDocument.mockResolvedValue({ ...docPayload, plain_text: '', content_state: 'snapshot_saved' })
+    mockedApi.original.mockResolvedValue(saved())
+    await at('/library/items/item-1')
+    const viewer = await screen.findByTestId('pdf-viewer')
+    expect(viewer).toHaveAttribute('data-link', '/spaces/space-1/library/items/item-1?pdf=raw-2&page=4')
+    expect(mockedSourcesApi.itemAction).not.toHaveBeenCalled()
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status: 404 }))
+    vi.stubGlobal('fetch', fetch)
+    await userEvent.click(within(viewer).getByRole('button', { name: 'load' }))
+    vi.unstubAllGlobals()
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/v1/item-1/raw-2/content', expect.objectContaining({ headers: expect.objectContaining({ 'X-Rainver-Space-Id': 'space-1', Range: 'bytes=0-65535' }) }))
+    expect(screen.queryByRole('button', { name: 'Text version' })).not.toBeInTheDocument()
+    mockedApi.original.mockResolvedValue({ ...saved(), text: 'pending' })
+    await userEvent.click(screen.getByRole('button', { name: 'Extract text' }))
+    expect(mockedSourcesApi.itemAction).toHaveBeenCalledWith('item-1', 'extract_text', { spaceId: 'space-1' })
+    expect(await screen.findByText('Extracting text…')).toBeInTheDocument()
+    expect(screen.getByTestId('pdf-viewer')).toBeInTheDocument()
+  })
+
+  it('keeps annotations with the exact version that is open, opens at one, and links to it', async () => {
+    mockedApi.getDocument.mockResolvedValue({ ...docPayload, plain_text: '' })
+    mockedApi.original.mockResolvedValue(saved())
+    await at('/library/items/item-1?pdf=raw-2&annotation=mark-1')
+    const reader = await screen.findByTestId('pdf-reader')
+    expect([reader.dataset.version, reader.dataset.annotation, reader.dataset.link]).toEqual(['version-2', 'mark-1', '/spaces/space-1/library/items/item-1?pdf=raw-2&annotation=note'])
+    for (const [status, says] of [[404, 'may not read'], [503, 'may read']] as const) {
+      mockedApi.original.mockRejectedValueOnce(Object.assign(new Error('refused'), { status }))
+      await userEvent.click(within(reader).getByRole('button', { name: /ask|may/ }))
+      expect(await within(reader).findByRole('button', { name: says })).toBeInTheDocument()
+    }
+    expect(mockedApi.original).toHaveBeenLastCalledWith('item-1', 'raw-2', { spaceId: 'space-1' })
+  })
+
+  it('shows a PDF that is no stored file without anything to keep in it', async () => {
+    mockedApi.getDocument.mockResolvedValue(docPayload)
+    mockedApi.original.mockResolvedValue(saved({ file_version_id: null }))
+    await at('/library/items/item-1')
+    expect(await screen.findByTestId('pdf-viewer')).toBeInTheDocument()
+    expect(screen.queryByTestId('pdf-reader')).not.toBeInTheDocument()
+  })
+
+  it('keeps the existing text version one switch away in both directions', async () => {
+    mockedApi.getDocument.mockResolvedValue(docPayload)
+    mockedApi.original.mockResolvedValue({ ...saved(), text: 'current' })
+    await at('/library/items/item-1')
+    await userEvent.click(await screen.findByRole('button', { name: 'Text version' }))
+    expect(await screen.findByTestId('reader-content')).toHaveTextContent('First paragraph.')
+    await userEvent.click(screen.getByRole('button', { name: 'View PDF' }))
+    expect(await screen.findByTestId('pdf-viewer')).toBeInTheDocument()
+  })
+
+  it.each(['pending', 'failed'] as const)('keeps the other text of the item in reach while this version\'s own is %s', async text => {
+    mockedApi.getDocument.mockResolvedValue(docPayload)
+    mockedApi.original.mockResolvedValue({ ...saved(), text, other_text: true })
+    await at('/library/items/item-1')
+    await screen.findByTestId('pdf-viewer')
+    expect(screen.queryByText(/could not be extracted/) !== null).toBe(text === 'failed')
+    await userEvent.click(screen.getByRole('button', { name: 'Other text version' }))
+    expect(await screen.findByTestId('reader-content')).toHaveTextContent('First paragraph.')
+  })
+
+  it('opens exactly the text of the version shown, beside an Agent\'s reading or for an earlier PDF', async () => {
+    mockedApi.getDocument.mockResolvedValue(docPayload); mockedApi.sourceVersion.mockResolvedValue({ ...docPayload, document_id: 'text-2' })
+    mockedApi.original.mockResolvedValue({ ...saved(), text: 'current', text_snapshot_id: 'text-2', other_text: true })
+    await at('/library/items/item-1')
+    expect(await screen.findByRole('button', { name: 'Other text version' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Text version' }))
+    expect(screen.getByTestId('where')).toHaveTextContent('version=text-2')
+    cleanup()
+    mockedApi.original.mockResolvedValue({ ...saved({ snapshot_id: 'raw-1', is_current: false }), text: 'current', text_snapshot_id: 'text-1', other_text: true })
+    await at('/library/items/item-1?pdf=raw-1')
+    await userEvent.click(await screen.findByRole('button', { name: 'Text version' }))
+    expect(screen.getByTestId('where')).toHaveTextContent('version=text-1')
+  })
+
+  it('opens a page link at its own version, says it is older, and never substitutes another version for a refused one', async () => {
+    mockedApi.getDocument.mockResolvedValue(docPayload)
+    mockedApi.original.mockResolvedValue(saved({ snapshot_id: 'raw-1', is_current: false }))
+    await at('/library/items/item-1?pdf=raw-1&page=7')
+    const viewer = await screen.findByTestId('pdf-viewer')
+    expect(viewer).toHaveAttribute('data-page', '7'); expect(viewer.dataset.key).toContain('raw-1')
+    expect(mockedApi.original).toHaveBeenCalledWith('item-1', 'raw-1', expect.anything())
+    expect(screen.getByText(/earlier version of the PDF/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Extract text' })).not.toBeInTheDocument()
+    cleanup()
+    mockedApi.original.mockRejectedValue(Object.assign(new Error('Not found'), { status: 404 }))
+    await at('/library/items/item-1?pdf=raw-1&page=7')
+    expect(await screen.findByText('You cannot open this PDF')).toBeInTheDocument()
+    expect(screen.queryByTestId('pdf-viewer')).not.toBeInTheDocument(); expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
+  })
+
+  it('offers to save a PDF link nobody fetched, as an original, and leaves web pages alone', async () => {
+    mockedApi.getDocument.mockResolvedValue({ ...docPayload, plain_text: '', source_uri: 'https://example.test/paper.pdf', content_state: 'metadata_only' })
+    await at('/library/items/item-1')
+    await userEvent.click(await screen.findByRole('button', { name: 'Save and read PDF' }))
+    expect(mockedSourcesApi.itemAction).toHaveBeenCalledWith('item-1', 'queue_content', { spaceId: 'space-1' })
+    cleanup()
+    mockedApi.getDocument.mockResolvedValue(docPayload)
+    await at('/library/items/item-1')
+    expect(await screen.findByTestId('reader-content')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Save and read PDF' })).not.toBeInTheDocument()
+  })
+
+  describe('from a Project list', () => {
+    const list = '/library/items/item-1?from=project&projectId=p&original=1&returnTo=' + encodeURIComponent('/projects/p/sources?tab=materials')
+    const older = { snapshot_id: 'text-1', artifact_id: 'text-1-artifact', role: 'original', captured_at: '2026-11-01T00:00:00Z', original_snapshot_id: null }
+    const records = (over: object) => vi.mocked(projectReadingApi.records).mockResolvedValue({ original: null, original_availability: 'unknown', items: [], next_offset: null, truncated: false, ...over } as never)
+    const v1 = { ...saved({ snapshot_id: 'raw-1', is_current: false }), text: 'current' as const, text_snapshot_id: 'text-1' }
+    beforeEach(() => { vi.mocked(useSpace).mockReturnValue({ activeSpaceId: 'space-1', userId: 'user-1' } as ReturnType<typeof useSpace>) })
+    afterEach(() => { vi.mocked(useSpace).mockReturnValue({ activeSpaceId: 'space-1', activeSpaceName: 'Space One' } as ReturnType<typeof useSpace>) })
+    const byVersion = () => mockedApi.original.mockImplementation(async (_item, snapshot) => (snapshot ? v1 : { ...saved(), text: 'other_version', other_text: true }) as never)
+
+    it.each([['an earlier version\'s text', 'text-1-artifact'], ['an Agent\'s reading over it', 'agent-artifact']])('opens the PDF the item is now, beside %s', async (_kind, artifact_id) => {
+      mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id }); records({ original: older, original_availability: 'retained', items: [older] }); byVersion()
+      await at(list)
+      const viewer = await screen.findByTestId('pdf-viewer')
+      expect(viewer.dataset.key).toContain('raw-2')
+      expect(screen.getByTestId('where')).not.toHaveTextContent(/pdf=|version=/)
+      expect(await screen.findByText(/A deterministic original version is available/)).toBeInTheDocument()
+      // It is on screen already; nothing offers the earlier text as the latest original.
+      expect(screen.queryByRole('button', { name: /Read (latest )?original/ })).not.toBeInTheDocument()
+    })
+
+    it('does not call the original unknown while its PDF is shown without any text', async () => {
+      mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: null, plain_text: '' }); records({}); mockedApi.original.mockResolvedValue(saved())
+      await at(list)
+      expect(await screen.findByTestId('pdf-viewer')).toBeInTheDocument()
+      expect(await screen.findByText(/A deterministic original version is available/)).toBeInTheDocument()
+      expect(screen.queryByText(/No readable deterministic original/)).not.toBeInTheDocument()
+    })
+
+    it('says so and offers a retry, never an earlier version, when the current original cannot be told', async () => {
+      mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: 'agent-artifact' }); records({ original: older, items: [older] })
+      mockedApi.original.mockRejectedValue(new Error('offline'))
+      await at(list)
+      expect(await screen.findByRole('alert')).toHaveTextContent('offline')
+      expect(screen.getByTestId('where')).not.toHaveTextContent(/pdf=|version=/)
+    })
+
+    it.each(['network', 'service'])('never shows V1\'s text, the record\'s own original, when what the item is now cannot be told (%s), and opens V2 on retry', async kind => {
+      mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: 'text-1-artifact' }); records({ original: older, original_availability: 'retained', items: [older] })
+      mockedApi.original.mockRejectedValue(kind === 'network' ? new TypeError('Failed to fetch') : Object.assign(new Error('Unavailable'), { status: 503 }))
+      await at(list)
+      expect(await screen.findByRole('alert')).toHaveTextContent(kind === 'network' ? 'Failed to fetch' : 'Unavailable')
+      expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
+      // Failing again says so again; it never settles for the text either.
+      const asked = mockedApi.original.mock.calls.length
+      await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      await waitFor(() => expect(mockedApi.original.mock.calls.length).toBe(asked + 1))
+      expect(await screen.findByRole('alert')).toBeInTheDocument(); expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
+      byVersion()
+      await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      expect((await screen.findByTestId('pdf-viewer')).dataset.key).toContain('raw-2')
+      expect(screen.getByTestId('where')).not.toHaveTextContent(/pdf=|version=/)
+    })
+
+    it('decides from the very answer it shows, asked for once, and watching a text neither reloads the page nor loses it', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      try {
+        mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: 'text-1-artifact' }); records({ original: older, items: [older] })
+        mockedApi.original.mockResolvedValue({ ...saved(), text: 'pending' })
+        await at(list)
+        const viewer = await screen.findByTestId('pdf-viewer')
+        expect(mockedApi.original).toHaveBeenCalledTimes(1)
+        mockedApi.original.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        for (let poll = 0; poll < 3; poll += 1) await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+        expect(mockedApi.original.mock.calls.length).toBeGreaterThan(2)
+        expect(screen.getByTestId('pdf-viewer')).toBe(viewer); expect(mockedApi.getDocument).toHaveBeenCalledTimes(1)
+      } finally { vi.useRealTimers() }
+    })
+
+    it.each(['network', 'service'])('stops showing the earlier text once watching for a PDF still being fetched fails (%s), and opens the PDF when it can be read', async kind => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      const poll = () => act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+      const fetching = { ...saved(), original: null, fetch: 'pending' } as never
+      const failure = kind === 'network' ? new TypeError('Failed to fetch') : Object.assign(new Error('Unavailable'), { status: 503 })
+      try {
+        mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: 'text-1-artifact' }); records({ original: older, original_availability: 'retained', items: [older] })
+        mockedApi.original.mockResolvedValue(fetching)
+        await at(list)
+        expect(await screen.findByTestId('reader-content')).toBeInTheDocument()
+        // The PDF is saved now, but no read gets through to say so.
+        mockedApi.original.mockRejectedValue(failure)
+        await poll()
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent(failure.message); expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
+        const asked = mockedApi.original.mock.calls.length
+        await poll(); await poll()
+        expect(mockedApi.original.mock.calls.length).toBeGreaterThan(asked)
+        expect(screen.getByRole('alert')).toBe(alert); expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
+        byVersion()
+        if (kind === 'network') await poll()
+        else await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(screen.getByRole('button', { name: 'Try again' }))
+        expect((await screen.findByTestId('pdf-viewer')).dataset.key).toContain('raw-2')
+        expect(screen.getByTestId('where')).not.toHaveTextContent(/pdf=|version=/)
+        cleanup()
+        // An explicit text is not that question: the same failure leaves it, and its watch, alone.
+        mockedApi.original.mockResolvedValue(fetching)
+        await at(list + '&view=text')
+        const text = await screen.findByTestId('reader-content')
+        mockedApi.original.mockRejectedValue(failure)
+        await poll(); await poll()
+        expect(screen.getByTestId('reader-content')).toBe(text); expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      } finally { vi.useRealTimers() }
+    })
+
+    it('shows the text of an item that really has no PDF, and keeps an explicit text or version clear of that question', async () => {
+      mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: 'text-1-artifact' }); records({ original: older, items: [older] })
+      await at(list)
+      expect(await screen.findByTestId('reader-content')).toBeInTheDocument(); expect(screen.getByTestId('where')).not.toHaveTextContent(/pdf=|version=/)
+      cleanup()
+      mockedApi.original.mockRejectedValue(new TypeError('Failed to fetch'))
+      await at(list + '&view=text')
+      expect(await screen.findByTestId('reader-content')).toBeInTheDocument()
+      cleanup()
+      mockedApi.sourceVersion.mockResolvedValue({ ...docPayload, document_id: 'text-1' })
+      vi.mocked(projectReadingApi.record).mockResolvedValue({ original: older, items: [older], next_offset: null } as never)
+      await at(list + '&version=text-1')
+      expect(await screen.findByTestId('reader-content')).toBeInTheDocument()
+    })
+
+    it('asks for the latest original from an earlier PDF with the same care: a failure is told, never answered with text', async () => {
+      mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: 'text-1-artifact' }); records({ original: older, items: [older] })
+      mockedApi.original.mockImplementation(async (_item, snapshot) => { if (snapshot) return v1 as never; throw new TypeError('Failed to fetch') })
+      await at('/library/items/item-1?from=project&projectId=p&pdf=raw-1')
+      await userEvent.click(await screen.findByRole('button', { name: 'Read latest original' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('Failed to fetch')
+      expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
+      byVersion()
+      await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      expect((await screen.findByTestId('pdf-viewer')).dataset.key).toContain('raw-2')
+    })
+
+    it('still opens a page\'s own original under an Agent\'s reading', async () => {
+      mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: 'agent-artifact' }); records({ original: older, items: [older] })
+      mockedApi.sourceVersion.mockResolvedValue({ ...docPayload, document_id: 'text-1' })
+      vi.mocked(projectReadingApi.record).mockResolvedValue({ original: older, items: [older], next_offset: null } as never)
+      mockedApi.original.mockImplementation(async (_item, snapshot) => { if (snapshot) throw Object.assign(new Error('Not found'), { status: 404 }); return { ...saved(), original: null } as never })
+      await at(list)
+      await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('version=text-1'))
+      expect(await screen.findByTestId('reader-content')).toBeInTheDocument()
+    })
+
+    it.each(['pdf=raw-1', 'pdf=raw-1&original=1'])('keeps a named earlier PDF (%s), and its latest original is the current PDF', async named => {
+      mockedApi.getDocument.mockResolvedValue({ ...docPayload, artifact_id: 'agent-artifact' }); records({ original: older, items: [older] }); byVersion()
+      await at('/library/items/item-1?from=project&projectId=p&' + named)
+      expect((await screen.findByTestId('pdf-viewer')).dataset.key).toContain('raw-1')
+      await userEvent.click(await screen.findByRole('button', { name: 'Read latest original' }))
+      await waitFor(() => expect(screen.getByTestId('pdf-viewer').dataset.key).toContain('raw-2'))
+    })
+
+    it('returns from an analysis to the very original it used, not to the current one', async () => {
+      const report = { snapshot_id: 'report', artifact_id: 'report-artifact', role: 'analysis', captured_at: '2026-11-02T00:00:00Z', original_snapshot_id: 'text-1' }
+      mockedApi.sourceVersion.mockResolvedValue({ ...docPayload, document_id: 'report' }); records({ original: older, items: [report, older] }); byVersion()
+      vi.mocked(projectReadingApi.record).mockResolvedValue({ original: older, items: [report], next_offset: null } as never)
+      await at('/library/items/item-1?from=project&projectId=p&version=report')
+      await userEvent.click(await screen.findByRole('button', { name: 'Read original used for this report' }))
+      expect((await screen.findByTestId('pdf-viewer')).dataset.key).toContain('raw-1')
+    })
+  })
+})

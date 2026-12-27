@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import {describe,it,expect} from 'vitest';
 import {PgProposalApplyService} from '../src/modules/proposals/applyService.js';
 import {previewNow} from './support/sourceGoalPreview.js';
@@ -67,7 +68,7 @@ describe('Project monitoring and a topic taking its Source serialize on one owne
  const refusedQuietly=async(p:Promise<unknown>)=>{await expect(p).rejects.toMatchObject({statusCode:409});await expect(p).rejects.toThrow(/^(?!.*Secret topic name).*collection topic/);};
  it('approval after a topic took the Source refuses with no effect, also twice at once, and succeeds once the topic stops',async ctx=>{
   if(!db.available)return ctx.skip();
-  const apply=new PgProposalApplyService(config());const proposed=await ask('race-approve');
+  const apply=new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());const proposed=await ask('race-approve');
   for(const dep of proposed.dependencies??[])await apply.accept(String(dep.id),identity);
   const t=await topicTakes();await t.take();const rulesBefore=await rules();
   await refusedQuietly(apply.accept(String(proposed.proposal!.id),identity));
@@ -85,7 +86,7 @@ describe('Project monitoring and a topic taking its Source serialize on one owne
  });
  it('a topic taking an active monitoring Source pauses it; resume, timing changes, reuse and start stay refused until it stops',async ctx=>{
   if(!db.available)return ctx.skip();
-  const apply=new PgProposalApplyService(config());const active=await accept(daily());
+  const apply=new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());const active=await accept(daily());
   const earlier=await ask('earlier',daily('20:00'),active.id);expect(earlier.dependencies).toEqual([]);
   const t=await topicTakes();await t.take();
   expect((await service().state(identity,project)).paused).toBe(true);expect(await monitoringTasks()).toEqual([{status:'paused',next_run_at:null}]);
@@ -105,7 +106,7 @@ describe('Project monitoring and a topic taking its Source serialize on one owne
  });
  it('an approval racing a takeover leaves the Source with one schedule owner',async ctx=>{
   if(!db.available)return ctx.skip();
-  const apply=new PgProposalApplyService(config());const proposed=await ask('race');
+  const apply=new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());const proposed=await ask('race');
   for(const dep of proposed.dependencies??[])await apply.accept(String(dep.id),identity);
   const t=await topicTakes();
   const [approved,taken]=await Promise.allSettled([apply.accept(String(proposed.proposal!.id),identity),t.take()]);

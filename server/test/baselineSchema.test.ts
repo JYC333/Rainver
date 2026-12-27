@@ -5,11 +5,14 @@ import { existsSync, readFileSync, readdirSync, mkdtempSync, copyFileSync, rmSyn
 import { createHash, randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
 
+import { getTableName, is } from "drizzle-orm";
+import { PgTable } from "drizzle-orm/pg-core";
 import { Pool } from "pg";
 import { OBJECT_PROFILE_KEY_VALUES_BY_BASE_OBJECT_TYPE } from "@rainver/protocol";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { loadMigrations, migrate } from "../src/db/migrator.js";
+import * as schema from "../src/db/schema/index.js";
 
 // Empty-DB migration test. Applies the whole migration chain to a fresh
 // Postgres via the server migration runner and asserts the resulting schema
@@ -117,6 +120,16 @@ describe("server runner applies the migration chain", () => {
   it("never rewrites the frozen baseline", () => {
     const sql = readFileSync(join(MIGRATIONS_DIR, "0000_baseline.sql"));
     expect(createHash("sha256").update(sql).digest("hex")).toBe(FROZEN_BASELINE_SHA256);
+  });
+
+  // A `define…` function's table that coreSchemaTables.ts does not take out is
+  // never exported, and `schema:check` would pass without a migration for it.
+  it("exports every declared table exactly once", () => {
+    const directory = join(import.meta.dirname, "../src/db/schema");
+    const declared = readdirSync(directory).filter((name) => name.endsWith(".ts")).flatMap((name) =>
+      [...readFileSync(join(directory, name), "utf8").matchAll(/\bpgTable\(\s*["'](\w+)["']/g)].map((match) => match[1]!));
+    const exported = Object.values(schema).flatMap((value) => is(value, PgTable) ? [getTableName(value)] : []);
+    expect(exported.sort()).toEqual(declared.sort());
   });
 
   it("applies the baseline and creates representative server-owned tables", async () => {

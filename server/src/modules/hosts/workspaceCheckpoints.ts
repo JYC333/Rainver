@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {withQueryableTransaction,type Queryable} from '../routeUtils/common.js';
+import {wakeJobWorkers} from '../jobs/wakeSignal.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import {sharedHostConnectionRegistry,type HostConnectionRegistry} from './connectionRegistry.js';
 import {workspaceLocationFrame} from './workspaceLocation.js';
@@ -10,6 +11,8 @@ import {workspaceHostFailureIsTemporary} from '../projectFolders/workspacePolicy
 import {deferIfSourceReleasePending} from './workspaceSourceFence.js';
 import {closeEndedNativeWorkspaceRequests} from './workspaceNativeIntegration.js';
 import {enqueueWorkspaceCleanup} from './workspaceCleanup.js';
+import {enqueuePreverification} from '../projectFolders/workspacePreverification.js';
+import {enqueueMergeCheck} from '../projectFolders/workspaceMergeCheck.js';
 import {agentGitIdentity} from '../runs/agentGitIdentity.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
@@ -58,7 +61,7 @@ async function recoverPendingWorkspaceLaunch(db:Queryable,w:ExecutionWorkspaceRo
 
 export async function checkpointWorkspaceRun(db:Queryable,runId:string,spaceId:string,hosts:HostConnectionRegistry=sharedHostConnectionRegistry,workspaceRoot?:string,
  attempt:{exhausted?:boolean;recoveryId?:string;workspaceId?:string;launchSequence?:number;confirmParkedExit?:boolean}={}){
- const rows=(await db.query<ExecutionWorkspaceRow & {start_commit:string|null;change_set_id:string;agent_id:string|null;user_id:string|null;checkpoint_state:string;checkpoint_commit:string|null;launch_sequence:number;access_mode:string;run_status:string;recovery:CheckpointRecovery}>(`SELECT w.*,b.start_commit,b.change_set_id,b.checkpoint_state,b.checkpoint_commit,b.launch_sequence,b.access_mode,
+ const rows=(await db.query<ExecutionWorkspaceRow & {materialization_epoch:number;start_commit:string|null;change_set_id:string;agent_id:string|null;user_id:string|null;checkpoint_state:string;checkpoint_commit:string|null;launch_sequence:number;access_mode:string;run_status:string;recovery:CheckpointRecovery}>(`SELECT w.*,b.start_commit,b.change_set_id,b.checkpoint_state,b.checkpoint_commit,b.launch_sequence,b.access_mode,
   b.checkpoint_recovery_json AS recovery,r.status AS run_status,r.agent_id,COALESCE(r.instructed_by_user_id,r.owner_user_id) AS user_id
   FROM execution_workspace_runs b JOIN execution_workspaces w ON w.id=b.workspace_id JOIN runs r ON r.id=b.run_id
   WHERE b.run_id=$1 AND b.space_id=$2 AND ($3::varchar IS NULL OR b.workspace_id=$3)`,[runId,spaceId,attempt.workspaceId??null])).rows;
@@ -70,6 +73,7 @@ export async function checkpointWorkspaceRun(db:Queryable,runId:string,spaceId:s
   if(w.checkpoint_state==='saved')continue;
   try{
    if(w.checkpoint_state==='blocked')throw new Error('workspace_checkpoint_blocked');
+   if(w.recovery.proof_paused){superseded=true;continue;}
    if(!w.start_commit&&await recoverUnlaunchedWorkspaceCheckpoint(db,runId,w.id,spaceId,hosts,workspaceRoot))continue;
    if(w.recovery.state==='exhausted')throw new Error('workspace_checkpoint_recovery_exhausted');
    if(attempt.confirmParkedExit&&!exitConfirmed){
@@ -87,6 +91,13 @@ export async function checkpointWorkspaceRun(db:Queryable,runId:string,spaceId:s
     if(!inspected.launch_info||!origin){
      if(await recoverPendingWorkspaceLaunch(db,w,w.user_id,inspected.inventory?.pending_run_id,hosts,workspaceRoot))
       throw new JobDeferredError('workspace_checkpoint_recovering',1000);
+     // Pending bindings skip periodic source inspection. Keep the owner's
+     // review controls available without overwriting unrelated evidence.
+     if(inspected.inventory?.quarantine_review){
+      await db.query(`UPDATE execution_workspaces SET inventory_json=COALESCE(inventory_json,'{}'::jsonb)||$4::jsonb
+       WHERE id=$1 AND generation=$2 AND materialization_epoch=$3 AND head_commit IS NOT DISTINCT FROM $5`,
+       [w.id,w.generation,w.materialization_epoch,JSON.stringify({quarantined_whole:inspected.inventory.quarantined_whole,quarantine_review:inspected.inventory.quarantine_review}),w.head_commit]);
+     }
      throw new Error('workspace_launch_identity_missing');
     }
     await recordWorkspaceLaunch(db,origin,inspected.launch_info);
@@ -131,6 +142,8 @@ export async function checkpointWorkspaceRun(db:Queryable,runId:string,spaceId:s
      AND NOT EXISTS(SELECT 1 FROM runs child JOIN execution_workspace_runs b ON b.run_id=child.parent_run_id WHERE b.change_set_id=c.id)
      AND NOT EXISTS(SELECT 1 FROM execution_workspaces child WHERE child.parent_workspace_id=c.workspace_id) RETURNING id`,[w.change_set_id,runId]);
    const nativeFinished=(await tx.query("SELECT 1 FROM workspace_change_sets WHERE id=$1 AND state IN ('integrated','no_changes') AND verification_json ? 'native_progress'",[w.change_set_id])).rowCount;
+   if(!closed.rowCount&&w.access_mode==='write'&&reply.commit!==w.start_commit)await enqueuePreverification(tx,w.change_set_id,runId);
+   if(!closed.rowCount&&w.access_mode==='write')await enqueueMergeCheck(tx,w.change_set_id,runId);
    if(closed.rowCount||nativeFinished||w.owner_kind==='delegation')await enqueueWorkspaceCleanup(tx,w,{id:w.id,generation:w.generation},reply.commit!,true,w.user_id!);
 
   });
@@ -139,13 +152,14 @@ export async function checkpointWorkspaceRun(db:Queryable,runId:string,spaceId:s
    deferIfSourceReleasePending(error);
    if(w.checkpoint_state!=='blocked'&&w.recovery.state!=='exhausted'){
     const current=await recordCheckpointFailure(db,runId,w.id,error,attempt.exhausted??false,w.launch_sequence,w.recovery.request_id??'');
-    if(!current){superseded=true;continue;}
+    if(!current||current==='paused'){superseded=true;continue;}
    }
    const failure=checkpointFailurePolicy(error);
    failures.push(failure.kind==='waiting'&&!(error instanceof JobDeferredError)?new JobDeferredError(failure.reason,30000):error);
   }
  }
  for(const w of rows)await closeEndedNativeWorkspaceRequests(db,w.id);
+ await wakeBackgroundMerge(db,spaceId,runId);
  throwCheckpointFailure(failures);
  if(superseded)return {superseded:true};
  // A skipped, retired or unresolved binding is never a successful checkpoint.
@@ -153,6 +167,13 @@ export async function checkpointWorkspaceRun(db:Queryable,runId:string,spaceId:s
   AND ($3::varchar IS NULL OR workspace_id=$3) AND checkpoint_state<>'saved' LIMIT 1`,[runId,spaceId,attempt.workspaceId??null])).rowCount)
   throw new JobDeferredError('Workspace checkpoint is still owed',10000);
  return {superseded:false};
+}
+
+/** The merge this Run worked for waits for its save; without this it would look again only at its next poll. */
+async function wakeBackgroundMerge(db:Queryable,spaceId:string,runId:string){
+ const woken=await db.query(`UPDATE jobs j SET scheduled_at=now(),updated_at=now() FROM task_merges m WHERE m.space_id=$1 AND m.detail_json->>'background_merge_run_id'=$2 AND m.workspace_id IS NOT NULL
+  AND m.status IN ('queued','verifying','resolving') AND j.space_id=m.space_id AND j.job_type='task_merge' AND j.status='pending' AND j.payload_json->>'merge_id'=m.id`,[spaceId,runId]);
+ if(woken.rowCount)wakeJobWorkers('task_merge');
 }
 
 function throwCheckpointFailure(failures:unknown[]){
@@ -184,10 +205,18 @@ async function recordCheckpointFailure(db:Queryable,runId:string,workspaceId:str
   return blockCheckpoint(db,runId,workspaceId,error instanceof Error&&'statusCode' in error?'workspace_checkpoint_permission_changed':String(error instanceof Error?error.message:error),sequence,requestId);
  }
  const reason=failure.reason;
- const updated=await db.query(`UPDATE execution_workspace_runs SET checkpoint_recovery_json=$5::jsonb
+ // Missing launch evidence is not an outage. Count these probes on the
+ // binding, independently of deferred Job deliveries and temporary outages.
+ const missing=reason==='workspace_launch_identity_missing'||reason==='workspace_first_launch_identity_missing';
+ const attempts="COALESCE((checkpoint_recovery_json->>'proof_attempts')::int,0)";
+ const updated=await db.query<{paused:boolean}>(`UPDATE execution_workspace_runs SET checkpoint_recovery_json=$5::jsonb
+   ||CASE WHEN $6 OR checkpoint_recovery_json ? 'proof_attempts'
+      THEN jsonb_build_object('proof_attempts',${attempts}+CASE WHEN $6 THEN 1 ELSE 0 END) ELSE '{}'::jsonb END
+   ||CASE WHEN $6 AND ${attempts}>=4 THEN '{"state":"exhausted","proof_paused":true,"recovery_action":"workspace.retention.update"}'::jsonb ELSE '{}'::jsonb END
   WHERE run_id=$1 AND workspace_id=$2 AND checkpoint_state='pending' AND launch_sequence=$3
-   AND COALESCE(checkpoint_recovery_json->>'request_id','')=$4`,[runId,workspaceId,sequence,requestId,
-  JSON.stringify({state:failure.kind==='waiting'?'waiting':exhausted?'exhausted':'retrying',error:reason,launch_sequence:sequence,request_id:requestId,recovery_action:'workspace.change.complete'})]);
- if(updated.rowCount)return true;
+   AND COALESCE(checkpoint_recovery_json->>'request_id','')=$4 AND NOT checkpoint_recovery_json ? 'proof_paused'
+   RETURNING checkpoint_recovery_json ? 'proof_paused' AS paused`,[runId,workspaceId,sequence,requestId,
+  JSON.stringify({state:failure.kind==='waiting'?'waiting':exhausted?'exhausted':'retrying',error:reason,launch_sequence:sequence,request_id:requestId,recovery_action:'workspace.change.complete'}),missing]);
+ if(updated.rowCount)return updated.rows[0]?.paused?'paused':true;
  return currentCheckpointBlocked(db,runId,workspaceId,sequence,requestId);
 }

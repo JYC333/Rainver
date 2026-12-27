@@ -1,5 +1,6 @@
 import { StrictMode } from 'react'
 import ChatPanel from '../modules/agents/ChatPanel'
+import { ConversationRunControls } from '../modules/conversation/ConversationRunControls'
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest'
 import { toast } from 'sonner'
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
@@ -160,6 +161,8 @@ describe('AssistantChatPage conversation backends', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('switch',{name:'Fast mode'}))
     fireEvent.click(screen.getByRole('button',{name:'Close'}))
+    // One read for the page and one for opening the settings, which refreshes the model list.
+    expect(backendsMock).toHaveBeenCalledTimes(2)
     fireEvent.change(input,{target:{value:'First'}})
     fireEvent.keyDown(input,{key:'Enter'})
     await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledOnce())
@@ -173,7 +176,8 @@ describe('AssistantChatPage conversation backends', () => {
     await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(2))
     expect(vi.mocked(agentsApi.chat).mock.calls[1][1]).toMatchObject({session_id:'draft-session',message:'Second'})
     expect(vi.mocked(agentsApi.chat).mock.calls[1][1].session_config).toBeUndefined()
-    expect(backendsMock).toHaveBeenCalledOnce()
+    // Neither message reads the catalog again.
+    expect(backendsMock).toHaveBeenCalledTimes(2)
   })
 
   it('applies a model with the first message and switches to persisted-session settings after acceptance', async () => {
@@ -683,6 +687,74 @@ describe('AssistantChatPage conversation backends', () => {
       expect(messagesMock).toHaveBeenCalledTimes(2)
       expect(screen.getByText('What was streamed')).toBeInTheDocument()
       expect(screen.queryByText('Could not complete')).not.toBeInTheDocument()
+    })
+
+    /** A live turn whose words and steps its reader has on screen. */
+    const watched = (runId: string) => ({ ...turnOf(runId, 'working'), parts: [
+      { type: 'tool_call', index: 0, call_id: 'c0', name: 'Look up the private plan', kind: 'search', status: 'running', input: null, output: null },
+      { type: 'text', index: 1, text: 'The private plan says', streamed: true },
+    ] })
+    it.each([401, 403, 404])('keeps nothing of a turn it is refused while following it (%d)', async status => {
+      messagesMock.mockResolvedValue([{ id: 'm1', role: 'user', content: 'Do the long thing.', metadata_json: null, run_id: 'run-live' }])
+      turnMock.mockResolvedValue(watched('run-live'))
+      let refuse!: () => void
+      followMock.mockImplementation((runId: string, options: { onTurn: (turn: unknown) => void }) => {
+        options.onTurn(watched(runId))
+        return new Promise((_resolve, reject) => { refuse = () => reject(new ApiRequestError('No longer yours to read', status)) })
+      })
+      renderPage('/agents/a1/chat?session=session-revoked')
+      expect(await screen.findByText('The private plan says')).toBeInTheDocument()
+      expect(document.body).toHaveTextContent('Look up the private plan')
+      await act(async () => refuse())
+      expect(await screen.findByText('No longer yours to read')).toBeInTheDocument()
+      expect(document.body).not.toHaveTextContent(/private plan/)
+      // What the person wrote is theirs.
+      expect(screen.getByText('Do the long thing.')).toBeInTheDocument()
+    })
+
+    afterEach(() => { vi.useRealTimers() })
+    it.each(['when the conversation opens', 'while following it'])('lets no control follow a Run whose turn it was refused %s, though the Run could be read', async when => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      messagesMock.mockResolvedValue([{ id: 'm1', role: 'user', content: 'Do the long thing.', metadata_json: null, run_id: 'run-live' }])
+      runGetMock.mockImplementation(async (id: string) => ({ ...failedRun(id), status: 'running' }))
+      const refusal = new ApiRequestError('No longer yours to read', 403)
+      if (when === 'while following it') turnMock.mockResolvedValue(watched('run-live'))
+      else turnMock.mockRejectedValue(refusal)
+      followMock.mockRejectedValue(refusal)
+      renderPage('/agents/a1/chat?session=session-withheld')
+      expect(await screen.findByTestId('conversation-run-refused-run-live')).toBeVisible()
+      expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
+      const reads = runGetMock.mock.calls.length
+      await act(() => vi.advanceTimersByTimeAsync(20_000))
+      expect(runGetMock).toHaveBeenCalledTimes(reads)
+      expect(screen.getByText('Do the long thing.')).toBeInTheDocument()
+    })
+
+    it('asks for no Run of a conversation that was refused, not even for the decision card beside it', async () => {
+      messagesMock.mockRejectedValue(new ApiRequestError('Session not found', 404))
+      runGetMock.mockImplementation(async (id: string) => ({ ...failedRun(id), status: 'running' }))
+      render(<MemoryRouter><ChatPanel agent={agent as never} initialSessionId="session-gone" pendingControls={<ConversationRunControls runId="run-card" reviewOnly />} /></MemoryRouter>)
+      expect(await screen.findByTestId('conversation-run-refused-run-card')).toBeVisible()
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+      expect(runGetMock).not.toHaveBeenCalled()
+    })
+
+    it('keeps nothing of a turn it sent and is then refused', async () => {
+      let refuse!: () => void
+      vi.mocked(agentsApi.chat).mockImplementation((_agent, _body, options) => {
+        options?.onAccepted?.({ ...acceptedDraftTurn, session_id: 'session-live', run_id: 'run-sent' } as never)
+        options?.onTurn?.(watched('run-sent') as never)
+        return new Promise((_resolve, reject) => { refuse = () => reject(new ApiRequestError('No longer yours to read', 404)) })
+      })
+      renderPage()
+      const input = await enabledComposer()
+      fireEvent.change(input, { target: { value: 'hello' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(await screen.findByText('The private plan says')).toBeInTheDocument()
+      await act(async () => refuse())
+      expect(await screen.findByText('No longer yours to read')).toBeInTheDocument()
+      expect(document.body).not.toHaveTextContent(/private plan/)
+      expect(screen.getByText('hello')).toBeInTheDocument()
     })
 
     /** A turn the server settled as failed by verification, after the runtime wrote its reply. */

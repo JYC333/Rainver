@@ -4,7 +4,9 @@ import type {
   OfficialPluginEffectiveState,
   OfficialPluginListItem,
   OfficialPluginEffectiveMap,
+  OfficialPluginSpacesEffectiveResponse,
 } from "@rainver/protocol";
+import { listReadableSpaces } from "../access/readableSpaces.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { getOfficialPlugin, listOfficialPlugins,operationPluginPending,operationContract } from "./registry.js";
 import {
@@ -91,6 +93,27 @@ function rowMatchesDescriptor(
   return row.space_id !== null && row.user_id === null;
 }
 
+/** Every official plugin with its state in one Space, from rows that may hold several Spaces' own. */
+function pluginsIn(
+  config: ServerConfig,
+  spaceId: string,
+  rows: readonly PluginEnablementRow[],
+  installs: readonly PluginInstallRow[],
+): OfficialPluginListItem[] {
+  return listOfficialPlugins(config).map((d) => ({
+    descriptor: d,
+    effective: rowToEffective(
+      d,
+      rows.find((row) => row.plugin_id === d.id && rowMatchesDescriptor(d, row) && (row.space_id === null || row.space_id === spaceId)) ?? null,
+      installs.find((install) => install.plugin_id === d.id) ?? null,
+      operationPluginPending(d.id, config), operationContract(d.id, config),
+    ),
+  }));
+}
+
+const effectiveMap = (items: readonly OfficialPluginListItem[]): OfficialPluginEffectiveMap =>
+  Object.fromEntries(items.map(item => [item.descriptor.id, item.effective]));
+
 interface PluginServiceContext {
   config: ServerConfig;
   listPlugins(db: Queryable, spaceId: string, userId: string): Promise<OfficialPluginListItem[]>;
@@ -103,19 +126,8 @@ export const pluginService = {
     spaceId: string,
     userId: string,
   ): Promise<OfficialPluginListItem[]> {
-    const descriptors = listOfficialPlugins(this.config);
-    const rows = await pluginRepository.findAllForContext(db, spaceId, userId);
-    const installs = await pluginRepository.findAllInstalls(db);
-
-    return descriptors.map((d) => ({
-      descriptor: d,
-      effective: rowToEffective(
-        d,
-        rows.find((row) => row.plugin_id === d.id && rowMatchesDescriptor(d, row)) ?? null,
-        installs.find((install) => install.plugin_id === d.id) ?? null,
-        operationPluginPending(d.id,this.config),operationContract(d.id,this.config),
-      ),
-    }));
+    const rows = await pluginRepository.findAllForContext(db, [spaceId], userId);
+    return pluginsIn(this.config, spaceId, rows, await pluginRepository.findAllInstalls(db));
   },
 
   async getEffectiveMap(
@@ -124,12 +136,15 @@ export const pluginService = {
     spaceId: string,
     userId: string,
   ): Promise<OfficialPluginEffectiveMap> {
-    const items = await this.listPlugins(db, spaceId, userId);
-    const map: OfficialPluginEffectiveMap = {};
-    for (const item of items) {
-      map[item.descriptor.id] = item.effective;
-    }
-    return map;
+    return effectiveMap(await this.listPlugins(db, spaceId, userId));
+  },
+
+  /** {@link getEffectiveMap} of every Space the person is an active member of, read once for all of them. */
+  async getEffectiveMaps(this: PluginServiceContext, db: Queryable, userId: string): Promise<OfficialPluginSpacesEffectiveResponse> {
+    const spaceIds = (await listReadableSpaces(db, userId)).map(space => space.id);
+    const rows = await pluginRepository.findAllForContext(db, spaceIds, userId);
+    const installs = await pluginRepository.findAllInstalls(db);
+    return { spaces: spaceIds.map(space_id => ({ space_id, plugins: effectiveMap(pluginsIn(this.config, space_id, rows, installs)) })) };
   },
 
   async getPlugin(

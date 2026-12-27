@@ -5,7 +5,7 @@ import {
   SYSTEM_DATA_PACKS, dataPackContentSha256, dataPackDefect, dataPackDeliveryVersion, renderDataPack, systemDataPack,
   type SystemDataPack,
 } from "../src/modules/dataPacks/catalog.js";
-import { BUILTIN_SKILL_PACKAGES, roleSystemSkillPackage } from "../src/modules/skills/builtinPackages.js";
+import { BUILTIN_SKILL_PACKAGES, roleSystemSkillPackage } from "../src/modules/skills/builtinSkillCatalog.js";
 import { MAX_ROLE_SYSTEM_SKILLS, declaredRoleSystemResources } from "../src/modules/runtimeContext/roleSystemResources.js";
 
 const CATALOG = fileURLToPath(new URL("../../catalog", import.meta.url));

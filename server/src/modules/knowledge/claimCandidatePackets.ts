@@ -20,6 +20,7 @@ import {
   contentReadSql,
   contentVisibilityFilterSql,
 } from "../access/contentAccessSql.js";
+import { arrayValue, objectValue, optionalString, trimmedStrings } from "../routeUtils/values.js";
 
 export const CLAIM_CANDIDATE_PACKET_ARTIFACT_TYPE = "claim_candidate_packet";
 export const CLAIM_CANDIDATE_PACKET_PROPOSAL_TYPE = "claim_candidate_packet";
@@ -99,7 +100,7 @@ export async function createClaimCandidatePacketFromArtifacts(
   if (existing) {
     const candidates = Array.isArray(existing.payload_json.candidates) ? existing.payload_json.candidates : [];
     return {
-      artifactId: stringValue(existing.payload_json.packet_artifact_id) ?? "",
+      artifactId: optionalString(existing.payload_json.packet_artifact_id) ?? "",
       proposalId: existing.id,
       candidateCount: candidates.length,
       sourceArtifactCount: rows.length,
@@ -163,7 +164,7 @@ function applyClaimCandidatePacketProposal(
       for (const candidate of candidates) {
         const action = proposedAction(candidate);
         if (!action) {
-          const candidateRecord = record(candidate);
+          const candidateRecord = objectValue(candidate);
           if (Object.prototype.hasOwnProperty.call(candidateRecord, "proposed_action") && candidateRecord.proposed_action !== null) {
             skipped.push(skipCandidate(candidateRecord, "invalid_proposed_action"));
           }
@@ -171,12 +172,12 @@ function applyClaimCandidatePacketProposal(
         }
         const parsed = protocol.ClaimObjectProposalPayloadSchema.safeParse(action.payload);
         if (!parsed.success) {
-          skipped.push(skipCandidate(record(candidate), parsed.error.issues[0]?.message ?? "payload_schema_invalid", action.proposal_type));
+          skipped.push(skipCandidate(objectValue(candidate), parsed.error.issues[0]?.message ?? "payload_schema_invalid", action.proposal_type));
           continue;
         }
         if (parsed.data.operation !== action.proposal_type) {
           skipped.push(skipCandidate(
-            record(candidate),
+            objectValue(candidate),
             `proposal_type ${action.proposal_type} does not match payload operation ${parsed.data.operation}`,
             action.proposal_type,
           ));
@@ -189,7 +190,7 @@ function applyClaimCandidatePacketProposal(
         skipped,
         finalPayloadExtra: { canonical_write_performed: false },
         resultExtra: {
-          packet_artifact_id: stringValue(payload.packet_artifact_id),
+          packet_artifact_id: optionalString(payload.packet_artifact_id),
           canonical_write_performed: false,
         },
       };
@@ -251,7 +252,7 @@ async function buildCandidates(
   const out: ClaimCandidateAction[] = [];
   for (const row of rows) {
     if (out.length >= maxCandidates) break;
-    const metadata = record(row.metadata_json);
+    const metadata = objectValue(row.metadata_json);
     const sourceConnectionIds = sourceConnectionIdsFromMetadata(metadata);
     const snapshots = await sourcePolicySnapshotMap(db, spaceId, sourceConnectionIds);
     const remaining = maxCandidates - out.length;
@@ -291,18 +292,18 @@ function contradictionReportCandidates(
   sourcePolicySnapshots: Record<string, unknown>,
 ): ClaimCandidateAction[] {
   const candidates: ClaimCandidateAction[] = [];
-  for (const finding of arrayValue(metadata.findings).map(record)) {
-    const action = record(finding.proposed_action);
-    const fromClaimId = stringValue(action.from_object_id);
-    const toClaimId = stringValue(action.to_object_id);
+  for (const finding of arrayValue(metadata.findings).map(objectValue)) {
+    const action = objectValue(finding.proposed_action);
+    const fromClaimId = optionalString(action.from_object_id);
+    const toClaimId = optionalString(action.to_object_id);
     if (!fromClaimId || !toClaimId || fromClaimId === toClaimId) continue;
-    const fromTitle = stringValue(record(finding.from_claim).title);
-    const toTitle = stringValue(record(finding.to_claim).title);
+    const fromTitle = optionalString(objectValue(finding.from_claim).title);
+    const toTitle = optionalString(objectValue(finding.to_claim).title);
     candidates.push(claimRelationAction({
       row,
       sourceSection: "claim_contradiction.findings",
       title: `Review contradiction: ${shortTitle(fromTitle ?? "claim")} ⇄ ${shortTitle(toTitle ?? "claim")}`,
-      reason: stringValue(finding.reason)
+      reason: optionalString(finding.reason)
         ?? "Contradiction scan flagged two visible active claims about the same subject as conflicting.",
       fromClaimId,
       toClaimId,
@@ -310,9 +311,9 @@ function contradictionReportCandidates(
       confidence: numericValue(action.confidence, 0.4),
       markers: {
         contradiction: true,
-        signal: stringValue(finding.signal),
-        confidence_tier: stringValue(finding.confidence_tier),
-        cluster_key: stringValue(finding.cluster_key),
+        signal: optionalString(finding.signal),
+        confidence_tier: optionalString(finding.confidence_tier),
+        cluster_key: optionalString(finding.cluster_key),
       },
       sourcePolicySnapshots,
     }));
@@ -325,7 +326,7 @@ function briefCandidates(
   metadata: Record<string, unknown>,
   sourcePolicySnapshots: Record<string, unknown>,
 ): ClaimCandidateAction[] {
-  const gap = record(metadata.gap_analysis);
+  const gap = objectValue(metadata.gap_analysis);
   const sourceConnectionIds = sourceConnectionIdsFromMetadata(metadata);
   const candidates: ClaimCandidateAction[] = [];
   for (const entry of arrayValue(gap.uncited_claims)) {
@@ -360,7 +361,7 @@ function briefCandidates(
       candidates.push(relation);
       continue;
     }
-    const text = typeof item === "string" ? clampText(item, 1000) : firstString(record(item), ["text", "claim", "reason", "summary"]);
+    const text = typeof item === "string" ? clampText(item, 1000) : firstString(objectValue(item), ["text", "claim", "reason", "summary"]);
     if (!text) continue;
     candidates.push(reviewNote({
       row,
@@ -372,7 +373,7 @@ function briefCandidates(
       sourcePolicySnapshots,
     }));
   }
-  for (const text of stringArray(gap.missing_topics)) {
+  for (const text of trimmedStrings(gap.missing_topics)) {
     const topic = clampText(text, 500);
     if (!topic) continue;
     candidates.push(reviewNote({
@@ -385,34 +386,34 @@ function briefCandidates(
       sourcePolicySnapshots,
     }));
   }
-  for (const item of arrayValue(gap.stale).map(record)) {
+  for (const item of arrayValue(gap.stale).map(objectValue)) {
     const title = firstString(item, ["title", "object_id"]) ?? "object";
     candidates.push(reviewNote({
       row,
       sourceSection: "gap_analysis.stale",
       title: `Stale reference: ${shortTitle(title)}`,
-      reason: stringValue(item.reason) ?? "Context Brief flagged this cited object as stale.",
+      reason: optionalString(item.reason) ?? "Context Brief flagged this cited object as stale.",
       markers: {
         stale: true,
-        object_id: stringValue(item.object_id),
-        object_type: stringValue(item.object_type),
+        object_id: optionalString(item.object_id),
+        object_type: optionalString(item.object_type),
       },
       sourceConnectionIds,
       sourcePolicySnapshots,
     }));
   }
-  for (const item of arrayValue(gap.thin).map(record)) {
+  for (const item of arrayValue(gap.thin).map(objectValue)) {
     const title = firstString(item, ["title", "object_id"]) ?? "object";
     candidates.push(reviewNote({
       row,
       sourceSection: "gap_analysis.thin",
       title: `Thin reference: ${shortTitle(title)}`,
-      reason: stringValue(item.reason) ?? "Context Brief flagged this cited object as thin.",
+      reason: optionalString(item.reason) ?? "Context Brief flagged this cited object as thin.",
       markers: {
         thin: true,
         enrichment_suggestion: true,
-        object_id: stringValue(item.object_id),
-        object_type: stringValue(item.object_type),
+        object_id: optionalString(item.object_id),
+        object_type: optionalString(item.object_type),
       },
       sourceConnectionIds,
       sourcePolicySnapshots,
@@ -427,44 +428,44 @@ function maintenanceCandidates(
   sourcePolicySnapshots: Record<string, unknown>,
 ): ClaimCandidateAction[] {
   const candidates: ClaimCandidateAction[] = [];
-  for (const finding of arrayValue(metadata.findings).map(record)) {
-    const kind = stringValue(finding.kind);
-    const objects = arrayValue(finding.objects).map(record);
+  for (const finding of arrayValue(metadata.findings).map(objectValue)) {
+    const kind = optionalString(finding.kind);
+    const objects = arrayValue(finding.objects).map(objectValue);
     const first = objects[0];
     if (kind === "stale" && first) {
-      const title = stringValue(first.title) ?? stringValue(first.object_id) ?? "object";
+      const title = optionalString(first.title) ?? optionalString(first.object_id) ?? "object";
       candidates.push(reviewNote({
         row,
         sourceSection: "maintenance.stale",
         title: `Review stale object: ${shortTitle(title)}`,
-        reason: stringValue(finding.reason) ?? "Maintenance flagged stale canonical content.",
-        markers: { stale: true, object_id: stringValue(first.object_id), object_type: stringValue(first.object_type) },
+        reason: optionalString(finding.reason) ?? "Maintenance flagged stale canonical content.",
+        markers: { stale: true, object_id: optionalString(first.object_id), object_type: optionalString(first.object_type) },
         sourceConnectionIds: [],
         sourcePolicySnapshots,
       }));
       continue;
     }
     if (kind === "thin" && first) {
-      const title = stringValue(first.title) ?? stringValue(first.object_id) ?? "object";
+      const title = optionalString(first.title) ?? optionalString(first.object_id) ?? "object";
       candidates.push(reviewNote({
         row,
         sourceSection: "maintenance.thin",
         title: `Review thin object: ${shortTitle(title)}`,
-        reason: stringValue(finding.reason) ?? "Maintenance flagged thin canonical content.",
-        markers: { thin: true, enrichment_suggestion: true, object_id: stringValue(first.object_id), object_type: stringValue(first.object_type) },
+        reason: optionalString(finding.reason) ?? "Maintenance flagged thin canonical content.",
+        markers: { thin: true, enrichment_suggestion: true, object_id: optionalString(first.object_id), object_type: optionalString(first.object_type) },
         sourceConnectionIds: [],
         sourcePolicySnapshots,
       }));
       continue;
     }
     if (kind === "orphan" && first) {
-      const title = stringValue(first.title) ?? stringValue(first.object_id) ?? "object";
+      const title = optionalString(first.title) ?? optionalString(first.object_id) ?? "object";
       candidates.push(reviewNote({
         row,
         sourceSection: "maintenance.orphan",
         title: `Review orphan object: ${shortTitle(title)}`,
-        reason: stringValue(finding.reason) ?? "Maintenance flagged an object with no retrieval graph edges.",
-        markers: { orphan: true, object_id: stringValue(first.object_id), object_type: stringValue(first.object_type) },
+        reason: optionalString(finding.reason) ?? "Maintenance flagged an object with no retrieval graph edges.",
+        markers: { orphan: true, object_id: optionalString(first.object_id), object_type: optionalString(first.object_type) },
         sourceConnectionIds: [],
         sourcePolicySnapshots,
       }));
@@ -473,14 +474,14 @@ function maintenanceCandidates(
     if (kind === "duplicate" && objects.length >= 2) {
       const from = objects[0];
       const to = objects[1];
-      const fromId = stringValue(from.object_id);
-      const toId = stringValue(to.object_id);
+      const fromId = optionalString(from.object_id);
+      const toId = optionalString(to.object_id);
       if (!fromId || !toId) continue;
       candidates.push(objectRelationAction({
         row,
         sourceSection: "maintenance.duplicate",
         title: "Review duplicate object relation",
-        reason: stringValue(finding.reason) ?? "Maintenance found likely duplicate objects.",
+        reason: optionalString(finding.reason) ?? "Maintenance found likely duplicate objects.",
         fromObjectId: fromId,
         toObjectId: toId,
         linkType: "same_as",
@@ -493,14 +494,14 @@ function maintenanceCandidates(
     if (kind === "relation_suggestion" && objects.length >= 2) {
       const from = objects[0];
       const to = objects[1];
-      const fromId = stringValue(from.object_id);
-      const toId = stringValue(to.object_id);
+      const fromId = optionalString(from.object_id);
+      const toId = optionalString(to.object_id);
       if (!fromId || !toId) continue;
       candidates.push(objectRelationAction({
         row,
         sourceSection: "maintenance.relation_suggestion",
         title: "Review object relation suggestion",
-        reason: stringValue(finding.reason) ?? "Maintenance found a relation candidate.",
+        reason: optionalString(finding.reason) ?? "Maintenance found a relation candidate.",
         fromObjectId: fromId,
         toObjectId: toId,
         linkType: "related_to",
@@ -520,7 +521,7 @@ function diagnosticsCandidates(
 ): ClaimCandidateAction[] {
   const sourceConnectionIds = sourceConnectionIdsFromMetadata(metadata);
   const out: ClaimCandidateAction[] = [];
-  const counts = record(metadata.counts);
+  const counts = objectValue(metadata.counts);
   const uncited = integerValue(counts.uncited_claims_total);
   if (uncited > 0) {
     out.push(reviewNote({
@@ -545,7 +546,7 @@ function diagnosticsCandidates(
       sourcePolicySnapshots,
     }));
   }
-  for (const code of stringArray(metadata.diagnostic_codes)) {
+  for (const code of trimmedStrings(metadata.diagnostic_codes)) {
     if (!["uncited_claims", "contradictions", "missing_topics", "stale_sources", "thin_sources"].includes(code)) continue;
     out.push(reviewNote({
       row,
@@ -565,10 +566,10 @@ function contradictionRelation(
   value: unknown,
   sourcePolicySnapshots: Record<string, unknown>,
 ): ClaimCandidateAction | null {
-  const item = record(value);
-  const claimIds = stringArray(item.claim_ids);
-  const fromClaimId = stringValue(item.from_claim_id) ?? claimIds[0] ?? null;
-  const toClaimId = stringValue(item.to_claim_id) ?? claimIds[1] ?? null;
+  const item = objectValue(value);
+  const claimIds = trimmedStrings(item.claim_ids);
+  const fromClaimId = optionalString(item.from_claim_id) ?? claimIds[0] ?? null;
+  const toClaimId = optionalString(item.to_claim_id) ?? claimIds[1] ?? null;
   if (!fromClaimId || !toClaimId || fromClaimId === toClaimId) return null;
   return claimRelationAction({
     row,
@@ -639,15 +640,15 @@ function memoryMaintenanceCandidates(
   sourcePolicySnapshots: Record<string, unknown>,
 ): ClaimCandidateAction[] {
   const candidates: ClaimCandidateAction[] = [];
-  for (const finding of arrayValue(metadata.findings).map(record)) {
-    const kind = stringValue(finding.kind);
+  for (const finding of arrayValue(metadata.findings).map(objectValue)) {
+    const kind = optionalString(finding.kind);
     if (!kind) continue;
     const target = firstMemoryTarget(finding);
     candidates.push(reviewNote({
       row,
       sourceSection: `memory_maintenance.${kind}`,
       title: `Review Memory ${kind}: ${shortTitle(target.title ?? target.id ?? "memory")}`,
-      reason: stringValue(finding.reason) ?? "Memory maintenance flagged this review item.",
+      reason: optionalString(finding.reason) ?? "Memory maintenance flagged this review item.",
       markers: {
         memory_maintenance: true,
         kind,
@@ -824,15 +825,15 @@ interface ClaimCandidateHint {
 }
 
 function claimCandidateHint(value: unknown): ClaimCandidateHint {
-  const item = record(value);
+  const item = objectValue(value);
   const claimText = typeof value === "string"
     ? value
     : firstString(item, ["claim_text", "text", "claim", "summary"]) ?? "";
   const inferred = inferClaimEnrichment(claimText);
-  const explicitClaimKind = stringValue(item.claim_kind);
-  const holderObjectId = stringValue(item.holder_object_id);
-  const explicitHolderType = stringValue(item.holder_type);
-  const explicitHolderId = stringValue(item.holder_id);
+  const explicitClaimKind = optionalString(item.claim_kind);
+  const holderObjectId = optionalString(item.holder_object_id);
+  const explicitHolderType = optionalString(item.holder_type);
+  const explicitHolderId = optionalString(item.holder_id);
   return {
     claimText,
     claimKind: explicitClaimKind && CLAIM_KINDS.has(explicitClaimKind)
@@ -845,8 +846,8 @@ function claimCandidateHint(value: unknown): ClaimCandidateHint {
     validUntil: dateIsoValue(item.valid_until) ?? inferred.validUntil,
     observedAt: dateIsoValue(item.observed_at) ?? inferred.observedAt,
     sourceConnectionIds: uniqueStrings([
-      ...stringArray(item.source_connection_ids),
-      ...stringArray(record(item.metadata).source_connection_ids),
+      ...trimmedStrings(item.source_connection_ids),
+      ...trimmedStrings(objectValue(item.metadata).source_connection_ids),
     ]),
     markers: cleanRecord({
       holder_inferred: Boolean(!holderObjectId && !explicitHolderType && inferred.holderType),
@@ -920,7 +921,7 @@ function claimSourcesFromConnections(
       Object.prototype.hasOwnProperty.call(sourcePolicySnapshots, sourceConnectionId))
     .map((sourceConnectionId) => ({
       source_connection_id: sourceConnectionId,
-      source_policy_snapshot: record(sourcePolicySnapshots[sourceConnectionId]),
+      source_policy_snapshot: objectValue(sourcePolicySnapshots[sourceConnectionId]),
       evidence_role: "mentions",
       confidence: input.confidence,
       metadata: {
@@ -951,11 +952,11 @@ function dateTimeToIso(value: string): string | null {
 }
 
 function firstMemoryTarget(finding: Record<string, unknown>): { id: string | null; title: string | null } {
-  const memories = arrayValue(finding.memories).map(record);
-  const objects = arrayValue(finding.objects).map(record);
+  const memories = arrayValue(finding.memories).map(objectValue);
+  const objects = arrayValue(finding.objects).map(objectValue);
   const first = memories[0] ?? objects[0] ?? finding;
   return {
-    id: stringValue(first.memory_id) ?? stringValue(first.object_id) ?? stringValue(first.id),
+    id: optionalString(first.memory_id) ?? optionalString(first.object_id) ?? optionalString(first.id),
     title: firstString(first, ["title", "summary", "content_preview", "memory_id", "object_id", "id"]),
   };
 }
@@ -1018,7 +1019,7 @@ function claimChildDraft(
   action: NonNullable<ClaimCandidateAction["proposed_action"]>,
   packetPayloadValue: Record<string, unknown>,
 ): ChildProposalDraft {
-  const packetArtifactId = stringValue(packetPayloadValue.packet_artifact_id);
+  const packetArtifactId = optionalString(packetPayloadValue.packet_artifact_id);
   const packetContext = cleanRecord({
     source_candidate_packet_proposal_id: context.proposal.id,
     source_candidate_packet_artifact_id: packetArtifactId,
@@ -1043,12 +1044,12 @@ function childPayloadWithPacketContext(
   payload: Record<string, unknown>,
   packetContext: Record<string, unknown>,
 ): Record<string, unknown> {
-  const operation = stringValue(payload.operation);
+  const operation = optionalString(payload.operation);
   if (operation === "claim_create" || operation === "object_relation_create") {
     return {
       ...payload,
       metadata: {
-        ...record(payload.metadata),
+        ...objectValue(payload.metadata),
         claim_candidate_packet: packetContext,
       },
     };
@@ -1125,20 +1126,20 @@ function packetProposalPayload(input: {
 }
 
 function proposedAction(value: unknown): NonNullable<ClaimCandidateAction["proposed_action"]> | null {
-  const candidate = record(value);
-  const action = record(candidate.proposed_action);
-  const proposalType = stringValue(action.proposal_type);
+  const candidate = objectValue(value);
+  const action = objectValue(candidate.proposed_action);
+  const proposalType = optionalString(action.proposal_type);
   if (
     proposalType !== "claim_create" &&
     proposalType !== "object_relation_create"
   ) {
     return null;
   }
-  const payload = record(action.payload);
+  const payload = objectValue(action.payload);
   if (Object.keys(payload).length === 0) return null;
   return {
     proposal_type: proposalType,
-    title: stringValue(action.title) ?? "Claim candidate child proposal",
+    title: optionalString(action.title) ?? "Claim candidate child proposal",
     payload,
   };
 }
@@ -1149,8 +1150,8 @@ function skipCandidate(
   proposalType?: string,
 ): Record<string, unknown> {
   return cleanRecord({
-    candidate_id: stringValue(candidate.id),
-    title: stringValue(candidate.title),
+    candidate_id: optionalString(candidate.id),
+    title: optionalString(candidate.title),
     proposal_type: proposalType,
     reason,
   });
@@ -1171,9 +1172,9 @@ async function sourcePolicySnapshotMap(
 
 function sourceConnectionIdsFromMetadata(metadata: Record<string, unknown>): string[] {
   const ids = [
-    ...stringArray(metadata.source_connection_ids),
+    ...trimmedStrings(metadata.source_connection_ids),
     ...arrayValue(metadata.item_refs).flatMap((item) =>
-      arrayValue(record(item).source_refs).map((sourceRef) => stringValue(record(sourceRef).source_connection_id))),
+      arrayValue(objectValue(item).source_refs).map((sourceRef) => optionalString(objectValue(sourceRef).source_connection_id))),
   ];
   return uniqueStrings(ids);
 }
@@ -1218,7 +1219,7 @@ function subjectFromClaimText(text: string): string {
 
 function firstString(value: Record<string, unknown>, keys: readonly string[]): string | null {
   for (const key of keys) {
-    const item = stringValue(value[key]);
+    const item = optionalString(value[key]);
     if (item) return item;
   }
   return null;
@@ -1268,26 +1269,6 @@ function uniqueStrings(values: readonly unknown[]): string[] {
     if (typeof value === "string" && value.trim()) out.add(value.trim());
   }
   return [...out];
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
-    : [];
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 function integerValue(value: unknown): number {

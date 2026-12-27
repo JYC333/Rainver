@@ -52,7 +52,7 @@ export function collectBuildInputs(repoRoot: string, webRoot: string, moduleIds:
   const explicit: string[] = []
   walk(join(webRoot, 'public'), explicit)
   for (const name of ['index.html', 'vite.config.ts', 'notesStaticWorker.js', 'buildInputs.ts',
-    'sqliteWorkerAddress.ts', 'security-headers.conf', 'nginx.conf', 'src/modules/knowledge/offline/sqlite.worker.ts',
+    'sqliteWorkerAddress.ts', 'pdfjsAssets.ts', 'security-headers.conf', 'nginx.conf', 'src/modules/knowledge/offline/sqlite.worker.ts',
     'release.json', 'package.json', 'tsconfig.json']) explicit.push(join(webRoot, name))
   explicit.push(join(repoRoot, 'pnpm-lock.yaml'))
   for (const path of explicit) if (isFile(path)) paths.add(path)

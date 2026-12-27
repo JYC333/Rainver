@@ -18,15 +18,18 @@ import {
   requiredString,
   toDbDate,
   withQueryableTransaction,
+  withReadSnapshot,
   type SpaceUserIdentity,
   type Queryable, dateIso } from "../routeUtils/common.js";
-import { PgRunRepository, domainRunAccessLevel } from "../runs/repository.js";
+import { PgRunRepository } from "../runs/repository.js";
+import { domainRunAccessLevel } from "../runs/runAccessProjection.js";
 import { PERSON_STARTED_TRIGGER_ORIGIN, assertPersonStartedRunRequest } from "../runs/runRepositoryHelpers.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { assertBudgetSourcesAvailable } from "../runs/budgetEnforcement.js";
 import { contractRouteHints, budgetSourcesFromPolicy, type RunBudgetSource } from "../runs/contractSnapshot.js";
 import { runToOut, runViewFor } from "../runs/runReadModel.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { projectFolderReadAccessSql } from "../projectFolders/access.js";
 import { taskReadableSql } from "./releaseGate.js";
 import { resolveRunRemoteness } from "../runs/runRemoteness.js";
 import { PgUsageRepository } from "../usage/repository.js";
@@ -34,6 +37,7 @@ import {
   artifactReadSql,
   contentAccessLevelSql,
   contentReadSql,
+  projectReadAccessSql,
   proposalReadSql,
   runInheritedReadSql,
   runReadSql,
@@ -53,7 +57,7 @@ import { liveQuotaSource } from "../rooms/subscriptionLogins.js";
 import { dispatchToolAllowance } from "../systemActions/scenarioToolAllowance.js";
 import { isTerminalRunStatus } from "../runs/orchestrationResults.js";
 import { responsibleUserSql } from "../projectWork/responsibility.js";
-import { linkTaskEntities } from "../projectWork/taskActions.js";
+import { linkTaskEntities } from "../projectWork/taskLinks.js";
 import { resolveUserActorId } from "../../db/actorResolver.js";
 import {
   assertCompletionForClose,
@@ -204,6 +208,16 @@ function taskScheduleDate(value: unknown, field: "due_at" | "start_after"): stri
   return parsed.data;
 }
 
+/**
+ * Whether a person reads the Board `alias` (a `boards` row): a Project's Board, or one of a Project's folder, only
+ * while they read that Project. A Board in no Project is the Space's own. Its Tasks are judged one by one besides.
+ */
+function boardReadableSql(alias: string, userExpr: string): string {
+  return `(CASE WHEN ${alias}.project_id IS NOT NULL THEN ${projectReadAccessSql(`${alias}.space_id`, `${alias}.project_id`, userExpr)}
+    WHEN ${alias}.project_folder_id IS NOT NULL THEN ${projectFolderReadAccessSql({ spaceExpr: `${alias}.space_id`, projectFolderExpr: `${alias}.project_folder_id`, userExpr })}
+    ELSE true END)`;
+}
+
 export class PgTaskRepository {
   /**
    * `config` is the server's own: a dispatched Task Run's grants are built against
@@ -213,8 +227,8 @@ export class PgTaskRepository {
   constructor(private readonly pool: Queryable, private readonly config?: ServerConfig) {}
 
   async listBoards(identity: SpaceUserIdentity, filters: { projectFolderId: string | null; projectId: string | null; status: string | null; limit: number; offset: number }) {
-    const params: unknown[] = [identity.spaceId];
-    const clauses = ["space_id = $1"];
+    const params: unknown[] = [identity.spaceId, identity.userId];
+    const clauses = ["space_id = $1", boardReadableSql("boards", "$2")];
     const add = (value: unknown) => {
       params.push(value);
       return `$${params.length}`;
@@ -286,7 +300,14 @@ export class PgTaskRepository {
   }
 
   async getBoard(identity: SpaceUserIdentity, boardId: string) {
-    return this.getBoardFrom(this.pool, identity, boardId);
+    // One snapshot: a Board moved to another Project meanwhile is answered whole as it was judged, or not at all.
+    return withReadSnapshot(this.pool, async (db) => {
+      const readable = await db.query(
+        `SELECT 1 FROM boards WHERE space_id = $1 AND id = $2 AND ${boardReadableSql("boards", "$3")}`,
+        [identity.spaceId, boardId, identity.userId],
+      );
+      return readable.rows[0] ? this.getBoardFrom(db, identity, boardId) : null;
+    });
   }
 
   async updateBoard(identity: SpaceUserIdentity, boardId: string, body: Record<string, unknown>, db: Queryable = this.pool) {

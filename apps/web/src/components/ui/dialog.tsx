@@ -152,7 +152,7 @@ export function ConfirmDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent showClose={false} className="max-w-sm" onCloseAutoFocus={onCloseAutoFocus}>
-        <DialogHeader className="mb-4">
+        <DialogHeader className="mb-4 break-words">
           <DialogTitle>{title}</DialogTitle>
           {description && <DialogDescription>{description}</DialogDescription>}
         </DialogHeader>

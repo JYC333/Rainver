@@ -101,6 +101,29 @@ test('outer cancellation leaves the unfinished run without a passed result or li
   }
 });
 
+test('a test that waits for ever is named and ended, and the other files still run', { skip: process.platform === 'win32' }, () => fixture(root => {
+  const vitest = JSON.stringify(pathToFileURL(join(vitestRoot, 'dist/index.js')).href);
+  writeFileSync(join(root, 'a.test.mjs'), `import { beforeEach, test } from ${vitest};
+    // Outlasts Vitest's 100 ms event throttle, so its end carries the test's start out.
+    beforeEach(() => new Promise(resolve => setTimeout(resolve, 200)));
+    test('comes first', () => {});
+    test('waits for ever', async () => { setInterval(() => {}, 1000); await new Promise(() => {}); });`);
+  writeFileSync(join(root, 'b.test.mjs'), `import { test } from ${vitest}; test('comes later', () => {});`);
+  writeFileSync(join(root, 'vitest.config.mjs'), `export default { test: {
+    include: ['*.test.mjs'], testTimeout: 0, hookTimeout: 0, maxWorkers: 1, fileParallelism: false,
+    sequence: { sequencer: class { sort(files) { return [...files].sort((a, b) => a.moduleId.localeCompare(b.moduleId)); } shard(files) { return files; } } },
+    reporters: ['verbose', [${JSON.stringify(reporter)}, { stallMs: 1500 }]] } };`);
+  const result = spawnSync(process.execPath, [join(vitestRoot, 'vitest.mjs'), 'run', '--root', root, '--config', join(root, 'vitest.config.mjs')],
+    { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', env: { ...process.env, NO_COLOR: '1' } });
+  const output = result.stdout + result.stderr;
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, output);
+  assert.match(output, /STALLED: nothing started or finished for 1\.5s[^]*a\.test\.mjs > waits for ever/);
+  assert.doesNotMatch(output, /STALLED[^]*STALLED/);
+  assert.match(output, /✓ b\.test\.mjs > comes later/);
+  assert.match(output, /Test Files .*1 passed/);
+}));
+
 test('real assertion still produces nonzero exit alongside budget warnings', () => {
   const result = runVitest(2);
   assert.equal(result.status, 1, result.output);

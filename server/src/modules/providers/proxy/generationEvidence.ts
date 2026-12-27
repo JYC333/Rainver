@@ -1,4 +1,5 @@
 import type { ProviderProxyRoute } from "./lease.js";
+import { arrayValue } from "../../routeUtils/values.js";
 
 /**
  * What a person's trial (`runs/runtimeTrial.ts`) learns of the requests made
@@ -74,7 +75,7 @@ function createGenerationReader(shape: Shape, stream: boolean, report: (event: P
       else if (value.type === "message_stop") settle();
       else if (value.type === "message") {
         named(value.model);
-        for (const block of list(value.content)) if (record(block).type === "text") say(record(block).text);
+        for (const block of arrayValue(value.content)) if (record(block).type === "text") say(record(block).text);
         finish(value.stop_reason);
       }
     },
@@ -86,14 +87,14 @@ function createGenerationReader(shape: Shape, stream: boolean, report: (event: P
       else if (value.type === "response.failed" || value.type === "response.incomplete") settled = true;
       else if (!stream || value.type === "response.completed") {
         if (response.status !== undefined && response.status !== "completed") { settled = true; return; }
-        if (!text) for (const item of list(response.output)) sayItem(item);
+        if (!text) for (const item of arrayValue(response.output)) sayItem(item);
         settle();
       }
     },
   };
   function sayItem(item: unknown): void {
     if (record(item).type !== "message") return;
-    for (const part of list(record(item).content)) if (record(part).type === "output_text") say(record(part).text);
+    for (const part of arrayValue(record(item).content)) if (record(part).type === "output_text") say(record(part).text);
   }
   const accept = (raw: string) => {
     if (settled) return;
@@ -125,8 +126,4 @@ function createGenerationReader(shape: Shape, stream: boolean, report: (event: P
 
 function record(value: unknown): Json {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
-}
-
-function list(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
 }

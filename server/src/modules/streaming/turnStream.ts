@@ -1,15 +1,15 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { ServerResponse } from "node:http";
 import type { RunTurn, TurnPart, TurnStreamError, TurnStreamFrame } from "@rainver/protocol";
-import { ATTENTION_READING_RECEIPTS_HEADER } from "@rainver/protocol";
+import { ATTENTION_READING_RECEIPTS_HEADER, TURN_TEXT_APPENDED_HEADER } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { errorEnvelope, sendErrorEnvelope } from "../../gateway/errorEnvelope.js";
 import { resolveRequestId } from "../../gateway/requestContext.js";
 import { resolveIdentity } from "../routeUtils/common.js";
-import { introspectIdentity } from "../auth/identity.js";
 import { bodyWithheld } from "../access/contentAccessTypes.js";
 import { PgRunRepository } from "../runs/repository.js";
+import { currentTurnAccess, type TurnAccess } from "../runs/turnAccess.js";
 import { loadRunTurn, TurnEventCursor } from "../runs/turnReadModel.js";
 import { MAX_BUFFERED_CHARACTERS, subscribeChatTextDeltas } from "./conversationDeltaBus.js";
 import { sseResponseHeaders } from "../../gateway/sse.js";
@@ -25,13 +25,10 @@ import { sseResponseHeaders } from "../../gateway/sse.js";
  * as deltas that are never persisted, so they are folded into a trailing
  * `text` part here and republished as updates; a host Run persists its text,
  * so the same part arrives through the poll. Either way the client sees one
- * growing `text` part.
+ * growing `text` part, and is sent only what it grew by when it can add that
+ * to what it holds (`partChange`).
  */
 
-const SNAPSHOT_EVENT = "turn.snapshot";
-const APPENDED_EVENT = "turn.part_appended";
-const UPDATED_EVENT = "turn.part_updated";
-const STATE_EVENT = "turn.state_changed";
 const STREAM_ERROR_EVENT = "server.error";
 
 /**
@@ -46,7 +43,7 @@ const STREAMED_TEXT_INDEX = Number.MAX_SAFE_INTEGER;
 /**
  * The most often live text is flushed between polls. Each flush re-checks the
  * viewer, so this bounds those checks per connection regardless of how many
- * deltas arrive; text received in between is sent whole at the next flush.
+ * deltas arrive; text received in between is sent together at the next flush.
  */
 const TEXT_FLUSH_INTERVAL_MS = 250;
 
@@ -69,13 +66,14 @@ export async function streamRunTurn(
 
   const db = getDbPool(config.databaseUrl);
   const repository = new PgRunRepository(db);
-  const run = await repository.getVisibleRun(identity.spaceId, identity.userId, runId);
+  const run = await repository.getFollowedRun(identity.spaceId, identity.userId, runId, { toRead: true });
   if (!run || bodyWithheld(run.effective_access_level)) {
     return sendErrorEnvelope(reply, 404, errorEnvelope("run_not_found", "Run not found", requestId));
   }
 
   const cursorReader = new TurnEventCursor(config.runEventStreamPageLimit);
   const includeResultVersion = request.headers[ATTENTION_READING_RECEIPTS_HEADER] === "1";
+  const appends = request.headers[TURN_TEXT_APPENDED_HEADER] === "1";
   const readTurn = () => loadRunTurn(db, { spaceId: identity.spaceId, runId, viewerUserId: identity.userId, includeResultVersion }, undefined, cursorReader);
   const snapshot = await readTurn();
   if (!snapshot) {
@@ -84,9 +82,9 @@ export async function streamRunTurn(
   // The snapshot was read after the checks above, so a revocation can land
   // while it was being read. Check again, then open the stream and send it
   // with no await in between — the same read, check, write order as the loop.
-  let opening: TurnStreamAccess;
+  let opening: TurnAccess;
   try {
-    opening = await currentTurnStreamAccess(config, request, repository, identity, runId);
+    opening = await currentTurnAccess(config, request, repository, identity, runId);
   } catch {
     return sendErrorEnvelope(reply, 502, errorEnvelope("turn_stream_unavailable", "Run turn stream is unavailable", requestId));
   }
@@ -110,7 +108,7 @@ export async function streamRunTurn(
   shutdown.addEventListener("abort", stopPolling, { once: true });
 
   const raw = startSse(reply, requestId);
-  send(raw, SNAPSHOT_EVENT, { type: "turn.snapshot", turn: snapshot } satisfies TurnStreamFrame);
+  sendFrame(raw, { type: "turn.snapshot", turn: snapshot });
 
   // Everything the snapshot already showed, so the poll below only reports
   // what is new. `emitted` is keyed by part index because a part changes in
@@ -134,7 +132,8 @@ export async function streamRunTurn(
   //
   // The delta handler only accumulates. It never writes: every byte after the
   // opening snapshot leaves from the loop below, right after that loop has
-  // re-checked the viewer (see `currentTurnStreamAccess`).
+  // re-checked the viewer (see `currentTurnAccess`): once per write cycle, never
+  // per delta, so the cost is bounded by time and not by how fast the model talks.
   //
   // The live copy is bounded by the bus's own limit. It is all-or-nothing:
   // once this stream cannot show the prose from its first delta — it would
@@ -145,7 +144,13 @@ export async function streamRunTurn(
   // the whole answer; what they never see is a cut copy shown as if it were
   // the text so far.
   let liveText = "";
+  // What the client holds of it.
   let sentText = "";
+  const showLiveText = (text: string) => {
+    if (text === sentText) return;
+    sendFrame(raw, partChange(sentText ? streamedPart(sentText) : undefined, streamedPart(text), { runId, cursor, appends }));
+    sentText = text;
+  };
   let liveTextWithdrawn = false;
   let nextDeltaIndex = 0;
   const unsubscribe = snapshot.source === "host_thread_events" ? () => {} : subscribeChatTextDeltas(runId, (event) => {
@@ -205,9 +210,9 @@ export async function streamRunTurn(
       }
       // Deltas arriving while the check runs wait for the next one.
       const text = liveText;
-      let access: TurnStreamAccess;
+      let access: TurnAccess;
       try {
-        access = await currentTurnStreamAccess(config, request, repository, identity, runId);
+        access = await currentTurnAccess(config, request, repository, identity, runId);
       } catch {
         unavailable();
         break;
@@ -221,13 +226,12 @@ export async function streamRunTurn(
         break;
       }
 
-      // The whole text goes out on each flush, so a reader that is not
-      // draining is skipped rather than queued behind: the next flush after it
-      // drains carries everything, and the server never holds more than the
-      // one frame it was already writing.
-      const textDue = text !== sentText && !raw.writableNeedDrain;
+      // A reader that is not draining is skipped rather than queued behind:
+      // the next flush after it drains carries everything since the last one
+      // it was sent, and the server never holds more than the one frame it was
+      // already writing.
       if (!polling) {
-        if (textDue) sendLiveText(raw, runId, cursor, sentText = text);
+        if (!raw.writableNeedDrain) showLiveText(text);
         continue;
       }
 
@@ -250,14 +254,14 @@ export async function streamRunTurn(
       const nextModel = JSON.stringify(turn.model_selection);
       if (nextModel !== modelSelection && turn.model_selection) {
         modelSelection = nextModel;
-        send(raw, "turn.model_changed", {
-          type: "turn.model_changed", run_id: runId, model_selection: turn.model_selection,
-        } satisfies TurnStreamFrame);
+        sendFrame(raw, { type: "turn.model_changed", run_id: runId, model_selection: turn.model_selection });
       }
 
-      const { frames, next } = turnDiffFrames(emitted, turn, runId, cursor);
+      const { frames, next } = turnDiffFrames(emitted, turn, runId, cursor, appends);
       for (const frame of frames) {
-        send(raw, frameEvent(frame), frame);
+        sendFrame(raw, frame);
+        // It replaces all the client holds, the live prose included.
+        if (frame.type === "turn.snapshot") sentText = "";
         if (raw.destroyed) break;
       }
       if (raw.destroyed) break;
@@ -269,9 +273,9 @@ export async function streamRunTurn(
       // snapshot it only ever receives per-part frames.
       if (turn.parts.some((part) => part.type === "text")) {
         liveText = "";
-        if (sentText) sendLiveText(raw, runId, cursor, sentText = "");
-      } else if (textDue) {
-        sendLiveText(raw, runId, cursor, sentText = text);
+        showLiveText("");
+      } else {
+        showLiveText(text);
       }
 
       const nextQueueWait = turn.queue_wait_reason ?? null;
@@ -284,13 +288,13 @@ export async function streamRunTurn(
         state = turn.state;
         queueWait = nextQueueWait;
         outputs = nextOutputs;
-        send(raw, STATE_EVENT, {
+        sendFrame(raw, {
           type: "turn.state_changed", run_id: runId, state,
           blocked_on: turn.blocked_on,
           ...(includeQueueWait ? { queue_wait_reason: queueWait } : {}),
           ...(includeOutputs ? { outputs: turn.outputs ?? [] } : {}),
           ...(turn.result_version ? { result_version: turn.result_version } : {}),
-        } satisfies TurnStreamFrame);
+        });
       }
       // A finished turn has nothing further to say. The client keeps the
       // snapshot it has; the durable read is the route.
@@ -311,49 +315,40 @@ export async function streamRunTurn(
   }
 }
 
-type TurnStreamAccess = { ok: true } | { ok: false; status: 401 | 404 };
+const streamedPart = (text: string): TurnPart => ({ type: "text", index: STREAMED_TEXT_INDEX, text, streamed: true });
 
 /**
- * Whether the person who opened this stream may still read this Run in full.
- *
- * The same two gates the stream was opened through — the session (pinned to
- * the Space it resolved, so a changed default Space cannot move it) and the
- * Run's current full read — asked again, because a stream outlives the
- * request that authorized it: logout, session revocation, removal from the
- * Space or Project, a Run made private or summary-only, all land while it is
- * open. A different person behind the same request is a lost session (401).
- * A failed lookup throws; the caller closes the stream rather than guess.
- *
- * One call per write cycle, never per delta: deltas are coalesced to at most
- * one flush per `TEXT_FLUSH_INTERVAL_MS`, so the cost is bounded by time, not
- * by how fast the model talks.
+ * The frame that takes a client from `before`, the part it holds, to `part`
+ * in the same place. A text that only went on is sent as what it went on with
+ * to a client that asked for that (`appends`), so a long reply crosses the
+ * wire once and not again with every flush. Everything else is the whole part:
+ * one the client does not hold yet, a rewrite, a withdrawal.
  */
-async function currentTurnStreamAccess(
-  config: ServerConfig,
-  request: FastifyRequest,
-  repository: PgRunRepository,
-  identity: { spaceId: string; userId: string },
-  runId: string,
-): Promise<TurnStreamAccess> {
-  const current = await introspectIdentity(config, request, undefined, identity.spaceId);
-  if (!current.ok) {
-    if (current.reason !== "denied") throw new Error("Turn stream identity unavailable");
-    return { ok: false, status: current.statusCode === 401 ? 401 : 404 };
-  }
-  if (current.userId !== identity.userId) return { ok: false, status: 401 };
-  const run = await repository.getVisibleRun(identity.spaceId, identity.userId, runId);
-  return run && !bodyWithheld(run.effective_access_level) ? { ok: true } : { ok: false, status: 404 };
+function partChange(
+  before: TurnPart | undefined,
+  part: TurnPart,
+  to: { runId: string; cursor: number; appends: boolean },
+): TurnStreamFrame {
+  const more = to.appends && before ? textAppended(before, part) : null;
+  return more
+    ? { type: "turn.text_appended", run_id: to.runId, cursor: to.cursor, index: part.index, ...more }
+    : { type: "turn.part_updated", run_id: to.runId, cursor: to.cursor, part };
 }
 
-function sendLiveText(raw: ServerResponse, runId: string, cursor: number, text: string): void {
-  send(raw, UPDATED_EVENT, {
-    type: "turn.part_updated",
-    run_id: runId,
-    cursor,
-    part: { type: "text", index: STREAMED_TEXT_INDEX, text, streamed: true } satisfies TurnPart,
-  } satisfies TurnStreamFrame);
+/** What the text of `part` goes on with after `before`; `null` unless that is all that differs. */
+function textAppended(before: TurnPart, part: TurnPart): Pick<Extract<TurnStreamFrame, { type: "turn.text_appended" }>, "streamed" | "from" | "text" | "marks"> | null {
+  if (!("text" in before && "text" in part) || !part.text.startsWith(before.text)) return null;
+  const marksOf = (of: TurnPart) => of.type === "text" ? of.marks ?? [] : [];
+  const besidesText = (of: TurnPart, marks: unknown) => JSON.stringify({ ...of, text: undefined, marks });
+  const held = marksOf(before), marks = marksOf(part);
+  if (besidesText(before, held) !== besidesText(part, marks.slice(0, held.length))) return null;
+  return {
+    ...(part.type === "text" && part.streamed ? { streamed: true as const } : {}),
+    from: before.text.length,
+    text: part.text.slice(before.text.length),
+    ...(marks.length > held.length ? { marks: marks.slice(held.length) } : {}),
+  };
 }
-
 
 /**
  * What changed between the turn a client last saw and the turn as it now
@@ -375,6 +370,7 @@ export function turnDiffFrames(
   turn: RunTurn,
   runId: string,
   cursor: number,
+  appends = false,
 ): { frames: TurnStreamFrame[]; next: PartFingerprint[] } {
   const next = turn.parts.map((part, index) => seen[index]?.part === part ? seen[index]! : fingerprintPart(part));
   const reindexed = next.length < seen.length || turn.parts.some((part, index) =>
@@ -384,25 +380,11 @@ export function turnDiffFrames(
   for (const [index, part] of turn.parts.entries()) {
     const before = seen[index];
     if (before?.printed === next[index]!.printed) continue;
-    frames.push({
-      type: before === undefined ? "turn.part_appended" : "turn.part_updated",
-      run_id: runId,
-      cursor,
-      part,
-    });
+    frames.push(before === undefined
+      ? { type: "turn.part_appended", run_id: runId, cursor, part }
+      : partChange(before.part, part, { runId, cursor, appends }));
   }
   return { frames, next };
-}
-
-/** The SSE event name a frame is sent under. */
-function frameEvent(frame: TurnStreamFrame): string {
-  switch (frame.type) {
-    case "turn.model_changed": return "turn.model_changed";
-    case "turn.snapshot": return SNAPSHOT_EVENT;
-    case "turn.part_appended": return APPENDED_EVENT;
-    case "turn.part_updated": return UPDATED_EVENT;
-    case "turn.state_changed": return STATE_EVENT;
-  }
 }
 
 type PartFingerprint = { part: TurnPart; type: TurnPart["type"]; printed: string };
@@ -417,6 +399,11 @@ function startSse(reply: FastifyReply, requestId: string): ServerResponse {
   reply.raw.writeHead(200, sseResponseHeaders(requestId));
   reply.raw.write(": connected\n\n");
   return reply.raw;
+}
+
+/** A frame goes out under its own type as the SSE event name. */
+function sendFrame(raw: ServerResponse, frame: TurnStreamFrame): void {
+  send(raw, frame.type, frame);
 }
 
 function send(raw: ServerResponse, event: string, data: unknown): void {

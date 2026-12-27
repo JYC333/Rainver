@@ -1,11 +1,12 @@
-import { BROWSER_PAGE_READ, type HostLaunchIsolation, type LaunchWorkspace } from "@rainver/protocol";
+import { type HostLaunchIsolation, type LaunchWorkspace } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { launchRecordResetSql } from "../hosts/agentHostResetGeneration.js";
-import { coreDataTool, coreDataTools, projectBoundConsentIds, projectBoundPin } from "../plugins/coreDataTools.js";
+import { coreDataTools } from "../plugins/coreDataTools.js";
+import { coreDataToolDescriptor, projectBoundPin } from "../plugins/coreDataToolDescriptors.js";
+import { isolatingSensitiveReads } from "./sensitiveReadIsolation.js";
 import { inheritedReads, sensitiveConversationReads } from "./contextTaint.js";
 import { runInSensitiveConversation } from "./modelChannelLaunch.js";
 import type { RuntimeProfileScope } from "./remoteProviderBinding.js";
-import { gmailPrivateCheckRunContext } from "../sources/gmail/gmailPrivateCheckContext.js";
 
 /**
  * Host state of a conversation that may read sensitive data (ADR 0032 Gmail,
@@ -63,7 +64,7 @@ export async function directChatMayReadSensitive(
     [input.spaceId, input.sessionId],
   )).rows.length > 0;
   if (pinned) return true;
-  for (const tool of coreDataTools()) {
+  for (const tool of coreDataTools(db)) {
     if (await tool.available(db, input)) return true;
   }
   return false;
@@ -80,18 +81,16 @@ export function runPinsCoreDataTool(run: { permission_snapshot_json?: unknown })
     : null;
   if (!pins || typeof pins !== "object" || Array.isArray(pins)) return false;
   return Object.entries(pins as Record<string, unknown>).some(([actionId, pin]) =>
-    coreDataTool(actionId) !== undefined && !projectBoundPin(actionId, pin) && Boolean(pin) && typeof pin === "object"
+    coreDataToolDescriptor(actionId) !== undefined && !projectBoundPin(actionId, pin) && Boolean(pin) && typeof pin === "object"
     && (pin as { data_class?: unknown }).data_class === "sensitive");
 }
 
 /**
  * The Run launches isolated or not at all: it pins a core sensitive tool that requires it, or continues a
- * conversation an earlier Run read sensitive plugin data in. A Run of the withdrawn private Gmail check
- * (ADR 0033 §6, from its immutable contract) is refused at launch (`sensitiveLaunchRefusal`) and before
- * dispatch.
+ * conversation an earlier Run read sensitive plugin data in.
  */
 export function runRequiresIsolatedLaunch(run: { permission_snapshot_json?: unknown; contract_snapshot_json?: unknown }): boolean {
-  return runInSensitiveConversation(run) || runPinsCoreDataTool(run) || gmailPrivateCheckRunContext(run) !== null;
+  return runInSensitiveConversation(run) || runPinsCoreDataTool(run);
 }
 
 /**
@@ -189,7 +188,7 @@ export async function pointerInSharedProfile(db: Queryable, threadId: string, ve
   const row = (await db.query<{ shared: boolean }>(
     `SELECT EXISTS (SELECT 1 FROM host_threads t JOIN run_attempts a ON a.launch_id = t.vendor_session_launch_id
                      WHERE t.id = $1 AND t.vendor_session_id = $2::text
-                       AND a.launch_isolation_json->>'profile_key' !~ '/(ambient|[^/]+[.](isolated|network))$') AS shared`,
+                       AND a.launch_isolation_json->>'profile_key' !~ '/(ambient([.][a-f0-9]{10})?|[^/]+[.](isolated|network))$') AS shared`,
     [threadId, vendorSessionId],
   )).rows[0];
   return row?.shared === true;
@@ -303,12 +302,6 @@ export async function conversationCarriesIsolatingReads(db: Queryable, spaceId: 
   return frozen || isolatingSensitiveReads(inheritedReads(await sensitiveConversationReads(db, spaceId, sessionId))).length > 0;
 }
 
-/** The inherited reads that make a Run `sensitive_conversation`: except core reads scoped to the chosen conversation/runtime. */
-export function isolatingSensitiveReads<T extends { pluginId: string }>(reads: readonly T[]): T[] {
-  const projectBound = new Set(projectBoundConsentIds());
-  return reads.filter((read) => read.pluginId !== BROWSER_PAGE_READ && !projectBound.has(read.pluginId));
-}
-
 export type SensitiveLaunchRefusal = { code: string; message: string };
 
 /**
@@ -327,10 +320,6 @@ export function sensitiveLaunchRefusal(input: {
   strictHost: boolean;
   modelChannel: boolean;
 }): SensitiveLaunchRefusal | null {
-  if (gmailPrivateCheckRunContext(input.run)) {
-    return { code: "gmail_private_check_withdrawn",
-      message: "This earlier private Gmail check was withdrawn and does not run; ask in the conversation instead." };
-  }
   const required = runRequiresIsolatedLaunch(input.run);
   if (!required && !input.modelChannel) return null;
   if (required && (!input.strictHost || !input.modelChannel || input.isolation.egress_profile !== "none")) {

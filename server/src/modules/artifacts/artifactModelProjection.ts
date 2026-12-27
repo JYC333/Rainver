@@ -5,6 +5,7 @@ import type { RunModelInputs } from "../runs/runModelProjection.js";
 import { ownGated, ownGatedSummary, type DeliveredSourceGate, type PersonReadInput, type ReadPointer } from "../systemActions/personReadEntry.js";
 import { researchArtifactInputPins } from "../projectResearch/researchModelPins.js";
 import { attributedBatchMetadata, soleBatchWriter } from "../sources/postProcessingModelMetadata.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 /**
  * Where the model channel keeps, on a browser row carrying an Artifact a Source post-processing Run wrote (its digest
@@ -18,18 +19,16 @@ export const ARTIFACT_MODEL_INPUTS = "model_inputs";
  */
 const RESEARCH_PINS: unique symbol = Symbol("model_research_pins");
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-
 function modelInputs(row: Record<string, unknown>): RunModelInputs | null {
-  const inputs = record(row[ARTIFACT_MODEL_INPUTS]);
+  const inputs = optionalObject(row[ARTIFACT_MODEL_INPUTS]);
   return inputs && Array.isArray(inputs.pointers) && Array.isArray(inputs.gates) ? inputs as unknown as RunModelInputs : null;
 }
 
 /** The rows of a read's body: a page's `items`, a list, or the one object. */
 function bodyRows(body: unknown): Array<Record<string, unknown>> {
-  const page = record(body);
+  const page = optionalObject(body);
   const rows = Array.isArray(body) ? body : page && Array.isArray(page.items) ? page.items : [body];
-  return rows.map(record).filter((row): row is Record<string, unknown> => !!row);
+  return rows.map(optionalObject).filter((row): row is Record<string, unknown> => !!row);
 }
 
 /**
@@ -72,18 +71,18 @@ export function artifactModel(artifactOf: (row: Record<string, unknown>) => unkn
      * it (`researchArtifactInputPins`). Any other Artifact keeps its pointer.
      */
     pointers: (row: unknown, input: PersonReadInput): Array<ReadPointer | null> => {
-      const value = record(row);
+      const value = optionalObject(row);
       const research = value && RESEARCH_PINS in value ? (value as Record<PropertyKey, unknown>)[RESEARCH_PINS] as ReadPointer[] | null : undefined;
       if (research === null) return [null];
       const id = value ? artifactOf(value) : null;
-      const nested = value && record(value.artifact);
+      const nested = value && optionalObject(value.artifact);
       const body = typeof value?.content === "string" || typeof nested?.content === "string";
       const own = base(row, input).map(pointer => research && pointer?.resource_type === "artifact" && pointer.id === id
         ? (body ? ownGated : ownGatedSummary)({ resource_type: pointer.resource_type, id: pointer.id }) : pointer);
       return [...own, ...research ?? [], ...(value && modelInputs(value)?.pointers) || []];
     },
     sourceGates: (row: unknown): DeliveredSourceGate[] => {
-      const value = record(row);
+      const value = optionalObject(row);
       return value ? modelInputs(value)?.gates ?? [] : [];
     },
     /**
@@ -91,11 +90,11 @@ export function artifactModel(artifactOf: (row: Record<string, unknown>) => unkn
      * writing Run was actually given and the release attributed (`attributedBatchMetadata`).
      */
     modelRow: (row: unknown): unknown => {
-      const value = record(row);
+      const value = optionalObject(row);
       if (!value || !(ARTIFACT_MODEL_INPUTS in value)) return row;
       const { [ARTIFACT_MODEL_INPUTS]: _inputs, ...rest } = value;
       const inputs = modelInputs(value);
-      const nested = record(rest.artifact);
+      const nested = optionalObject(rest.artifact);
       // The closure is its writing Run's alone (`runOutputModelInputs([writer])`): that Run's frozen prompt batch.
       const writer = soleBatchWriter(inputs);
       if (nested) return { ...rest, artifact: { ...nested, metadata_json: attributedBatchMetadata(nested.metadata_json, inputs, writer) } };

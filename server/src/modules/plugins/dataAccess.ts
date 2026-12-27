@@ -1,8 +1,13 @@
+import { coreDataToolDescriptor } from "./coreDataToolDescriptors.js";
+import { scenarioOrigin, type RunScenario } from "./scenarioOrigin.js";
+export { scenarioOrigin, type RunScenario } from "./scenarioOrigin.js";
+import { audienceWithinProject, runAudience, UNKNOWN_AUDIENCE } from "./runAudience.js";
+export { audienceWithinProject, runAudience, UNKNOWN_AUDIENCE } from "./runAudience.js";
 import {pluginToolsetExpansion,type OperationActor,type PluginDataClass,type PluginOperationManifest,type PluginToolPin,type PluginToolset,type RunToolGrant} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
-import {operationPackageFacts} from './operationRegistry.js';
-import {coreDataTool, coreDataToolByConsentId, coreDataToolIdentity, coreDataToolManifest} from './coreDataTools.js';
+import {operationPackageFacts} from './registry.js';
+import {coreDataToolByConsentId, coreDataToolIdentity, coreDataToolManifest} from './coreDataTools.js';
 
 /**
  * Plugin data-class authority for Agents (ADR 0030).
@@ -26,7 +31,7 @@ export interface PluginToolMeta {
 export function pluginToolMeta(config: ServerConfig | undefined, actionId: string): PluginToolMeta | undefined {
   if (!actionId.startsWith('plugin.')) {
     // A core sensitive tool (ADR 0032) takes the same pin, scenario, consent and isolation path.
-    const core = coreDataTool(actionId);
+    const core = coreDataToolDescriptor(actionId);
     return core ? {pluginId: core.consentId, manifest: coreDataToolManifest(core), toolset: 'read', pin: core.pin, authorityHash: coreDataToolIdentity(core)} : undefined;
   }
   const pluginId = actionId.split('.')[1]!;
@@ -49,61 +54,6 @@ export function samePin(a: PluginToolPin | undefined, b: PluginToolPin): boolean
 export function currentExpansion(meta: Pick<PluginToolMeta, 'manifest'>, toolset: PluginToolset, dataClass: PluginDataClass): PluginToolPin[] {
   return pluginToolsetExpansion(meta.manifest, toolset, dataClass).filter(pin => !usesProjectContactWriteAuthority(pin));
 }
-
-export type ScenarioOrigin = 'manual' | 'scheduled' | 'delegated' | 'system';
-export interface RunScenario {
-  origin: ScenarioOrigin;
-  instructingUserId: string | null;
-  /** Every human who can read this Run's output. */
-  audience: readonly string[];
-}
-
-/**
- * Delegation or an Agent instruction anywhere in the immediate Run marks it
- * delegated; continuation and system wakes fail closed. `effectiveOrigin` is
- * the Run lineage root's trigger origin (`OperationActor.effective_origin`),
- * so the immediate Run and its root must agree.
- */
-export function scenarioOrigin(run: {trigger_origin: string; delegation_id?: string | null; instructed_by_agent_id?: string | null}, effectiveOrigin?: string): ScenarioOrigin {
-  if (run.delegation_id || run.instructed_by_agent_id || run.trigger_origin === 'delegation' || effectiveOrigin === 'delegation' || effectiveOrigin === 'delegated') return 'delegated';
-  if (run.trigger_origin === 'manual' && (effectiveOrigin === undefined || effectiveOrigin === 'manual')) return 'manual';
-  if (run.trigger_origin === 'automation' && (effectiveOrigin === undefined || effectiveOrigin === 'automation')) return 'scheduled';
-  return 'system';
-}
-
-/**
- * Who can read a Run's output: its Room's actual audience (the Rooms owner's
- * `roomAudience` — a mainline is every Project reader, a limited Room its
- * roster that can still read the Project), explicit selected-user grantees
- * plus the owner, every active Space member for a Space-shared Run. Computed
- * identically before insert (from creation input) and at call/release time
- * (from the stored Run). An unknown visibility or an unreadable Room yields a
- * marker no person matches, which refuses every personal/sensitive tool.
- */
-export async function runAudience(db: Queryable, input: {
-  spaceId: string; visibility: string; ownerUserId: string | null; sessionId: string | null; runId?: string; granteeUserIds?: readonly string[];
-}): Promise<string[]> {
-  const people = new Set<string>();
-  if (input.ownerUserId) people.add(input.ownerUserId);
-  if (input.sessionId) {
-    const room = (await db.query<{room_id: string | null; id: string | null; project_id: string | null; is_mainline: boolean | null}>(`SELECT s.room_id,r.id,r.project_id,r.is_mainline FROM sessions s LEFT JOIN rooms r ON r.id=s.room_id AND r.space_id=s.space_id
-      WHERE s.id=$1 AND s.space_id=$2`, [input.sessionId, input.spaceId])).rows[0];
-    if (room?.id && room.project_id) {
-      const {roomAudience} = await import('../rooms/threadReferences.js');
-      for (const id of await roomAudience(db, input.spaceId, {id: room.id, project_id: room.project_id, is_mainline: !!room.is_mainline}, input.sessionId)) people.add(id);
-    } else if (room?.room_id) people.add(UNKNOWN_AUDIENCE);
-  }
-  if (input.visibility === 'space_shared') {
-    for (const row of (await db.query<{user_id: string}>(`SELECT user_id FROM space_memberships WHERE space_id=$1 AND status='active'`, [input.spaceId])).rows) people.add(row.user_id);
-  } else if (input.visibility === 'selected_users') {
-    for (const id of input.granteeUserIds ?? []) people.add(id);
-    if (input.runId) for (const row of (await db.query<{grantee_user_id: string}>(`SELECT grantee_user_id FROM content_access_grants WHERE space_id=$1 AND resource_type='run' AND resource_id=$2 AND revoked_at IS NULL`, [input.spaceId, input.runId])).rows) people.add(row.grantee_user_id);
-  } else if (input.visibility !== 'private') {
-    people.add(UNKNOWN_AUDIENCE);
-  }
-  return [...people].sort();
-}
-export const UNKNOWN_AUDIENCE = '\u0000unknown-audience';
 
 export type Eligibility = 'normal' | 'needs_space_consent' | 'needs_run_consent' | 'needs_background_consent' | 'refused';
 
@@ -142,7 +92,7 @@ export function pluginDataEligibility(pin: PluginToolPin, scenario: RunScenario)
   // A Project-bound core read (ADR 0033 §6, Gmail) may answer a shared conversation of its Project: the
   // owner's own turn or the scheduled Run of their digest, never a delegated or system Run. Whether every
   // reader still reads the consent's Project is decided with the consent (`audienceWithinProject`).
-  const core = coreDataTool(pin.action_id);
+  const core = coreDataToolDescriptor(pin.action_id);
   if (core?.projectBound && !write && core.pin.data_class === pin.data_class) {
     if (scenario.origin === 'manual' && core.origin === 'manual') return 'needs_run_consent';
     if (scenario.origin === 'scheduled' && core.origin === 'scheduled') return 'needs_background_consent';
@@ -198,7 +148,7 @@ export async function findConsent(db: Queryable, input: {
   const {meta} = input;
   let rows: GrantRow[] = [];
   const lock = input.lock ? ' FOR SHARE' : '';
-  const core = coreDataToolByConsentId(meta.pluginId);
+  const core = coreDataToolByConsentId(db, meta.pluginId);
   if (core) {
     // Each core tool's consent admits only its own scenario: the owner's turn, or its scheduled Run.
     const scenarioMatches = core.origin === 'manual' ? input.eligibility === 'needs_run_consent' : input.eligibility === 'needs_background_consent';
@@ -248,7 +198,7 @@ export async function admitPluginDataTools(db: Queryable, config: ServerConfig |
     if (eligibility === 'needs_run_consent') { admitted.add(id); continue; }
     // A core tool's consent is bound to the Run's conversation or delivery and found at call time; a core tool
     // of the other scenario is refused here (an on-demand read never runs scheduled, a digest read never manual).
-    const core = coreDataToolByConsentId(meta.pluginId);
+    const core = coreDataToolByConsentId(db, meta.pluginId);
     if (core) { if (core.origin === 'scheduled' && eligibility === 'needs_background_consent') admitted.add(id); continue; }
     if (await findConsent(db, {spaceId: context.spaceId, meta, eligibility, ownerUserId: current.instructingUserId, runId: null})) admitted.add(id);
   }
@@ -266,18 +216,6 @@ export interface PluginDataFacts {
   isolated?: boolean;
   /** False when a Project-bound read's audience reaches beyond its consent's Project. */
   withinProject?: boolean;
-}
-
-/**
- * Whether every reader of a Run's output reads `projectId` now (ADR 0033 §6): a Project-bound read is
- * released to the conversation's audience only while nobody outside that Project is in it. An unknown
- * audience never is.
- */
-export async function audienceWithinProject(db: Queryable, spaceId: string, projectId: string, audience: readonly string[]): Promise<boolean> {
-  if (!audience.length || audience.includes(UNKNOWN_AUDIENCE)) return false;
-  const {canReadProject} = await import('../projects/access.js');
-  for (const userId of audience) if (!await canReadProject(db, spaceId, projectId, userId)) return false;
-  return true;
 }
 
 /**
@@ -331,7 +269,7 @@ export async function pluginDataFacts(db: Queryable, config: ServerConfig | unde
     return {dataClass: grantId ? 'personal' : 'non_sensitive', consent: true, requestable: false, grantId, audience: [...scenario.audience]};
   }
   if (eligibility === 'refused' || eligibility === 'normal') return {dataClass: meta.pin.data_class, consent: false, requestable: false, grantId: null, audience: [...scenario.audience]};
-  const core = coreDataToolByConsentId(meta.pluginId);
+  const core = coreDataToolByConsentId(db, meta.pluginId);
   // A person's consent cannot stand in for isolation: a plugin's sensitive data reaches only a Run whose live
   // launch the server recorded as a strict built-in Host namespace without network (ADR 0030). A Project-bound
   // core read runs on the conversation's own runtime instead (ADR 0033 §6); its boundary is the Project.

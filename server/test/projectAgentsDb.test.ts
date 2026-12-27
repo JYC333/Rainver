@@ -8,7 +8,7 @@ import {loadConfig} from '../src/config.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {agentsModule} from '../src/modules/agents/index.js';
 import {projectsModule} from '../src/modules/projects/index.js';
-import {roomsModule} from '../src/modules/rooms/index.js';
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {sessionsModule} from '../src/modules/sessions/index.js';
 import {resolveRuntimeProfileScope} from '../src/modules/runs/remoteProviderBinding.js';

@@ -1,8 +1,11 @@
 export * from './cliVersions.js';
+export * from './conversationAccounts.js';
+export * from './quotaDisplayWindow.js';
 export * from './spaceOperations.js';
 export * from './contextReportOperations.js';
 export * from './noteControlOperations.js';
 export * from './sourceMonitorOperations.js';
+export * from './fileOperations.js';
 export * from './gmail.js';
 export * from './projectResources.js';
 export * from './sourceRecipeOperations.js';
@@ -42,6 +45,7 @@ export * from "./providers.js";
 
 // Network profile contracts
 export * from "./networkProfiles.js";
+export * from "./nativeAccounts.js";
 export * from "./hosts.js";
 export * from "./acp.js";
 export * from "./guidedLogin.js";
@@ -84,6 +88,7 @@ export * from "./contentAccess.js";
 
 // Run orchestration contracts
 export * from "./runOrchestration.js";
+export * from "./runDetails.js";
 
 // Agent group run / delegation contracts
 export * from "./agentGroupRuns.js";
@@ -160,6 +165,9 @@ export * from "./projectResearch.js";
 export * from "./inquiry.js";
 export * from "./researchDiscovery.js";
 export * from "./reader.js";
+export * from "./storedText.js";
+export * from "./readerFiles.js";
+export * from "./readingNotes.js";
 
 // Source provider / connector / search channel contracts
 export * from "./sourceChannels.js";
@@ -181,12 +189,14 @@ export * from "./deployment.js";
 export * from "./informationDigests.js";
 export * from "./informationBriefings.js";
 export * from "./agentAttention.js";
+export * from "./conversationActivity.js";
 export * from './projectInformationMonitoring.js';
 export * from './monitoringStatus.js';
 export * from './schedules.js';
 export * from './scheduleOperations.js';
 export * from './filePreviews.js';
 export * from './reading.js';
+export * from './allSpaces.js';
 
 export * from "./sourceExecution.js";
 
@@ -282,6 +292,7 @@ export * from './researchAdhocOperation.js';
 export * from './researchExecutionOperations.js';
 export * from './researchControlOperations.js';
 export * from './projectSummaryDraftOperation.js';
+export * from './projectWorkDocs.js';
 export * from './importedHistoryExtractionOperation.js';
 export * from './projectLive.js';
 export * from './hostOperations.js';
@@ -301,6 +312,8 @@ export * from './academicOperations.js';
 export * from './contentRetrievalOperations.js';
 
 export * from './readerOperations.js';
+export * from './readerAgentOperations.js';
+export * from './readerQuestions.js';
 
 export * from './publicationOperations.js';
 
@@ -339,3 +352,7 @@ export * from "./noteQueries.js";
 export * from "./participantInstruction.js";
 export * from "./myNotes.js";
 export * from "./offlineNotes.js";
+export * from './workAuthority.js';
+export * from './workKinds.js';
+
+export * from "./noteMetadata.js";

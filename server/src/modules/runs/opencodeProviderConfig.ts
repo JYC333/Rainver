@@ -7,6 +7,7 @@ import {
   MINIMAX_GLOBAL_ORIGIN,
   miniMaxOfficialAnthropicOrigin,
 } from "../providers/miniMaxEndpoints.js";
+import { objectValue } from "../routeUtils/values.js";
 
 class OpenCodeProviderConfigError extends Error {
   constructor(readonly code: string, message: string) {
@@ -178,11 +179,11 @@ export function applyOpenCodeProviderConfig(
   const binding = OPENCODE_PROVIDER_PACKAGES[input.route];
   const providerId = openCodeProviderId(input);
   const builtIn = providerId !== OPENCODE_PROVIDER_ID;
-  const provider = recordValue(document.provider);
-  const current = recordValue(provider[providerId]);
-  const models = { ...recordValue(current.models) };
+  const provider = objectValue(document.provider);
+  const current = objectValue(provider[providerId]);
+  const models = { ...objectValue(current.models) };
   for (const model of Array.from(new Set([input.model, ...input.availableModels].filter(Boolean)))) {
-    models[model] = { ...recordValue(models[model]), name: model };
+    models[model] = { ...objectValue(models[model]), name: model };
   }
   document.$schema = "https://opencode.ai/config.json";
   document.provider = {
@@ -192,7 +193,7 @@ export function applyOpenCodeProviderConfig(
       ...(builtIn ? {} : { npm: binding.npm }),
       name: input.providerName,
       options: {
-        ...recordValue(current.options),
+        ...objectValue(current.options),
         baseURL: binding.baseUrl(input.proxyBaseUrl),
         apiKey: input.leaseToken,
       },
@@ -214,10 +215,4 @@ async function parseJsonObject(text: string): Promise<Record<string, unknown>> {
     if (error instanceof OpenCodeProviderConfigError) throw error;
     throw new OpenCodeProviderConfigError("opencode_config_invalid", "OpenCode project config must be valid JSON.");
   }
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }

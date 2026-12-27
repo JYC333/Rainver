@@ -5,6 +5,7 @@ import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Input } from '../../components/ui/input'
 import { Select, type SelectOption } from '../../components/ui/select'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { usePeriodicRefresh } from '../../hooks/usePeriodicRefresh'
 import { useAppTranslation } from '../../i18n'
 import { errMsg } from '../../lib/utils'
@@ -22,6 +23,13 @@ const defaults = {
   scheduled: false,
   delegated: false,
 }
+// One Project grant covers one site in the owner's own turns.
+const projectModes = {
+  projectView: { ...defaults, capture: true, navigate: true },
+  projectClick: { ...defaults, capture: true, navigate: true, unknown_effects: true },
+  projectFull: { ...defaults, capture: true, navigate: true, unknown_effects: true, edit: true, forms: true },
+}
+const sharingFlags = ['summary', 'share_counts', 'scheduled', 'delegated']
 type Channel = BrowserSettings['browser']
 const names = {
   chrome: 'Chrome',
@@ -33,6 +41,10 @@ const names = {
 export function BrowserConnectorCard() {
   const { t } = useAppTranslation()
   const label = (key: string) => t('notifications.browser.' + key)
+  const spaceLabel = useSpaceLabel()
+  // Every Space has its own Agents, often under the same names.
+  const agentLabel = (a: BrowserConnectorState['agents'][number]) =>
+    a.space_id ? a.name + ' · ' + (spaceLabel(a.space_id) ?? t('space.unknown')) : a.name
   const [state, setState] = useState<BrowserConnectorState>()
   const [host, setHost] = useState('')
   const [agent, setAgent] = useState('')
@@ -155,6 +167,9 @@ export function BrowserConnectorCard() {
   )
   const runs = state?.runs.filter((r) => r.agent_id === agent) ?? []
   const existing = tabMode === 'existing'
+  const inProject = scope.startsWith('project-')
+  const agentSpace = state?.agents.find((a) => a.id === agent)?.space_id
+  const projects = state?.projects?.filter((p) => p.space_id === agentSpace) ?? []
   const privateTab = runs.some((r) => r.id === scope && r.private_tab) ||
     state?.tasks?.some((task) => 'task-' + task.id === scope && task.private_tab)
   const online = state?.hosts.some((h) => h.id === host && h.online)
@@ -239,16 +254,31 @@ export function BrowserConnectorCard() {
                     (v) => {
                       setAgent(v)
                       setScope('')
+                      if (inProject) {
+                        setMode('read')
+                        setFlags(defaults)
+                      }
                       setTabMode('independent')
                       setAutomation('')
                       setMinutes('')
                     },
-                    state.agents.map((a) => ({ value: a.id, label: a.name })),
+                    state.agents.map((a) => ({ value: a.id, label: agentLabel(a) })),
                   )}
                   {select('scope', scope, (value) => {
+                    if (value.startsWith('project-') !== inProject) {
+                      setMode(inProject ? 'read' : 'projectView')
+                      setFlags(inProject ? defaults : projectModes.projectView)
+                      setSites([])
+                      setLabels('')
+                      setAutomation('')
+                      setMinutes('')
+                    }
                     setScope(value)
-                    setTabMode('independent')
+                    // In a Project, start from the tab the person opened and signed in to.
+                    setTabMode(value.startsWith('project-') ? 'existing' : 'independent')
+                    if (value.startsWith('project-')) setStartPath('')
                   }, [
+                    ...projects.map((p) => ({ value: 'project-' + p.id, label: label('project') + ' · ' + p.name })),
                     ...(state.tasks ?? []).map((task) => ({
                       value: 'task-' + task.id,
                       label: label(task.private_tab ? 'privateTask' : 'task') + ' · ' + task.title,
@@ -265,11 +295,13 @@ export function BrowserConnectorCard() {
                     (v) => {
                       setMode(v)
                       setLabels('')
-                      setFlags({ ...defaults, edit: v === 'edit' })
+                      setFlags(v in projectModes ? projectModes[v as keyof typeof projectModes]
+                        : inProject ? flags : { ...defaults, edit: v === 'edit' })
                     },
-                    ['read', 'edit', 'custom'].map((v) => ({ value: v, label: label(v) })),
+                    (inProject ? [...Object.keys(projectModes), 'custom'] : ['read', 'edit', 'custom']).map((v) => ({ value: v, label: label(v) })),
                   )}
                 </div>
+                {inProject && <p className="text-sm text-muted-foreground">{label('projectHelp')}</p>}
                 <label className="block space-y-1 text-sm">
                   {label('site')}
                   <Input
@@ -287,10 +319,10 @@ export function BrowserConnectorCard() {
                   }
                 }, [
                   { value: 'independent', label: label('independent') },
-                  { value: 'existing', label: label('existing'), disabled: !privateTab },
+                  { value: 'existing', label: label('existing'), disabled: !privateTab && !inProject },
                 ])}
                 {existing ? (
-                  <p className="text-sm text-muted-foreground">{label('existingHelp')}</p>
+                  <p className="text-sm text-muted-foreground">{label(inProject ? 'projectTabHelp' : 'existingHelp')}</p>
                 ) : (
                   <label className="block space-y-1 text-sm">
                     {label('startPath')}
@@ -320,7 +352,7 @@ export function BrowserConnectorCard() {
                     </Button>
                   </div>
                 ))}
-                {!existing && sites.length < 7 && (
+                {!existing && !inProject && sites.length < 7 && (
                   <Button
                     variant="ghost"
                     onClick={() => setSites([...sites, { origin: '', browser: channel }])}
@@ -330,7 +362,7 @@ export function BrowserConnectorCard() {
                 )}
                 {mode === 'custom' &&
                   (Object.keys(flags) as (keyof typeof flags)[]).filter(key =>
-                    !existing || !['launch_browser', 'summary', 'share_counts', 'scheduled', 'delegated'].includes(key)
+                    !(existing && key === 'launch_browser') && !((existing || inProject) && sharingFlags.includes(key))
                   ).map((key) => (
                     <label key={key} className="flex items-start gap-2 pr-9 text-sm sm:pr-0">
                       <input
@@ -385,19 +417,20 @@ export function BrowserConnectorCard() {
                     !online ||
                     !agent ||
                     !origin ||
-                    (existing && !privateTab) ||
+                    (existing && !privateTab && !inProject) ||
                     (flags.forms && (!flags.navigate || !flags.unknown_effects)) ||
                     ((flags.summary || flags.scheduled || flags.delegated || (!existing && scope.startsWith('task-'))) &&
                       !flags.share_counts) ||
-                    !(scope === '*' || scope.startsWith('task-') || runs.some((r) => r.id === scope))
+                    !(scope === '*' || scope.startsWith('task-') || projects.some((p) => 'project-' + p.id === scope) || runs.some((r) => r.id === scope))
                   }
                   onClick={() =>
                     manage({
                       action: 'grant',
                       host_id: host,
                       agent_id: agent,
-                      run_id: scope === '*' || scope.startsWith('task-') ? null : scope,
+                      run_id: scope === '*' || scope.startsWith('task-') || inProject ? null : scope,
                       task_id: scope.startsWith('task-') ? scope.slice(5) : undefined,
+                      project_id: inProject ? scope.slice(8) : undefined,
                       settings: {
                         ...flags,
                         existing_tab: existing || undefined,
@@ -430,13 +463,13 @@ export function BrowserConnectorCard() {
       {state?.grants.map((g) => (
         <div key={g.id} className="space-y-2 border-t pt-3 text-sm">
           <p className="break-all font-medium">
-            {state.agents.find((a) => a.id === g.agent_id)?.name ?? label('unavailable')} ·{' '}
+            {state.agents.filter((a) => a.id === g.agent_id).map(agentLabel)[0] ?? label('unavailable')} ·{' '}
             {g.settings.origin}{g.settings.start_path ?? ''}
           </p>
           <p>
             {state.hosts.find((h) => h.id === g.host_id)?.name} · {names[g.settings.browser]} ·{' '}
             {label(g.paused ? 'paused' : 'active')} ·{' '}
-            {label(g.task_key === '*' ? 'standing' : g.settings.task_scope ? 'task' : 'run')}
+            {label(g.task_key === '*' ? 'standing' : g.settings.project_scope ? 'project' : g.settings.task_scope ? 'task' : 'run')}
             {g.settings.existing_tab && ' · ' + label('existing')}
           </p>
           {g.settings.sites?.map((site, i) => (
@@ -445,6 +478,9 @@ export function BrowserConnectorCard() {
             </p>
           ))}
           {g.settings.task_scope && <p>{state.tasks?.find((task) => task.id === g.task_key)?.title}</p>}
+          {g.settings.project_scope && (
+            <p className="break-words">{state.projects?.find((p) => p.id === g.task_key)?.name ?? label('unavailable')}</p>
+          )}
           {g.settings.automation_id && (
             <p>
               {state.automations?.find((a) => a.id === g.settings.automation_id)?.name}

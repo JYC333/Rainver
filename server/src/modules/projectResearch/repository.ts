@@ -10,8 +10,9 @@ import {
   withQueryableTransaction,
   type Queryable,
   type SpaceUserIdentity,
+  requiredDateIso,
 } from "../routeUtils/common.js";
-import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
+import { contentFullReadSql, contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation } from "../projects/access.js";
 import { ProjectCorpusRepository } from "../projects/corpusRepository.js";
@@ -19,15 +20,13 @@ import { evidenceProvenanceReadableClause, sourceItemReadableClause } from "../s
 import { PgUsageRepository, type UsageRunSummaryRecord } from "../usage/repository.js";
 import { availableProjectDomainCriteria, loadProjectScreeningCriteria } from "./screeningCriteria.js";
 import { researchWorkflowProjection } from "./workflowOntology.js";
+import { nonBlankStrings, stringArray } from '../routeUtils/values.js';
 
 const CHECKPOINT_TYPES = new Set(["screening_gate", "idea_review", "integrity_gate", "manuscript_gate", "review_gate", "other"]);
 const SCREENING_REVIEW_ITEM_LIMIT = 200;
 const CHECKPOINT_DECISIONS = new Set(["approved", "rejected", "waived"]);
 const SUPPORT_STATUSES = new Set(["unsupported", "supported", "partial", "gap_declared"]);
-const RESEARCH_OBJECT_ACCESS = contentResourceDefinition("space_object")!;
 const RESEARCH_SOURCE_ACCESS = contentResourceDefinition("source_item")!;
-const RESEARCH_EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
-const RESEARCH_ANNOTATION_ACCESS = contentResourceDefinition("reader_annotation")!;
 
 interface WorkflowRow {
   id: string;
@@ -264,10 +263,6 @@ const CHECKPOINT_COLUMNS = `
   user_decision, decision_reason, decided_by_user_id, decided_at, created_at, updated_at
 `;
 
-function requiredDateIso(value: unknown): string {
-  return dateIso(value) ?? new Date(0).toISOString();
-}
-
 function workflowOut(row: WorkflowRow): Record<string, unknown> {
   return {
     id: row.id,
@@ -353,8 +348,8 @@ function claimLinkOut(row: ClaimLinkRow): Record<string, unknown> {
     workflow_id: row.workflow_id,
     claim_id: row.claim_id,
     support_status: row.support_status,
-    planned_experiment_ids: jsonStringArray(row.planned_experiment_ids_json),
-    citation_anchors: jsonStringArray(row.citation_anchors_json),
+    planned_experiment_ids: stringArray(row.planned_experiment_ids_json),
+    citation_anchors: stringArray(row.citation_anchors_json),
     unresolved_gap: row.unresolved_gap,
     gap_reason: row.gap_reason,
     created_by_user_id: row.created_by_user_id,
@@ -618,7 +613,7 @@ export class ProjectResearchRepository {
 
     if (checkpoint.checkpoint_type === "screening_gate") {
       const sourceItemIds = await this.reviewSourceItemIds(spaceId, progress);
-      const ruleIds = uniqueStrings(stringArray(progress.source_post_processing_rule_ids));
+      const ruleIds = uniqueStrings(nonBlankStrings(progress.source_post_processing_rule_ids));
       // A decided checkpoint's review stays reproducible as of the decision.
       // A pending checkpoint must read through the present: classification
       // may finish after the operation enters waiting_review, when no later
@@ -789,9 +784,9 @@ export class ProjectResearchRepository {
   }
 
   private async reviewSourceItemIds(spaceId: string, progress: Record<string, unknown>): Promise<string[]> {
-    const stateItemIds = stringArray(progress.source_item_ids);
+    const stateItemIds = nonBlankStrings(progress.source_item_ids);
     const planIds = uniqueStrings([
-      ...stringArray(progress.source_backfill_plan_ids),
+      ...nonBlankStrings(progress.source_backfill_plan_ids),
       optionalString(progress.source_backfill_plan_id) ?? "",
     ]);
     if (planIds.length === 0) return stateItemIds;
@@ -1121,8 +1116,8 @@ export class ProjectResearchRepository {
         workflowId,
         claimId,
         supportStatus,
-        JSON.stringify(stringArray(body.planned_experiment_ids)),
-        JSON.stringify(stringArray(body.citation_anchors)),
+        JSON.stringify(nonBlankStrings(body.planned_experiment_ids)),
+        JSON.stringify(nonBlankStrings(body.citation_anchors)),
         body.unresolved_gap === true,
         optionalString(body.gap_reason),
         identity.userId,
@@ -1147,11 +1142,11 @@ export class ProjectResearchRepository {
       ? current.support_status
       : enumValue(body.support_status, SUPPORT_STATUSES, "support_status") ?? current.support_status;
     const plannedExperimentIds = body.planned_experiment_ids === undefined
-      ? jsonStringArray(current.planned_experiment_ids_json)
-      : stringArray(body.planned_experiment_ids);
+      ? stringArray(current.planned_experiment_ids_json)
+      : nonBlankStrings(body.planned_experiment_ids);
     const citationAnchors = body.citation_anchors === undefined
-      ? jsonStringArray(current.citation_anchors_json)
-      : stringArray(body.citation_anchors);
+      ? stringArray(current.citation_anchors_json)
+      : nonBlankStrings(body.citation_anchors);
     const unresolvedGap = body.unresolved_gap === undefined ? current.unresolved_gap : body.unresolved_gap === true;
     const gapReason = body.gap_reason === undefined ? current.gap_reason : optionalString(body.gap_reason);
     const now = new Date().toISOString();
@@ -1229,8 +1224,7 @@ export class ProjectResearchRepository {
               src.uri AS source_uri, src.metadata_json->'authors' AS authors, src.metadata_json->'categories' AS categories,
               (SELECT count(*) FROM extracted_evidence ee
                 WHERE ee.space_id = pci.space_id AND ee.deleted_at IS NULL
-                  AND ${contentReadSql("extracted_evidence", "ee", "$3")}
-                  AND ${contentAccessLevelSql({ definition: RESEARCH_EVIDENCE_ACCESS, alias: "ee", userExpr: "$3" })} = 'full'
+                  AND ${contentFullReadSql("extracted_evidence", "ee", "$3")}
                   AND ${evidenceProvenanceReadableClause("ee", "$3", true)}
                   AND EXISTS (
                     SELECT 1
@@ -1242,15 +1236,13 @@ export class ProjectResearchRepository {
                      WHERE pcis.corpus_item_id = pci.id
                        AND pcis.space_id = pci.space_id
                        AND pcis.source_item_id = COALESCE(ee.source_item_id, ee.origin_source_item_id)
-                       AND ${sourceItemReadableClause("provenance_source", "$3", false)}
-                       AND ${contentAccessLevelSql({ definition: RESEARCH_SOURCE_ACCESS, alias: "provenance_source", userExpr: "$3" })} = 'full'
+                       AND EXISTS (SELECT 1 FROM access_source_item($3, provenance_source.space_id, provenance_source.id, true, true))
                   )) AS evidence_count,
               (SELECT count(*) FROM reader_annotations ra
                 WHERE ra.space_id = pci.space_id
                   AND ra.document_type = 'source_item'
                   AND ra.status = 'active'
-                  AND ${contentReadSql("reader_annotation", "ra", "$3")}
-                  AND ${contentAccessLevelSql({ definition: RESEARCH_ANNOTATION_ACCESS, alias: "ra", userExpr: "$3" })} = 'full'
+                  AND ${contentFullReadSql("reader_annotation", "ra", "$3")}
                   AND EXISTS (
                     SELECT 1
                       FROM project_corpus_item_sources pcis
@@ -1261,8 +1253,7 @@ export class ProjectResearchRepository {
                      WHERE pcis.corpus_item_id = pci.id
                        AND pcis.space_id = pci.space_id
                        AND pcis.source_item_id = ra.document_id
-                       AND ${sourceItemReadableClause("provenance_source", "$3", false)}
-                       AND ${contentAccessLevelSql({ definition: RESEARCH_SOURCE_ACCESS, alias: "provenance_source", userExpr: "$3" })} = 'full'
+                       AND EXISTS (SELECT 1 FROM access_source_item($3, provenance_source.space_id, provenance_source.id, true, true))
                   )) AS annotation_count
          FROM project_corpus_items pci
          LEFT JOIN space_objects so ON so.id = pci.object_id AND so.space_id = pci.space_id
@@ -1286,8 +1277,7 @@ export class ProjectResearchRepository {
             pci.object_id IS NULL
             OR (
               so.id IS NOT NULL
-              AND ${contentReadSql("space_object", "so", "$3")}
-              AND ${contentAccessLevelSql({ definition: RESEARCH_OBJECT_ACCESS, alias: "so", userExpr: "$3" })} = 'full'
+              AND ${contentFullReadSql("space_object", "so", "$3")}
             )
           )
           AND (
@@ -1302,8 +1292,7 @@ export class ProjectResearchRepository {
             pci.evidence_id IS NULL
             OR (
               matrix_evidence.id IS NOT NULL
-              AND ${contentReadSql("extracted_evidence", "matrix_evidence", "$3")}
-              AND ${contentAccessLevelSql({ definition: RESEARCH_EVIDENCE_ACCESS, alias: "matrix_evidence", userExpr: "$3" })} = 'full'
+              AND ${contentFullReadSql("extracted_evidence", "matrix_evidence", "$3")}
               AND ${evidenceProvenanceReadableClause("matrix_evidence", "$3", true)}
             )
           )
@@ -1322,8 +1311,7 @@ export class ProjectResearchRepository {
                  AND provenance_source.deleted_at IS NULL
                WHERE readable_provenance.corpus_item_id = pci.id
                  AND readable_provenance.space_id = pci.space_id
-                 AND ${sourceItemReadableClause("provenance_source", "$3", false)}
-                 AND ${contentAccessLevelSql({ definition: RESEARCH_SOURCE_ACCESS, alias: "provenance_source", userExpr: "$3" })} = 'full'
+                 AND EXISTS (SELECT 1 FROM access_source_item($3, provenance_source.space_id, provenance_source.id, true, true))
             )
           )
         ORDER BY pci.triage_status ASC, so.title ASC NULLS LAST`,
@@ -1382,11 +1370,11 @@ export class ProjectResearchRepository {
     body: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
-    const includeKeywords = stringArray(body.include_keywords);
-    const excludeKeywords = stringArray(body.exclude_keywords);
+    const includeKeywords = nonBlankStrings(body.include_keywords);
+    const excludeKeywords = nonBlankStrings(body.exclude_keywords);
     const domainCriteria = await this.validatedDomainCriteria(identity.spaceId, projectId, body.domain_criteria);
-    const sourceRestrictions = stringArray(body.source_restrictions);
-    const requiredEvidenceFields = stringArray(body.required_evidence_fields);
+    const sourceRestrictions = nonBlankStrings(body.source_restrictions);
+    const requiredEvidenceFields = nonBlankStrings(body.required_evidence_fields);
     const dateRangeStart = optionalString(body.date_range_start);
     const dateRangeEnd = optionalString(body.date_range_end);
     if (dateRangeStart && dateRangeEnd && dateRangeStart > dateRangeEnd) {
@@ -1480,7 +1468,7 @@ export class ProjectResearchRepository {
             : `Unknown domain criterion ${key}; this project's sources declare ${[...legal].sort().join(", ")}`,
         );
       }
-      criteria[key] = stringArray(requested[key]);
+      criteria[key] = nonBlankStrings(requested[key]);
     }
     return criteria;
   }
@@ -1512,14 +1500,6 @@ interface ScreeningCriteriaRow {
   updated_at: unknown;
 }
 
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
-}
-
-function jsonStringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
 function screeningCriteriaOut(row: ScreeningCriteriaRow, availableDomainCriteria: string[]): Record<string, unknown> {
   const available = new Set(availableDomainCriteria);
   const domainCriteria = Object.fromEntries(
@@ -1528,14 +1508,14 @@ function screeningCriteriaOut(row: ScreeningCriteriaRow, availableDomainCriteria
   return {
     id: row.id,
     project_id: row.project_id,
-    include_keywords: jsonStringArray(row.include_keywords_json),
-    exclude_keywords: jsonStringArray(row.exclude_keywords_json),
+    include_keywords: stringArray(row.include_keywords_json),
+    exclude_keywords: stringArray(row.exclude_keywords_json),
     domain_criteria: domainCriteria,
     available_domain_criteria: availableDomainCriteria,
     date_range_start: dateIso(row.date_range_start),
     date_range_end: dateIso(row.date_range_end),
-    source_restrictions: jsonStringArray(row.source_restrictions_json),
-    required_evidence_fields: jsonStringArray(row.required_evidence_fields_json),
+    source_restrictions: stringArray(row.source_restrictions_json),
+    required_evidence_fields: stringArray(row.required_evidence_fields_json),
     created_at: dateIso(row.created_at),
     updated_at: dateIso(row.updated_at),
   };

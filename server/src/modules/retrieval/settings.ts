@@ -23,6 +23,7 @@ import {
   contentReadSql,
   contentVisibilityFilterSql,
 } from "../access/contentAccessSql.js";
+import { arrayValue, numberValue, objectValue, optionalString } from "../routeUtils/values.js";
 
 export interface SpaceRetrievalSettingsOut {
   space_id: string;
@@ -344,13 +345,13 @@ function outFromRead(
 }
 
 function normalizeRuntimeRankingConfig(value: unknown): RetrievalRuntimeRankingConfig {
-  const root = record(value);
-  const gate = record(root.eval_gate);
-  const mechanics = record(root.mechanics);
+  const root = objectValue(value);
+  const gate = objectValue(root.eval_gate);
+  const mechanics = objectValue(root.mechanics);
   const normalized: RetrievalRuntimeRankingConfig = {
     version: 1,
     eval_gate: {
-      min_primary_metric_delta: finiteNumber(gate.min_primary_metric_delta) ?? 0,
+      min_primary_metric_delta: numberValue(gate.min_primary_metric_delta) ?? 0,
       required_evidence_artifacts: Math.max(0, Math.min(12, intValue(gate.required_evidence_artifacts, 1))),
     },
     mechanics: {
@@ -448,18 +449,18 @@ async function evaluateCalibrationGate(
   if (!row) {
     throw new SpaceRetrievalSettingsError("calibration artifact not found or not visible");
   }
-  const metadata = record(row.metadata_json);
+  const metadata = objectValue(row.metadata_json);
   const decision = arrayValue(metadata.decisions)
-    .map(record)
+    .map(objectValue)
     .find((item) =>
-      stringValue(item.mechanic) === input.mechanic &&
-      stringValue(item.decision) === "adopt"
+      optionalString(item.mechanic) === input.mechanic &&
+      optionalString(item.decision) === "adopt"
     );
   if (!decision) {
     throw new SpaceRetrievalSettingsError(`${input.mechanic} requires an adopted calibration decision`);
   }
   const evidenceCount = arrayValue(decision.evidence_artifact_ids).filter((id) => typeof id === "string" && id.trim()).length;
-  const evalDelta = record(decision.eval_delta);
+  const evalDelta = objectValue(decision.eval_delta);
   const { metric, value } = bestEvalDelta(evalDelta);
   const passed = evidenceCount >= input.requiredEvidence && value !== null && value >= input.minDelta;
   return {
@@ -475,7 +476,7 @@ function bestEvalDelta(values: Record<string, unknown>): { metric: string | null
   let bestMetric: string | null = null;
   let bestValue: number | null = null;
   for (const [key, raw] of Object.entries(values)) {
-    const value = finiteNumber(raw);
+    const value = numberValue(raw);
     if (value === null) continue;
     if (bestValue === null || value > bestValue) {
       bestMetric = key;
@@ -501,50 +502,27 @@ function defaultRuntimeMechanic(): RuntimeMechanicConfig {
 }
 
 function normalizeMechanic(value: unknown): RuntimeMechanicConfig {
-  const item = record(value);
-  const state = stringValue(item.state);
-  const gate = record(item.eval_gate);
+  const item = objectValue(value);
+  const state = optionalString(item.state);
+  const gate = objectValue(item.eval_gate);
   return {
     state: state === "adopted" || state === "shipped" ? state : "disabled",
-    calibration_artifact_id: stringValue(item.calibration_artifact_id),
+    calibration_artifact_id: optionalString(item.calibration_artifact_id),
     shipped_at: isoOrNull(item.shipped_at),
     eval_gate: {
-      status: ["passed", "failed", "not_run"].includes(stringValue(gate.status) ?? "")
-        ? stringValue(gate.status) as "passed" | "failed" | "not_run"
+      status: ["passed", "failed", "not_run"].includes(optionalString(gate.status) ?? "")
+        ? optionalString(gate.status) as "passed" | "failed" | "not_run"
         : "not_run",
-      metric: stringValue(gate.metric),
-      value: finiteNumber(gate.value),
-      threshold: finiteNumber(gate.threshold) ?? 0,
+      metric: optionalString(gate.metric),
+      value: numberValue(gate.value),
+      threshold: numberValue(gate.threshold) ?? 0,
       checked_at: isoOrNull(gate.checked_at),
     },
   };
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function finiteNumber(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
 function intValue(value: unknown, fallback: number): number {
-  const numeric = finiteNumber(value);
+  const numeric = numberValue(value);
   return numeric === null ? fallback : Math.trunc(numeric);
 }
 

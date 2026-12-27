@@ -1,3 +1,4 @@
+import { ProposalApplyHttpError } from "./applyErrors.js";
 import { proposalReportDependencies as proposalReportDependenciesSync } from "../retrieval/proposalReportDependencies.js";
 import {CodePatchDecisionRefusal} from '../projectFolders/codePatchDecisionErrors.js';
 import {codePatchDecisionAudit,codePatchEffectReceipt} from '../projectFolders/codePatchEffectContext.js';
@@ -5,9 +6,8 @@ import {assertCurrentActor,sessionActor} from '../systemActions/operations/actor
 import {assertProposalTransaction,withCheckpointDecisionOwner,lockProposalTransitions} from '../systemActions/operations/proposalTransitions.js';
 import { proposalRevisionSql } from "./proposalRevision.js";
 import {OperationError} from '../systemActions/operations/errors.js';
-import {pluginProposalContributor} from '../plugins/proposalContributions.js';
-import {operationProposalService,durablyLinked} from "../systemActions/operations/approvals.js";
-import {pluginOperations} from "../plugins/operationRegistry.js";
+import { isProposalDurablyLinked } from "./operationLink.js";
+import { proposalApplyRuntime } from "./applyRuntime.js";
 import { isPolicyAuditRecoveryActive, withPolicyAuditRecovery } from "../policy/auditWriter.js";
 import type {ProposalDecisionHooks} from "./decisionHooks.js";
 import { isProjectOwnerLevel } from "../projects/access.js";
@@ -16,18 +16,17 @@ import * as protocol from "@rainver/protocol";
 import type { PoolClient } from "../../db/pool.js";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { roomRunReadAccessSql } from "../access/contentAccessSql.js";
 import {
   enforceProposalApply,
   type EnforceResult,
 } from "../policy/service.js";
 import { ProposalRiskLevelError } from "../policy/gateway.js";
-import {
-  createDefaultProposalApplierRegistry,
-  type ProposalApplierContributor,
-  type ProposalApplierRegistry,
-  type ProposalApplyResult,
+import type {
+  ProposalApplierContributor,
+  ProposalApplierRegistry,
+  ProposalApplyResult,
 } from "./applierRegistry.js";
 import {
   PgProposalRepository,
@@ -36,7 +35,7 @@ import { proposalActivityAudience } from "./decisionActivity.js";
 import { PgSnapshotStore } from "../projectFolders/snapshotStore.js";
 import { prepareCodePatchPlan } from "../projectFolders/codePatch.js";
 import { HttpError,type Queryable } from "../routeUtils/common.js";
-import { MemoryAudienceError, MemoryOperatorEditRequiredError } from "../memory/memoryApplyRepository.js";
+import { MemoryAudienceError, MemoryOperatorEditRequiredError } from "../memory/memoryApplyErrors.js";
 import type {
   ProposalAcceptOut,
   ProposalAcceptResultType,
@@ -47,6 +46,8 @@ import { ActionApprovalGrantService } from "../policy/actionApprovalGrantService
 import { EvolutionSignalEmitter } from "../evolution/signalEmitters.js";
 import { memoryProposalDecider, type MemoryProposalDecider } from "../memory/memoryProposalDecider.js";
 import { OWNER_ONLY_PROPOSAL_TYPES } from "../ontology/entities.js";
+import { nonEmptyString, objectValue, isoOrNull, dateOrNull } from "../routeUtils/values.js";
+import { normalizeRequiredApproverRole, roleSatisfiesRequiredApprover } from "../policy/approverRole.js";
 
 /**
  * The accept response is a union discriminated on `result_type`, and the
@@ -65,16 +66,6 @@ async function acceptOut(
     result_type: result.result_type,
     result: result.result,
   }) as ProposalAcceptOut;
-}
-
-export class ProposalApplyHttpError extends Error {
-  constructor(
-    readonly statusCode: number,
-    readonly detail: unknown,
-  ) {
-    super(typeof detail === "string" ? detail : "proposal apply failed");
-    this.name = "ProposalApplyHttpError";
-  }
 }
 
 async function roomRunReadableForUser(
@@ -118,7 +109,7 @@ async function authorizeProposalDecision(
   expectedStatus = DECISION_STATUS[kind],
 ): Promise<ApplyProposalRow | null> {
   if (!proposal || proposal.space_id !== identity.spaceId || proposal.status !== expectedStatus) return null;
-  if ((await contentDecisionFromDb(client, identity, "proposal", proposal.id)) === "deny") return null;
+  if ((await contentRowDecision(client, identity, "proposal", proposal.id)) === "deny") return null;
   if (!(await roomRunReadableForUser(client, proposal, identity.userId))) return null;
   return proposal;
 }
@@ -215,7 +206,7 @@ interface ApprovalRow {
 export class PgProposalApplyService {
   constructor(
     private readonly config: ServerConfig,
-    private readonly registry: ProposalApplierRegistry = createDefaultProposalApplierRegistry(),
+    private readonly registry: ProposalApplierRegistry,
     private readonly decisionHooks?: ProposalDecisionHooks,
   ) {}
 
@@ -223,10 +214,7 @@ export class PgProposalApplyService {
     config: ServerConfig,
     contributor?: ProposalApplierContributor,
   ): PgProposalApplyService {
-    const registry=createDefaultProposalApplierRegistry(contributor??pluginProposalContributor(config));
-    // The decision hooks stay installed with an empty Operation registry: an independent applier
-    // (any contributor outside an operation registration) must not bypass the durable-origin replay gate of a pruned request.
-    return operationProposalService(config,registry,new Map(pluginOperations(config).map(o=>[o.definition.id,o])));
+    return proposalApplyRuntime(config, contributor);
   }
 
   supportedProposalTypes(): ReadonlySet<string> {
@@ -277,8 +265,7 @@ export class PgProposalApplyService {
   async prepareBundlePatchInTransaction(db:Queryable,proposalId:string,identity:{spaceId:string;userId:string}){
     const proposal=await authorizeProposalDecision(db,await this.getProposalForUpdate(db,proposalId),identity,'accept');
     if(!proposal)throw new ProposalApplyHttpError(404,'Proposal not found');
-    const config={...this.config,auditTransaction:db};
-    return prepareCodePatchPlan({config,db,proposal,userId:identity.userId},'bundle_prepare');
+    return prepareCodePatchPlan({config:this.config,auditTransaction:db,db,proposal,userId:identity.userId},'bundle_prepare');
   }
 
   async prepareBundleDecisionInTransaction(client:Queryable,proposalId:string,identity:{spaceId:string;userId:string},decision:'approve'|'reject'){
@@ -320,8 +307,7 @@ export class PgProposalApplyService {
       await this.assertRequiredContextOwnerApprovals(db,proposal);
     }
     await this.enforceApplyPolicy(db,proposal,identity.userId,true,'code_patch_'+phase+'_prepare');
-    const atomicConfig={...this.config,auditTransaction:db};
-    const plan=await prepareCodePatchPlan({config:atomicConfig,db,proposal,userId:identity.userId},phase+'_prepare');
+    const plan=await prepareCodePatchPlan({config:this.config,auditTransaction:db,db,proposal,userId:identity.userId},phase+'_prepare');
     if(phase==='apply')return {...plan,snapshotId:null};
     const snapshot=await new PgSnapshotStore(db).getByProposal(id,identity.spaceId);
     if(!snapshot)throw new CodePatchDecisionRefusal(404,'No available snapshot found for this proposal');
@@ -429,10 +415,10 @@ export class PgProposalApplyService {
       if(decided===false)return null;
       let result:ProposalApplyResult;
       const apply = (db:Queryable = client, requester?:protocol.OperationActor) => {
-        const config={...this.config,auditTransaction:db};
         return this.registry.apply({
         proposalTransitions:transitions,
-        config,
+        config:this.config,
+        auditTransaction:db,
         db,
         proposal: {
           id: proposal.id,
@@ -559,7 +545,7 @@ export class PgProposalApplyService {
       if(!scope){await client.query('ROLLBACK');return null;}
       const transitions=await lockProposalTransitions(client,scope.space_id,[proposalId],true);
       // A pruned request leaves only its durable marker; a grant never decides an operation approval.
-      if(transitions.hasAnyLinked||await durablyLinked(client,proposalId,scope.space_id))throw new OperationError('operation_approval_mapping_unavailable',503);
+      if(transitions.hasAnyLinked||await isProposalDurablyLinked(client,proposalId,scope.space_id))throw new OperationError('operation_approval_mapping_unavailable',503);
       const proposal = await this.getProposalForUpdate(client, proposalId);
       // A standing action grant never decides an owner-only card (`assertOwnerCardDecision`).
       if (!proposal || proposal.status !== "pending" || proposal.expired || proposal.preview || !proposal.created_by_agent_id || isOwnerOnlyProposal(proposal)) {
@@ -889,7 +875,7 @@ export class PgProposalApplyService {
     if(!proposal || proposal.space_id!==identity.spaceId)return false;
     if((await client.query('SELECT id FROM operation_idempotency WHERE proposal_id=$1 AND space_id=$2',[id,identity.spaceId])).rowCount)
       await assertCurrentActor(client,sessionActor(identity));
-    return (await contentDecisionFromDb(client,identity,"proposal",id))!=="deny"
+    return (await contentRowDecision(client,identity,"proposal",id))!=="deny"
       && await roomRunReadableForUser(client,proposal,identity.userId);
   }
 
@@ -1013,13 +999,13 @@ export class PgProposalApplyService {
     proposal: ApplyProposalRow,
   ): Promise<string | null> {
     const payload = proposal.payload_json ?? {};
-    const grantId = stringValue(payload.grant_id);
+    const grantId = nonEmptyString(payload.grant_id);
     if (grantId) return grantId;
     const grantIds = payload.personal_memory_grant_ids;
     if (Array.isArray(grantIds) && grantIds.length === 1 && typeof grantIds[0] === "string") {
       return grantIds[0];
     }
-    const sourceRunId = stringValue(payload.source_run_id) ?? proposal.created_by_run_id;
+    const sourceRunId = nonEmptyString(payload.source_run_id) ?? proposal.created_by_run_id;
     if (!sourceRunId) return null;
     const run = await client.query<{ grant_id: string | null }>(
       `SELECT context_taint_json->'personal_memory_grant_ids'->>0 AS grant_id
@@ -1088,7 +1074,7 @@ export class PgProposalApplyService {
     if (grant.status === "revoked" || grant.status === "expired" || grant.status === "failed") {
       throw new ProposalApplyHttpError(403, `grant status ${JSON.stringify(grant.status)} cannot approve egress`);
     }
-    const payloadGrantId = stringValue(payload.grant_id);
+    const payloadGrantId = nonEmptyString(payload.grant_id);
     if (payloadGrantId && payloadGrantId !== grantId) {
       throw new ProposalApplyHttpError(403, "proposal grant_id does not match approval grant_id");
     }
@@ -1099,20 +1085,20 @@ export class PgProposalApplyService {
         "proposal personal_memory_grant_ids does not include approval grant_id",
       );
     }
-    if (stringValue(payload.target_space_id) && payload.target_space_id !== grant.target_space_id) {
+    if (nonEmptyString(payload.target_space_id) && payload.target_space_id !== grant.target_space_id) {
       throw new ProposalApplyHttpError(403, "proposal target_space_id does not match grant target_space_id");
     }
     if (proposal.space_id !== grant.target_space_id) {
       throw new ProposalApplyHttpError(403, "proposal space_id does not match grant target_space_id");
     }
-    const sourceRunId = stringValue(payload.source_run_id) ?? proposal.created_by_run_id;
+    const sourceRunId = nonEmptyString(payload.source_run_id) ?? proposal.created_by_run_id;
     if (!sourceRunId) {
       throw new ProposalApplyHttpError(403, "grant-derived proposal is missing source_run_id");
     }
     if (sourceRunId !== grant.target_run_id) {
       throw new ProposalApplyHttpError(403, "proposal source_run_id does not match grant target_run_id");
     }
-    const deadline = dateFrom(grant.egress_review_expires_at);
+    const deadline = dateOrNull(grant.egress_review_expires_at);
     if (deadline && deadline.getTime() <= Date.now()) {
       throw new ProposalApplyHttpError(403, "egress review deadline has passed");
     }
@@ -1121,7 +1107,7 @@ export class PgProposalApplyService {
 
 async function releaseRejectedSourceChannelDraft(client: Queryable, proposal: ApplyProposalRow): Promise<void> {
   if (proposal.proposal_type !== "source_channel_activation") return;
-  const channelId = stringValue(proposal.payload_json?.source_channel_id);
+  const channelId = nonEmptyString(proposal.payload_json?.source_channel_id);
   if (!channelId) return;
   const now = new Date().toISOString();
   await client.query(`UPDATE source_channels SET status='archived', updated_at=$3 WHERE id=$1 AND space_id=$2 AND status='paused'`, [channelId, proposal.space_id, now]);
@@ -1134,7 +1120,7 @@ async function releaseRejectedSourceChannelDraft(client: Queryable, proposal: Ap
 
 async function releaseRejectedSourceBackfillPlan(client: Queryable,proposal:ApplyProposalRow):Promise<void>{
   if(proposal.proposal_type!=="source_backfill_start")return;
-  const planId=stringValue(proposal.payload_json?.source_backfill_plan_id);
+  const planId=nonEmptyString(proposal.payload_json?.source_backfill_plan_id);
   if(!planId)return;
   await client.query(`UPDATE source_backfill_plans SET status='draft',proposal_id=NULL,updated_at=$3 WHERE id=$1 AND space_id=$2 AND proposal_id=$4 AND status='proposed'`,[planId,proposal.space_id,new Date().toISOString(),proposal.id]);
 }
@@ -1196,7 +1182,7 @@ export function assertIncompleteCodePatchConfirmation(
   confirmed: boolean,
 ): void {
   if (proposalType !== "code_patch") return;
-  const payload = recordValue(payloadJson);
+  const payload = objectValue(payloadJson);
   if (payload.incomplete_patch !== true || confirmed) return;
   throw new ProposalApplyHttpError(422, {
     code: "incomplete_patch_requires_confirmation",
@@ -1225,12 +1211,6 @@ async function assertExpectedProposalRevision(
 async function proposalRevision(client: Queryable, spaceId: string, proposalId: string): Promise<string | null> {
   return (await client.query<{ revision: string }>(`SELECT ${proposalRevisionSql("p")} AS revision FROM proposals p WHERE p.id=$1 AND p.space_id=$2`,
     [proposalId, spaceId])).rows[0]?.revision ?? null;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 /**
@@ -1352,26 +1332,6 @@ async function effectiveApproverRole(
     : spaceRole;
 }
 
-function normalizeRequiredApproverRole(role: string | null | undefined): "owner" | "admin" | "reviewer" | null {
-  if (!role) return null;
-  if (role === "owner" || role === "admin" || role === "reviewer") return role;
-  return "owner";
-}
-
-function roleSatisfiesRequiredApprover(
-  actorRole: string,
-  requiredRole: "owner" | "admin" | "reviewer",
-): boolean {
-  return roleRank(actorRole) >= roleRank(requiredRole);
-}
-
-function roleRank(role: string): number {
-  if (role === "owner") return 3;
-  if (role === "admin") return 2;
-  if (role === "reviewer") return 1;
-  return 0;
-}
-
 async function getMembershipRole(
   client: Queryable,
   userId: string,
@@ -1432,8 +1392,8 @@ function approvalToOut(row: ApprovalRow): ProposalApprovalOut {
     target_space_id: row.target_space_id,
     status: row.status,
     metadata_json: row.metadata_json,
-    created_at: dateValue(row.created_at) ?? new Date(0).toISOString(),
-    revoked_at: dateValue(row.revoked_at),
+    created_at: isoOrNull(row.created_at) ?? new Date(0).toISOString(),
+    revoked_at: isoOrNull(row.revoked_at),
   };
 }
 
@@ -1442,24 +1402,6 @@ function requiredTaintOwnerApprovers(payload: Record<string, unknown> | null): s
   const value = payload?.required_egress_approver_user_ids;
   if (!Array.isArray(value)) return [];
   return [...new Set(value.filter((item): item is string => typeof item === "string" && item.length > 0))].sort();
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function dateValue(value: unknown): string | null {
-  const date = dateFrom(value);
-  return date ? date.toISOString() : null;
-}
-
-function dateFrom(value: unknown): Date | null {
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
-  if (typeof value === "string" && value.trim()) {
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? null : date;
-  }
-  return null;
 }
 
 /** Stable key of a Proposal's frozen report dependencies. */

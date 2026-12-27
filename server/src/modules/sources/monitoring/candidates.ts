@@ -77,7 +77,7 @@ export async function monitoringFeedback(db: Queryable, identity: SpaceUserIdent
     return { feedback };
   }
   await withQueryableTransaction(db, async tx => {
-    await tx.query(`INSERT INTO source_item_user_states(id,space_id,source_item_id,user_id,library_status,read_status,progress_json,created_at,updated_at) VALUES(gen_random_uuid()::text,$1,$2,$3,'new','unread','{}',now(),now()) ON CONFLICT(space_id,source_item_id,user_id) DO NOTHING`, [identity.spaceId, itemId, identity.userId]);
+    await tx.query(`INSERT INTO source_item_user_states(id,space_id,source_item_id,user_id,read_status,progress_json,created_at,updated_at) VALUES(gen_random_uuid()::text,$1,$2,$3,'unread','{}',now(),now()) ON CONFLICT(space_id,source_item_id,user_id) DO NOTHING`, [identity.spaceId, itemId, identity.userId]);
     await tx.query(`SELECT id FROM source_item_user_states WHERE space_id=$1 AND source_item_id=$2 AND user_id=$3 FOR UPDATE`, [identity.spaceId, itemId, identity.userId]);
     await tx.query(`UPDATE source_item_user_states SET progress_json=jsonb_set(COALESCE(progress_json,'{}'),'{project_monitoring_feedback}',COALESCE(progress_json->'project_monitoring_feedback','{}')||jsonb_build_object($4::text,$5::text)),updated_at=now() WHERE space_id=$1 AND source_item_id=$2 AND user_id=$3`, [identity.spaceId, itemId, identity.userId, projectId, feedback]);
   });

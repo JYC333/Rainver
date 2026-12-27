@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useSpaceNavigate } from '../../core/spaceNav'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { stripSpacePrefix } from '../../core/navigation'
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
@@ -64,6 +65,54 @@ export const KNOWLEDGE_SECTIONS: SectionDef[] = [
   },
 ]
 
+/** Names the section and leads to the others. A page with a layout of its own shows it `compact` and without the header. */
+export function KnowledgeSectionMenu({ section, compact = false }: { section: KnowledgeSection; compact?: boolean }) {
+  const navigate = useSpaceNavigate()
+  const location = useLocation()
+  const { t } = useAppTranslation()
+  const def = KNOWLEDGE_SECTIONS.find(s => s.id === section) ?? KNOWLEDGE_SECTIONS[0]
+  useEffect(() => { rememberKnowledgeSection(section) }, [section])
+  return <DropdownMenu>
+    <DropdownMenuTrigger asChild>
+      <button
+        type="button"
+        aria-label={t('knowledge_ui.overview.switch')}
+        className="group inline-flex items-center whitespace-nowrap gap-1.5 -ml-1 px-1 rounded-md hover:bg-accent/60 transition-colors"
+      >
+        {!compact && <>
+          <span className="text-sm text-muted-foreground">{t('knowledge_ui.desk.knowledge')}</span>
+          <span className="text-sm text-muted-foreground">/</span>
+        </>}
+        <span className={cn('font-semibold tracking-tight text-foreground', compact ? 'text-lg' : 'text-xl')}>{section === 'notes' ? t('knowledge_ui.desk.notes') : def.crumb}</span>
+        <ChevronDown className="size-4 text-muted-foreground group-data-[state=open]:rotate-180 transition-transform" />
+      </button>
+    </DropdownMenuTrigger>
+    <DropdownMenuContent align="start" className="min-w-[13rem]">
+      <DropdownMenuLabel>{t('knowledge_ui.desk.knowledge')}</DropdownMenuLabel>
+      {KNOWLEDGE_SECTIONS.map(s => {
+        const active = s.id === section
+        const ItemIcon = s.icon
+        return (
+          <DropdownMenuItem
+            key={s.id}
+            aria-current={active ? 'page' : undefined}
+            onSelect={() => {
+              // Avoid a redundant history push when already on this section
+              // (location is space-prefixed; compare logical paths).
+              if (s.to !== stripSpacePrefix(location.pathname)) navigate(s.to)
+            }}
+            className={cn(active && 'bg-accent/60')}
+          >
+            <ItemIcon className="size-4 text-muted-foreground" />
+            <span className="flex-1">{t(`knowledge_ui.overview.${s.id}`)}</span>
+            {active && <Check className="size-3.5 text-accent-foreground" />}
+          </DropdownMenuItem>
+        )
+      })}
+    </DropdownMenuContent>
+  </DropdownMenu>
+}
+
 /**
  * Shared header for every Knowledge sub-area. Renders a lightweight
  * `Knowledge / <section> ▼` breadcrumb switcher (the only cross-section navigation —
@@ -77,18 +126,14 @@ export default function KnowledgeSectionHeader({
   section,
   description,
   actions,
-  offline = false,
 }: {
   section: KnowledgeSection
   /** Override the catalog description for this render. */
   description?: string
   actions?: React.ReactNode
-  offline?: boolean
 }) {
   const { activeSpaceId, activeSpaceName } = useSpace()
-  const navigate = useSpaceNavigate()
-  const location = useLocation()
-
+  const spaceLabel = useSpaceLabel()
   useEffect(() => { rememberKnowledgeSection(section) }, [section])
 
   const { t } = useAppTranslation()
@@ -98,10 +143,10 @@ export default function KnowledgeSectionHeader({
   return (
     <div className={cn(
       'flex items-start gap-3 border-b border-border/60 pb-3',
-      section === 'notes' && 'flex-wrap sm:flex-nowrap',
+      section === 'notes' && 'items-center gap-1.5 sm:gap-3',
     )}>
       <div
-        className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
+        className={cn("w-11 h-11 rounded-xl flex items-center justify-center shrink-0", section === "notes" && "hidden sm:flex")}
         style={{
           background: 'color-mix(in oklch, var(--primary) 12%, transparent)',
           border: '1px solid color-mix(in oklch, var(--primary) 35%, transparent)',
@@ -110,46 +155,10 @@ export default function KnowledgeSectionHeader({
         <Icon className="size-5 text-accent-foreground" />
       </div>
       <div className="min-w-0 flex-1">
-        {offline ? <h1 className="text-xl font-semibold tracking-tight text-foreground">{t('knowledge_ui.desk.notes')}</h1> : <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              aria-label={t('knowledge_ui.overview.switch')}
-              className="group inline-flex items-center gap-1.5 -ml-1 px-1 rounded-md hover:bg-accent/60 transition-colors"
-            >
-              <span className="text-sm text-muted-foreground">{t('knowledge_ui.desk.knowledge')}</span>
-              <span className="text-sm text-muted-foreground">/</span>
-              <span className="text-xl font-semibold tracking-tight text-foreground">{section === 'notes' ? t('knowledge_ui.desk.notes') : def.crumb}</span>
-              <ChevronDown className="size-4 text-muted-foreground group-data-[state=open]:rotate-180 transition-transform" />
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="min-w-[13rem]">
-            <DropdownMenuLabel>{t('knowledge_ui.desk.knowledge')}</DropdownMenuLabel>
-            {KNOWLEDGE_SECTIONS.map(s => {
-              const active = s.id === section
-              const ItemIcon = s.icon
-              return (
-                <DropdownMenuItem
-                  key={s.id}
-                  aria-current={active ? 'page' : undefined}
-                  onSelect={() => {
-                    // Avoid a redundant history push when already on this section
-                    // (location is space-prefixed; compare logical paths).
-                    if (s.to !== stripSpacePrefix(location.pathname)) navigate(s.to)
-                  }}
-                  className={cn(active && 'bg-accent/60')}
-                >
-                  <ItemIcon className="size-4 text-muted-foreground" />
-                  <span className="flex-1">{t(`knowledge_ui.overview.${s.id}`)}</span>
-                  {active && <Check className="size-3.5 text-accent-foreground" />}
-                </DropdownMenuItem>
-              )
-            })}
-          </DropdownMenuContent>
-        </DropdownMenu>}
+        <KnowledgeSectionMenu section={section} />
         {(description ?? def.description) && <p className="text-sm text-muted-foreground">{description ?? def.description}</p>}
         {section !== 'notes' && <p className="text-xs text-muted-foreground">
-          Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}
+          {t('space.viewing', { name: activeSpaceId ? spaceLabel(activeSpaceId) ?? activeSpaceName ?? t('space.unknown') : t('space.all') })}
         </p>}
       </div>
       {actions && <div className={cn('shrink-0', section === 'notes' && 'basis-full sm:basis-auto')}>{actions}</div>}

@@ -22,9 +22,6 @@ import {
   XCircleIcon,
 } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
-import { isValidElement } from "react";
-
-import { CodeBlock } from "./code-block";
 
 export type ToolProps = ComponentProps<typeof Collapsible>;
 
@@ -50,15 +47,6 @@ export type ToolState =
   | "output-denied"
   | "output-error";
 
-export type ToolPart = {
-  type: string;
-  state: ToolState;
-  toolName?: string;
-  input?: unknown;
-  output?: unknown;
-  errorText?: string;
-};
-
 export type ToolHeaderProps = {
   title?: string;
   className?: string;
@@ -70,7 +58,7 @@ export type ToolHeaderProps = {
   statusIndicator?: ReactNode;
 };
 
-const statusLabels: Record<ToolPart["state"], string> = {
+const statusLabels: Record<ToolState, string> = {
   "approval-requested": "Awaiting Approval",
   "approval-responded": "Responded",
   "input-available": "Running",
@@ -80,7 +68,7 @@ const statusLabels: Record<ToolPart["state"], string> = {
   "output-error": "Error",
 };
 
-const statusIcons: Record<ToolPart["state"], ReactNode> = {
+const statusIcons: Record<ToolState, ReactNode> = {
   "approval-requested": <CircleIcon className="size-3 text-warning" />,
   "approval-responded": <CheckIcon className="size-3 text-primary" />,
   "input-available": <LoaderCircleIcon className="size-3 animate-spin" />,
@@ -90,7 +78,7 @@ const statusIcons: Record<ToolPart["state"], ReactNode> = {
   "output-error": <XCircleIcon className="size-3 text-destructive" />,
 };
 
-const getStatusIndicator = (status: ToolPart["state"]) => (
+const getStatusIndicator = (status: ToolState) => (
   <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
     {statusIcons[status]}
     {statusLabels[status]}
@@ -169,78 +157,19 @@ export const ToolContent = ({ className, ...props }: ToolContentProps) => (
   />
 );
 
-export type ToolInputProps = ComponentProps<"div"> & {
-  input: ToolPart["input"];
-};
-
-export const ToolInput = ({ className, input, ...props }: ToolInputProps) => (
-  <div className={cn("space-y-2 overflow-hidden", className)} {...props}>
+/**
+ * What a tool was given or gave back, as it was written: the runtime reports
+ * text (`turnParts.ts`), often cut or summarised, so there is no language to
+ * colour it by. The frame, and wrapping that keeps every space and line break,
+ * are the application's own `pre`.
+ */
+export const ToolText = ({ label, text }: { label: string; text: string }) => (
+  <div className="space-y-2">
     <h4 className="font-medium text-muted-foreground text-xs uppercase tracking-wide">
-      Parameters
+      {label}
     </h4>
-    <div className="rounded-md bg-muted/50">
-      {/*
-        A string input is what the runtime already summarised — "path=…,
-        limit=100" — so it is shown as written. Serialising it as JSON would
-        wrap it in quotes and escape it, which is the AI SDK's assumption that
-        a tool's input is an object meeting this repository's summary strings.
-      */}
-      <CodeBlock
-        code={typeof input === "string" ? input : JSON.stringify(input, null, 2)}
-        language={typeof input === "string" ? "plaintext" : "json"}
-      />
-    </div>
+    <pre>
+      <code className="font-mono text-sm">{text}</code>
+    </pre>
   </div>
 );
-
-export type ToolOutputProps = ComponentProps<"div"> & {
-  label?: string;
-  output: ToolPart["output"];
-  errorText: ToolPart["errorText"];
-};
-
-export const ToolOutput = ({
-  className,
-  output,
-  errorText,
-  label,
-  ...props
-}: ToolOutputProps) => {
-  if (!(output || errorText)) {
-    return null;
-  }
-
-  let Output: ReactNode = null;
-
-  if (output === null || output === undefined) {
-    Output = null;
-  } else if (typeof output === "object" && !isValidElement(output)) {
-    Output = (
-      <CodeBlock code={JSON.stringify(output, null, 2)} language="json" />
-    );
-  } else if (typeof output === "string") {
-    // Also a summary, not JSON. See `ToolInput`.
-    Output = <CodeBlock code={output} language="plaintext" />;
-  } else {
-    Output = <div>{output as ReactNode}</div>;
-  }
-
-  return (
-    <div className={cn("space-y-2", className)} {...props}>
-      <h4 className="font-medium text-muted-foreground text-xs uppercase tracking-wide">
-        {label ?? (errorText ? "Error" : "Result")}
-      </h4>
-      <div
-        className={cn(
-          "overflow-x-auto rounded-md text-xs [&_table]:w-full",
-          errorText
-            ? "bg-destructive/10 text-destructive"
-            : "bg-muted/50 text-foreground"
-        )}
-      >
-        {errorText && <div>{errorText}</div>}
-        {Output}
-      </div>
-    </div>
-  );
-};

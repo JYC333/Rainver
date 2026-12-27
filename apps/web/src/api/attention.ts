@@ -20,10 +20,12 @@ import type {
   AgentAttentionQueryInput,
   AgentAttentionReadRequest,
   AgentAttentionReadState,
+  AgentAttentionStreamFrame,
   AgentAttentionViewRequest,
   AgentAttentionViewResult,
   AgentWorkIdentity,
   AgentWorkItem,
+  ConversationStatusPage,
   OperationOutput,
 } from '@rainver/protocol'
 import {
@@ -31,30 +33,61 @@ import {
   AgentAttentionReadRequestSchema,
   AgentAttentionStreamFrameSchema,
   AgentAttentionViewRequestSchema,
+  ATTENTION_ACTIVITY_HEADER,
+  ATTENTION_CHANGES_HEADER,
+  ATTENTION_CONVERSATIONS_HEADER,
+  ATTENTION_OUTLINE_HEADER,
   ATTENTION_READING_RECEIPTS_HEADER,
+  ATTENTION_UNREAD_PROMPT_HEADER,
 } from '@rainver/protocol'
+
+/** The window after a frame that carries only what changed in it: works, and the statuses if any did. An unchanged work stays the same object. */
+function wholeWindow(changes: AgentAttentionPage, order: string[] | null, held: AgentAttentionPage | null): AgentAttentionPage {
+  const works = new Map([...held?.items ?? [], ...changes.items].map(item => [item.work_key, item]))
+  const items = (order ?? held?.items.map(item => item.work_key) ?? []).flatMap(key => works.get(key) ?? [])
+  // Not the window the server believes this connection has: only another connection can tell.
+  if (!held || order && items.length !== order.length) throw new ApiRequestError('Attention changes do not fit the window', 502)
+  const conversations = changes.conversations ?? held.conversations
+  return { ...changes, items, ...(conversations && { conversations }) }
+}
 
 /** User-level aggregate: active Space never supplies authority or filters. */
 export const agentAttentionApi = {
-  snapshot: (options: RequestOptions = {}) => get<import('@rainver/protocol').AgentAttentionStreamFrame>('/me/agent-attention/snapshot?reading_receipts=1', { ...options, includeSpaceContext: false }),
-  stream: async (onFrame: (frame: import('@rainver/protocol').AgentAttentionStreamFrame) => void, options: RequestOptions = {}) => {
-    const headers: Record<string, string> = { Accept: 'text/event-stream', [ATTENTION_READING_RECEIPTS_HEADER]: '1', ...accountHeaders() }
+  /** `knownVersion`: the version this tab shows; `page` is null when it still stands. */
+  snapshot: ({ knownVersion, ...options }: RequestOptions & { knownVersion?: string } = {}) => {
+    const params = new URLSearchParams({ reading_receipts: '1', activity: '1', unread_prompt: '1', conversations: '1', ...(knownVersion && { known_version: knownVersion }) })
+    return get<AgentAttentionStreamFrame>(`/me/agent-attention/snapshot?${params}`, { ...options, includeSpaceContext: false })
+  },
+  /** Every frame reaches `onFrame` with its whole window, whatever part of it was sent. */
+  stream: async (onFrame: (frame: AgentAttentionStreamFrame) => void, options: RequestOptions = {}) => {
+    const headers: Record<string, string> = { Accept: 'text/event-stream', [ATTENTION_READING_RECEIPTS_HEADER]: '1', [ATTENTION_ACTIVITY_HEADER]: '1', [ATTENTION_UNREAD_PROMPT_HEADER]: '1',
+      [ATTENTION_CONVERSATIONS_HEADER]: '1', [ATTENTION_CHANGES_HEADER]: '1', ...accountHeaders() }
     const startedIn = sessionEpoch()
     const response = await accountFetch(`${BASE}/me/agent-attention/stream`, { headers, signal: options.signal })
     if (options.signal?.aborted) { await response.body?.cancel().catch(() => {}); return }
     if (!response.ok || !response.body) throw await streamRefusal(response, 'Attention stream failed', startedIn, options.signal)
+    let held: AgentAttentionPage | null = null
     for await (const event of readServerSentEvents(response)) {
       if (options.signal?.aborted) return
-      onFrame(AgentAttentionStreamFrameSchema.parse(JSON.parse(event.data)))
+      const { order, ...frame } = AgentAttentionStreamFrameSchema.parse(JSON.parse(event.data))
+      if (frame.page) held = frame.page = order === undefined ? frame.page : wholeWindow(frame.page, order, held)
+      onFrame(frame)
     }
     if (!options.signal?.aborted) throw new ApiRequestError('Attention stream disconnected', 502)
   },
-  list(query: AgentAttentionQueryInput = {}, options: RequestOptions = {}) {
+  /** `outline`: current works without their history and content, a whole window in one page where the server can. */
+  list(query: AgentAttentionQueryInput = {}, { outline = false, ...options }: RequestOptions & { outline?: boolean } = {}) {
     const params = new URLSearchParams()
     for (const [key, value] of Object.entries(AgentAttentionQuerySchema.parse(query))) {
       if (value !== undefined) params.set(key, String(value))
     }
-    return get<AgentAttentionPage>(`/me/agent-attention?${params}`, { ...options, includeSpaceContext: false })
+    return get<AgentAttentionPage>(`/me/agent-attention?${params}`, { ...options, includeSpaceContext: false,
+      headers: { [ATTENTION_CONVERSATIONS_HEADER]: '1', ...(outline ? { [ATTENTION_OUTLINE_HEADER]: '1' } : {}) } })
+  },
+  /** Statuses of the listed conversations (`<space id>:<session id>`, at most `CONVERSATION_STATUS_BATCH`), in one read. */
+  conversationStatuses(conversations: readonly string[], options: RequestOptions = {}) {
+    const params = new URLSearchParams(conversations.map(conversation => ['conversation', conversation]))
+    return get<ConversationStatusPage>(`/me/agent-attention/conversation-status?${params}`, { ...options, includeSpaceContext: false, headers: { [ATTENTION_CONVERSATIONS_HEADER]: '1' } })
   },
   item(identity: AgentWorkIdentity & { space_id: string; runs_cursor?: string }, options: RequestOptions = {}) {
     const params = new URLSearchParams(Object.entries(identity).filter((entry): entry is [string, string] => entry[1] !== undefined))

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { getDbPool } from "../../db/pool.js";
 import type { ServerConfig } from "../../config.js";
-import { objectValue, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
+import { bestEffortStep, objectValue, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { PgRouteDecisionRepository } from "../routing/repository.js";
 import { EvolutionSignalEmitter } from "../evolution/signalEmitters.js";
@@ -12,6 +12,8 @@ import type { RunEvaluationRecord, RunAttemptRecord } from "./runRepositoryTypes
 import { EXECUTION_CONTROLLER_LOST, isRetryableRunErrorCode, RESUME_SESSION_REFUSAL_CODES, SUBSCRIPTION_QUOTA_EXHAUSTED, TASK_DRY_RUN_UNSUPPORTED } from "./retryPolicy.js";
 import { prepareQuotaRecovery } from "../rooms/quotaRecovery.js";
 import { holdInterruptedRun } from "../rooms/quotaGate.js";
+import { dropInterruptedSession } from "./interruptedSession.js";
+import { interruptedSessionLost, runInterruption } from "./runInterruption.js";
 
 const DEFAULT_MAX_RUN_ATTEMPTS = 2;
 const MAX_CONTROLLER_RECOVERIES = 3;
@@ -60,7 +62,10 @@ export class PgRunSupervisor implements RunSupervisorPort {
     if (input.run.execution_kind === "provider_task") return null;
     if (errorCodeFromRun(input.run) === TASK_DRY_RUN_UNSUPPORTED) return null;
     // A refused resume repeats on every attempt of this Run (ADR 0036 §15): left terminal, never parked for review.
-    if ([input.evaluation.failure_reason_code, errorCodeFromRun(input.run)].some((code) => code && RESUME_SESSION_REFUSAL_CODES.has(code))) return null;
+    // The exception is a session the Run itself opened before it was interrupted: it is given up and the retry starts fresh.
+    const failureCodes = [input.evaluation.failure_reason_code, errorCodeFromRun(input.run)];
+    const resumeRefused = failureCodes.some((code) => code && RESUME_SESSION_REFUSAL_CODES.has(code));
+    if (resumeRefused && !interruptedSessionLost(input.run.model_override_json, failureCodes)) return null;
     if (!isSupervisableStatus(input.run.status)) return null;
     // A failed replacement may already have called tools in its new session.
     // Leave it terminal so thread settlement restores the source session
@@ -78,8 +83,8 @@ export class PgRunSupervisor implements RunSupervisorPort {
       // supervised this failure already and requeued the Run, in which case
       // the latest attempt is the next one and has not failed at all: a
       // decision written against it now would swallow its real supervision.
-      const current = await db.query<{ status: string; contract_snapshot_json: unknown }>(
-        `SELECT status, contract_snapshot_json FROM runs WHERE space_id = $1 AND id = $2 FOR UPDATE`,
+      const current = await db.query<{ status: string; contract_snapshot_json: unknown; model_override_json: unknown; host_task_thread_id: string | null }>(
+        `SELECT status, contract_snapshot_json, model_override_json, host_task_thread_id FROM runs WHERE space_id = $1 AND id = $2 FOR UPDATE`,
         [input.run.space_id, input.run.id],
       );
       const currentStatus = current.rows[0]?.status;
@@ -111,8 +116,14 @@ export class PgRunSupervisor implements RunSupervisorPort {
       const reasonCode = input.evaluation.failure_reason_code
         ?? errorCodeFromRun(input.run)
         ?? "run_failed";
+      if (reasonCode === SUBSCRIPTION_QUOTA_EXHAUSTED) await keepRefusalOnAttempt(db, input.run, attempt.id);
       const attemptNumber = attempt.attempt_number;
-      const { maxAttempts, controllerLosses } = await retryBudgetForRun(db, input.run);
+      const { maxAttempts, controllerLosses, explicitCap } = await retryBudgetForRun(db, input.run);
+      // Nothing was sent to a session that could not be continued, so its loss is not one of the Agent's failures: one
+      // fresh attempt beyond the default budget, at most once per interruption (giving the session up clears its record).
+      const interruption = interruptedSessionLost(current.rows[0]?.model_override_json, failureCodes)
+        ? runInterruption(current.rows[0]?.model_override_json) : null;
+      const sessionLost = interruption !== null;
       const controllerLost = reasonCode === EXECUTION_CONTROLLER_LOST && currentStatus === "orphaned";
       const controllerRecoveryExhausted = controllerLost && controllerLosses > MAX_CONTROLLER_RECOVERIES;
       const budgetExceeded = maxCost !== null && totalCost !== null && totalCost >= maxCost;
@@ -120,8 +131,9 @@ export class PgRunSupervisor implements RunSupervisorPort {
         ? await prepareQuotaRecovery(db, await repository.getRun(input.run.space_id, input.run.id) ?? input.run, attemptNumber + 1)
         : null;
       const retryable = isRetryableRunErrorCode(reasonCode);
-      const canRetry = (retryable || Boolean(recovery)) && !budgetExceeded
-        && !controllerRecoveryExhausted && attemptNumber < maxAttempts;
+      const canRetry = (retryable || Boolean(recovery) || sessionLost) && !budgetExceeded
+        && !controllerRecoveryExhausted && (attemptNumber < maxAttempts || (sessionLost && !explicitCap));
+      if (resumeRefused && !canRetry) return null;
       // Managed Source/Research executions still own their final failure and
       // user-facing retry action. Allow only the Supervisor's bounded,
       // automatic recovery for transient failures; once that is unavailable
@@ -135,7 +147,7 @@ export class PgRunSupervisor implements RunSupervisorPort {
       // terminal supervision and remain unaffected by this rule.
       if ((managedFailFast || interactiveChat) && !canRetry) return null;
       // A server replacement says nothing about the chosen runtime's health.
-      const hasFallbackRoute = canRetry && !recovery && !controllerLost
+      const hasFallbackRoute = canRetry && !recovery && !controllerLost && !sessionLost
         ? await new PgRouteDecisionRepository(db).hasFallbackRoute(input.run)
         : false;
       const userId = input.run.owner_user_id ?? input.run.instructed_by_user_id ?? null;
@@ -207,10 +219,12 @@ export class PgRunSupervisor implements RunSupervisorPort {
           run_id: input.run.id,
           space_id: input.run.space_id,
           updated_at: new Date().toISOString(),
-          reason_code: decision.reason_code,
+          // What the fresh session has to pick up is the interrupted work, not a failed reply.
+          reason_code: interruption?.reason ?? decision.reason_code,
           attempt_number: attemptNumber + 1,
         });
         if (!requeued) throw new Error("Supervisor could not requeue the failed run");
+        if (sessionLost) await dropInterruptedSession(db, { ...input.run, ...current.rows[0]! });
         const queue = new PgJobQueueRepository(db);
         await queue.supersedeAgentRunJobs(input.run.space_id, input.run.id);
         if (recovery) {
@@ -241,32 +255,20 @@ export class PgRunSupervisor implements RunSupervisorPort {
       }
       const transactionSignalEmitter = this.signalEmitter?.forDatabase(db);
       if (transactionSignalEmitter) {
-        let savepoint = false;
-        try {
-          await db.query("SAVEPOINT supervisor_signal");
-          savepoint = true;
-          await transactionSignalEmitter.emitSupervisorOutcomeForRun({
-            run: input.run,
-            sourceId: decisionId,
-            outcome: decision.decision,
-            summary: `Supervisor selected '${decision.decision}' for run '${input.run.id}'.`,
-            payload: {
-              decision_id: decisionId,
-              reason_code: decision.reason_code,
-              attempt_number: decision.attempt_number,
-              total_estimated_cost_usd: decision.total_estimated_cost_usd,
-              max_cost_usd: decision.max_cost_usd,
-            },
-            severity: decision.decision === "human_review" || decision.decision === "budget_exceeded" ? "error" : "info",
-          });
-          await db.query("RELEASE SAVEPOINT supervisor_signal");
-          savepoint = false;
-        } catch {
-          if (savepoint) {
-            await db.query("ROLLBACK TO SAVEPOINT supervisor_signal").catch(() => undefined);
-            await db.query("RELEASE SAVEPOINT supervisor_signal").catch(() => undefined);
-          }
-        }
+        await bestEffortStep(db, "supervisor_signal", () => transactionSignalEmitter.emitSupervisorOutcomeForRun({
+          run: input.run,
+          sourceId: decisionId,
+          outcome: decision.decision,
+          summary: `Supervisor selected '${decision.decision}' for run '${input.run.id}'.`,
+          payload: {
+            decision_id: decisionId,
+            reason_code: decision.reason_code,
+            attempt_number: decision.attempt_number,
+            total_estimated_cost_usd: decision.total_estimated_cost_usd,
+            max_cost_usd: decision.max_cost_usd,
+          },
+          severity: decision.decision === "human_review" || decision.decision === "budget_exceeded" ? "error" : "info",
+        }), () => undefined);
       }
       return decision;
     });
@@ -278,17 +280,40 @@ async function ensureAttempt(db: Queryable, run: RunRecord): Promise<AttemptRow>
   if (existing) return existing;
   const now = run.ended_at ?? run.updated_at ?? new Date().toISOString();
   const id = randomUUID();
+  const failure = objectValue(run.error_json);
+  const failureCode = typeof failure.error_code === "string" && failure.error_code ? failure.error_code : null;
   await db.query(
     `INSERT INTO run_attempts (
        id, space_id, run_id, attempt_number, status,
-       started_at, ended_at, last_activity_at, created_at, updated_at
-     ) VALUES ($1, $2, $3, 1, $4, $5, $5, $5, $5, $5)
+       started_at, ended_at, last_activity_at, error_code, error_json, created_at, updated_at
+     ) VALUES ($1, $2, $3, 1, $4, $5, $6, $6, $7, $8::jsonb, $5, $6)
      ON CONFLICT (space_id, run_id, attempt_number) DO NOTHING`,
-    [id, run.space_id, run.id, attemptStatusForRun(run.status), run.started_at ?? now],
+    [id, run.space_id, run.id, attemptStatusForRun(run.status), run.started_at ?? now, now, failureCode,
+      JSON.stringify(run.error_json ?? {})],
   );
   const created = await new PgRunRepository(db).getLatestRunAttempt(run.space_id, run.id);
   if (!created) throw new Error(`Run attempt was not created for run '${run.id}'`);
   return created;
+}
+
+/**
+ * Requeueing or holding the Run replaces its own error, so the refused attempt
+ * keeps what the CLI said and when. Attempts written without a
+ * `runtime_failure` take it from the Run while the Run still has it.
+ */
+async function keepRefusalOnAttempt(db: Queryable, run: RunRecord, attemptId: string): Promise<void> {
+  await db.query(
+    `UPDATE run_attempts attempt
+        SET error_code = COALESCE(attempt.error_code, $4),
+            ended_at = COALESCE(attempt.ended_at, run.ended_at, run.updated_at),
+            error_json = COALESCE(NULLIF(attempt.error_json, 'null'::jsonb), '{}'::jsonb) || jsonb_build_object('runtime_failure',
+              COALESCE(NULLIF(run.error_json->'runtime_failure', 'null'::jsonb), jsonb_build_object('category', 'quota', 'message', run.error_message)))
+       FROM runs run
+      WHERE attempt.space_id = $1 AND attempt.id = $3 AND run.space_id = $1 AND run.id = $2
+        AND NULLIF(attempt.error_json->'runtime_failure', 'null'::jsonb) IS NULL
+        AND COALESCE(run.error_json->>'runtime_failure', run.error_message) IS NOT NULL`,
+    [run.space_id, run.id, attemptId, SUBSCRIPTION_QUOTA_EXHAUSTED],
+  );
 }
 
 function isSupervisableStatus(status: string): boolean {
@@ -312,7 +337,7 @@ function attemptStatusForRun(status: string): string {
   return status === "orphaned" ? "orphaned" : status === "degraded" ? "degraded" : "failed";
 }
 
-async function retryBudgetForRun(db: Queryable, run: RunRecord): Promise<{ maxAttempts: number; controllerLosses: number }> {
+async function retryBudgetForRun(db: Queryable, run: RunRecord): Promise<{ maxAttempts: number; controllerLosses: number; explicitCap: boolean }> {
   const result = await db.query<{ count: string }>(
     `SELECT count(*)::text AS count FROM run_attempts
       WHERE space_id = $1 AND run_id = $2 AND status = 'orphaned'
@@ -324,10 +349,11 @@ async function retryBudgetForRun(db: Queryable, run: RunRecord): Promise<{ maxAt
   // Explicit contracts still cap all physical attempts. Only the implicit
   // default separates infrastructure interruptions from Agent failures, with
   // at most three extra recoveries (five physical attempts in total).
-  const maxAttempts = typeof configured === "number" && Number.isFinite(configured)
+  const explicitCap = typeof configured === "number" && Number.isFinite(configured);
+  const maxAttempts = explicitCap
     ? Math.max(1, Math.min(10, Math.floor(configured)))
     : DEFAULT_MAX_RUN_ATTEMPTS + Math.min(controllerLosses, MAX_CONTROLLER_RECOVERIES);
-  return { maxAttempts, controllerLosses };
+  return { maxAttempts, controllerLosses, explicitCap };
 }
 
 function maxCostForRun(run: RunRecord): number | null {

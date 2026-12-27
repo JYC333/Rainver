@@ -3,13 +3,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AUTOMATION_FIRE_JOB } from "@rainver/protocol";
 import { CliAgentToolTransport } from "../src/modules/runs/cliToolTransport.js";
 import { OperationToolResponse } from "../src/modules/systemActions/operations/agentResult.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { listMonitoringStatus } from "../src/modules/monitoringStatus/monitoringStatusTool.js";
 import { PgAutomationRepository } from "../src/modules/automations/repository.js";
 import { registerAutomationOwnedTargetHandlers } from "../src/modules/automations/targetHandlers.js";
 import { operationRuntime } from "../src/modules/systemActions/operations/runtime.js";
 import { sessionActor } from "../src/modules/systemActions/operations/actor.js";
-import { seedCalendarRun } from "./support/calendarRun.js";
+import { linkProjectAgent, seedCalendarRun } from "./support/calendarRun.js";
 import { seedArxivSourceChain } from "./support/researchSeeds.js";
 import { seedProjectMainlineRoom, seedServerRuntimeProfile, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
@@ -40,6 +40,7 @@ async function privateRun(): Promise<Run> {
   const seeded = await seedCalendarRun(db.pool, { space, instructingUser: owner });
   await seedServerRuntimeProfile(db.pool, { space, agent: seeded.agent_id!, hostId: host });
   await db.pool.query("UPDATE sessions SET project_id=$2 WHERE id=$1", [seeded.session_id, project]);
+  await linkProjectAgent(db.pool, { space, project, agent: seeded.agent_id, user: seeded.instructed_by_user_id! });
   return (await db.pool.query<Run>("UPDATE runs SET project_id=$2 WHERE id=$1 RETURNING *", [seeded.id, project])).rows[0]!;
 }
 async function personalAutomation(agent: string): Promise<string> {
@@ -526,7 +527,7 @@ describe("Workflow Automations and the person's own items where others read", ()
     const { systemActionsModule } = await import("../src/modules/systemActions/index.js");
     const { proposalsModule } = await import("../src/modules/proposals/index.js");
     const { policyModule } = await import("../src/modules/policy/index.js");
-    const { runsModule } = await import("../src/modules/runs/index.js");
+    const { runsModule } = await import("../src/modules/runs/routeModule.js");
     const { __setAuthIdentityForTests } = await import("../src/modules/auth/identity.js");
     const app = buildModuleServer(config(), [systemActionsModule, proposalsModule, policyModule, runsModule]);
     try {

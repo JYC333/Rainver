@@ -1,3 +1,4 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -52,7 +53,7 @@ describe("researchAcquisitionPipelineDb", () => {
   beforeAll(async () => {
     if (!db.available) return;
     registerProjectResearchExecutionHandlers();
-    config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: "/tmp/rainver-research-acquisition-pipeline-test" });
+    config = runtimeConfig(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: "/tmp/rainver-research-acquisition-pipeline-test" }));
   });
 
   beforeEach(async () => {

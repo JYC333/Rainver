@@ -5,7 +5,8 @@ import type {OperationActor,OperationInput,OperationOutput,RegisteredSystemActio
 import type {ServerConfig} from '../../config.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,hidden,markedRefusal} from '../systemActions/operations/errors.js';
-import {PgProposalApplyService,ProposalApplyHttpError} from './applyService.js';
+import {PgProposalApplyService} from "./applyService.js";
+import { ProposalApplyHttpError } from "./applyErrors.js";
 import {isPersonActingDirectly} from '../systemActions/operations/personAdmission.js';
 export function proposalApplyRefusal(error:ProposalApplyHttpError){
  const detail=error.detail;

@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {checkpointWorkspaceRun} from '../src/modules/hosts/workspaceCheckpoints.js';
 import { PgProjectRepository } from "../src/modules/projects/repository.js";
 import { WorkContextService } from "../src/modules/runtimeContext/workContextService.js";
@@ -18,9 +19,10 @@ import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import type { FastifyInstance } from "fastify";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import type { ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig } from "./support/runtimeConfig.js";
 import { agentsModule } from "../src/modules/agents/index.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { sharedHostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import { registerAgentRunHandler } from "../src/modules/runs/agentRunHandler.js";
@@ -117,7 +119,7 @@ async function world(hostKind: "server" | "remote") {
   await new RuntimeContextPolicyRepository(db.pool).write({ spaceId: space, userId: owner }, "space", space, {
     base_version_id: null, policy: { constraints: {}, preferences: {} }, reason: "Synthetic acceptance policy",
   });
-  config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "internal-token", RAINVER_HOME: home });
+  config = loadRuntimeConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "internal-token", RAINVER_HOME: home });
   host = new SyntheticAcpHost(sharedHostConnectionRegistry, hostId).connect();
   const upload = async () => {
     const media = await new ConversationInputService(db.pool, config).uploadImage({
@@ -126,8 +128,8 @@ async function world(hostKind: "server" | "remote") {
     return { kind: "image" as const, media_id: media.media_id, filename: media.filename, media_type: "image/png" as const, byte_size: media.byte_size };
   };
   const handlers = new JobHandlerRegistry();
-  registerAgentRunHandler(handlers, config);
-  const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "prompt-provenance", ["agent_run"], 0);
+  registerAgentRunHandler(handlers, config, settleRunBehindJob);
+  const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), handlers, "prompt-provenance", ["agent_run"], 0);
   /** Works the queued `agent_run` jobs, oldest first, until this Run has executed. */
   const execute = async (runId: string) => {
     for (let job = 0; job < 5 && !host!.promptsFor(runId).length; job += 1) {
@@ -663,8 +665,8 @@ it("executes an owner-authorized reused Agent for a B-only member without A cont
   const queued = await sendB("Must not execute after revocation.");
   // The production removal holds the Room lock and revokes its grants.
   await roster.removeAgent(w.identity,roomB,w.agent);
-  const handlers = new JobHandlerRegistry(); registerAgentRunHandler(handlers,config);
-  const worker = new JobWorker(new PgJobQueueRepository(db.pool),handlers,"revoked-room",["agent_run"],0);
+  const handlers = new JobHandlerRegistry(); registerAgentRunHandler(handlers,config, settleRunBehindJob);
+  const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),handlers,"revoked-room",["agent_run"],0);
   await worker.processOne();
   expect(host!.promptsFor(queued.run_ids[0]!)).toEqual([]);
   expect((await new PgRunRepository(db.pool).getRun(w.space,queued.run_ids[0]!))?.status).toBe("failed");

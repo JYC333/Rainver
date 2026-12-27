@@ -1,4 +1,4 @@
-import type { BuiltinSkillPackage } from "../../src/modules/skills/builtinPackages.js";
+import type { BuiltinSkillPackage } from "../../src/modules/skills/builtinSkillCatalog.js";
 
 /** The only sample package: test data, never part of the shipped catalog. */
 export function builtinSkillFixture(version = "1.0.0"): BuiltinSkillPackage {

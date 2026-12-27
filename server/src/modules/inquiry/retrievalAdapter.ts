@@ -12,6 +12,8 @@ import { canReadProject } from "../projects/access.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { bodyWithheld, type WithAccessLevel } from "../access/contentAccessTypes.js";
 import { threadAccessLevelSql, threadReadableSql } from "./threadAccess.js";
+import { isoOrNull } from "../routeUtils/values.js";
+import { joinText } from "../retrieval/adapterText.js";
 
 const INQUIRY_OBJECT_TYPES = ["inquiry_thread"] as const;
 
@@ -77,12 +79,12 @@ export const inquiryRetrievalAdapter: RetrievalDomainAdapter = {
     };
   },
 
-  async revalidate(db, spaceId, _objectType, threadId, viewerUserId): Promise<RevalidatedObject | null> {
-    return (await revalidateThreads(db, spaceId, [threadId], viewerUserId)).get(threadId) ?? null;
+  async revalidate(db, spaceId, _objectType, threadId, viewerUserId, options): Promise<RevalidatedObject | null> {
+    return (await revalidateThreads(db, spaceId, [threadId], viewerUserId, options)).get(threadId) ?? null;
   },
 
-  async revalidateMany(db, spaceId, _objectType, threadIds, viewerUserId): Promise<Map<string, RevalidatedObject>> {
-    return revalidateThreads(db, spaceId, threadIds, viewerUserId);
+  async revalidateMany(db, spaceId, _objectType, threadIds, viewerUserId, options): Promise<Map<string, RevalidatedObject>> {
+    return revalidateThreads(db, spaceId, threadIds, viewerUserId, options);
   },
 
   async listObjectIds(db, spaceId): Promise<RetrievalObjectRef[]> {
@@ -102,15 +104,16 @@ async function revalidateThreads(
   spaceId: string,
   threadIds: readonly string[],
   viewerUserId: string,
+  options?: { includeOversight?: boolean },
 ): Promise<Map<string, RevalidatedObject>> {
   const ids = uniqueIds(threadIds);
   if (ids.length === 0) return new Map();
   const rows = await db.query<WithAccessLevel<ThreadProjectionRow>>(
     `SELECT ${THREAD_PROJECTION_COLUMNS},
-            ${threadAccessLevelSql("so", "$3")} AS effective_access_level
+            ${threadAccessLevelSql("so", "$3", options)} AS effective_access_level
       ${THREAD_PROJECTION_FROM}
       WHERE t.space_id = $1 AND t.object_id = ANY($2::varchar[]) AND t.lifecycle_status <> 'superseded'
-        AND ${threadReadableSql("so", "$3", "read")}`,
+        AND ${threadReadableSql("so", "$3", "read", options)}`,
     [spaceId, ids, viewerUserId],
   );
   const projectIds = [...new Set(rows.rows.map((row) => row.project_id))];
@@ -131,17 +134,6 @@ async function revalidateThreads(
     });
   }
   return out;
-}
-
-function joinText(parts: Array<string | null>): string {
-  return parts.filter((part): part is string => typeof part === "string" && part.trim().length > 0).join("\n");
-}
-
-function isoOrNull(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  if (value instanceof Date) return value.toISOString();
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
 function uniqueIds(ids: readonly string[]): string[] {

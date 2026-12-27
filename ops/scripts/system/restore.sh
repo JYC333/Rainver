@@ -11,6 +11,11 @@
 #   4. Restore non-credential file data (config/ storage/ artifacts/ workspaces/, and
 #      logs/ if present) into $RAINVER_ROOT/<mode>/.
 #
+# Two formats are accepted. A rainver-backup.v1 archive holds every file. A
+# rainver-backup.v2 archive names the files under storage/, whose bytes are in
+# objects/ beside the archive, or in --objects DIR. Every one of those objects is
+# read and compared before anything is changed.
+#
 # Failure safety: after confirmation and before the database is touched, every
 # file directory is first copied next to its target on the same filesystem; a
 # copy failure (disk full, interruption) stops the restore with the database
@@ -43,7 +48,7 @@
 # --force (file overwrite) and --force-running (active services) do NOT imply it.
 #
 # Usage:
-#   ops/scripts/system/restore.sh <archive.tar.gz> [--mode dev|test|prod] [--force] [--force-running] [--force-incompatible-backup]
+#   ops/scripts/system/restore.sh <archive.tar.gz> [--mode dev|test|prod] [--force] [--force-running] [--force-incompatible-backup] [--objects DIR]
 
 set -euo pipefail
 
@@ -57,11 +62,13 @@ ARCHIVE=""
 FORCE=false
 FORCE_RUNNING=false
 FORCE_INCOMPATIBLE=false
+OBJECTS=""
 
 # ── Argument parsing (before computing mode-dependent paths) ───────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode)          MODE="$2"; shift 2 ;;
+    --objects)       OBJECTS="$2"; shift 2 ;;
     --force)         FORCE=true; shift ;;
     --force-running) FORCE_RUNNING=true; shift ;;
     --force-incompatible-backup) FORCE_INCOMPATIBLE=true; shift ;;
@@ -78,7 +85,7 @@ done
 local_compose_init "$MODE"
 
 if [[ -z "$ARCHIVE" ]]; then
-  echo "Usage: $0 <archive.tar.gz> [--mode dev|test|prod] [--force] [--force-running]" >&2
+  echo "Usage: $0 <archive.tar.gz> [--mode dev|test|prod] [--force] [--force-running] [--objects DIR]" >&2
   exit 1
 fi
 if [[ ! -f "$ARCHIVE" ]]; then
@@ -86,6 +93,7 @@ if [[ ! -f "$ARCHIVE" ]]; then
   exit 1
 fi
 ARCHIVE="$(cd "$(dirname "$ARCHIVE")" && pwd)/$(basename "$ARCHIVE")"
+OBJECTS="${OBJECTS:-$(dirname "$ARCHIVE")/objects}"
 
 PGDB="$(local_compose_setting_or_default POSTGRES_DB rainver)"
 PGUSER="$(local_compose_setting_or_default POSTGRES_USER rainver)"
@@ -141,16 +149,8 @@ report_failure() {
 trap 'report_failure; restore_database_cleanup; cleanup_prepared; local_compose_stop_postgres_if_started "restore"; rm -rf "$STAGING"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-if ! python3 "$SCRIPT_DIR/safe_extract.py" "$ARCHIVE" "$STAGING" \
-  db storage artifacts config workspaces logs backup_manifest.json; then
+if ! BK_FORMAT="$(python3 "$SCRIPT_DIR/backup_archive.py" extract "$ARCHIVE" "$STAGING")"; then
   preflight_error "archive failed safe extraction: $ARCHIVE"
-fi
-
-if [[ ! -f "$STAGING/backup_manifest.json" ]]; then
-  preflight_error "archive is missing backup_manifest.json"
-fi
-if ! python3 -m json.tool "$STAGING/backup_manifest.json" >/dev/null; then
-  preflight_error "backup_manifest.json is not valid JSON"
 fi
 
 if [[ ! -d "$STAGING/db" ]]; then
@@ -170,9 +170,16 @@ if ! install -d -m 700 "$MODE_ROOT"; then
 fi
 local_compose_lock_instance "restoring the instance"
 
+if [[ "$BK_FORMAT" == "rainver-backup.v2" ]]; then
+  echo "[restore] checking the stored files in $OBJECTS..."
+  python3 "$SCRIPT_DIR/backup_archive.py" check "$STAGING" "$OBJECTS" --target "$MODE_ROOT" >/dev/null ||
+    preflight_error "the archive's stored files are not complete in $OBJECTS (use --objects DIR for another place)"
+fi
+
 FILE_DIRS=()
+# An incremental archive always says what storage/ holds, also when that is nothing.
 for d in config storage artifacts workspaces logs; do
-  [[ -d "$STAGING/$d" ]] || continue
+  [[ -d "$STAGING/$d" || ( "$d" == storage && "$BK_FORMAT" == rainver-backup.v2 ) ]] || continue
   FILE_DIRS+=("$d")
   if [[ -e "$MODE_ROOT/$d" && "$FORCE" != "true" ]]; then
     preflight_error "$MODE_ROOT/$d already exists. Re-run with --force to overwrite file data."
@@ -206,7 +213,6 @@ v=d.get(sys.argv[2])
 print("" if v is None else v)' "$STAGING/backup_manifest.json" "$1" 2>/dev/null || true
 }
 
-BK_FORMAT="$(read_manifest_field backup_format)"
 BK_APP_VERSION="$(read_manifest_field app_version)"
 BK_GIT_COMMIT="$(read_manifest_field git_commit)"
 BK_SCHEMA_MIGRATION_VERSION="$(read_manifest_field schema_migration_version)"
@@ -234,16 +240,15 @@ incompatible_backup() {
   exit 1
 }
 
-EXPECTED_FORMAT="rainver-backup.v1"
-if [[ -z "$BK_FORMAT" ]]; then
-  incompatible_backup "backup_manifest.json has no backup_format — archive provenance is unknown."
-elif [[ "$BK_FORMAT" != "$EXPECTED_FORMAT" ]]; then
-  incompatible_backup "backup_format '$BK_FORMAT' != expected '$EXPECTED_FORMAT'."
-fi
+case "$BK_FORMAT" in
+  rainver-backup.v1|rainver-backup.v2) ;;
+  "") incompatible_backup "backup_manifest.json has no backup_format — archive provenance is unknown." ;;
+  *)  incompatible_backup "backup_format '$BK_FORMAT' is not one this build restores (rainver-backup.v1, rainver-backup.v2)." ;;
+esac
 
 # Compare PostgreSQL server major versions (backup source vs live restore target).
 LIVE_PG_SERVER="$("${COMPOSE[@]}" exec -T postgres \
-  psql -U "$PGUSER" -d postgres -tAc 'SHOW server_version' 2>/dev/null | tr -d '[:space:]' || true)"
+  psql -U "$PGUSER" -d postgres -tAc 'SHOW server_version' </dev/null 2>/dev/null | tr -d '[:space:]' || true)"
 BK_PG_MAJOR="${BK_PG_SERVER%%.*}"
 LIVE_PG_MAJOR="${LIVE_PG_SERVER%%.*}"
 if [[ -n "$BK_PG_MAJOR" && -n "$LIVE_PG_MAJOR" && "$BK_PG_MAJOR" != "$LIVE_PG_MAJOR" ]]; then
@@ -280,18 +285,18 @@ fi
 
 echo "[restore] preflight complete; no destructive DB operation has started."
 echo "WARNING: this overwrites database '$PGDB' and file data in $MODE_ROOT (mode: $MODE)."
-read -r -p "Type 'yes' to continue: " confirm
-if [[ "$confirm" != "yes" ]]; then
-  echo "Aborted."
-  exit 1
-fi
+local_compose_confirm || exit 1
 
 # ── Prepare file data beside its targets (same filesystem; nothing replaced) ───
 RESTORE_STAGE="prepare"
 for d in "${FILE_DIRS[@]}"; do
   prepared="$(mktemp -d "$MODE_ROOT/.restore-new-$d-XXXXXX")"
   PREPARED+=("$prepared")
-  cp -a "$STAGING/$d/." "$prepared/"
+  if [[ -d "$STAGING/$d" ]]; then
+    cp -a "$STAGING/$d/." "$prepared/"
+  else
+    python3 "$SCRIPT_DIR/backup_archive.py" build "$STAGING" "$OBJECTS" "$prepared"
+  fi
   python3 "$SCRIPT_DIR/atomic_ops.py" check-directory-replace "$prepared" "$MODE_ROOT/$d"
 done
 
@@ -320,7 +325,7 @@ if [[ "$MODE" == prod ]]; then
 else
   echo "          ops/scripts/start.sh --$MODE"
 fi
-echo "          ops/scripts/system/verify-restore.sh --mode $MODE --bundled-postgres"
+echo "          ops/scripts/system/verify-restore.sh --mode $MODE --bundled-postgres --content"
 case "$MODE" in
   dev)
     echo "          # API health URL: http://localhost:3000/api/v1/server/health"

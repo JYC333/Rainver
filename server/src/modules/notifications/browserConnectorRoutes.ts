@@ -1,3 +1,4 @@
+import { projectReadAccessSql } from '../access/contentAccessSql.js';
 import { taskReadableSql } from '../tasks/releaseGate.js';
 import { randomUUID } from 'node:crypto';
 import { BrowserManagementSchema, type BrowserConnectorState } from '@rainver/protocol';
@@ -25,7 +26,15 @@ export function registerBrowserConnectorRoutes(app: FastifyInstance, config: Ser
     const devices = await db.query(`SELECT id,name FROM hosts WHERE ${owned} ORDER BY name`, args);
     return {
       hosts: devices.rows.map((h) => ({ id: h.id, name: h.name, online: hosts.isOnline(h.id) })),
-      agents: (await db.query('SELECT id,name FROM agents WHERE owner_user_id=$1 ORDER BY name', args)).rows,
+      agents: (await db.query('SELECT id,name,space_id FROM agents WHERE owner_user_id=$1 ORDER BY name', args)).rows,
+      projects: (
+        await db.query(
+          `SELECT p.id,p.name,p.space_id FROM projects p
+          JOIN space_memberships m ON m.space_id=p.space_id AND m.user_id=$1 AND m.status='active'
+          WHERE p.status='active' AND ${projectReadAccessSql('p.space_id', 'p.id', '$1')} ORDER BY p.name,p.id`,
+          args,
+        )
+      ).rows,
       automations: (
         await db.query(
           `SELECT id,name,agent_id FROM automations WHERE owner_user_id=$1
@@ -101,7 +110,14 @@ export function registerBrowserConnectorRoutes(app: FastifyInstance, config: Ser
         }
       }
       if (input.action === 'grant') {
-        if (input.run_id && input.task_id) throw new HttpError(422, 'Choose one scope');
+        if ([input.run_id, input.task_id, input.project_id].filter(Boolean).length > 1) throw new HttpError(422, 'Choose one scope');
+        const s = input.settings;
+        if (
+          input.project_id &&
+          (s.sites?.length || s.scheduled || s.delegated || s.automation_id ||
+            s.share_counts || s.summary || s.shared_controls?.length)
+        )
+          throw new HttpError(422, 'A Project grant covers one site in your own turns');
         if (
           input.settings.shared_controls?.length &&
           !(input.settings.summary && input.settings.share_counts)
@@ -123,17 +139,20 @@ export function registerBrowserConnectorRoutes(app: FastifyInstance, config: Ser
             ).rowCount)
         )
           throw new HttpError(422, 'Schedule unavailable');
-        if (input.settings.existing_tab && !input.task_id && !input.run_id)
-          throw new HttpError(422, 'Select one private task or Run for the locally approved tab');
-        const settings = { ...input.settings, task_scope: !!input.task_id };
+        if (input.settings.existing_tab && !input.task_id && !input.run_id && !input.project_id)
+          throw new HttpError(422, 'Select one private task, Run or Project for the locally approved tab');
+        const settings = { ...input.settings, task_scope: !!input.task_id, project_scope: input.project_id ? true : undefined };
         const created = await db.query(
           `INSERT INTO browser_grants(id,user_id,host_id,agent_id,task_key,settings)
           SELECT $2::varchar,$1::varchar,h.id,a.id,coalesce($5::varchar,'*'),$6::jsonb FROM hosts h JOIN agents a ON a.owner_user_id=h.owner_user_id
           WHERE h.owner_user_id=$1 AND h.kind='remote' AND h.status IN ('online','offline') AND h.id=$3 AND a.id=$4
-            AND ($5::varchar IS NULL OR ($7 AND EXISTS (SELECT FROM tasks t WHERE t.id=$5 AND t.owner_user_id=$1
+            AND ($5::varchar IS NULL OR ($9 AND EXISTS (SELECT FROM projects p
+              JOIN space_memberships m ON m.space_id=p.space_id AND m.user_id=$1 AND m.status='active'
+              WHERE p.id=$5 AND p.space_id=a.space_id AND p.status='active' AND ${projectReadAccessSql('p.space_id', 'p.id', '$1')}))
+              OR ($7 AND EXISTS (SELECT FROM tasks t WHERE t.id=$5 AND t.owner_user_id=$1
               AND t.status NOT IN ('done','cancelled') AND ${taskReadableSql('t', '$1')}
               AND (NOT $8 OR (t.visibility='private' AND t.project_id IS NULL))))
-              OR (NOT $7 AND EXISTS (SELECT FROM runs r
+              OR (NOT $7 AND NOT $9 AND EXISTS (SELECT FROM runs r
                 LEFT JOIN sessions s ON (s.id,s.space_id)=(r.session_id,r.space_id)
                 WHERE r.id=$5 AND r.agent_id=a.id AND r.instructed_by_user_id=$1 AND r.owner_user_id=$1
                   AND r.status='running' AND (NOT $8 OR (
@@ -149,10 +168,11 @@ export function registerBrowserConnectorRoutes(app: FastifyInstance, config: Ser
             randomUUID(),
             input.host_id,
             input.agent_id,
-            input.task_id ?? input.run_id,
+            input.project_id ?? input.task_id ?? input.run_id,
             JSON.stringify(settings),
             !!input.task_id,
             !!input.settings.existing_tab,
+            !!input.project_id,
           ],
         );
         if (!created.rowCount)

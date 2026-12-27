@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {beforeEach,afterEach,it,expect} from 'vitest';
+import {beforeEach,afterEach,it,expect,vi} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedSpaceOwnerProject,seedSpaceMember} from './support/domainSeeds.js';
@@ -124,4 +124,65 @@ it('rolls back the writer if storing its success receipt fails',async()=>{
     expect(await row()).toEqual(before);
     expect((await db.pool.query('SELECT id FROM operation_idempotency WHERE space_id=$1',[space])).rows).toEqual([]);
   }finally{await db.pool.query('DROP TRIGGER refuse_space_placement_receipt ON operation_idempotency');await db.pool.query('DROP FUNCTION refuse_space_placement_receipt()');}
+});
+
+it('names a Project\'s Boards only to those who read the Project, in the list, its total and its pages',async()=>{
+  const member=randomUUID(),open=randomUUID(),folder=randomUUID();
+  await db.pool.query("UPDATE spaces SET type='team' WHERE id=$1",[space]);
+  await seedSpaceMember(db.pool,{space,user:member});
+  await db.pool.query(`INSERT INTO projects SELECT * FROM jsonb_populate_record(NULL::projects,(SELECT to_jsonb(p) FROM projects p WHERE p.id=$1)||jsonb_build_object('id',$2::text,'name','Open'))`,[project,open]);
+  await db.pool.query("INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES($1,$2,$3,$4,'viewer','active',now(),now())",[randomUUID(),space,open,member]);
+  await db.pool.query("INSERT INTO project_folders(id,space_id,project_id,name,kind,status,protected,system_managed,created_at,updated_at) VALUES($1,$2,$3,'Closed folder','code','active',false,false,now(),now())",[folder,space,project]);
+  const repository=new PgTaskRepository(db.pool);
+  const board=async(name:string,body:object)=>(await repository.createBoard(identity(),{name,...body})).id;
+  const closed=await board('Closed plan',{project_id:project});
+  await board('Closed folder plan',{project_folder_id:folder});
+  const readable=await board('Open plan',{project_id:open});
+  const seen=async(query='')=>{
+    const names:string[]=[];
+    for(let offset=0;;offset++){
+      const response=await app.inject({method:'GET',url:`/api/v1/boards?limit=1&offset=${offset}${query}`});
+      expect(response.statusCode,response.body).toBe(200);
+      const page=response.json();
+      if(!page.items.length)return {names:names.sort(),total:page.total};
+      names.push(page.items[0].name);
+    }
+  };
+  expect(await seen()).toEqual({names:['Closed folder plan','Closed plan','Open plan','Space board'],total:4});
+  __setAuthIdentityForTests({spaceId:space,userId:member});
+  expect(await seen()).toEqual({names:['Open plan','Space board'],total:2});
+  expect(await seen(`&project_id=${project}`)).toEqual({names:[],total:0});
+  expect(await seen(`&project_id=${open}`)).toEqual({names:['Open plan'],total:1});
+  const status=async(path:string)=>(await app.inject({method:'GET',url:`/api/v1/boards/${path}`})).statusCode;
+  expect([await status(closed),await status(`${closed}/tasks`),await status(readable),await status(boardId)]).toEqual([404,404,200,200]);
+  // Leaving the Project takes its Board away with it.
+  await db.pool.query("DELETE FROM project_members WHERE project_id=$1 AND user_id=$2",[open,member]);
+  expect(await seen()).toEqual({names:['Space board'],total:1});
+});
+
+it('answers a Board whole as it was judged when it moves to a closed Project while it is read',async()=>{
+  const member=randomUUID();
+  await db.pool.query("UPDATE spaces SET type='team' WHERE id=$1",[space]);
+  await seedSpaceMember(db.pool,{space,user:member});
+  __setAuthIdentityForTests({spaceId:space,userId:member});
+  const read=()=>app.inject({method:'GET',url:`/api/v1/boards/${boardId}`});
+  const before=(await read()).json();
+  expect(before).toMatchObject({name:'Space board',project_id:null});
+  // Between the judgement and the content, the Board goes to a Project the member cannot read and is renamed there.
+  const repository=PgTaskRepository.prototype as unknown as {getBoardFrom:(...args:unknown[])=>Promise<unknown>};
+  const content=repository.getBoardFrom;
+  const spy=vi.spyOn(repository,'getBoardFrom').mockImplementationOnce(async function(this:unknown,...args){
+    await db.pool.query("UPDATE boards SET project_id=$2,name='Closed plan' WHERE id=$1",[boardId,project]);
+    await db.pool.query("UPDATE board_columns SET name='Closed column' WHERE board_id=$1",[boardId]);
+    return content.apply(this,args);
+  });
+  try{
+    const during=await read();
+    expect(during.statusCode,during.body).toBe(200);
+    expect(during.json()).toEqual(before);
+    expect(spy).toHaveBeenCalledTimes(1);
+  }finally{spy.mockRestore();}
+  expect((await read()).statusCode).toBe(404);
+  __setAuthIdentityForTests(identity());
+  expect((await read()).json()).toMatchObject({name:'Closed plan',project_id:project});
 });

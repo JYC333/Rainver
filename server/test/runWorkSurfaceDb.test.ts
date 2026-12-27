@@ -175,8 +175,8 @@ describe("a Run's linked Tasks", () => {
     await makeTask(taskId);
     await makeRun(runId, taskId);
     const runs = new PgRunRepository(db.pool!);
-    await expect(runs.linkedTasksForViewer(SPACE, runId, USER)).resolves.toEqual([{ id: taskId, title: "Write the report" }]);
-    await expect(runs.linkedTasksForViewer(SPACE, runId, randomUUID())).resolves.toEqual([]);
+    await expect(runs.linkedTasksForViewer(SPACE, [runId], USER)).resolves.toEqual(new Map([[runId, [{ id: taskId, title: "Write the report" }]]]));
+    await expect(runs.linkedTasksForViewer(SPACE, [runId], randomUUID())).resolves.toEqual(new Map());
   });
 });
 

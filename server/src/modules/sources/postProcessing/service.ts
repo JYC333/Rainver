@@ -1,5 +1,5 @@
 import { excerptHead } from "../../../text.js";
-import {SourceDispatchBusyError} from '../sourceDispatchExecution.js';
+import {SourceDispatchBusyError,withSourceClaim} from '../sourceDispatchExecution.js';
 import {BoundSourceRuleChangedError, ScheduledSourceRuleChangedError, SourceProcessingInputError} from './commandErrors.js';
 /** A frozen one-off post-processing request (see admitOneOff). */
 export interface SourceOneOffIntent {source_item_ids:string[];evidence_ids:string[];source_channel_id:string;agent_id:string;project_id:string|null;actions_json:Record<string,unknown>;input_config_json:Record<string,unknown>|null;trigger_config_json:Record<string,unknown>|null;summary_goal:string|null}
@@ -9,6 +9,8 @@ import type { CredentialSpendBasis } from "../../policy/credentialSpend.js";
 import { loadViewerSpaceRole } from "../../retrieval/sourcePolicy.js";
 import { getDbPool, type Pool } from "../../../db/pool.js";
 import { tryWithDedicatedSessionAdvisoryLock } from "../../../db/advisoryLock.js";
+import { JobDeferredError } from "../../jobs/handlerRegistry.js";
+import { tryWithJobAdvisoryLock } from "../../jobs/jobLock.js";
 import {
   PROCESSING_RULE_OUTPUTS,
   type RetrievalObjectType,
@@ -17,8 +19,9 @@ import {
 } from "@rainver/protocol";
 import { createHash } from "node:crypto";
 import { admitSourceWorkRun, ensureSourceWorkUse, requestSourceWork, sourceWorkAuthority, sourceWorkManager, type SourceWorkAuthority } from "../../projectResources/sourceWork.js";
-import { checkGrantedRun, recordGrantedRunStarted, reserveGrantedRun } from "../../projectResources/grants.js";
+import { checkGrantedRun, recordGrantedRunStarted, reserveGrantedRun } from "../../projectResources/grantAuthority.js";
 import { PgAgentRepository } from "../../agents/repository.js";
+import { ensureCurrentPdfText, PdfTextUnavailable } from "../pdfText.js";
 import { PgJobQueueRepository } from "../../jobs/repository.js";
 import { PgRunRepository, type RunRecord } from "../../runs/repository.js";
 import { RunMaterializationService } from "../../runs/materializationService.js";
@@ -26,7 +29,8 @@ import { RunOrchestrationService } from "../../runs/orchestrationService.js";
 import { runOutputResult } from "../../runs/orchestrationResults.js";
 import { sharedCliProcessRegistry } from "../../runs/processRegistry.js";
 import { createManagedExecutionPolicy } from "../../policy/managedExecutionPolicy.js";
-import { PgCodePatchCollector, PgRunSandboxManager } from "../../projectFolders/index.js";
+import { PgCodePatchCollector } from "../../projectFolders/codePatch.js";
+import { PgRunSandboxManager } from "../../projectFolders/sandbox.js";
 import { PgVerificationEngine } from "../../runs/verification/index.js";
 import {
   HttpError,
@@ -51,10 +55,11 @@ import { ProviderQueryEmbedder } from "../../retrieval/embedding/queryEmbedder.j
 import { ProviderReranker } from "../../retrieval/rerankProvider/providerReranker.js";
 import { readSpaceRetrievalSettings } from "../../retrieval/settings.js";
 import { resolveProviderCommandStore } from "../../providers/commands/store.js";
-import { contentDecisionFromDb } from "../../access/contentAccessQuery.js";
+import { contentRowDecision } from "../../access/contentRowAccess.js";
 import { assertSourcePromptEgressAllowed, resolveAgentPromptEgressDestination } from "../sourcePromptEgress.js";
 import { lineagesRelease } from "../../retrieval/lineageRelease.js";
-import { publicSummaryCitations, citedSourceLineages, retrievalLineageRef } from "../../retrieval/objectSourceConnections.js";
+import { citedSourceLineages, retrievalLineageRef } from "../../retrieval/objectLineageRead.js";
+import { publicSummaryCitations } from "../../retrieval/briefCitations.js";
 import { assertSourceConnectionManageable, assertSourceConnectionReadable } from "../sourceConnectionAccess.js";
 import { assertProjectReadable, assertProjectWriter, canWriteProject, lockActiveProjectForMutation, writableProjectIds } from "../../projects/access.js";
 import { canReadAgent } from "../../agents/agentAccess.js";
@@ -194,6 +199,10 @@ function assertBriefingDate(date: string): void {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     throw new HttpError(422, "date must be an ISO calendar date (YYYY-MM-DD)");
   }
+}
+
+function unavailablePdfNote(unavailable: ReadonlyMap<string, string>): string {
+  return `${unavailable.size} saved PDF(s) had no usable text (${[...new Set(unavailable.values())].join("; ")}); the files are kept.`;
 }
 
 export class SourcePostProcessingService {
@@ -475,6 +484,12 @@ export class SourcePostProcessingService {
       boundRule = { projectId: rule.project_id, fingerprint: executionFingerprint };
     }
     if (!triggerType || (triggerType === "manual" && !actorUserId)) return null;
+    // An automatic follow-up (not a person's request) is the rule's own unattended work: the work decision, read now and
+    // before any batch is collected, so a Project archived, a pause or a lost basis since its parent run starts nothing.
+    if (triggerType !== "manual") {
+      const { workCapabilityRefusal } = await import("../../access/workSubjects.js");
+      if (await workCapabilityRefusal(this.db, "source_processing_rule", rule.space_id, rule.id, "execute")) return null;
+    }
     const viewerUserId = actorUserId ?? rule.responsible_user_id;
     const baseInputConfig = normalizeInputConfig(rule.input_config_json);
     if (!baseInputConfig.deep_analysis.enabled) return null;
@@ -542,6 +557,12 @@ export class SourcePostProcessingService {
     const repo = new PgSourcePostProcessingRepository(this.db);
     const rule = await repo.getRule(input.spaceId, input.ruleId);
     if (!rule || rule.status !== "active") return null;
+    // The rule's own run stands on its own decision (ADR 0040); a Project monitoring's run on the monitoring's basis,
+    // which its collection checks at every step (`monitoringExecutionBasis`).
+    if (!input.monitoringOperationId) {
+      const { workCapabilityRefusal } = await import("../../access/workSubjects.js");
+      if (await workCapabilityRefusal(this.db, "source_processing_rule", rule.space_id, rule.id, "execute")) return null;
+    }
     if (input.recoveryScope && (rule.project_id !== input.recoveryScope.projectId
       || rule.source_channel_id !== input.recoveryScope.channelId)) return null;
     const connection = await this.requireConnection(rule.space_id, rule.source_channel_id);
@@ -744,13 +765,11 @@ export class SourcePostProcessingService {
     const connection = await this.requireConnection(identity.spaceId, decision.source_channel_id);
     const action = requiredString(body.action, "action");
     if (action === "queue_content" || action === "extract_evidence") {
-      if ((await contentDecisionFromDb(this.db, identity, "source_item", decision.source_item_id)) !== "full") {
+      if ((await contentRowDecision(this.db, identity, "source_item", decision.source_item_id)) !== "full") {
         throw new HttpError(404, "Post-processing decision not found");
       }
     }
     if (action === "select" || action === "triage" || action === "ignore") {
-      const status = action === "select" ? "selected" : action === "ignore" ? "ignored" : "triaged";
-      await repo.setItemStatus(identity.spaceId, identity.userId, decision.source_item_id, status);
       return {
         decision: await repo.updateDecisionReview({
           spaceId: identity.spaceId,
@@ -769,8 +788,11 @@ export class SourcePostProcessingService {
           spaceId: identity.spaceId,
           connection,
           itemIds: [decision.source_item_id],
+          requesterUserId: identity.userId,
+          requestedByUserId: identity.userId,
           metadata: {
             source: "source_post_processing_decision_review",
+            text_requested: true,
             source_post_processing_decision_id: decision.id,
           },
         });
@@ -1110,7 +1132,7 @@ export class SourcePostProcessingService {
         continue;
       }
       try {
-        const claimed = await tryWithDedicatedSessionAdvisoryLock(this.db, ruleClaimKey(rule.space_id, rule.id), async () => {
+        const claimed = await tryWithJobAdvisoryLock(this.db, ruleClaimKey(rule.space_id, rule.id), async () => {
           // Re-read under the claim: a run that just finished moved the cursor.
           const current = await repo.getRule(rule.space_id, rule.id);
           return current && current.status === "active" ? this.drainActiveRuleFromEvent(current) : null;
@@ -1135,7 +1157,7 @@ export class SourcePostProcessingService {
           if (result.stopped_reason === "run_failed") skipped.push({ rule_id: rule.id, reason: "run_failed" });
         }
       } catch (error) {
-        if (isTransientPostProcessingError(error)) throw error;
+        if (error instanceof JobDeferredError || isTransientPostProcessingError(error)) throw error;
         skipped.push({ rule_id: rule.id, reason: error instanceof Error ? error.message : "run_failed" });
       }
     }
@@ -1147,7 +1169,7 @@ export class SourcePostProcessingService {
    * the same cursor claim, so a second pass would repeat it.
    */
   async fireScheduledRule(rule: SourcePostProcessingRuleRow): Promise<SourcePostProcessingRunOut | null> {
-    const claimed = await tryWithDedicatedSessionAdvisoryLock(this.db, ruleClaimKey(rule.space_id, rule.id), async () => {
+    const claimed = await tryWithJobAdvisoryLock(this.db, ruleClaimKey(rule.space_id, rule.id), async () => {
       const current = await new PgSourcePostProcessingRepository(this.db).getRule(rule.space_id, rule.id);
       if (!current || current.trigger_type !== "schedule" || current.status !== "active") return null;
       try {
@@ -1157,6 +1179,8 @@ export class SourcePostProcessingService {
         });
       } catch (error) {
         if (error instanceof ScheduledSourceRuleChangedError) return null;
+        // Refused by the work decision: nothing ran, and the schedule's next slot decides again.
+        if (error instanceof Error && error.name === "WorkAuthorityRefusal") return null;
         throw error;
       }
     });
@@ -1169,7 +1193,8 @@ export class SourcePostProcessingService {
    * is refused rather than run twice over the same cursor window.
    */
   private async claimForManualRun<T>(spaceId: string, ruleId: string, fn: () => Promise<T>): Promise<T> {
-    const claimed = await tryWithDedicatedSessionAdvisoryLock(this.db, ruleClaimKey(spaceId, ruleId), fn);
+    const claimed = await withSourceClaim(ruleId, entered =>
+      tryWithDedicatedSessionAdvisoryLock(this.db, ruleClaimKey(spaceId, ruleId), () => { entered(); return fn(); }));
     if (!claimed.acquired) throw new SourceDispatchBusyError("This post-processing rule is already running; wait for that run to finish.",ruleId);
     return claimed.value;
   }
@@ -1222,6 +1247,12 @@ export class SourcePostProcessingService {
   ): Promise<SourcePostProcessingRunOut> {
     if (rule.status !== "active" && !options.force) {
       throw new HttpError(409, "Post-processing rule is not active");
+    }
+    // Unattended (its schedule, new items): the work decision as the rule itself, read now (ADR 0040) — its status, its
+    // Project and its responsible person's live standing. A person's run is decided as that person by its own route.
+    if (!options.force) {
+      const { assertWorkCapability } = await import("../../access/workSubjects.js");
+      await assertWorkCapability(this.db, "source_processing_rule", rule.space_id, rule.id, "execute");
     }
     const expectedRuleFingerprint = options.triggerType === "schedule" ? sourceRuleExecutionFingerprint(rule) : undefined;
     if (await this.researchQuestionDrift(rule)) {
@@ -1295,6 +1326,7 @@ export class SourcePostProcessingService {
         runId: run.id,
         spaceId: rule.space_id,
         status: "skipped",
+        noMatch: true,
         summary: "No new source items matched this rule.",
       });
     }
@@ -1433,14 +1465,24 @@ export class SourcePostProcessingService {
         summaryGoal: input.summaryGoal,
         spend: this.retrievalContextSpend(input),
       });
+      // Only a rule that requires the text has it prepared; one that prefers it uses what exists and else the abstract.
+      const unavailablePdfs = input.inputConfig.content_source === "require_extracted_text_for_candidates"
+        ? await this.preparePdfTexts({ spaceId: input.connection.space_id, userId: input.actorUserId }, promptItemIds) : new Map<string, string>();
       const extractedText = input.inputConfig.content_source === "excerpt_only"
         ? { snippets: new Map<string, string>(), sources: [] }
-        : await repo.loadExtractedTextInputs(input.connection.space_id, promptItemIds, 2400);
+        : await repo.loadExtractedTextInputs(input.connection.space_id, promptItemIds, 2400, input.actorUserId);
       const extractedTextSnippets = extractedText.snippets;
+      if (input.inputConfig.content_source === "prefer_extracted_text_for_candidates") {
+        for (const id of await repo.itemsOfSavedPdf(input.connection.space_id, promptItemIds.filter((item) => !extractedTextSnippets.has(item))))
+          unavailablePdfs.set(id, "none was extracted for this person yet, so the item's abstract was used");
+      }
+      const replacedEvidence = await repo.replacedTextEvidence(input.connection.space_id, promptBatch.evidence.map((row) => row.id));
+      const promptEvidence = promptBatch.evidence.filter((row) => !replacedEvidence.has(row.id));
       if (
         input.inputConfig.content_source === "require_extracted_text_for_candidates" &&
         promptItemIds.some((id) => !extractedTextSnippets.has(id))
       ) {
+        if (unavailablePdfs.size) throw new HttpError(409, `This post-processing rule requires extracted text. ${unavailablePdfNote(unavailablePdfs)}`);
         throw new HttpError(409, "This post-processing rule requires extracted text, but no input items have extracted text yet.");
       }
       const agentRun = await this.createAndExecuteAgentRun({
@@ -1453,7 +1495,7 @@ export class SourcePostProcessingService {
         instruction: [renderInstruction({
           connection: input.connection,
           items: promptBatch.items,
-          evidence: promptBatch.evidence,
+          evidence: promptEvidence,
           actions: input.actions,
           inputConfig: input.inputConfig,
           triggerConfig: input.triggerConfig,
@@ -1471,7 +1513,7 @@ export class SourcePostProcessingService {
           postProcessingRunId: postRun.id,
           connectionId: input.connection.id,
           itemIds: promptItemIds,
-          evidenceIds: promptBatch.evidence.map((row) => row.id),
+          evidenceIds: promptEvidence.map((row) => row.id),
           extractedText: extractedText.sources,
           retrievalContext,
         }),
@@ -1578,6 +1620,7 @@ export class SourcePostProcessingService {
         itemDecisions: result.item_decisions as unknown as Record<string, unknown>[],
         summary: excerptHead([
           materialized.unqueuedItemCount ? `Could not queue deep analysis for ${materialized.unqueuedItemCount} item(s).` : null,
+          unavailablePdfs.size ? unavailablePdfNote(unavailablePdfs) : null,
           resultSummary(result),
           trimmedItemCount > 0
             ? `${trimmedItemCount} item(s) did not fit this run's prompt budget and were left for a follow-up batch.`
@@ -1608,6 +1651,23 @@ export class SourcePostProcessingService {
       if (isTransientPostProcessingError(error)) throw error;
       return failed;
     }
+  }
+
+  /**
+   * The text of every input that currently is a saved PDF, prepared from its saved file before the Run's input is
+   * frozen. What could not be prepared is returned with its reason: the Run then has no text for it, never an older one.
+   */
+  private async preparePdfTexts(identity: SpaceUserIdentity, itemIds: string[]): Promise<Map<string, string>> {
+    const unavailable = new Map<string, string>();
+    for (const itemId of itemIds) {
+      try {
+        await ensureCurrentPdfText(this.db, this.config, { identity, itemId, source: "source_post_processing" });
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.statusCode >= 500) throw error;
+        unavailable.set(itemId, error instanceof PdfTextUnavailable ? error.reason : error.message);
+      }
+    }
+    return unavailable;
   }
 
   private async prefilterCandidateBatch(input: {
@@ -2316,11 +2376,17 @@ export class SourcePostProcessingService {
         .slice(0, deepConfig.max_candidates_per_run);
       const uniqueCandidateItemIds = [...new Set(candidateItemIds)];
       await bestEffortStep(this.db, "source_deep_analysis_followup", async () => {
-        const alreadyExtracted = await repo.loadExtractedTextSnippets(input.connection.space_id, uniqueCandidateItemIds, 1);
-        const readyItemIds = uniqueCandidateItemIds.filter((id) => alreadyExtracted.has(id));
-        const missingTextIds = uniqueCandidateItemIds.filter((id) => !alreadyExtracted.has(id));
-        const savedWithoutText = missingTextIds.filter((id) => contentStates?.get(id) === "content_saved");
-        if (deepConfig.content_source === "require_extracted_text" && savedWithoutText.length > 0) {
+        const alreadyExtracted = await repo.loadExtractedTextSnippets(input.connection.space_id, uniqueCandidateItemIds, 1, input.actorUserId);
+        const requiresText = deepConfig.content_source === "require_extracted_text";
+        // Preferring the text is no request to take it from a PDF, saved or yet to be fetched: such an item goes on with
+        // its abstract now.
+        const knownPdfs = requiresText ? new Set<string>()
+          : await repo.itemsKnownPdf(input.connection.space_id, uniqueCandidateItemIds.filter((id) => !alreadyExtracted.has(id)));
+        const readyItemIds = uniqueCandidateItemIds.filter((id) => alreadyExtracted.has(id) || knownPdfs.has(id));
+        const missingTextIds = uniqueCandidateItemIds.filter((id) => !readyItemIds.includes(id));
+        const replaced = await repo.itemsWithReplacedText(input.connection.space_id, missingTextIds);
+        const savedWithoutText = missingTextIds.filter((id) => contentStates?.get(id) === "content_saved" && !replaced.has(id));
+        if (requiresText && savedWithoutText.length > 0) {
           throw new HttpError(409, `Deep analysis requires extracted text, but saved documents have no usable text for source items: ${savedWithoutText.join(", ")}.`);
         }
         let followUpJobId: string | undefined;
@@ -2341,9 +2407,12 @@ export class SourcePostProcessingService {
           spaceId: input.connection.space_id,
           connection: input.connection,
           itemIds: missingTextIds,
-          requireAll: deepConfig.content_source === "require_extracted_text",
+          requireAll: requiresText,
+          requesterUserId: input.actorUserId,
+          ...(input.triggerType === "manual" ? { requestedByUserId: input.actorUserId } : {}),
           metadata: {
             source: "source_post_processing",
+            ...(requiresText ? { text_requested: true } : {}),
             source_post_processing_followups: [{
               phase: "deep_analysis",
               source_post_processing_run_id: input.postProcessingRunId,

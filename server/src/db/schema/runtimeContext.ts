@@ -14,14 +14,18 @@ import {
   type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { runs } from "./runs.js";
+import {
+  agents,
+  projectBriefVersions,
+  projectInstructionVersions,
+  projects,
+  roomAgentMembers,
+  runs,
+  sessions,
+} from "./coreSchemaTables.js";
 import { policyDecisionRecords } from "./policy.js";
 import { spaces } from "./spaces.js";
 import { users } from "./auth.js";
-import { agents } from "./agents.js";
-import { sessions } from "./sessions.js";
-import { roomAgentMembers } from "./rooms.js";
-import { projects, projectBriefVersions, projectInstructionVersions } from "./projects.js";
 
 export const runtimeContextPolicyVersions = pgTable("runtime_context_policy_versions", {
   id: varchar({ length: 36 }).primaryKey().notNull(),

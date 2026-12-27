@@ -3,7 +3,8 @@ import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
 import { contentAccessLevelSql, contentReadSql, proposalReadSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { isContentAccessLevel } from "../access/contentAccessTypes.js";
-import { readableObjectLineage, sourcedObjectKey, type SourcedObjectRef } from "../retrieval/objectSourceConnections.js";
+import { readableObjectLineage } from "../retrieval/objectSourceConnections.js";
+import { sourcedObjectKey, type SourcedObjectRef } from "../retrieval/objectLineageRead.js";
 import { claimSourceOut } from "./knowledgeRepositoryMappers.js";
 import { runBodyReadableSql } from "../runs/runBodyReadSql.js";
 import { registeredEntities, resolveContentResourceType } from "../ontology/entities.js";
@@ -15,6 +16,7 @@ import {
   sourceConnectionReaderConsentClause,
   sourceItemDocumentReadableClause,
 } from "../sources/sourceItemAccess.js";
+import { rawOfTextLevelSql } from "../sources/pdfOriginals.js";
 
 const level = (type: string, alias: string, user: string) =>
   contentAccessLevelSql({ definition: contentResourceDefinition(type)!, alias, userExpr: user });
@@ -36,14 +38,14 @@ const RECORD_GATE: Record<string, { table: string; sql: (alias: string) => { whe
     level: level("source_item", alias, "$3"),
   }) },
   source_snapshot: { table: "source_snapshots", sql: alias => ({
-    where: `${contentReadSql("source_snapshot", alias, "$3")} AND (
+    where: `${contentReadSql("source_snapshot", alias, "$3")} AND ${rawOfTextLevelSql(alias, "$3")} > 0 AND (
       (${alias}.source_item_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM source_items snapshot_item WHERE snapshot_item.space_id=${alias}.space_id AND snapshot_item.id=${alias}.source_item_id
            AND snapshot_item.deleted_at IS NULL AND ${sourceItemDocumentReadableClause("snapshot_item", "$3")}))
       OR (${alias}.source_item_id IS NULL AND (${alias}.connection_id IS NULL OR EXISTS (
         SELECT 1 FROM source_connections snapshot_connection WHERE snapshot_connection.space_id=${alias}.space_id AND snapshot_connection.id=${alias}.connection_id
            AND ${sourceConnectionReaderConsentClause("snapshot_connection", "$3", `${alias}.captured_at`)}))))`,
-    level: level("source_snapshot", alias, "$3"),
+    level: `(CASE WHEN ${rawOfTextLevelSql(alias, "$3")} = 2 THEN ${level("source_snapshot", alias, "$3")} ELSE 'summary' END)`,
   }) },
   proposal: { table: "proposals", sql: alias => ({ where: proposalReadSql("$3", alias), level: level("proposal", alias, "$3") }) },
 };

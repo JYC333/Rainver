@@ -290,7 +290,7 @@ export async function browserRequest(request: BrowserRequest): Promise<BrowserRe
       ? { status: 'busy' }
       : { status: 'connecting', active: 0, paused: 0 };
   if (request.kind === 'execute') {
-    if (executionBlocked(request)) return { status: 'page_changed' };
+    if (executionBlocked(request)) return { status: 'page_changed', reason: 'paused' };
     const { settings, command, summary, expires } = request;
     if (
       !browserAllows(settings, command.action, summary) ||

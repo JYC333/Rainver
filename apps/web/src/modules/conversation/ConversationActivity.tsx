@@ -10,9 +10,11 @@ import { ConfirmDialog } from '../../components/ui/dialog'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../../components/ui/tooltip'
 import { useLocalActivityReporter } from '../agent_work/useLocalActivity'
 import { RunQuotaRecoveryControls, runQuotaRecovery } from '../runs/RunQuotaRecoveryControls'
-import { executeRunAction } from '../runs/useRunActions'
+import { useShownRuns } from '../runs/shownRuns'
+import { executeRunAction, lasts, runTenure, type RunTenure } from '../runs/useRunActions'
 import { queuedRunLabel } from './queuedRunLabel'
 import { useConversationScope } from './ConversationScope'
+import { scopeIdentity } from './scopeIdentity'
 import { ConversationActivityChip } from './ConversationActivityChip'
 import { useActivityStripFit, useOverflowBelow } from './useActivityStripFit'
 
@@ -27,17 +29,34 @@ interface ActivityItem {
   displayLabel: string
   statusLabel: string
   shortStatus: string
+  stopping: boolean
   quotaRecovery: ReturnType<typeof runQuotaRecovery>
   needsAttention: boolean
   idle: boolean
   canControl: boolean
 }
 
+/**
+ * The Stop given to a Run last. It locks and is shown for that Run only while its tenure lasts, and an answer is noted
+ * only while it is still the one given last: the same Run come back is another's to stop.
+ */
+interface GivenStop {
+  readonly tenure: RunTenure
+  /** `accepted` stays locked: what is shown of the Run may not have caught up. */
+  readonly phase: 'out' | 'accepted' | 'failed'
+  readonly error?: string
+  readonly refreshError?: string
+}
+const NO_STOPS: ReadonlyMap<string, GivenStop> = new Map()
+const locks = (stop: GivenStop | undefined) => stop !== undefined && stop.phase !== 'failed' && lasts(stop.tenure)
+
 interface StopAllTarget {
   runId: string
   sessionId: string | null
   label: string
   parentRunId: string | null
+  /** From when it was confirmed: one that left since is not stopped, also when it is back. */
+  tenure: RunTenure
 }
 
 interface StopAllConfirmation {
@@ -45,9 +64,11 @@ interface StopAllConfirmation {
   targets: StopAllTarget[]
 }
 
-interface BatchFeedback {
-  kind: 'error' | 'status'
-  message: string
+/** What became of a Stop All. It is told of the targets that are still there. */
+interface BatchOutcome {
+  accepted: readonly StopAllTarget[]
+  failed: readonly { target: StopAllTarget; reason?: string }[]
+  refreshFailed: readonly StopAllTarget[]
 }
 
 function hasRunStanding(run: Run, actionUserId?: string): boolean {
@@ -71,16 +92,12 @@ function isStoppableTarget(
   allowCommands: boolean,
   actionUserId: string | undefined,
   sessionId: string | null | undefined,
-  inFlightIds: ReadonlySet<string>,
-  stopRequestedIds: ReadonlySet<string>,
-  ignoreInFlightIds?: ReadonlySet<string>,
+  locked: boolean,
 ): boolean {
   if (!allowCommands) return false
   if (!isRunActiveForActivity(run, turn, sessionId)) return false
   if (!hasRunStanding(run, actionUserId)) return false
-  if (run.status === 'cancelling' || stopRequestedIds.has(run.id)) return false
-  if (inFlightIds.has(run.id) && !ignoreInFlightIds?.has(run.id)) return false
-  return true
+  return run.status !== 'cancelling' && !locked
 }
 
 function formatTargetList(
@@ -130,35 +147,58 @@ function orderStopWaves(targets: readonly StopAllTarget[]): StopAllTarget[][] {
   return waves
 }
 
+/** Nothing to say when all went well, or when those it went wrong for are not there any more. */
+function describeBatch(outcome: BatchOutcome, locale: string, t: ReturnType<typeof useAppTranslation>['t']): { kind: 'error' | 'status'; message: string } | null {
+  const succeeded = outcome.accepted.filter(target => lasts(target.tenure)).length
+  const failed = outcome.failed.filter(({ target }) => lasts(target.tenure))
+  const refreshFailed = outcome.refreshFailed.filter(target => lasts(target.tenure))
+  const names = (targets: readonly StopAllTarget[]) =>
+    formatTargetList(targets.map(target => target.label), locale, count => t('conversation_ui.activity.confirm_more', { count }))
+  if (failed.length > 0) {
+    const said = { failed: failed.length, targets: names(failed.map(({ target }) => target)), reason: failed[0]!.reason }
+    return {
+      kind: 'error',
+      message: succeeded === 0 ? t('conversation_ui.activity.all_stop_failed', said)
+        : refreshFailed.length > 0 ? t('conversation_ui.activity.partial_stop_and_refresh_failed', { ...said, succeeded, refreshFailed: refreshFailed.length })
+        : t('conversation_ui.activity.partial_stop_failed', { ...said, succeeded }),
+    }
+  }
+  if (refreshFailed.length === 0) return null
+  return {
+    kind: 'status',
+    message: t('conversation_ui.activity.partial_refresh_failed', { succeeded, refreshFailed: refreshFailed.length, targets: names(refreshFailed) }),
+  }
+}
+
 /** A compact, persistent companion to the chronological Room/Project transcript. */
-export function ConversationActivity({ runs, turns, agentName, onChanged, allowCommands = true, sessionId }: {
+export function ConversationActivity({ runs, turns, agentName, onChanged, standing, allowCommands = true, sessionId }: {
   runs: Run[]
   turns: Record<string, RunTurn>
   agentName: (runId: string) => string | undefined
   onChanged?: (run: Run) => void
+  /** How long a Run is the conversation's (`ConversationWindow.standing`), which a Stop and all that is said of it goes by. */
+  standing?: (runId: string) => AbortSignal | null
   allowCommands?: boolean
   sessionId?: string | null
 }) {
   const { t, locale } = useAppTranslation()
   const scope = useConversationScope()
   const reportActivity = useLocalActivityReporter()
+  const shownRuns = useShownRuns(scope)
 
   const [confirmState, setConfirmState] = useState<StopAllConfirmation | null>(null)
-  const [inFlightIds, setInFlightIds] = useState<ReadonlySet<string>>(() => new Set())
-  const [stopRequestedIds, setStopRequestedIds] = useState<ReadonlySet<string>>(() => new Set())
-  const [stopAllBusy, setStopAllBusy] = useState(false)
-  const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
-  const [rowRefreshErrors, setRowRefreshErrors] = useState<Record<string, string>>({})
-  const [batchFeedback, setBatchFeedback] = useState<BatchFeedback | null>(null)
+  const [stops, setStops] = useState(NO_STOPS)
+  /** The targets of the Stop All that is out. */
+  const [batch, setBatch] = useState<readonly StopAllTarget[] | null>(null)
+  const [batchOutcome, setBatchOutcome] = useState<BatchOutcome | null>(null)
 
-  const scopeKey = `${scope.spaceId ?? ''}:${sessionId ?? ''}:${scope.actionUserId ?? ''}:${allowCommands}`
+  const scopeKey = `${scopeIdentity(scope)}:${sessionId ?? ''}:${allowCommands}`
   const scopeKeyRef = useRef(scopeKey)
   scopeKeyRef.current = scopeKey
   const generationRef = useRef(0)
   const activeControllersRef = useRef<Set<AbortController>>(new Set())
-  const inFlightIdsRef = useRef<Set<string>>(new Set())
-  const stopRequestedIdsRef = useRef<Set<string>>(new Set())
-  const stopAllBusyRef = useRef(false)
+  const stopsRef = useRef(NO_STOPS)
+  const batchRef = useRef<readonly StopAllTarget[] | null>(null)
   const onChangedRef = useRef(onChanged)
   onChangedRef.current = onChanged
   const scopeRef = useRef(scope)
@@ -172,27 +212,41 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
   const turnsRef = useRef(turns)
   turnsRef.current = turns
 
-  // Abort in-flight stops and clear UI state on conversation/space/user/permission switch or unmount.
+  // Abort in-flight stops and clear UI state on conversation/space/user/role/permission switch or unmount.
   useEffect(() => {
     setConfirmState(null)
-    setStopAllBusy(false)
-    stopAllBusyRef.current = false
-    inFlightIdsRef.current.clear()
-    setInFlightIds(new Set())
-    stopRequestedIdsRef.current.clear()
-    setStopRequestedIds(new Set())
-    setRowErrors({})
-    setRowRefreshErrors({})
-    setBatchFeedback(null)
+    batchRef.current = null
+    setBatch(null)
+    stopsRef.current = NO_STOPS
+    setStops(NO_STOPS)
+    setBatchOutcome(null)
     return () => {
       generationRef.current += 1
       for (const controller of activeControllersRef.current) controller.abort()
       activeControllersRef.current.clear()
-      inFlightIdsRef.current.clear()
-      stopRequestedIdsRef.current.clear()
-      stopAllBusyRef.current = false
+      stopsRef.current = NO_STOPS
+      batchRef.current = null
     }
   }, [scopeKey, scope.signal])
+
+  const changeStops = useCallback((change: (held: Map<string, GivenStop>) => void) => {
+    const next = new Map(stopsRef.current)
+    change(next)
+    stopsRef.current = next
+    setStops(next)
+  }, [])
+  /** Notes what came of the Stop given under this tenure; without anything, it is as if it had not been given. */
+  const settleStop = useCallback((runId: string, tenure: RunTenure, came?: Omit<GivenStop, 'tenure'>) => {
+    if (stopsRef.current.get(runId)?.tenure !== tenure) return
+    changeStops(held => { if (came) held.set(runId, { ...came, tenure }); else held.delete(runId) })
+  }, [changeStops])
+  // What is drawn and offered goes by the Stops that still count, from the very render that ends one.
+  const liveStops = [...stops.values()].every(stop => lasts(stop.tenure)) ? stops
+    : new Map([...stops].filter(([, stop]) => lasts(stop.tenure)))
+  useEffect(() => {
+    if (liveStops !== stops) changeStops(held => { for (const [id, stop] of held) if (!lasts(stop.tenure)) held.delete(id) })
+  })
+  const stopAllBusy = batch !== null && batch.some(target => lasts(target.tenure))
 
   const items = useMemo<ActivityItem[]>(() => {
     const activeRuns = runs.filter(run => isRunActiveForActivity(run, turns[run.id], sessionId))
@@ -220,9 +274,10 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
         || turn?.blocked_on === 'run_decision'
         || turn?.blocked_on === 'quota'
       const idle = blocked || run.status === 'queued' || run.status === 'waiting_for_dependency'
-      const stopping = run.status === 'cancelling' || stopRequestedIds.has(run.id)
+      const stopping = run.status === 'cancelling' || locks(liveStops.get(run.id))
       const statusLabel = stopping ? t('conversation_ui.run.stopping')
-        : quotaRecovery ? t(quotaRecovery.auto_continue ? 'conversation_ui.run.quota_waiting' : 'conversation_ui.run.quota_paused')
+        : quotaRecovery ? t(quotaRecovery.turn_busy ? 'conversation_ui.run.quota_turn_busy'
+          : quotaRecovery.auto_continue ? 'conversation_ui.run.quota_waiting' : 'conversation_ui.run.quota_paused')
         : turn?.blocked_on === 'quota' ? t('conversation_ui.turn.blocked_quota')
         : run.status === 'queued' ? t(queuedRunLabel(turn))
         : run.status === 'waiting_for_dependency' ? t('conversation_ui.surface.waiting_agents')
@@ -230,20 +285,22 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
           : turn?.blocked_on === 'workspace' ? 'conversation_ui.turn.blocked_workspace' : 'conversation_ui.turn.blocked_decision')
         : t('conversation_ui.turn.working')
       const shortStatus = stopping ? t('conversation_ui.run.stopping')
-        : quotaRecovery || turn?.blocked_on === 'quota' ? t('conversation_ui.activity.short_quota')
+        : quotaRecovery ? t(quotaRecovery.turn_busy ? 'conversation_ui.activity.short_quota_busy' : 'conversation_ui.activity.short_quota')
+        : turn?.blocked_on === 'quota' ? t('conversation_ui.activity.short_quota')
         : turn?.blocked_on === 'authorization' ? t('conversation_ui.activity.short_approval')
         : turn?.blocked_on === 'run_decision' || run.status === 'waiting_for_review' ? t('conversation_ui.activity.short_decision')
         : ''
       const canControl = allowCommands && belongsToSession(run, sessionId) && hasRunStanding(run, scope.actionUserId)
-      return { run, turn, baseName, ordinal, displayLabel, statusLabel, shortStatus, quotaRecovery, needsAttention, idle, canControl }
+      return { run, turn, baseName, ordinal, displayLabel, statusLabel, shortStatus, stopping, quotaRecovery, needsAttention, idle, canControl }
     })
-  }, [runs, turns, sessionId, agentName, t, allowCommands, scope.actionUserId, stopRequestedIds])
+  }, [runs, turns, sessionId, agentName, t, allowCommands, scope.actionUserId, liveStops])
 
   const fit = useActivityStripFit()
   const listRef = useRef<HTMLUListElement>(null)
   const noticesRef = useRef<HTMLDivElement>(null)
   const listOverflows = useOverflowBelow(listRef, `${items.length}:${fit.rows}`)
-  const noticeKey = `${Object.keys(rowErrors).length}:${Object.keys(rowRefreshErrors).length}:${batchFeedback?.message ?? ''}:${items.filter(item => item.quotaRecovery).length}:${fit.maxHeight}`
+  const batchFeedback = batchOutcome && describeBatch(batchOutcome, locale, t)
+  const noticeKey = `${[...liveStops.values()].filter(stop => stop.error || stop.refreshError).length}:${batchFeedback?.message ?? ''}:${items.filter(item => item.quotaRecovery).length}:${fit.maxHeight}`
   const noticesOverflow = useOverflowBelow(noticesRef, noticeKey)
 
   const itemsById = useMemo(() => new Map(items.map(item => [item.run.id, item])), [items])
@@ -255,63 +312,40 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
       if (confirmState) setConfirmState(null)
     }
     if (items.length === 0) {
-      stopRequestedIdsRef.current.clear()
-      setStopRequestedIds(new Set())
-      setBatchFeedback(null)
-      setRowErrors({})
-      setRowRefreshErrors({})
+      changeStops(held => { for (const [id, stop] of held) if (stop.phase !== 'out') held.delete(id) })
+      setBatchOutcome(null)
     }
-  }, [items.length, confirmState])
+  }, [items.length, confirmState, changeStops])
 
   const controllableItems = useMemo(() => items.filter(item => item.canControl), [items])
   const stoppableItems = useMemo(
-    () => items.filter(item => isStoppableTarget(item.run, item.turn, allowCommands, scope.actionUserId, sessionId, inFlightIds, stopRequestedIds)),
-    [items, allowCommands, scope.actionUserId, sessionId, inFlightIds, stopRequestedIds],
+    () => items.filter(item => isStoppableTarget(item.run, item.turn, allowCommands, scope.actionUserId, sessionId, locks(liveStops.get(item.run.id)))),
+    [items, allowCommands, scope.actionUserId, sessionId, liveStops],
   )
   // Intersect frozen confirmed targets with current eligible state (never adds newly arrived runs).
-  const liveConfirmedTargets = useMemo(() => {
-    if (!confirmState || confirmState.scopeKey !== scopeKey) return []
-    return confirmState.targets.filter(target => {
-      const current = itemsById.get(target.runId)
-      if (!current) return false
-      return isStoppableTarget(current.run, current.turn, allowCommands, scope.actionUserId, sessionId, inFlightIds, stopRequestedIds)
+  const liveConfirmedTargets = !confirmState || confirmState.scopeKey !== scopeKey ? []
+    : confirmState.targets.filter(({ runId, tenure }) => {
+      const current = itemsById.get(runId)
+      return current && lasts(tenure)
+        && isStoppableTarget(current.run, current.turn, allowCommands, scope.actionUserId, sessionId, locks(liveStops.get(runId)))
     })
-  }, [confirmState, scopeKey, itemsById, allowCommands, scope.actionUserId, sessionId, inFlightIds, stopRequestedIds])
 
   useEffect(() => {
     if (confirmState && liveConfirmedTargets.length === 0) setConfirmState(null)
   }, [confirmState, liveConfirmedTargets.length])
 
-  const markInFlight = useCallback((runIds: readonly string[], active: boolean) => {
-    if (runIds.length === 0) return
-    for (const id of runIds) {
-      if (active) inFlightIdsRef.current.add(id)
-      else inFlightIdsRef.current.delete(id)
-    }
-    setInFlightIds(new Set(inFlightIdsRef.current))
-  }, [])
-
-  const markStopRequested = useCallback((runIds: readonly string[], requested: boolean) => {
-    if (runIds.length === 0) return
-    for (const id of runIds) {
-      if (requested) stopRequestedIdsRef.current.add(id)
-      else stopRequestedIdsRef.current.delete(id)
-    }
-    setStopRequestedIds(new Set(stopRequestedIdsRef.current))
-  }, [])
-
   const stopOne = useCallback(async (runId: string) => {
-    if (inFlightIdsRef.current.has(runId) || stopRequestedIdsRef.current.has(runId) || scopeRef.current.signal?.aborted) return
+    if (scopeRef.current.signal?.aborted) return
     const currentRun = runsRef.current.find(run => run.id === runId)
-    if (!currentRun) return
+    const tenure = runTenure(shownRuns, runId, standing)
+    if (!currentRun || !tenure) return
     if (!isStoppableTarget(
       currentRun,
       turnsRef.current[runId],
       allowCommandsRef.current,
       scopeRef.current.actionUserId,
       sessionIdRef.current,
-      inFlightIdsRef.current,
-      stopRequestedIdsRef.current,
+      locks(stopsRef.current.get(runId)),
     )) return
 
     const token = generationRef.current
@@ -321,68 +355,57 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
     const options = { ...scopeRef.current, signal: mergeAbortSignals(scopeRef.current.signal, controller.signal) }
     const isCurrent = () => !options.signal?.aborted && generationRef.current === token && scopeKeyRef.current === expectedScopeKey
 
-    markInFlight([runId], true)
-    setBatchFeedback(null)
-    setRowErrors(prev => {
-      if (!(runId in prev)) return prev
-      const next = { ...prev }
-      delete next[runId]
-      return next
-    })
-    setRowRefreshErrors(prev => {
-      if (!(runId in prev)) return prev
-      const next = { ...prev }
-      delete next[runId]
-      return next
-    })
+    changeStops(held => held.set(runId, { tenure, phase: 'out' }))
+    setBatchOutcome(null)
 
+    let came: Omit<GivenStop, 'tenure'> | undefined
     try {
-      const outcome = await executeRunAction(
+      const { ok, error, refreshError } = await executeRunAction(
+        shownRuns,
         runId,
         { kind: 'stop' },
         options,
         isCurrent,
         reportActivity,
         run => onChangedRef.current?.(run),
+        tenure,
       )
-      if (!isCurrent()) return
-      if (outcome.ok) markStopRequested([runId], true)
-      if (outcome.error) setRowErrors(prev => ({ ...prev, [runId]: outcome.error! }))
-      if (outcome.refreshError) setRowRefreshErrors(prev => ({ ...prev, [runId]: outcome.refreshError! }))
+      if (isCurrent()) came = { phase: ok ? 'accepted' : 'failed', error, refreshError }
     } finally {
       activeControllersRef.current.delete(controller)
-      if (generationRef.current === token) markInFlight([runId], false)
+      if (generationRef.current === token) settleStop(runId, tenure, came)
       controller.abort()
     }
-  }, [markInFlight, markStopRequested, reportActivity])
+  }, [changeStops, reportActivity, settleStop, shownRuns, standing])
 
   const openStopAllConfirm = useCallback(() => {
-    if (stopAllBusyRef.current || stoppableItems.length === 0) return
+    if (batchRef.current?.some(target => lasts(target.tenure)) || stoppableItems.length === 0) return
     setConfirmState({
       scopeKey: scopeKeyRef.current,
-      targets: stoppableItems.map(item => ({
-        runId: item.run.id,
-        sessionId: item.run.session_id ?? null,
-        label: item.displayLabel,
-        parentRunId: item.run.parent_run_id ?? null,
-      })),
+      targets: stoppableItems.flatMap(item => {
+        const tenure = runTenure(shownRuns, item.run.id, standing)
+        return tenure ? [{
+          runId: item.run.id,
+          sessionId: item.run.session_id ?? null,
+          label: item.displayLabel,
+          parentRunId: item.run.parent_run_id ?? null,
+          tenure,
+        }] : []
+      }),
     })
-  }, [stoppableItems])
+  }, [shownRuns, standing, stoppableItems])
 
   const executeConfirmedStopAll = useCallback(async () => {
     const snapshot = confirmState
     setConfirmState(null)
-    if (!snapshot || stopAllBusyRef.current || scopeRef.current.signal?.aborted) return
+    if (!snapshot || batchRef.current?.some(target => lasts(target.tenure)) || scopeRef.current.signal?.aborted) return
     if (snapshot.scopeKey !== scopeKeyRef.current) return
 
-    const selectLiveTargets = (
-      targets: readonly StopAllTarget[],
-      ignoreInFlightIds?: ReadonlySet<string>,
-    ): StopAllTarget[] => {
+    const selectLiveTargets = (targets: readonly StopAllTarget[]): StopAllTarget[] => {
       const liveRunsById = new Map(runsRef.current.map(run => [run.id, run]))
       return targets.filter(target => {
         const currentRun = liveRunsById.get(target.runId)
-        if (!currentRun) return false
+        if (!currentRun || !lasts(target.tenure)) return false
         if (target.sessionId && currentRun.session_id && currentRun.session_id !== target.sessionId) return false
         return isStoppableTarget(
           currentRun,
@@ -390,9 +413,8 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
           allowCommandsRef.current,
           scopeRef.current.actionUserId,
           sessionIdRef.current,
-          inFlightIdsRef.current,
-          stopRequestedIdsRef.current,
-          ignoreInFlightIds,
+          // This batch's own lock keeps none of its later waves from being sent.
+          stopsRef.current.get(target.runId)?.tenure !== target.tenure && locks(stopsRef.current.get(target.runId)),
         )
       })
     }
@@ -408,132 +430,57 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
     const options = { ...scopeRef.current, signal: mergeAbortSignals(scopeRef.current.signal, controller.signal) }
     const isCurrent = () => !options.signal?.aborted && generationRef.current === token && scopeKeyRef.current === expectedScopeKey
 
-    stopAllBusyRef.current = true
-    setStopAllBusy(true)
-    setBatchFeedback(null)
-    const eligibleIds = eligible.map(target => target.runId)
-    const batchOwnedIds = new Set(eligibleIds)
-    markInFlight(eligibleIds, true)
-    setRowErrors(prev => {
-      const next = { ...prev }
-      for (const id of eligibleIds) delete next[id]
-      return next
-    })
-    setRowRefreshErrors(prev => {
-      const next = { ...prev }
-      for (const id of eligibleIds) delete next[id]
-      return next
-    })
+    batchRef.current = eligible
+    setBatch(eligible)
+    setBatchOutcome(null)
+    changeStops(held => { for (const { runId, tenure } of eligible) held.set(runId, { tenure, phase: 'out' }) })
 
-    const succeeded: StopAllTarget[] = []
-    const failed: Array<{ target: StopAllTarget; reason: string }> = []
-    const refreshFailed: Array<{ target: StopAllTarget; reason: string }> = []
-
+    const came = new Map<StopAllTarget, Omit<GivenStop, 'tenure'>>()
     try {
-      const waves = orderStopWaves(eligible)
-      for (const wave of waves) {
+      for (const wave of orderStopWaves(eligible)) {
         if (!isCurrent()) return
-        // Re-validate every wave against live scope, runs, standing, and status right before sending,
-        // ignoring this batch's own in-flight lock so later waves still stop eligible children.
-        const waveTargets = selectLiveTargets(wave, batchOwnedIds)
-        const waveTargetIds = new Set(waveTargets.map(target => target.runId))
-        const skippedIds = wave
-          .filter(target => !waveTargetIds.has(target.runId))
-          .map(target => target.runId)
-        if (skippedIds.length > 0) markInFlight(skippedIds, false)
-        if (waveTargets.length === 0) continue
-
-        const results = await Promise.all(waveTargets.map(async target => {
-          const outcome = await executeRunAction(
+        // Re-validate every wave against live scope, runs, standing, and status right before sending.
+        const waveTargets = selectLiveTargets(wave)
+        for (const target of wave) if (!waveTargets.includes(target)) settleStop(target.runId, target.tenure)
+        const results = await Promise.all(waveTargets.map(async target => ({
+          target,
+          outcome: await executeRunAction(
+            shownRuns,
             target.runId,
             { kind: 'stop' },
             options,
             isCurrent,
             reportActivity,
             run => onChangedRef.current?.(run),
-          )
-          return { target, outcome }
-        }))
+            target.tenure,
+          ),
+        })))
         if (!isCurrent()) return
-        const acceptedIds: string[] = []
-        for (const { target, outcome } of results) {
-          if (!outcome.ok) {
-            const reason = outcome.error ?? t('conversation_ui.surface.queued_card.unknown_reason')
-            failed.push({ target, reason })
-          } else {
-            acceptedIds.push(target.runId)
-            succeeded.push(target)
-            if (outcome.refreshError) {
-              refreshFailed.push({ target, reason: outcome.refreshError })
-            }
-          }
+        for (const { target, outcome: { ok, error, refreshError } } of results) {
+          came.set(target, ok ? { phase: 'accepted', refreshError }
+            : { phase: 'failed', error: error ?? t('conversation_ui.surface.queued_card.unknown_reason') })
         }
-        if (acceptedIds.length > 0) markStopRequested(acceptedIds, true)
       }
-
-      if (!isCurrent()) return
-      if (failed.length > 0) {
-        setRowErrors(prev => ({
-          ...prev,
-          ...Object.fromEntries(failed.map(entry => [entry.target.runId, entry.reason])),
-        }))
-      }
-      if (refreshFailed.length > 0) {
-        setRowRefreshErrors(prev => ({
-          ...prev,
-          ...Object.fromEntries(refreshFailed.map(entry => [entry.target.runId, entry.reason])),
-        }))
-      }
-
-      if (failed.length > 0) {
-        const failedNames = formatTargetList(
-          failed.map(entry => entry.target.label),
-          locale,
-          count => t('conversation_ui.activity.confirm_more', { count }),
-        )
-        const firstReason = failed[0]!.reason
-        const message = succeeded.length === 0
-          ? t('conversation_ui.activity.all_stop_failed', { failed: failed.length, targets: failedNames, reason: firstReason })
-          : refreshFailed.length > 0
-            ? t('conversation_ui.activity.partial_stop_and_refresh_failed', {
-              succeeded: succeeded.length,
-              refreshFailed: refreshFailed.length,
-              failed: failed.length,
-              targets: failedNames,
-              reason: firstReason,
-            })
-            : t('conversation_ui.activity.partial_stop_failed', {
-              succeeded: succeeded.length,
-              failed: failed.length,
-              targets: failedNames,
-              reason: firstReason,
-            })
-        setBatchFeedback({ kind: 'error', message })
-      } else if (refreshFailed.length > 0) {
-        const refreshNames = formatTargetList(
-          refreshFailed.map(entry => entry.target.label),
-          locale,
-          count => t('conversation_ui.activity.confirm_more', { count }),
-        )
-        setBatchFeedback({
-          kind: 'status',
-          message: t('conversation_ui.activity.partial_refresh_failed', {
-            succeeded: succeeded.length,
-            refreshFailed: refreshFailed.length,
-            targets: refreshNames,
-          }),
-        })
-      }
+      if (batchRef.current !== eligible) return
+      const answered = [...came]
+      setBatchOutcome({
+        accepted: answered.flatMap(([target, { phase }]) => phase === 'accepted' ? [target] : []),
+        failed: answered.flatMap(([target, { phase, error }]) => phase === 'failed' ? [{ target, reason: error }] : []),
+        refreshFailed: answered.flatMap(([target, { refreshError }]) => refreshError ? [target] : []),
+      })
     } finally {
       activeControllersRef.current.delete(controller)
       if (generationRef.current === token) {
-        markInFlight(eligibleIds, false)
-        stopAllBusyRef.current = false
-        setStopAllBusy(false)
+        for (const target of eligible) settleStop(target.runId, target.tenure, came.get(target))
+        // Once none of its targets is left another may have been given, which has its own.
+        if (batchRef.current === eligible) {
+          batchRef.current = null
+          setBatch(null)
+        }
       }
       controller.abort()
     }
-  }, [confirmState, locale, markInFlight, markStopRequested, reportActivity, t])
+  }, [changeStops, confirmState, reportActivity, settleStop, shownRuns, t])
 
   if (items.length === 0) return null
 
@@ -563,8 +510,7 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
 
   const quotaItems = items.filter(item => item.quotaRecovery)
   const rowNotices = batchFeedback ? [] : items.flatMap(item => {
-    const error = rowErrors[item.run.id]
-    const refreshError = rowRefreshErrors[item.run.id]
+    const { error, refreshError } = liveStops.get(item.run.id) ?? {}
     if (!error && !refreshError) return []
     return [{ id: item.run.id, label: item.displayLabel, error, refreshError }]
   })
@@ -622,7 +568,7 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
               className="flex flex-wrap gap-[var(--activity-gap)] overflow-y-auto overscroll-contain [--activity-gap:0.25rem] pointer-coarse:[--activity-gap:4px] lg:pointer-coarse:[--activity-gap:0.375rem] max-h-[calc(var(--activity-rows)_*_var(--activity-row)_+_(var(--activity-rows)_-_1)_*_var(--activity-gap))]"
             >
               {items.map(item => {
-                const stopping = inFlightIds.has(item.run.id) || stopRequestedIds.has(item.run.id) || item.run.status === 'cancelling'
+                const { error, refreshError } = liveStops.get(item.run.id) ?? {}
                 return <ConversationActivityChip
                   key={item.run.id}
                   runId={item.run.id}
@@ -631,16 +577,16 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
                     label: item.displayLabel,
                     name: item.baseName,
                     ordinal: item.ordinal,
-                    statusLabel: stopping ? t('conversation_ui.run.stopping') : item.statusLabel,
-                    shortStatus: stopping ? t('conversation_ui.run.stopping') : item.shortStatus,
+                    statusLabel: item.statusLabel,
+                    shortStatus: item.shortStatus,
                     needsAttention: item.needsAttention,
                     idle: item.idle,
-                    stopping,
+                    stopping: item.stopping,
                     canControl: item.canControl,
                     viewOnly: !item.canControl && viewOnlyApplies,
-                    error: rowErrors[item.run.id],
-                    notice: rowRefreshErrors[item.run.id]
-                      ? t('conversation_ui.activity.stop_refresh_failed', { message: rowRefreshErrors[item.run.id] })
+                    error,
+                    notice: refreshError
+                      ? t('conversation_ui.activity.stop_refresh_failed', { message: refreshError })
                       : undefined,
                   }}
                 />
@@ -679,7 +625,7 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
                 <span className="min-w-0 flex-1 break-words">{batchFeedback.message}</span>
                 <button
                   type="button"
-                  onClick={() => setBatchFeedback(null)}
+                  onClick={() => setBatchOutcome(null)}
                   aria-label={t('conversation_ui.activity.dismiss_notice')}
                   className="inline-flex shrink-0 items-center justify-center rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer pointer-coarse:size-[44px]"
                 >

@@ -23,13 +23,27 @@ re-authorized pointers, and grants no write authority to another Space; and ADR
 which reads a capture the caller can already read as an active member of its
 Space, without oversight, and writes it only where the caller holds Project
 write access, under the source Space's copy-out setting for another member's
-content; and the person-scoped readers listed there (for example `GET /me/agents`,
+content; ADR 0041's file copy (`/me/files/:fileId/copies`), which writes a file
+the caller holds in their own Personal Space again into a Project where they hold
+write access, and shares no content row between the Spaces; and the person-scoped readers listed there (for example `GET /me/lists/:list`,
+which reads each membership through that Space's own list, and `GET /me/agents`,
 My Agents), which have no request-Space authority (the browsed Space is ignored),
 answer each Agent only through its own Space's active membership and its content or
 Room execution gate, name only Projects and Rooms the person reads there, and grant
 no write or execution authority in any Space.
 
-**B5** — `space_id` is required on every core data entity. Runtime Context acquisition and Delivery persistence require an explicit Space and reject cross-Space authority drift.
+**B5** — `space_id` is required on every core data entity. Runtime Context acquisition and Delivery persistence require an explicit Space and reject cross-Space authority drift. The one exception among stored domain facts is `file_storage_accounts` ([ADR 0041](decisions/0041-shared-file-authority.md)): it describes a person's storage across Spaces, like a `users` column, and holds a quota and no content.
+
+**B71** — ([ADR 0041](decisions/0041-shared-file-authority.md)) Only the
+`files` module writes the tables of `server/src/db/schema/files.ts` and reaches
+the object store. A stored file carries no visibility, access level or grant.
+Its bytes are opened only for a use: the use's registered site (the module of the
+object that shows the file) answers for this person and this version on every
+request, and `serveFile` takes nothing but that answer. No route returns bytes
+for a file, version, content or location id. The one other reader is a person
+opening their own unfinished upload. Known content is recognised only within one
+Space, and no answer, timing or refusal tells a person that content was already
+stored. `boundaries.test.ts` checks the imports, the writers and who reads objects.
 
 ---
 
@@ -62,6 +76,8 @@ and remain subject to the Project ACL on every read.
 
 **B11** — Successful reads of registered content are written to
 `content_access_logs` only when the viewer differs from the resource owner.
+One reading of an Artifact's file takes many byte requests; it is one record per
+viewer and Artifact in ten minutes.
 The resource owner is the only default reader of that log. Audit records can
 feed health experiences, but never bypass domain read/write governance.
 Agent reads on a person's own behalf are attributed separately in
@@ -112,6 +128,29 @@ a narrowly owned domain join table only when its lifecycle is genuinely
 different. A join table whose columns and vocabulary duplicate
 `object_relations` does not qualify — differing endpoint tables is not a
 lifecycle difference.
+
+**B72** — Source lineage is of text that is in a body, and one unreadable
+Source in it withholds the whole Note (`sourceLineageReadable`). A quote that
+a person puts into a Note as a reference to an annotation is not lineage: the
+body holds its id (`readingExcerpt`), no `provenance_links` row is written, and
+only `ReaderNoteExcerpts.list` tells a reader of the Note what it stands for,
+one by one. To a model only `reader/agentReading.ts` gives such a quote (B73). No other path
+may deliver a quote from `reader_note_excerpts`, and
+no server code writes its words into a body. What an Agent writes from a Source,
+and text captured from one, stays lineage.
+
+**B73** — What a person kept in a stored file (annotations, comments, references
+in a Note) reaches a model only through `reader/agentReading.ts`: the Space's model
+egress held until the commit, the document and the annotation readable by the
+instructing person now, the quote proven against the file, and the release
+recorded for its Run. An Agent writes there only in a person's own direct turn,
+privately, and what a model wrote says so (`origin`). A question from the reader's
+panel sends only what its preview showed, and its words are kept nowhere
+unless the person saves the answer. Until they are forgotten the content gate
+withholds that Run from every read of Runs, its owner's and oversight's too
+(`withheldPredicate`); only the question's own reads show them, to who asked. No
+job tells what it says, and what it cost counts for whoever oversees spending
+without naming the Run to them.
 
 **B12B** — Polymorphic link rows are not proof that an endpoint still exists.
 Every writer validates endpoint space/access through the owning module, and
@@ -239,8 +278,9 @@ server-rendered command name through the child's own `PATH` (ADR 0016 §7).
 Deterministic Verification Engine checks use the
 separate `command_run` frame: it carries a server-defined command and one
 workspace identity, with no shell, no ambient environment, no provider channel
-and a minimal environment. Strict commands have no network; trusted commands
-retain native network access.
+and a minimal environment. Strict commands have no network. Trusted commands
+run natively with the machine's network, except that one with a read-only
+workspace or attachment gets a namespace without network or does not run.
 
 Sources collection code uses the separate Sources-only Host contract in
 [ADR 0026](decisions/0026-sources-isolated-request-execution.md): no workspace
@@ -255,9 +295,12 @@ the strict Host's namespace (ADR 0016), not a behavioural probe.
 workspace.** Its argv comes from a `ValidationRecipe` or a Task's acceptance
 criteria — both authored by Project writers — so dispatching a Task to a paired
 host runs a Project writer's command on the owner's machine. On the built-in
-host the per-Run namespace bounds it; on a paired host it runs natively, which
-is the same trust that host's owner already extends to Runs dispatched there.
-Say so where a recipe is authored; do not treat a recipe as inert data. A strict host constructs an empty-root namespace per request
+host the per-Run namespace bounds it; on a paired host it runs natively, or in
+B13's namespace, which is the same trust that host's owner already extends to Runs dispatched there.
+Say so where a recipe is authored; do not treat a recipe as inert data.
+Commands run before a click on Merge only for a batch made solely by a person
+who has already published an automatic merge that passed exactly those commands
+on that Location and Host; changed commands wait for that person's click. A strict host constructs an empty-root namespace per request
 and fails closed on workspace, namespace or connection failure; the application
 server has no subprocess fallback and no vendor CLI of its own.
 
@@ -332,7 +375,7 @@ retain their identity and authorized Delivery references.
 
 **B23** — The frontend is not an admin-only console. It is the primary user-facing product surface including personal use (capture, review, knowledge reading, assistant chat). Design for non-technical users.
 
-**B24** — Raw capture inputs (quick thoughts, inbox drops, file imports, chat captures) must enter via `ActivityRecord` first. Editor-owned user documents such as Notes and diary entries are durable product documents, not raw input records, and may write their owning domain tables directly. Any extraction from those documents into Memory, KnowledgeItem, Runtime Context acquisition, or FlashCard must still go through the proposal/sources flow. KnowledgeItem rows must not automatically enter Memory or an accepted Runtime Context Delivery.
+**B24** — Raw capture inputs (quick thoughts, inbox drops, file imports, chat captures) must enter via `ActivityRecord` first. Editor-owned user documents such as Notes and diary entries are durable product documents, not raw input records, and may write their owning domain tables directly. A file a person imports into a place they name is such a document, not a raw capture: it goes through the `files` module (B71), and no `ActivityRecord` stands in front of it. Any extraction from those documents into Memory, KnowledgeItem, Runtime Context acquisition, or FlashCard must still go through the proposal/sources flow. KnowledgeItem rows must not automatically enter Memory or an accepted Runtime Context Delivery.
 
 **B24A** — The Activity Inbox holds pointers, never content. Any module that wants user attention delivers a clearable notification row into `ActivityRecord`; the content itself lives in that module's own reading surface (e.g. Sources-derived digests read in Library, not in Inbox). Inbox rows disappear when handled; the underlying content stays where it lives and remains revisitable from its owning surface.
 
@@ -361,7 +404,8 @@ into the copy's `config.toml` before spawn. `RAINVER_STRICT_SANDBOX=1` is still
 exported for anything downstream that reads it. A
 nested vendor sandbox does not fail. It stacks a read-only policy over the Run's own workspace
 (ADR 0016 §2) unless that config.toml switch is present. **Trusted** is a paired
-personal machine: native process spawn, no namespace, the machine's own login
+personal machine: native process spawn, no namespace unless a Run or command
+has a read-only workspace or attachment (ADR 0016 §3), the machine's own login
 state (from B68, reached through the Agent's own runtime profile rather than
 the machine's `HOME`) unless the Run carries an explicit ModelProvider binding
 (see B67). Host liveness and Location `execution_ready` are separate facts,
@@ -396,7 +440,7 @@ data, never used for access control, mount resolution, or identity. A Folder
 is logical and may have multiple Locations; no old Folder host/path column may
 be reintroduced.
 
-**B65** — New isolated Conversation/delegation contracts follow [ADR 0029](decisions/0029-isolated-execution-workspaces.md): execution is in a Host-owned worktree; completion intent, Agent checks on an exact saved tree and controlled integration precede its final answer, with independent durable cleanup. Native-session publication is an authorized Operation Core command issued by the active Agent. A Host-checked publication blocked by the target lease may hand off that exact checked tree, target and plan to the controlled integration Job before the Run ends (ADR 0029). The Job requires successful Run completion and rechecks current authority and Git proof; it cannot start another Agent. A serial delegated writer may continue in its coordinator's conversation workspace under the Host's exclusive worktree lease but never prepares or publishes that batch; a read-only delegated review may read that worktree only through an enforced read-only mount at a frozen, Host-verified commit; parallel or otherwise unproven placements keep isolated forks (ADR 0029, "Delegated workspace placement"). Publication terminal values (`merged`/`no_changes`) establish landing, not temporary-resource release. New landing records carry the existing integration identity into cleanup; only confirmed reclamation completes a temporary lifecycle, and an active publisher never waits for its own cwd to exit. Current lifecycle-managed primary conversation workspaces are retained for reuse. Legacy contracts retain the following behavior.
+**B65** — New isolated Conversation/delegation contracts follow [ADR 0029](decisions/0029-isolated-execution-workspaces.md): execution is in a Host-owned worktree; completion intent, Agent checks on an exact saved tree and controlled integration precede its final answer, with independent durable cleanup. Native-session publication is an authorized Operation Core command issued by the active Agent. A Host-checked publication blocked by the target lease may hand off that exact checked tree, target and plan to the controlled integration Job before the Run ends (ADR 0029). The Job requires successful Run completion and rechecks current authority and Git proof; it cannot start another Agent. A person's own background merge may be carried out by that Job without an Agent only on the Folder's declared command checks, run by the server on the exact candidate; anything needing a decision or repair goes to the original conversation Agent (hosts.md, "Automatic background merge"). A serial delegated writer may continue in its coordinator's conversation workspace under the Host's exclusive worktree lease but never prepares or publishes that batch; a read-only delegated review may read that worktree only through an enforced read-only mount at a frozen, Host-verified commit; parallel or otherwise unproven placements keep isolated forks (ADR 0029, "Delegated workspace placement"). Publication terminal values (`merged`/`no_changes`) establish landing, not temporary-resource release. New landing records carry the existing integration identity into cleanup; only confirmed reclamation completes a temporary lifecycle, and an active publisher never waits for its own cwd to exit. Current lifecycle-managed primary conversation workspaces are retained for reuse. Legacy contracts retain the following behavior.
 
 On an execution host a change lands without a per-change approval.
 A Conversation turn edits its Location in place. A Task Run's change reaches
@@ -473,7 +517,8 @@ where the container is the Conversation for a Room turn, a direct chat in a
 Project, or a dedicated personal chat that requires its own private Session.
 Other direct chats are scoped to their owner. Workspace runs use the WorkspaceLocation. Two Agents on one machine, and one
 Agent in two Rooms, share none of it. The machine's login still serves them
-all: it stays in one login home per host × installation, reached through the
+all: it stays in one login home per host × installation (an added account is its
+own installation and its profiles end in `ambient.<id>`), reached through the
 vendor's separate credential-directory selector when declared, otherwise a
 credential-file link. When the account depends on its absolute path, the
 link can be a process-local, read-only mount of the declared files at their
@@ -528,7 +573,7 @@ account instead of the subscription this profile was given.
 
 **B-R2** — `Run.mode` includes `live` (real execution, persists changes) and `dry_run` (preview, no persistent changes, artifacts not saved).
 
-**B-R3** — Artifact export is explicit: every artifact has a relative `storage_path` and/or `content`; `GET /api/v1/artifacts/{id}/export` returns a file download. Artifact files live in persistent storage (`<RAINVER_HOME>/storage/artifacts`, overridable by `ARTIFACT_STORAGE_ROOT`), not sandbox working directories.
+**B-R3** — Artifact export is explicit: every artifact has `content` and/or one file: a stored one (`file_version_id`, B71) or one at a relative `storage_path`, never both; `GET /api/v1/artifacts/{id}/export` returns a file download. Artifact files live in persistent storage (`<RAINVER_HOME>/storage/artifacts`, overridable by `ARTIFACT_STORAGE_ROOT`), not sandbox working directories.
 
 **B-R4** — `Proposal` has explicit temporal fields: `created_at`, `reviewed_at`, `review_deadline` (soft, optional), `expires_at`, and computed `expired` (true when `expires_at` passed and status is still `pending`). `urgency` field (`low|normal|high|critical`) affects sort order.
 
@@ -637,7 +682,10 @@ account matching never widens another Host's or user's read/spend authority.
 in its stable host-local HOME, outside versioned program directories. Upgrade,
 reinstall, rollback, pruning and binary removal preserve that state; rollback
 changes binaries, not user data. The machine's `own` CLI and other adapters or
-hosts remain separate. Credentials never travel through the server; this is
+hosts remain separate, as is each added account of a copy, which has a login
+home of its own (`own~<id>`, `managed:<version>~<id>`). A Run uses the account its
+Profile names or stops; no other login replaces it, and nothing switches the
+machine's own login. Credentials never travel through the server; this is
 local continuity of one managed installation.
 
 **B49** — No API of Rainver's returns a runtime credential's value, and none

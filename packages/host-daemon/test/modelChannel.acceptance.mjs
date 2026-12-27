@@ -153,7 +153,7 @@ async function launch(mode, egress, channel, extra = {}) {
     ambient: { PATH: process.env.PATH, UPSTREAM_PROVIDER_KEY: UPSTREAM_KEY },
     isolation: { sandbox_mode: 'read_write', egress_profile: egress }, egress: {},
     profileDir: null, loginHome: null, toolTree: null, runtimeRoot: resolve(here, '../..'),
-    readOnlyExecutables: [process.execPath],
+    readOnlyExecutables: [{ path: process.execPath }],
     modelChannel: handle ?? undefined,
   });
   assert.ok(!plan.args.join('\n').includes(LEASE_TOKEN), 'the lease token is never on argv');

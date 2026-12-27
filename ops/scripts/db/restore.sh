@@ -71,11 +71,7 @@ local_compose_prepare_prod_server_image
 local_compose_restore_preflight "$PGDB" >/dev/null
 
 echo "WARNING: This will replace the active database '$PGDB' (mode: $MODE)."
-read -r -p "Type 'yes' to continue: " confirm
-if [[ "$confirm" != "yes" ]]; then
-  echo "Aborted."
-  exit 1
-fi
+local_compose_confirm || exit 1
 
 local_compose_require_stopped_applications "DB restore" "$FORCE_RUNNING"
 restore_database "$DUMP_FILE" "DB restore" "$FORCE_RUNNING"

@@ -58,6 +58,7 @@ import {
   assertTargetRunnable,
   boundedRunMode,
 } from "./validation.js";
+import { arrayValue, numberValue } from "../routeUtils/values.js";
 
 interface PersistSelectedRunRequestInput {
   identity: SpaceUserIdentity;
@@ -831,7 +832,7 @@ export class EvolutionRepository {
       strategyAssetId: row.selected_strategy_asset_id,
       strategyKey: row.strategy_key,
       strategyName: row.strategy_name,
-      inputSignalIds: jsonArray(row.input_signal_ids_json),
+      inputSignalIds: arrayValue(row.input_signal_ids_json),
       decisionReason: row.decision_reason,
     };
   }
@@ -1138,11 +1139,11 @@ function selectorDecisionToOut(row: EvolutionSelectorDecisionRow): Record<string
     selected_strategy_asset_id: row.selected_strategy_asset_id,
     selected_strategy_key: row.selected_strategy_key,
     selected_strategy_name: row.selected_strategy_name,
-    candidate_strategy_ids: jsonArray(row.candidate_strategy_ids_json),
-    input_signal_ids: jsonArray(row.input_signal_ids_json),
+    candidate_strategy_ids: arrayValue(row.candidate_strategy_ids_json),
+    input_signal_ids: arrayValue(row.input_signal_ids_json),
     decision_reason: row.decision_reason,
     score_trace_json: objectValue(row.score_trace_json),
-    rejected_reasons_json: jsonArray(row.rejected_reasons_json),
+    rejected_reasons_json: arrayValue(row.rejected_reasons_json),
     created_at: dateIso(row.created_at) ?? new Date(0).toISOString(),
   };
 }
@@ -1160,14 +1161,14 @@ function experienceToOut(row: EvolutionExperienceRow): Record<string, unknown> {
     source_proposal_id: row.source_proposal_id,
     experience_key: row.experience_key,
     summary: row.summary,
-    trigger_signals: jsonArray(row.trigger_signals_json),
+    trigger_signals: arrayValue(row.trigger_signals_json),
     outcome_status: row.outcome_status,
     confidence_score: Number(row.confidence_score ?? 0),
     blast_radius_json: objectValue(row.blast_radius_json),
     validation_trace_json: objectValue(row.validation_trace_json),
     execution_trace_json: objectValue(row.execution_trace_json),
-    lessons: jsonArray(row.lessons_json),
-    anti_patterns: jsonArray(row.anti_patterns_json),
+    lessons: arrayValue(row.lessons_json),
+    anti_patterns: arrayValue(row.anti_patterns_json),
     environment_fingerprint_json: objectValue(row.environment_fingerprint_json),
     provenance_type: row.provenance_type,
     created_at: dateIso(row.created_at) ?? new Date(0).toISOString(),
@@ -1222,17 +1223,6 @@ function statusForNumericGoal(value: number, goal: Record<string, unknown>): str
   if (max !== null && value > max) return "failed";
   if (min !== null || max !== null) return "passed";
   return "observed";
-}
-
-function numberValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value !== "string" || value.trim() === "") return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function jsonArray(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
 }
 
 function count(row: { total?: unknown; recent_signal_count?: unknown } | undefined): number {

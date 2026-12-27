@@ -1,6 +1,6 @@
 import { channelTopicSql } from "./sourceConnectionScheduler.js";
 import { excerptHead } from "../../text.js";
-import {assertLegacySourceOwner} from './goals/compatibility.js';
+import {assertLegacySourceOwner} from './goals/scheduleOwnership.js';
 import {withQueryableTransaction} from '../routeUtils/common.js';
 import { readingStatusSql } from "./readingIdentity.js";
 import { SourceItemUserStateStore } from "./readingState.js";
@@ -23,14 +23,16 @@ import {
   type SpaceUserIdentity,
 } from "../routeUtils/common.js";
 import { SourceExtractionWorker } from "./extractionWorker.js";
-import { ITEM_FETCH_JOB_SQL } from "./extractionJobScope.js";
+import { ITEM_FETCH_JOB_SQL, JOINABLE_FETCH_TYPES_SQL, joinedTextRequestSql, refetchedSql } from "./extractionJobScope.js";
+import { deletableItems } from "./itemManagement.js";
+import { currentPdfOriginal } from "./pdfOriginals.js";
+import { assertPdfVersionReadable, queueStoredPdfText } from "./pdfTextJobs.js";
 import type { OutboundGuard } from "./outboundUrlSafety.js";
 import { upsertCanonicalEvidence } from "./evidenceIdentity.js";
 import { runCustomSourceHandlerScanJob } from "./customSources/customSourceScanWorker.js";
 import { RECIPE_SCAN_JOB_IMPLEMENTATION, runSourceRecipeScanJob } from "./sourceRecipes/recipeScanWorker.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
-import {
-  contentAccessLevelSql,
+import {contentFullReadSql, contentAccessLevelSql,
   contentReadSql,
 } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
@@ -98,10 +100,8 @@ const EVIDENCE_LINK_TYPES = new Set([
   "used_in_context",
 ]);
 const EVIDENCE_STATUSES = new Set(["candidate", "active", "rejected", "archived"]);
-const SOURCE_ITEM_LIBRARY_STATUSES = new Set(["open", "new", "triaged", "selected", "ignored", "archived"]);
 const SOURCE_ITEM_READ_STATUSES = new Set(["unread", "skimmed", "read", "discussed"]);
 const SOURCE_ITEM_ACCESS = contentResourceDefinition("source_item")!;
-const EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
 
 const CONNECTION_SUBSCRIPTION_SELECT = [
   "scus.status AS subscription_status",
@@ -115,7 +115,6 @@ const CONNECTION_SUBSCRIPTION_SELECT = [
 function itemColumnsWithCurrentUserState(itemAlias: string): string {
   return [
     itemColumnsForAlias(itemAlias),
-    "suis.library_status",
     `${readingStatusSql(itemAlias, "suis")} AS read_status`,
     "suis.first_opened_at",
     "suis.last_opened_at",
@@ -214,7 +213,6 @@ export class PgSourcesRepository {
   ) {}
 
   async listItems(identity: SpaceUserIdentity, filters: {
-    libraryStatus: string | null;
     readStatus: string | null;
     contentState: string | null;
     connectionId: string | null;
@@ -233,16 +231,6 @@ export class PgSourcesRepository {
       params.push(value);
       return `$${params.length}`;
     };
-    if (filters.libraryStatus) {
-      if (!SOURCE_ITEM_LIBRARY_STATUSES.has(filters.libraryStatus)) {
-        throw new HttpError(422, "library_status must be one of: open, new, triaged, selected, ignored, archived");
-      }
-      if (filters.libraryStatus === "open") {
-        clauses.push("COALESCE(suis.library_status, 'new') NOT IN ('ignored', 'archived')");
-      } else {
-        clauses.push(`COALESCE(suis.library_status, 'new') = ${add(filters.libraryStatus)}`);
-      }
-    }
     if (filters.readStatus) {
       if (!SOURCE_ITEM_READ_STATUSES.has(filters.readStatus)) {
         throw new HttpError(422, "read_status must be one of: unread, skimmed, read, discussed");
@@ -292,7 +280,8 @@ export class PgSourcesRepository {
        ORDER BY si.last_seen_at DESC, si.created_at DESC, si.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, filters.limit, filters.offset],
     );
-    return page(rows.rows.map(itemOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
+    const deletions = await deletableItems(this.db, identity, rows.rows.map((row) => row.id));
+    return page(rows.rows.map((row) => ({ ...itemOut(row), deletion: deletions.get(row.id) ?? null })), countFromRow(total.rows[0]), filters.limit, filters.offset);
   }
 
   /**
@@ -434,39 +423,17 @@ export class PgSourcesRepository {
     const item = await this.getItemRow(identity, itemId, true);
     if (!item) throw new HttpError(404, "Source item not found");
     const action = requiredString(body.action, "action");
-    if (action === "queue_content" || action === "archive_snapshot") {
-      const contentState = action === "queue_content" ? "content_queued" : "snapshot_queued";
-      const retention = action === "queue_content" ? "full_text" : "full_snapshot";
-      const jobType = action === "queue_content" ? "extract_text" : "snapshot";
-      await this.enforceItemRetentionPolicy(identity, item, retention);
-      // The same fetch already pending (a collection's own follow-up or an earlier request) is that one job:
-      // a repeat neither queues a second nor rewrites the item's state under it.
-      if (await this.hasActiveItemJob(identity, item.id, jobType)) return this.getItem(identity, itemId);
-      await this.db.query(
-        `UPDATE source_items SET content_state = $3, retention_policy = $4, updated_at = $5 WHERE space_id = $1 AND id = $2`,
-        [identity.spaceId, itemId, contentState, retention, new Date().toISOString()],
-      );
-      await this.createJob({ identity, connectionId: item.connection_id, sourceItemId: item.id, jobType, metadata: { action } });
-      return this.getItem(identity, itemId);
+    if (action === "queue_content" || action === "archive_snapshot" || action === "extract_text") {
+      return withQueryableTransaction(this.db, (tx) => new PgSourcesRepository(tx, this.config, this.guard).queueItemContent(identity, itemId, action, body));
     }
-    if (action === "mark_selected" || action === "mark_ignored" || action === "read_later" || action === "mark_discussed") {
-      const libraryStatus = action === "mark_selected"
-        ? "selected"
-        : action === "mark_ignored"
-          ? "ignored"
-          : action === "read_later"
-            ? "triaged"
-            : null;
-      const readStatus = action === "mark_discussed" ? "discussed" : null;
+    if (action === "mark_discussed") {
       await new SourceItemUserStateStore(this.db).upsert(identity, itemId, {
-        libraryStatus,
-        readStatus,
+        readStatus: "discussed",
         firstOpenedAt: null,
         lastOpenedAt: null,
         progress: null,
-        // Selecting, discussing or saving for later is the reader's own
-        // reach, whatever section first showed them the item.
-        readOrigin: action === "mark_ignored" ? null : "library",
+        // Discussing an item is the reader's own reach, whatever section first showed it to them.
+        readOrigin: "library",
       });
       return this.getItem(identity, itemId);
     }
@@ -486,6 +453,62 @@ export class PgSourcesRepository {
       return this.getItem(identity, itemId);
     }
     throw new HttpError(422, "Unsupported source action");
+  }
+
+  /**
+   * Runs in a transaction under the item's lock, which saving a fetched PDF takes too: what the item has saved, and the
+   * right to it, are judged and written against the same state, so a first archive landing meanwhile is not undone.
+   */
+  private async queueItemContent(identity: SpaceUserIdentity, itemId: string, action: "queue_content" | "archive_snapshot" | "extract_text", body: Record<string, unknown>) {
+    await this.db.query("SELECT id FROM source_items WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE", [identity.spaceId, itemId]);
+    const item = await this.getItemRow(identity, itemId, true);
+    if (!item) throw new HttpError(404, "Source item not found");
+    // `extract_text` asks for the text itself. The other two save the original: a page's text comes with it, a PDF's does not.
+    const archives = action === "archive_snapshot", wantsText = action === "extract_text";
+    const contentState = archives ? "snapshot_queued" : "content_queued";
+    const retention = archives ? "full_snapshot" : "full_text";
+    const jobType = archives ? "snapshot" : "extract_text";
+    await this.enforceItemRetentionPolicy(identity, item, retention);
+    const saved = await currentPdfOriginal(this.db, identity.spaceId, item.id);
+    if (saved && !item.source_uri && (!wantsText || body.refetch === true)) {
+      throw new SourceObjectRefusal(422, "This file was uploaded; there is no address to fetch it from again");
+    }
+    if (wantsText) {
+      // The text of a saved PDF is that version's content: asking for it takes reading that very version.
+      if (saved) await assertPdfVersionReadable(this.db, identity, item.id, saved.snapshot_id);
+      // The request joins whichever fetch of this item is under way; the worker rereads it before settling, and takes
+      // the text of what that fetch saves only if this person may read it.
+      const joined = await this.db.query(
+        `UPDATE extraction_jobs SET metadata_json=${joinedTextRequestSql("$3::boolean", "$4")}
+          WHERE space_id=$1 AND source_item_id=$2 AND job_type IN ${JOINABLE_FETCH_TYPES_SQL} AND status IN ('pending','running') AND ${ITEM_FETCH_JOB_SQL} RETURNING id`,
+        [identity.spaceId, item.id, body.refetch === true, identity.userId]);
+      if (joined.rows.length) return this.getItem(identity, itemId);
+      // A saved PDF's text is local work on that version: no fetch, and the item stays as saved as it is.
+      if (saved && body.refetch !== true) {
+        await queueStoredPdfText(this.db, { identity, itemId: item.id, snapshotId: saved.snapshot_id, source: "item_action" });
+        return this.getItem(identity, itemId);
+      }
+    } else if (!archives) {
+      // Saving the content again joins a text request that may otherwise settle from what was saved meanwhile.
+      await this.db.query(
+        `UPDATE extraction_jobs SET metadata_json=${refetchedSql}
+          WHERE space_id=$1 AND source_item_id=$2 AND job_type='extract_text' AND status IN ('pending','running')
+            AND metadata_json->'text_requested'='true'::jsonb AND metadata_json->'refetch' IS DISTINCT FROM 'true'::jsonb AND ${ITEM_FETCH_JOB_SQL}`,
+        [identity.spaceId, item.id]);
+    }
+    // The same fetch already pending (a collection's own follow-up or an earlier request) is that one job:
+    // a repeat neither queues a second nor rewrites the item's state under it. Saving a link's content is that same
+    // fetch as the link's first one (`manual_url`).
+    if (await this.hasActiveItemJob(identity, item.id, archives ? ["snapshot"] : ["extract_text", "manual_url"])) return this.getItem(identity, itemId);
+    await this.db.query(
+      // Saving an archived PDF again keeps it archived; a page is retained as this action saves it.
+      `UPDATE source_items SET content_state = $3, updated_at = $5,
+          retention_policy = CASE WHEN $6::boolean AND retention_policy IN ('full_snapshot', 'archived') THEN retention_policy ELSE $4 END
+        WHERE space_id = $1 AND id = $2`,
+      [identity.spaceId, itemId, contentState, retention, new Date().toISOString(), saved !== null],
+    );
+    await this.createJob({ identity, connectionId: item.connection_id, sourceItemId: item.id, jobType, metadata: { action, ...(wantsText ? { text_requested: true, text_requesters: [identity.userId] } : {}), ...(body.refetch === true ? { refetch: true } : {}) } });
+    return this.getItem(identity, itemId);
   }
 
   async updateItem(identity: SpaceUserIdentity, itemId: string, body: Record<string, unknown>) {
@@ -1184,8 +1207,7 @@ export class PgSourcesRepository {
             WHERE ee.space_id = $1
               AND ee.id::text = ANY($2::text[])
               AND ee.deleted_at IS NULL
-              AND ${contentReadSql("extracted_evidence", "ee", "$3")}
-              AND ${contentAccessLevelSql({ definition: EVIDENCE_ACCESS, alias: "ee", userExpr: "$3" })} = 'full'
+              AND ${contentFullReadSql("extracted_evidence", "ee", "$3")}
               AND ${evidenceProvenanceReadableClause("ee", "$3", true)}`,
           [identity.spaceId, evidenceIds, identity.userId],
         )
@@ -1467,6 +1489,7 @@ export class PgSourcesRepository {
     return row ?? null;
   }
 
+  /** Work a person asked for: whoever that was pays for what it saves. */
   private async createJob(input: { identity: SpaceUserIdentity; connectionId: string | null; sourceItemId: string | null; jobType: string; metadata: Record<string, unknown> }) {
     const now = new Date().toISOString();
     const result = await this.db.query<ExtractionJobRow>(
@@ -1475,21 +1498,21 @@ export class PgSourcesRepository {
          metadata_json, created_at
        ) VALUES ($1, $2, $3, $4, $5, 'pending', $6::jsonb, $7)
        RETURNING ${JOB_COLUMNS}`,
-      [randomUUID(), input.identity.spaceId, input.connectionId, input.sourceItemId, input.jobType, JSON.stringify(input.metadata), now],
+      [randomUUID(), input.identity.spaceId, input.connectionId, input.sourceItemId, input.jobType, JSON.stringify({ ...input.metadata, requested_by_user_id: input.identity.userId }), now],
     );
     return jobOut(result.rows[0]!);
   }
 
-  private async hasActiveItemJob(identity: SpaceUserIdentity, sourceItemId: string, jobType: string) {
+  private async hasActiveItemJob(identity: SpaceUserIdentity, sourceItemId: string, jobTypes: string[]) {
     const result = await this.db.query<{ id: string }>(
       `SELECT id FROM extraction_jobs
         WHERE space_id = $1
           AND source_item_id = $2
-          AND job_type = $3
+          AND job_type = ANY($3::varchar[])
           AND status IN ('pending', 'running')
           AND ${ITEM_FETCH_JOB_SQL}
         LIMIT 1`,
-      [identity.spaceId, sourceItemId, jobType],
+      [identity.spaceId, sourceItemId, jobTypes],
     );
     return Boolean(result.rows[0]);
   }

@@ -17,20 +17,29 @@ export function readingHref(item: Pick<ReadingItem, 'source_item_id' | 'reader_o
 
 /** Reader link that returns to an exact Reading list or topic view (scope,
  * read-state view and topic filter), validated again by readingReturnTo. */
-export function readingHrefReturning(item: Pick<ReadingItem, 'source_item_id' | 'reader_origin' | 'topic_change'>, returnTo: string) {
-  return readerHrefFor(item.source_item_id, item.reader_origin, returnTo, item.topic_change?.id)
+export function readingHrefReturning(item: Pick<ReadingItem, 'source_item_id' | 'reader_origin' | 'topic_change'>, returnTo: string, allSpaces = false) {
+  return readerHrefFor(item.source_item_id, item.reader_origin, returnTo, item.topic_change?.id, allSpaces)
 }
 
-/** The same Reader link from the ids a kept Reading list holds (see readingSequence). */
-export function readerHrefFor(itemId: string, origin: ReadingItem['reader_origin'], returnTo: string, changeId?: string | null) {
-  const query=new URLSearchParams({from:origin,returnTo});if(changeId)query.set('change',changeId);return `/library/items/${itemId}?${query}`
+/** The same Reader link from the ids a kept Reading list holds (see readingSequence). `all` says the list
+ * was over every Space, so the way back is that list and not the one of the document's Space. */
+export function readerHrefFor(itemId: string, origin: ReadingItem['reader_origin'], returnTo: string, changeId?: string | null, allSpaces = false) {
+  const query=new URLSearchParams({from:origin,returnTo});if(changeId)query.set('change',changeId);if(allSpaces)query.set('all','1');return `/library/items/${itemId}?${query}`
 }
 
 export function projectReaderHref(project:string,item:string,back:string,version?:string|null){return `/library/items/${encodeURIComponent(item)}?${new URLSearchParams({from:'project',projectId:project,returnTo:back,...(version?{version}:{})})}`}
 
+/** Reader link for a row of a Project's Reading list: the retained original, or the exact topic update that row delivers
+ * (its confirmation belongs to the current document, so a fixed version is not asked for). */
+export function projectReadingHref(project:string,item:Pick<ReadingItem,'source_item_id'|'topic_change'>,back:string){
+  const href=projectReaderHref(project,item.source_item_id,back)
+  return item.topic_change?`${href}&change=${encodeURIComponent(item.topic_change.id)}`:`${href}&original=1`
+}
+
 // q is the submitted Reading search: trimmed, at most the search field's 500
 // UTF-16 units, no control characters. It is only ever read back as a filter.
-const LIST_PARAMS: Record<string, RegExp> = { ops_offset:/^(?:[0-9]{1,4}|10000)$/,tab:/^(?:overview|materials|following|deep)$/,favorite:/^only$/,composition:/^[\w-]{1,64}$/,settings: /^reading$/,  view: /^(?:pending|read|all)$/, sort: /^oldest$/, topic: /^[\w-]{1,64}$/, topic_selection: /^(?:important|all)$/, q: /^[^\s\u0000-\u001F\u007F](?:[^\u0000-\u001F\u007F]{0,498}[^\s\u0000-\u001F\u007F])?$/ }
+const LIST_PARAMS: Record<string, RegExp> = { ops_offset:/^(?:[0-9]{1,4}|10000)$/,tab:/^(?:overview|materials|recent|following|deep|search)$/,in:/^[\w-]{1,64}$/,favorite:/^only$/,composition:/^[\w-]{1,64}$/,settings: /^reading$/,  view: /^(?:pending|read|all)$/, sort: /^oldest$/, topic: /^[\w-]{1,64}$/, topic_selection: /^(?:important|all)$/, q: /^[^\s\u0000-\u001F\u007F](?:[^\u0000-\u001F\u007F]{0,498}[^\s\u0000-\u001F\u007F])?$/ }
+const ITEM_PARAMS = { status: /^(?:new|triaged|selected|ignored)$/, q: LIST_PARAMS.q }
 const ANALYSIS_PARAMS = {archive:/^theme$/,briefing:/^[\w-]{1,64}$/,date:/^\d{4}-\d{2}-\d{2}$/,analysis:/^[\w-]{1,64}$/,analysisVersion:/^[\w-]{1,64}$/}
 const TOPIC_PARAMS: Record<string, RegExp> = { selection: /^(?:important|all)$/ }
 /** Only known keys with known values, each once, in a canonical encoding. */
@@ -76,6 +85,8 @@ export function readingReturnTo(value: string | null, projectId?: string | null)
     if(query.has('briefing')&&query.get('archive')!=='theme')return null
     return validEditionDate(query.get('date')??undefined)&&boundedQuery(list[1], {...LIST_PARAMS,...ANALYSIS_PARAMS}) ? value : null
   }
+  const items = /^\/library\/items(?:\/(?:articles|emails|videos|podcasts|pdfs))?(?:\?([^?]*))?$/.exec(value)
+  if (items) return !projectId && boundedQuery(items[1], ITEM_PARAMS) ? value : null
   const topic = /^(?:\/library\/reading|\/projects\/[\w-]+\/sources)\/goals\/[\w-]{1,64}(?:\?([^?]*))?$/.exec(value)
   if (topic) return boundedQuery(topic[1], TOPIC_PARAMS) ? value : null
   return value === '/library/reading' || /^\/projects\/[\w-]+\/research\?tab=reading$/.test(value) || /^\/projects\/[\w-]+\/sources(?:\?tab=(?:candidates|settings))?$/.test(value) ? value : null

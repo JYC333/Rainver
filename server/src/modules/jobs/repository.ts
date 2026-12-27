@@ -1,4 +1,4 @@
-import {hasJobEffectAuthority,authorizeJobEffect} from './effectAuthority.js';
+import {hasJobEffectAuthority,authorizeJobEffect,JobEffectLeaseLost} from './effectAuthority.js';
 import {withQueryableTransaction} from '../routeUtils/common.js';
 import {HttpError} from '../routeUtils/common.js';
 import {withRunTerminalOwner} from '../systemActions/operations/proposalTransitions.js';
@@ -11,9 +11,10 @@ import {
   redactEvidenceText,
   sanitizeEvidenceJson,
 } from "../runs/evidenceRedaction.js";
-import { PgRunRepository } from "../runs/repository.js";
+import { QUESTION_FORGET_JOB } from "../runs/readerQuestionContract.js";
+import { jobsOfWithheldRuns } from "./withheldJobs.js";
 import { wakeJobWorkers } from "./wakeSignal.js";
-import { JOB_HANDLER_HEARTBEAT_INTERVAL_MS } from "./handlerRegistry.js";
+import { JOB_HANDLER_HEARTBEAT_INTERVAL_MS, type JobEnvelopeForHandler } from "./handlerRegistry.js";
 import { currentAgentRunJobSql, RUN_CANCELLATION_RECONCILE_JOB, SUPERSEDED_AGENT_RUN_JOB } from "./agentRunGeneration.js";
 
 
@@ -26,6 +27,14 @@ import { currentAgentRunJobSql, RUN_CANCELLATION_RECONCILE_JOB, SUPERSEDED_AGENT
  * repeated. A `jobs`-row predicate, for read models.
  */
 export const JOB_RETRY_DUE_SQL = `status = 'pending' AND attempts > 0 AND attempts < max_attempts AND scheduled_at <= now() AND result_json->>'source_dispatch' IS DISTINCT FROM 'started'`;
+
+export type RunJobSettlement = (
+  db: Queryable,
+  spaceId: string,
+  runId: string,
+  ending: { status: "cancelled" | "failed"; error_code: string; error_text: string; completed_at: string },
+  agentJobId?: string,
+) => Promise<void>;
 
 export type JobStatus =
   | "pending"
@@ -103,17 +112,8 @@ const JOB_SELECT_COLUMNS = `
 /** Job types that perform a Run: their job ending without it ends the Run.
  * The one registration shared by the queue and the public `job.cancel` operation. */
 export const RUN_BACKED_JOB_TYPES: ReadonlySet<string> = new Set(["agent_run", "provider_task_run", "daily_capture_report", "research_query_evaluation"]);
-/** A completed Run or a parked Run has no work left on this Job. */
-const RUN_NOT_ENDED_BY_JOB = new Set([
-  "succeeded",
-  "failed",
-  "degraded",
-  "cancelled",
-  "orphaned",
-  "waiting_for_review",
-  "waiting_for_dependency",
-]);
-
+/** Nobody ends these: words that are to go would stay. `reopenQuestionForgetting` opens those that failed. */
+const NEVER_CANCELLED_JOB_TYPES: ReadonlySet<string> = new Set([QUESTION_FORGET_JOB]);
 const CURRENT_AGENT_RUN_JOB = currentAgentRunJobSql();
 
 /** The current agent Run job owes its launched latest attempt stop reconciliation. */
@@ -122,37 +122,6 @@ const LAUNCHED_AGENT_RUN_ACTIVE = `(${CURRENT_AGENT_RUN_JOB} AND EXISTS(SELECT 1
     AND a.attempt_number=(SELECT max(latest.attempt_number) FROM run_attempts latest WHERE latest.run_id=r.id AND latest.space_id=r.space_id))))`;
 /** An exhausted agent_run job whose launched attempt still runs keeps a reserved stop-reconciliation claim. */
 const STOP_CLAIM_RESERVED = `(attempts >= max_attempts AND job_type='agent_run' AND ${LAUNCHED_AGENT_RUN_ACTIVE})`;
-
-/**
- * Ends the Run a job was going to perform, through the Run repository's one
- * terminal write — proposals, attempt, locks — never by writing `runs`
- * here. A Run already ended, or parked for a person's decision, is left
- * alone, as is a failure of a Run whose committed stop still has its active
- * canceller (`cancellationOwnsRun`): that canceller settles it `cancelled`.
- * Callers hold the Run row (`lockBackingRun`). Finalization, and with it the
- * Task's settlement, follows from the jobs worker's sweep of unfinalized Task Runs.
- */
-async function endRunBehindJob(
-  db: Queryable,
-  spaceId: string,
-  runId: string,
-  ending: { status: "cancelled" | "failed"; error_code: string; error_text: string; completed_at: string },
-  agentJobId?: string,
-): Promise<void> {
-  const runs = new PgRunRepository(db);
-  const run = await runs.getRun(spaceId, runId);
-  if (!run || RUN_NOT_ENDED_BY_JOB.has(run.status)) return;
-  if (ending.status === "failed" && await runs.cancellationOwnsRun(spaceId, runId)) return;
-  await runs.markRunTerminal({
-    run_id: runId,
-    space_id: spaceId,
-    status: ending.status,
-    output_json: {},
-    error_json: { error_code: ending.error_code, error_text: ending.error_text },
-    completed_at: ending.completed_at,
-    expected_agent_job_id: agentJobId,
-  });
-}
 
 /**
  * A job scheduled for later is not claimable yet, so enqueuing one must not
@@ -175,13 +144,18 @@ async function lockBackingRun(db: Queryable, jobId: string, nonWaiting = false):
 }
 
 export class PgJobQueueRepository {
-  constructor(private readonly db: Queryable) {}
+  constructor(private readonly db: Queryable, private readonly settleRun?: RunJobSettlement) {}
 
-  static fromConfig(config: ServerConfig): PgJobQueueRepository {
+  private endRunBehindJob(...args: Parameters<RunJobSettlement>): Promise<void> {
+    if (!this.settleRun) throw new Error("Run settlement is required for a Run-backed Job");
+    return this.settleRun(...args);
+  }
+
+  static fromConfig(config: ServerConfig, settleRun?: RunJobSettlement): PgJobQueueRepository {
     if (!config.databaseUrl) {
       throw new Error("Job queue repository requires SERVER_DATABASE_URL");
     }
-    return new PgJobQueueRepository(getDbPool(config.databaseUrl));
+    return new PgJobQueueRepository(getDbPool(config.databaseUrl), settleRun);
   }
 
   async enqueue(input: EnqueueJobInput, now: Date = new Date()): Promise<JobRecord> {
@@ -221,6 +195,42 @@ export class PgJobQueueRepository {
     if (!row) throw new Error("Job enqueue returned no row");
     if (isClaimableNow(input.scheduled_at, now)) wakeJobWorkers(input.job_type);
     return row;
+  }
+
+  /**
+   * Adds to a waiting Job instead of queuing another: holds the newest pending one of this type for the Space and person
+   * and gives it what `change` returns, its `payload` merged into the Job's own. Returns the Job's id, or null when there
+   * is none or `change` declines it.
+   *
+   * The Job stays held until the caller's transaction ends, so no worker starts it before it can read what that
+   * transaction wrote. One being claimed or changed by somebody else is passed over, never waited for.
+   */
+  async joinPending(
+    of: { space_id: string; user_id: string; job_type: string; matchPayload?: Record<string,unknown> },
+    change: (job: JobRecord) => { scheduled_at?: Date; payload?: Record<string, unknown> } | null,
+  ): Promise<string | null> {
+    return withQueryableTransaction(this.db, async tx => {
+      const job = (await tx.query<JobRecord>(
+        `SELECT ${JOB_SELECT_COLUMNS} FROM jobs
+          WHERE space_id = $1 AND user_id = $2 AND job_type = $3 AND status = 'pending'
+            AND ($4::jsonb IS NULL OR payload_json @> $4::jsonb)
+          ORDER BY created_at DESC, id DESC LIMIT 1
+            FOR UPDATE SKIP LOCKED`,
+        [of.space_id, of.user_id, of.job_type, of.matchPayload ? JSON.stringify(of.matchPayload) : null],
+      )).rows[0];
+      const changed = job && change(job);
+      if (!changed) return null;
+      if (!changed.scheduled_at && !changed.payload) return job.id;
+      if (hasJobEffectAuthority()) await authorizeJobEffect(tx);
+      const written = await tx.query(
+        `UPDATE jobs SET scheduled_at = COALESCE($2::timestamptz, scheduled_at), payload_json = payload_json || $3::jsonb, updated_at = now()
+          WHERE id = $1 AND status = 'pending'`,
+        [job.id, changed.scheduled_at?.toISOString() ?? null, JSON.stringify(sanitizeEvidenceJson(changed.payload ?? {}))],
+      );
+      if (!written.rowCount) return null;
+      if (changed.scheduled_at && isClaimableNow(changed.scheduled_at, new Date())) wakeJobWorkers(job.job_type);
+      return job.id;
+    });
   }
 
   async ensureAgentRunJob(
@@ -551,7 +561,8 @@ export class PgJobQueueRepository {
                 attempts = CASE WHEN target.stop_claim THEN max_attempts - 1 ELSE attempts END,
                 payload_json = CASE WHEN job_type='activity_upload' AND attempts>=max_attempts THEN payload_json-'input' ELSE payload_json END,
                 scheduled_at = CASE WHEN NOT target.superseded AND attempts < max_attempts
-                                    THEN COALESCE($5::timestamptz, scheduled_at) ELSE scheduled_at END,
+                                    -- A delay never pulls an explicit later schedule forward.
+                                    THEN GREATEST($5::timestamptz, scheduled_at) ELSE scheduled_at END,
                 error = $2,
                 heartbeat_at = NULL,
                 claimed_by = CASE WHEN attempts < max_attempts OR target.stop_claim THEN NULL ELSE claimed_by END,
@@ -569,7 +580,7 @@ export class PgJobQueueRepository {
       );
       const job = result.rows[0];
       if (job?.status === "failed" && job.run_id && RUN_BACKED_JOB_TYPES.has(job.job_type) && !job.stop_claim) {
-        await endRunBehindJob(db, job.space_id, job.run_id, {
+        await this.endRunBehindJob(db, job.space_id, job.run_id, {
           status: "failed",
           error_code: "run_abandoned",
           error_text: "run abandoned: backing job failed and retry attempts exhausted",
@@ -646,17 +657,17 @@ export class PgJobQueueRepository {
                 completed_at = $2::timestamptz,
                 updated_at = $2::timestamptz
           WHERE id = $1
-            AND status = ANY($4::text[])
+            AND status = ANY($4::text[]) AND job_type <> ALL($5::text[])
             AND (CAST($3 AS text) IS NULL OR claimed_by = $3)
          RETURNING id, job_type, space_id, payload_json->>'run_id' AS run_id`,
-        [jobId, now.toISOString(), workerId, [...fromStatuses]],
+        [jobId, now.toISOString(), workerId, [...fromStatuses], [...NEVER_CANCELLED_JOB_TYPES]],
       );
       // Every Run-backed job type: cancelling the job that would have
       // performed a queued ProviderTask Run has to end that Run too, or the
       // person sees a cancelled job beside a Run still listed as queued.
       for (const job of result.rows) {
         if (job.run_id && RUN_BACKED_JOB_TYPES.has(job.job_type)) {
-          await endRunBehindJob(db, job.space_id, job.run_id, {
+          await this.endRunBehindJob(db, job.space_id, job.run_id, {
             status: "cancelled",
             error_code: "run_cancelled",
             error_text: "Run cancelled",
@@ -683,6 +694,23 @@ export class PgJobQueueRepository {
       [jobId, now.toISOString(), workerId],
     );
     return (result.rowCount ?? 0) > 0;
+  }
+
+  /**
+   * Keeps how far a running Job is in its payload, for whichever attempt goes on with it. Throws `JobEffectLeaseLost`
+   * when this claim no longer holds the Job, so that a handler stops there.
+   */
+  async recordProgress(job: JobEnvelopeForHandler, progress: Record<string, unknown>): Promise<void> {
+    const kept = await this.db.query(
+      `UPDATE jobs SET payload_json = payload_json || $5::jsonb, updated_at = now()
+        WHERE id = $1 AND space_id = $2 AND status = 'running' AND claimed_by = $3 AND attempts = $4`,
+      [job.job_id, job.space_id, job.worker_id, job.attempts, JSON.stringify(sanitizeEvidenceJson(progress))],
+    );
+    if (!kept.rowCount) throw new JobEffectLeaseLost("Job lost its claim while it was running");
+  }
+
+  async isOfWithheldRun(jobId: string): Promise<boolean> {
+    return (await jobsOfWithheldRuns(this.db, [jobId])).has(jobId);
   }
 
   async appendJobEvent(input: {
@@ -862,7 +890,7 @@ export class PgJobQueueRepository {
       [now.toISOString(), cutoff, [...RUN_BACKED_JOB_TYPES],jobId],
       );
       for (const run of result.rows[0]?.abandoned_runs ?? []) {
-        await endRunBehindJob(db, run.space_id, run.run_id, {
+        await this.endRunBehindJob(db, run.space_id, run.run_id, {
           status: "failed",
           error_code: "run_abandoned",
           error_text: "run abandoned: backing job stuck and retry attempts exhausted",

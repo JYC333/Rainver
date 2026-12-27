@@ -1,11 +1,12 @@
-import {sharedOriginalVersions} from '../../sources/index.js';
+import { sharedOriginalVersions } from "../../sources/retainedOriginals.js";
 import {runDestination} from '../../runtimeContext/runDestination.js';
 import type {RunRecord} from '../../runs/repository.js';
 import type { BriefingHighlight } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
 import { collectingKey, collectingRefs, materialRevisions, readableCollecting } from "./candidates.js";
 import { contextSourceKey, signalKey, type BriefingContextEntry, type BriefingDeps, type BriefingScopeAdapter } from "./contract.js";
-import { sourceEgressAllowed, type BriefingEgress } from "./execution.js";
+import type { BriefingEgress } from "./execution.js";
+import { sourceEgressAllowed } from "./sourceEgressRead.js";
 import type { BriefingInputRow, BriefingRow } from "./repository.js";
 import { highlightDependencies } from "./result.js";
 

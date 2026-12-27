@@ -1,3 +1,4 @@
+import { restorableFromTrashSql, TRASH_RETENTION_INTERVAL_SQL } from "./conversationTrashRead.js";
 /**
  * Room conversation recycle bin (`.agent/modules/rooms.md`, "Conversation
  * recycle bin"): restore within the retention window and the bounded
@@ -11,10 +12,8 @@
 import type { Pool } from "../../db/pool.js";
 import { withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { PgConversationRuntimeSessionRepository } from "../sessions/conversationRuntimeSessionRepository.js";
-import { lockRoomConversationQueue } from "./messageQueue.js";
+import { lockRoomConversationQueue } from "./messageQueueState.js";
 
-export const ROOM_CONVERSATION_TRASH_RETENTION_DAYS = 30;
-export const TRASH_RETENTION_INTERVAL_SQL = `interval '${ROOM_CONVERSATION_TRASH_RETENTION_DAYS} days'`;
 /** One scheduler pass purges at most this many conversations, each in its own transaction. */
 export const ROOM_CONVERSATION_PURGE_BATCH = 20;
 /**
@@ -69,6 +68,8 @@ export const SESSION_BINDING_REFERENCES = [
   "conversation_turn_idempotencies",
   // A tombstone keeps who could read it; nothing is readable once it is gone.
   "room_conversation_audiences",
+  // What a person called confidential still holds back what the Project's documents took from the conversation.
+  "project_confidential_marks",
   "personal_notification_connectors",
 ] as const;
 
@@ -84,7 +85,6 @@ export const SESSION_BINDING_REFERENCES = [
 export const MESSAGE_ANCHOR_REFERENCES = [
   { table: "agent_run_groups", column: "trigger_message_id", session: "session_id" },
   { table: "room_discussions", column: "origin_message_id", session: "session_id" },
-  { table: "gmail_private_checks", column: "source_message_id", session: "source_session_id" },
 ] as const;
 
 /** Foreign keys to `messages` whose rows are purged first or are cleared by `SET NULL`. */
@@ -100,17 +100,6 @@ export const DISPOSABLE_MESSAGE_REFERENCES = [
   "room_queued_messages.released_message_id",
   "sessions.head_message_id",
 ] as const;
-
-/**
- * A row the bin can still restore: deleted through the bin, not purged, inside
- * the window. A decision taken under the conversation locks passes
- * `clock_timestamp()`: `now()` is the transaction's start, which can precede
- * the deadline by however long the locks took to acquire.
- */
-export function restorableFromTrashSql(alias: string, clock: "now()" | "clock_timestamp()" = "now()"): string {
-  return `${alias}.deleted_at IS NOT NULL AND ${alias}.purged_at IS NULL
-    AND ${alias}.deleted_at > ${clock} - ${TRASH_RETENTION_INTERVAL_SQL}`;
-}
 
 export type TrashRestoreResult = "restored" | "missing" | "expired";
 

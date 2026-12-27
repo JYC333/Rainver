@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { seedSpaceMember } from "./support/domainSeeds.js";
@@ -27,7 +28,7 @@ beforeEach(async () => {
      VALUES (gen_random_uuid()::text,$1,$2,'owner','active',now(),now())`, [SPACE, USER]);
 });
 
-const queue = () => new PgJobQueueRepository(db.pool);
+const queue = () => new PgJobQueueRepository(db.pool, settleRunBehindJob);
 const status = async () => (await new PgFrontendSupportService(db.pool).homeSummary({ spaceId: SPACE, userId: USER }, {})).job_queue_status;
 
 /** Enqueues one Job and runs it to `running` under `worker`. */

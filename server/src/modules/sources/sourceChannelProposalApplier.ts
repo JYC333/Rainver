@@ -46,7 +46,7 @@ export function registerSourceChannelProposalAppliers(registry: ProposalApplierR
       `UPDATE source_channels SET status='active', updated_at=$3 WHERE id=$1 AND space_id=$2`,
       [channelId, proposal.space_id, now],
     );
-    await syncChannelCollectionSchedule(db, channelId, { nextRunAt: computeNextCheckAt(draft.fetch_frequency, now, { scheduleRule: draft.schedule_rule_json }), resume: true });
+    await syncChannelCollectionSchedule(db, channelId, { nextRunAt: computeNextCheckAt(draft.fetch_frequency, now, { scheduleRule: draft.schedule_rule_json }) });
     return {
       result_type: "source_channel",
       result: { source_channel_id: channelId, source_connection_id: draft.connection_id, status: "active" },

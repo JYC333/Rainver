@@ -17,7 +17,7 @@ test('Project menu: permission, keyboard, focus and settings links', async () =>
     await page.keyboard.press('Enter')
     await page.getByRole('menu').waitFor()
     // Shared resources (ADR 0039 §2) is every reader's: they see the Project's offers and offer their own.
-    assert.deepEqual(await items(), ['Members', 'Runtime settings', 'Notifications', 'Shared resources', 'Settings', 'Archive'])
+    assert.deepEqual(await items(), ['Updates', 'Problems', 'Decisions', 'Members', 'Runtime settings', 'Notifications', 'Shared resources', 'Settings', 'Archive'])
     await page.keyboard.press('Escape')
     await page.getByRole('menu').waitFor({ state: 'detached' })
     await focusBack()
@@ -34,7 +34,7 @@ test('Project menu: permission, keyboard, focus and settings links', async () =>
     await page.getByRole('dialog', { name: 'Project settings' }).waitFor()
     await go(at('reader'))
     await trigger.click()
-    assert.deepEqual(await items(), ['Runtime settings', 'Notifications', 'Shared resources'], 'a reader is offered nothing of the Project to change')
+    assert.deepEqual(await items(), ['Updates', 'Problems', 'Decisions', 'Runtime settings', 'Notifications', 'Shared resources'], 'a reader is offered nothing of the Project to change')
     assert.deepEqual(state.writes, [])
   } finally { await close() }
 })
@@ -44,7 +44,7 @@ test('Project chat: open only where there is room, and the person’s choice is 
     const { page, state, go, fits, close } = await open('en', 'dark', width)
     try {
       await go(at('busy'))
-      await page.getByRole('heading', { name: 'Priorities' }).waitFor()
+      await page.getByRole('heading', { name: 'Needs your attention' }).waitFor()
       const chat = page.getByTestId('project-chat-sidecar'), opener = page.getByRole('button', { name: 'Open Project chat' })
       await (initially ? chat : opener).waitFor()
       assert.equal(await chat.count(), initially ? 1 : 0, `${width}px default`)
@@ -57,7 +57,7 @@ test('Project chat: open only where there is room, and the person’s choice is 
       assert.ok(main.width >= 420, `${width}px leaves ${main.width}px of content beside the open chat`)
       if (initially) await page.getByRole('button', { name: 'Close Project chat' }).click()
       await page.reload()
-      await page.getByRole('heading', { name: 'Priorities' }).waitFor()
+      await page.getByRole('heading', { name: 'Needs your attention' }).waitFor()
       await (initially ? opener : chat).waitFor()
       assert.equal(await chat.count(), initially ? 0 : 1, `${width}px choice kept`)
       // Another Project has made no such choice, and shows none of this one's conversations.
@@ -71,28 +71,32 @@ test('Project chat: open only where there is room, and the person’s choice is 
   }
 })
 
-test('Project navigation: every entry stays reachable, the tools group stays as left, and the Board scrolls', async () => {
+test('Project navigation: six tabs, the pages without one from the overview and the menu, and the Board scrolls', async () => {
   const { page, go, fits, close, content } = await open('en', 'light', 1280)
   try {
     await go(at('busy'))
-    const nav = page.locator('[data-project-navigation] nav')
-    await nav.getByRole('link', { name: 'Decisions' }).waitFor()
+    const nav = page.locator('[data-project-tabs]')
+    await nav.getByRole('link', { name: 'Automations' }).waitFor()
     assert.deepEqual((await nav.getByRole('link').allTextContents()).map(text => text.replace(/\d+$/, '')),
-      ['Overview', 'Board', 'Agents', 'Rooms', 'Updates', 'Notes', 'Problems', 'Reading', 'Files & Code', 'Decisions'])
-    await nav.getByRole('button', { name: 'Project tools' }).press('Enter')
-    assert.equal(await nav.getByRole('link').count(), 5)
-    await page.reload()
-    await nav.getByRole('button', { name: 'Project tools', expanded: false }).waitFor()
-    assert.equal(await nav.getByRole('link').count(), 5, 'the group stays as the person left it')
-    await nav.getByRole('button', { name: 'Project tools' }).click()
-    await nav.getByRole('link', { name: 'Board', exact: true }).press('Enter')
+      ['Overview', 'Chat', 'Tasks', 'Notes', 'Materials', 'Automations'])
+    assert.equal(await page.locator('[data-project-navigation]').count(), 1, 'no second Project navigation beside the page')
+    for (const [name, path] of [['Updates', 'updates'], ['Problems', 'inquiry'], ['Decisions', 'decisions']]) {
+      await content.getByRole('navigation', { name: 'More in this Project' }).getByRole('link', { name, exact: true }).click()
+      await page.waitForURL(`**${at('busy')}/${path}`)
+      assert.match(await nav.locator('[aria-current="page"]').textContent(), /^Overview/)
+      await page.getByTestId('project-menu').click()
+      await page.getByRole('menuitem', { name, exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      await page.goBack()
+    }
+    await nav.getByRole('link', { name: 'Tasks', exact: true }).press('Enter')
     await page.waitForURL(`**${at('busy')}/board`)
     await content.getByRole('heading', { level: 1, name: 'Board' }).waitFor()
     await content.getByText('Check the home navigation with design').waitFor()
     await fits('Board')
     const scroller = await content.evaluateHandle(root => [...root.querySelectorAll('*')].find(node => node.scrollWidth > node.clientWidth + 40 && /auto|scroll/.test(getComputedStyle(node).overflowX)))
     if (await scroller.evaluate(node => Boolean(node))) assert.ok(await scroller.evaluate(node => { node.scrollLeft = 200; return node.scrollLeft > 0 }), 'the Board scrolls inside its Area')
-    await page.locator('[data-project-navigation]').getByRole('link', { name: 'Projects', exact: true }).click()
+    await page.locator('[data-project-header-slot]').getByRole('link', { name: 'Back to projects', exact: true }).click()
     await page.waitForURL('**/spaces/space-home/projects')
     await page.goBack()
     await content.getByRole('heading', { level: 1, name: 'Board' }).waitFor()
@@ -104,9 +108,10 @@ for (const [locale, theme, width] of [['zh-CN', 'light', 1440], ['en', 'dark', 1
     const { page, state, go, fits, shoot, content, close } = await open(locale, theme, width)
     try {
       await go(at('busy'))
-      const priorities = content.getByRole('region', { name: L(locale, 'Priorities', '优先处理') })
+      const priorities = content.getByRole('region', { name: L(locale, 'Needs your attention', '需要处理') })
       await priorities.waitFor()
-      await priorities.locator('[data-tone]').first().waitFor()
+      // The overview's items show first. The list is whole once the Board was read too: it adds the Task due today.
+      await priorities.getByTestId('due-today').waitFor()
       assert.equal(await priorities.locator('li[data-tone]').count(), 5)
       const hidden = priorities.getByRole('button', { expanded: false })
       const total = 5 + Number((await hidden.textContent()).match(/\d+/)[0])
@@ -262,9 +267,9 @@ test('Moving between Projects keeps each one’s own layout and content', async 
   const { page, go, content, close } = await open('zh-CN', 'light', 1440)
   try {
     await go(at('phd'))
-    const identity = page.locator('[data-project-navigation]')
+    const identity = page.locator('aside[data-project-navigation]')
     await content.getByRole('tab', { name: /^全部待办/ }).waitFor()
-    await identity.getByRole('link', { name: '项目', exact: true }).click()
+    await page.locator('[data-project-header-slot]').getByRole('link', { name: '返回项目列表', exact: true }).click()
     await page.waitForURL('**/projects')
     await page.getByRole('link', { name: /团队知识库/ }).first().click()
     await content.getByRole('heading', { level: 1, name: '项目概览' }).waitFor()
@@ -278,3 +283,51 @@ test('Moving between Projects keeps each one’s own layout and content', async 
     await identity.getByRole('link', { name: '申请总表' }).waitFor()
   } finally { await close() }
 })
+
+for (const [theme, width, unread] of [['light', 1440, false], ['dark', 390, true]]) {
+  test(`A save that ends after the Project was left and opened again brings nothing back (${theme}, ${width}, ${unread ? 'the other one still loading' : 'the other one read'})`, async () => {
+    const path = '/projects/project-busy', saved = Promise.withResolvers(), loading = Promise.withResolvers()
+    let answer
+    const { page, state, go, fits, close } = await open('en', theme, width, { mock: { extra: async (asked, request) => {
+      if (asked === '/actions/project.update') { await saved.promise; answer = { ...state.projects.busy, name: 'Named before leaving' }; return { status: 'succeeded', data: { id: 'project-busy', space_id: 'space-home' } } }
+      // What the save itself reads afterwards, and what the Project is by then.
+      if (asked === path && answer) { const own = answer; answer = undefined; state.projects.busy = { ...state.projects.busy, name: 'Named by a colleague' }; return own }
+      if (unread && asked === '/projects/project-empty' && request.method() === 'GET') await loading.promise
+    } } })
+    try {
+      const name = page.locator('[data-project-name]'), named = text => name.filter({ hasText: text }).waitFor()
+      /** Straight from one Project to the other: the list between them is passed over, as in the browser's history menu. */
+      const jump = by => page.evaluate(by => history.go(by), by)
+      await go(at('busy')); await named('Team knowledge base')
+      await page.locator('[data-project-header-slot]').getByRole('link', { name: 'Back to projects', exact: true }).click()
+      await page.getByRole('link', { name: /Balcony makeover/ }).first().click()
+      await page.waitForURL(`**${at('empty')}`)
+      await jump(-2); await named('Team knowledge base')
+
+      await page.getByTestId('project-menu').click(); await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
+      const dialog = page.getByRole('dialog', { name: 'Project settings' })
+      await dialog.getByLabel(/^Name/).fill('Named before leaving')
+      await dialog.getByRole('button', { name: 'Save changes' }).click()
+      await dialog.getByRole('button', { name: 'Cancel' }).click(); await dialog.waitFor({ state: 'detached' })
+      await jump(2)
+      await (unread ? page.getByText('Loading Project…').waitFor() : named('Balcony makeover'))
+      const metadataReads = () => state.reads.filter(read => read === path).length, before = metadataReads()
+      await jump(-2); await named('Team knowledge base')
+      // The name may still be what the first visit read: go on once this one has asked for the Project itself.
+      const deadline = Date.now() + 12_000
+      while (metadataReads() === before) {
+        assert.ok(Date.now() < deadline, `the Project was not read again within 12 s of being opened again (GET ${path}: ${before} before, none since)`)
+        await page.waitForTimeout(50)
+      }
+      await page.evaluate(() => {
+        const shown = () => document.querySelector('[data-project-name]')?.textContent, names = window.shownNames = [shown()]
+        new MutationObserver(() => { if (names.at(-1) !== shown()) names.push(shown()) }).observe(document.body, { subtree: true, childList: true, characterData: true })
+      })
+      saved.resolve()
+      await named('Named by a colleague')
+      assert.deepEqual(await page.evaluate(() => window.shownNames), ['Team knowledge base', 'Named by a colleague'], 'the late answer was never on the screen')
+      assert.deepEqual(state.writes, ['POST /actions/project.update'])
+      await fits('after the late save')
+    } finally { loading.resolve(); await close() }
+  })
+}

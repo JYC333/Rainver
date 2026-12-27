@@ -8,6 +8,8 @@ process.on('message',async options=>{
     const {loadConfig}=await load('config.js');
     const config=loadConfig({SERVER_DATABASE_URL:options.url,RAINVER_HOME:options.home});
     if(options.bridge) {
+      const {composeServerRuntime}=await load('composition/runtime.js');
+      composeServerRuntime(config);
       const {startLocalToolBridge}=await import(new URL('../../../packages/agent-cli/dist/localBridge.js',import.meta.url));
       const {dispatchRunTool,resolveRunToolScope}=await load('modules/runs/runToolService.js');
       const bridge=await startLocalToolBridge(options.home,async(request,signal)=>{
@@ -21,7 +23,7 @@ process.on('message',async options=>{
       });report({type:'ready',address:bridge.endpoint});return;
     }
     if(options.workerLoop) {
-      const {startJobsWorker}=await load('modules/jobs/workerRuntime.js');
+      const {startJobsWorker}=await load('composition/jobsWorker.js');
       const worker=startJobsWorker(config);
       if(!worker)throw new Error('No actual jobs worker');
       worker.registry.wrap('research_operation_cancel',handler=>async job=>{

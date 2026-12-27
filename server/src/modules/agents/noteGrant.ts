@@ -2,9 +2,8 @@ import type { Queryable } from '../routeUtils/common.js'
 import { hidden, OperationError } from '../systemActions/operations/errors.js'
 import { projectOwningCollection } from '../knowledge/noteProjectFolders.js'
 
-export type NoteGrant = { mode: 'off' | 'read' | 'write'; folder_id: string | null; revision: number }
-
-export const personalNoteAgent = `a.agent_kind='standard' AND a.visibility='private' AND a.access_project_id IS NULL AND a.project_id IS NULL AND a.owner_user_id IS NOT NULL AND (a.source_role_id IS NULL OR position('.' in a.source_role_id)=0) AND EXISTS (SELECT 1 FROM spaces s WHERE s.id=a.space_id AND s.type='personal' AND s.created_by_user_id=a.owner_user_id)`
+import { personalNoteAgent, type NoteGrant } from "./noteGrantContract.js";
+export { personalNoteAgent, type NoteGrant } from "./noteGrantContract.js";
 
 export async function changeNoteGrant(db: Queryable, space: string, owner: string, agent: string, grant: NoteGrant) {
   if (grant.folder_id) {
@@ -27,7 +26,7 @@ export async function noteGrantForTurn(db: Queryable, space: string, user: strin
 }
 
 export async function liveNoteGrant(db: Queryable, space: string, user: string, run: string, write: boolean, recheck = false) {
-  const { isPersonalAssistantWebRun } = await import('./personalAssistant.js')
+  const { isPersonalAssistantWebRun } = await import('./personalAssistantRead.js')
   const record = (await db.query<import('../runs/repository.js').RunRecord>(
     "SELECT * FROM runs WHERE id=$1 AND space_id=$2 AND instructed_by_user_id=$3 AND status='running' AND trigger_origin='manual' AND parent_run_id IS NULL FOR SHARE",
     [run,space,user])).rows[0]

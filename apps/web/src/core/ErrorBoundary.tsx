@@ -2,7 +2,11 @@ import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { useAppTranslation } from '../i18n'
 import { isModuleLoadFailure, ModuleLoadFailurePanel } from './ModuleLoadFailure'
 
-interface Props   { children: ReactNode; fallback?: (retry:()=>void)=>ReactNode }
+interface Props   {
+  children: ReactNode; fallback?: (retry:()=>void)=>ReactNode
+  /** The children were replaced by the panel: nothing of them is on the screen. */
+  onFailed?: () => void
+}
 interface State   { error: Error | null }
 
 /**
@@ -39,6 +43,7 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error('[ErrorBoundary]', error, info.componentStack)
+    this.props.onFailed?.()
   }
 
   render(): ReactNode {

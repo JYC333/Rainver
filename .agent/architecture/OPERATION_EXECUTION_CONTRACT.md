@@ -705,11 +705,12 @@ continues as a defensive backstop and is not their atomicity evidence.
 
 ## Registration owners
 
-`registrationRules.ts` validates each registration at composition (pure): its
+`registrationRules.ts` validates each registration (pure) when it is built, which for
+the core ones is their first use or the server's start (`registrations.ts`): its
 execution shape, then exactly one transaction owner — direct, approval mapping,
 human placement, Proposal decision, Run terminal, or person/daemon admission.
 Two owners, an owner on a query, or domain-first authorization beside approval,
-placement or Run terminal preparation refuse composition. Placement and
+placement or Run terminal preparation are refused. Placement and
 privileged admission stay closed business lists (`DURABLE_PLACEMENT_COMMANDS`,
 `PROPOSAL_PLACEMENT_COMMANDS`, `PERSON_OPERATIONS`,
 `DAEMON_WORKSPACE_OPERATIONS`); a plugin or unlisted command cannot claim them.
@@ -768,6 +769,18 @@ the request before finishing linked transitions once, then expires the owner.
 Cached replay does not prepare an owner or retire newly created work. Scope growth
 is a rollback/conflict, and mandatory audit recovery remains outside the failed
 transaction. This seam supplies no Proposal-decision owner or approval mapping.
+
+A command registration may declare `prepare` for slow or file-bound work its
+transaction must not hold, such as parsing a saved PDF for
+`reading.deep_read.start`. It never runs on its own: `execute`, offered
+`invocation.mayPrepare`, throws `OperationPreparationNeeded` once everything else
+about the request has been admitted. The executor rolls that attempt back, runs
+`prepare` outside any transaction, and runs the whole command once more without the
+offer. A replay, a key conflict and every refusal are therefore answered before any
+preparation. `prepare` is safe to repeat and swallows expected refusals: the second
+pass decides and names them. What it returns reaches that pass alone, as
+`invocation.prepared`. A module keeps no store for it, where another call could take
+or push out the entry.
 
 The same Project continuation moves Folder create/scan/save/restore behind
 private durable intents and required Jobs. Core success is an accepted intent

@@ -1,3 +1,15 @@
+import { gmailDigestConsentLive } from "./gmailDigestAvailability.js";
+import { lockOwner } from "./gmailDigestOwnerAuthority.js";
+export { gmailDigestConsentLive, gmailDigestReadAvailable } from "./gmailDigestAvailability.js";
+export { lockOwner } from "./gmailDigestOwnerAuthority.js";
+import { projectRuleWorkSubject } from "./gmailProjectRuleAuthority.js";
+import { gmailDigestRunContext } from "../../runs/gmailDigestContract.js";
+import { gmailDigestRunTools } from "../../systemActions/gmailDigestToolAllowance.js";
+export { GMAIL_DIGEST_READ_ACTION } from "../../systemActions/gmailDigestToolAllowance.js";
+import { APPLICATION_RUN_CURRENT_SQL, APPLICATION_RULE_VERSION_SQL, applicationRunUnderCurrentRule } from "./gmailDigestRunContract.js";
+import { applicationDigestConsentLive, GMAIL_DIGEST_CONSENT_ID, GMAIL_DIGEST_LIVE_CONSENT_SQL, gmailDigestAgentAdmitted, gmailDigestAudienceCode, gmailDigestConversationAdmits, GMAIL_DIGEST_AGENT_REMOVED_CODE } from "./gmailDigestRunAdmission.js";
+export { APPLICATION_RUN_CURRENT_SQL, APPLICATION_RULE_VERSION_SQL } from "./gmailDigestRunContract.js";
+export { applicationDigestConsentLive, GMAIL_DIGEST_CONSENT_ID, GMAIL_DIGEST_PURPOSE_SQL, gmailDigestAgentAdmitted, gmailDigestConversationAdmits, gmailDigestRunAdmits, liveGmailDigestConsents } from "./gmailDigestRunAdmission.js";
 /**
  * Gmail digests (ADR 0033 phase B): the mailbox owner's scheduled
  * summaries, delivered only into the Project conversation (their private one, a
@@ -58,42 +70,31 @@ import type { RunRecord } from "../../runs/repository.js";
 import { retainedModelHandoffRequired } from "../../runtimeAdapters/acpFailure.js";
 import { createManagedExecutionPolicy } from "../../policy/managedExecutionPolicy.js";
 import { ConversationSessionConfigError } from "../../sessions/sessionConfig.js";
-import { gmailLockedNow, lockGmailOwner } from "./gmailConnections.js";
-import { liveGmailConsentSql } from "./gmailAgentReadGrants.js";
-import { GMAIL_PROJECT_CONVERSATION_SQL } from "./gmailAgentReadAvailability.js";
+import { gmailLockedNow, lockGmailOwner } from "./gmailOwnerLock.js";
+import { liveGmailConsentSql } from "./gmailConsentSql.js";
 import { gmailWebUrl } from "./gmailMessageText.js";
 import { GMAIL_DIGEST_STUCK_SQL, GMAIL_REAUTH_ENDED_SQL, gmailMailboxStatusOf } from "./gmailMonitoringHealth.js";
 import { GMAIL_SYNC_LIMITS } from "./gmailSyncContract.js";
 import { gmailDigestDailyWindow, gmailDigestRetryDelayMs, gmailSummarySpec, retryFloorAfterOwnerTiming, nextGmailSummarySlot, sameSummaryTiming, validGmailDigestTimeZone } from "./gmailDigestSchedule.js";
-import { applicationCatchUpStatus, applicationDailyCheck, applyApplicationSchedule, catchUpColumns, GMAIL_CATCH_UP_END_SET, GMAIL_CATCH_UP_STOP_SET, gmailCatchUpStopSetWhen, sameDailyCheck } from "./gmailApplicationCatchUp.js";
+import { applicationCatchUpStatus, applicationDailyCheck, applyApplicationSchedule, catchUpColumns, GMAIL_CATCH_UP_STOP_SET, gmailCatchUpStopSetWhen, sameDailyCheck } from "./gmailApplicationCatchUp.js";
 import { applyConflict, ensureApplicationExecutionConversation, gmailCardAudienceCovers, postGmailApplicationNotice } from "./gmailApplicationSharedConversation.js";
 import { applicationExecutionCheck, applicationExecutionReasonText, savedExecutionChoice } from "./gmailApplicationExecution.js";
 import {
-  APPLICATION_UPDATE_RUN_TOOLS, applicationRunFallback, applicationRunUnderCurrentRule, digestRuntimeMatches, digestRunOnConfirmedRuntime, applicationUpdateInstruction,
+  applicationRunFallback, digestRuntimeMatches, digestRunOnConfirmedRuntime, applicationUpdateInstruction,
   applicationMailReleasedToRun, applicationUpdateRuntimeMatches, ensureApplicationUpdateSync, reopenRetainedSessionForChoice,
   GMAIL_APPLICATION_BATCH_INTERVAL_MS, GMAIL_APPLICATION_MAX_ATTEMPTS, GMAIL_APPLICATION_MESSAGES_PER_RUN,
 } from "./gmailApplicationUpdateRuns.js";
+import { endDigest } from "./gmailDigestLifecycle.js";
+import { stopDigestDelivery } from "./gmailDigestRunContract.js";
 
-export const GMAIL_DIGEST_CONSENT_ID = "core:gmail_digest";
-export const GMAIL_DIGEST_READ_ACTION = "source.gmail.digest.read" as const;
 const DIGEST_RUN_FAILED = "gmail_digest_run_failed";
 const DIGEST_WINDOW_INCOMPLETE = "gmail_digest_window_incomplete";
 const APPLICATION_MODEL_HANDOFF = "gmail_digest_model_handoff_required";
 type Identity = { spaceId: string; userId: string };
 
-// A mailbox writes application updates into one Project and a Project takes them from one mailbox: a live automation
-// pairing this mailbox with another Project, or this Project with another mailbox, leaves every conflicting rule
-// unavailable for automated delivery, its grants and history intact. Several automations of the same mailbox and
-// Project are independent tasks (ADR 0039 §3) and no conflict.
-const APPLICATION_MAILBOX_UNAMBIGUOUS = `NOT EXISTS (
-  SELECT 1 FROM gmail_digests other WHERE other.space_id=d.space_id
-    AND other.kind='application' AND other.status<>'ended' AND other.id<>d.id
-    AND ((other.project_id=d.project_id AND other.gmail_connection_id<>d.gmail_connection_id)
-      OR (other.project_id<>d.project_id AND other.gmail_connection_id=d.gmail_connection_id))
-)`;
-const LIVE_SQL = liveGmailConsentSql(GMAIL_DIGEST_CONSENT_ID, `IN ('daily_digest','rule_digest','application_update')`);
-/** The consent purpose of digest `d`'s kind, in SQL (the same mapping as `gmailDigestPurpose`). */
-export const GMAIL_DIGEST_PURPOSE_SQL = `CASE d.kind WHEN 'daily' THEN 'daily_digest' WHEN 'rule' THEN 'rule_digest' ELSE 'application_update' END`;
+// Mailboxes and Projects pair many-to-many (ADR 0040 §3): one mailbox may update several Projects and one Project may
+// take updates from several mailboxes. Each rule is processed alone, in its own private execution conversation, with
+// its own ledger; its facts are deduplicated by Project, mailbox, application, message and effect.
 /** The code a digest carries while it waits for its owner to confirm it again (migration 0040). */
 export const GMAIL_DIGEST_RECONFIRM_CODE = "gmail_digest_reconfirm_required";
 /**
@@ -114,125 +115,6 @@ export const GMAIL_DIGEST_LAUNCH_RECONFIRM_CODE = "gmail_digest_launch_reconfirm
 /** Why an automation's round stopped: its runtime reported a response from another model (ADR 0037). */
 export const GMAIL_DIGEST_MODEL_FALLBACK_CODE = "gmail_digest_model_fallback";
 
-/**
- * The conversation a digest delivers into (ADR 0033 phase B): an active ordinary conversation of
- * the digest's Project — the owner's own private conversation, or a Room or the Project mainline. `s` is the
- * Session joined to digest `d`; `$2` the owner.
- */
-const DIGEST_CONVERSATION_SQL = `s.project_id=d.project_id AND ${GMAIL_PROJECT_CONVERSATION_SQL}`;
-
-/**
- * Whether a digest may deliver into its conversation now — the one effective-audience rule for a digest,
- * used when it is drafted and confirmed, when a delivery starts, when its Run is claimed, before every Gmail
- * send, at read release and at settlement: still an ordinary conversation of the Project, the owner reads
- * it through its own gate (a Room's `roomAudience`, never added by this check), and every reader reads the
- * Project (`audienceWithinProject`).
- *
- * The readers of a private conversation are its owner alone. Those of a Room or the mainline are
- * everyone its Room turn is shown to: the Project readers the Room admits (`roomAudience`), plus
- * every active roster row. That includes a person removed from the Project, because removal keeps their
- * Room row and a Room Run's grantees come from that roster. With `runId` it also includes
- * the delivery Run's own audience (`runAudience`: its visibility, owner and grantees), and the Run must be
- * the owner's turn in this conversation (owner-only in a private one). So the scheduler, the claim, the
- * release gate and settlement see the same readers and cannot disagree about who will read the reply.
- * `lock` takes the Session `FOR UPDATE`.
- */
-export async function gmailDigestConversationAdmits(db: Queryable, input: {
-  spaceId: string; ownerUserId: string; projectId: string; sessionId: string; runId?: string; lock?: boolean;
-  /**
-   * Application updates (ADR 0034): only the owner's own private conversation of the Project. A Room or
-   * the mainline never qualifies, even while nobody else reads it: its history is shown to whoever joins
-   * later, so a reply stored there would not stay the owner's.
-   */
-  ownerOnly?: boolean;
-}): Promise<{ roomId: string | null; isMainline: boolean; readers: string[] } | null> {
-  const session = (await db.query<{ room_id: string | null; project_id: string; is_mainline: boolean | null }>(
-    `SELECT s.room_id,s.project_id,r.is_mainline FROM sessions s LEFT JOIN rooms r ON r.id=s.room_id AND r.space_id=s.space_id
-      WHERE s.id=$3 AND s.space_id=$1 AND s.project_id=$4 AND ${GMAIL_PROJECT_CONVERSATION_SQL}${input.lock ? " FOR UPDATE OF s" : ""}`,
-    [input.spaceId, input.ownerUserId, input.sessionId, input.projectId])).rows[0];
-  if (!session || (input.ownerOnly && session.room_id)) return null;
-  // Imported when needed: `plugins/dataAccess` → `coreDataTools` imports this module.
-  const [{ roomAudience }, { audienceWithinProject, runAudience }] = await Promise.all([import("../../rooms/threadReferences.js"), import("../../plugins/dataAccess.js")]);
-  const readers = new Set<string>();
-  if (session.room_id) {
-    for (const id of await roomAudience(db, input.spaceId, { id: session.room_id, project_id: session.project_id, is_mainline: !!session.is_mainline })) readers.add(id);
-    // The owner must read the Room themselves (its own gate: roster and Project readability, or a mainline's
-    // Project readers) — never be added to its readers by this check.
-    if (!readers.has(input.ownerUserId)) return null;
-    // The roster as the Room Run's grantees are taken from it (`listActiveRoomUserIds`), without the Project filter.
-    for (const row of (await db.query<{ user_id: string }>(`SELECT user_id FROM room_user_members WHERE space_id=$1 AND room_id=$2 AND status='active'`,
-      [input.spaceId, session.room_id])).rows) readers.add(row.user_id);
-  } else {
-    // A private conversation's one reader is its owner (`GMAIL_PROJECT_CONVERSATION_SQL` matched them).
-    readers.add(input.ownerUserId);
-  }
-  if (input.runId) {
-    const run = (await db.query<{ visibility: string; owner_user_id: string | null; instructed_by_user_id: string | null; session_id: string | null; project_id: string | null }>(
-      `SELECT visibility,owner_user_id,instructed_by_user_id,session_id,project_id FROM runs WHERE id=$1 AND space_id=$2`, [input.runId, input.spaceId])).rows[0];
-    if (!run || run.instructed_by_user_id !== input.ownerUserId || run.session_id !== input.sessionId || run.project_id !== input.projectId) return null;
-    if (!session.room_id && (run.visibility !== "private" || run.owner_user_id !== input.ownerUserId)) return null;
-    for (const id of await runAudience(db, { spaceId: input.spaceId, visibility: run.visibility, ownerUserId: run.owner_user_id, sessionId: run.session_id, runId: input.runId })) readers.add(id);
-  }
-  if (input.ownerOnly && (readers.size !== 1 || !readers.has(input.ownerUserId))) return null;
-  if (!await audienceWithinProject(db, input.spaceId, input.projectId, [...readers])) return null;
-  return { roomId: session.room_id, isMainline: !!session.is_mainline, readers: [...readers].sort() };
-}
-
-/** The refusal code of a conversation that no longer admits a digest of this kind. */
-export function gmailDigestAudienceCode(kind: GmailDigestKind): "gmail_digest_audience_outside_project" | "gmail_digest_audience_not_owner" {
-  return kind === "application" ? "gmail_digest_audience_not_owner" : "gmail_digest_audience_outside_project";
-}
-
-/**
- * Whether this Run may read for its digest now: it is the running delivery of an active digest whose consent
- * still admits (`liveGmailDigestConsents`), and its conversation and audience still admit the digest
- * (`gmailDigestConversationAdmits` with the Run). Checked when the Run is claimed and before every Gmail send.
- * The refusal code says which failed so the delivery settles with that code.
- */
-export async function gmailDigestRunAdmits(db: Queryable, input: { spaceId: string; ownerUserId: string; runId: string }): Promise<
-  { ok: true; grantId: string } | { ok: false; code: "gmail_digest_unavailable" | "gmail_digest_rule_changed" | "gmail_digest_audience_outside_project" | "gmail_digest_audience_not_owner" | typeof GMAIL_DIGEST_AGENT_REMOVED_CODE }> {
-  // An automation Run of another card, of none recorded before an upgrade, without the chosen model in its contract,
-  // or started for an isolated launch (ADR 0036 §11) is refused as a rule change — at its claim too — so its settlement
-  // counts no attempt on its mail (ADR 0034 §1, §7; ADR 0037).
-  const automation = (await db.query<{ proposal_id: string; runtime_binding: GmailDigestRuntimeBinding | null; contract_snapshot_json: unknown }>(
-    `SELECT d.proposal_id,d.runtime_binding,r.contract_snapshot_json FROM gmail_digest_deliveries dl JOIN gmail_digests d ON d.id=dl.digest_id
-       JOIN runs r ON r.id=dl.run_id AND r.space_id=d.space_id
-      WHERE dl.run_id=$1 AND dl.status='running' AND d.space_id=$2 AND d.kind='application'`, [input.runId, input.spaceId])).rows[0];
-  if (automation) {
-    const context = gmailDigestRunContext(automation);
-    if (!context || !applicationRunUnderCurrentRule(context, automation)) return { ok: false, code: "gmail_digest_rule_changed" };
-  }
-  const grant = (await liveGmailDigestConsents(db, input))[0];
-  if (!grant) return { ok: false, code: "gmail_digest_unavailable" };
-  const digest = (await db.query<{ project_id: string; session_id: string; kind: GmailDigestKind; agent_id: string | null }>(
-    `SELECT d.project_id,d.session_id,d.kind,r.agent_id FROM gmail_digest_deliveries dl JOIN gmail_digests d ON d.id=dl.digest_id
-       JOIN runs r ON r.id=dl.run_id AND r.space_id=d.space_id WHERE dl.run_id=$1 AND dl.status='running' AND d.space_id=$2`,
-    [input.runId, input.spaceId])).rows[0];
-  if (!digest) return { ok: false, code: "gmail_digest_audience_outside_project" };
-  const conversation = await gmailDigestConversationAdmits(db, { ...input, projectId: digest.project_id, sessionId: digest.session_id, ownerOnly: digest.kind === "application" });
-  if (!conversation) return { ok: false, code: gmailDigestAudienceCode(digest.kind) };
-  if (digest.kind === "application" && !await gmailDigestAgentAdmitted(db, { spaceId: input.spaceId, projectId: digest.project_id, agentId: digest.agent_id }))
-    return { ok: false, code: GMAIL_DIGEST_AGENT_REMOVED_CODE };
-  return { ok: true, grantId: grant.id };
-}
-
-/** An application automation whose Agent the Project no longer admits: it starts nothing and releases no mail. */
-export const GMAIL_DIGEST_AGENT_REMOVED_CODE = "gmail_digest_agent_not_in_project" as const;
-
-/**
- * Whether the Project admits an application automation's Agent now — on its Agent list, or its own Assistant — as the
- * start, the claim, every Gmail send and the release of an application automation require (ADR 0036 §6). Its Agent is
- * chosen on the card among the Project's, never the conversation's own, so a private chat's keep-going rule (an Agent
- * removed from the list keeps an admitted conversation) does not keep it running. A summary (daily or rule digest)
- * runs on its conversation's own Agent and keeps that conversation's admission, as it is drafted and accepted
- * (`queueUnattendedPrivateTurn` `projectAdmission`). `lock` holds the link `FOR SHARE`, so a removal waits for the caller.
- */
-export async function gmailDigestAgentAdmitted(db: Queryable, input: { spaceId: string; projectId: string; agentId: string | null; lock?: boolean }): Promise<boolean> {
-  if (!input.agentId) return false;
-  const { PgProjectAgentRepository } = await import("../../projects/projectAgents.js");
-  return new PgProjectAgentRepository(db).projectUsesAgent({ spaceId: input.spaceId, projectId: input.projectId, agentId: input.agentId, lock: input.lock });
-}
-
 export interface DigestRow {
   id: string; space_id: string; owner_user_id: string; gmail_connection_id: string; project_id: string; session_id: string; agent_id: string;
   grant_id: string | null; proposal_id: string; kind: GmailDigestKind; local_time: string | null; time_zone: string | null; catch_up_schedule?: unknown; status: "active" | "paused" | "ended";
@@ -247,6 +129,8 @@ export interface DigestRow {
   schedule_revision: number;
   /** Application updates enabled from a Room or the mainline: where structured results are posted (ADR 0035 §1). */
   notice_session_id: string | null;
+  /** Whose rule it is (ADR 0040 §1), its audit trail, and the dependency a Project rule waits on. */
+  ownership?: "personal" | "project"; created_by_user_id?: string | null; updated_by_user_id?: string | null; waiting_on?: string | null;
   /** Daily summaries on any recurring time rule (`local_time` then null) and a delivery its owner asked for now. */
   delivery_schedule?: unknown; run_requested_at?: string | Date | null;
 }
@@ -284,106 +168,13 @@ export function gmailDigestStatus(row: Pick<DigestRow, "status" | "last_error_co
   };
 }
 
-/**
- * The digest a Run delivers, from its immutable contract. An application Run also names the accepted card,
- * chosen model and conversation launch mode. A contract naming a model channel cannot prove that mode.
- */
-export function gmailDigestRunContext(run: { contract_snapshot_json?: unknown }): {
-  digest_id: string; delivery_id: string; application: boolean; rule_version: string | null; pinned_model: string | null;
-  conversation_launch: boolean;
-} | null {
-  const value = (run.contract_snapshot_json as { workflow_input_json?: { gmail_digest?: unknown } } | null)?.workflow_input_json?.gmail_digest;
-  if (!value || typeof value !== "object") return null;
-  const { digest_id: digestId, delivery_id: deliveryId, kind, rule_version: ruleVersion, pinned_model: pinnedModel, model_channel: modelChannel,
-    conversation_launch: conversationLaunch } = value as Record<string, unknown>;
-  return typeof digestId === "string" && typeof deliveryId === "string"
-    ? { digest_id: digestId, delivery_id: deliveryId, application: kind === "application", rule_version: typeof ruleVersion === "string" ? ruleVersion : null,
-        pinned_model: typeof pinnedModel === "string" && pinnedModel ? pinnedModel : null,
-        conversation_launch: conversationLaunch === true && modelChannel === undefined }
-    : null;
-}
-
-/** The rule version an automation Run `r` was started for, in SQL (as `gmailDigestRunContext`). */
-export const APPLICATION_RULE_VERSION_SQL = `(r.contract_snapshot_json #>> '{workflow_input_json,gmail_digest,rule_version}')`;
-/**
- * An automation Run `r` of digest `d` started under the card and model choice now in force, in SQL: its rule version
- * is the accepted card's, its contract names the binding's chosen model, and both the contract and binding prove
- * the conversation launch mode (`applicationRunUnderCurrentRule`).
- */
-export const APPLICATION_RUN_CURRENT_SQL = `(${APPLICATION_RULE_VERSION_SQL}=d.proposal_id
-  AND (r.contract_snapshot_json #>> '{workflow_input_json,gmail_digest,pinned_model}')=(d.runtime_binding->>'pinned_model')
-  AND (r.contract_snapshot_json #> '{workflow_input_json,gmail_digest,conversation_launch}')='true'::jsonb
-  AND (r.contract_snapshot_json #> '{workflow_input_json,gmail_digest,model_channel}') IS NULL
-  AND (d.runtime_binding->'conversation_launch')='true'::jsonb)`;
-
-/** The tools a digest Run keeps (at creation and across a rebind): the read, plus an automation's own record tools. */
-export function gmailDigestRunTools(context: { application: boolean }): readonly string[] {
-  return context.application ? APPLICATION_UPDATE_RUN_TOOLS : [GMAIL_DIGEST_READ_ACTION];
-}
-
 // ---------------------------------------------------------------------------
 // Consent (the core data tool's `available` / `consents` for the digest read)
 // ---------------------------------------------------------------------------
 
-/**
- * Where the digest read exists: the conversation of a Project — the owner's
- * private one, a Room or the mainline — that an active digest of theirs
- * delivers into. Its Runs are admitted only in the scheduled scenario
- * (ADR 0030) with the digest's live consent and an audience inside the
- * Project, on the conversation's own runtime.
- */
-export async function gmailDigestReadAvailable(db: Queryable, input: { spaceId: string; userId: string; sessionId: string | null }): Promise<boolean> {
-  if (!input.sessionId) return false;
-  return (await db.query(
-    `SELECT 1 FROM gmail_digests d JOIN sessions s ON s.id=d.session_id AND s.space_id=d.space_id
-       JOIN plugin_data_grants g ON g.id=d.grant_id AND g.project_id=d.project_id AND g.connection_id=d.gmail_connection_id
-         AND g.purpose=${GMAIL_DIGEST_PURPOSE_SQL}
-       JOIN gmail_connections c ON c.id=g.connection_id AND c.space_id=g.space_id AND c.owner_user_id=g.data_owner_user_id
-      WHERE d.space_id=$1 AND d.owner_user_id=$2 AND d.session_id=$3 AND d.status='active'
-        AND ${DIGEST_CONVERSATION_SQL} AND ${LIVE_SQL} AND (d.kind<>'application' OR ${APPLICATION_MAILBOX_UNAMBIGUOUS}) LIMIT 1`,
-    [input.spaceId, input.userId, input.sessionId])).rows.length > 0;
-}
-
-/**
- * The consent admitting this Run's read: the Run is the running delivery of an
- * active digest of the owner, in that digest's conversation, and the digest's
- * consent still admits (`LIVE_SQL`). `lock` takes the consent `FOR SHARE`.
- */
-export async function liveGmailDigestConsents(db: Queryable, input: { spaceId: string; ownerUserId: string; runId: string; lock?: boolean }): Promise<{ id: string; expanded_json: unknown }[]> {
-  return (await db.query<{ id: string; expanded_json: unknown }>(
-    `SELECT g.id,g.expanded_json FROM gmail_digest_deliveries dl
-       JOIN gmail_digests d ON d.id=dl.digest_id AND d.space_id=$1 AND d.owner_user_id=$2 AND d.status='active'
-       JOIN runs r ON r.id=dl.run_id AND r.space_id=d.space_id AND r.session_id=d.session_id
-         AND r.project_id=d.project_id AND r.instructed_by_user_id=$2
-         -- An application automation's Run carries the rule version (the accepted card) it was started for;
-         -- a later card changes the rule and every Run of the earlier version stops reading (ADR 0034).
-         AND (d.kind<>'application' OR ${APPLICATION_RUN_CURRENT_SQL})
-       -- A private conversation's delivery is owner-only; a Room's has the Room's audience, which the
-       -- caller checks is inside the Project (pluginDataFacts, audienceWithinProject).
-       JOIN sessions s ON s.id=r.session_id AND s.space_id=r.space_id AND ${DIGEST_CONVERSATION_SQL}
-         AND (s.room_id IS NOT NULL OR (r.visibility='private' AND r.owner_user_id=$2))
-       JOIN plugin_data_grants g ON g.id=d.grant_id AND g.project_id=d.project_id AND g.connection_id=d.gmail_connection_id
-         AND g.purpose=${GMAIL_DIGEST_PURPOSE_SQL}
-       JOIN gmail_connections c ON c.id=g.connection_id AND c.space_id=g.space_id AND c.owner_user_id=g.data_owner_user_id
-      WHERE dl.run_id=$3 AND dl.status='running' AND ${LIVE_SQL} AND (d.kind<>'application' OR ${APPLICATION_MAILBOX_UNAMBIGUOUS})${input.lock ? " FOR SHARE OF g" : ""}`,
-    [input.spaceId, input.ownerUserId, input.runId])).rows;
-}
-
-/** Whether a digest's consent still admits a physical Gmail send now (checked before every send). */
-export async function gmailDigestConsentLive(db: Queryable, input: { spaceId: string; ownerUserId: string; grantId: string; lock?: boolean }): Promise<boolean> {
-  return (await db.query(
-    `SELECT 1 FROM plugin_data_grants g JOIN gmail_connections c ON c.id=g.connection_id AND c.space_id=g.space_id AND c.owner_user_id=g.data_owner_user_id
-      WHERE ${LIVE_SQL} AND g.id=$3${input.lock ? " FOR SHARE OF g" : ""}`, [input.spaceId, input.ownerUserId, input.grantId])).rows.length > 0;
-}
-
 // ---------------------------------------------------------------------------
 // The one confirmation: `gmail_digest_create` applier
 // ---------------------------------------------------------------------------
-
-export async function lockOwner(db: Queryable, identity: Identity): Promise<void> {
-  try { await lockActivePerson(db, identity.spaceId, identity.userId); } catch { throw hidden(); }
-  await lockGmailOwner(db, identity);
-}
 
 /**
  * Accepting the card is the owner's explicit authorization (ADR 0033 phase B):
@@ -427,14 +218,14 @@ function summaryRuleJson(payload: { kind: string; delivery_schedule?: unknown })
 async function lockRebuiltDigest(db: Queryable, identity: Identity, payload: { rebuilds_digest_id?: string | null; connection_id: string; project_id: string; kind: string; replaces_digest_id?: string | null; shared_conversation?: boolean }): Promise<string | null> {
   if (!payload.rebuilds_digest_id) return null;
   const ended = (await db.query<{ id: string; last_error_code: string | null }>(`SELECT id,last_error_code FROM gmail_digests WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 AND gmail_connection_id=$4 AND project_id=$5
-      AND kind=$6 AND status='ended' FOR UPDATE`, [payload.rebuilds_digest_id, identity.spaceId, identity.userId, payload.connection_id, payload.project_id, payload.kind])).rows[0];
+      AND kind=$6 AND status='ended' AND ownership='personal' FOR UPDATE`, [payload.rebuilds_digest_id, identity.spaceId, identity.userId, payload.connection_id, payload.project_id, payload.kind])).rows[0];
   // A replacement still in force (or any shared replacement, for a shared card) already set it up again; a rule its
   // owner gave up (`last_error_code` cleared or changed to consent_ended) is never revived either.
   const already = ended && (await db.query(
     `SELECT 1 FROM gmail_digests WHERE rebuilt_from_digest_id=$1 AND (status<>'ended' OR ($2::boolean AND notice_session_id IS NOT NULL)) LIMIT 1`,
     [ended.id, payload.shared_conversation === true])).rows.length > 0;
   if (payload.replaces_digest_id || !ended || ended.last_error_code !== "gmail_reauth_required" || already)
-    throw await applyConflict("gmail_digest_changed", "The ended digest this card sets up again is no longer available, or another card already replaced it. Draft a new card here.");
+    throw applyConflict("gmail_digest_changed", "The ended digest this card sets up again is no longer available, or another card already replaced it. Draft a new card here.");
   return ended.id;
 }
 
@@ -464,10 +255,10 @@ export async function applyGmailDigestCard({ db, proposal, userId, config, owner
   if (!conversation) throw new OperationError("operation_conflict", 409);
   // A Room or the mainline: everyone who reads it now was shown on the card (ADR 0035 §1); a reader added since was not.
   if (payload.shared_conversation === true && !gmailCardAudienceCovers(payload.audience, conversation.readers))
-    throw await applyConflict("gmail_digest_audience_changed", "Someone can read this conversation who was not shown on the card. Draft a new card here so it names everyone who will read the digest.");
+    throw applyConflict("gmail_digest_audience_changed", "Someone can read this conversation who was not shown on the card. Draft a new card here so it names everyone who will read the digest.");
   // The execution configuration the card showed (ADR 0035 §3): a card without one, or a conversation switched since, is not accepted.
   if (!payload.runtime_binding || !await digestRuntimeMatches(db, { space_id: identity.spaceId, session_id: payload.session_id, agent_id: payload.agent_id, runtime_binding: payload.runtime_binding }))
-    throw await applyConflict(GMAIL_DIGEST_RUNTIME_CHANGED_CODE, "This conversation's Agent, runtime or model is not the one the card showed. Draft a new card here.");
+    throw applyConflict(GMAIL_DIGEST_RUNTIME_CHANGED_CODE, "This conversation's Agent, runtime or model is not the one the card showed. Draft a new card here.");
   // A combined card's part that changes the live digest of this kind in place (ADR 0035 §2): its new time, time zone,
   // conversation and configuration, keeping its history. Locked and compared with the version the card was drafted
   // against (the accepted card in force then and its time): once it ended or another card — or the owner's own time
@@ -482,7 +273,7 @@ export async function applyGmailDigestCard({ db, proposal, userId, config, owner
       || (replaced.local_time ?? null) !== (payload.replaces_local_time ?? null)
       || (payload.kind === "daily" && !sameSummaryTiming(replaced, { local_time: payload.replaces_local_time ?? null, time_zone: replaced.time_zone,
         schedule: (payload.replaces_delivery_schedule ?? null) as ScheduleSpec | null }))))
-    throw await applyConflict("gmail_digest_changed", "The digest this card changes was ended or changed since it was drafted. Draft a new card here.");
+    throw applyConflict("gmail_digest_changed", "The digest this card changes was ended or changed since it was drafted. Draft a new card here.");
   const rebuilds = await lockRebuiltDigest(db, identity, payload);
   const { PluginDataGrantRepository } = await import("../../plugins/dataGrantRepository.js");
   const id = replaced?.id ?? randomUUID();
@@ -535,7 +326,7 @@ async function applyApplicationUpdateCard(
   // showed, compared under the proposal's row lock — never a card changed since in another tab or by a choice still
   // being saved. A decision that names no revision (an older client, a surface without the choice) is not accepted.
   if (!input.revisionConfirmed)
-    throw await applyConflict("gmail_card_revision_required", "Accept this card where it shows its Agent and model, once it has loaded, so what you accept is what you saw.");
+    throw applyConflict("gmail_card_revision_required", "Accept this card where it shows its Agent and model, once it has loaded, so what you accept is what you saw.");
   // A card that changes only when missed mail is looked for (ADR 0034 §1a): nothing else of the automation changes.
   if (payload.schedule_only) {
     const { applyApplicationScheduleCard } = await import("./gmailApplicationCatchUp.js");
@@ -544,7 +335,7 @@ async function applyApplicationUpdateCard(
   // ADR 0036: the Agent and model are chosen on the card; a card on which none is chosen (nothing could run it when it
   // was drafted, and the owner chose nothing since) is not accepted.
   if (!payload.runtime_binding)
-    throw await applyConflict("gmail_digest_execution_unselected", "No Agent and model is chosen on this card. Choose one that can run it in the background, then accept.");
+    throw applyConflict("gmail_digest_execution_unselected", "No Agent and model is chosen on this card. Choose one that can run it in the background, then accept.");
   // A card drafted before `pinned_model` existed, or one whose ModelProvider configuration was shown as isolated to its
   // lease (ADR 0036 §9), is not an available choice now: the choice's own check below refuses it, and the owner chooses again.
   if (!payload.effects?.length || (payload.time_zone !== null && !validGmailDigestTimeZone(payload.time_zone))) throw new OperationError("operation_conflict", 409);
@@ -552,55 +343,48 @@ async function applyApplicationUpdateCard(
   try { await assertProjectReadableLocked(db, identity.spaceId, payload.project_id, userId); } catch { throw new OperationError("operation_conflict", 409); }
   // It changes the Project's applications as the owner, as drafting required: never once they can no longer edit it.
   if (!await canWriteProject(db, identity.spaceId, payload.project_id, userId))
-    throw await applyConflict("gmail_digest_applications_unavailable", "You can no longer edit this Project's applications, so this card cannot be set up.");
+    throw applyConflict("gmail_digest_applications_unavailable", "You can no longer edit this Project's applications, so this card cannot be set up.");
   await lockOwner(db, identity);
   const connection = (await db.query<{ status: string; agent_read_enabled: boolean; generation: number }>(
     `SELECT status,agent_read_enabled,generation FROM gmail_connections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR SHARE`,
     [payload.connection_id, identity.spaceId, userId])).rows[0];
   if (!connection) throw hidden();
   if (connection.status !== "active" || !connection.agent_read_enabled || connection.generation !== payload.connection_generation)
-    throw await applyConflict("gmail_digest_connection_changed", "The Gmail authorization on this card is no longer valid. Check the connection under Connectors → Gmail, then request a new card.");
-  // Serialize both sides of the pairing in a fixed order. Proof and ownership
-  // of this mailbox were checked above, so a conflict exposes only safe status.
-  await db.query("SELECT pg_advisory_xact_lock(hashtextextended('application-connection:' || $1 || ':' || $2,0))", [identity.spaceId, payload.connection_id]);
-  await db.query("SELECT pg_advisory_xact_lock(hashtextextended('application-mailbox:' || $1 || ':' || $2,0))", [identity.spaceId, payload.project_id]);
-  if ((await db.query(`SELECT 1 FROM gmail_digests WHERE space_id=$1 AND kind='application' AND status<>'ended'
-    AND ((project_id=$2 AND gmail_connection_id<>$3) OR (project_id<>$2 AND gmail_connection_id=$3)) LIMIT 1`,
-  [identity.spaceId, payload.project_id, payload.connection_id])).rows.length) {
-    throw await applyConflict("gmail_application_mailbox_conflict", "This mailbox or Project already has another application automation. Its owner can end the existing automation before changing the pairing.");
-  }
+    throw applyConflict("gmail_digest_connection_changed", "The Gmail authorization on this card is no longer valid. Check the connection under Connectors → Gmail, then request a new card.");
   // The card's conversation: the owner's private one (ADR 0034), or a Room or the mainline whose every reader reads
   // the Project and was shown on the card (ADR 0035 §1) — a reader added since never saw what they will read.
   const shared = payload.shared_conversation === true;
   const conversation = await gmailDigestConversationAdmits(db, { spaceId: identity.spaceId, ownerUserId: userId, projectId: payload.project_id, sessionId: payload.session_id, ownerOnly: !shared });
   if (!conversation || (shared && !conversation.roomId)) throw new OperationError("operation_conflict", 409);
   if (shared && !gmailCardAudienceCovers(payload.audience, conversation.readers))
-    throw await applyConflict("gmail_digest_audience_changed", "Someone can read this conversation who was not shown on the card. Draft a new card here so it names everyone who will read the results.");
+    throw applyConflict("gmail_digest_audience_changed", "Someone can read this conversation who was not shown on the card. Draft a new card here so it names everyone who will read the results.");
   const now = new Date(await gmailLockedNow(db));
   // The rule the card was drafted against, frozen with it (ADR 0036): exactly the automation it names, at that version
   // (its accepted card). A card drafted before another card changed it, or before the owner ended it, would otherwise
   // overwrite the newer rule or revive the ended one; it is refused and drafted again instead. A card naming none is a
   // new automation (ADR 0039 §3), whatever others of this mailbox and Project exist; this one card writes it once
   // (`uq_gmail_digests_proposal_kind`).
+  // A personal card changes only a personal rule (ADR 0040 §1): a Project rule on the owner's offer is the Project's, changed
+  // by its editors, and the owner's card never rewrites, retargets or revives it.
   const existing = payload.replaces_digest_id ? (await db.query<DigestRow>(`SELECT * FROM gmail_digests WHERE id=$1 AND space_id=$2 AND owner_user_id=$3
-      AND gmail_connection_id=$4 AND project_id=$5 AND kind='application' AND status<>'ended' FOR UPDATE`,
+      AND gmail_connection_id=$4 AND project_id=$5 AND kind='application' AND status<>'ended' AND ownership='personal' FOR UPDATE`,
     [payload.replaces_digest_id, identity.spaceId, userId, payload.connection_id, payload.project_id])).rows[0] : undefined;
   if (payload.replaces_digest_id && (!existing || existing.proposal_id !== (payload.replaces_proposal_id ?? null)))
-    throw await applyConflict("gmail_digest_changed", "The automation this card changes was ended or changed since it was drafted. Ask for a new card in conversation.");
+    throw applyConflict("gmail_digest_changed", "The automation this card changes was ended or changed since it was drafted. Ask for a new card in conversation.");
   const rebuilds = await lockRebuiltDigest(db, identity, payload);
-  // The daily catch-up schedule the card was drafted against (ADR 0034 §1a): another card that changed it since wins. A
-  // card drafted before cards carried a schedule keeps the automation's current one.
-  // The schedule's revision, not only its value: after A → B → A a card drafted at the first A is still outdated.
+  // The daily catch-up schedule the card was drafted against (ADR 0034 §1a): another card that changed it since wins, and
+  // a change card that names none is no card this server drafts. The schedule's revision, not only its value: after
+  // A → B → A a card drafted at the first A is still outdated.
   const previousSchedule = existing ? applicationDailyCheck(existing) : null;
-  if (existing && payload.replaces_fallback_check !== undefined && (!sameDailyCheck(previousSchedule, payload.replaces_fallback_check)
+  if (existing && (payload.replaces_fallback_check === undefined || !sameDailyCheck(previousSchedule, payload.replaces_fallback_check)
       || payload.replaces_schedule_revision !== existing.schedule_revision))
-    throw await applyConflict("gmail_digest_changed", "The automation this card changes was ended or changed since it was drafted. Ask for a new card in conversation.");
-  const schedule = existing && payload.replaces_fallback_check === undefined ? previousSchedule : applicationDailyCheck(payload);
+    throw applyConflict("gmail_digest_changed", "The automation this card changes was ended or changed since it was drafted. Ask for a new card in conversation.");
+  const schedule = applicationDailyCheck(payload);
   // A time rule the card carries must still read as one: never fall back to frequent checks silently.
   if (payload.catch_up_schedule != null && !applicationDailyCheck(payload)) throw new OperationError("operation_conflict", 409);
   if (payload.inherited_effects_grant_id && (existing?.grant_id !== payload.inherited_effects_grant_id
       || !await applicationDigestConsentLive(db,existing,true))) {
-    throw await applyConflict("gmail_digest_changed", "The permission this card inherited is no longer live. Draft a new card with the desired scope.");
+    throw applyConflict("gmail_digest_changed", "The permission this card inherited is no longer live. Draft a new card with the desired scope.");
   }
   // The choice is rechecked now, by itself (ADR 0036, 0037): the Agent is still one the owner may use in the Project, its
   // runtime one they can run in their own private conversation of it, and the model one that conversation offers —
@@ -608,7 +392,7 @@ async function applyApplicationUpdateCard(
   const checked = await applicationExecutionCheck(db, { spaceId: identity.spaceId, ownerUserId: userId, projectId: payload.project_id, draftingSessionId: payload.session_id },
     savedExecutionChoice(payload.agent_id, payload.runtime_binding));
   if (!checked.binding)
-    throw await applyConflict("gmail_digest_execution_unavailable", `The Agent and model chosen on this card cannot run it now: ${applicationExecutionReasonText(checked.reason ?? "not_offered")}. Choose another one on the card, then accept.`,
+    throw applyConflict("gmail_digest_execution_unavailable", `The Agent and model chosen on this card cannot run it now: ${applicationExecutionReasonText(checked.reason ?? "not_offered")}. Choose another one on the card, then accept.`,
       checked.reason && checked.reason !== "not_offered" ? { reason: checked.reason } : {});
   let selectedMail;
   if (payload.backfill) {
@@ -617,7 +401,7 @@ async function applyApplicationUpdateCard(
     const scope = { spaceId: identity.spaceId, owner: userId, projectId: payload.project_id, connectionId: payload.connection_id, runId };
     const selected = await readApplicationBackfillSelection(db, scope, { readIds: payload.backfill.read_ids }, !!payload.include_sent);
     if (selected.readIds.length !== payload.backfill.read_ids.length || selected.items.length !== payload.backfill.message_count)
-      throw await applyConflict("gmail_backfill_selection_changed", "The selected read or its authorization is no longer available. Search the mailbox again and draft a fresh card.");
+      throw applyConflict("gmail_backfill_selection_changed", "The selected read or its authorization is no longer available. Search the mailbox again and draft a fresh card.");
     selectedMail = { scope, items: selected.items };
   }
   // A one-off batch on the already-confirmed rule must not supersede an in-flight delivery or its notices.
@@ -643,11 +427,11 @@ async function applyApplicationUpdateCard(
     spaceId: identity.spaceId, ownerUserId: userId, projectId: payload.project_id, agentId: payload.agent_id, binding: payload.runtime_binding, reuseSessionId: existing?.session_id ?? null,
   });
   if (!await applicationUpdateRuntimeMatches(db, { space_id: identity.spaceId, session_id: sessionId, agent_id: payload.agent_id, runtime_binding: payload.runtime_binding }))
-    throw await applyConflict("gmail_digest_execution_unavailable", "The chosen Agent's runtime or model could not be set up exactly as the card shows in your private conversation of this Project. Choose another one on the card, then accept.");
+    throw applyConflict("gmail_digest_execution_unavailable", "The chosen Agent's runtime or model could not be set up exactly as the card shows in your private conversation of this Project. Choose another one on the card, then accept.");
   const noticeSessionId = shared ? payload.session_id : null;
   const liveConsent = existing?.grant_id ? (await db.query<{ created_at: string | Date }>(
     `SELECT g.created_at FROM plugin_data_grants g JOIN gmail_connections c ON c.id=g.connection_id AND c.space_id=g.space_id AND c.owner_user_id=g.data_owner_user_id
-      WHERE ${LIVE_SQL} AND g.id=$3 AND g.connection_generation=$4 FOR UPDATE OF g`,
+      WHERE ${GMAIL_DIGEST_LIVE_CONSENT_SQL} AND g.id=$3 AND g.connection_generation=$4 FOR UPDATE OF g`,
     [identity.spaceId, userId, existing.grant_id, payload.connection_generation])).rows[0] : undefined;
   let grantId = liveConsent ? existing!.grant_id! : null;
   const id = existing?.id ?? randomUUID();
@@ -703,6 +487,7 @@ async function applyApplicationUpdateCard(
       [id, grantId, proposal.id, payload.agent_id, sessionId, JSON.stringify(payload.effects), JSON.stringify(binding), monitored, now.toISOString(), noticeSessionId,
         recoveryAfter, recoveryCoverage, schedule?.local_time ?? null, schedule?.time_zone ?? null, catchUp.catch_up_next_at, catchUp.catch_up_checked_until, keepCatchUp,
         schedule?.schedule ? JSON.stringify(schedule.schedule) : null]);
+    await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(db, [id]);
   } else {
     const catchUp = catchUpColumns({ check: schedule, previous: null, status: "active", nowMs: now.getTime(), coverageStartMs: now.getTime(), checkedUntil: null, coverageRestarted: true });
     await db.query(
@@ -773,6 +558,7 @@ export async function setGmailDigestStatusIn(db: Queryable, identity: Identity, 
       await db.query(`UPDATE gmail_digests SET status='paused',next_run_at=NULL,run_requested_at=NULL,mail_recovery_after=NULL,mail_recovery_message_ids=NULL,
         catch_up_next_at=NULL,catch_up_started_at=NULL,
         last_error_code=CASE WHEN kind='application' THEN NULL ELSE last_error_code END,updated_at=$2 WHERE id=$1`, [row.id, now.toISOString()]);
+    await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(db, [row.id]);
       await stopDigestDelivery(db, row.id);
     }
   }
@@ -784,19 +570,6 @@ export const APPLICATION_DIGEST_CONSENT_LIVE_SQL = `EXISTS (SELECT 1 FROM plugin
   JOIN gmail_connections c ON c.id=g.connection_id AND c.space_id=g.space_id AND c.owner_user_id=g.data_owner_user_id
   WHERE ${liveGmailConsentSql(GMAIL_DIGEST_CONSENT_ID, `IN ('daily_digest','rule_digest','application_update')`, "d.space_id", "d.owner_user_id")}
     AND g.id=d.grant_id AND g.project_id=d.project_id AND g.connection_id=d.gmail_connection_id AND g.purpose='application_update')`;
-
-/**
- * Whether an application automation's own consent still admits it now: live (`LIVE_SQL`: active, the owner's, the
- * connection active, opted in and at its generation, the owner an active member who reads the Project) and for exactly
- * this automation's Project, mailbox and purpose — never another Project's consent. `lock` takes it `FOR SHARE`.
- */
-export async function applicationDigestConsentLive(db: Queryable, digest: Pick<DigestRow, "space_id" | "owner_user_id" | "grant_id" | "project_id" | "gmail_connection_id">, lock = false): Promise<boolean> {
-  if (!digest.grant_id) return false;
-  return (await db.query(
-    `SELECT 1 FROM plugin_data_grants g JOIN gmail_connections c ON c.id=g.connection_id AND c.space_id=g.space_id AND c.owner_user_id=g.data_owner_user_id
-      WHERE ${LIVE_SQL} AND g.id=$3 AND g.project_id=$4 AND g.connection_id=$5 AND g.purpose='application_update'${lock ? " FOR SHARE OF g" : ""}`,
-    [digest.space_id, digest.owner_user_id, digest.grant_id, digest.project_id, digest.gmail_connection_id])).rows.length > 0;
-}
 
 /**
  * Resumes an application automation paused by hand (ADR 0034 §8) on the same card, Agent and model under its still-live
@@ -821,6 +594,7 @@ export async function resumeApplicationDigestIn(db: Queryable, identity: Identit
     await db.query(`UPDATE gmail_digests SET status='active',covered_until=$2,next_run_at=NULL,retry_not_before=NULL,failure_count=0,last_error_code=NULL,
         mail_recovery_after=NULL,mail_recovery_message_ids=NULL,catch_up_next_at=$3,catch_up_checked_until=$4,catch_up_started_at=NULL,updated_at=$2 WHERE id=$1`,
     [row.id, now, catchUp.catch_up_next_at, catchUp.catch_up_checked_until]);
+    await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(db, [row.id]);
     await ensureApplicationUpdateSync(db, { connectionId: row.gmail_connection_id, spaceId: row.space_id, ownerUserId: row.owner_user_id, digestId: row.id, now, preserveCursor: false, monitored: false });
   }
   return { digest_id: row.id, space_id: row.space_id, status: "active" as const };
@@ -910,26 +684,14 @@ export async function endGmailDigestIn(db: Queryable, identity: Identity, digest
     // Ended by its owner: no earlier error code stays as its reason, so nothing reads it as owed (`GMAIL_DIGEST_OWED_SQL`).
     await db.query(`UPDATE gmail_digests SET status='ended',ended_at=now(),next_run_at=NULL,mail_recovery_after=NULL,mail_recovery_message_ids=NULL,last_error_code=NULL,
         catch_up_next_at=NULL,catch_up_started_at=NULL,updated_at=now() WHERE id=$1`, [row.id]);
+    await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(db, [row.id]);
     await stopDigestDelivery(db, row.id);
     if (row.grant_id) await db.query(`UPDATE plugin_data_grants SET status='revoked',revoked_at=now(),revoked_by_user_id=$2,updated_at=now() WHERE id=$1 AND status='active'`,
       [row.grant_id, identity.userId]);
   }
-  const { endActiveUsesForSubjects } = await import("../../projectResources/grants.js");
+  const { endActiveUsesForSubjects } = await import("../../projectResources/grantAuthority.js");
   await endActiveUsesForSubjects(db, { spaceId: row.space_id, subjectKind: "gmail_digest", subjectIds: [row.id], reason: "owner_ended", actorUserId: identity.userId });
   return { digest_id: row.id, space_id: row.space_id, status: "ended" as const };
-}
-
-/**
- * Ends a digest's running delivery without changing its messages or counting a mail attempt.
- * With `keepCurrentRule`, only ends a Run whose contract does not match the current card and launch choice.
- */
-export async function stopDigestDelivery(db: Queryable, digestId: string, code = "gmail_digest_unavailable", keepCurrentRule = false): Promise<void> {
-  await db.query(
-    `UPDATE gmail_digest_deliveries dl SET status='failed',error_code=$2,finished_at=clock_timestamp()
-     FROM gmail_digests d
-     WHERE d.id=dl.digest_id AND dl.digest_id=$1 AND dl.status='running'
-       AND (NOT $3::boolean OR NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=dl.run_id AND ${APPLICATION_RUN_CURRENT_SQL}))`,
-    [digestId, code, keepCurrentRule]);
 }
 
 /** The caller's digests, content-free, with the last delivery's window and outcome. Ended ones stay listed for 30 days. */
@@ -938,7 +700,7 @@ export async function listGmailDigests(db: Queryable, config: ServerConfig, iden
     `SELECT d.*,p.name AS project_name,mailbox.mailbox_email,mailbox.status AS connection_status,${GMAIL_DIGEST_STUCK_SQL} AS stuck,(${GMAIL_REAUTH_ENDED_SQL}) AS reauth_ended,
             (SELECT s.room_id FROM sessions s WHERE s.id=d.session_id AND s.space_id=d.space_id) AS room_id,
             EXISTS (SELECT 1 FROM plugin_data_grants g JOIN gmail_connections c ON c.id=g.connection_id AND c.space_id=g.space_id AND c.owner_user_id=g.data_owner_user_id
-                     WHERE g.id=d.grant_id AND ${LIVE_SQL}) AS consent_live
+                     WHERE g.id=d.grant_id AND ${GMAIL_DIGEST_LIVE_CONSENT_SQL}) AS consent_live
        FROM gmail_digests d JOIN projects p ON p.id=d.project_id AND p.space_id=d.space_id
        JOIN gmail_connections mailbox ON mailbox.id=d.gmail_connection_id AND mailbox.space_id=d.space_id AND mailbox.owner_user_id=d.owner_user_id
       WHERE d.space_id=$1 AND d.owner_user_id=$2 AND (d.status<>'ended' OR d.ended_at>now()-interval '30 days')
@@ -956,6 +718,7 @@ export async function listGmailDigests(db: Queryable, config: ServerConfig, iden
       : status.status === "paused" && row.last_error_code !== null ? "paused" as const : row.consent_live && row.stuck ? "stuck" as const : null;
     const reviewAvailable = projectReadable && row.consent_live && !ended && !!mailItems?.review;
     digests.push({
+      ...(row.ownership === "project" ? { ownership: "project" as const } : {}),
       // A daily catch-up check in progress (`catch_up.running`) is not a recovery from failed deliveries.
       ...(application && row.status === "active" && !ended && row.consent_live && projectReadable && ((row.mail_recovery_after && row.catch_up_started_at === null) || row.mail_recovery_partial)
         ? { mail_recovery: row.mail_recovery_after && row.catch_up_started_at === null ? "pending" : "partial" } : {}),
@@ -1045,16 +808,9 @@ async function recordStartFailure(db: Queryable, digest: DigestRow, code: string
   const failures = digest.failure_count + 1;
   await db.query(`UPDATE gmail_digests SET failure_count=$2,last_error_code=$3,retry_not_before=$4,updated_at=$5 WHERE id=$1`,
     [digest.id, failures, code, new Date(now.getTime() + gmailDigestRetryDelayMs(failures)).toISOString(), now.toISOString()]);
-}
-
-export async function endDigest(db: Queryable, digestId: string, code: string): Promise<void> {
-  const ended = (await db.query<{ space_id: string }>(
-    `UPDATE gmail_digests SET status='ended',ended_at=now(),next_run_at=NULL,mail_recovery_after=NULL,mail_recovery_message_ids=NULL,${GMAIL_CATCH_UP_END_SET},last_error_code=$2,updated_at=now()
-      WHERE id=$1 AND status<>'ended' RETURNING space_id`, [digestId, code])).rows[0];
-  if (ended) {
-    const { endActiveUsesForSubjects } = await import("../../projectResources/grants.js");
-    await endActiveUsesForSubjects(db, { spaceId: ended.space_id, subjectKind: "gmail_digest", subjectIds: [digestId], reason: code, actorUserId: null });
-  }
+  // Its execution environment refused the round before it began: routed to whoever fixes it, timed as one open failure.
+  const { recordWorkFailure } = await import("../../access/workRuns.js");
+  await recordWorkFailure(db, { spaceId: digest.space_id, category: digest.kind === "application" ? "gmail_application_update" : "gmail_digest", itemId: digest.id, code }, projectRuleWorkSubject);
 }
 
 // A successful delivery unlocks only results already recorded when it settled.
@@ -1109,7 +865,8 @@ export type GmailDigestStart = "started" | "nothing_new" | "not_due" | "ended" |
  */
 export async function startGmailDigestDelivery(pool: Pool, config: ServerConfig, digestId: string): Promise<GmailDigestStart> {
   const head = (await pool.query<DigestRow>(`SELECT * FROM gmail_digests WHERE id=$1`, [digestId])).rows[0];
-  if (!head || head.status !== "active") return "not_due";
+  // A Project rule waiting on its mailbox or its offer reads nothing until that is back (ADR 0040 §4).
+  if (!head || head.status !== "active" || head.waiting_on) return "not_due";
   return withTransaction(pool, async (tx) => {
     try { await assertProjectReadableLocked(tx, head.space_id, head.project_id, head.owner_user_id); } catch { await endDigest(tx, head.id, "gmail_digest_consent_ended"); return "ended" as const; }
     try { await lockActivePerson(tx, head.space_id, head.owner_user_id); } catch { await endDigest(tx, head.id, "gmail_digest_consent_ended"); return "ended" as const; }
@@ -1125,24 +882,13 @@ export async function startGmailDigestDelivery(pool: Pool, config: ServerConfig,
     // A summary is due at its slot, or when its owner asked for one delivery now (which leaves its slot where it is).
     const requestedNow = digest?.kind === "daily" && !!digest.run_requested_at && new Date(digest.run_requested_at) <= now
       && !(digest.next_run_at && new Date(digest.next_run_at) <= now);
-    if (!digest || digest.status !== "active" || (digest.kind === "daily" && !requestedNow && (!digest.next_run_at || new Date(digest.next_run_at) > now))
+    if (!digest || digest.status !== "active" || digest.waiting_on || (digest.kind === "daily" && !requestedNow && (!digest.next_run_at || new Date(digest.next_run_at) > now))
       // Application updates batch the mail that arrives within a short interval after the previous delivery.
       || (digest.kind === "application" && digest.next_run_at && new Date(digest.next_run_at) > now)
       || (digest.retry_not_before && new Date(digest.retry_not_before) > now)) return "not_due" as const;
     // A delivery still running under another rule version — one started before its Run carried a version
     // (an upgrade), under an earlier card, or for an isolated launch (ADR 0036 §11) — can read, record and settle
     // nothing: it ends here, as a rule change ends it, and its messages wait for this version without an attempt counted.
-    if (digest.kind === "application") {
-      if (!(await tx.query(`SELECT 1 FROM gmail_digests d WHERE d.id=$1
-        AND ${APPLICATION_MAILBOX_UNAMBIGUOUS}`, [digest.id])).rows.length) {
-        await tx.query(`UPDATE gmail_digests SET last_error_code='gmail_application_mailbox_conflict',
-          retry_not_before=$2,updated_at=$3 WHERE id=$1`, [digest.id, new Date(now.getTime()+5*60_000), now]);
-        return "waiting" as const;
-      }
-      if (digest.last_error_code === "gmail_application_mailbox_conflict") {
-        await tx.query(`UPDATE gmail_digests SET last_error_code=NULL,retry_not_before=NULL,updated_at=$2 WHERE id=$1`, [digest.id, now]);
-      }
-    }
     if (digest.kind === "application") await stopDigestDelivery(tx, digest.id, "gmail_digest_rule_changed", true);
     if ((await tx.query(`SELECT 1 FROM gmail_digest_deliveries WHERE digest_id=$1 AND status='running'`, [digest.id])).rows.length) return "not_due" as const;
     if (!digest.grant_id || !await gmailDigestConsentLive(tx, { spaceId: digest.space_id, ownerUserId: digest.owner_user_id, grantId: digest.grant_id })) {
@@ -1153,11 +899,21 @@ export async function startGmailDigestDelivery(pool: Pool, config: ServerConfig,
     // against the grant as it is now — live, unexpired, the responsible writer still covered. This counts nothing; the
     // grant's daily cap is taken only below, once a Run actually starts.
     let grantUse: import("../../projectResources/grants.js").UseRow | null = null;
+    // An archived or deleted Project runs nothing of its rules, and that is no lost authorization: its consent, use and
+    // offer stay untouched and nobody is told otherwise (ADR 0040 §5) — it simply is not due.
+    if (digest.project_id && !(await tx.query(`SELECT 1 FROM projects WHERE id=$1 AND space_id=$2 AND status='active' AND deleted_at IS NULL`,
+      [digest.project_id, digest.space_id])).rows.length) return "not_due" as const;
     if (digest.kind === "application") {
       const { admitGrantedApplicationRun } = await import("./gmailGrantedApplicationUpdates.js");
       const admitted = await admitGrantedApplicationRun(tx, digest);
       if (admitted.state === "ended") return "ended" as const;
       grantUse = admitted.use;
+    }
+    // The work decision as the rule itself (ADR 0040), after its own consent and offer checks: its status, its Project
+    // active and its basis (a Project rule's `projectRuleBasis`, a person's own standing). Refused, nothing is read.
+    {
+      const { workCapabilityRefusal } = await import("../../access/workSubjects.js");
+      if (await workCapabilityRefusal(tx, digest.kind === "application" ? "gmail_application_update" : "gmail_digest", digest.space_id, digest.id, "execute", null, projectRuleWorkSubject)) return "not_due" as const;
     }
     if (digest.mail_recovery_after !== null) return "not_due" as const;
     let window: { start: Date; end: Date; gapBefore: boolean; ids: string[] | null } | null;
@@ -1192,7 +948,9 @@ export async function startGmailDigestDelivery(pool: Pool, config: ServerConfig,
     const conversation = await gmailDigestConversationAdmits(tx, { spaceId: digest.space_id, ownerUserId: digest.owner_user_id, projectId: digest.project_id, sessionId: digest.session_id, ownerOnly: application });
     // An automation enabled from a shared conversation posts its structured results there: every reader of it must
     // still read the Project, or nothing starts (ADR 0035 §1).
-    const notice = application && digest.notice_session_id
+    // A Project rule's notice conversation decides only where its results are posted (ADR 0040 §1): one that no longer
+    // admits its readers stops posting there (the post rechecks it) and never stops the rule or widens who reads.
+    const notice = application && digest.notice_session_id && digest.ownership !== "project"
       ? await gmailDigestConversationAdmits(tx, { spaceId: digest.space_id, ownerUserId: digest.owner_user_id, projectId: digest.project_id, sessionId: digest.notice_session_id })
       : true;
     if (!conversation || !notice) {
@@ -1211,6 +969,7 @@ export async function startGmailDigestDelivery(pool: Pool, config: ServerConfig,
     if (application && digest.runtime_binding?.conversation_launch !== true) {
       await tx.query(`UPDATE gmail_digests SET status='paused',next_run_at=NULL,retry_not_before=NULL,${GMAIL_CATCH_UP_STOP_SET},last_error_code=$2,updated_at=$3 WHERE id=$1`,
         [digest.id, GMAIL_DIGEST_LAUNCH_RECONFIRM_CODE, now.toISOString()]);
+        await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(tx, [digest.id]);
       return "waiting" as const;
     }
     // The Agent and model the owner confirmed: never another one the conversation was switched to since.
@@ -1223,6 +982,7 @@ export async function startGmailDigestDelivery(pool: Pool, config: ServerConfig,
     if (!application && !await digestRuntimeMatches(tx, digest)) {
       await tx.query(`UPDATE gmail_digests SET status='paused',next_run_at=NULL,retry_not_before=NULL,${GMAIL_CATCH_UP_STOP_SET},last_error_code=$2,updated_at=$3 WHERE id=$1`,
         [digest.id, GMAIL_DIGEST_RUNTIME_CHANGED_CODE, now.toISOString()]);
+        await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(tx, [digest.id]);
       return "waiting" as const;
     }
     // Everything holds and a Run starts now: one of the grant's daily runs, serialized per grant until this commits.
@@ -1277,6 +1037,7 @@ export async function startGmailDigestDelivery(pool: Pool, config: ServerConfig,
         await tx.query("ROLLBACK TO SAVEPOINT gmail_digest_turn");
         await tx.query(`UPDATE gmail_digests SET status='paused',next_run_at=NULL,retry_not_before=NULL,${GMAIL_CATCH_UP_STOP_SET},last_error_code=$2,updated_at=$3 WHERE id=$1`,
           [digest.id, GMAIL_DIGEST_RUNTIME_CHANGED_CODE, now.toISOString()]);
+        await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(tx, [digest.id]);
         return "waiting" as const;
       }
       await tx.query("RELEASE SAVEPOINT gmail_digest_turn");
@@ -1303,30 +1064,35 @@ export async function startGmailDigestDelivery(pool: Pool, config: ServerConfig,
         window.ids ? JSON.stringify(window.ids) : null, runId, now.toISOString()]);
     if (application) await tx.query(`UPDATE gmail_digest_mail_items SET last_delivery_id=$2,processing_results='{}',updated_at=$4 WHERE digest_id=$1 AND google_message_id=ANY($3::varchar[])`,
       [digest.id, deliveryId, window.ids ?? [], now.toISOString()]);
+    // The round's run record (ADR 0040, `access/workRuns.ts`): what actually started it — a person's check now, the
+    // scheduled catch-up check, new mail that arrived (an application rule's or a rule summary's round), or its schedule.
+    {
+      const { workRunStarted } = await import("../../access/workRuns.js");
+      // An application round's trigger is what found its mail (`found_by`, recorded as it was found): a person's check,
+      // the scheduled catch-up check, a Gmail push or the mailbox's own poll — never read from the rule's state afterwards.
+      const found = application ? (await tx.query<{ found_by: string | null }>(
+        `SELECT found_by FROM gmail_digest_mail_items WHERE digest_id=$1 AND google_message_id=ANY($2::varchar[]) AND found_by IS NOT NULL`, [digest.id, window.ids ?? []])).rows.map((r) => r.found_by!) : [];
+      await workRunStarted(tx, { spaceId: digest.space_id, category: application ? "gmail_application_update" : "gmail_digest", itemId: digest.id,
+        trigger: application ? applicationRoundTrigger(found) : gmailRoundTrigger(digest), runKey: `gmail_delivery:${deliveryId}`, runId });
+    }
     if (grantUse) {
-      const { recordGrantedRunStarted } = await import("../../projectResources/grants.js");
+      const { recordGrantedRunStarted } = await import("../../projectResources/grantAuthority.js");
       await recordGrantedRunStarted(tx, grantUse);
     }
     return "started" as const;
   });
 }
 
-/** The heartbeat also recovers rule matches left pending by a crash or a busy conversation. */
+/** Starts pending deliveries after sync, or after the heartbeat settles expired offers. */
 export async function startDueGmailDigests(pool: Pool, config: ServerConfig, limit = 20, connectionId?: string): Promise<number> {
-  // Project resource grants past their expiry end with their tasks first (ADR 0039 §2); their consents already expired.
-  if (!connectionId) {
-    const { expireDueProjectResourceGrants } = await import("../../projectResources/grants.js");
-    await withTransaction(pool, (tx) => expireDueProjectResourceGrants(tx));
-  }
   const due = (await pool.query<{ id: string }>(
     `SELECT d.id FROM gmail_digests d
-      WHERE d.status='active' AND (d.retry_not_before IS NULL OR d.retry_not_before<=now())
+      WHERE d.status='active' AND d.waiting_on IS NULL AND (d.retry_not_before IS NULL OR d.retry_not_before<=now())
         AND ($2::varchar IS NULL OR (d.kind IN ('rule','application') AND d.gmail_connection_id=$2))
         AND ((d.kind='daily' AND (d.next_run_at<=now() OR d.run_requested_at<=now()))
           OR (d.kind='application' AND d.mail_recovery_after IS NULL AND (d.next_run_at IS NULL OR d.next_run_at<=now())
             AND (EXISTS (SELECT 1 FROM gmail_digest_mail_items i WHERE i.digest_id=d.id AND i.status='pending')
-              OR EXISTS (SELECT 1 ${GMAIL_APPLICATION_NOTICE_DELIVERY_SQL})
-              OR NOT (${APPLICATION_MAILBOX_UNAMBIGUOUS}) OR d.last_error_code='gmail_application_mailbox_conflict'))
+              OR EXISTS (SELECT 1 ${GMAIL_APPLICATION_NOTICE_DELIVERY_SQL})))
           OR (d.kind='rule' AND EXISTS (
           SELECT 1 FROM gmail_monitor_matches m JOIN gmail_monitor_rules r ON r.id=m.rule_id
            WHERE r.gmail_connection_id=d.gmail_connection_id AND r.owner_user_id=d.owner_user_id AND r.space_id=d.space_id
@@ -1401,6 +1167,19 @@ export async function settleGmailDigestRun<T>(
       ownerOnly: digest.kind === "application" });
     const consentLive = ownerCanRead && digest.status === "active" && digest.grant_id !== null
       && await gmailDigestConsentLive(db, { spaceId: digest.space_id, ownerUserId: digest.owner_user_id, grantId: digest.grant_id, lock: true });
+    // The settlement writes and posts its results: the work decision again, as the rule itself (ADR 0040). A stop by the
+    // decision (a Project archived, the rule paused: `workRefusalIsStop`) is its own outcome, never read as a lost consent or
+    // a failed delivery: nothing is counted, paused or revoked, and the round's mail stays for later. A real loss of the
+    // rule's basis (an offer expired or narrowed, its owner's standing gone) is a refusal like a lost consent: nothing is
+    // written or posted, the round fails, is counted and backs off, and its failure is routed. A consent already ended keeps
+    // its own code and path (retry, revocation, wait), whatever the decision says.
+    const { workCapabilityRefusal, workRefusalCode, workRefusalIsStop } = await import("../../access/workSubjects.js");
+    const workRefused = ownerCanRead && digest.status === "active"
+      ? await workCapabilityRefusal(db, digest.kind === "application" ? "gmail_application_update" : "gmail_digest", digest.space_id, digest.id, "write", null, projectRuleWorkSubject)
+      : null;
+    // Stored as a delivery code (`gmail_…`): `gmail_work_<reason>`.
+    const workCode = workRefused ? `gmail_${workRefusalCode(workRefused)}` : null;
+    const workStop = !!workRefused && workRefusalIsStop(workRefused);
     // An automation Run settles only under the rule version and confirmed model it was started for, with a
     // binding that can be proven. Judged first: a Run the rule already ended (a new card, an upgrade, a
     // binding that never could read mail) ends without an attempt on its mail even when the consent ended or
@@ -1411,13 +1190,13 @@ export async function settleGmailDigestRun<T>(
     const runtimeConfirmed = digest.kind === "application"
       || await digestRunOnConfirmedRuntime(db, { spaceId: run.space_id, runId: run.id, binding: digest.runtime_binding, requireLaunchBound: false });
     const consentRefusal = digest.last_error_code === "gmail_reauth_required" ? "gmail_reauth_required" : "gmail_digest_unavailable";
-    const refusal = !ruleCurrent ? "gmail_digest_rule_changed" : !consentLive ? consentRefusal : !audienceAdmits ? gmailDigestAudienceCode(digest.kind)
-      : !runtimeConfirmed ? GMAIL_DIGEST_RUNTIME_CHANGED_CODE : null;
+    const refusal = !ruleCurrent ? "gmail_digest_rule_changed" : !consentLive ? consentRefusal : workStop ? workCode
+      : !audienceAdmits ? gmailDigestAudienceCode(digest.kind) : workCode ?? (!runtimeConfirmed ? GMAIL_DIGEST_RUNTIME_CHANGED_CODE : null);
     if (delivery.status === "delivered") {
       const fellBack = digest.kind === "application" && await applicationRunFallback(db, { spaceId: run.space_id, runId: run.id }) !== null;
       return !refusal && !fellBack && delivery.read_complete && !delivery.error_code && reply ? deliver(db, reply) : null;
     }
-    return settleDelivery(db, config, run, digest, delivery, reply, refusal, deliver);
+    return settleDelivery(db, config, run, digest, delivery, reply, refusal, deliver, workStop && refusal === workCode);
   });
 }
 
@@ -1426,7 +1205,7 @@ const PAUSE_STOPS_CATCH_UP = gmailCatchUpStopSetWhen("$6::boolean");
 
 async function settleDelivery<T>(
   db: Queryable, config: ServerConfig, run: RunRecord, digest: DigestRow, delivery: DeliveryRow, reply: string | null, refusal: string | null,
-  deliver: (db: Queryable, reply: string) => Promise<T>,
+  deliver: (db: Queryable, reply: string) => Promise<T>, workStop = false,
 ): Promise<T | null> {
   const authorized = refusal === null;
   const successful = run.status === "succeeded" || run.status === "degraded";
@@ -1435,6 +1214,19 @@ async function settleDelivery<T>(
   // A superseded Run or a delivery whose authority ended cannot count against the mail or overwrite the rule's status.
   if (refusal === "gmail_digest_rule_changed" || digest.status === "ended") {
     await db.query(`UPDATE gmail_digest_deliveries SET status='failed',error_code=$2,finished_at=$3 WHERE id=$1`, [delivery.id, refusal, now.toISOString()]);
+    // Superseded by a change, or its rule ended: this round proves nothing about the rule as it is now.
+    await gmailRoundFinished(db, digest, delivery, "unverified", null);
+    return null;
+  }
+  // Stopped by the work decision while it ran (a stop, `workRefusalIsStop`: its Project archived, the rule paused): nothing of
+  // the reply is stored or posted, no failure is counted and nothing pauses or ends — the frozen window and the round's
+  // mail stay, so the rule goes on lawfully once it may run again (an unarchived Project). The round proves nothing. A lost
+  // basis (a `gmail_work_*` code that is no stop) fails below like any refused delivery: counted, backed off and routed.
+  if (workStop) {
+    await db.query(`UPDATE gmail_digest_deliveries SET status='failed',error_code=$2,finished_at=$3 WHERE id=$1`, [delivery.id, refusal, now.toISOString()]);
+    // Its shared results are never posted (as for a fallback round); its mail is not marked done and is read again later.
+    if (digest.kind === "application") await db.query(`DELETE FROM gmail_application_shared_results WHERE digest_id=$1 AND delivery_id=$2 AND posted_at IS NULL`, [digest.id, delivery.id]);
+    await gmailRoundFinished(db, digest, delivery, "unverified", null);
     return null;
   }
   // A summary's Run that did not run on the configuration its card showed: nothing of its reply is stored, the
@@ -1443,6 +1235,8 @@ async function settleDelivery<T>(
     await db.query(`UPDATE gmail_digest_deliveries SET status='failed',error_code=$2,finished_at=$3 WHERE id=$1`, [delivery.id, refusal, now.toISOString()]);
     await db.query(`UPDATE gmail_digests SET status='paused',next_run_at=NULL,retry_not_before=NULL,${GMAIL_CATCH_UP_STOP_SET},last_error_code=$2,updated_at=$3 WHERE id=$1 AND status='active'`,
       [digest.id, refusal, now.toISOString()]);
+    await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(db, [digest.id]);
+    await gmailRoundFinished(db, digest, delivery, "failed", refusal);
     return null;
   }
   // The runtime itself reported that a response of this round came from another model (ADR 0037): the round stops.
@@ -1476,6 +1270,8 @@ async function settleDelivery<T>(
         status=CASE WHEN $6 THEN 'paused' ELSE status END,next_run_at=CASE WHEN $6 THEN NULL ELSE next_run_at END,
         run_requested_at=CASE WHEN $6 THEN NULL ELSE run_requested_at END,${PAUSE_STOPS_CATCH_UP} WHERE id=$1`,
       [digest.id, failures, code, retryAt, now.toISOString(), paused]);
+    await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(db, [digest.id]);
+    await gmailRoundFinished(db, digest, delivery, "failed", code);
     return null;
   }
   const warning = digest.kind === "application"
@@ -1508,9 +1304,33 @@ async function settleDelivery<T>(
   }
   // A request for one now that this delivery's window covers is answered.
   await db.query(`UPDATE gmail_digests SET failure_count=0,last_error_code=NULL,retry_not_before=NULL,last_delivered_at=$2,next_run_at=$3,updated_at=$2,
-      run_requested_at=CASE WHEN run_requested_at<=$4::timestamptz THEN NULL ELSE run_requested_at END WHERE id=$1`,
+      run_requested_at=CASE WHEN kind<>'application' AND run_requested_at<=$4::timestamptz THEN NULL ELSE run_requested_at END WHERE id=$1`,
     [digest.id, settledAt, next, iso(delivery.window_end)]);
+  // What this round wrote: an application round's facts it recorded (per message, `processing_results`), a summary's
+  // posted summary of the mail it read; a round that read mail and wrote nothing is a real "no match".
+  const wrote = digest.kind === "application"
+    ? (await db.query(`SELECT 1 FROM gmail_digest_mail_items WHERE digest_id=$1 AND last_delivery_id=$2 AND processing_results::text LIKE '%"recorded"%' LIMIT 1`, [digest.id, delivery.id])).rows.length > 0
+    : (delivery.message_ids?.length ?? 0) > 0;
+  await gmailRoundFinished(db, digest, delivery, wrote ? "wrote" : (delivery.message_ids?.length ?? 0) > 0 ? "no_match" : "unverified", null);
   return message;
+}
+
+/** What started a summary round: a delivery the person asked for now, or its schedule; a rule summary's arriving mail. */
+function gmailRoundTrigger(digest: DigestRow): "manual" | "catch_up" | "event" | "scheduled" {
+  if (digest.kind === "daily") return digest.run_requested_at ? "manual" : "scheduled";
+  return "event";
+}
+
+/** An application round's trigger from what found its mail: a person's check first, then the catch-up check, a push, the poll. */
+function applicationRoundTrigger(found: readonly string[]): "manual" | "catch_up" | "push" | "scheduled" | "event" {
+  for (const trigger of ["manual", "catch_up", "push", "scheduled"] as const) if (found.includes(trigger)) return trigger;
+  return "event";
+}
+
+async function gmailRoundFinished(db: Queryable, digest: DigestRow, delivery: DeliveryRow, outcome: "wrote" | "no_match" | "failed" | "unverified", code: string | null): Promise<void> {
+  const { workRunFinished } = await import("../../access/workRuns.js");
+  await workRunFinished(db, { spaceId: digest.space_id, category: digest.kind === "application" ? "gmail_application_update" : "gmail_digest", itemId: digest.id,
+    trigger: digest.kind === "application" ? "event" : gmailRoundTrigger(digest), runKey: `gmail_delivery:${delivery.id}`, runId: delivery.run_id ?? null, outcome, failureCode: code }, projectRuleWorkSubject);
 }
 
 /**
@@ -1532,6 +1352,8 @@ async function settleFallback<T>(db: Queryable, run: RunRecord, digest: DigestRo
   await db.query(`UPDATE gmail_digests SET failure_count=$2,last_error_code=$3,retry_not_before=$4,updated_at=$5,
       status=CASE WHEN $6 THEN 'paused' ELSE status END,next_run_at=CASE WHEN $6 THEN NULL ELSE next_run_at END,${PAUSE_STOPS_CATCH_UP} WHERE id=$1`,
     [digest.id, failures, GMAIL_DIGEST_MODEL_FALLBACK_CODE, paused ? null : new Date(now.getTime() + gmailDigestRetryDelayMs(failures)).toISOString(), now.toISOString(), paused]);
+  await (await import("./gmailApplicationCatchUp.js")).closeStoppedCatchUpRuns(db, [digest.id]);
+  await gmailRoundFinished(db, digest, delivery, "failed", GMAIL_DIGEST_MODEL_FALLBACK_CODE);
   return deliver(db, gmailFallbackNoticeText({ reported: fallback.title, released: released.length, paused }));
 }
 

@@ -1,7 +1,9 @@
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { ChevronDown, SlidersHorizontal, Zap } from 'lucide-react'
 import { toast } from 'sonner'
-import { isCursorVariantModelValue, type ConversationBackendChange, type ConversationBackendIdentity, type ConversationModelSources } from '@rainver/protocol'
+import { isCursorVariantModelValue, type ConversationAccountModel, type ConversationAccountModels, type ConversationBackendChange, type ConversationBackendIdentity, type ConversationModelSources } from '@rainver/protocol'
+import { AccountModelConfirm, accountModelChoices, otherAccountModel, withAccountModels } from './AccountModels'
+import { CloneModelSetting } from './CloneModelSetting'
 import { ConversationBackendSwitch } from './ConversationBackendSwitch'
 import type { RuntimeSessionConfigOption, RuntimeSessionConfigSelection } from '../../types/api'
 import { Select, type SelectOption } from '../../components/ui/select'
@@ -100,6 +102,8 @@ export function ConversationSessionConfig({
   compact = false,
   modelSources,
   onSourceIntent,
+  accountModels,
+  onAccountIntent,
 }: {
   options: RuntimeSessionConfigOption[]
   value: SessionConfigSelection[]
@@ -109,6 +113,10 @@ export function ConversationSessionConfig({
   modelSources?: ConversationModelSources
   /** Selecting the other source does not change the saved model until the person confirms. */
   onSourceIntent?: (intent: ModelSourceIntent) => void
+  /** The models of the other accounts this conversation may use. */
+  accountModels?: ConversationAccountModels
+  /** Choosing a model only another account has; the saved model stays until the person confirms the move. */
+  onAccountIntent?: (model: string) => void
 }) {
   const { t } = useAppTranslation()
   const ordered = configurableOptions(options, Boolean(modelSources))
@@ -145,7 +153,8 @@ export function ConversationSessionConfig({
       )
     }
     const modelValue = typeof selected === 'string' ? selected : option.current_value
-    const sourced = option.category === 'model' && modelSources ? modelSourceChoices(option, modelSources, Boolean(onSourceIntent), t) : null
+    const sourced = option.category === 'model' && modelSources ? modelSourceChoices(option, modelSources, Boolean(onSourceIntent), t)
+      : option.category === 'model' && accountModels ? accountModelChoices(option, accountModels, Boolean(onAccountIntent), t) : null
     const missingModel = !sourced && option.category === 'model' && !option.options.some(choice => choice.value === modelValue)
     const sourcedMissing = sourced && !sourced.some(choice => choice.value === modelValue)
     return (
@@ -159,10 +168,12 @@ export function ConversationSessionConfig({
         disabled={disabled}
         ariaLabel={option.name}
         // Two sources share this menu; a notice such as "prices not reported" must be readable on a phone.
-        wrapLabels={Boolean(sourced)}
+        wrapLabels={Boolean(sourced && modelSources)}
         className={compact ? 'w-max' : 'max-w-48'}
         value={modelValue}
         onChange={next => {
+          const elsewhere = otherAccountModel(next)
+          if (elsewhere !== null) { onAccountIntent?.(elsewhere); return }
           const intent = sourced ? parseSourceChoice(next) : null
           if (intent?.source === 'service') {
             const provider_id = modelSources?.service?.provider_id
@@ -221,7 +232,17 @@ export type AgentSessionConfiguration = {
   onRetryModelList?: () => void
   retryingModelList?: boolean
   onSwitchModelSource?: (source: ModelSourceIntent) => Promise<void>
+  /** Models of the accounts this conversation may use, where they differ. */
+  accountModels?: ConversationAccountModels
+  onSwitchAccountModel?: (choice: ConversationAccountModel) => Promise<void>
   backendSwitchDisabled?: boolean
+  /** What this Agent's clones use; null follows the Agent, undefined where clones cannot run. */
+  cloneConfig?: SessionConfigSelection[] | null
+  onSaveCloneConfig?: (value: SessionConfigSelection[] | null) => Promise<void>
+  /** Which accounts of its CLI this Agent uses, where there are several. */
+  accounts?: ReactNode
+  /** The person came here for this Agent: it is open and in view. */
+  focused?: boolean
 }
 
 export function SavedConversationSessionConfig({ options, value, onChange, onSave, persistedValue, disabled, allowQuotaModelSwitch = false, quotaModelSwitchAvailable = false, draftAllowQuotaModelSwitch, status: controlledStatus, error: controlledError, onQuotaChange, onDiscard, refreshRequired, boundService, runtimeKey }: {
@@ -466,19 +487,29 @@ export function ConversationAgentConfiguration({ agent, disabled, backendSwitchD
   defaultExpanded?: boolean
 }) {
   const { t } = useAppTranslation()
-  const [expanded, setExpanded] = useState(defaultExpanded)
+  const [expanded, setExpanded] = useState(defaultExpanded || Boolean(agent.focused))
+  const card = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!agent.focused) return
+    setExpanded(true)
+    card.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [agent.focused])
   const [pendingSource, setPendingSource] = useState<ModelSourceIntent | null>(null)
   const [switchingSource, setSwitchingSource] = useState(false)
   const [sourceError, setSourceError] = useState('')
-  const modelOptions = agent.options.filter(option => option.category === 'model')
+  const [pendingAccountModel, setPendingAccountModel] = useState<string | null>(null)
+  const options = withAccountModels(agent.options, agent.accountModels)
+  const modelOptions = options.filter(option => option.category === 'model')
   const shownModelOptions = modelOptions.length > 0 || !agent.modelSources ? modelOptions : [{
     id: 'model', name: 'Model', description: null, category: 'model' as const, type: 'select' as const, current_value: '', options: [],
   }]
-  const otherOptions = agent.options.filter(option => option.category !== 'model')
+  const otherOptions = options.filter(option => option.category !== 'model')
   const locked = disabled || agent.refreshRequired || agent.status === 'saving' || switchingSource
   // A running turn blocks only a cross-source switch and its confirmation.
   // Same-source model changes, and every other CLI, stay usable.
   const crossSourceLocked = Boolean(backendSwitchDisabled || agent.backendSwitchDisabled)
+  const accountKey = JSON.stringify(agent.accountModels ?? null)
+  useEffect(() => setPendingAccountModel(null), [accountKey])
   const sourceKey = JSON.stringify(agent.modelSources ?? null)
   useEffect(() => { setPendingSource(null); setSourceError('') }, [sourceKey])
   const serviceName = agent.modelSources?.service?.provider_name ?? t('conversation_ui.model_source.service_group_unnamed')
@@ -499,7 +530,7 @@ export function ConversationAgentConfiguration({ agent, disabled, backendSwitchD
       setSourceError(failure instanceof Error ? failure.message : String(failure))
     } finally { setSwitchingSource(false) }
   }
-  return <div data-agent-settings={agent.id} className="space-y-2 rounded-lg border border-border p-2">
+  return <div ref={card} data-agent-settings={agent.id} className="space-y-2 rounded-lg border border-border p-2">
     <div className="relative flex items-center gap-2" onClick={event => {
       if (!(event.target as HTMLElement).closest('button, a, input, select, textarea')) setExpanded(!expanded)
     }}>
@@ -508,10 +539,11 @@ export function ConversationAgentConfiguration({ agent, disabled, backendSwitchD
         aria-expanded={expanded} onClick={() => setExpanded(!expanded)} />
       <span title={agent.name} className="relative min-w-0 flex-1 cursor-pointer truncate text-sm font-medium">{agent.name}</span>
       <div className="relative z-10 flex shrink-0 items-center gap-2">
-        <ConversationSessionConfig compact options={shownModelOptions} value={agent.value} modelSources={agent.modelSources}
+        <ConversationSessionConfig compact options={shownModelOptions} value={agent.value} modelSources={agent.modelSources} accountModels={agent.accountModels}
+          onAccountIntent={agent.onSwitchAccountModel ? setPendingAccountModel : undefined}
           disabled={locked || (!agent.onSave && !agent.beforeFirstSend && !(agent.modelSources && agent.onSwitchModelSource))}
           onSourceIntent={agent.onSwitchModelSource && !crossSourceLocked ? intent => { setSourceError(''); setPendingSource(intent) } : undefined}
-          onChange={next => agent.onModelChange ? agent.onModelChange(next) : agent.onChange(next)} />
+          onChange={next => { setPendingAccountModel(null); return agent.onModelChange ? agent.onModelChange(next) : agent.onChange(next) }} />
       </div>
       <div className="relative z-10 shrink-0">{actions}</div>
       <span className="pointer-events-none relative flex h-7 w-6 shrink-0 items-center justify-center">
@@ -523,7 +555,7 @@ export function ConversationAgentConfiguration({ agent, disabled, backendSwitchD
     {(() => {
       const bound = agent.boundService || agent.modelSources?.current === 'service'
       const temporarilyUnavailable = !agent.unavailableReason
-        && isModelListTemporarilyUnavailable(agent.options, { boundService: bound, runtimeKey: agent.runtimeKey })
+        && isModelListTemporarilyUnavailable(options, { boundService: bound, runtimeKey: agent.runtimeKey })
       if (temporarilyUnavailable) {
         const savedModel = (agent.persistedValue ?? []).find(item => item.category === 'model')
         const keepSavedNote = savedModel && savedModel.value !== 'default'
@@ -544,8 +576,10 @@ export function ConversationAgentConfiguration({ agent, disabled, backendSwitchD
           </div>
         )
       }
-      return withdrawnSelections(agent.options, agent.persistedValue ?? []).filter(item => item.category === 'model').map(item => {
-        const notice = modelNotice(agent.options, item.category, item.value, agent.runtimeKey, bound)
+      return withdrawnSelections(options, agent.persistedValue ?? []).filter(item => item.category === 'model').map(item => {
+        const elsewhere = agent.accountModels?.models.some(model => model.value === item.value)
+        const notice = elsewhere ? { key: 'conversation_ui.account_models.not_here', tone: 'warning' as const }
+          : modelNotice(options, item.category, item.value, agent.runtimeKey, bound)
         return (
           <div key={item.id} className="flex flex-wrap items-center gap-2">
             <p role="note" className={cn('text-xs', notice.tone === 'muted' ? 'text-muted-foreground' : 'text-warning')}>
@@ -568,6 +602,8 @@ export function ConversationAgentConfiguration({ agent, disabled, backendSwitchD
       </div>
       {sourceError && <p role="alert" className="text-xs text-destructive">{sourceError}</p>}
     </div>}
+    {pendingAccountModel !== null && agent.accountModels && agent.onSwitchAccountModel && <AccountModelConfirm agentName={agent.name} model={pendingAccountModel}
+      accounts={agent.accountModels} busy={crossSourceLocked} disabled={Boolean(locked)} onSwitch={agent.onSwitchAccountModel} onClose={() => setPendingAccountModel(null)} />}
     {agent.beforeFirstSend && <p className="text-xs text-muted-foreground">{t('conversation_ui.session_config.first_send')}</p>}
     {agent.modelPending && <div className="flex flex-wrap items-center gap-2">
       <span role="status" className="text-xs text-muted-foreground">{t(`conversation_ui.session_config.${agent.status}`)}</span>
@@ -577,8 +613,11 @@ export function ConversationAgentConfiguration({ agent, disabled, backendSwitchD
       {agent.error && <p role="alert" className="basis-full text-xs text-destructive">{agent.error}</p>}
     </div>}
     {expanded && <div className="space-y-3 border-t border-border pt-3">
+      {agent.accounts}
       {(otherOptions.length > 0 || agent.quotaModelSwitchAvailable || (!agent.modelPending && agent.status !== 'saved')) &&
         <SavedConversationSessionConfig {...agent} persistedValue={agent.persistedValue?.filter(item => item.category !== 'model')} error={agent.modelPending ? undefined : agent.error} status={agent.beforeFirstSend ? 'saved' : agent.modelPending ? 'saved' : agent.status} quotaModelSwitchAvailable={!agent.beforeFirstSend && agent.quotaModelSwitchAvailable} options={otherOptions} disabled={locked || agent.modelPending || (!agent.onSave && !agent.beforeFirstSend)} />}
+      {agent.cloneConfig !== undefined && <CloneModelSetting agentName={agent.name} options={agent.options} value={agent.cloneConfig}
+        disabled={disabled || !agent.onSaveCloneConfig} onChange={value => agent.onSaveCloneConfig?.(value)} />}
     </div>}
   </div>
 }

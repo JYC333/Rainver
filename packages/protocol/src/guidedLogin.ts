@@ -13,6 +13,15 @@ import { z } from "zod";
 const GUIDED_LOGIN_HOSTS: ReadonlyMap<string, readonly string[]> = new Map([
   ["codex_cli", ["auth.openai.com", "chatgpt.com"]],
   ["claude_code", ["claude.com", "claude.ai", "platform.claude.com", "console.anthropic.com"]],
+  ["acp_antigravity_acp", ["accounts.google.com"]],
+]);
+
+/**
+ * Runtimes whose official page ends on a page of the vendor that shows the
+ * code. A person may bring back that page's whole address instead of the code.
+ */
+const CODE_PAGES: ReadonlyMap<string, string> = new Map([
+  ["acp_antigravity_acp", "https://antigravity.google/oauth-callback"],
 ]);
 
 export function supportsGuidedLogin(runtimeKey: string): boolean {
@@ -73,6 +82,52 @@ export function loopbackReturnPath(login: LoopbackLogin, raw: string): string | 
   return `${url.pathname}${url.search}`;
 }
 
+/** Whether an authorization link is official and ends on that runtime's own code page, and nowhere else. */
+export function endsOnCodePage(runtimeKey: string, authorizeUrl: string): boolean {
+  const page = CODE_PAGES.get(runtimeKey);
+  if (!page || !isOfficialLoginUrl(runtimeKey, authorizeUrl)) return false;
+  const named = new URL(authorizeUrl).searchParams.getAll("redirect_uri");
+  return named.length === 1 && named[0] === page;
+}
+
+/**
+ * The one-time code in the address of the code page this very authorization
+ * ended on: same page and same `state`. Null for any other address, which is
+ * refused as one.
+ */
+export function codeOfReturnPage(runtimeKey: string, authorizeUrl: string, raw: string): string | null {
+  if (!endsOnCodePage(runtimeKey, authorizeUrl)) return null;
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (`${url.origin}${url.pathname}` !== CODE_PAGES.get(runtimeKey) || url.username || url.password) return null;
+  const state = new URL(authorizeUrl).searchParams.get("state");
+  if (!state || url.searchParams.get("state") !== state) return null;
+  return normalizeLoginCode(url.searchParams.get("code") ?? "");
+}
+
+/**
+ * Whether a Host can run this runtime's guided login. Antigravity's came
+ * later, so a Host says so separately.
+ */
+export function hostOffersGuidedLogin(
+  capabilities: { guided_login?: 1; antigravity_guided_login?: 1 } | null | undefined, runtimeKey: string,
+): boolean {
+  if (!supportsGuidedLogin(runtimeKey)) return false;
+  return (runtimeKey === "acp_antigravity_acp" ? capabilities?.antigravity_guided_login : capabilities?.guided_login) === 1;
+}
+
+/**
+ * Whether the person brought back an address rather than a code. An address is
+ * judged by `loopbackReturnPath` or refused; it is never handed over as a code.
+ */
+export function looksLikeLoginAddress(raw: string): boolean {
+  return /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?]|$))/i.test(raw.trim());
+}
+
 /**
  * `device_code` works from any browser; `browser` ends on a loopback address
  * of the Host, so it is used only when the person says their browser runs
@@ -119,9 +174,11 @@ export function isOfficialLoginPrompt(runtimeKey: string, prompt: GuidedLoginPro
 }
 
 /**
- * How a guided login ended. `unsupported` — this CLI version has no such
- * login; use the terminal. `not_verified` — the vendor reported success but
- * the Host found no usable login afterwards.
+ * How a guided login ended. `unsupported` — the program itself said this CLI
+ * version has no such login; use the terminal. `unavailable` — it did not
+ * start or answer, which says nothing about its version. `not_verified` — the
+ * vendor reported success but the Host found no usable login afterwards, or
+ * could not tell (`logged_in` null).
  */
 export const GuidedLoginOutcomeSchema = z.enum([
   "completed", "denied", "timed_out", "cancelled", "unsupported", "unavailable", "not_verified", "failed",

@@ -4,9 +4,9 @@ import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
   HttpError,
   optionalString,
-  params,
   query,
   resolveIdentity,
+  requireParam,
   sendRouteError,
 } from "../routeUtils/common.js";
 import { PublicationService } from "./service.js";
@@ -36,17 +36,11 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {
-      return reply.send(await service().get(identity, requiredParam(request, "publicationId")));
+      return reply.send(await service().get(identity, requireParam(request, "publicationId")));
     } catch (error) {
       return sendRouteError(reply, error);
     }
   });
 
 
-}
-
-function requiredParam(request: Parameters<typeof params>[0], name: string): string {
-  const value = params(request)[name];
-  if (!value) throw new HttpError(422, `${name} is required`);
-  return value;
 }

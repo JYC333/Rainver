@@ -10,6 +10,7 @@ import { Input } from '../../components/ui/input'
 import { Select } from '../../components/ui/select'
 import { spacePath } from '../../core/spacePath'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { useConversationScope } from './ConversationScope'
 
 /** Insert an address only. Titles and bodies stay in the person's picker. */
@@ -33,6 +34,7 @@ export function NoteCitationPicker({ projectId, insert, disabled, account }: {
 
 function Picker({project,space,select}: {project?:string|null;space?:string;select:(url:string)=>void}) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const [q, search] = useState('')
   const [rows, list] = useState<MyNoteRow[]>()
   const [chosen, choose] = useState<MyNoteRow>()
@@ -78,7 +80,7 @@ function Picker({project,space,select}: {project?:string|null;space?:string;sele
         maxLength={200} value={q} onChange={e=>{ list(undefined); search(e.target.value) }} />
       <div className="max-h-72 overflow-y-auto">
         {rows?.map(row => <Button type="button" variant="ghost" className="w-full justify-start" key={row.space_id+':'+row.id}
-          onClick={()=>choose(row)}><span className="truncate">{row.space_name} · {row.title}</span></Button>)}
+          onClick={()=>choose(row)}><span className="truncate">{spaceLabel(row.space_id) ?? row.space_name} · {row.title}</span></Button>)}
         {rows?.length === 0 && t('conversation_ui.cite.empty')}
       </div>
     </> : <>

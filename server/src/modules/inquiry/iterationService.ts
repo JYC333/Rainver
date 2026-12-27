@@ -20,8 +20,7 @@ import { THREAD_COLUMNS, THREAD_FROM, TOUCH_THREAD_ROOT_SQL, threadToOut, type T
 import {
   closeOpenSteps, listOpenProjectSteps, listOpenSteps, listSteps, stepToOut,
 } from "./stepService.js";
-import { RetrievalProjectionService } from "../retrieval/index.js";
-import { inquiryRetrievalRegistry } from "./retrievalAdapter.js";
+import { reindexThreads } from "./threadIndex.js";
 import { assertThreadReadable, threadAccessLevelSql } from "./threadAccess.js";
 import type { WithAccessLevel } from "../access/contentAccessTypes.js";
 import { recordThreadRevision } from "./threadRevisionService.js";
@@ -272,7 +271,7 @@ export class InquiryIterationService {
         at: now,
       });
 
-      await new RetrievalProjectionService(db, inquiryRetrievalRegistry).reindex(identity.spaceId, "inquiry_thread", threadId);
+      await reindexThreads(db, identity, threadId);
       // Both positions travel with the event: reverting a conclusion is
       // recording the previous position again, and the feed is where the
       // person asks for that.
@@ -424,7 +423,7 @@ export class InquiryIterationService {
           userId: identity.userId,
           at: now,
         });
-        await new RetrievalProjectionService(db, inquiryRetrievalRegistry).reindex(identity.spaceId, "inquiry_thread", threadId);
+        await reindexThreads(db, identity, threadId);
         return { thread: threadToOut(revised), superseded_by_thread_id: null };
       }
 
@@ -538,7 +537,7 @@ export class InquiryIterationService {
           `SELECT ${THREAD_COLUMNS}, ${threadAccessLevelSql("so", "$3")} AS effective_access_level FROM ${THREAD_FROM} WHERE t.object_id = $1 AND t.space_id = $2`,
           [newThreadId, identity.spaceId, identity.userId],
         );
-        await new RetrievalProjectionService(db, inquiryRetrievalRegistry).reindex(identity.spaceId, "inquiry_thread", newThreadId);
+        await reindexThreads(db, identity, newThreadId);
         return { thread: threadToOut(child.rows[0]!), child_of_thread_id: threadId, superseded_by_thread_id: null };
       }
       await db.query(
@@ -569,9 +568,7 @@ export class InquiryIterationService {
         `SELECT ${THREAD_COLUMNS}, ${threadAccessLevelSql("so", "$3")} AS effective_access_level FROM ${THREAD_FROM} WHERE t.object_id = $1 AND t.space_id = $2`,
         [threadId, identity.spaceId, identity.userId],
       );
-      const projection = new RetrievalProjectionService(db, inquiryRetrievalRegistry);
-      await projection.reindex(identity.spaceId, "inquiry_thread", threadId);
-      await projection.reindex(identity.spaceId, "inquiry_thread", newThreadId);
+      await reindexThreads(db, identity, threadId, newThreadId);
       return { thread: threadToOut(supersededThread.rows[0]!), superseded_by_thread_id: newThreadId };
     });
   }
@@ -841,7 +838,7 @@ export class InquiryIterationService {
         `SELECT ${THREAD_COLUMNS}, ${threadAccessLevelSql("so", "$3")} AS effective_access_level FROM ${THREAD_FROM} WHERE t.object_id = $1 AND t.space_id = $2`,
         [threadId, identity.spaceId, identity.userId],
       );
-      await new RetrievalProjectionService(db, inquiryRetrievalRegistry).reindex(identity.spaceId, "inquiry_thread", threadId);
+      await reindexThreads(db, identity, threadId);
       // Only the two transitions a person reverses from the feed are recorded
       // as updates. `resolved`/`rejected` are conclusions of the work, not
       // something the account offers to put back.

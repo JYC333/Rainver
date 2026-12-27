@@ -14,7 +14,7 @@ for(const [locale,theme,width] of [['en','dark',1280],['zh-CN','light',390]])tes
  await page.route('**/api/v1/**',async route=>{const path=new URL(route.request().url()).pathname.replace('/api/v1','');let data;
  if(path==='/me')data={id:'owner',name:'Patch owner',default_space_id:space,instance_role:'admin',is_instance_admin:true};
  else if(path==='/me/spaces')data=[{id:space,name:'Review Space',type:'personal',role:'owner'}];
- else if(path==='/plugins/effective')data={plugins:{}};
+ else if(path==='/me/plugins/effective')data={ spaces: [] };
  else if(path==='/proposals')data={items:[proposal],total:1,limit:80,offset:0};
  else if(path===`/proposals/${proposal.id}/accept`){
   assert.ok(route.request().headers()['idempotency-key'])

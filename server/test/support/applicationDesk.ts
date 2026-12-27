@@ -9,6 +9,7 @@ import {activityModule} from '../../src/modules/activity/index.js';
 import {pluginsModule} from '../../src/modules/plugins/index.js';
 import {calendarModule} from '../../src/modules/calendar/index.js';
 import type {buildModuleServer} from './moduleServer.js';
+import {serveBuiltWeb,signedInPerson,type FixtureAnswers} from './builtWeb.js';
 import {requireCurrentWebDist,webRoot} from './webDist.js';
 
 export const deskOrigin = () => new Promise<string>((resolve,reject)=>{
@@ -24,21 +25,18 @@ export const deskModules=[projectWorkModule,projectsModule,tasksModule,activityM
 
 /** Keep the Gmail delivery and the browser in the very same test database. */
 export async function withApplicationDesk(app:ReturnType<typeof buildModuleServer>, base:string, space:string, owner:string, project:string,
-  exercise:(desk:{page:any;checkInterruption:()=>Promise<void>;verifyPortal:(day:string)=>Promise<void>;open:()=>Promise<void>;record:(name:string,evidence:string)=>Promise<void>;calendar:()=>Promise<unknown[]>})=>Promise<void>) {
+  exercise:(desk:{page:any;checkInterruption:()=>Promise<void>;verifyPortal:(day:string)=>Promise<void>;open:()=>Promise<void>;record:(name:string,evidence:string)=>Promise<void>;calendar:()=>Promise<unknown[]>})=>Promise<void>,
+  answers:FixtureAnswers=signedInPerson(()=>({userId:owner,spaceId:space,spaceType:'household',role:'owner',displayName:'Applicant'}))) {
   await requireCurrentWebDist();
   const api=await app.listen({host:'127.0.0.1',port:0});
-  const {preview}=await import(pathToFileURL(join(webRoot,'node_modules/vite/dist/node/index.js')).href);
   const {chromium}=await import(pathToFileURL(join(webRoot,'node_modules/playwright-core/index.mjs')).href);
-  let browser,server:Awaited<ReturnType<typeof preview>> | undefined;
+  let browser,web:Awaited<ReturnType<typeof serveBuiltWeb>> | undefined;
   try {
-    server=await preview({root:webRoot,configFile:false,preview:{host:'127.0.0.1',port:Number(new URL(base).port),strictPort:true,proxy:{'/api':{target:api,changeOrigin:true}}}});
-
+    web=await serveBuiltWeb(Number(new URL(base).port),api,answers);
     browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE});
     const page=await browser.newPage({serviceWorkers:'block',timezoneId:'UTC'});
     page.setDefaultTimeout(12000);
     await page.addInitScript(()=>localStorage.setItem('rainver:locale','en'));
-    await page.route('**/api/v1/me',(route:any)=>route.fulfill({json:{id:owner,email:'owner@test.invalid',display_name:'Applicant',default_space_id:space,avatar_url:null,last_login_at:null,created_at:new Date().toISOString()}}));
-    await page.route('**/api/v1/me/spaces',(route:any)=>route.fulfill({json:[{id:space,name:'Test',type:'household',role:'owner',status:'active'}]}));
     const day=(n:number)=>new Date(Date.now()+n*86400000).toISOString().slice(0,10);
     await exercise({
       page,
@@ -90,8 +88,6 @@ export async function withApplicationDesk(app:ReturnType<typeof buildModuleServe
     });
   } finally {
     await browser?.close();
-    const http = server?.httpServer;
-    if (http) await new Promise<void>(resolve=>http.close(()=>resolve()));
-
+    await web?.close();
   }
 }

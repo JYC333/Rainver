@@ -8,6 +8,7 @@ const { setContentSpy, editorStub, liveDocRef } = vi.hoisted(() => {
   const setContentSpy = vi.fn()
   const liveDocRef: { current: unknown } = { current: { type: 'doc', content: [] } }
   const editorStub = {
+    schema: { nodes: {} },
     commands: { setContent: setContentSpy, focus: vi.fn() },
     chain: () => ({ focus: () => ({ toggleBold: () => ({ run: vi.fn() }), toggleItalic: () => ({ run: vi.fn() }), toggleStrike: () => ({ run: vi.fn() }), setParagraph: () => ({ run: vi.fn() }), toggleHeading: () => ({ run: vi.fn() }), toggleBulletList: () => ({ run: vi.fn() }), toggleOrderedList: () => ({ run: vi.fn() }), toggleBlockquote: () => ({ run: vi.fn() }), toggleCode: () => ({ run: vi.fn() }), undo: () => ({ run: vi.fn() }), redo: () => ({ run: vi.fn() }) }) }),
     can: () => ({ undo: () => false, redo: () => false }),
@@ -16,9 +17,9 @@ const { setContentSpy, editorStub, liveDocRef } = vi.hoisted(() => {
       tr: { setMeta: vi.fn() },
       selection: { $from: { depth: 1, node: () => ({ attrs: { blockId: 'chosen-block' } }) } },
       doc: {
-        forEach: (visit: (node: { attrs: { blockId: string } }, offset: number) => void) => {
-          visit({ attrs: { blockId: 'other-block' } }, 0)
-          visit({ attrs: { blockId: 'chosen-block' } }, 25)
+        descendants(visit: (node: { attrs: { blockId: string } }, offset: number, parent: unknown) => void) {
+          visit({ attrs: { blockId: 'other-block' } }, 0, this)
+          visit({ attrs: { blockId: 'chosen-block' } }, 25, this)
         },
       },
     },

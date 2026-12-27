@@ -14,12 +14,12 @@ import FocusAreaList, { FocusAreaDetail } from '../focusAreas/FocusAreasPage'
  * `/knowledge` is a thin entry point, not a section: it redirects to the
  * last-used Knowledge section (Notes on a fresh client). It never lands on the
  * overview — `home` is an intentional destination reached via the breadcrumb
- * switcher or a direct link.
+ * switcher or a direct link. All Spaces stay all Spaces.
  */
 function KnowledgeIndexRedirect() {
-  const { activeSpaceId, preferredSpaceId } = useSpace()
+  const { activeSpaceId } = useSpace()
   const section = readLastKnowledgeSection()
-  return <Navigate to={spacePath(activeSpaceId ?? preferredSpaceId, `/knowledge/${section}`)} replace />
+  return <Navigate to={spacePath(activeSpaceId, `/knowledge/${section}`)} replace />
 }
 
 /**

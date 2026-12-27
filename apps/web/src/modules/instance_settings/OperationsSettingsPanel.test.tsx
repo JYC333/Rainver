@@ -19,6 +19,7 @@ const settings = {
   managed_host_egress_mode: 'direct' as const,
   managed_host_proxy_url: null,
   managed_host_no_proxy: null,
+  file_storage_default_quota_bytes: 1024 ** 3,
   updated_at: null,
 }
 
@@ -42,6 +43,38 @@ describe('OperationsSettingsPanel', () => {
         backup_retention_count: 7,
         content_access_log_retention_days: 90,
       })))
+  })
+
+  it('saves the default file space, and never an empty field as none', async () => {
+    const user = userEvent.setup({ delay: null })
+    render(<OperationsSettingsPanel />)
+    const quota = await screen.findByLabelText('File space per person (GB)')
+    expect(quota).toHaveValue('1')
+    await user.clear(quota)
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    await user.type(quota, '2.5')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(instanceOperationsApi.update).toHaveBeenCalledWith(expect.objectContaining({ file_storage_default_quota_bytes: 2.5 * 1024 ** 3 })))
+  })
+
+  it.each([['the largest', Number.MAX_SAFE_INTEGER], ['a few bytes', 5], ['none', 0]])('saves other settings beside an untouched default of %s', async (_name, bytes) => {
+    const user = userEvent.setup({ delay: null })
+    vi.mocked(instanceOperationsApi.get).mockResolvedValue({ ...settings, file_storage_default_quota_bytes: bytes })
+    render(<OperationsSettingsPanel />)
+    const quota = await screen.findByLabelText('File space per person (GB)'), untouched = (quota as HTMLInputElement).value
+    expect(quota).toHaveAttribute('aria-invalid', 'false')
+    expect(screen.queryByText('Enter a number, 0 or more.')).toBeNull()
+    await user.click(screen.getByRole('switch', { name: 'Include logs in backups' }))
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+    await user.clear(quota)
+    expect(quota).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByText('Enter a number, 0 or more.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    // Typed again as it was, it is the same default.
+    await user.type(quota, untouched)
+    expect(quota).toHaveAttribute('aria-invalid', 'false')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(instanceOperationsApi.update).toHaveBeenLastCalledWith(expect.objectContaining({ backup_include_logs: true, file_storage_default_quota_bytes: bytes })))
   })
 
   it('saves the built-in Host route as instance policy', async () => {

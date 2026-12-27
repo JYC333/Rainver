@@ -13,10 +13,9 @@ import {
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
-import { artifacts } from "./artifacts.js";
+import { artifacts, runs } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
 import { wechatRoomInputs } from "./notifications.js";
-import { runs } from "./runs.js";
 
 export const crossSpaceRetrievalSessions = pgTable("cross_space_retrieval_sessions", {
   id: varchar({ length: 36 }).primaryKey().notNull(),

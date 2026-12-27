@@ -24,7 +24,9 @@ export const OUTBOUND_REFUSED_MESSAGE = "Outbound URL is not allowed";
  * The address decision refused this URL. A distinct class, not a distinct
  * message: a consumer needs to tell "the boundary said no" from "the URL was
  * malformed" to decide whether a retry makes sense, and the *text* stays the
- * one answer so nothing about which name exists reaches whoever asked.
+ * one answer so nothing about which name exists reaches whoever asked. It says
+ * nothing about why: a consumer that tried again after some refusals and not
+ * after others would show the reason in how long it takes to give up.
  */
 export class OutboundAddressRefusedError extends OutboundGuardError {
   constructor() {

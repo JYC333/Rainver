@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { ILinkClient, ILINK_ORIGIN } from "../src/modules/notifications/ilink.js";
-import { notificationsModule } from "../src/modules/notifications/index.js";
+import { notificationsModule } from "../src/modules/notifications/routeModule.js";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests, __setAuthRepositoryForTests } from "../src/modules/auth/identity.js";
 import { deniedAuthRepository } from "./support/routeFakes.js";

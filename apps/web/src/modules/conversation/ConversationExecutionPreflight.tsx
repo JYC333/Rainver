@@ -1,3 +1,4 @@
+import { installationText } from '../../lib/installationText'
 import { runtimeProfileName } from './runtimeChoiceLabels'
 import { InitializedSummary, localizedWorkspaceReason } from './ConversationEnvironmentSummary'
 import { runtimeChoice } from './runtimeChoice'
@@ -12,6 +13,7 @@ import { roomsApi, sessionsApi } from '../../api/client'
 import { CreatedConversationReadError } from '../../api/rooms'
 import { ConversationLink as Link } from './ConversationScope'
 import { errMsg } from '../../lib/utils'
+import { onTabReturn } from '../../lib/tabReturn'
 import { isConversationAccessRefusal } from '../../lib/conversationPageCache'
 import { confirmDraftSetupCreated, draftSetupKey, forgetDraftSetupKey } from './draftSetupKey'
 import i18n, { useAppTranslation } from '../../i18n'
@@ -46,9 +48,7 @@ export interface ConversationExecutionPreflightProps {
   projectId: string
   roomId: string
   sessionId: string | null
-  /** Current Files & Code selection used only as the draft's initial Primary. */
   preferredParticipantId?: string
-  preferredProjectFolderId?: string | null
   detail?: RoomDetail | null
   onConversationCreated?: (conversation: RoomConversationRecord) => void
   /**
@@ -86,7 +86,6 @@ export function ConversationExecutionPreflightContent({
   projectId,
   roomId,
   sessionId,
-  preferredProjectFolderId = null,
   preferredParticipantId,
   detail: suppliedDetail,
   onConversationCreated,
@@ -149,14 +148,22 @@ export function ConversationExecutionPreflightContent({
     if (suppliedDetail !== undefined) setDetail(suppliedDetail)
   }, [suppliedDetail, scope])
 
+  // A Room its surface already read is not read again beside it, unless the execution context shows that it is older
+  // than what set this conversation up: a draft without the manager provisioned for it, or an Agent it does not list.
+  const roomHeld = detail ?? suppliedDetail
+  const roomOutdated = Boolean(roomHeld && preflight && (
+    preflight.summary.state === 'draft' && !roomHeld.agent_members.some(member => member.role === 'manager')
+    || [...preflight.summary.participant_agent_ids ?? [], ...(preflight.summary.runtimes ?? []).map(runtime => runtime.agent_id)]
+      .some(id => !roomHeld.agent_members.some(member => member.agent_id === id))))
+  const readRoom = suppliedDetail === undefined || roomOutdated
   useEffect(() => {
-    if (suppliedDetail?.agent_members.some(member => member.role === 'manager')) return
+    if (!readRoom) return
     let active = true
     roomsApi.get(roomId, scope)
       .then(next => { if (active) setDetail(next) })
       .catch(() => undefined)
     return () => { active = false }
-  }, [roomId, sessionId, suppliedDetail, scope])
+  }, [roomId, sessionId, readRoom, scope])
 
   const reload = useCallback(async () => {
     const sequence = ++requestSequence.current
@@ -202,13 +209,11 @@ export function ConversationExecutionPreflightContent({
     window.addEventListener('conversation-settings-saved',settingsSaved)
     const refresh = () => { if (document.visibilityState === 'visible') void reload() }
     const interval = window.setInterval(refresh, 30_000)
-    window.addEventListener('focus', refresh)
-    document.addEventListener('visibilitychange', refresh)
+    const stopReturn = onTabReturn(refresh)
     return () => {
       window.clearInterval(interval)
       window.removeEventListener('conversation-settings-saved',settingsSaved)
-      window.removeEventListener('focus', refresh)
-      document.removeEventListener('visibilitychange', refresh)
+      stopReturn()
     }
   }, [reload, sessionId, scope])
 
@@ -283,32 +288,19 @@ export function ConversationExecutionPreflightContent({
 
   useEffect(() => {
     if (!preflight || initialized) return
-    const preferredLocation = preferredProjectFolderId
-      ? executableLocations.find(location => location.project_folder_id === preferredProjectFolderId) ?? null
-      : null
-    const serverHost = preferredLocation?.execution_host_id
-      ?? summary?.host?.host_id
+    // Only the server's answer or a sole candidate fills this in. What a person
+    // is browsing in Materials is never taken as where the Agent should work.
+    const serverHost = summary?.host?.host_id
       ?? (preflight.available_hosts.filter(host => host.online).length === 1
         ? preflight.available_hosts.find(host => host.online)?.host_id
         : executableLocations.length === 1 ? executableLocations[0]!.execution_host_id : '')
-    const serverPrimary = preferredLocation
-      ? `location:${preferredLocation.workspace_location_id}`
-      : preferredProjectFolderId
-        ? 'managed'
-        : summary?.primary
-          ? summary.primary.kind === 'managed' ? 'managed' : `location:${summary.primary.workspace_location_id}`
-          : executableLocations.length === 1 ? `location:${executableLocations[0]!.workspace_location_id}`
-            : executableLocations.length === 0 ? 'managed' : ''
+    const serverPrimary = summary?.primary
+      ? summary.primary.kind === 'managed' ? 'managed' : `location:${summary.primary.workspace_location_id}`
+      : executableLocations.length === 1 ? `location:${executableLocations[0]!.workspace_location_id}`
+        : executableLocations.length === 0 ? 'managed' : ''
     setHostId(current => hostSelectionTouched.current ? current : serverHost || current || '')
-    setPrimaryKey(current => {
-      if (primarySelectionTouched.current) return current
-      // Files & Code may finish loading after this preflight request. Once its
-      // current Folder is known, it should still win over an earlier managed
-      // fallback while the draft remains untouched.
-      if (preferredProjectFolderId) return serverPrimary
-      return current || serverPrimary
-    })
-  }, [executableLocations, initialized, onReadyChange, preflight, preferredProjectFolderId, ready, summary, scope])
+    setPrimaryKey(current => primarySelectionTouched.current ? current : current || serverPrimary)
+  }, [executableLocations, initialized, onReadyChange, preflight, ready, summary, scope])
 
   useEffect(() => { onReadyChange?.(ready) }, [onReadyChange, ready, scope])
 
@@ -704,7 +696,7 @@ function hostLabel(host: ConversationExecutionHostSummary): string {
 }
 
 function runtimeProfileLabel(profile: ConversationExecutionRuntimeProfile) {
-  return `${profile.runtime_key} · ${profile.runtime_installation}`
+  return `${profile.runtime_key} · ${installationText(profile.runtime_installation, profile.account_label)}`
 }
 
 function runtimeProfileOptions(profiles: ConversationExecutionRuntimeProfile[]) {

@@ -1,7 +1,7 @@
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { contentAccessLevelSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
-import { canWriteProject } from "../projects/access.js";
+import { writableProjectIds } from "../projects/access.js";
 
 /**
  * The one write check for a Knowledge space object — a note, a source, and
@@ -43,30 +43,34 @@ export async function assertWritableSpaceObject(
   /** 403 only where the caller has already been shown the object. */
   refusalStatus: 403 | 404 = 404,
 ): Promise<void> {
+  const writable = (await spaceObjectWriteDecisions(db, identity, [objectId])).get(objectId);
+  if (!writable) throw new HttpError(writable === undefined ? 404 : refusalStatus, notFoundMessage);
+}
+
+/** The write check above for each of many objects of one Space at once: false where refused, absent where there is no such object. */
+export async function spaceObjectWriteDecisions(
+  db: Queryable, identity: SpaceUserIdentity, objectIds: readonly string[],
+): Promise<Map<string, boolean>> {
+  if (!objectIds.length) return new Map();
   const definition = contentResourceDefinition("space_object");
   if (!definition) throw new Error("space_object content resource is not registered");
-  const result = await db.query<{
+  const { rows } = await db.query<{
+    id: string;
     visibility: string;
     owner_user_id: string | null;
     primary_project_id: string | null;
     effective_access_level: string;
   }>(
-    `SELECT so.visibility, so.owner_user_id, so.primary_project_id,
+    `SELECT so.id, so.visibility, so.owner_user_id, so.primary_project_id,
             ${contentAccessLevelSql({ definition, alias: "so", userExpr: "$3", includeOversight: false })} AS effective_access_level
        FROM space_objects so
-      WHERE so.id = $1 AND so.space_id = $2
-      LIMIT 1`,
-    [objectId, identity.spaceId, identity.userId],
+      WHERE so.id = ANY($1::varchar[]) AND so.space_id = $2`,
+    [[...objectIds], identity.spaceId, identity.userId],
   );
-  const object = result.rows[0];
-  if (!object) throw new HttpError(404, notFoundMessage);
-  const refuse = () => { throw new HttpError(refusalStatus, notFoundMessage); };
-  if (object.visibility !== "space_shared" && object.owner_user_id !== identity.userId) refuse();
-  if (object.effective_access_level !== "full" && object.owner_user_id !== identity.userId) refuse();
-  if (object.primary_project_id && !(await canWriteProject(
-    db,
-    identity.spaceId,
-    object.primary_project_id,
-    identity.userId,
-  ))) refuse();
+  const admitted = rows.filter(object => object.owner_user_id === identity.userId
+    || (object.visibility === "space_shared" && object.effective_access_level === "full"));
+  const projects = await writableProjectIds(db, identity.spaceId, identity.userId,
+    admitted.flatMap(object => object.primary_project_id ? [object.primary_project_id] : []));
+  const writable = new Set(admitted.filter(object => !object.primary_project_id || projects.has(object.primary_project_id)).map(object => object.id));
+  return new Map(rows.map(object => [object.id, writable.has(object.id)]));
 }

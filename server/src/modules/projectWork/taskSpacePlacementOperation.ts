@@ -1,8 +1,7 @@
 import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {dbPool,type Queryable} from '../routeUtils/common.js';
-import {contentReadSql,contentAccessLevelSql} from '../access/contentAccessSql.js';
-import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
+import {contentFullReadSql} from '../access/contentAccessSql.js';
 import {PgTaskRepository} from '../tasks/repository.js';
 import {authorizeTaskClosure,lockTaskWriteClosure} from '../tasks/taskReferenceLocks.js';
 import {BoardMutationError} from '../tasks/boardColumns.js';
@@ -15,8 +14,7 @@ type Input=OperationInput<'task.place_in_space_board'>;
 async function task(db:Queryable,id:string,actor:OperationActor,lock=false){
   const row=(await db.query<{id:string;project_id:string|null;board_id:string|null}>(`SELECT t.id,t.project_id,t.board_id FROM tasks t
     WHERE t.id=$1 AND t.space_id=$2 AND t.deleted_at IS NULL
-    AND ${contentReadSql('task','t','$3')}
-    AND ${contentAccessLevelSql({definition:contentResourceDefinition('task')!,alias:'t',userExpr:'$3'})}='full'
+    AND ${contentFullReadSql('task','t','$3')}
     ${lock?'FOR UPDATE OF t':''}`,[id,actor.space_id,actor.on_behalf_of_user_id])).rows[0];
   if(!row||row.project_id)throw hidden();
   return row;

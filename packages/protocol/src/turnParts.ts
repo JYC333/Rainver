@@ -47,9 +47,25 @@ export type TurnPartSource = z.infer<typeof TurnPartSourceSchema>;
 /** An opaque reference to the launch that wrote a part, never the launch nonce itself. */
 export const TurnOutputRefSchema = z.string().regex(/^[0-9a-f]{32}$/);
 
+/**
+ * When the part first became visible in its log. Later updates of the part
+ * never move it, so a client can place a turn's work among the conversation's
+ * messages. Absent when no log row recorded it (a live delta, a reply only the
+ * message holds, a Proposal card, a synthesized failure).
+ */
+const TurnPartStartSchema = ISODateTimeSchema.optional();
+
+/** Text from `offset` on (UTF-16 units) was written at `at` or shortly after. */
+export const TextTurnMarkSchema = z.object({
+  offset: z.number().int().positive(),
+  at: ISODateTimeSchema,
+}).strict();
+export type TextTurnMark = z.infer<typeof TextTurnMarkSchema>;
+
 export const TextTurnPartSchema = z.object({
   type: z.literal("text"),
   index: z.number().int().nonnegative(),
+  started_at: TurnPartStartSchema,
   text: z.string(),
   streamed: z.boolean().optional(),
   /**
@@ -58,12 +74,15 @@ export const TextTurnPartSchema = z.object({
    * Absent on older rows and on a managed Run's text.
    */
   output_ref: TurnOutputRefSchema.optional(),
+  /** Where later writes continued this text, ascending; one text can span a message. */
+  marks: z.array(TextTurnMarkSchema).optional(),
 }).strict();
 
 /** The model thinking out loud, where the backend reports it separately. */
 export const ReasoningTurnPartSchema = z.object({
   type: z.literal("reasoning"),
   index: z.number().int().nonnegative(),
+  started_at: TurnPartStartSchema,
   text: z.string(),
 }).strict();
 
@@ -93,6 +112,7 @@ export type ToolCallDetails = z.infer<typeof ToolCallDetailsSchema>;
 export const ToolCallTurnPartSchema = z.object({
   type: z.literal("tool_call"),
   index: z.number().int().nonnegative(),
+  started_at: TurnPartStartSchema,
   call_id: z.string().nullable(),
   name: z.string(),
   kind: z.string().nullable(),
@@ -108,6 +128,7 @@ export const ToolCallTurnPartSchema = z.object({
 export const PlanTurnPartSchema = z.object({
   type: z.literal("plan"),
   index: z.number().int().nonnegative(),
+  started_at: TurnPartStartSchema,
   entries: z.array(z.object({
     content: z.string(),
     status: z.string(),
@@ -119,6 +140,7 @@ export const PlanTurnPartSchema = z.object({
 export const DiagnosticTurnPartSchema = z.object({
   type: z.literal("diagnostic"),
   index: z.number().int().nonnegative(),
+  started_at: TurnPartStartSchema,
   level: z.enum(["info", "warning", "error"]),
   text: z.string(),
   error_code: z.string().nullable(),
@@ -132,6 +154,7 @@ export const DiagnosticTurnPartSchema = z.object({
 export const ActionPreviewTurnPartSchema = z.object({
   type: z.literal("action_preview"),
   index: z.number().int().nonnegative(),
+  started_at: TurnPartStartSchema,
   action_id: z.string(),
   tool_call_id: z.string().nullable(),
   status: z.enum(["proposed", "auto_applied", "completed", "failed", "rejected"]),
@@ -160,6 +183,7 @@ export type SubagentObservation = z.infer<typeof SubagentObservationSchema>;
 export const SubagentTurnPartSchema = SubagentObservationSchema.extend({
   type: z.literal("subagent"),
   index: z.number().int().nonnegative(),
+  started_at: TurnPartStartSchema,
   state: SubagentObservationSchema.shape.state.unwrap(),
 });
 
@@ -208,6 +232,28 @@ export const TurnResultVersionSchema = z.object({
   revision: z.string().min(1).max(256),
 }).strict();
 
+/**
+ * What an ended turn can show its reader, as Agent Attention identifies it
+ * (`AgentAttentionRevisionSchema`): the reply in its conversation, or the Run's
+ * own result when that reader has no such reply. Always one exact version.
+ */
+export const TurnReadingSubjectSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("message"),
+    schema_version: z.literal(1),
+    message_id: IdSchema,
+    revision: z.string().min(1).max(256),
+  }).strict(),
+  z.object({
+    kind: z.literal("run_result"),
+    schema_version: z.literal(1),
+    run_id: IdSchema,
+    attempt_id: IdSchema,
+    revision: z.string().min(1).max(256),
+  }).strict(),
+]);
+export type TurnReadingSubject = z.infer<typeof TurnReadingSubjectSchema>;
+
 export const RunTurnSchema = z.object({
   schema_version: z.literal("run_turn.v1"),
   model_selection: RunModelSelectionSchema.optional(),
@@ -234,6 +280,16 @@ export const RunTurnSchema = z.object({
   /** Exact finished result shown by this turn, for conversation reading receipts. */
   result_version: TurnResultVersionSchema.optional(),
   /**
+   * The exact reading subject whose content these parts show this reader, so a
+   * page showing the turn without its transcript confirms that version and
+   * nothing else. `null`: nothing here can be confirmed, because the turn has not
+   * ended or its reply is not shown in it (a server notice, an empty text). A
+   * reply is named only to someone who reads it in its conversation as that
+   * conversation stands now. Plain HTTP reads carry it; streams, which clients
+   * validate strictly, omit it.
+   */
+  reading_subject: TurnReadingSubjectSchema.nullable().optional(),
+  /**
    * The Run output files each launch named by a text part's `output_ref`
    * actually delivered and this reader may open. `pending`: the launch is
    * the Run's current one and has not uploaded yet. `delivered`: its upload
@@ -248,6 +304,19 @@ export const RunTurnSchema = z.object({
   }).strict()).optional(),
 }).strict();
 export type RunTurn = z.infer<typeof RunTurnSchema>;
+
+/**
+ * A live turn read again and again by a client that has no stream for it:
+ * `GET /api/v1/runs/:runId/turn?held=`, empty at first. It shows what the
+ * stream would. `held` is for the next read and names the leading parts that
+ * have come to rest; while the reader's are still those, `parts` goes on at
+ * `parts_from` instead of beginning anew.
+ */
+export const FollowedTurnSchema = RunTurnSchema.extend({
+  held: z.string(),
+  parts_from: z.number().int().nonnegative(),
+});
+export type FollowedTurn = z.infer<typeof FollowedTurnSchema>;
 export type TurnOutputs = NonNullable<RunTurn["outputs"]>;
 
 /**
@@ -265,6 +334,9 @@ export const RunResourceWaitCodeSchema = z.enum([
   ...AgentWaitForResultsScopeSchema.options,
 ]);
 export type RunResourceWaitCode = z.infer<typeof RunResourceWaitCodeSchema>;
+
+/** Opt-in for `turn.text_appended`: clients released before it know only whole parts. */
+export const TURN_TEXT_APPENDED_HEADER = "x-rainver-turn-text-appended";
 
 /** One frame of the live part stream. */
 export const TurnStreamFrameSchema = z.discriminatedUnion("type", [
@@ -292,6 +364,25 @@ export const TurnStreamFrameSchema = z.discriminatedUnion("type", [
     run_id: IdSchema,
     cursor: z.number().int().nonnegative(),
     part: TurnPartSchema,
+  }).strict(),
+  z.object({
+    /**
+     * In place of `turn.part_updated`, for `TURN_TEXT_APPENDED_HEADER` only,
+     * when a part's `text` went on and nothing else about the part changed.
+     * It continues the text a client holds of that part, which is `from`
+     * UTF-16 units long; a client holding any other length has lost its place
+     * and opens the stream again.
+     */
+    type: z.literal("turn.text_appended"),
+    run_id: IdSchema,
+    cursor: z.number().int().nonnegative(),
+    index: z.number().int().nonnegative(),
+    /** The part is the `streamed` one, which a client does not hold by index. */
+    streamed: z.literal(true).optional(),
+    from: z.number().int().nonnegative(),
+    text: z.string(),
+    /** The marks past those already sent; their offsets count from the start of the part. */
+    marks: z.array(TextTurnMarkSchema).optional(),
   }).strict(),
   z.object({
     type: z.literal("turn.state_changed"),

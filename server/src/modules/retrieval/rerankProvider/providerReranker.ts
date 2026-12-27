@@ -1,10 +1,7 @@
 import type { RerankCandidate, RerankScore, Reranker } from "../index.js";
 import { getDbPool } from "../../../db/pool.js";
-import {
-  completeProviderRerank,
-  completeProviderText,
-  ProviderInvocationError,
-} from "../../providers/invocation/invocation.js";
+import { completeProviderRerank, completeProviderText } from "../../providers/invocation/invocation.js";
+import { ProviderInvocationError } from "../../providers/invocation/invocationError.js";
 import type { ProviderCommandStore } from "../../providers/commands/store.js";
 import type { CredentialSpendBasis } from "../../policy/credentialSpend.js";
 import { retrievalEgressAllowed, ALLOW_ALL_EGRESS, type RetrievalEgressPolicy } from "../egress/egressPolicy.js";
@@ -12,6 +9,7 @@ import { writePolicyAudit } from "../../policy/auditWriter.js";
 import { resolveRetrievalRerankSystemPrompt } from "../promptRegistry.js";
 import { RETRIEVAL_RERANK_TASK } from "./config.js";
 import { buildRerankPrompt, parseRerankScores } from "./prompt.js";
+import { uniqueSourceConnectionIds } from "../candidateSources.js";
 
 type RerankSystemPromptResolver = (
   spaceId: string,
@@ -234,16 +232,6 @@ function policyWithCandidateSourcePayload(
 ): RetrievalEgressPolicy {
   const sourceIds = uniqueSourceConnectionIds(candidates);
   return sourceIds.length ? { ...policy, payloadSourceConnectionIds: sourceIds } : policy;
-}
-
-function uniqueSourceConnectionIds(candidates: readonly RerankCandidate[]): string[] {
-  const out: string[] = [];
-  for (const candidate of candidates) {
-    for (const sourceId of candidate.sourceConnectionIds ?? []) {
-      if (sourceId && !out.includes(sourceId)) out.push(sourceId);
-    }
-  }
-  return out;
 }
 
 function defaultSystemPromptResolver(databaseUrl: string | null): RerankSystemPromptResolver | null {

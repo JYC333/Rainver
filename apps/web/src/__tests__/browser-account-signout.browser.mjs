@@ -100,7 +100,8 @@ test('an account another tab signed in after the sign-out stays signed in when t
     const answeredAt = state.requests.length
     const staleBefore = state.staleTabs.length
     state.answerChange()
-    await until(() => state.active === 'session-a2')
+    // It stays selected only until the next request of either tab, which may follow at once.
+    await until(() => state.lateRevoked === 'session-a2')
     // Ben's tab keeps working as Ben and is never refused; a reload of either tab is Ben.
     const avatar = other.getByTitle(people['session-b'].display_name, { exact: true })
     await avatar.click()

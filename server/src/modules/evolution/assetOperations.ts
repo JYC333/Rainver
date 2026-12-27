@@ -1,19 +1,17 @@
+import type { AssertReadingPromotion } from "./readingPromotionAuthority.js";
 import {EVOLUTION_ASSET_OPERATION_SCHEMAS,EVOLUTION_ASSET_QUERY_IDS,type EvolutionAssetOperationId,type EvolutionAssetOperationInput as In,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
-import type {FastifyInstance} from 'fastify';
-import type {ServerConfig} from '../../config.js';
 import {objectValue,optionalString,type Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationRefusal,hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import {RunCreateValidationError} from '../runs/repository.js';
 import {RunBudgetExceededError,RunBudgetSourceReferenceError} from '../runs/budgetEnforcement.js';
-import {registerOperationAdapters} from '../systemActions/operations/routeAdapter.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import {contentRowDecision} from '../access/contentRowAccess.js';
 import {canReadAgent} from '../agents/agentAccess.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {EvolutionAssetRefusal} from './assetRefusal.js';
 import {lockEvolutionAssetKeys,lockEvolutionAssets} from './assetLocks.js';
-import {assertCanResolveForScopes} from './assetAccess.js';
+import {assertCanResolveForScopes,type ReadGeneratedVersion} from './assetAccess.js';
 import {EvolvableAssetRepository} from './assetRepository.js';
 import {EvolvableAssetEvaluationRepository} from './assetEvaluationRepository.js';
 import {resolveEvolvableAssetVersion} from './assetResolutionService.js';
@@ -21,7 +19,6 @@ import {EvaluationHarnessService} from './evaluationHarnessService.js';
 import {RunWorkflowService,type SaveRunAsWorkflowInput} from './runWorkflowService.js';
 import {createEvolutionBundle} from './bundleRepository.js';
 import {EvolutionCommandError,EvolutionNoStrategySelected,EvolutionRepository} from './repository.js';
-
 type Id=EvolutionAssetOperationId;
 const IDS=Object.keys(EVOLUTION_ASSET_OPERATION_SCHEMAS) as Id[];
 const QUERIES=new Set<string>(EVOLUTION_ASSET_QUERY_IDS);
@@ -29,7 +26,6 @@ const who=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id
 /** Commands that change one asset's versions, pins, cases, evaluations or promotion set. */
 const ASSET_COMMANDS=new Set<Id>(['evolution.asset.version.create','evolution.asset.version.update','evolution.asset.version.transition','evolution.asset.pin.set','evolution.asset.pin.archive','evolution.asset.evaluation_case.create','evolution.asset.evaluation_case.create_from_run','evolution.asset.evaluation.record','evolution.asset.evaluation.execute','evolution.asset.promotion.propose']);
 const drop=<T extends Record<string,unknown>>(input:T,...keys:string[])=>Object.fromEntries(Object.entries(input).filter(([k])=>!keys.includes(k)));
-
 /** The owners' marked refusals; a daily limit is a deterministic conflict for this key. Anything else stays internal. */
 export function evolutionAssetRefusal(error:unknown,domain:string):OperationRefusal|undefined{
  if(error instanceof EvolutionAssetRefusal)return new OperationRefusal(error.statusCode===422?422:409,domain,error.message,error.responseBody);
@@ -40,9 +36,8 @@ export function evolutionAssetRefusal(error:unknown,domain:string):OperationRefu
 }
 /** A proposal receipt is released only while the person can still see that Proposal. */
 export async function assertProposalVisible(db:Queryable,a:OperationActor,proposalId:string){
- if(await contentDecisionFromDb(db,who(a),'proposal',proposalId,{includeOversight:false})==='deny')throw hidden();
+ if(await contentRowDecision(db,who(a),'proposal',proposalId,{includeOversight:false})==='deny')throw hidden();
 }
-
 /**
  * Evolvable-asset, evaluation, workflow-from-Run, bundle and Evolution Run
  * commands over the existing owners, which keep their owner-scope, lifecycle,
@@ -55,7 +50,7 @@ export async function assertProposalVisible(db:Queryable,a:OperationActor,propos
  * agent_run Job and executes in that Job. Receipts carry ids; replays are
  * released only while the asset, Proposal, bundle or Run is still readable.
  */
-export function evolutionAssetOperationRegistrations(defs:ReadonlyMap<string,RegisteredSystemActionDefinition>):OperationRegistration[]{
+export function evolutionAssetOperationRegistrations(defs:ReadonlyMap<string,RegisteredSystemActionDefinition>,assertReadingPromotion:AssertReadingPromotion,readGeneratedVersion:ReadGeneratedVersion):OperationRegistration[]{
  return IDS.map(id=>({
   definition:defs.get(id)!,
   ...(QUERIES.has(id)?{readKind:'metadata' as const}:{}),
@@ -78,7 +73,7 @@ export function evolutionAssetOperationRegistrations(defs:ReadonlyMap<string,Reg
    const out=raw as {space_id:string;asset_id?:string;proposal_id?:string;bundle_id?:string;run_id?:string;target_id?:string};
    if(QUERIES.has(id))return;
    if(out.space_id!==a.space_id)throw hidden();
-   if(out.asset_id)await new EvolvableAssetRepository(db).getAsset(who(a),out.asset_id);
+   if(out.asset_id)await new EvolvableAssetRepository(db,readGeneratedVersion).getAsset(who(a),out.asset_id);
    if(out.proposal_id)await assertProposalVisible(db,a,out.proposal_id);
    if(out.bundle_id&&!(await db.query('SELECT id FROM evolution_bundles WHERE id=$1 AND space_id=$2',[out.bundle_id,a.space_id])).rows.length)throw hidden();
    if(out.target_id&&!await new EvolutionRepository(db).getTargetRow(who(a),out.target_id))throw hidden();
@@ -86,7 +81,7 @@ export function evolutionAssetOperationRegistrations(defs:ReadonlyMap<string,Reg
   },
   classifyError:error=>evolutionAssetRefusal(error,'evolution'),
   async execute(db,raw,a){
-   const p=who(a),assets=new EvolvableAssetRepository(db),evaluations=new EvolvableAssetEvaluationRepository(db),harness=new EvaluationHarnessService(db);
+   const p=who(a),assets=new EvolvableAssetRepository(db,readGeneratedVersion),evaluations=new EvolvableAssetEvaluationRepository(db),harness=new EvaluationHarnessService(db);
    const base={space_id:a.space_id};
    switch(id){
     case 'evolution.asset.create':{const out=await assets.createAsset(p,raw as In<'evolution.asset.create'>);return {...base,asset_id:String(out.id)};}
@@ -104,7 +99,7 @@ export function evolutionAssetOperationRegistrations(defs:ReadonlyMap<string,Reg
     case 'evolution.asset.evaluation_case.create_from_run':{const i=raw as In<'evolution.asset.evaluation_case.create_from_run'>;const out=await harness.createCaseFromRun(p,i.asset_id,drop(i,'asset_id') as never);return {...base,asset_id:i.asset_id,case_id:String(out.id)};}
     case 'evolution.asset.evaluation.record':{const i=raw as In<'evolution.asset.evaluation.record'>;const out=await evaluations.recordEvaluationRun(p,i.asset_id,i.version_id,drop(i,'asset_id','version_id'));return {...base,asset_id:i.asset_id,evaluation_run_id:String(out.id)};}
     case 'evolution.asset.evaluation.execute':{const i=raw as In<'evolution.asset.evaluation.execute'>;const out=await harness.startEvaluation(p,i.asset_id,i.version_id,i.case_id,{candidate_run_id:i.candidate_run_id}) as {evaluation_run:{id:string};job_id:string};return {...base,asset_id:i.asset_id,evaluation_run_id:out.evaluation_run.id,job_id:out.job_id,connector_mode:'mock_read_only' as const};}
-    case 'evolution.asset.promotion.propose':{const i=raw as In<'evolution.asset.promotion.propose'>;const out=await evaluations.createPromotionProposal(p,i.asset_id,i.version_id,drop(i,'asset_id','version_id'));return {...base,proposal_id:String(out.proposal_id),status:String(out.status),proposal_type:String(out.proposal_type)};}
+    case 'evolution.asset.promotion.propose':{const i=raw as In<'evolution.asset.promotion.propose'>;const out=await evaluations.createPromotionProposal(p,i.asset_id,i.version_id,drop(i,'asset_id','version_id'),assertReadingPromotion);return {...base,proposal_id:String(out.proposal_id),status:String(out.status),proposal_type:String(out.proposal_type)};}
     case 'evolution.workflow.preview':return {...await new RunWorkflowService(db).preview(p,raw as SaveRunAsWorkflowInput)};
     case 'evolution.workflow.save':{
      const out=await new RunWorkflowService(db).save(p,raw as SaveRunAsWorkflowInput);
@@ -134,27 +129,4 @@ export function evolutionAssetOperationRegistrations(defs:ReadonlyMap<string,Reg
    }
   },
  }));
-}
-
-/** Retained Evolution asset, workflow, bundle-creation and Run URLs. */
-export function registerEvolutionAssetOperationRoutes(app:FastifyInstance,config:ServerConfig):void{
- const asset='/api/v1/evolution/assets/:assetId',version=`${asset}/versions/:versionId`;
- registerOperationAdapters(app,config,[
-  {method:'POST',url:'/api/v1/evolution/assets',operation:'evolution.asset.create'},
-  {method:'POST',url:`${asset}/versions`,operation:'evolution.asset.version.create',params:{assetId:'asset_id'}},
-  {method:'PATCH',url:version,operation:'evolution.asset.version.update',params:{assetId:'asset_id',versionId:'version_id'}},
-  {method:'POST',url:`${version}/transition`,operation:'evolution.asset.version.transition',params:{assetId:'asset_id',versionId:'version_id'}},
-  {method:'PUT',url:`${asset}/pins/:scopeType/:scopeId`,operation:'evolution.asset.pin.set',params:{assetId:'asset_id',scopeType:'scope_type',scopeId:'scope_id'}},
-  {method:'DELETE',url:`${asset}/pins/:scopeType/:scopeId`,operation:'evolution.asset.pin.archive',params:{assetId:'asset_id',scopeType:'scope_type',scopeId:'scope_id'}},
-  {method:'POST',url:`${asset}/resolve`,operation:'evolution.asset.resolve',params:{assetId:'asset_id'}},
-  {method:'POST',url:`${asset}/evaluation-cases`,operation:'evolution.asset.evaluation_case.create',params:{assetId:'asset_id'}},
-  {method:'POST',url:`${asset}/evaluation-cases/from-run`,operation:'evolution.asset.evaluation_case.create_from_run',params:{assetId:'asset_id'}},
-  {method:'POST',url:`${version}/evaluate`,operation:'evolution.asset.evaluation.record',params:{assetId:'asset_id',versionId:'version_id'}},
-  {method:'POST',url:`${version}/evaluation-cases/:caseId/execute`,operation:'evolution.asset.evaluation.execute',params:{assetId:'asset_id',versionId:'version_id',caseId:'case_id'}},
-  {method:'POST',url:`${version}/promote-proposal`,operation:'evolution.asset.promotion.propose',params:{assetId:'asset_id',versionId:'version_id'}},
-  {method:'POST',url:'/api/v1/evolution/workflows/from-run/preview',operation:'evolution.workflow.preview'},
-  {method:'POST',url:'/api/v1/evolution/workflows/from-run/save',operation:'evolution.workflow.save'},
-  {method:'POST',url:'/api/v1/evolution/bundles',operation:'evolution.bundle.create'},
-  {method:'POST',url:'/api/v1/evolution/targets/:targetId/run',operation:'evolution.target.run',params:{targetId:'target_id'}},
- ]);
 }

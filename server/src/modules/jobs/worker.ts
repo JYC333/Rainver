@@ -1,10 +1,14 @@
 import {
   JobHandlerRegistry,
+  JobClaimLostError,
   JobDeferredError,
   JobRetryError,
   JOB_HANDLER_HEARTBEAT_INTERVAL_MS,
+  workerStopping,
   type JobEnvelopeForHandler,
 } from "./handlerRegistry.js";
+import { isTransientDatabaseError } from "../../db/postgresErrors.js";
+import { isTransientJobFailure, transientRetryDelayMs } from "./retryBackoff.js";
 import type { JobQueuePort } from "./queuePort.js";
 import type { JobRecord } from "./repository.js";
 import { JobReceiptConfirmationError } from "./settleReceipt.js";
@@ -12,6 +16,8 @@ import {
   safelyEmitOperationalAlert,
   type OperationalAlertPort,
 } from "../notifications/operationalAlerts.js";
+
+const COMPLETION_ATTEMPTS = 3;
 
 type JobProcessResult =
   | { status: "idle" }
@@ -35,7 +41,7 @@ export class JobWorker {
     return !this.claimableJobTypes.length || this.claimableJobTypes.includes(type);
   }
 
-  async processOne(onClaim?: (type: string) => void): Promise<JobProcessResult> {
+  async processOne(onClaim?: (type: string) => void, stopping?: AbortSignal): Promise<JobProcessResult> {
     const job = await this.queue.claimNext(
       this.workerId,
       this.claimableJobTypes.length > 0 ? this.claimableJobTypes : null,
@@ -54,6 +60,9 @@ export class JobWorker {
     }
 
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    const wanted = new AbortController(), stop = () => wanted.abort(workerStopping());
+    stopping?.addEventListener("abort", stop);
+    if (stopping?.aborted) stop();
     try {
       const envelope = toHandlerEnvelope(job, this.workerId);
       const started = await this.queue.startJob(job.id, this.workerId);
@@ -69,7 +78,11 @@ export class JobWorker {
       heartbeatTimer = setInterval(() => {
         void Promise.resolve()
           .then(() => this.queue.touchHeartbeat(job.id, this.workerId))
-          .then((renewed) => { if (!renewed) ownershipLost = true; })
+          .then((renewed) => {
+            if (renewed) return;
+            ownershipLost = true;
+            wanted.abort(new JobClaimLostError());
+          })
           .catch(() => undefined);
       }, this.heartbeatIntervalMs);
       heartbeatTimer.unref?.();
@@ -86,8 +99,8 @@ export class JobWorker {
         return { status: "failed", job_id: job.id, error: message };
       }
 
-      const result = await handler(envelope);
-      let completed = await this.queue.completeJob(job.id, result ?? null, this.workerId);
+      const result = await handler(envelope, wanted.signal);
+      let completed = await this.recordCompletion(job.id, result ?? null);
       if (!completed && this.queue.confirmCompletedJob) {
         try {
           completed = await this.queue.confirmCompletedJob(job.id, result ?? null, this.workerId, job.attempts);
@@ -133,15 +146,36 @@ export class JobWorker {
           return { status: "deferred", job_id: job.id };
         }
       }
-      const status = error instanceof JobRetryError
-        ? await this.queue.failJob(job.id, message, this.workerId, undefined, new Date(Date.now() + error.retryAfterMs))
-        : await this.queue.failJob(job.id, message, this.workerId);
+      // The handler's own delay wins. A passing fault backs off; any other
+      // failure keeps its schedule. Neither adds an attempt to the budget.
+      const retryAfterMs = error instanceof JobRetryError ? error.retryAfterMs
+        : isTransientJobFailure(error) ? transientRetryDelayMs(job.attempts) : null;
+      const retryAt = retryAfterMs === null ? undefined : new Date(Date.now() + retryAfterMs);
+      const status = await this.queue.failJob(job.id, message, this.workerId, undefined, retryAt);
       if (status === null) return { status: "skipped", job_id: job.id };
-      await this.safeAppendEvent(job.id, "error", `Job failed: ${message}`);
+      await this.safeAppendEvent(job.id, "error", `Job failed: ${message}`,
+        retryAt && job.attempts < job.max_attempts ? { retry_not_before: retryAt.toISOString() } : undefined);
       if (status === "failed") await this.alertExhausted(job, message);
       return { status: "failed", job_id: job.id, error: message };
     } finally {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      stopping?.removeEventListener("abort", stop);
+    }
+  }
+
+  /**
+   * The handler's effect is done, so a passing database fault here must not
+   * send the Job back through it. The write is guarded by this claim and safe
+   * to repeat; one that did commit answers false and is confirmed by receipt.
+   */
+  private async recordCompletion(jobId: string, result: unknown): Promise<boolean> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.queue.completeJob(jobId, result, this.workerId);
+      } catch (error) {
+        if (attempt >= COMPLETION_ATTEMPTS || !isTransientDatabaseError(error)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt * (0.5 + Math.random() / 2)));
+      }
     }
   }
 
@@ -189,10 +223,13 @@ export class JobWorker {
     job: Pick<JobRecord, "id" | "space_id" | "user_id" | "job_type" | "attempts" | "max_attempts">,
     message: string,
   ): Promise<void> {
+    if (!this.alerts) return;
+    // A notice is kept beside the job, so it would outlast what the job may say. When that cannot be told, it says nothing either.
+    const withheld = await this.queue.isOfWithheldRun(job.id).catch(() => true);
     await safelyEmitOperationalAlert(this.alerts, {
       kind: "job_exhausted",
       title: `Job failed permanently: ${job.job_type}`,
-      message: `Job ${job.id} reached max_attempts (${job.max_attempts}): ${message}`,
+      message: `Job ${job.id} reached max_attempts (${job.max_attempts})${withheld ? "" : `: ${message}`}`,
       dedupeKey: `job_exhausted:${job.id}`,
       spaceId: job.space_id,
       userId: job.user_id,

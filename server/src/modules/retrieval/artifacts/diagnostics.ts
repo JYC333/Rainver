@@ -7,6 +7,7 @@ import {
   reviewScopeValue,
   visibilityForReviewScope,
 } from "../../proposals/reviewPackets.js";
+import { optionalString } from "../../routeUtils/values.js";
 
 export const RETRIEVAL_DIAGNOSTICS_PACKET_PROPOSAL_TYPE = "retrieval_diagnostics_packet";
 
@@ -57,7 +58,7 @@ function applyRetrievalDiagnosticsPacketProposal(
       children: [],
       finalPayloadExtra: { canonical_write_performed: false },
       resultExtra: {
-        report_artifact_id: stringValue(payload.report_artifact_id),
+        report_artifact_id: optionalString(payload.report_artifact_id),
         recommended_action_count: Array.isArray(payload.recommended_actions)
           ? payload.recommended_actions.length
           : 0,
@@ -147,10 +148,6 @@ function normalizedOwner(ownerUserId: string): string {
   const owner = ownerUserId.trim();
   if (!owner) throw new Error("retrieval diagnostics packets require owner_user_id");
   return owner;
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 class RetrievalDiagnosticsPacketApplyError extends Error {

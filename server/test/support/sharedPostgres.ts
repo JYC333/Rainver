@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Pool } from "pg";
 import { inject } from "vitest";
+import { takeSharedTurn, takeWholeMachine } from "./machineTurn.js";
 
 export interface SharedPostgresContext {
   available: boolean;
@@ -19,6 +20,8 @@ declare module "vitest" {
 
 export interface TestPostgresDatabase {
   getConnectionUri(): string;
+  /** Whether other database tests are kept out while this one runs (`machineTurn.ts`). */
+  readonly alone: boolean;
   stop(): Promise<void>;
 }
 
@@ -70,7 +73,7 @@ function quoteIdentifier(identifier: string): string {
 
 export async function getTestPostgres(
   fileUrl: string,
-  options: { empty?: boolean } = {},
+  options: { empty?: boolean; wholeMachine?: boolean } = {},
 ): Promise<TestPostgresDatabase> {
   const context = inject("sharedPostgres");
   if (
@@ -87,18 +90,23 @@ export async function getTestPostgres(
   const fileHash = createHash("sha256").update(fileUrl).digest("hex").slice(0, 12);
   const database = `rainver_test_${context.runId}_${fileHash}`;
   const template = options.empty ? "template0" : context.templateDatabase;
+  const turn = await (options.wholeMachine ? takeWholeMachine() : takeSharedTurn());
   const admin = new Pool({ connectionString: context.adminUri, max: 1 });
 
   try {
     await admin.query(
       `CREATE DATABASE ${quoteIdentifier(database)} TEMPLATE ${quoteIdentifier(template)}`,
     );
+  } catch (error) {
+    await turn.release();
+    throw error;
   } finally {
     await admin.end();
   }
 
   let stopped = false;
   return {
+    alone: turn.alone,
     getConnectionUri: () => databaseUri(context.adminUri!, database),
     stop: async () => {
       if (stopped) return;
@@ -117,6 +125,7 @@ export async function getTestPostgres(
         await cleanup.query(`DROP DATABASE IF EXISTS ${quoteIdentifier(database)} WITH (FORCE)`);
       } finally {
         await cleanup.end();
+        await turn.release();
       }
     },
   };

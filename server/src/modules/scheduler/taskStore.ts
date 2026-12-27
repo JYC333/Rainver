@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
+import { objectValue } from "../routeUtils/values.js";
 
 export type SchedulerTaskScopeType = "instance" | "space" | "user" | "space_user";
 export type SchedulerTaskStatus = "active" | "paused" | "archived";
@@ -124,8 +125,8 @@ export class PgSchedulerTaskStore {
         input.status ?? "active",
         input.nextRunAt ?? null,
         input.lastRunAt ?? null,
-        JSON.stringify(jsonObject(input.stateJson ?? {})),
-        JSON.stringify(jsonObject(input.metadataJson ?? {})),
+        JSON.stringify(objectValue(input.stateJson ?? {})),
+        JSON.stringify(objectValue(input.metadataJson ?? {})),
         now,
         input.keepNextRunAt === true,
       ],
@@ -137,13 +138,7 @@ export class PgSchedulerTaskStore {
 function normalizeSchedulerTaskRow(row: SchedulerTaskRow): SchedulerTaskRow {
   return {
     ...row,
-    state_json: jsonObject(row.state_json),
-    metadata_json: jsonObject(row.metadata_json),
+    state_json: objectValue(row.state_json),
+    metadata_json: objectValue(row.metadata_json),
   };
-}
-
-function jsonObject(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }

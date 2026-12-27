@@ -8,7 +8,7 @@ import { lockGrantedProviderInfo } from "../providers/commands/store.js";
 import { lockedProviderSendDestination } from "../providers/invocation/sendTargetAuthority.js";
 import { SpaceExternalEgressDenied } from "../retrieval/egress/egressPolicy.js";
 import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
-import { lineageConnectionIds } from "../retrieval/objectSourceConnections.js";
+import { lineageConnectionIds } from "../retrieval/objectLineageRead.js";
 import { storedOfflineBase, offlineSnapshot } from "./offlineNotes.js";
 import { offlineStateBlocks } from "./offlineBody.js";
 import { stateHash } from "./offlineInventory.js";

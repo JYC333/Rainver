@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { resetTables } from "./support/resetTables.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resolveRetrievalToolBinding, RetrievalToolInputError, retrievalToolDomainsForChoice, validateRetrievalToolInput } from "../src/modules/runs/managedRetrievalTools.js";

@@ -30,7 +30,7 @@ import { assertDirectInstructionActor, sessionActor } from "../systemActions/ope
 import { hidden, markedRefusal, OperationError, OperationRefusal } from "../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../systemActions/operations/types.js";
 import { describeScheduleSpec, InvalidScheduleError, normalizeScheduleSpec, upcomingScheduleSlots } from "../scheduler/scheduleSpec.js";
-import { scheduleControlTurn } from "./scheduleControl.js";
+import { scheduleControlTurn } from "./monitoringAudience.js";
 import type { MonitoringTurn } from "./monitoringAudience.js";
 import { ScheduleTargetRefusal, type ScheduleDomainCommands, type ScheduleTargetInput, type ScheduleTargetOperation } from "./scheduleTargetTypes.js";
 

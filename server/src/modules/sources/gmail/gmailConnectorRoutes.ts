@@ -5,7 +5,8 @@ import { resolveRequestId } from "../../../gateway/requestContext.js";
 import { dbPool, jsonBody, parseBody, resolvePerson, sendRouteError, withQueryableTransaction } from "../../routeUtils/common.js";
 import { hidden, OperationError } from "../../systemActions/operations/errors.js";
 import { assertGmailMailboxVersion, changeGmailProjectAccess, gmailConnectorState, lockOwnedGmailMailbox } from "./gmailConnector.js";
-import { disconnectGmailConnectionIn, forgetGmailConnectionIn, lockGmailOwner } from "./gmailConnections.js";
+import { disconnectGmailConnectionIn, forgetGmailConnectionIn } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailOwnerLock.js";
 import { GmailLifecycleError, startGmailOAuth } from "./gmailOAuthFlow.js";
 
 const base = "/api/v1/me/connectors/gmail";

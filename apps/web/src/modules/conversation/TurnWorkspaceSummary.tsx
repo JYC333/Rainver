@@ -5,43 +5,66 @@ import {artifactsApi,runsApi,type RequestOptions} from '../../api/client'
 import type {Artifact,Run} from '../../types/api'
 import {Button} from '../../components/ui/button'
 import {useAppTranslation} from '../../i18n'
+import {isConversationAccessRefusal} from '../../lib/conversationPageCache'
+import {mergeAbortSignals,pause} from '../../lib/mergeAbortSignals'
 import {ConversationLink as Link,useConversationScope} from './ConversationScope'
 import {TERMINAL_CHANGE_STATES,WorkspaceChangeList,primaryMergeChange,WorkspaceMergeAction,workspaceIntegrationAttentionKey,workspaceIntegrationProgressKey,type WorkspaceChangeEntryView} from '../runs/WorkspaceChangeList'
+import {WorkspaceConflictHint,WorkspaceMergeElapsed,mergeInProgress} from '../runs/WorkspaceMergeProgress'
 import {useRunWorkspaceChanges,type WorkspaceAwaitingConfirmation} from '../runs/useRunWorkspaceChanges'
+import {useRunAccesses,useShownRuns} from '../runs/shownRuns'
 import type {MergeHolds} from './turnWorkspacePresentation'
 
 const DIFF_ATTEMPTS=5,DIFF_DELAY_MS=700
-type DiffState={state:'checking'|'no-change'|'ready'|'truncated'|'unavailable';artifact:Artifact|null}
+type DiffState={state:'checking'|'no-change'|'ready'|'truncated'|'unavailable';artifact:Artifact|null;/** The access to the Run it was read under, which it is shown for. */access:AbortSignal}
+
+/**
+ * What a Host Run recorded, one read of the Run however many requests it takes. A terminal Run may be readable before
+ * its Host upload is, so what is not there yet or only failed is asked for a few times more; a refusal is not. The list
+ * is the Run's own gate, so its refusal is the Run's. The file has one of its own: refused there, only it is
+ * unavailable, unless the Run, asked for again (`readRun`), turns out to be refused too.
+ */
+async function recordedDiff(runId:string,within:RequestOptions&{signal?:AbortSignal},readRun:()=>Promise<unknown>):Promise<Omit<DiffState,'access'>>{
+ for(let attempt=1;;attempt+=1){
+  within.signal?.throwIfAborted()
+  let file:string|undefined
+  try{
+   file=(await runsApi.artifacts(runId,{limit:'50'},within)).items.find(item=>item.artifact_type==='remote_diff')?.id
+  }catch(cause){if(isConversationAccessRefusal(cause))throw cause}
+  within.signal?.throwIfAborted()
+  if(file)try{
+   const detail=await artifactsApi.get(file,undefined,within)
+   const changed=detail.has_inline_content||Boolean(detail.content)
+   return {state:!changed?'no-change':detail.metadata_json?.truncated===true?'truncated':'ready',artifact:detail}
+  }catch(cause){
+   within.signal?.throwIfAborted()
+   if(isConversationAccessRefusal(cause)){
+    // A recheck that only failed says nothing about the Run.
+    await readRun().catch(()=>undefined)
+    return {state:'unavailable',artifact:null}
+   }
+  }
+  if(attempt===DIFF_ATTEMPTS)return {state:'unavailable',artifact:null}
+  await pause(DIFF_DELAY_MS,within.signal)
+ }
+}
 
 /** The exact recorded diff of each Host Run. An unavailable upload is not proof of no changes. */
 function useRunDiffs(runs:readonly Run[],scope:RequestOptions,refresh:number){
  const hostRuns=useMemo(()=>runs.filter(run=>run.host_task_thread_id||run.workspace_location_id),[runs])
  const key=hostRuns.map(run=>run.id).join(',')
+ const ids=useMemo(()=>key?key.split(','):[],[key])
+ const page=useShownRuns(scope),accesses=useRunAccesses(page,ids)
  const [diffs,setDiffs]=useState<Record<string,DiffState>>({})
  useEffect(()=>{
-  let cancelled=false
-  const ids=key?key.split(','):[]
-  setDiffs(Object.fromEntries(ids.map(id=>[id,{state:'checking',artifact:null}])))
-  for(const id of ids)void (async()=>{
-   for(let attempt=0;attempt<DIFF_ATTEMPTS&&!cancelled&&!scope.signal?.aborted;attempt+=1){
-    try{
-     const page=await runsApi.artifacts(id,{limit:'50'},scope)
-     const summary=page.items.find(item=>item.artifact_type==='remote_diff')
-     if(summary){
-      const detail=await artifactsApi.get(summary.id,undefined,scope)
-      if(cancelled||scope.signal?.aborted)return
-      const changed=detail.has_inline_content||Boolean(detail.content)
-      setDiffs(held=>({...held,[id]:{state:!changed?'no-change':detail.metadata_json?.truncated===true?'truncated':'ready',artifact:detail}}))
-      return
-     }
-    }catch{/* A terminal Run may be readable before its Host artifact upload is. */}
-    if(attempt<DIFF_ATTEMPTS-1)await new Promise(resolve=>window.setTimeout(resolve,DIFF_DELAY_MS))
-   }
-   if(!cancelled)setDiffs(held=>({...held,[id]:{state:'unavailable',artifact:null}}))
-  })()
-  return()=>{cancelled=true}
- },[key,refresh,scope])
- return diffs
+  // Another load, or none, ends this one with whatever it is waiting for.
+  const load=new AbortController(),options={...scope,signal:mergeAbortSignals(scope.signal,load.signal)}
+  const readable=ids.flatMap((id,index)=>accesses[index]?[{id,access:accesses[index]!}]:[])
+  setDiffs(Object.fromEntries(readable.map(({id,access})=>[id,{state:'checking',artifact:null,access}])))
+  for(const {id,access} of readable)void page.ask(id,options,within=>recordedDiff(id,within,()=>page.read(id,within)),
+   diff=>setDiffs(held=>({...held,[id]:{...diff,access}}))).catch(()=>undefined)
+  return()=>load.abort()
+ },[ids,refresh,scope,accesses,page])
+ return useMemo(()=>Object.fromEntries(ids.flatMap((id,index)=>diffs[id]&&diffs[id].access===accesses[index]?[[id,diffs[id]]]:[])) as Record<string,DiffState>,[diffs,ids,accesses])
 }
 
 type Tone='attention'|'progress'|'neutral'
@@ -94,7 +117,8 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
  const workspace=useRunWorkspaceChanges(runs,scope,confirming)
  const diffs=useRunDiffs(runs,scope,diffRefresh)
  const byId=useMemo(()=>new Map(runs.map(run=>[run.id,run])),[runs])
- const multipleAgents=new Set(runs.map(run=>run.agent_id)).size>1
+ // A clone runs as its own Agent, so who speaks is the Agent and the name it goes by here.
+ const multipleSpeakers=new Set(runs.map(run=>`${run.agent_id} ${agentName?.(run)??''}`)).size>1
  const shown=workspace.entries.filter(e=>isShown(e.change))
  const lastLiveRevision=useRef(liveRevision),revalidate=workspace.revalidate
  const canChange=shown.some(({change})=>!TERMINAL_CHANGE_STATES.includes(change.state)||change.lifecycle?.phase==='blocked')
@@ -110,7 +134,7 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
  const lastBusy=useRef(busyKey),reload=workspace.reload
  useEffect(()=>{if(lastBusy.current!==busyKey){lastBusy.current=busyKey;reload()}},[busyKey,reload])
  const entries:WorkspaceChangeEntryView[]=shown
-  .map(e=>({...e,runActive:e.runActive||busy?.has(e.change.change_set_id)||awaitingRead(e.change,workspace.readSeq[e.runId]),agentLabel:multipleAgents?agentName?.(byId.get(e.runId)!):undefined}))
+  .map(e=>({...e,runActive:e.runActive||busy?.has(e.change.change_set_id)||awaitingRead(e.change,workspace.readSeq[e.runId]),agentLabel:multipleSpeakers?agentName?.(byId.get(e.runId)!):undefined}))
  const diffList=runs.flatMap(run=>diffs[run.id]?{run,...diffs[run.id]!}:[])
  const recorded=diffList.filter(d=>d.state==='ready'||d.state==='truncated')
  const unavailable=diffList.filter(d=>d.state==='unavailable')
@@ -130,12 +154,15 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
  if(!phrases.length)phrases.push(t(unavailable.length&&!recorded.length?'agent_workspaces_ui.turn_summary.status.diff_unavailable':'agent_workspaces_ui.turn_summary.status.recorded'))
  const tone:Tone=workspace.error||statuses[0]?.tone==='attention'?'attention':statuses[0]?.tone??'neutral'
  const primary=primaryMergeChange(entries)
+ const merging=entries.find(e=>mergeInProgress(e.change)),conflicting=entries.find(e=>e.change.state==='open'&&e.change.merge_check?.state==='conflict')
  return <div className="flex min-w-0 flex-wrap items-center has-[>details[open]]:items-start gap-x-3 gap-y-1 rounded-md border border-border bg-muted/20 px-2.5 py-1.5 text-xs">
  <details className="min-w-0 flex-1 basis-48" data-testid="turn-workspace-summary">
   <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-1.5 [&::-webkit-details-marker]:hidden">
    <FileDiff className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true"/>
    <span className="font-medium">{t('agent_workspaces_ui.turn_summary.title')}</span>
    <span className={`min-w-0 break-words ${tone==='attention'?'font-medium text-warning':'text-muted-foreground'}`} aria-live="polite">· {phrases.join(' · ')}</span>
+   {merging&&<WorkspaceMergeElapsed change={merging.change}/>}
+   {conflicting&&<WorkspaceConflictHint change={conflicting.change}/>}
    {entries.length>1&&<span className="text-muted-foreground">· {t('agent_workspaces_ui.turn_summary.batches',{count:entries.length})}</span>}
   </summary>
   <div className="mt-2 space-y-3 border-t border-border pt-2">
@@ -143,7 +170,7 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
    {entries.length>0&&<WorkspaceChangeList entries={entries} onChanged={workspace.reload} primaryChangeId={primary?.change_set_id} showClosure={false}/>}
    {checkingDiff&&<p role="status" className="text-muted-foreground">{t('conversation_ui.changes.checking')}</p>}
    {diffList.filter(d=>d.state!=='checking'&&d.state!=='no-change').map(d=><div key={d.run.id} className="min-w-0 space-y-1" data-testid={`changes-${d.run.id}`}>
-    <p className="text-muted-foreground">{multipleAgents&&agentName?.(d.run)?`${agentName(d.run)} · `:''}{d.state==='unavailable'?t(d.run.status==='failed'?'conversation_ui.changes.unavailable_failed':'conversation_ui.changes.unavailable'):d.state==='truncated'?t('conversation_ui.changes.truncated'):t('conversation_ui.changes.recorded')}</p>
+    <p className="text-muted-foreground">{multipleSpeakers&&agentName?.(d.run)?`${agentName(d.run)} · `:''}{d.state==='unavailable'?t(d.run.status==='failed'?'conversation_ui.changes.unavailable_failed':'conversation_ui.changes.unavailable'):d.state==='truncated'?t('conversation_ui.changes.truncated'):t('conversation_ui.changes.recorded')}</p>
     {d.artifact?.content&&<details><summary className="cursor-pointer text-muted-foreground">{t('conversation_ui.changes.preview')}</summary><pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded bg-background p-2 text-[10px]">{d.artifact.content}</pre></details>}
     <div className="flex flex-wrap gap-2">
      {d.artifact&&<Button size="sm" variant="ghost" asChild><Link to={`/artifacts/${d.artifact.id}`}>{t('conversation_ui.changes.open_exact')}</Link></Button>}

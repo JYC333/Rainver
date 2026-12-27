@@ -1,4 +1,5 @@
 import type { ConversationContinuationRegistry } from "../proposals/continuationRegistry.js";
+import { finiteNumber } from "../routeUtils/values.js";
 
 /**
  * The two system-originated turns a Room discussion dispatches
@@ -14,8 +15,8 @@ import type { ConversationContinuationRegistry } from "../proposals/continuation
  */
 export function registerRoomDiscussionContinuations(registry: ConversationContinuationRegistry): void {
   registry.registerEvent("agent_mention", ({ event }) => {
-    const round = numberValue(event.payload.round);
-    const roundCap = numberValue(event.payload.round_cap);
+    const round = finiteNumber(event.payload.round);
+    const roundCap = finiteNumber(event.payload.round_cap);
     const addressed = Array.isArray(event.payload.addressed) ? event.payload.addressed as Array<Record<string, unknown>> : [];
     const lines = addressed.map((entry) => {
       const to = typeof entry.agent_name === "string" ? entry.agent_name : "an Agent";
@@ -69,10 +70,6 @@ function endingText(status: string, reason: string | null): string {
     return "it reached its round cap";
   }
   return "nobody addressed anyone in the last round, so it converged";
-}
-
-function numberValue(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function stringList(value: unknown): string[] {

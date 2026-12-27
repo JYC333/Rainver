@@ -38,7 +38,7 @@ describe('Alerts dialog', () => {
   })
 
   it('shows rules, recent alerts and settings; pauses, removes after confirmation, and opens an alert', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const onOpenItem = vi.fn()
     render(<AlertsDialog open onOpenChange={() => undefined} follows={[follow]} onOpenItem={onOpenItem} />)
     expect(await screen.findByText('Results mentioning a keyword: “deadline” in Agent memory')).toBeInTheDocument()
@@ -60,7 +60,7 @@ describe('Alerts dialog', () => {
   })
 
   it('adds a Source condition from the person\'s follows and saves quiet hours', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<AlertsDialog open onOpenChange={() => undefined} follows={[follow]} onOpenItem={() => undefined} />)
     await screen.findByText('Grant deadline')
     await user.click(screen.getByRole('button', { name: 'Condition' }))
@@ -78,7 +78,7 @@ describe('Alerts dialog', () => {
   })
 
   it('edits an existing keyword rule in place: saves only a changed keyword of two or more characters, or cancels', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<AlertsDialog open onOpenChange={() => undefined} follows={[follow]} onOpenItem={() => undefined} />)
     await screen.findByText('Grant deadline')
     await user.click(screen.getByRole('button', { name: 'Edit keyword' }))
@@ -105,7 +105,7 @@ describe('Alerts dialog', () => {
   it('says why an edited keyword clashes with another condition in the same scope and keeps it for another edit', async () => {
     const duplicate = new ApiRequestError('Another alert rule already has this keyword in this scope', 409, 'information_alert_rule_duplicate')
     vi.mocked(informationCenterApi.updateAlertRule).mockRejectedValueOnce(duplicate)
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<AlertsDialog open onOpenChange={() => undefined} follows={[follow]} onOpenItem={() => undefined} />)
     await screen.findByText('Grant deadline')
     await user.click(screen.getByRole('button', { name: 'Edit keyword' }))
@@ -132,7 +132,7 @@ describe('Alerts dialog', () => {
     it('edits a keyword rule with Chinese labels and keeps the dialog open after a failed save', async () => {
       await i18n.changeLanguage('zh-CN')
       vi.mocked(informationCenterApi.updateAlertRule).mockRejectedValueOnce(new ApiRequestError('busy', 500))
-      const user = userEvent.setup()
+      const user = userEvent.setup({ delay: null })
       render(<AlertsDialog open onOpenChange={() => undefined} follows={[follow]} onOpenItem={() => undefined} />)
       await screen.findByText('Grant deadline')
       await user.click(screen.getByRole('button', { name: '修改关键词' }))
@@ -150,7 +150,7 @@ describe('Alerts dialog', () => {
     it('explains a same-scope keyword clash in Chinese', async () => {
       await i18n.changeLanguage('zh-CN')
       vi.mocked(informationCenterApi.updateAlertRule).mockRejectedValueOnce(new ApiRequestError('dup', 409, 'information_alert_rule_duplicate'))
-      const user = userEvent.setup()
+      const user = userEvent.setup({ delay: null })
       render(<AlertsDialog open onOpenChange={() => undefined} follows={[follow]} onOpenItem={() => undefined} />)
       await screen.findByText('Grant deadline')
       await user.click(screen.getByRole('button', { name: '修改关键词' }))
@@ -164,7 +164,7 @@ describe('Alerts dialog', () => {
 
   it('drops everything shown when the read is refused', async () => {
     vi.mocked(informationCenterApi.alerts).mockResolvedValueOnce(overview).mockRejectedValue(new ApiRequestError('refused', 403))
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<AlertsDialog open onOpenChange={() => undefined} follows={[follow]} onOpenItem={() => undefined} />)
     await screen.findByText('Grant deadline')
     await user.click(screen.getByRole('button', { name: 'Pause' }))

@@ -79,8 +79,14 @@ describe("production nginx proxy", () => {
     expect(server).toContain("gzip on;");
     expect(server).toMatch(/gzip_types[^;]*application\/javascript[^;]*;/);
     expect(server).toMatch(/gzip_types[^;]*text\/css[^;]*;/);
+    // Many reverse proxies in front of this container speak HTTP/1.0 or add Via.
+    expect(server).toContain("gzip_http_version 1.0;");
+    expect(server).toContain("gzip_proxied any;");
     // Authenticated responses that reflect request input stay uncompressed (BREACH).
-    for (const location of ["/api/", "= /internal/hosts/ws"]) expect(locationBlock(location), location).toContain("gzip off;");
+    const proxied = [...nginxConf.matchAll(/location\s+(=\s+)?(\S+)\s*\{/g)].map((m) => `${m[1] ?? ""}${m[2]}`)
+      .filter((location) => locationBlock(location).includes("proxy_pass"));
+    expect(proxied).toEqual(expect.arrayContaining(["/api/", "= /internal/hosts/ws", "= /web-release/stream"]));
+    for (const location of proxied) expect(locationBlock(location), location).toContain("gzip off;");
   });
 
   it("exposes nothing else under /internal", () => {

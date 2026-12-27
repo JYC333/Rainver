@@ -118,8 +118,8 @@ async function seedAnnotatedItem(options: {
   }, null);
   for (const state of options.readBy ?? []) {
     await db.pool.query(
-      `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, library_status, read_status, last_opened_at, progress_json, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,'new',$5,$6,'{}'::jsonb,$7,$7)`,
+      `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, read_status, last_opened_at, progress_json, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,'{}'::jsonb,$7,$7)`,
       [randomUUID(), SPACE, itemId, state.user, state.readStatus, state.openedAt ?? now, now],
     );
   }
@@ -334,8 +334,8 @@ describe("controlled topic growth", () => {
     const now = new Date().toISOString();
     for (const itemId of itemIds.slice(0, NEW_TOPIC_READ_THRESHOLD)) {
       await db.pool.query(
-        `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, library_status, read_status, last_opened_at, progress_json, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,'new','read',$5,'{}'::jsonb,$5,$5)`,
+        `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, read_status, last_opened_at, progress_json, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,'read',$5,'{}'::jsonb,$5,$5)`,
         [randomUUID(), SPACE, itemId, OWNER, now],
       );
     }
@@ -355,8 +355,8 @@ describe("controlled topic growth", () => {
 
     const now = new Date().toISOString();
     await db.pool.query(
-      `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, library_status, read_status, last_opened_at, progress_json, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,'new','read',$5,'{}'::jsonb,$5,$5)`,
+      `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, read_status, last_opened_at, progress_json, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,'read',$5,'{}'::jsonb,$5,$5)`,
       [randomUUID(), SPACE, itemId, OWNER, now],
     );
     for (let i = 0; i < 4; i += 1) await service().runFactLayer(SPACE, OWNER);

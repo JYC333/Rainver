@@ -25,19 +25,12 @@ import {
 } from "./actionRegistry.js";
 import { allowsManagedCredentialUse } from "./managedExecutionPolicy.js";
 import { CANONICAL_ROLES } from "../access/roles.js";
+import { finiteNumber, optionalObject } from "../routeUtils/values.js";
 
 type Ctx = Record<string, unknown>;
 
 function str(value: unknown): string {
   return typeof value === "string" ? value : "";
-}
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-function num(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -133,8 +126,8 @@ const crossSpaceMemoryRead: Invariant = (ctx) => {
 const personalContextBlockNotPersisted: Invariant = (ctx) => {
   const action = str(ctx.action);
   if (!PERSISTENCE_ACTIONS.has(action)) return null;
-  const metadata = asRecord(ctx.metadata_json) ?? {};
-  const context = asRecord(ctx.context) ?? {};
+  const metadata = optionalObject(ctx.metadata_json) ?? {};
+  const context = optionalObject(ctx.context) ?? {};
   for (const bag of [metadata, context]) {
     if ("personal_context_block" in bag) {
       return makeDecision({
@@ -157,7 +150,7 @@ const personalContextBlockNotPersisted: Invariant = (ctx) => {
 const rawPrivateMemoryBlocksEgress: Invariant = (ctx) => {
   const action = str(ctx.action);
   if (!EGRESS_SENSITIVE_ACTIONS.has(action)) return null;
-  const context = asRecord(ctx.context);
+  const context = optionalObject(ctx.context);
   const rawPrivate =
     ctx.raw_private_memory_included === true ||
     (context !== null && context.raw_private_memory_included === true);
@@ -203,9 +196,9 @@ const publicTargetBlocksGrantDerived: Invariant = (ctx) => {
 const payloadFlagsNotApprovalProof: Invariant = (ctx) => {
   const action = str(ctx.action);
   if (action !== "proposal.apply") return null;
-  const payload = asRecord(ctx.payload) ?? {};
-  const metadata = asRecord(ctx.metadata_json) ?? {};
-  const context = asRecord(ctx.context) ?? {};
+  const payload = optionalObject(ctx.payload) ?? {};
+  const metadata = optionalObject(ctx.metadata_json) ?? {};
+  const context = optionalObject(ctx.context) ?? {};
   for (const bag of [payload, metadata, context]) {
     for (const flag of APPROVAL_PROOF_FLAGS) {
       if (flag in bag) {
@@ -617,7 +610,7 @@ const ruleRunSpawnChild: Rule = (ctx) => {
     }
   }
   for (const field of RUN_SPAWN_CHILD_REQUIRED_NUMERIC_CONTEXT) {
-    if (num(ctx[field]) === null) {
+    if (finiteNumber(ctx[field]) === null) {
       return makeDecision({
         decision: "deny",
         message: `run.spawn_child missing required numeric context '${field}'`,
@@ -629,10 +622,11 @@ const ruleRunSpawnChild: Rule = (ctx) => {
     }
   }
 
-  if (str(ctx.requesting_agent_id) === str(ctx.target_agent_id)) {
+  // `independent_clone` is the spawning service's own finding (agentGroups/ownClone.ts), never the Agent's claim.
+  if (str(ctx.requesting_agent_id) === str(ctx.target_agent_id) && ctx.independent_clone !== true) {
     return makeDecision({
       decision: "deny",
-      message: "run.spawn_child requires a distinct target agent.",
+      message: "run.spawn_child requires a distinct target agent or an independent clone.",
       risk_level: "medium",
       reason_code: "run_spawn_child_self_target",
       policy_rule_id: "run_spawn_child_self_target",
@@ -679,8 +673,8 @@ const ruleRunSpawnChild: Rule = (ctx) => {
     });
   }
 
-  const depth = num(ctx.depth);
-  const maxDepth = num(ctx.max_depth);
+  const depth = finiteNumber(ctx.depth);
+  const maxDepth = finiteNumber(ctx.max_depth);
   if (
     ctx.depth_limit_exceeded === true ||
     (depth !== null && maxDepth !== null && depth > maxDepth)
@@ -695,14 +689,14 @@ const ruleRunSpawnChild: Rule = (ctx) => {
     });
   }
 
-  const fanout = num(ctx.fanout_count);
-  const maxFanout = num(ctx.hard_max_fanout) ?? num(ctx.max_fanout);
-  const softFanout = num(ctx.soft_max_fanout) ?? maxFanout;
-  const turns = num(ctx.container_turns_count);
-  const hardTurns = num(ctx.hard_max_turns);
-  const softTurns = num(ctx.soft_max_turns) ?? hardTurns;
-  const concurrency = num(ctx.concurrency_count);
-  const maxConcurrency = num(ctx.max_concurrency);
+  const fanout = finiteNumber(ctx.fanout_count);
+  const maxFanout = finiteNumber(ctx.hard_max_fanout) ?? finiteNumber(ctx.max_fanout);
+  const softFanout = finiteNumber(ctx.soft_max_fanout) ?? maxFanout;
+  const turns = finiteNumber(ctx.container_turns_count);
+  const hardTurns = finiteNumber(ctx.hard_max_turns);
+  const softTurns = finiteNumber(ctx.soft_max_turns) ?? hardTurns;
+  const concurrency = finiteNumber(ctx.concurrency_count);
+  const maxConcurrency = finiteNumber(ctx.max_concurrency);
   if (
     ctx.fanout_limit_exceeded === true ||
     ctx.concurrency_limit_exceeded === true ||
@@ -1053,7 +1047,7 @@ export function engineCheck(
     resource_type: defn.resource_type,
     action: str(action),
     actor_id: (ctx.actor_id as string | undefined) ?? null,
-    actor_ref: asRecord(ctx.actor_ref),
+    actor_ref: optionalObject(ctx.actor_ref),
     space_id: (ctx.space_id as string | undefined) ?? null,
   });
 }

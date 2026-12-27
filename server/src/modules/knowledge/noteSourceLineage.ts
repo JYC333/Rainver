@@ -5,7 +5,7 @@ import {
   SOURCE_LINEAGE_READER_ARTIFACT_KEY,
   SOURCE_LINEAGE_PROVENANCE_TYPES,
 } from "../retrieval/sourcePolicy.js";
-import { lineageConnectionIds } from "../retrieval/objectSourceConnections.js";
+import { lineageConnectionIds } from "../retrieval/objectLineageRead.js";
 
 /**
  * The provenance edges a derived Note inherits: the Source records, and the

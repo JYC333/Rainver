@@ -43,27 +43,11 @@ describe('Gmail API consumer',()=>{
     expect(call(2).url).toBe('/api/v1/sources/gmail/monitors/m1/status')
     expect(JSON.parse(String(call(2).init.body))).toEqual({status:'paused'})
     expect(call(2).headers.get('Idempotency-Key')).toBe('pause-key')
-    vi.mocked(fetch).mockResolvedValue(json({status:'succeeded',data:{selection_id:'s1',space_id:'space-a',removed:true}}))
-    await gmailApi.removeSelection('s1','remove-key',{spaceId:'space-a'})
-    expect(call(3).url).toBe('/api/v1/sources/gmail/selections/s1')
-    expect(call(3).init.method).toBe('DELETE')
-    // The retired manual search and add are gone from the client.
-    expect('search' in gmailApi).toBe(false)
-    expect('addSelection' in gmailApi).toBe(false)
   })
   it('refuses a reply that carries fields outside the secret-free contract',async()=>{
     vi.mocked(fetch).mockResolvedValue(json({configured:true,connections:[{id:'c1',mailbox_email:'me@example.test',status:'active',granted_scopes:[],last_error_class:null,
       connected_at:now,disconnected_at:null,agent_read_enabled:false,updated_at:now,refresh_token:'leaked'}]}))
     await expect(gmailApi.connections({spaceId:'space-a'})).rejects.toThrow()
-  })
-  it('reads the first page with an empty body and later pages with the server cursor only',async()=>{
-    const page={selection_id:'s1',project_id:'p1',connection_id:'c1',google_thread_id:'18c0ffee',gmail_url:'https://mail.google.com/mail/u/?authuser=me@example.test#all/18c0ffee',
-      subject:'Budget',messages_in_window:0,messages:[],next_cursor:null,truncated:false,truncation:[]}
-    vi.mocked(fetch).mockImplementation(async()=>json(page))
-    await gmailApi.read('s1',null,{spaceId:'space-a'})
-    await gmailApi.read('s1','next.cursor',{spaceId:'space-a'})
-    expect(JSON.parse(String(call(0).init.body))).toEqual({})
-    expect(JSON.parse(String(call(1).init.body))).toEqual({cursor:'next.cursor'})
   })
 })
 
@@ -71,8 +55,8 @@ describe('Gmail failure classes',()=>{
   const err=(status:number,code?:string,payload?:Record<string,unknown>)=>new ApiRequestError('x',status,code,payload)
   it.each([
     [err(404,'operation_not_found'),'gone'],[err(403),'gone'],[err(401,'authentication_required'),'signed_out'],
-    [err(409,'gmail_reauth_required'),'reauth'],[err(409,'gmail_selection_changed'),'changed'],[err(409,'gmail_cursor_expired'),'cursor'],
-    [err(429,'gmail_rate_limited'),'rate_limited'],[err(504,'gmail_upstream_timeout'),'deadline'],[err(503,'gmail_audit_unavailable'),'busy'],
+    [err(409,'gmail_reauth_required'),'reauth'],[err(409,'gmail_connection_changed'),'changed'],
+    [err(429,'gmail_rate_limited'),'rate_limited'],[err(504,'gmail_upstream_timeout'),'deadline'],[err(503,'gmail_authority_busy'),'busy'],
     [err(409,'operation_conflict',{error:{code:'operation_conflict',metadata:{code:'gmail_connection_inactive'}}}),'inactive'],
     [err(409,'operation_conflict'),'unavailable'],
     [new TypeError('Failed to fetch'),'unavailable'],

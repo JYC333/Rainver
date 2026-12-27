@@ -5,7 +5,7 @@
  * `project_monitoring` / `source_processing_rule`: a monitoring or a processing rule on the owner's Source (`sourceWork.ts`).
  */
 import type { Queryable } from "../routeUtils/common.js";
-import { endUse, grantNamesMember, reapEndedGmailUses, type GrantRow, type UseRow } from "./grants.js";
+import { effectiveGrantOutputs, endUse, grantNamesMember, type GrantRow, type UseRow } from "./grantAuthority.js";
 
 /** Ends the task a use stands for, in its domain, in this transaction. */
 export async function endUseTask(db: Queryable, use: UseRow, _reason: string): Promise<void> {
@@ -29,13 +29,32 @@ export async function endUseTask(db: Queryable, use: UseRow, _reason: string): P
  * new scope. Tasks the owner approved one by one (a request) are theirs and stay.
  */
 export async function applyGrantScopeToTasks(db: Queryable, grant: GrantRow): Promise<void> {
-  if (grant.resource_kind === "gmail_mailbox") await reapEndedGmailUses(db, grant.id);
+  if (grant.resource_kind === "gmail_mailbox") {
+    // The Project's Gmail rules on it, approved exceptions included (ADR 0040 §4–5), are judged by the whole offer as
+    // changed — purpose, outputs, read scope, Task and the Agent and model it now names: one it no longer covers stops at
+    // once (its round in flight too, its consent ends) and waits for an editor, its history and schedule kept.
+    const { suspendProjectRule } = await import("../sources/gmail/gmailProjectRules.js");
+    const { offerShortfall } = await import("../sources/gmail/gmailProjectRuleAuthority.js");
+    const rules = (await db.query<import("../sources/gmail/gmailDigests.js").DigestRow>(
+      `SELECT d.* FROM project_resource_grant_uses u JOIN gmail_digests d ON d.id=u.subject_id
+        WHERE u.grant_id=$1 AND u.status='active' AND u.subject_kind='gmail_digest' AND d.ownership='project' AND d.status<>'ended' ORDER BY d.id`, [grant.id])).rows;
+    for (const rule of rules) {
+      const short = await offerShortfall(db, grant as unknown as Parameters<typeof offerShortfall>[1], rule);
+      if (short) await suspendProjectRule(db, rule.id, short === "grant_execution_changed" ? "gmail_grant_execution_changed" : "gmail_grant_scope_narrowed");
+    }
+  }
   const uses = (await db.query<UseRow>(`SELECT * FROM project_resource_grant_uses WHERE grant_id=$1 AND status='active' AND request_proposal_id IS NULL ORDER BY id FOR UPDATE`,
     [grant.id])).rows;
+  const allowedOutputs = effectiveGrantOutputs(grant);
   for (const use of uses) {
-    let covered = (use.responsible_user_id === grant.owner_user_id || grantNamesMember(grant, use.responsible_user_id)) && grant.purposes.includes(use.purpose)
+    // A Project-owned Gmail rule is not its creator's (ADR 0040 §1): the members an offer names decide who manages it, not
+    // whether it keeps running.
+    const projectOwned = use.subject_kind === "gmail_digest"
+      && (await db.query(`SELECT 1 FROM gmail_digests WHERE id=$1 AND ownership='project'`, [use.subject_id])).rows.length > 0;
+    let covered = (projectOwned || use.responsible_user_id === grant.owner_user_id || grantNamesMember(grant, use.responsible_user_id)) && grant.purposes.includes(use.purpose)
       && (!grant.task_ids || (!!use.board_task_id && grant.task_ids.includes(use.board_task_id)))
-      && (!grant.outputs || (use.outputs ?? []).every((output) => grant.outputs!.includes(output)));
+      // Outputs changed to none named mean the effective standard ones (for Gmail never `item_progress`), not "anything".
+      && (!allowedOutputs || (use.outputs ?? []).every((output) => allowedOutputs.includes(output)));
     if (covered && use.subject_kind === "gmail_digest" && grant.read_scope.mail === "inbox") {
       covered = !(await db.query(`SELECT 1 FROM gmail_digests WHERE id=$1 AND runtime_binding ? 'sent_from'`, [use.subject_id])).rows.length;
     }

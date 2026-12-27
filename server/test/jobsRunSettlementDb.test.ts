@@ -1,3 +1,5 @@
+import { buildJobHandlerRegistry } from "../src/composition/jobsWorker.js";
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PoolClient } from "pg";
@@ -17,7 +19,7 @@ import { buildModuleServer } from "./support/moduleServer.js";
 import { loadConfig } from "../src/config.js";
 import { jobsModule } from "../src/modules/jobs/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { registerAgentRunHandler } from "../src/modules/runs/agentRunHandler.js";
+import { buildRunOrchestration } from "../src/modules/runs/orchestrationFactory.js";
 import { sharedHostConnectionRegistry, type HostFrameSink } from "../src/modules/hosts/connectionRegistry.js";
 import { waitForBlockedBy } from "./support/lockWait.js";
 import { executeSourceDispatch } from "../src/modules/sources/sourceDispatchExecution.js";
@@ -73,7 +75,7 @@ async function runStatus(runId: string): Promise<{ status: string; error_code: s
 
 it.for(["committed", "delayed_commit", "rolled_back", "confirmation_fault", "rollback_confirmation_fault", "worker_confirmation_fault"] as const)("handles terminal settlement (%s) without rebuilding the receipt in that claim", async (outcome, ctx) => {
   if (!db.available) return ctx.skip();
-  const queue = new PgJobQueueRepository(db.pool);
+  const queue = new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const type = "terminal_receipt_fixture";
   const retryAfterRollback = outcome === "rollback_confirmation_fault";
   const workerConfirmationFault = outcome === "worker_confirmation_fault";
@@ -211,7 +213,7 @@ it.for(["committed", "delayed_commit", "rolled_back", "confirmation_fault", "rol
 });
 
 it("skips a failure report when another worker now owns the Job", async () => {
-  const queue = new PgJobQueueRepository(db.pool);
+  const queue = new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const type = "lost_claim_fixture";
   const job = await queue.enqueue({ job_type: type, space_id: SPACE, user_id: OWNER, payload: {} });
   const registry = new JobHandlerRegistry();
@@ -228,7 +230,7 @@ it("skips a failure report when another worker now owns the Job", async () => {
 describe("job settlement of the Run behind a job (real Postgres)", () => {
   it("cancels the queued ProviderTask Run of a cancelled provider_task_run job", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const runId = await queueProviderTaskRun();
     const job = await jobs.enqueue({
       job_type: "provider_task_run",
@@ -244,7 +246,7 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
 
   it("abandons the Run of a provider_task_run job that is stuck with no attempts left", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const runId = await queueProviderTaskRun();
     const job = await jobs.enqueue({
       job_type: "provider_task_run",
@@ -280,7 +282,7 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
 
   it("ends the queued Run when its provider_task_run job fails its final attempt, not before", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const runId = await queueProviderTaskRun();
     const job = await jobs.enqueue({
       job_type: "provider_task_run",
@@ -309,7 +311,7 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
 
   it("keeps a reserved stop claim when a launched agent_run job fails its final attempt", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const runId = randomUUID();
     await seedRun(db.pool, { id: runId, space: SPACE, owner: OWNER, agent: randomUUID(), version: randomUUID() });
     await db.pool.query(`UPDATE runs SET status = 'running', started_at = now() WHERE id = $1`, [runId]);
@@ -340,7 +342,7 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
 
   it("leaves a stuck provider_task_run job's Run alone while it still has attempts", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const runId = await queueProviderTaskRun();
     const job = await jobs.enqueue({
       job_type: "provider_task_run",
@@ -369,7 +371,7 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
 
   it("reclaims a stopped Host launch before the general Job timeout only after exit and a stale heartbeat", async () => {
     const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "test" });
-    const queue = new PgJobQueueRepository(db.pool);
+    const queue = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const runs = new PgRunRepository(db.pool, config);
     const runId = randomUUID(), launchId = randomUUID(), hostId = randomUUID();
     const previousWorker = "previous-worker";
@@ -384,8 +386,7 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
     await runs.markRunCancelling({ run_id: runId, space_id: SPACE, requested_at: new Date().toISOString() });
     await queue.ensureRunCancellationJob(SPACE, runId);
 
-    const registry = new JobHandlerRegistry();
-    registerAgentRunHandler(registry, config);
+    const registry = buildJobHandlerRegistry(config);
     const cancelWorker = new JobWorker(queue, registry, "cancel-worker", [RUN_CANCELLATION_RECONCILE_JOB]);
     const makeCancellationDue = () => db.pool.query(`UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE job_type=$1`, [RUN_CANCELLATION_RECONCILE_JOB]);
     const launchState = async () => (await db.pool.query(`SELECT j.status,l.worker_id FROM jobs j
@@ -418,6 +419,8 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
       expect(await launchState()).toEqual({ status: "running", worker_id: previousWorker });
 
       sharedHostConnectionRegistry.registerConnection(hostId, sink);
+      // The stop asked for while the Host was away reaches it now.
+      expect(frames).toHaveLength(2);
       await makeCancellationDue();
       expect((await cancelWorker.processOne()).status).toBe("deferred");
       expect(await launchState()).toEqual({ status: "pending", worker_id: null });
@@ -428,9 +431,43 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
       expect(await runStatus(runId)).toEqual({ status: "cancelled", error_code: "run_cancelled" });
       expect(await launchState()).toEqual({ status: "completed", worker_id: null });
       expect(await runs.listRunAttempts(SPACE, runId)).toMatchObject([{ launch_id: launchId, status: "cancelled" }]);
-      expect(frames).toHaveLength(3);
+      expect(frames).toHaveLength(4);
       expect(frames.every(frame => frame.type === "terminate" && frame.launch_id === launchId)).toBe(true);
     } finally {
+      sharedHostConnectionRegistry.unregisterConnection(hostId, sink);
+    }
+  });
+
+  it("lets a person's stop and the reconciliation Job end one launch together, with one graceful signal", async () => {
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "test" });
+    const queue = new PgJobQueueRepository(db.pool, settleRunBehindJob);
+    const runs = new PgRunRepository(db.pool, config);
+    const runId = randomUUID(), launchId = randomUUID(), hostId = randomUUID();
+    await seedRun(db.pool, { id: runId, space: SPACE, owner: OWNER, agent: randomUUID(), version: randomUUID() });
+    await db.pool.query(`UPDATE runs SET status='running',started_at=now() WHERE id=$1`, [runId]);
+    // Dispatched by a server process that is gone: only the recorded launch names it.
+    await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,attempt_number,status,launch_id,launch_isolation_json,created_at,updated_at)
+      VALUES ($1,$2,$3,1,'running',$4,jsonb_build_object('host_id',$5::text),now(),now())`, [randomUUID(), SPACE, runId, launchId, hostId]);
+    await runs.markRunCancelling({ run_id: runId, space_id: SPACE, requested_at: new Date().toISOString() });
+    await queue.ensureRunCancellationJob(SPACE, runId);
+    const registry = buildJobHandlerRegistry(config);
+    const frames: Parameters<HostFrameSink["send"]>[0][] = [];
+    const sink: HostFrameSink = { send(frame) { frames.push(frame); }, close() {} };
+    const asked = vi.spyOn(sharedHostConnectionRegistry, "stopAttempt");
+    sharedHostConnectionRegistry.registerConnection(hostId, sink);
+    try {
+      const person = buildRunOrchestration(config).orchestration.cancelRun({ run_id: runId, space_id: SPACE, requested_by_user_id: OWNER, reason: null });
+      const job = new JobWorker(queue, registry, "cancel-worker", [RUN_CANCELLATION_RECONCILE_JOB]).processOne();
+      await vi.waitFor(() => expect(asked).toHaveBeenCalledTimes(2));
+      expect(frames).toEqual([{ type: "terminate", run_id: runId, launch_id: launchId, force: false }]);
+      sharedHostConnectionRegistry.receiveComplete(hostId, runId, { exit_code: 1, timed_out: false, error: null }, launchId);
+      await person;
+      expect((await job).status).toBe("completed");
+      expect(frames).toHaveLength(1);
+      expect((await db.pool.query(`SELECT status,error_json->>'force_kill_escalated' AS forced FROM runs WHERE id=$1`, [runId])).rows)
+        .toEqual([{ status: "cancelled", forced: "false" }]);
+    } finally {
+      asked.mockRestore();
       sharedHostConnectionRegistry.unregisterConnection(hostId, sink);
     }
   });
@@ -449,7 +486,7 @@ describe("jobs routes (real Postgres)", () => {
 
   it("counts the jobs the list filters by job_type, so the total and the items agree", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     for (const job_type of ["extract_text", "agent_run", "agent_run"]) {
       await jobs.enqueue({ job_type, space_id: SPACE, user_id: OWNER, payload: {} });
     }
@@ -466,7 +503,7 @@ describe("jobs routes (real Postgres)", () => {
 
   it("paginates jobs by descending ID when creation times match", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const ids: string[] = [];
     for (let index = 0; index < 3; index++) {
       const job = await jobs.enqueue({ job_type: "extract_text", space_id: SPACE, user_id: OWNER, payload: {} });
@@ -491,7 +528,7 @@ describe("jobs routes (real Postgres)", () => {
 
   it("shows the digest backfill receipt but hides its stored diagnostics from the requesting person", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const job = await jobs.enqueue({
       job_type: "information_digest_backfill",
       space_id: SPACE,
@@ -520,7 +557,7 @@ describe("jobs routes (real Postgres)", () => {
 
   it("cancels only the person's own pending Job through the core and leaves a started Job to its worker", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const pending = await jobs.enqueue({ job_type: "extract_text", space_id: SPACE, user_id: OWNER, payload: {} });
     const started = await jobs.enqueue({ job_type: "extract_text", space_id: SPACE, user_id: OWNER, payload: {} });
     await db.pool.query(`UPDATE jobs SET status = 'running', claimed_by = 'worker-1', claimed_at = now() WHERE id = $1`, [started.id]);

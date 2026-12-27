@@ -4,23 +4,23 @@ import {
   contentResourceDefinition,
   type ContentResourceDefinition,
 } from "../access/contentAccessRegistry.js";
-import { contentAccessLevelSql, contentAccessSql } from "../access/contentAccessSql.js";
+import { contentPolicyGuard, type ContentPolicyUpdate } from "../access/contentPolicyGuards.js";
 import {
   isContentAccessLevel,
   isContentVisibility,
-  type ContentAccessDecision,
   type ContentAccessLevel,
   type ContentVisibility,
 } from "../access/contentAccessTypes.js";
 import { dbPool, HttpError, type Queryable, type SpaceUserIdentity, withQueryableTransaction } from "../routeUtils/common.js";
 import { isSpaceOwnerOrAdmin } from "../access/roles.js";
+import { contentWithheldSql } from "../access/contentAccessSql.js";
 import { parseRunContextTaint } from "../runs/contextTaint.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import { ContentAccessAuditService } from "./audit.js";
-import { ContentDemotionService } from "./demotion.js";
+import { ContentDemotionService, lockGuardedContent } from "./demotion.js";
 import { entityDefinition } from "../ontology/entities.js";
 import { changeOwnMemoryAccess, lockActiveMemoryForAccess } from "../memory/memoryAccessChange.js";
-import { MemoryApplyError, MemoryAudienceError } from "../memory/memoryApplyRepository.js";
+import { MemoryApplyError, MemoryAudienceError } from "../memory/memoryApplyErrors.js";
 
 interface ResourcePolicyRow {
   id: string;
@@ -42,10 +42,7 @@ interface GrantRow {
   updated_at: string;
 }
 
-export interface ContentAccessUpdate {
-  visibility: ContentVisibility;
-  access_level: ContentAccessLevel;
-  project_id: string | null;
+export interface ContentAccessUpdate extends ContentPolicyUpdate {
   grants: Array<{ user_id: string; access_level: ContentAccessLevel }>;
   demotion_confirmation_id?: string;
 }
@@ -58,30 +55,10 @@ export class ContentAccessService {
     return new ContentAccessService(dbPool(config));
   }
 
-  async decision(
-    identity: SpaceUserIdentity,
-    resourceType: string,
-    resourceId: string,
-  ): Promise<ContentAccessDecision> {
-    const definition = requireDefinition(resourceType);
-    const alias = "content_resource";
-    const result = await this.pool.query<{ effective_access_level: string }>(
-      `SELECT ${contentAccessLevelSql({ definition, alias, userExpr: "$3" })} AS effective_access_level
-         FROM ${definition.tableName} ${alias}
-        WHERE ${alias}.space_id = $1
-          AND ${alias}.id = $2
-          AND ${activeSql(definition, alias)}
-          AND ${contentAccessSql({ definition, alias, userExpr: "$3" })}
-        LIMIT 1`,
-      [identity.spaceId, resourceId, identity.userId],
-    );
-    const level = result.rows[0]?.effective_access_level;
-    return isContentAccessLevel(level) ? level : "deny";
-  }
-
   async getPolicy(identity: SpaceUserIdentity, resourceType: string, resourceId: string) {
     const definition = requireDefinition(resourceType);
     await this.rejectManagedAssistant(resourceType, identity.spaceId, resourceId);
+    await this.requireGuarded(identity, resourceType, resourceId);
     const resource = await this.loadResource(this.pool, definition, identity.spaceId, resourceId);
     if (!resource || !(await this.canManage(this.pool, identity, resource))) {
       throw new HttpError(404, "Content not found");
@@ -95,6 +72,7 @@ export class ContentAccessService {
     const definition = contentResourceDefinition(resourceType);
     if (!definition) return false;
     try { await this.rejectManagedAssistant(resourceType, identity.spaceId, resourceId); } catch { return false; }
+    if (await contentPolicyGuard(resourceType)?.manageable(this.pool, identity, resourceId) === false) return false;
     const resource = await this.loadResource(this.pool, definition, identity.spaceId, resourceId);
     return Boolean(resource && await this.canManage(this.pool, identity, resource));
   }
@@ -111,6 +89,7 @@ export class ContentAccessService {
     limit: number,
     offset: number,
   ) {
+    await this.requireGuarded(identity, resourceType, resourceId);
     return new ContentAccessAuditService(this.pool).listForOwner({
       spaceId: identity.spaceId,
       resourceType,
@@ -143,9 +122,16 @@ export class ContentAccessService {
   ) {
     const definition = requireDefinition(resourceType);
     await this.rejectManagedAssistant(resourceType, identity.spaceId, resourceId);
-    validateUpdate(update);
-    if (resourceType === "memory") return this.updateMemoryPolicy(identity, definition, resourceId, update);
+    if (resourceType === "memory") {
+      validateUpdate(update);
+      return this.updateMemoryPolicy(identity, definition, resourceId, update);
+    }
     return withQueryableTransaction(this.pool, async (client) => {
+      const guard = contentPolicyGuard(resourceType);
+      // Whether the person may see it comes before what is wrong with the change.
+      const guarded = await lockGuardedContent(client, identity, resourceType, resourceId);
+      validateUpdate(update);
+      if (guarded) await guard!.checkUpdate(client, identity, resourceId, update);
       const resource = await this.loadResource(client, definition, identity.spaceId, resourceId, true);
       if (!resource || !(await this.canManage(client, identity, resource))) {
         throw new HttpError(404, "Content not found");
@@ -421,6 +407,11 @@ export class ContentAccessService {
     });
   }
 
+  /** 404 when the type's guard says that this person does not manage the row. */
+  private async requireGuarded(identity: SpaceUserIdentity, resourceType: string, resourceId: string): Promise<void> {
+    if (await contentPolicyGuard(resourceType)?.manageable(this.pool, identity, resourceId) === false) throw new HttpError(404, "Content not found");
+  }
+
   private async loadResource(
     db: Queryable,
     definition: ContentResourceDefinition,
@@ -440,7 +431,7 @@ export class ContentAccessService {
       `SELECT id, space_id, ${definition.ownerColumn} AS owner_user_id,
               visibility, access_level, ${projectFolderSelect}, ${projectSelect}, ${taintSelect}, ${ownerOnlySelect}
          FROM ${definition.tableName}
-        WHERE space_id = $1 AND id = $2 AND ${activeSql(definition)}
+        WHERE space_id = $1 AND id = $2 AND ${activeSql(definition)} AND NOT ${contentWithheldSql(definition.resourceType, definition.tableName)}
         LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
       [spaceId, resourceId],
     );

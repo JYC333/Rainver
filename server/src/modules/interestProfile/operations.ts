@@ -6,7 +6,7 @@ import { lockInterestSources, type InterestSourceRef } from './sourceAuthority.j
 import type { OperationActor, OperationInput, RegisteredSystemActionDefinition } from '@rainver/protocol';
 import { INTEREST_OPERATION_SCHEMAS } from '@rainver/protocol';
 import { HttpError, type Queryable } from '../routeUtils/common.js';
-import { lockSpaceRole, SpaceCommandError } from '../spaces/writers.js';
+import { lockSpaceRole, SpaceCommandError } from '../spaces/roleLock.js';
 import { hidden, markedRefusal } from '../systemActions/operations/errors.js';
 import type { OperationRegistration } from '../systemActions/operations/types.js';
 import { isKnownDomain } from '../sourceAnnotation/index.js';

@@ -1,3 +1,4 @@
+import { ProposalApplyHttpError } from "../../proposals/applyErrors.js";
 /**
  * Application updates enabled from a shared conversation of a Project — a Room or the mainline (ADR 0035 §1).
  *
@@ -41,14 +42,6 @@ export async function gmailCardAudience(db: Queryable, input: { spaceId: string;
   return { kind: input.isMainline ? "mainline" : "room", room_title: room?.title?.slice(0, 512) ?? null, reader_user_ids: [...input.readers].sort(), reader_names: names };
 }
 
-/** The sentence a card adds about who reads what the shared conversation receives. */
-export function gmailCardAudienceText(audience: GmailCardAudience): string {
-  const where = audience.kind === "mainline" ? "the Project mainline" : `the Room${audience.room_title ? ` “${audience.room_title}”` : ""}`;
-  const more = audience.reader_user_ids.length > audience.reader_names.length ? ` and ${audience.reader_user_ids.length - audience.reader_names.length} more` : "";
-  const later = audience.kind === "mainline" ? "everyone who joins this Project later" : "everyone who joins this Room later";
-  return `Posted in ${where}, read now by ${audience.reader_names.join(", ")}${more}, and by ${later} (they can read its history).`;
-}
-
 /**
  * Whether the shared conversation's readers now are among those the card showed. A reader added since the card
  * was drafted was never shown to the owner, so the card cannot be accepted (ADR 0035 §1); a reader who left is fine.
@@ -76,7 +69,7 @@ export async function ensureApplicationExecutionConversation(db: Queryable, inpu
 }): Promise<string> {
   const { PgProjectAgentRepository } = await import("../../projects/projectAgents.js");
   if (!await new PgProjectAgentRepository(db).projectUsesAgent({ spaceId: input.spaceId, projectId: input.projectId, agentId: input.agentId }))
-    throw await applyConflict("gmail_digest_agent_not_in_project", "This Agent is not on the Project's Agent list, so it cannot run the automation in a private conversation of the Project. Add it to the Project, then confirm a new card.");
+    throw applyConflict("gmail_digest_agent_not_in_project", "This Agent is not on the Project's Agent list, so it cannot run the automation in a private conversation of the Project. Add it to the Project, then confirm a new card.");
   const { PgConversationBackendRepository, ConversationBackendError } = await import("../../sessions/conversationBackendRepository.js");
   const backends = new PgConversationBackendRepository(db as never);
   const bind = async (sessionId: string): Promise<boolean> => {
@@ -103,13 +96,12 @@ export async function ensureApplicationExecutionConversation(db: Queryable, inpu
     projectId: input.projectId, title: EXECUTION_TITLE, metadata: { [EXECUTION_METADATA_KEY]: true },
   });
   if (!await bind(created.id))
-    throw await applyConflict("gmail_digest_runtime_unavailable", "The runtime chosen on the card is not one you can use in your own private conversation of this Project (for example another member's Host), so your mail would leave your reach. Choose an Agent and model on your own runtime on the card, then accept.");
+    throw applyConflict("gmail_digest_runtime_unavailable", "The runtime chosen on the card is not one you can use in your own private conversation of this Project (for example another member's Host), so your mail would leave your reach. Choose an Agent and model on your own runtime on the card, then accept.");
   return created.id;
 }
 
 /** A card that cannot be accepted as shown: 409 with a code, what the owner can do and any detail (the proposal apply error). */
-export async function applyConflict(code: string, message: string, detail: Record<string, string> = {}): Promise<Error> {
-  const { ProposalApplyHttpError } = await import("../../proposals/applyService.js");
+export function applyConflict(code: string, message: string, detail: Record<string, string> = {}): ProposalApplyHttpError {
   return new ProposalApplyHttpError(409, { ...detail, code, message });
 }
 
@@ -221,7 +213,14 @@ export async function postGmailApplicationNotice(db: Queryable, config: ServerCo
       WHERE digest_id=$1 AND posted_at IS NULL AND notice_session_id=$2 AND rule_version=$3 AND recorded_at<=$4
       ORDER BY recorded_at,id LIMIT 50 FOR UPDATE`, [digest.id, digest.notice_session_id, digest.proposal_id, finishedAt])).rows;
   if (!pending.length) return false;
-  const { gmailDigestConversationAdmits } = await import("./gmailDigests.js");
+  // A Project rule posts only on its live basis (ADR 0040 §5): what it recorded stays, but nothing is announced for it once
+  // its authorization ended, expired or was narrowed.
+  const rule = (await db.query<import("./gmailDigests.js").DigestRow>(`SELECT * FROM gmail_digests WHERE id=$1 AND ownership='project'`, [digest.id])).rows[0];
+  if (rule) {
+    const { projectRuleBasis } = await import("./gmailProjectRuleAuthority.js");
+    if (!(await projectRuleBasis(db, rule)).ok) return false;
+  }
+  const { gmailDigestConversationAdmits } = await import("./gmailDigestRunAdmission.js");
   if (!await gmailDigestConversationAdmits(db, { spaceId: digest.space_id, ownerUserId: digest.owner_user_id, projectId: digest.project_id, sessionId: digest.notice_session_id, lock: true })) return false;
   const { operationPluginEnabled } = await import("../../plugins/operationEnablement.js");
   const { isPluginProjectBound } = await import("../../plugins/projectBindings.js");

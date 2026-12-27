@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {AsyncResource} from 'node:async_hooks';
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it} from 'vitest';
@@ -62,7 +63,7 @@ beforeEach(async()=>{
  __setAuthIdentityForTests({spaceId:space,userId:owner});
  const made=await send(base(),{name:'Fire',agent_id:agent,project_id:project,project_folder_id:folder,trigger_type:'schedule',config_json:{target_type:'agent_run',prompt:'Configured',cron:'0 * * * *'}});
  expect(made.statusCode,made.body).toBe(201);id=made.json().data.id;
- queue=new PgJobQueueRepository(db.pool);registry=new JobHandlerRegistry();registerAutomationFireJob(registry,config);
+ queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);registry=new JobHandlerRegistry();registerAutomationFireJob(registry,config);
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);registerAutomationOwnedTargetHandlers();await app?.close();});
 describe('formal durable automation.fire',()=>{
@@ -310,23 +311,36 @@ it('commits other due plans while a secondary browser monitor is unresponsive', 
   }
 });
 
-it.each([403, 422])('consumes a permanently refused %s slot and leaves a dismissed alert dismissed', async status => {
+it.each([403, 422])('consumes a permanently refused %s slot and routes one content-free notice per lawful recipient, never again once closed', async status => {
   const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
   const repo = new PgAutomationRepository(db.pool);
   const scanner = new AutomationService(config, repo);
   const due = () => db.pool.query(
     "UPDATE scheduler_tasks SET next_run_at=now()-interval '5 days' WHERE task_type='automation' AND task_key=$1", [id],
   );
+  // People who must hear nothing: a member who left the Project and a Space member who never read it.
+  const departed = randomUUID(), outsider = randomUUID();
+  await seedSpaceMember(db.pool, { space, user: departed });
+  await seedSpaceMember(db.pool, { space, user: outsider });
+  await db.pool.query(
+    `INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at)
+     VALUES ($1,$2,$3,$4,'member','revoked',now(),now())`, [randomUUID(), space, project, departed],
+  );
+  await db.pool.query("UPDATE automations SET name='Secret quarterly plan' WHERE id=$1", [id]);
+  let lawful: string;
   if (status === 403) {
-    const projectOwner = randomUUID();
-    await seedSpaceMember(db.pool, { space, user: projectOwner, role: 'owner' });
-    await db.pool.query('UPDATE projects SET owner_user_id=$2 WHERE id=$1', [project, projectOwner]);
+    // A Project Automation whose creator lost write: only the Project's managers hear of it, never the creator privately.
+    lawful = randomUUID();
+    await seedSpaceMember(db.pool, { space, user: lawful, role: 'owner' });
+    await db.pool.query('UPDATE projects SET owner_user_id=$2 WHERE id=$1', [project, lawful]);
     await db.pool.query("UPDATE space_memberships SET role='member' WHERE space_id=$1 AND user_id=$2", [space, owner]);
     await db.pool.query(
       `INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at)
        VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, owner],
     );
   } else {
+    // A target no Project shares is its owner's own work: the owner alone hears of it.
+    lawful = owner;
     await db.pool.query("UPDATE automations SET config_json=jsonb_set(config_json,'{target_type}','\"retired_target\"') WHERE id=$1", [id]);
   }
   await expect(withTransaction(db.pool, tx =>
@@ -338,21 +352,35 @@ it.each([403, 422])('consumes a permanently refused %s slot and leaves a dismiss
   expect(await Promise.all([scanner.scanAndFire(), scanner.scanAndFire()])).toEqual([0, 0]);
   const nextSlot = (await repo.get(space, id))!.next_run_at!;
   expect(Date.parse(nextSlot)).toBeGreaterThan(Date.now());
-  const alerts = () => db.pool.query(
-    "SELECT id,status,visibility,owner_user_id,content FROM activity_records WHERE aggregate_key=$1",
-    ['operational_alert:automation_fire_failed:' + id],
-  );
-  const alert = (await alerts()).rows;
-  expect(alert).toEqual([{
-    id: expect.any(String), status: 'raw', visibility: 'private', owner_user_id: owner,
-    content: expect.stringContaining(status === 403 ? 'Requires project writer' : 'Unsupported automation target_type'),
-  }]);
+  const alerts = async () => (await db.pool.query(
+    `SELECT id,status,visibility,owner_user_id,title,content,payload_json->>'alert_kind' AS kind FROM activity_records
+      WHERE space_id=$1 AND activity_type='operational_alert' ORDER BY payload_json->>'alert_kind'`, [space],
+  )).rows;
+  const code = status === 403 ? 'automation_authority_changed' : 'automation_config_invalid';
+  const sent = await alerts();
+  expect(sent).toEqual([
+    ...(status === 422 ? [{
+      id: expect.any(String), status: 'raw', visibility: 'private', owner_user_id: owner, kind: 'automation_fire_failed',
+      title: 'Automation failed to run', content: 'A scheduled Automation could not start. Open the automation center for its state.',
+    }] : []),
+    {
+      id: expect.any(String), status: 'raw', visibility: 'private', owner_user_id: lawful, kind: 'work_failure',
+      title: 'Automatic work needs attention (automation)', content: `${code}. You manage this work: open it to see what it needs.`,
+    },
+  ]);
+  // Neither the item's title nor the refusal's raw message reaches anyone, and no one outside the lawful recipient hears.
+  for (const alert of sent) expect(`${alert.title} ${alert.content}`).not.toMatch(/Secret quarterly plan|Requires project writer|Unsupported automation target_type|retired_target/);
+  expect(sent.map(alert => alert.owner_user_id)).not.toContain(departed);
+  expect(sent.map(alert => alert.owner_user_id)).not.toContain(outsider);
+  if (status === 403) expect(sent.map(alert => alert.owner_user_id)).not.toContain(owner);
   expect(await scanner.scanAndFire()).toBe(0);
   expect((await repo.get(space, id))?.next_run_at).toBe(nextSlot);
-  await db.pool.query("UPDATE activity_records SET status='archived' WHERE id=$1", [alert[0].id]);
+  // Closed alerts stay closed when the same refusal recurs at the next slot.
+  await db.pool.query("UPDATE activity_records SET status='archived' WHERE space_id=$1 AND activity_type='operational_alert'", [space]);
   await due();
   expect(await scanner.scanAndFire()).toBe(0);
-  expect((await alerts()).rows).toEqual([{ ...alert[0], status: 'archived' }]);
+  expect(await alerts()).toEqual(sent.map(alert => ({ ...alert, status: 'archived' })));
+  expect(Date.parse((await repo.get(space, id))!.next_run_at!)).toBeGreaterThan(Date.now());
   expect((await db.pool.query('SELECT id FROM jobs WHERE job_type=$1', [AUTOMATION_FIRE_JOB])).rows).toEqual([]);
   await expectNoTargetWork();
 });
@@ -400,12 +428,19 @@ it('bounds a large sweep and retries a slot after a connection-class enqueue fai
     expect(await sweep).toBe(total - 1);
     expect((await repo.get(space, id))?.next_run_at).toBe(originalSlot);
     expect(await executions()).not.toContain(id);
-    const key = 'operational_alert:automation_fire_failed:' + id;
-    expect((await db.pool.query("UPDATE activity_records SET status='archived' WHERE aggregate_key=$1", [key])).rowCount).toBe(1);
+    // A Project Automation's infrastructure fault reaches its managers through the work routing only: no private
+    // creator notice, no raw error, no name; the slot stays due and the closed notice stays closed on the retry.
+    const notices = async () => (await db.pool.query(
+      `SELECT owner_user_id,status,title,content,payload_json->>'alert_kind' AS kind FROM activity_records
+        WHERE space_id=$1 AND activity_type='operational_alert'`, [space])).rows;
+    expect(await notices()).toEqual([{
+      owner_user_id: owner, status: 'raw', kind: 'work_failure', title: 'Automatic work needs attention (automation)',
+      content: 'automation_fire_failed. You manage this work: open it to see what it needs.',
+    }]);
+    expect((await db.pool.query("UPDATE activity_records SET status='archived' WHERE space_id=$1 AND activity_type='operational_alert'", [space])).rowCount).toBe(1);
     expect(await scanner.scanAndFire()).toBe(0);
     expect((await repo.get(space, id))?.next_run_at).toBe(originalSlot);
-    expect((await db.pool.query('SELECT status FROM activity_records WHERE aggregate_key=$1', [key])).rows)
-      .toEqual([{ status: 'archived' }]);
+    expect((await notices()).map(row => row.status)).toEqual(['archived']);
   } finally {
     await sweep;
     await db.pool.query('DROP TRIGGER fail_one_fire_connection ON jobs; DROP FUNCTION fail_one_fire_connection()');

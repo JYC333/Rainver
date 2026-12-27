@@ -175,6 +175,33 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
         expect(await edit({ action: 'click', target })).toEqual({ status: 'acted' });
         expect(await edit({ action: 'inspect' })).toMatchObject({ status: 'page' });
       }
+      // A control that never comes to rest is clicked once where it is, and stops nothing.
+      const drift = (animation: string) => fixture(`async anchor => anchor.context().pages()
+        .find(x => x.url().endsWith('/work/replaced')).getByText('Moving').evaluate(e => { e.style.animation = '${animation}'; })`);
+      await drift('drift .3s infinite alternate linear');
+      const moving = await prepare('Moving', 'click');
+      expect(await edit({ action: 'click', target: moving })).toEqual({ status: 'acted' });
+      expect(await edit({ action: 'inspect' })).toMatchObject({ status: 'page' });
+      expect(JSON.stringify(await fixture(`async anchor => anchor.context().pages()
+        .find(x => x.url().endsWith('/work/replaced')).getByText('Moving').getAttribute('data-clicks')`)))
+        .toContain('Result\\n\\"1\\"');
+      await drift('none');
+      // A screenshot or an aim that fails has done nothing, so the page stays usable.
+      const broken = (code: string) => fixture(`async anchor => {
+        const p = anchor.context().pages().find(x => x.url().endsWith('/work/replaced'));
+        ${code}
+      }`);
+      await broken(`p.screenshot = async () => { throw new Error('timeout'); };`);
+      expect(await edit({ action: 'capture' })).toEqual({ status: 'capture_refused', reason: 'capture_failed' });
+      await broken(`await p.evaluate(() => Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }));`);
+      expect(await edit({ action: 'capture' })).toEqual({ status: 'capture_refused', reason: 'tab_not_visible' });
+      await broken(`delete p.screenshot; await p.evaluate(() => { delete document.visibilityState; });`);
+      expect(await edit({ action: 'capture' })).toMatchObject({ status: 'image' });
+      const unaimed = await prepare('Moving', 'click');
+      await broken(`await p.evaluate(() => { document.elementFromPoint = () => { throw new Error('no'); }; });`);
+      expect(await edit({ action: 'click', target: unaimed })).toEqual({ status: 'target_expired' });
+      await broken(`await p.evaluate(() => { delete document.elementFromPoint; });`);
+      expect(await edit({ action: 'inspect' })).toMatchObject({ status: 'page' });
       const covered = await prepare('Push state', 'click');
       await fixture(`async anchor => {
         const p = anchor.context().pages().find(x => x.url().endsWith('/work/replaced'));
@@ -219,9 +246,9 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
       await runProgram(client, connectionProgram('finish', formRun.grant));
 
       const framed = { ...editor, grant: randomUUID(), task: randomUUID(), settings: { ...editor.settings, start_path: '/frame' } };
-      expect(await executeBrowser(client, framed)).toEqual({ status: 'page_changed' });
+      expect(await executeBrowser(client, framed)).toEqual({ status: 'page_changed', reason: 'embedded_page' });
       for (const action of ['capture', 'list_controls'] as const)
-        expect(await executeBrowser(client, { ...framed, command: { action } })).toEqual({ status: 'page_changed' });
+        expect(await executeBrowser(client, { ...framed, command: { action } })).toEqual({ status: 'page_changed', reason: 'embedded_page' });
       expect(await runProgram(client, connectionProgram('resume', framed.grant))).toEqual({ status: 'resume_refused' });
       expect(await runProgram(client, connectionProgram('stop', framed.grant))).toEqual({ status: 'released' });
 
@@ -235,14 +262,14 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
       expect(await runProgram(client, connectionProgram('pause', slow.grant, slow.task, slow.launch), 2500))
         .toEqual({ status: 'released' });
       site.finishSlow();
-      expect(await navigation).toEqual({ status: 'page_changed' });
+      expect(await navigation).toEqual({ status: 'page_changed', reason: 'paused' });
       expect(await executeBrowser(client, neighbor)).toMatchObject({ status: 'page' });
       await runProgram(client, connectionProgram('finish', neighbor.grant, neighbor.task));
       const missing = { ...editor, grant: randomUUID(), task: randomUUID(), settings: { ...editor.settings, start_path: '/missing' } };
       const tabCount = () => fixture('async anchor => anchor.context().pages().length');
       const beforeFailure = (await tabCount()).content;
       for (let attempt = 0; attempt < 3; attempt++) {
-        expect(await executeBrowser(client, { ...missing, expires: Date.now() + 30000 })).toEqual({ status: 'page_changed' });
+        expect(await executeBrowser(client, { ...missing, expires: Date.now() + 30000 })).toEqual({ status: 'page_changed', reason: 'load_failed' });
         expect(await runProgram(client, connectionProgram('monitor'))).toMatchObject({ active: 0, paused: 0 });
         expect((await tabCount()).content).toEqual(beforeFailure);
       }
@@ -258,7 +285,7 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
       }`);
       expect(registration.isError, JSON.stringify(registration.content)).toBeFalsy();
       expect(registration.content).toContainEqual({ type: 'text', text: expect.stringContaining('### Result\n1') });
-      expect(await executeBrowser(client, worker)).toEqual({ status: 'page_changed' });
+      expect(await executeBrowser(client, worker)).toEqual({ status: 'page_changed', reason: 'background_worker' });
       expect(await runProgram(client, connectionProgram('resume', worker.grant))).toEqual({ status: 'resume_refused' });
 
     } finally {
@@ -301,8 +328,13 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
       expect(await control('resume', 2)).toEqual({ status: 'authorization_resumed' });
       expect(await inspect(2)).toEqual({ status: 'waiting_for_browser' });
       expect(await browserRequest({ kind: 'connect', host: request.host, browser: 'chrome' })).toMatchObject({ status: 'connected' });
-      expect(await inspect(1)).toEqual({ status: 'page_changed' });
+      expect(await inspect(1)).toEqual({ status: 'page_changed', reason: 'paused' });
       expect(await inspect(2)).toMatchObject({ status: 'page', page: { title: 'Selected non-root page' } });
+      // The owner learns which rule held a selected tab back.
+      const other = { ...request, task: randomUUID(), grant: randomUUID(), expires: Date.now() + 30_000 };
+      expect(await browserRequest(other)).toEqual({ status: 'page_changed', reason: 'tab_in_other_use' });
+      expect(await browserRequest({ ...other, settings: { ...other.settings, origin: 'https://other.test' } }))
+        .toEqual({ status: 'page_changed', reason: 'other_site' });
       expect(await control('stop', 3)).toEqual({ status: 'released' });
       expect(await control('resume', 2)).toEqual({ status: 'resume_refused' });
       expect(await control('resume', 4)).toEqual({ status: 'authorization_resumed' });
@@ -310,6 +342,12 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
       expect(await control('finish')).toEqual({ status: 'released' });
       expect(await control('pause', 5)).toEqual({ status: 'released' });
       expect(await control('resume', 6)).toEqual({ status: 'authorization_resumed' });
+      expect(await inspect(6)).toMatchObject({ status: 'page' });
+      // A Project grant keeps one task across turns: the next launch gets the same tab back.
+      expect(await browserRequest({ kind: 'finish', host: request.host, grant: request.grant, task: request.task }))
+        .toEqual({ status: 'released' });
+      expect(await browserRequest({ ...request, launch: randomUUID(), revision: 6, expires: Date.now() + 30_000 }))
+        .toMatchObject({ status: 'page', page: { title: 'Selected non-root page' } });
       expect(await inspect(6)).toMatchObject({ status: 'page' });
       const managed = { ...request, grant: randomUUID(), task: randomUUID(),
         settings: { ...request.settings, existing_tab: false } };
@@ -350,12 +388,12 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
       const timedOut = { kind: 'pause' as const, host: request.host, grant: request.grant,
         task: request.task, launch: request.launch, revision: 6 };
       expect(await browserRequest(timedOut)).toEqual({ status: 'released' });
-      expect(await inspect(6)).toEqual({ status: 'page_changed' });
+      expect(await inspect(6)).toEqual({ status: 'page_changed', reason: 'paused' });
       expect(await control('resume', 7)).toEqual({ status: 'resumed' });
       expect(await inspect(7)).toMatchObject({ status: 'page' });
-      expect(await inspect(6)).toEqual({ status: 'page_changed' });
+      expect(await inspect(6)).toEqual({ status: 'page_changed', reason: 'paused' });
       expect(await executeBrowser(mcp!, { ...request, revision: 6, expires: Date.now() + 30_000 }))
-        .toEqual({ status: 'page_changed' });
+        .toEqual({ status: 'page_changed', reason: 'paused' });
       expect(await browserRequest(timedOut)).toEqual({ status: 'unavailable' });
       expect(await inspect(7)).toMatchObject({ status: 'page' });
 
@@ -368,8 +406,42 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
       await browserRequest({ kind: 'pause', ...cancelledScope, revision: 2 });
       expect(await browserRequest({ kind: 'resume', host: cancelled.host, grant: cancelled.grant, revision: 3 }))
         .toEqual({ status: 'resumed' });
-      expect(await inspectCancelled(3)).toEqual({ status: 'page_changed' });
+      expect(await inspectCancelled(3)).toEqual({ status: 'page_changed', reason: 'paused' });
       expect(await inspectManaged(3)).toMatchObject({ status: 'page' });
+
+      // The tab the person selected may belong to a site with its own service worker.
+      const registered = await mcp!.callTool({ name: 'browser_run_code_unsafe', arguments: {
+        code: `async anchor => anchor.context().__rainver.anchor.evaluate(async () => {
+          await navigator.serviceWorker.register('/fetching-worker.js');
+          await navigator.serviceWorker.ready;
+          while (!navigator.serviceWorker.controller) await new Promise(resolve => setTimeout(resolve, 20));
+          return 'controlled';
+        })`,
+      } });
+      expect(JSON.stringify(registered.content)).toContain('controlled');
+      const act = (command: Extract<BrowserRequest, { kind: 'execute' }>['command']) => browserRequest({ ...request, revision: 7, command,
+        settings: { ...request.settings, capture: true, navigate: true, unknown_effects: true }, expires: Date.now() + 30_000 });
+      const seen = await act({ action: 'inspect' });
+      expect(seen).toMatchObject({ status: 'page', page: { title: 'Selected non-root page' } });
+      expect(await act({ action: 'capture' })).toMatchObject({ status: 'image' });
+      const button = await act({ action: 'prepare', kind: 'click', label: 'Hash state' });
+      if (button.status !== 'prepared') throw new Error(JSON.stringify(button));
+      expect(await act({ action: 'click', target: button.target })).toEqual({ status: 'acted' });
+      const after = await act({ action: 'inspect' });
+      if (after.status !== 'page') throw new Error(JSON.stringify(after));
+      const receipt = after.page.links.find(link => link.label === 'Local redirect')!.number;
+      expect(await act({ action: 'follow_link', link: receipt })).toEqual({ status: 'navigated' });
+      expect(await act({ action: 'inspect' })).toMatchObject({ status: 'page', page: { text: expect.stringContaining('Form receipt') } });
+      await mcp!.callTool({ name: 'browser_run_code_unsafe', arguments: {
+        code: `async anchor => { await anchor.context().__rainver.anchor.goto(${JSON.stringify(site.origin + '/')}); }`,
+      } });
+      const root = await act({ action: 'inspect' });
+      if (root.status !== 'page') throw new Error(JSON.stringify(root));
+      const away = root.page.links.find(link => link.label === 'Redirect')!.number;
+      expect(await act({ action: 'follow_link', link: away })).toEqual({ status: 'page_changed', reason: 'other_site' });
+      // A tab the Agent opens on the same site is still refused.
+      expect(await browserRequest({ ...managed, task: randomUUID(), revision: 3, expires: Date.now() + 30_000 }))
+        .toMatchObject({ status: 'page_changed', reason: 'background_worker' });
 
       expect(await control('pause', 8)).toEqual({ status: 'released' });
       expect(await control('resume', 7)).toEqual({ status: 'resume_refused' });
@@ -377,7 +449,7 @@ it.skipIf(!process.env.CHROMIUM_EXECUTABLE)(
         code: `async anchor => { await anchor.context().__rainver.anchor.goto(${JSON.stringify(site.origin + '/frame')}); }`,
       } });
       expect(await control('resume', 9)).toEqual({ status: 'resume_refused' });
-      expect(await inspect(9)).toEqual({ status: 'page_changed' });
+      expect(await inspect(9)).toEqual({ status: 'page_changed', reason: 'paused' });
       await browserRequest({ kind: 'disconnect', host: request.host, browser: 'chrome' });
       expect(await control('resume', 10)).toEqual({ status: 'authorization_resumed' });
       expect(await inspect(10)).toEqual({ status: 'waiting_for_browser' });

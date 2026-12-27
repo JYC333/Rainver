@@ -1,7 +1,7 @@
 import { pgTable, varchar, jsonb, integer, timestamp, unique, index, foreignKey, check } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { spaces } from './spaces.js';
-import { proposals } from './proposals.js';
+import { proposals } from "./coreSchemaTables.js";
 export const operationIdempotency = pgTable('operation_idempotency', {
   id: varchar({
     length: 36

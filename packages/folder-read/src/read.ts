@@ -27,8 +27,10 @@ import type { FileContent, FileNode, GitDiff, GitStatus } from "./types.js";
 export type FolderReadErrorCode = "not_found" | "is_directory" | "too_large" | "path_forbidden" | "unsupported_platform";
 
 export class FolderReadError extends Error {
-  constructor(readonly code: FolderReadErrorCode, message: string) {
+  readonly code: FolderReadErrorCode;
+  constructor(code: FolderReadErrorCode, message: string) {
     super(message);
+    this.code = code;
     this.name = "FolderReadError";
   }
 }

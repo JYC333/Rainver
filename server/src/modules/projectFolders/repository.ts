@@ -1,3 +1,4 @@
+import { searchFolderFiles, type FolderFileSearch } from "./fileSearch.js";
 import { ProjectFolderMutationError,ProjectFolderRefusal,ProjectFolderFileRefusal } from './operationErrors.js';
 import { createHash, randomUUID } from "node:crypto";
 import { readdir, realpath } from "node:fs/promises";
@@ -23,7 +24,7 @@ import { getDbPool, type Pool } from "../../db/pool.js";
 import { withTransaction } from "../../db/tx.js";
 import { loadActionRegistry } from "../policy/actionRegistry.js";
 import { enforce } from "../policy/service.js";
-import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
+import { HttpError, type Queryable, type SpaceUserIdentity, requiredDateIso } from "../routeUtils/common.js";
 import { assertProjectWriter, assertProjectWriterForMutation, lockActiveProjectForMutation } from "../projects/access.js";
 import { projectFolderReadAccessSql } from "./access.js";
 import { isStale } from "../hosts/liveness.js";
@@ -45,6 +46,7 @@ import {
   type ProjectFileDraftMutation,
   type ProjectFileDraftRow,
 } from "./draftRepository.js";
+import { numberValue, optionalObject } from "../routeUtils/values.js";
 
 const FOLDER_KINDS = new Set(["code", "data", "docs"]);
 
@@ -566,6 +568,26 @@ export class PgProjectFolderRepository {
     }
   }
 
+  /** Files by name in the Folder's one active Location, under the same access and policy as opening its tree. */
+  async searchFiles(identity: SpaceUserIdentity, projectId: string, folderId: string, query: string, signal?: AbortSignal): Promise<FolderFileSearch> {
+    const folder = await this.requireReadableActiveFolder(identity, projectId, folderId);
+    const location = await resolveActiveLocationWithHost(this.db, identity.spaceId, folderId);
+    if (location.execution_host_kind === "remote") {
+      // Each listing is one message to that machine and one policy record.
+      return searchFolderFiles(query, (path, offset, stop) => this.readRemote(folder, identity.userId, location, "tree", path, stop, { treeOffset: offset }),
+        { directories: 40, milliseconds: 8_000, signal });
+    }
+    const root = locationAbsoluteRoot(location, this.config.workspaceRoot);
+    await this.enforceFolderRead(folder, identity.userId, "tree", ".");
+    try {
+      return await searchFolderFiles(query, (path, offset, stop) => listFolderDirectory(root, path, { offset, protectedFolder: folder.protected, signal: stop }),
+        { directories: 2_000, milliseconds: 4_000, signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw mapFolderReadError(error);
+    }
+  }
+
   async getFile(identity: SpaceUserIdentity, projectId: string, folderId: string, requestedPath: string, options: { includeUtf16Preview?: boolean; includeOriginalBytes?: boolean; workspaceLocationId?: string } = {}): Promise<FileContent> {
     const folder = await this.requireReadableActiveFolder(identity, projectId, folderId);
     const location = options.workspaceLocationId
@@ -1034,8 +1056,8 @@ function folderToOut(row: ProjectFolderRow): ProjectFolderOut {
     metadata_json: row.metadata_json,
     snapshot_retention_days: row.snapshot_retention_days,
     snapshot_max_count: row.snapshot_max_count,
-    created_at: dateIso(row.created_at),
-    updated_at: dateIso(row.updated_at),
+    created_at: requiredDateIso(row.created_at),
+    updated_at: requiredDateIso(row.updated_at),
   };
 }
 
@@ -1294,27 +1316,6 @@ function optionalText(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const text = value.trim();
   return text || null;
-}
-
-function optionalObject(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function numberValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function dateIso(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === "string") return new Date(value).toISOString();
-  return new Date(0).toISOString();
 }
 
 function hostNotOwnedError(hostName: string): HttpError {

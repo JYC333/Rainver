@@ -1,5 +1,7 @@
 import { XMLParser } from "fast-xml-parser";
 import { HttpError } from "../../routeUtils/common.js";
+import { objectValue, isoOrNull } from "../../routeUtils/values.js";
+import { xmlArray, xmlText } from "../xmlValues.js";
 
 /**
  * arXiv-specific helpers: API query URL building, Atom response parsing, and
@@ -60,12 +62,13 @@ function arxivAbsUrl(baseId: string): string {
   return `https://arxiv.org/abs/${baseId}`;
 }
 
-export function arxivHtmlUrl(baseId: string): string {
-  return `https://arxiv.org/html/${baseId}`;
+/** `id` may carry a version (`2402.08954v2`); without one arXiv serves the newest. */
+export function arxivHtmlUrl(id: string): string {
+  return `https://arxiv.org/html/${id}`;
 }
 
-export function arxivPdfUrl(baseId: string): string {
-  return `https://arxiv.org/pdf/${baseId}`;
+export function arxivPdfUrl(id: string): string {
+  return `https://arxiv.org/pdf/${id}`;
 }
 
 // New-style ids (2402.08954) and slash ids (hep-th/9901001), with an
@@ -123,43 +126,43 @@ const parser = new XMLParser({
 
 /** Parses an arXiv API Atom response into normalized paper records. */
 export function parseArxivFeed(xml: string): ArxivPaper[] {
-  const root = record(parser.parse(xml));
-  const feed = record(root.feed);
+  const root = objectValue(parser.parse(xml));
+  const feed = objectValue(root.feed);
   if (!root.feed) {
     throw new HttpError(422, "arXiv response is not an Atom feed");
   }
   const papers: ArxivPaper[] = [];
-  for (const entryValue of asArray(feed.entry)) {
-    const entry = record(entryValue);
-    const entryId = text(entry.id);
+  for (const entryValue of xmlArray(feed.entry)) {
+    const entry = objectValue(entryValue);
+    const entryId = xmlText(entry.id);
     // The arXiv API reports malformed queries as HTTP 200 feeds containing a
     // single error entry; fail closed instead of returning "no papers".
     if (entryId?.includes("arxiv.org/api/errors")) {
       throw new HttpError(
         422,
-        `arXiv API error: ${collapseWhitespace(text(entry.summary)) ?? "invalid query"}`,
+        `arXiv API error: ${collapseWhitespace(xmlText(entry.summary)) ?? "invalid query"}`,
       );
     }
     const reference = parseArxivReference(entryId);
     if (!reference) continue;
-    const categories = asArray(entry.category)
-      .map((category) => text(record(category)["@term"]))
+    const categories = xmlArray(entry.category)
+      .map((category) => xmlText(objectValue(category)["@term"]))
       .filter((term): term is string => Boolean(term));
     papers.push({
       arxiv_id: reference.baseId,
       arxiv_version: reference.version,
-      title: collapseWhitespace(text(entry.title)) ?? reference.baseId,
-      authors: asArray(entry.author)
-        .map((author) => text(record(author).name))
+      title: collapseWhitespace(xmlText(entry.title)) ?? reference.baseId,
+      authors: xmlArray(entry.author)
+        .map((author) => xmlText(objectValue(author).name))
         .filter((name): name is string => Boolean(name)),
-      summary: collapseWhitespace(text(entry.summary)),
-      published_at: dateIso(text(entry.published)),
-      updated_at: dateIso(text(entry.updated)),
+      summary: collapseWhitespace(xmlText(entry.summary)),
+      published_at: isoOrNull(xmlText(entry.published)),
+      updated_at: isoOrNull(xmlText(entry.updated)),
       categories,
-      primary_category: text(record(entry["arxiv:primary_category"])["@term"]) ?? categories[0] ?? null,
-      doi: text(entry["arxiv:doi"]),
-      journal_ref: text(entry["arxiv:journal_ref"]),
-      comment: text(entry["arxiv:comment"]),
+      primary_category: xmlText(objectValue(entry["arxiv:primary_category"])["@term"]) ?? categories[0] ?? null,
+      doi: xmlText(entry["arxiv:doi"]),
+      journal_ref: xmlText(entry["arxiv:journal_ref"]),
+      comment: xmlText(entry["arxiv:comment"]),
       abs_url: arxivAbsUrl(reference.baseId),
       html_url: arxivHtmlUrl(reference.baseId),
       pdf_url: arxivPdfUrl(reference.baseId),
@@ -171,29 +174,4 @@ export function parseArxivFeed(xml: string): ArxivPaper[] {
 function collapseWhitespace(value: string | null): string | null {
   const collapsed = value?.replace(/\s+/g, " ").trim();
   return collapsed || null;
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function asArray(value: unknown): unknown[] {
-  if (Array.isArray(value)) return value;
-  return value === undefined || value === null ? [] : [value];
-}
-
-function text(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    const out = String(value).trim();
-    return out || null;
-  }
-  const row = record(value);
-  return text(row["#text"]) ?? text(row["#cdata"]);
-}
-
-function dateIso(value: string | null): string | null {
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }

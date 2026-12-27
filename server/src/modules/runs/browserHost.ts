@@ -13,31 +13,41 @@ import type { Queryable } from '../routeUtils/common.js';
 import { sharedHostConnectionRegistry as hosts } from '../hosts/connectionRegistry.js';
 import type { BrowserPageRun } from './browserPageAuthority.js';
 
-async function resolveGrant(db: Queryable, user: string, id: string, lock: boolean) {
+// A Project grant serves only a conversation turn its owner started themselves.
+// Delegated, scheduled and Task Runs never select one, so it cannot displace the
+// grant they already use.
+const projectTurn = `(r.trigger_origin='manual' AND r.session_id IS NOT NULL AND r.delegation_id IS NULL
+        AND r.instructed_by_agent_id IS NULL AND r.contract_snapshot_json#>>'{source,kind}' IS DISTINCT FROM 'task')`;
+
+async function resolveGrant(db: Queryable, user: string, id: string, lock: boolean, delegating = false) {
   // Only a server-authored Task source with a matching link can select a Task grant.
   // A later association (e.g. reporting work) cannot change the browser identity.
   const row = (
     await db.query(
-      `SELECT g.*,h.status,r.trigger_origin,r.parent_run_id,t.id AS task
+      `SELECT g.*,h.status,r.trigger_origin,r.parent_run_id,r.project_id,t.id AS task
     FROM runs r
     LEFT JOIN tasks t ON t.id=r.contract_snapshot_json#>>'{source,id}'
       AND r.contract_snapshot_json#>>'{source,kind}'='task' AND t.space_id=r.space_id
       AND EXISTS (SELECT FROM task_runs tr WHERE tr.run_id=r.id AND tr.task_id=t.id)
     JOIN browser_grants g ON g.agent_id=r.agent_id AND g.user_id=$1
-      AND (g.task_key IN (r.id,t.id) OR (g.task_key='*' AND g.created_at<=r.created_at))
+      AND (g.task_key IN (r.id,t.id) OR (NOT $3::boolean AND g.task_key=r.project_id AND ${projectTurn})
+        OR (g.task_key='*' AND g.created_at<=r.created_at))
     LEFT JOIN hosts h ON h.id=g.host_id AND h.owner_user_id=g.user_id AND h.kind='remote'
     WHERE r.id=$2 AND r.instructed_by_user_id=$1 AND r.owner_user_id=$1
       AND (r.contract_snapshot_json#>>'{source,kind}' IS DISTINCT FROM 'task' OR t.id IS NOT NULL)
       AND (t.id IS NULL OR (t.status NOT IN ('done','cancelled') AND ${taskReadableSql('t', '$1')}))
-    ORDER BY CASE g.task_key WHEN r.id THEN 1 WHEN t.id THEN 2 ELSE 3 END LIMIT 1
+    ORDER BY CASE g.task_key WHEN r.id THEN 1 WHEN t.id THEN 2 WHEN r.project_id THEN 3 ELSE 4 END LIMIT 1
     ${lock ? 'FOR SHARE OF g' : ''}`,
-      [user, id],
+      [user, id, delegating],
     )
   ).rows[0];
   if (!row || row.paused || row.status !== 'online' || !hosts.isOnline(String(row.host_id))) return;
   const parsed = BrowserSettingsSchema.safeParse(row.settings);
   if (!parsed.success) return;
-  const settings = parsed.data;
+  // Hosts validate settings strictly and may predate Project grants.
+  const { project_scope, ...settings } = parsed.data;
+  const project = row.task_key === row.project_id;
+  if (project !== !!project_scope) return;
   if (row.trigger_origin === 'automation' && !settings.scheduled) return;
   if (
     row.trigger_origin === 'automation' &&
@@ -55,9 +65,12 @@ async function resolveGrant(db: Queryable, user: string, id: string, lock: boole
     revision: Number(row.control_revision),
     host: String(row.host_id),
     agent: String(row.agent_id),
-    task: String(row.task ?? id),
+    // The Host lends the selected tab to one task. Every turn under a Project grant is
+    // that same task, so the next turn can use the tab again.
+    task: String(project && settings.existing_tab ? row.id : (row.task ?? id)),
     parent: row.trigger_origin === 'delegation' ? String(row.parent_run_id) : null,
     settings,
+    project,
     scope: String(row.task_key),
   };
 }
@@ -74,7 +87,7 @@ export async function browserGrant(db: Queryable, run: BrowserPageRun, lock = fa
   const settings = selectSite(grant.settings, site);
   if (!settings || (settings.existing_tab && (grant.scope === '*' || grant.parent))) return;
   if (!grant.parent) return { ...grant, settings, parentGrant: undefined, parentRevision: undefined };
-  const parent = await resolveGrant(db, run.userId, grant.parent, lock);
+  const parent = await resolveGrant(db, run.userId, grant.parent, lock, true);
   if (!parent || parent.host !== grant.host || !parent.settings.delegated || !settings.delegated) return;
   const limit = parent.settings;
   if (

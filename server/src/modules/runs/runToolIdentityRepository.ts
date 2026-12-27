@@ -122,25 +122,26 @@ export class PgRunToolIdentityRepository implements RunToolIdentityPort {
   }
 
   /**
-   * The content hash of the Work Skill this Run's latest attempt was given,
-   * or null when it was never dispatched with a work surface.
+   * The content hash of the Work Skill each Run's latest attempt was given;
+   * one never dispatched with a work surface is absent.
    *
    * This column is the one source a provenance read uses. The Host adapter's
    * result metadata carries a copy of the same value, but it is not a second
    * identity to read from. The row outlives revocation, so a finished Run
    * still names its Skill. A retry re-issues the identity, so this answers
-   * for the latest attempt. The caller has already authorized the Run read;
+   * for the latest attempt. The caller has already authorized the Run reads;
    * the Space is matched as well, so a Run id cannot be read in the wrong
    * Space. The token digest is never selected.
    */
-  async workSkillContentHash(spaceId: string, runId: string): Promise<string | null> {
-    const result = await this.db.query<{ skill_content_hash: string | null }>(
-      `SELECT skill_content_hash
+  async workSkillContentHashes(spaceId: string, runIds: readonly string[]): Promise<Map<string, string>> {
+    if (runIds.length === 0) return new Map();
+    const result = await this.db.query<{ run_id: string; skill_content_hash: string }>(
+      `SELECT run_id, skill_content_hash
          FROM run_tool_identities
-        WHERE run_id = $1 AND space_id = $2`,
-      [runId, spaceId],
+        WHERE run_id = ANY($1::varchar[]) AND space_id = $2 AND skill_content_hash IS NOT NULL`,
+      [runIds, spaceId],
     );
-    return result.rows[0]?.skill_content_hash ?? null;
+    return new Map(result.rows.map((row) => [row.run_id, row.skill_content_hash]));
   }
 
   /** Extend only this live attempt's identity; never revive a revoked token. */

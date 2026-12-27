@@ -185,6 +185,17 @@ describe('runtime database role separation', () => {
     }
   });
 
+  /** As the app role: the index of the Notes that cite something calls a function of its own on every save. */
+  async function noteThatCites(runtime: pg.Client): Promise<string> {
+    const space = randomUUID(), id = randomUUID();
+    await seedSpaceOwnerProject(db.pool, {space, owner: randomUUID(), project: randomUUID()});
+    await db.pool.query(`INSERT INTO space_objects (id,space_id,object_type,title,visibility,created_at,updated_at) VALUES ($1,$2,'note','Cites','space_shared',now(),now())`, [id, space]);
+    await runtime.query(`INSERT INTO notes (object_id,space_id,status,version,content_format,content_schema_version,content_json) VALUES ($1,$2,'active',1,'prosemirror_json',1,$3)`,
+      [id, space, {type: 'doc', content: [{type: 'notePointer', attrs: {noteId: id}}]}]);
+    return id;
+  }
+  const citing = async (client: pg.Client) => (await client.query<{object_id: string}>('SELECT object_id FROM notes WHERE rainver_note_has_references(content_json)')).rows.map(row => row.object_id);
+
   it('a --no-owner --no-acl restore loses app grants until the owner-channel reconcile restores them', async () => {
     // Locate this file's own test container strictly by the test database address; never an instance container.
     const address = new URL(db.connectionUri);
@@ -199,6 +210,7 @@ describe('runtime database role separation', () => {
     const owner = new URL(db.connectionUri), source = owner.pathname.slice(1), target = `rt_restore_${suffix}`;
     // A real dump/restore or a failure: an ACL rehearsal is not reported as a restore.
     expect(container, 'the test PostgreSQL container must be reachable through the docker CLI').not.toBe('');
+    const cites = await noteThatCites(await connect(app, appPassword));
     await db.pool.query(`CREATE DATABASE ${target}`);
     try {
       const user = decodeURIComponent(owner.username);
@@ -218,6 +230,8 @@ describe('runtime database role separation', () => {
       // The scratch database really carries the restored schema (not an empty database).
       expect((await ownerTarget.query(`SELECT count(*)::int AS n FROM pg_tables WHERE schemaname='public'`)).rows[0].n).toBeGreaterThan(100);
       expect((await restored.query('SELECT count(*)::int >= 0 AS ok FROM spaces')).rows[0].ok).toBe(true);
+      expect(await citing(restored)).toEqual([cites]);
+      expect((await ownerTarget.query(`SELECT i.indisvalid AS valid, c.reltuples AS held FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='ix_notes_with_references'`)).rows).toEqual([{valid: true, held: 1}]);
       await expect(restored.query('CREATE TABLE public.escaped(id int)')).rejects.toThrow(/permission denied/);
       await assertLeastPrivilegeRuntimeRole(restored);
       // Default privileges were restored too: a later owner migration reaches the app, not the backup.

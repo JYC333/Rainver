@@ -2,7 +2,7 @@ import {withAutomationEffectTransaction} from '../automations/effectAuthority.js
 import { createHash } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
-import { domainDefinitions } from "../sourceAnnotation/index.js";
+import { domainDefinitions } from "../sourceAnnotation/domainSkeleton.js";
 import { SourceQueryPreviewService } from "../sources/sourceQueryPreviewService.js";
 import { materializeExternalDiscovery, type ExternalDiscoverySample } from "../sources/externalDiscoveryMaterializer.js";
 import { PgSerendipityRepository } from "./serendipityRepository.js";

@@ -22,7 +22,7 @@ import { GOAL_MEMBERSHIP_SQL } from "../../sources/goals/membership.js";
 import { sourceConnectionReaderConsentClause } from "../../sources/sourceItemAccess.js";
 import { contentReadSql } from "../../access/contentAccessSql.js";
 import { channelTopicSql } from "../../sources/sourceConnectionScheduler.js";
-import { goalChannelAvailableSql, goalSourceAvailableSql } from "../../sources/goals/access.js";
+import { goalChannelAvailableSql, goalSourceAvailableSql } from "../../sources/goals/sourceAvailabilitySql.js";
 import type { ReadableTopic } from "../readModel.js";
 
 /** Item-level and setting weights, added to the stable score (important +4, new +2, several topics ≤ +2, yours +1). */

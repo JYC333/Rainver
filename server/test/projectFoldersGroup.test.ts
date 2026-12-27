@@ -7,7 +7,7 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { __setProjectFolderIdentityForTests, __setProjectFolderServicesFactoryForTests } from "../src/modules/projectFolders/routes.js";
-import { projectFoldersModule } from "../src/modules/projectFolders/index.js";
+import { projectFoldersModule } from "../src/modules/projectFolders/routeModule.js";
 import { PgProjectFolderRepository } from "../src/modules/projectFolders/repository.js";
 import { projectsModule } from "../src/modules/projects/index.js";
 import { buildModuleServer } from "./support/moduleServer.js";
@@ -24,6 +24,27 @@ describe("projectFoldersRoutes", () => {
   });
 
   describe("project folder routes", () => {
+    it("stops a file search when its reader disconnects", async () => {
+      __setProjectFolderIdentityForTests({ spaceId: "space-1", userId: "user-1" });
+      let started!: () => void, stopped!: () => void;
+      const searching = new Promise<void>(resolve => { started = resolve; }), cancelled = new Promise<void>(resolve => { stopped = resolve; });
+      const repository = fakeRepository();
+      repository.searchFiles = (_identity, _project, _folder, _query, signal) => new Promise((_, reject) => {
+        signal!.addEventListener("abort", () => { stopped(); reject(new Error("cancelled")); }, { once: true });
+        started();
+      });
+      __setProjectFolderServicesFactoryForTests(() => ({ repository }));
+      app = buildModuleServer(loadConfig({}), [projectFoldersModule, projectsModule]);
+      const address = await app.listen({ host: "127.0.0.1", port: 0 });
+      const reader = new AbortController();
+      const response = fetch(`${address}/api/v1/projects/project-1/folders/folder-1/search?q=plan`, { headers: { "sec-fetch-site": "same-origin" }, signal: reader.signal });
+      response.catch(() => undefined);
+      await searching;
+      reader.abort();
+      await cancelled;
+      await expect(response).rejects.toThrow();
+    });
+
     it("serves Project Folder routes from server-owned services", async () => {
       __setProjectFolderIdentityForTests({ spaceId: "space-1", userId: "user-1" });
       __setProjectFolderServicesFactoryForTests(() => ({
@@ -47,6 +68,13 @@ describe("projectFoldersRoutes", () => {
       await expectJson("GET", "/api/v1/projects/project-1/folders/folder-1/tree?path=.agent&offset=500", {
         name: "folder", path: ".agent", type: "dir", children: [], next_offset: 1000,
       });
+      await expectJson("GET", "/api/v1/projects/project-1/folders/folder-1/search?q=%20plan%20", {
+        items: [{ path: "docs/plan.md", name: "plan.md" }], incomplete: false,
+      });
+      for (const q of ["", "%20", "x".repeat(201)]) {
+        const refused = await app.inject({ method: "GET", url: `/api/v1/projects/project-1/folders/folder-1/search?q=${q}`, headers: { "sec-fetch-site": "same-origin" } });
+        expect(refused.statusCode).toBe(422);
+      }
       const invalidOffset = await app.inject({ method: "GET", url: "/api/v1/projects/project-1/folders/folder-1/tree?offset=-1", headers: { "sec-fetch-site": "same-origin" } });
       expect(invalidOffset.statusCode).toBe(422);
       await expectJson("GET", "/api/v1/projects/project-1/folders/folder-1/file?path=README.md", {
@@ -75,7 +103,7 @@ describe("projectFoldersRoutes", () => {
       // a request another site caused, and one that carries no fetch metadata
       // and nothing first-party at all. The plain list and get above are
       // ordinary reads and stay open.
-      for (const path of ["tree", "file?path=README.md", "git/status", "git/diff"]) {
+      for (const path of ["tree", "search?q=plan", "file?path=README.md", "git/status", "git/diff"]) {
         const url = `/api/v1/projects/project-1/folders/folder-1/${path}`;
         const crossSite = await app.inject({ method: "GET", url, headers: { "sec-fetch-site": "cross-site" } });
         expect(crossSite.statusCode, path).toBe(403);
@@ -107,6 +135,7 @@ describe("projectFoldersRoutes", () => {
     | "unregister"
     | "activateLocation"
     | "getTree"
+    | "searchFiles"
     | "getFile"
     | "getGitStatus"
     | "getGitDiff"
@@ -133,6 +162,9 @@ describe("projectFoldersRoutes", () => {
       },
       async activateLocation() {
         return { id: "location-2", status: "active" };
+      },
+      async searchFiles(_identity: unknown, _project: string, _folder: string, q: string) {
+        return { items: [{ path: `docs/${q}.md`, name: `${q}.md` }], incomplete: false };
       },
       async getTree(...[_identity, _project, _folder, options]: Parameters<PgProjectFolderRepository["getTree"]>) {
         return { name: "folder", path: options?.path ?? ".", type: "dir", children: [], ...(options?.offset ? { next_offset: options.offset + 500 } : {}) };
@@ -165,6 +197,7 @@ describe("projectFoldersRoutes", () => {
       | "unregister"
       | "activateLocation"
       | "getTree"
+      | "searchFiles"
       | "getFile"
       | "getGitStatus"
       | "getGitDiff"
@@ -274,7 +307,7 @@ describe("projectFoldersSecurity", () => {
 
       const readQueries = db.queries.filter((sql) => sql.includes("FROM project_folders"));
       expect(readQueries.length).toBeGreaterThan(0);
-      expect(readQueries.every((sql) => sql.includes("folder_access_project"))).toBe(true);
+      expect(readQueries.every((sql) => sql.includes("access_projects("))).toBe(true);
       expect(readQueries.every((sql) => !sql.includes("project_folders.visibility"))).toBe(true);
       expect(readQueries.every((sql) => !sql.includes("project_folders.access_level"))).toBe(true);
       expect(readQueries.every((sql) => !sql.includes("project_folders.owner_user_id"))).toBe(true);

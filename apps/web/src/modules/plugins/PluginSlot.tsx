@@ -13,6 +13,7 @@ import { commandReceipt } from '../../api/operations';
 import ErrorBoundary from '../../core/ErrorBoundary';
 import { isModuleLoadFailure, ModuleLoadFailurePanel } from '../../core/ModuleLoadFailure';
 import { Button } from '../../components/ui/button';
+import { FileCover } from '../../components/file/FileCover';
 import { Input } from '../../components/ui/input';
 import { Textarea } from '../../components/ui/textarea';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../components/ui/dialog';
@@ -36,6 +37,7 @@ import { projectTaskHref } from '../projects/taskHref';
 import { projectDocuments, textUploadState } from './projectDocuments';
 import { PluginAgentSetup } from './PluginAgentSetup';
 import { PluginProjectReading } from '../projects/reading/PluginProjectReading';
+import { onTabReturn } from '../../lib/tabReturn';
 type Placement = 'navigation' | 'project.area' | 'project.overview.card';
 export function PluginSlot({
   pluginId,
@@ -202,18 +204,18 @@ function ScopedSlot({
     ++lifetime.current.generation;
     void refresh();
     const focus = (event?: Event) => void refresh(event);
-    window.addEventListener('focus', focus);
+    const stopReturn = onTabReturn(() => void refresh());
     // A slot mounted on its own (a Project plugin route) follows a binding change in this tab at once, not on the next poll.
     const unsubscribeBinding = projectId && bundle?.manifest.project_binding === 'required' ? onProjectPluginBindingsChanged(projectId, focus) : () => {};
     // An enable/disable on the Plugins page in this tab is followed at once too.
     const unsubscribeState = onPluginStateChanged(focus);
     const unsubscribe = () => { unsubscribeBinding(); unsubscribeState(); };
-    const timer = window.setInterval(focus, 30000);
+    const timer = window.setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30000);
     return () => {
       live = false;
       activeRead?.abort();
       window.clearInterval(timer);
-      window.removeEventListener('focus', focus);
+      stopReturn();
       unsubscribe();
     };
   }, [scope, version, bundle, entry, spaceId, projectId, pluginId, entryId, denied]);
@@ -310,8 +312,15 @@ function ScopedSlot({
       const pathname = areaPath(target);
       if (pathname) navigate({ pathname, search: targetSearch });
     };
+    const openFile = (path: string) => navigate({
+      pathname: spacePath(spaceId, path),
+      search: new URLSearchParams({ project_id: projectId!, returnTo: window.location.pathname + window.location.search }).toString(),
+    });
     const documents = projectId && placement === 'project.area' && entry?.project_documents
-      ? projectDocuments(projectId, stagedUploads, projectAccess) : undefined;
+      ? projectDocuments(projectId, stagedUploads, projectAccess, {
+        document: artifactId => openFile(`/artifacts/${encodeURIComponent(artifactId)}`),
+        upload: uploadId => openFile(`/artifacts/uploads/${encodeURIComponent(uploadId)}`),
+      }) : undefined;
     return {
       spaceId,
       projectId,
@@ -323,6 +332,7 @@ function ScopedSlot({
       },
       ui: {
         Button,
+        FileCover,
         Input,
         Textarea,
         Select,

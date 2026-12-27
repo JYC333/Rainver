@@ -1,9 +1,11 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { readdirSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import {
   __setAuthIdentityForTests,
   __setAuthRepositoryForTests,
@@ -17,7 +19,7 @@ import { waitForLockWaiter } from "./support/lockWait.js";
 import { UNATTENDED_RUN_JOB_TYPES } from "../src/modules/deployment/drainAdmission.js";
 import { scanAutomationsAndFire } from "../src/modules/automations/scheduler.js";
 import { JobDeferredError, JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
-import { buildJobHandlerRegistry } from "../src/modules/jobs/workerRuntime.js";
+import { buildJobHandlerRegistry } from "../src/composition/jobsWorker.js";
 import { registerAgentRunHandler } from "../src/modules/runs/agentRunHandler.js";
 import type {
   DeploymentHeartbeatRequest,
@@ -748,7 +750,7 @@ describe("deployment authority", () => {
     expect((await drain()).json()).toEqual({ running_runs: 0 });
 
     const registry = new JobHandlerRegistry();
-    registerAgentRunHandler(registry, config());
+    registerAgentRunHandler(registry, runtimeConfig(config()), settleRunBehindJob);
     const handler = registry.get("agent_run")!;
     const envelope = (runId: string) => ({
       job_id: randomUUID(),

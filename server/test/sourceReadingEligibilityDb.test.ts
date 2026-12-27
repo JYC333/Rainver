@@ -8,11 +8,12 @@ import { InterestProfileService } from "../src/modules/interestProfile/service.j
 import { PgInterestProfileRepository } from "../src/modules/interestProfile/repository.js";
 import { SourceChannelService } from "../src/modules/sources/channels/sourceChannelService.js";
 import { PgSourcesRepository } from "../src/modules/sources/repository.js";
+import { SourceReadingStateService } from "../src/modules/sources/readingState.js";
 import { sourceItemReadableClause } from "../src/modules/sources/sourceItemAccess.js";
 import { PgFrontendSupportService } from "../src/modules/frontendSupport/service.js";
 import { openSubscriptionWindow } from "../src/modules/sources/channels/subscriptionWindows.js";
 import { PgReaderRepository } from "../src/modules/reader/repository.js";
-import { PgArtifactRepository } from "../src/modules/artifacts/repository.js";
+import { PgArtifactFileReader } from "../src/modules/artifacts/fileReader.js";
 import { materializeExternalDiscovery } from "../src/modules/sources/externalDiscoveryMaterializer.js";
 import { readerContentFromFetchedText } from "../src/modules/sources/contentParsing.js";
 
@@ -132,8 +133,8 @@ async function seedItem(options: { domain?: string; firstSeenAt?: string } = {})
 async function markRead(userId: string, itemId: string, origin: "library" | "serendipity"): Promise<void> {
   const now = new Date().toISOString();
   await db.pool.query(
-    `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, library_status, read_status, last_opened_at, read_origin, progress_json, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,'new','read',$5,$6,'{}'::jsonb,$5,$5)`,
+    `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, read_status, last_opened_at, read_origin, progress_json, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,'read',$5,$6,'{}'::jsonb,$5,$5)`,
     [randomUUID(), SPACE, itemId, userId, now, origin],
   );
 }
@@ -231,22 +232,17 @@ describe("saved URLs", () => {
 });
 
 describe("Today", () => {
-  it("counts each person's own unread items, untouched by another member's reading", async (ctx) => {
+  it("counts each person's own unread items, without what they set aside and untouched by another member's reading", async (ctx) => {
     if (!db.available) return ctx.skip();
-    const a = await seedItem();
+    const read = await seedItem(), aside = await seedItem();
     await seedItem();
-    await markRead(OWNER, a, "library");
-    await db.pool.query(
-      `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, library_status, read_status, progress_json, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,'archived','unread','{}'::jsonb,now(),now())
-       ON CONFLICT (space_id, source_item_id, user_id) DO UPDATE SET library_status = 'archived'`,
-      [randomUUID(), SPACE, a, OWNER],
-    );
-    const service = new PgFrontendSupportService(db.pool);
-    const owner = await service.homeSummary(identity(OWNER), {});
-    const reader = await service.homeSummary(identity(READER), {});
-    expect(owner.source_summary.pending_reading_items).toBe(1);
-    expect(reader.source_summary.pending_reading_items).toBe(2);
+    await markRead(OWNER, read, "library");
+    const states = new SourceReadingStateService(db.pool);
+    const pending = async (user: string) => (await new PgFrontendSupportService(db.pool).homeSummary(identity(user), {})).source_summary.pending_reading_items;
+    await states.update(identity(OWNER), aside, { dismissed: true }, "library");
+    expect([await pending(OWNER), await pending(READER)]).toEqual([1, 3]);
+    await states.update(identity(OWNER), aside, { dismissed: false }, "library");
+    expect([await pending(OWNER), await pending(READER)]).toEqual([2, 3]);
   });
 });
 
@@ -341,7 +337,7 @@ describe("reading eligibility across every reading path", () => {
         [snapshotId, SPACE, CONNECTION, item, artifactId, OWNER],
       );
     }
-    const artifacts = new PgArtifactRepository(db.pool, { artifactStorageRoot: "/nonexistent", sandboxRoot: "/nonexistent" });
+    const artifacts = new PgArtifactFileReader(db.pool, { artifactStorageRoot: "/nonexistent", sandboxRoot: "/nonexistent" });
     const list = () => artifacts.listVisible(SPACE, READER, { artifactType: "source_reader_document", limit: 50, offset: 0 });
     await expect(list()).resolves.toMatchObject({ total: 1, items: [{ id: artifactId, content: null, exportable: true }] });
     await expect(artifacts.getVisible(SPACE, READER, artifactId, true)).resolves.toMatchObject({ content });

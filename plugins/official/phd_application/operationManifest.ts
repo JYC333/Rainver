@@ -436,7 +436,7 @@ const manifest: PluginOperationManifest = {
     // External facts the owner's Gmail application updates recorded (ADR 0034): the owner's own rows, read with mail_fact.list.
     {name: 'mail_fact'},
   ],
-  migrations: ['0000_phd_application_baseline', '0001_opportunity_discovery', '0002_outreach_preparation', '0003_application_history', '0004_application_history_privacy', '0005_meeting_attendance', '0006_application_items_and_follow_up'],
+  migrations: ['0000_phd_application_baseline', '0001_opportunity_discovery', '0002_outreach_preparation', '0003_application_history', '0004_application_history_privacy', '0005_meeting_attendance', '0006_application_items_and_follow_up', '0007_application_fact_mailbox'],
   core_ports: ['tasks.create', 'tasks.edit', 'references.resolve', 'notes.read', 'notes.draft'],
   proposalTypes: [{id: STATUS_PROPOSAL_TYPE, operation: `plugin.${PLUGIN_ID}.application.propose_status`, payload_schema: inputs['application.propose_status']}],
   web: {entries: [

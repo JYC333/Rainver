@@ -6,6 +6,8 @@ import type { InformationSource, InformationSourceList } from '@rainver/protocol
 import { SourcesPanel } from '../SourcesPanel'
 import { informationCenterApi } from '../../../api/informationCenter'
 
+const people = vi.hoisted(() => ({ spaces: [] as { id: string; name: string; type: string }[] }))
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ spaces: people.spaces }) }))
 vi.mock('../../../api/informationCenter', () => ({
   informationCenterApi: { sources: vi.fn(), setSourcePreference: vi.fn(), undoSourceChange: vi.fn() },
 }))
@@ -30,6 +32,21 @@ describe('SourcesPanel', () => {
     vi.mocked(informationCenterApi.sources).mockReset().mockResolvedValue(list)
     vi.mocked(informationCenterApi.setSourcePreference).mockReset().mockResolvedValue({ id: 'g1', space_id: 'personal', change_id: 'c1', preference: 'excluded', previous_preference: 'none', status: 'applied' })
     vi.mocked(informationCenterApi.undoSourceChange).mockReset().mockResolvedValue({ id: 'g1', space_id: 'personal', change_id: 'c2', preference: 'none', previous_preference: 'excluded', status: 'undone' })
+  })
+
+  it('reads only the Space the page is narrowed to', async () => {
+    render(<MemoryRouter><SourcesPanel spaceId="team" /></MemoryRouter>)
+    await screen.findByText('Conference feed')
+    expect(informationCenterApi.sources).toHaveBeenCalledWith({ space_id: 'team' })
+  })
+
+  it('tells two Spaces of one name apart', async () => {
+    people.spaces = [{ id: 'personal', name: 'Mine', type: 'personal' }, { id: 'team', name: 'Mine', type: 'team' }]
+    vi.mocked(informationCenterApi.sources).mockResolvedValue({ ...list, sources: [base, { ...unused, space: { id: 'team', name: 'Mine', type: 'team' } }] })
+    render(<MemoryRouter><SourcesPanel /></MemoryRouter>)
+    expect(await screen.findByText('Mine · Personal Space')).toBeInTheDocument()
+    expect(screen.getByText('Mine · Team Space')).toBeInTheDocument()
+    people.spaces = []
   })
 
   it('lists used and unused Sources with numbers, owner, problem and only the owner’s advanced settings', async () => {
@@ -64,7 +81,7 @@ describe('SourcesPanel', () => {
   })
 
   it('excludes a Source for one follow only after confirmation, naming the change the page showed', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<MemoryRouter><SourcesPanel /></MemoryRouter>)
     await screen.findByText('Conference feed')
     await user.click(screen.getByRole('button', { name: 'Exclude' }))
@@ -78,7 +95,7 @@ describe('SourcesPanel', () => {
   })
 
   it('shows the Agent’s reason in the history and undoes the latest change; a stale page is told so', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const { ApiRequestError } = await import('../../../api/transport')
     render(<MemoryRouter><SourcesPanel /></MemoryRouter>)
     await screen.findByText('Conference feed')
@@ -93,7 +110,7 @@ describe('SourcesPanel', () => {
   })
 
   it('filters to Sources needing attention and drops the list when the read is refused', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<MemoryRouter><SourcesPanel /></MemoryRouter>)
     await screen.findByText('Conference feed')
     await user.type(screen.getByLabelText('Search Sources'), 'blog')

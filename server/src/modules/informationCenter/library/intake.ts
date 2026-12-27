@@ -1,7 +1,8 @@
+import { supersededByPdfSql } from "../../sources/pdfOriginals.js";
 import { randomUUID } from "node:crypto";
 import { HttpError, withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import { cursorText } from "../keys.js";
-import { isOperationTransaction } from "../../../db/operationTransaction.js";
+import { queryableState } from "../../../db/transactionState.js";
 import { GOAL_MEMBERSHIP_SQL } from "../../sources/goals/membership.js";
 import { goalItemReadableSql, goalVisibleSql } from "../../sources/goals/itemVisibility.js";
 import { retainedAnalysisPolicySql } from "../../sources/materialProcessing/policy.js";
@@ -82,18 +83,15 @@ const ELIGIBLE_JOIN = `JOIN source_items i ON i.id=c.item_id AND i.space_id=c.sp
   WHERE ${RETAINABLE_ITEM_SQL("i", "c.user_id")} AND ${PUBLIC_SOURCE_SQL("sc")} AND ${ACTIVE_MEMBER_SQL("i.space_id", "c.user_id")}`;
 
 /** Automatic candidates: the owner of a personal Space, through their own follows (and personal Projects) there. */
-function followCandidatesSql(itemFilter: string): string {
-  return `WITH c AS (
-    SELECT g.owner_user_id AS user_id, m.space_id, m.source_item_id AS item_id, g.id AS origin_key, 'follow'::text AS basis,
+const followRowsSql = (itemFilter: string): string => `SELECT g.owner_user_id AS user_id, m.space_id, m.source_item_id AS item_id, g.id AS origin_key, 'follow'::text AS basis,
            g.id AS goal_id, g.project_id, max(m.updated_at) AS collected_at, min(m.associated_at) AS associated_at,
            (g.status IN ('running','active')) AS follow_active
       FROM ${GOAL_MEMBERSHIP_SQL} m
       JOIN source_goals g ON g.id=m.goal_id AND g.space_id=m.space_id
       JOIN spaces follow_space ON follow_space.id=g.space_id AND follow_space.type='personal'
      WHERE ${itemFilter} AND ${goalVisibleSql("g", "g.owner_user_id")} AND ${ACTIVE_MEMBER_SQL("g.space_id", "g.owner_user_id", "owner")}
-     GROUP BY g.owner_user_id, m.space_id, m.source_item_id, g.id, g.project_id, g.status
-  ) SELECT ${CANDIDATE_COLUMNS} FROM c ${ELIGIBLE_JOIN}`;
-}
+     GROUP BY g.owner_user_id, m.space_id, m.source_item_id, g.id, g.project_id, g.status`;
+const followCandidatesSql = (itemFilter: string): string => `WITH c AS (${followRowsSql(itemFilter)}) SELECT ${CANDIDATE_COLUMNS} FROM c ${ELIGIBLE_JOIN}`;
 
 /** An explicit act by one person. */
 const EXPLICIT_CANDIDATES_SQL = `WITH c AS (
@@ -103,11 +101,9 @@ const EXPLICIT_CANDIDATES_SQL = `WITH c AS (
   ) SELECT ${CANDIDATE_COLUMNS} FROM c ${ELIGIBLE_JOIN} AND ${SHARED_SPACE_PUBLIC_SQL}`;
 
 /** The person's existing favorites across Spaces, for historical backfill (same explicit gate). */
-const FAVORITE_CANDIDATES_SQL = `WITH c AS (
-    SELECT st.user_id, st.space_id, st.source_item_id AS item_id, 'favorite'::varchar AS origin_key, 'favorite'::text AS basis,
+const FAVORITE_ROWS_SQL = `SELECT st.user_id, st.space_id, st.source_item_id AS item_id, 'favorite'::varchar AS origin_key, 'favorite'::text AS basis,
            NULL::varchar AS goal_id, NULL::varchar AS project_id, st.updated_at AS collected_at, st.updated_at AS associated_at, true AS follow_active
-      FROM source_item_user_states st WHERE st.user_id=$1 AND st.favorite
-  ) SELECT ${CANDIDATE_COLUMNS} FROM c ${ELIGIBLE_JOIN} AND ${SHARED_SPACE_PUBLIC_SQL}`;
+      FROM source_item_user_states st WHERE st.user_id=$1 AND st.favorite`;
 
 /**
  * Backfill work: candidates not yet retained at their latest extraction, excluding removed or blocked originals
@@ -115,26 +111,24 @@ const FAVORITE_CANDIDATES_SQL = `WITH c AS (
  */
 function backfillSql(kind: "pending" | "skipped"): string {
   // Only bodies intake could keep count: an untrusted, Agent-provided, analysis or non-deterministic extraction never
-  // becomes current, so neither its presence (no body yet) nor its later capture time keeps an item pending.
-  const eligible = (alias: string) => `FROM source_snapshots ${alias} JOIN artifacts ${alias}_a ON ${alias}_a.id=${alias}.artifact_id AND ${alias}_a.space_id=${alias}.space_id
-       WHERE ${alias}.space_id=i.space_id AND ${alias}.source_item_id=i.id AND ${alias}.snapshot_type='extracted'
-         AND ${alias}.reading_role IS DISTINCT FROM 'analysis' AND ${alias}.trust_level<>'untrusted'
-         AND COALESCE(${alias}.metadata_json->>'result_provenance','')<>'agent_provided_unverified'
-         AND COALESCE(${alias}_a.metadata_json->>'result_provenance','')<>'agent_provided_unverified'
-         AND COALESCE(${alias}_a.metadata_json->>'reading_method','extractor')<>'agent'
-         AND ${alias}_a.metadata_json->>'extraction_method' IN ('structured_html_v1','markdown_v1','plain_text_v1','pdf_text_v1')`;
-  const done = `EXISTS (SELECT 1 FROM information_library_entries done_e
-      JOIN information_library_origins done_o ON done_o.entry_id=done_e.id AND done_o.source_item_id=i.id AND done_o.origin_key=c.origin_key
-     WHERE done_e.owner_user_id=c.user_id AND done_e.space_id=i.space_id AND done_e.status='retained'
-       AND done_o.last_captured_at >= (SELECT max(s.captured_at) ${eligible("s")}))`;
-  const hasBody = `EXISTS (SELECT 1 ${eligible("body")})`;
+  // becomes current, nor does text a later saved PDF replaced, so neither its presence (no body yet) nor its later capture time keeps an item pending.
+  const pending = `EXISTS (SELECT 1 FROM (SELECT max(body.captured_at) AS captured_at
+        FROM source_snapshots body JOIN artifacts body_a ON body_a.id=body.artifact_id AND body_a.space_id=body.space_id
+       WHERE body.space_id=i.space_id AND body.source_item_id=i.id AND body.snapshot_type='extracted'
+         AND body.reading_role IS DISTINCT FROM 'analysis' AND body.trust_level<>'untrusted'
+         AND COALESCE(body.metadata_json->>'result_provenance','')<>'agent_provided_unverified'
+         AND COALESCE(body_a.metadata_json->>'result_provenance','')<>'agent_provided_unverified'
+         AND COALESCE(body_a.metadata_json->>'reading_method','extractor')<>'agent'
+         AND body_a.metadata_json->>'extraction_method' IN ('structured_html_v1','markdown_v1','plain_text_v1','pdf_text_v1')
+         AND NOT ${supersededByPdfSql("body.space_id", "body.source_item_id", "body.artifact_id")}) latest
+     WHERE latest.captured_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM information_library_entries done_e
+        JOIN information_library_origins done_o ON done_o.entry_id=done_e.id AND done_o.source_item_id=i.id AND done_o.origin_key=c.origin_key
+       WHERE done_e.owner_user_id=c.user_id AND done_e.space_id=i.space_id AND done_e.status='retained' AND done_o.last_captured_at >= latest.captured_at))`;
   const excluded = `EXISTS (SELECT 1 FROM information_library_entries gone WHERE gone.owner_user_id=c.user_id AND gone.space_id=i.space_id
        AND gone.identity_key=${IDENTITY_SQL} AND gone.status IN ('removed','blocked'))`;
-  const filter = kind === "pending" ? `${hasBody} AND NOT ${done} AND NOT ${excluded}` : excluded;
-  return `SELECT * FROM (
-      (${followCandidatesSql("g.owner_user_id=$1")} AND ${filter})
-      UNION ALL
-      (${FAVORITE_CANDIDATES_SQL} AND ${filter})
+  return `WITH c AS (${followRowsSql("g.owner_user_id=$1")} UNION ALL ${FAVORITE_ROWS_SQL}) SELECT * FROM (
+      SELECT ${CANDIDATE_COLUMNS} FROM c ${ELIGIBLE_JOIN} AND (c.basis='follow' OR ${SHARED_SPACE_PUBLIC_SQL})
+         AND ${kind === "pending" ? `${pending} AND NOT ${excluded}` : excluded}
     ) work WHERE ($2::varchar IS NULL OR (work.space_id, work.item_id, work.origin_key) > ($2::varchar, $3::varchar, $4::varchar))
     ORDER BY work.space_id, work.item_id, work.origin_key LIMIT $5`;
 }
@@ -397,21 +391,14 @@ const warn = (error: unknown) => console.warn(`[information-library] intake skip
  * so its several writes are never applied piecemeal.
  */
 export async function retainSafely(db: Queryable, run: (tx: Queryable) => Promise<unknown>): Promise<void> {
-  const client = db as Queryable & { release?: unknown };
-  const checkedOut = isOperationTransaction(db) || typeof client.release === "function";
-  if (!checkedOut) {
+  const state = queryableState(db);
+  if (state === "pool") {
     try { await withQueryableTransaction(db, run); } catch (error) { warn(error); }
     return;
   }
-  let mode: "savepoint" | "own";
-  try {
-    await db.query("SAVEPOINT information_library_intake");
-    mode = "savepoint";
-  } catch (error) {
-    // 25P01: no transaction is open on this client, so this intake opens and owns one.
-    if ((error as { code?: string }).code !== "25P01") { warn(error); return; }
-    try { await db.query("BEGIN"); mode = "own"; } catch (begin) { warn(begin); return; }
-  }
+  if (state === "aborted") { warn(new Error("the caller's transaction already failed")); return; }
+  const mode = state === "transaction" ? "savepoint" : "own";
+  try { await db.query(mode === "savepoint" ? "SAVEPOINT information_library_intake" : "BEGIN"); } catch (error) { warn(error); return; }
   try {
     await run(db);
     await db.query(mode === "savepoint" ? "RELEASE SAVEPOINT information_library_intake" : "COMMIT");

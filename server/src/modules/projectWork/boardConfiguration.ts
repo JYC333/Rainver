@@ -3,8 +3,7 @@ import { BoardConfigurationInputSchema } from '@rainver/protocol';
 import type { Pool } from '../../db/pool.js';
 import { withQueryableTransaction, type Queryable, type SpaceUserIdentity } from '../routeUtils/common.js';
 import { assertProjectWriterForMutation, lockActiveProjectForMutation } from '../projects/access.js';
-import { contentReadSql, contentAccessLevelSql } from '../access/contentAccessSql.js';
-import { contentResourceDefinition } from '../access/contentAccessRegistry.js';
+import { contentFullReadSql } from '../access/contentAccessSql.js';
 import { BoardMutationError, columnForTask, insertProjectBoard, readProjectColumns } from '../tasks/boardColumns.js';
 import { PgTaskRepository } from '../tasks/repository.js';
 
@@ -38,7 +37,7 @@ export async function configureProjectBoard(pool:Pool,identity:SpaceUserIdentity
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),now())`,[id,identity.spaceId,boardId,c.label,c.status_key,position,c.wip_limit,c.status_key==='done',position===0]);
     }
     const tasks=(await db.query<{id:string;status:string;column_id:string|null;full:boolean}>(`SELECT t.id,t.status,t.column_id,
-      (${contentReadSql('task','t','$3')} AND ${contentAccessLevelSql({definition:contentResourceDefinition('task')!,alias:'t',userExpr:'$3'})}='full') AS full
+      (${contentFullReadSql('task','t','$3')}) AS full
       FROM tasks t WHERE t.space_id=$1 AND t.project_id=$2 AND t.deleted_at IS NULL ORDER BY t.id FOR UPDATE OF t`,
       [identity.spaceId,projectId,identity.userId])).rows;
     const removed=before.columns.filter(c=>!ids.has(c.key));

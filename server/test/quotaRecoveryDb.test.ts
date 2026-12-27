@@ -12,18 +12,22 @@ import { semanticFailureErrorJson, terminalStatusFromAdapter } from "../src/modu
 import { acpAgentRuntimeAdapterSpec } from "../src/modules/acpAgents/service.js";
 import { setDynamicRuntimeAdapterSpecs } from "../src/modules/runtimeAdapters/dynamicSpecs.js";
 import { PgRunSupervisor } from "../src/modules/runs/supervisor.js";
-import { SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
+import { EXECUTION_CONTROLLER_LOST, SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
+import type { InterruptionReason } from "../src/modules/runs/runInterruption.js";
 import { admitAgentOriginRun, conversationQuota, continueHeldRuns, enqueueWhenTurnFree, releaseHeldRuns } from "../src/modules/rooms/quotaGate.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { prepareQuotaRecovery, updateQuotaRecovery } from "../src/modules/rooms/quotaRecovery.js";
 import { liveQuotaSource } from "../src/modules/rooms/subscriptionLogins.js";
 import { withDbTransaction } from "../src/modules/routeUtils/common.js";
+import { hostThreadDispatchInputs } from "../src/modules/hosts/threadDispatchInputs.js";
+import { PgHostThreadRepository } from "../src/modules/hosts/threadRepository.js";
+import { networkedResumeVerdict } from "../src/modules/runs/sensitiveRuntimeProfile.js";
 import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
 import { buildModuleServer } from "./support/moduleServer.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { agentsModule } from "../src/modules/agents/index.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import type { FastifyInstance } from "fastify";
 
@@ -165,6 +169,30 @@ describe("interrupted quota recovery", () => {
     const held = await automatic();
     expect(held.resets_at).toBe(reset.toISOString());
     expect(held.recovery.next_check_at).toBe(reset.toISOString());
+  });
+
+  it("keeps the refusal's own reset after the Supervisor requeued the Run", async ctx => {
+    if (!db.available) return ctx.skip();
+    const reset = Math.floor((Date.now() + 3600_000) / 1000);
+    await persistAcpRefusal("claude_code", { details: `Claude AI usage limit reached|${reset}` });
+    const held = await automatic();
+    expect(held.resets_at).toBe(new Date(reset * 1000).toISOString());
+    // The Supervisor requeued the Run: its own error says only that a retry
+    // was scheduled, and the refusal now lives on the attempt alone.
+    expect((await db.pool.query(`SELECT error_json FROM runs WHERE id = $1`, [RUN])).rows[0]!.error_json)
+      .toMatchObject({ error_code: "supervisor_retry_scheduled" });
+    expect((await db.pool.query(`SELECT error_json FROM run_attempts WHERE run_id = $1 AND attempt_number = 1`, [RUN])).rows[0]!.error_json)
+      .toMatchObject({ runtime_failure: { category: "quota", resets_at: new Date(reset * 1000).toISOString() } });
+    // The login's reading still says the account is refused, and still names
+    // the reset the refusal named.
+    const reading = await liveQuotaSource(null).read(db.pool, {
+      host_id: HOST, host_name: "Server", runtime_key: "claude_code", installation: "managed:1.0.0",
+    });
+    expect(reading).toMatchObject({ refusal: true, window: { utilization: 100, resets_at: new Date(reset * 1000).toISOString() } });
+    // And the Run waits for that reset, not for a whole session window later.
+    expect((await marker()).recovery?.refusal_resets_at).toBe(new Date(reset * 1000).toISOString());
+    expect(await releaseHeldRuns(db.pool, { source: emptyQuota, now: new Date(reset * 1000 - 1000) })).toBe(0);
+    expect(await releaseHeldRuns(db.pool, { source: emptyQuota, now: new Date(reset * 1000 + 1000) })).toBe(1);
   });
 
   it("does not schedule a quota wake-up for a wrapped authentication failure", async ctx => {
@@ -401,7 +429,7 @@ describe("interrupted quota recovery", () => {
     expect(await marker()).toMatchObject({ window: "session", resets_at: sessionReset });
   });
 
-  it("waits behind active work on the same account in another conversation", async ctx => {
+  it("resumes beside active work on the same account in another conversation, even when an older version queued it", async ctx => {
     if (!db.available) return ctx.skip();
     const held = await automatic();
     const otherSession = randomUUID(), otherThread = randomUUID(), otherRun = randomUUID();
@@ -417,9 +445,10 @@ describe("interrupted quota recovery", () => {
       run_type, trigger_origin, 'running', mode, runtime_key, owner_user_id, execution_kind, $2, $3, now(), now(), now() FROM runs WHERE id = $4`,
     [otherRun, otherThread, otherSession, RUN]);
     const now = new Date(Date.parse(held.resets_at) + 1000);
-    expect(await releaseHeldRuns(db.pool, { source: emptyQuota, now })).toBe(0);
-    await db.pool.query(`UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = $1`, [otherRun]);
+    await db.pool.query(`UPDATE runs SET output_json = jsonb_set(output_json, '{waiting_for_quota,recovery,account_busy}', 'true') WHERE id = $1`, [RUN]);
     expect(await releaseHeldRuns(db.pool, { source: emptyQuota, now })).toBe(1);
+    expect(await jobs()).toHaveLength(1);
+    expect((await db.pool.query(`SELECT status FROM runs WHERE id = $1`, [otherRun])).rows[0]).toEqual({ status: "running" });
   });
 
   it("pauses when a new user message arrives and accepts an explicit renewed continuation choice", async ctx => {
@@ -475,6 +504,157 @@ describe("interrupted quota recovery", () => {
   });
 });
 
+describe("the session an interrupted launch was in", () => {
+  const PROFILE_KEY = `agents/${AGENT}/conversation/${SESSION}/claude_code/ambient`;
+  const OWN = "own-session", JOINED = "joined-session";
+  const run = async () => (await new PgRunRepository(db.pool).getRun(SPACE, RUN))!;
+  const thread = async () => (await new PgHostThreadRepository(db.pool).getById(THREAD))!;
+  const host = async () => ((await run()).model_override_json as { host_thread: Record<string, unknown> }).host_thread;
+
+  /** Attempt 1 launched, worked in `session` until the limit, and was recorded before it went terminal. */
+  async function interrupt(session = OWN, admitted: string | null = null, reason: InterruptionReason = SUBSCRIPTION_QUOTA_EXHAUSTED) {
+    const launch = randomUUID();
+    await db.pool.query(`UPDATE runs SET status = 'running', ended_at = NULL,
+      contract_snapshot_json = contract_snapshot_json - 'max_attempts',
+      model_override_json = COALESCE(model_override_json, '{}'::jsonb) || jsonb_build_object('host_thread', jsonb_build_object('runtime_session_id', $2::text)) WHERE id = $1`, [RUN, admitted]);
+    await db.pool.query(`UPDATE run_attempts SET launch_id = $2::text, launch_isolation_json = jsonb_build_object('launch_id', $2::text,
+      'host_id', $3::text, 'profile_key', $4::text, 'model_channel', NULL) WHERE run_id = $1`, [RUN, launch, HOST, PROFILE_KEY]);
+    await new PgRunRepository(db.pool).recordParkedHostThreadSession({ run_id: RUN, space_id: SPACE, vendor_session_id: session,
+      launch_id: launch, interrupted: { reason, context_window: { used: 108_000, size: 1_000_000 } } });
+    const status = reason === SUBSCRIPTION_QUOTA_EXHAUSTED ? "failed" : "orphaned";
+    await db.pool.query(`UPDATE run_attempts SET status = $2, error_code = $3 WHERE run_id = $1`, [RUN, status, reason]);
+    await db.pool.query(`UPDATE runs SET status = $2, ended_at = now(), error_json = $3::jsonb WHERE id = $1`, [RUN, status, JSON.stringify({ error_code: reason })]);
+    return launch;
+  }
+  /** The held Run is ended by the person before its window opens. */
+  async function stopWhileWaiting() {
+    await db.pool.query(`UPDATE run_attempts SET status = 'cancelled', error_code = 'run_cancelled', ended_at = now() WHERE run_id = $1 AND attempt_number = 2`, [RUN]);
+    await db.pool.query(`UPDATE runs SET status = 'cancelled', ended_at = now() WHERE id = $1`, [RUN]);
+    return withDbTransaction(db.pool, tx => new PgHostThreadRepository(tx).settleRunOutcome(THREAD,
+      { lastRunId: RUN, vendorSessionId: null, sessionReset: false, landed: false, contextWindow: null }));
+  }
+  async function failSuccessor(code: string) {
+    const attempt = (await new PgRunRepository(db.pool).getLatestRunAttempt(SPACE, RUN))!.attempt_number;
+    await db.pool.query(`UPDATE run_attempts SET status = 'failed', error_code = $3, ended_at = now() WHERE run_id = $1 AND attempt_number = $2`, [RUN, attempt, code]);
+    await db.pool.query(`UPDATE runs SET status = 'failed', output_json = output_json - 'waiting_for_quota', error_json = $2::jsonb, ended_at = now() WHERE id = $1`,
+      [RUN, JSON.stringify({ error_code: code })]);
+    return new PgRunSupervisor(db.pool).supervise({ run: await run(), attempt_number: attempt,
+      evaluation: { outcome_status: "failed", failure_reason_code: code } });
+  }
+
+  it("is resumed by the attempt that recovers automatically", async ctx => {
+    if (!db.available) return ctx.skip();
+    const launch = await interrupt();
+    const held = await automatic();
+    expect(await releaseHeldRuns(db.pool, { source: emptyQuota, now: new Date(Date.parse(held.resets_at) + 1000) })).toBe(1);
+    expect(hostThreadDispatchInputs(await run()).resume_session_id).toBe(OWN);
+    expect(await host()).toMatchObject({ runtime_session_launch: { launch_id: launch, attempt_id: expect.any(String) } });
+    const verdict = (profileKey: string) => networkedResumeVerdict(db.pool, { threadId: THREAD, runId: RUN, vendorSessionId: OWN, profileKey });
+    expect(await verdict(PROFILE_KEY)).toBe("resumable");
+    expect(await verdict(`${PROFILE_KEY}-other`)).toBe("unconfirmed");
+  });
+
+  it("is left to the next turn when the person stops the waiting Run", async ctx => {
+    if (!db.available) return ctx.skip();
+    const launch = await interrupt();
+    await automatic();
+    expect(await stopWhileWaiting()).toMatchObject({ outcome_recorded: true });
+    expect(await thread()).toMatchObject({ vendor_session_id: OWN, last_run_id: RUN,
+      identity_digest: null, context_tokens: 108_000, context_window_tokens: 1_000_000, retired_vendor_session_ids: [] });
+    // Bound to the launch that worked in it, not to the attempt that never launched.
+    expect((await db.pool.query(`SELECT vendor_session_launch_id AS id FROM host_threads WHERE id = $1`, [THREAD])).rows[0]!.id).toBe(launch);
+  });
+
+  it("does not replace a newer turn's session", async ctx => {
+    if (!db.available) return ctx.skip();
+    await interrupt();
+    await automatic();
+    const newer = randomUUID();
+    await seedRun(db.pool, { id: newer, space: SPACE, owner: USER, agent: AGENT, version: VERSION, existingAgent: true,
+      now: new Date(Date.now() + 1000).toISOString() });
+    await db.pool.query(`UPDATE host_threads SET last_run_id = $2, vendor_session_id = 'newer-session' WHERE id = $1`, [THREAD, newer]);
+    expect(await stopWhileWaiting()).toMatchObject({ outcome_recorded: false });
+    expect((await thread()).vendor_session_id).toBe("newer-session");
+  });
+
+  it("is not taken for the outcome of a later launch that was stopped", async ctx => {
+    if (!db.available) return ctx.skip();
+    await interrupt();
+    await automatic();
+    await db.pool.query(`UPDATE run_attempts SET launch_id = $2 WHERE run_id = $1 AND attempt_number = 2`, [RUN, randomUUID()]);
+    await stopWhileWaiting();
+    expect((await thread()).vendor_session_id).toBeNull();
+  });
+
+  it.for(["runtime_session_invalid", "runtime_model_handoff_required", "resume_session_unconfirmed", "resume_check_busy"])(
+    "gives way to one fresh attempt when it cannot be continued (%s)", async (code, ctx) => {
+      if (!db.available) return ctx.skip();
+      await interrupt();
+      await automatic();
+      expect(await failSuccessor(code)).toMatchObject({ decision: "retry_same_route", reason_code: code });
+      expect(await run()).toMatchObject({ status: "queued", error_json: { reason_code: SUBSCRIPTION_QUOTA_EXHAUSTED, attempt_number: 3 } });
+      expect(await host()).toEqual({ runtime_session_id: null });
+      expect(await thread()).toMatchObject({ vendor_session_id: null, retired_vendor_session_ids: [OWN] });
+      // The same failure again is an ordinary one: the extra attempt was for the lost session alone.
+      expect((await failSuccessor(code))?.decision).not.toBe("retry_same_route");
+    });
+
+  it("keeps an explicit attempt cap even when it is lost", async ctx => {
+    if (!db.available) return ctx.skip();
+    await interrupt();
+    await db.pool.query(`UPDATE runs SET contract_snapshot_json = contract_snapshot_json || '{"max_attempts":2}'::jsonb WHERE id = $1`, [RUN]);
+    await automatic();
+    expect(await failSuccessor("resume_session_unconfirmed")).toBeNull();
+    expect((await run()).status).toBe("failed");
+  });
+
+  it("stays the Run's only choice when the Run had joined it", async ctx => {
+    if (!db.available) return ctx.skip();
+    await interrupt(JOINED, JOINED);
+    expect(await host()).toEqual({ runtime_session_id: JOINED,
+      interrupted: { started_session: false, context_window: { used: 108_000, size: 1_000_000 }, reason: SUBSCRIPTION_QUOTA_EXHAUSTED } });
+    await automatic();
+    expect(await failSuccessor("resume_session_unconfirmed")).toBeNull();
+    expect(await host()).toMatchObject({ runtime_session_id: JOINED });
+  });
+
+  it("is remembered as the Run's own across a second interruption, and forgotten once the Run parks", async ctx => {
+    if (!db.available) return ctx.skip();
+    const launch = await interrupt();
+    await db.pool.query(`UPDATE runs SET status = 'running' WHERE id = $1`, [RUN]);
+    const record = (interrupted: boolean, launchId = launch) => new PgRunRepository(db.pool).recordParkedHostThreadSession({ run_id: RUN, space_id: SPACE,
+      vendor_session_id: OWN, launch_id: launchId, ...(interrupted ? { interrupted: { reason: EXECUTION_CONTROLLER_LOST, context_window: null } } : {}) });
+    // A launch that is not the Run's current one says nothing about it.
+    await record(true, randomUUID());
+    expect(await host()).toMatchObject({ interrupted: { reason: SUBSCRIPTION_QUOTA_EXHAUSTED } });
+    await record(true);
+    expect(await host()).toMatchObject({ interrupted: { started_session: true, context_window: null, reason: EXECUTION_CONTROLLER_LOST } });
+    await db.pool.query(`UPDATE runs SET status = 'waiting_for_review' WHERE id = $1`, [RUN]);
+    await record(false);
+    expect(await host()).not.toHaveProperty("interrupted");
+  });
+
+  it("gives way to a fresh attempt after a server restart too, told what interrupted it", async ctx => {
+    if (!db.available) return ctx.skip();
+    await interrupt(OWN, null, EXECUTION_CONTROLLER_LOST);
+    const supervise = async (code: string, number: number) => new PgRunSupervisor(db.pool).supervise({ run: await run(), attempt_number: number,
+      evaluation: { outcome_status: "failed", failure_reason_code: code } });
+    expect(await supervise(EXECUTION_CONTROLLER_LOST, 1)).toMatchObject({ decision: "retry_same_route" });
+    expect(hostThreadDispatchInputs(await run()).resume_session_id).toBe(OWN);
+    expect(await failSuccessor("runtime_session_invalid")).toMatchObject({ decision: "retry_same_route" });
+    expect(await run()).toMatchObject({ status: "queued", error_json: { reason_code: EXECUTION_CONTROLLER_LOST } });
+    expect(await host()).toEqual({ runtime_session_id: null });
+  });
+
+  it("is the thread's session when recovery from restarts ends the Run", async ctx => {
+    if (!db.available) return ctx.skip();
+    await interrupt(OWN, null, EXECUTION_CONTROLLER_LOST);
+    await withDbTransaction(db.pool, tx => new PgHostThreadRepository(tx).settleRunOutcome(THREAD,
+      { lastRunId: RUN, vendorSessionId: null, sessionReset: false, landed: false, contextWindow: null }));
+    expect(await thread()).toMatchObject({ vendor_session_id: OWN, last_run_id: RUN, context_tokens: 108_000 });
+  });
+});
+
 describe("explicit native model switching", () => {
   async function advertise(runtime = "claude_code", models = ["opus", "sonnet"]) {
     await db.pool.query(`UPDATE hosts SET capabilities_json = $2::jsonb WHERE id = $1`, [HOST, JSON.stringify({
@@ -494,6 +674,24 @@ describe("explicit native model switching", () => {
     await db.pool.query(`UPDATE runs SET model_override_json=model_override_json ||
       '{"host_thread":{"runtime_session_id":"native-retained"}}'::jsonb WHERE id=$1`, [RUN]);
   }
+
+  it("gives up a session the Run opened itself, however full, for the chosen model", async ctx => {
+    if (!db.available) return ctx.skip();
+    await advertise();
+    const launch = randomUUID();
+    await db.pool.query(`UPDATE run_attempts SET launch_id = $2 WHERE run_id = $1`, [RUN, launch]);
+    await db.pool.query(`UPDATE runs SET status = 'running', model_override_json = model_override_json || '{"host_thread":{"runtime_session_id":null}}'::jsonb WHERE id = $1`, [RUN]);
+    await new PgRunRepository(db.pool).recordParkedHostThreadSession({ run_id: RUN, space_id: SPACE, vendor_session_id: "own-session",
+      launch_id: launch, interrupted: { reason: SUBSCRIPTION_QUOTA_EXHAUSTED, context_window: { used: 200_000, size: 1_000_000 } } });
+    await db.pool.query(`UPDATE runs SET status = 'failed' WHERE id = $1`, [RUN]);
+    await supervise();
+    expect((await marker()).recovery.can_switch_model).toBe(true);
+    await withDbTransaction(db.pool, client => updateQuotaRecovery(client, SPACE, RUN, true, new Date(), true));
+    const switched = (await new PgRunRepository(db.pool).getRun(SPACE, RUN))!;
+    expect(hostThreadDispatchInputs(switched).resume_session_id).toBeNull();
+    expect(switched.model_override_json).toMatchObject({ acp_session_config: expect.arrayContaining([expect.objectContaining({ value: "sonnet" })]) });
+    expect(await releaseHeldRuns(db.pool, { source: emptyQuota, now: new Date(Date.now() + 1000) })).toBe(1);
+  });
 
   it("skips an advertised alias of the reported model", async ctx => {
     if (!db.available) return ctx.skip();
@@ -574,11 +772,12 @@ describe("explicit native model switching", () => {
         metadata_json: { runtime_failure: { category: "quota", phase: "prompt", rpc_code: null } },
       });
       const resetsAt = new Date(Date.parse(result.completed_at!) + (2 * 3600 + 31 * 60 + 12) * 1000).toISOString();
-      await advertise(runtime, ["model-a", "model-b"]);
+      // The second model spends the allowance that ran out as well; only the third is metered apart.
+      await advertise(runtime, ["gemini-3-pro", "gemini-3-flash", "claude-sonnet-4-6"]);
       const run = (await new PgRunRepository(db.pool).getRun(SPACE, RUN))!;
       await saveConversationModelSwitch(db.pool, SPACE, SESSION, AGENT, USER, run.runtime_profile_id!, runtime, true);
       await supervise();
-      expect(await marker()).toMatchObject({ resets_at: resetsAt, recovery: { auto_continue: true, switched_model: "model-b" } });
+      expect(await marker()).toMatchObject({ resets_at: resetsAt, recovery: { auto_continue: true, switched_model: "claude-sonnet-4-6" } });
       const source = liveQuotaSource(null);
       await expect(source.read(db.pool, { host_id: HOST, host_name: "Server", runtime_key: runtime, installation: "managed:1.0.0" }))
         .resolves.toMatchObject({ window: null });
@@ -594,6 +793,14 @@ describe("explicit native model switching", () => {
         id: 4, error: { code: -32603, message: "Sign in again", data: { status: 401 } },
       }]);
       expect(result).toMatchObject({ success: false, error_code: "runtime_auth_required" });
+    });
+
+    it("fails a Run whose only reply is that the account must be verified, instead of showing it as an answer", async ctx => {
+      if (!db.available) return ctx.skip();
+      expect(await persistAcpResult(runtime, [chunk("⚠ Verification Required"), end])).toMatchObject({
+        success: false, output_text: "", error_code: "runtime_account_verification_required",
+      });
+      expect(await marker()).toBeNull();
     });
 
     it("leaves a matching reply alone when ACP reports generated output tokens", async ctx => {

@@ -4,7 +4,37 @@ import { roomsApi } from '../../api/client'
 import { readRoomConversations, useRoomConversationRefresh, type RoomConversationRefresh } from './useRoomConversationRefresh'
 
 vi.mock('../../api/client', () => ({ roomsApi: { conversations: vi.fn() } }))
-afterEach(() => { vi.useRealTimers(); vi.clearAllMocks() })
+/** The Shell's attention store, as far as the poll knows it: a version that Agent work changes. */
+const attention = vi.hoisted(() => ({ store: null as null | { state: { version: string }; subscribe: (listener: () => void) => () => void } }))
+vi.mock('../agent_work/AgentAttentionProvider', () => ({ useOptionalAttention: () => attention.store && attention }))
+afterEach(() => { attention.store = null; vi.useRealTimers(); vi.clearAllMocks() })
+
+it('brings a backed-off poll back to its base interval when Agent work changes, and never below it', async () => {
+  vi.useFakeTimers()
+  let changed = () => {}
+  const store = { state: { version: 'v1' }, subscribe: (listener: () => void) => { changed = listener; return () => { changed = () => {} } } }
+  attention.store = store
+  vi.mocked(roomsApi.conversations)
+    .mockResolvedValueOnce({ items: [{ id: 'one', created_at: '2026-01-01T00:00:00Z' }], total: 1, revision: 'r' } as never)
+    .mockResolvedValue({ items: [], total: 1, revision: 'r', unchanged: true } as never)
+  const { unmount } = renderHook(() => useRoomConversationRefresh('room', () => {}))
+  const after = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  // 5 s, then unchanged at 10, 20 and 40 s: the next read would be 30 s away.
+  await after(40_000)
+  expect(roomsApi.conversations).toHaveBeenCalledTimes(4)
+  store.state.version = 'v2'; changed()
+  await after(4000)
+  // Further changes do not push it back.
+  store.state.version = 'v3'; changed()
+  expect(roomsApi.conversations).toHaveBeenCalledTimes(4)
+  await after(1000)
+  expect(roomsApi.conversations).toHaveBeenCalledTimes(5)
+  // A notification without another version is not a change.
+  changed()
+  await after(9000)
+  expect(roomsApi.conversations).toHaveBeenCalledTimes(5)
+  unmount()
+})
 
 it('refreshes non-selected threads and discards an old Room response after switching', async () => {
   vi.useFakeTimers()

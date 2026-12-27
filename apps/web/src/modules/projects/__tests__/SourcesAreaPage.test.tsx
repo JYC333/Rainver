@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import SourcesAreaPage from '../SourcesAreaPage'
@@ -6,7 +6,6 @@ vi.mock('../../../core/spaceNav',async()=>({SpaceLink:(await import('react-route
 vi.mock('../reading/ProjectReadingPage',()=>({default:()=> <div>Project Reading views</div>}))
 vi.mock('../sourcesArea/MonitoringPanel',()=>({default:()=> <div>All candidates</div>}))
 vi.mock('../ProjectSourcesPage',()=>({default:({view}:{view:string})=><div>{view==='materials'?'Project material':'Linked source manager'}</div>}))
-vi.mock('../sourcesArea/gmail/ProjectGmailThreads',()=>({ProjectGmailThreads:({projectId}:{projectId:string})=><div>Private Gmail threads for {projectId}</div>}))
 vi.mock('../ProjectRawMaterialPage',()=>({default:()=> <div>Approval queue</div>}))
 function Back() { const navigate = useNavigate(); return <button onClick={() => navigate(-1)}>Browser back</button> }
 function Location(){const l=useLocation();return <output>{l.pathname+l.search}</output>}
@@ -22,13 +21,6 @@ describe('Project reading entry',()=>{
     page('?tab=materials&keep=choice')
     expect(screen.getByText('Project Reading views')).toBeInTheDocument()
     expect(screen.queryByText('Project material')).not.toBeInTheDocument()
-  })
-  it('places the private Gmail threads beside the linked source manager, not in the reading feed',()=>{
-    page('?tab=settings')
-    expect(screen.getByText('Linked source manager')).toBeInTheDocument()
-    expect(screen.getByText('Private Gmail threads for project-1')).toBeInTheDocument()
-    cleanup();page()
-    expect(screen.queryByText(/Private Gmail threads/)).not.toBeInTheDocument()
   })
   it.each([['sources','Linked source manager'],['raw','Approval queue'],['candidates','All candidates'],['digest','Project Reading views']])('preserves the existing %s destination', (tab,text)=>{
     page('?tab='+tab)
@@ -72,7 +64,6 @@ it('keeps the linked source manager mounted through Following and back', () => {
   fireEvent.click(screen.getByRole('link', { name: 'Following' }))
   expect(screen.getByText('Project Reading views')).toBeVisible()
   expect(manager).not.toBeVisible()
-  expect(screen.queryByText(/Private Gmail threads/)).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Browser back' }))
 
   expect(screen.getByText('Linked source manager')).toBe(manager)

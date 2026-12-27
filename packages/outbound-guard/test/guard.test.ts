@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createOutboundGuard, parseOutboundHttpUrl } from "../src/guard.js";
-import { OUTBOUND_REFUSED_MESSAGE } from "../src/errors.js";
+import { createOutboundGuard, parseOutboundHttpUrl, type AddressLookup } from "../src/guard.js";
+import { OUTBOUND_REFUSED_MESSAGE, OutboundAddressRefusedError } from "../src/errors.js";
 import { pinnedAddressLookup } from "../src/pinnedLookup.js";
 
 const publicAnswer = [{ address: "93.184.216.34", family: 4 }];
@@ -44,6 +44,21 @@ describe("createOutboundGuard", () => {
     const second = await unresolvable.pin(new URL("http://db.internal/x")).catch((error: Error) => error.message);
     expect(first).toBe(OUTBOUND_REFUSED_MESSAGE);
     expect(second).toBe(OUTBOUND_REFUSED_MESSAGE);
+  });
+
+  it("refuses alike whatever the reason, also for a lookup that failed only for now", async () => {
+    const refusal = async (lookup: AddressLookup) => {
+      const error = await createOutboundGuard({ lookup, dnsTimeoutMs: 20 }).pin(new URL("https://name.test/x")).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(OutboundAddressRefusedError);
+      expect({ ...(error as object), message: (error as Error).message, cause: (error as Error).cause })
+        .toEqual({ status: 422, name: "OutboundAddressRefusedError", message: OUTBOUND_REFUSED_MESSAGE, cause: undefined });
+    };
+    const failing = (code: string): AddressLookup => async () => { throw Object.assign(new Error(code), { code }); };
+    await refusal(failing("EAI_AGAIN"));
+    await refusal(() => new Promise(() => {}));
+    await refusal(failing("ENOTFOUND"));
+    await refusal(async () => []);
+    await refusal(async () => [{ address: "10.0.0.8", family: 4 }]);
   });
 
   it("refuses an IPv6 literal written with brackets", async () => {

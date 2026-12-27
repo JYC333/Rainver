@@ -2,10 +2,11 @@ import {PROJECT_AGENT_OPERATION_SCHEMAS,type OperationActor,type ProjectAgentCon
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationError,hidden} from '../systemActions/operations/errors.js';
-import {assertProjectReadable,assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from './access.js';
+import {assertProjectReadable,assertProjectWriter,assertProjectWriterForMutation} from './access.js';
 import {PgProjectAgentRepository} from './projectAgents.js';
 import {PgConversationBackendRepository} from '../sessions/conversationBackendRepository.js';
 import {ConversationSessionConfigError,validateSessionConfig} from '../sessions/sessionConfig.js';
+import { lockActiveProjectForOperation } from './operationPlacement.js';
 
 type Id=keyof typeof PROJECT_AGENT_OPERATION_SCHEMAS;
 type Input={project_id:string;agent_id:string};
@@ -29,8 +30,7 @@ export function projectAgentRegistrations(definitions:ReadonlyMap<string,Registe
   },
   async authorize(db,raw,a){const i=raw as Input,p=person(a);
    await assertProjectWriter(db,p.spaceId,i.project_id,p.userId,{allowArchived:true});
-   try{await lockActiveProjectForMutation(db,p.spaceId,i.project_id);}
-   catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'projects');throw e;}
+   await lockActiveProjectForOperation(db,p.spaceId,i.project_id,'projects');
    await assertProjectWriterForMutation(db,p.spaceId,i.project_id,p.userId);
    const repository=new PgProjectAgentRepository(db);
    if(id==='project.agent.add'){

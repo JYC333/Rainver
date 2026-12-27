@@ -9,6 +9,7 @@ import { fetchSource, type SourceFetchResult } from "../../sources/sourceFetch.j
 import { consumeConnectionQuota } from "../../sources/sourceQuotaBucket.js";
 import type { ResearchPreviewBatch, ResearchPreviewCandidate } from "./previewRelevanceAssessor.js";
 import type { SourceFetchOptions } from "../../sources/sourceFetch.js";
+import { objectValue } from "../../routeUtils/values.js";
 
 type PreviewFetcher = (
   url: string,
@@ -152,9 +153,9 @@ function providerTotalResults(providerKey: ResearchCompiledQuery["provider_key"]
   }
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (providerKey === "openalex") return safeInteger(recordValue(parsed.meta).count);
+    if (providerKey === "openalex") return safeInteger(objectValue(parsed.meta).count);
     if (providerKey === "web_search") {
-      const results = recordValue(parsed.web).results;
+      const results = objectValue(parsed.web).results;
       return Array.isArray(results) ? results.length : null;
     }
     return safeInteger(parsed.total);
@@ -165,10 +166,6 @@ function providerTotalResults(providerKey: ResearchCompiledQuery["provider_key"]
 
 function safeInteger(value: unknown): number | null {
   return Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : null;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function isTimeoutError(error: unknown): boolean {

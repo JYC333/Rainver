@@ -14,9 +14,9 @@ describe('MobileConversationNavigation', () => {
     render(
       <MemoryRouter>
         <MobileConversationNavigation
-          title="Before Carol joined" room="Tax season"
+          spaceId="space-1" title="Before Carol joined" room="Tax season"
           audience="With Bob and Carol" conversationAudience="With Bob · earlier members only"
-          conversations={[]} selected={null} unread={new Set()}
+          conversations={[]} selected={null}
           onSelect={() => {}} onNew={() => {}} back={null}
         />
       </MemoryRouter>,

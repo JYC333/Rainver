@@ -12,6 +12,7 @@ import {
   type ExplicitReferenceType,
   resolveWorkContextScopeBindings,
 } from "../runtimeContext/workContextService.js";
+import { objectValue } from "../routeUtils/values.js";
 
 interface PersonalGrantRow {
   id: string;
@@ -220,7 +221,7 @@ export class PgRuntimeContextAcquisitionRepository {
   private async retrieveEligiblePersonalMemorySummary(
     grant: PersonalGrantRow,
   ): Promise<PersonalMemorySummaryRow[]> {
-    const filter = recordValue(grant.memory_filter_json);
+    const filter = objectValue(grant.memory_filter_json);
     const params: unknown[] = [
       grant.personal_space_id,
       grant.granting_user_id,
@@ -464,8 +465,4 @@ function isoTime(value: unknown): string | null {
   if (typeof value !== "string" || !value.trim()) return null;
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

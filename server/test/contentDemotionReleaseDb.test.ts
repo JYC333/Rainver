@@ -14,7 +14,7 @@ import {seedAgentWithVersion,seedRun,seedServerHost,seedSpaceMember,seedSpaceOwn
 import {PgRunRepository} from '../src/modules/runs/repository.js';
 import {PgRunSupervisor} from '../src/modules/runs/supervisor.js';
 import {SUBSCRIPTION_QUOTA_EXHAUSTED} from '../src/modules/runs/retryPolicy.js';
-import {roomsModule} from '../src/modules/rooms/index.js';
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import {RoomRosterService} from '../src/modules/rooms/rosterService.js';
 import {insertKnowledgeItem} from './support/knowledgeFixtures.js';
 import {seedSourceConnection} from './support/reviewPacketDatabase.js';

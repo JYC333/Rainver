@@ -23,11 +23,13 @@ import {
   resolveProjectResearchSynthesisPrompt,
 } from "../promptRegistry.js";
 import type { ResearchOperationState, ResearchStage, ResearchMutationResult } from "../operationProjection.js";
-import { researchStage, researchState, advanceOperation as advanceResearchOperation } from "../operationProjection.js";
+import { advanceOperation as advanceResearchOperation } from "../operationProjection.js";
+import { researchStage, researchState } from "../operationState.js";
 import { deriveStepStates } from "../operationProjection.js";
 import { setResearchOperationState } from "./operationProjectionWriter.js";
 import { resolveResearchStageProvider } from "../executionProfileService.js";
 import { queueResearchStageTask } from "../researchStageTasks.js";
+import { nonBlankStrings } from "../../routeUtils/values.js";
 
 const RUNNING_SYNTHESIS_MESSAGE = "The synthesis task is writing the structured research report from the approved corpus.";
 const QUEUED_SYNTHESIS_MESSAGE = "The synthesis run is queued and waiting for a worker to pick it up.";
@@ -906,7 +908,7 @@ function critiqueResult(value: unknown): CritiqueResult | null {
     if (!severity || !["critical", "major", "minor"].includes(severity)
       || !kind || !["cherry_picking", "missing_contradiction", "unsupported_claim", "alternative_explanation", "overreach"].includes(kind)
       || !detail || !Array.isArray(issue.affected_refs)) return null;
-    const affectedRefs = stringArray(issue.affected_refs);
+    const affectedRefs = nonBlankStrings(issue.affected_refs);
     if (affectedRefs.some((ref) => !/^ref-[0-9]+$/.test(ref))) return null;
     issues.push({
       severity: severity as CritiqueIssue["severity"],
@@ -919,7 +921,7 @@ function critiqueResult(value: unknown): CritiqueResult | null {
 }
 
 function appendCritiqueLimitations(value: unknown, issues: CritiqueIssue[], unresolvedCritical: boolean): string[] {
-  const limitations = stringArray(value);
+  const limitations = nonBlankStrings(value);
   for (const issue of issues) {
     const prefix = issue.severity === "critical" && unresolvedCritical ? "[unresolved critique] " : "[critique] ";
     // Square brackets, not parentheses: the reader's citation regex
@@ -974,12 +976,6 @@ async function ensureCritiqueArtifact(db: Queryable, input: {
     ],
   );
   return id;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
 }
 
 async function evidenceMatrixRowCount(

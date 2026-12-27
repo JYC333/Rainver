@@ -48,7 +48,7 @@ export async function startGuardedConnectProxy(guard: OutboundGuard): Promise<Gu
       if (end < 0) {
         if (head.length > MAX_HEADER_BYTES) {
           client.removeListener("data", onData);
-          refuse(client, 431, "Request header is too large.");
+          refuseConnect(client, 431, "Request header is too large.");
         }
         return;
       }
@@ -62,19 +62,19 @@ export async function startGuardedConnectProxy(guard: OutboundGuard): Promise<Gu
   async function handle(client: Socket, header: string, pipelined: Buffer): Promise<void> {
     const [requestLine, ...headerLines] = header.split("\r\n");
     const [method, target] = (requestLine ?? "").split(" ");
-    if (method !== "CONNECT" || !target) return refuse(client, 405, "This proxy accepts CONNECT only.");
+    if (method !== "CONNECT" || !target) return refuseConnect(client, 405, "This proxy accepts CONNECT only.");
     const authorization = headerLines
       .map((line) => /^proxy-authorization:\s*(.+?)\s*$/i.exec(line)?.[1])
       .find((value): value is string => typeof value === "string");
     if (!authorization || !constantTimeEquals(Buffer.from(authorization), expectedAuthorization)) {
-      return refuse(client, 407, "This client is not authorized to use the proxy.");
+      return refuseConnect(client, 407, "This client is not authorized to use the proxy.");
     }
     const separator = target.lastIndexOf(":");
     const rawHost = separator > 0 ? target.slice(0, separator) : target;
     const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
     const port = separator > 0 ? Number(target.slice(separator + 1)) : 443;
     if (!host || !Number.isInteger(port) || port <= 0 || port > 65_535) {
-      return refuse(client, 400, `${target} is not a host and port this proxy can dial.`);
+      return refuseConnect(client, 400, `${target} is not a host and port this proxy can dial.`);
     }
     let address: string;
     try {
@@ -83,7 +83,7 @@ export async function startGuardedConnectProxy(guard: OutboundGuard): Promise<Gu
     } catch (error) {
       const reason = error instanceof OutboundGuardError ? error.message : "The destination could not be resolved.";
       refusals.push({ host, port, reason });
-      return refuse(client, 403, reason);
+      return refuseConnect(client, 403, reason);
     }
     let established = false;
     const upstream = connect({ host: address, port }, () => {
@@ -101,23 +101,9 @@ export async function startGuardedConnectProxy(guard: OutboundGuard): Promise<Gu
     });
     upstream.on("error", (error) => {
       if (established) { client.destroy(); return; }
-      refuse(client, 502, `Could not reach ${host}: ${error.message}`);
+      refuseConnect(client, 502, `Could not reach ${host}: ${error.message}`);
     });
     client.once("close", () => upstream.destroy());
-  }
-
-  function refuse(client: Socket, status: number, reason: string): void {
-    if (client.destroyed) return;
-    const body = `${reason}\n`;
-    client.write(
-      `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Forbidden"}\r\n`
-      + "Content-Type: text/plain\r\n"
-      + `Content-Length: ${Buffer.byteLength(body)}\r\n`
-      + (status === 407 ? 'Proxy-Authenticate: Basic realm="rainver"\r\n' : "")
-      + "Connection: close\r\n\r\n"
-      + body,
-    );
-    client.end(() => client.destroy());
   }
 
   await new Promise<void>((resolve, reject) => {
@@ -150,4 +136,20 @@ const STATUS_TEXT: Record<number, string> = {
 
 function constantTimeEquals(a: Buffer, b: Buffer): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** Answers a proxy client that gets no tunnel, and closes: `end()` alone leaves the socket half-open until the client
+ * closes its own side, which a client waiting for a tunnel never does. */
+export function refuseConnect(client: Socket, status: number, reason: string): void {
+  if (client.destroyed) return;
+  const body = `${reason}\n`;
+  client.write(
+    `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Forbidden"}\r\n`
+    + "Content-Type: text/plain\r\n"
+    + `Content-Length: ${Buffer.byteLength(body)}\r\n`
+    + (status === 407 ? 'Proxy-Authenticate: Basic realm="rainver"\r\n' : "")
+    + "Connection: close\r\n\r\n"
+    + body,
+  );
+  client.end(() => client.destroy());
 }

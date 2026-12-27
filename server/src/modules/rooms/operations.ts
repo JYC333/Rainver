@@ -1,3 +1,4 @@
+import { readVisibleProposal } from "../proposals/repository.js";
 import {classifyRoomRefusal} from './classifyRefusal.js';
 import {assertDirectInstructionActor} from '../systemActions/operations/actor.js';
 import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
@@ -15,7 +16,7 @@ import {RoomRosterService,archiveManagedConversationWorkspaces,hasRoomCommandSta
 import {RoomDiscussionService,heldClosingRunRefs} from './discussionService.js';
 import {lockRoomConversationWriter} from './conversationWriter.js';
 import {continueHeldRuns} from './quotaGate.js';
-import {RoomMessageQueue} from './messageQueue.js';
+import {withdrawQueuedRoomMessage} from './messageQueueStore.js';
 import {deliverRunLiveInput} from '../runs/liveInputService.js';
 import {enqueueRoomAgentWorkspaceRestore} from './workspaceRestoreJob.js';
 
@@ -134,7 +135,7 @@ export function roomOperationRegistrations(definitions:ReadonlyMap<string,Regist
     case 'room.agent.add_preset':await service.addAgentPreset(p,i.room_id!,strip(raw,'room_id') as never);return {...base,id:i.room_id!};
     case 'room.agent.remove':{const out=await roster.removeAgent(p,i.room_id!,i.agent_id!);return {...base,id:i.room_id!,agent_id:i.agent_id!,revoked_grant_count:out.detail.revoked_grant_count};}
     case 'room.agent.reset_context':await service.resetAgentContext(p,i.room_id!,i.agent_id!,i.session_id);return {...base,id:i.room_id!,agent_id:i.agent_id!};
-    case 'room.agent.summarize_context':await service.summarizeAgentContext(p,i.room_id!,i.agent_id!);return {...base,id:i.room_id!,agent_id:i.agent_id!};
+    case 'room.agent.summarize_context':await service.summarizeAgentContext(p,i.room_id!,i.agent_id!,{sessionId:i.session_id,compact:(raw as {compact?:boolean}).compact});return {...base,id:i.room_id!,agent_id:i.agent_id!};
     case 'room.agent.restart_from_summary':await service.restartFromSummary(p,i.room_id!,i.agent_id!);return {...base,id:i.room_id!,agent_id:i.agent_id!};
     case 'room.invitation.create':{const out=await service.inviteUser(p,i.room_id!,strip(raw,'room_id') as never) as {id:string};return {...base,id:out.id,invitation_id:out.id};}
     case 'room.invitation.decide':{const out=await service.decideInvitation(p,i.room_id!,i.invitation_id!,strip(raw,'room_id','invitation_id') as never) as {id:string};return {...base,id:out.id,invitation_id:out.id};}
@@ -163,10 +164,10 @@ export function roomOperationRegistrations(definitions:ReadonlyMap<string,Regist
      if('queued' in out)return {...base,id:out.queued.id,session_id:i.session_id!,status:'queued' as const,queued_id:out.queued.id};
      return {...base,id:out.message.id,session_id:i.session_id!,status:'sent' as const,message_id:out.message.id,task_group_ids:out.task_group_ids,run_ids:out.run_ids};
     }
-    case 'room.message.withdraw_queued':{const out=await new RoomMessageQueue(config,db as never).withdraw(p,i.room_id!,i.session_id!,i.queued_id!);return {...base,id:out.id,session_id:i.session_id!,queued_id:out.id};}
+    case 'room.message.withdraw_queued':{const out=await withdrawQueuedRoomMessage(db,p,i.room_id!,i.session_id!,i.queued_id!);return {...base,id:out.id,session_id:i.session_id!,queued_id:out.id};}
     case 'room.message.retry':{const out=await service.retryMessage(p,i.room_id!,i.session_id!,{run_id:String(i.run_id)});return {...out,space_id:a.space_id,room_id:i.room_id!};}
     case 'room.message.continue_after_proposal':{
-     const out=await service.continueAfterProposal(p,i.room_id!,i.session_id!,strip(raw,'room_id','session_id') as never) as {message:{id:string};task_group_ids:string[];run_ids:string[]};
+     const out=await service.continueAfterProposal(p,i.room_id!,i.session_id!,strip(raw,'room_id','session_id') as never,readVisibleProposal) as {message:{id:string};task_group_ids:string[];run_ids:string[]};
      return {...base,id:out.message.id,session_id:i.session_id!,message_id:out.message.id,task_group_ids:out.task_group_ids,run_ids:out.run_ids};
     }
     case 'room.quota.continue':{

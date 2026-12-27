@@ -6,15 +6,15 @@ import {
 import { relationsReleased, spaceObjectsHeldInFull as heldInFull } from "../agents/relationRoots.js";
 import { RelationsRepository } from "./repository.js";
 import { affiliationOut, RelationsService } from "./service.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 const deps = (db: Queryable) => new RelationsService(db, new RelationsRepository(db));
 
 type Reader = { spaceId: string; userId: string };
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const items = (body: unknown): unknown[] => (Array.isArray(body) ? body : record(body)?.items as unknown[] | undefined) ?? [];
+const items = (body: unknown): unknown[] => (Array.isArray(body) ? body : optionalObject(body)?.items as unknown[] | undefined) ?? [];
 /** A list page's objects served in full: each recorded once per card (`recordsRowReads`). */
 const fullObjects = (body: unknown) => items(body)
-  .flatMap(row => record(row)?.effective_access_level === "full" && typeof record(row)?.object_id === "string" ? [record(row)!.object_id as string] : []);
+  .flatMap(row => optionalObject(row)?.effective_access_level === "full" && typeof optionalObject(row)?.object_id === "string" ? [optionalObject(row)!.object_id as string] : []);
 
 /**
  * Beside a row on the model path alone (`modelBody`): whether the model may be given what the row's owners wrote — the
@@ -24,22 +24,22 @@ const fullObjects = (body: unknown) => items(body)
  * read it and `modelRow` drops it; the browser never receives it. A row without it is not released.
  */
 const MODEL = "model_content_released";
-const released = (row: unknown) => record(row)?.[MODEL] === true;
+const released = (row: unknown) => optionalObject(row)?.[MODEL] === true;
 
 /** The model path's mark on person or organization rows: released when served in full and held so (`MODEL`). */
 async function objectModelBody(db: Queryable, reader: Reader, body: unknown) {
   // A list's rows, or the one object a detail read returns.
-  const rows = Array.isArray(body) || record(body)?.items ? items(body) : [body];
-  const full = await heldInFull(db, reader, rows.flatMap(row => typeof record(row)?.object_id === "string" ? [record(row)!.object_id as string] : []));
+  const rows = Array.isArray(body) || optionalObject(body)?.items ? items(body) : [body];
+  const full = await heldInFull(db, reader, rows.flatMap(row => typeof optionalObject(row)?.object_id === "string" ? [optionalObject(row)!.object_id as string] : []));
   const mark = (row: unknown) => ({
-    ...record(row), [MODEL]: record(row)?.effective_access_level === "full" && full.has(record(row)?.object_id as string),
+    ...optionalObject(row), [MODEL]: optionalObject(row)?.effective_access_level === "full" && full.has(optionalObject(row)?.object_id as string),
   });
-  return record(body)?.items ? { ...record(body), items: rows.map(mark) } : mark(body);
+  return optionalObject(body)?.items ? { ...optionalObject(body), items: rows.map(mark) } : mark(body);
 }
 
 /** A person or organization row as the model receives it: what its owner wrote only when released, else as a summary-level row. */
 const objectModelRow = (row: unknown) => {
-  const { [MODEL]: _released, ...rest } = record(row) ?? {};
+  const { [MODEL]: _released, ...rest } = optionalObject(row) ?? {};
   if (released(row)) return rest;
   // As the browser serves a summary-level row (`personOut`, `organizationOut`).
   const withheld = Object.fromEntries(["summary", "pronouns", "headline", "homepage_url"].filter(key => key in rest).map(key => [key, null]));
@@ -55,7 +55,7 @@ const objectModelRow = (row: unknown) => {
  */
 const objectRowPointers = (row: unknown): Array<ReadPointer | null> => [
   givenOrSummary(!released(row), pointerAt("space_object", row, "object_id")),
-  ...(typeof record(row)?.parent_organization_object_id === "string"
+  ...(typeof optionalObject(row)?.parent_organization_object_id === "string"
     ? [referenceOnly(pointerAt("space_object", row, "parent_organization_object_id"))] : []),
 ];
 
@@ -64,13 +64,13 @@ const objectRowPointers = (row: unknown): Array<ReadPointer | null> => [
  * (`effective_access_level`): a full read is recorded whether or not it has rows, a summary-level one records nothing
  * (`recordsReads`). The browser receives the rows alone.
  */
-const subResourceBody = (body: unknown) => record(body)?.items ?? body;
+const subResourceBody = (body: unknown) => optionalObject(body)?.items ?? body;
 
 /** The model path's mark on an identity or note list: its rows released only when the object is held in full. */
 async function subResourceModelBody(db: Queryable, reader: Reader, body: unknown, input?: PersonReadInput) {
   const objectId = input?.params.objectId;
-  const full = record(body)?.effective_access_level === "full" && !!objectId && (await heldInFull(db, reader, [objectId])).has(objectId);
-  return { ...record(body), effective_access_level: full ? "full" : "summary", items: items(body).map(row => ({ ...record(row), [MODEL]: full })) };
+  const full = optionalObject(body)?.effective_access_level === "full" && !!objectId && (await heldInFull(db, reader, [objectId])).has(objectId);
+  return { ...optionalObject(body), effective_access_level: full ? "full" : "summary", items: items(body).map(row => ({ ...optionalObject(row), [MODEL]: full })) };
 }
 
 /**
@@ -82,7 +82,7 @@ const subResourcePointers = (row: unknown, { params }: PersonReadInput) =>
   [givenOrSummary(!released(row), pointerAt("space_object", params, "objectId"))];
 
 const subResourceModelRow = (field: "id_value" | "body") => (row: unknown) => {
-  const { [MODEL]: _released, ...rest } = record(row) ?? {};
+  const { [MODEL]: _released, ...rest } = optionalObject(row) ?? {};
   return released(row) ? rest : { ...rest, [field]: null };
 };
 
@@ -113,18 +113,18 @@ const sourceLinkPointers = (row: unknown, { params }: PersonReadInput): Array<Re
  * oversight, which the listing's browser gate admits, and only while every internal origin its text was copied from is
  * read in full as the person alone, each pinned to its generation).
  */
-const sourceLinkGates = (row: unknown): DeliveredSourceGate[] => typeof record(row)?.source_item_id === "string"
-  ? [{ resource_type: "source_item", id: record(row)!.source_item_id as string, gate: "own", level: "summary" }] : [];
+const sourceLinkGates = (row: unknown): DeliveredSourceGate[] => typeof optionalObject(row)?.source_item_id === "string"
+  ? [{ resource_type: "source_item", id: optionalObject(row)!.source_item_id as string, gate: "own", level: "summary" }] : [];
 
 const sourceLinkModelRow = (row: unknown) => {
-  const { [MODEL]: _released, ...rest } = record(row) ?? {};
+  const { [MODEL]: _released, ...rest } = optionalObject(row) ?? {};
   return released(row) ? rest : { ...rest, external_ref: null, note: null };
 };
 
 /** Each object's level beside an affiliation row, for its pointers alone (`browserBody` and `modelRow` drop it). */
 const LEVELS = "endpoint_access_levels";
 const withoutLevels = (row: unknown) => {
-  const { [LEVELS]: _levels, [MODEL]: _released, ...rest } = record(row) ?? {};
+  const { [LEVELS]: _levels, [MODEL]: _released, ...rest } = optionalObject(row) ?? {};
   return rest;
 };
 
@@ -136,18 +136,18 @@ const withoutLevels = (row: unknown) => {
  */
 async function affiliationModelBody(db: Queryable, reader: Reader, body: unknown) {
   const rows = items(body);
-  const ids = rows.flatMap(row => typeof record(row)?.id === "string" ? [record(row)!.id as string] : []);
+  const ids = rows.flatMap(row => typeof optionalObject(row)?.id === "string" ? [optionalObject(row)!.id as string] : []);
   if (!ids.length) return body;
   const releasedIds = await relationsReleased(db, reader, ids);
   const marked = rows.map(row => {
-    const fields = record(row)!;
+    const fields = optionalObject(row)!;
     return { ...fields, [MODEL]: releasedIds.has(fields.id as string) };
   });
   // Preserve newest-first ordering for visible dates, and place redacted dates with the visible null dates.
-  const start = (row: unknown) => released(row) ? String(record(row)?.start_date ?? "") : "";
+  const start = (row: unknown) => released(row) ? String(optionalObject(row)?.start_date ?? "") : "";
   return marked.sort((a, b) => start(b).localeCompare(start(a))
-    || String(record(b)?.created_at).localeCompare(String(record(a)?.created_at))
-    || String(record(a)?.id).localeCompare(String(record(b)?.id)));
+    || String(optionalObject(b)?.created_at).localeCompare(String(optionalObject(a)?.created_at))
+    || String(optionalObject(a)?.id).localeCompare(String(optionalObject(b)?.id)));
 }
 
 /**
@@ -171,7 +171,7 @@ export const relationPersonReads = {
   person: personReadEntry({
     id: "relations.people.get", resource: "space_object", url: "/api/v1/relations/people/:objectId", deps,
     pointers: objectRowPointers, modelBody: objectModelBody, modelRow: objectModelRow,
-    recordsReads: body => record(body)?.effective_access_level === "full",
+    recordsReads: body => optionalObject(body)?.effective_access_level === "full",
     read: (service, identity, { params, redisplay }) => service.getPerson(identity, objectId(params), { record: !redisplay }),
   }),
   organizations: personReadEntry({
@@ -184,24 +184,24 @@ export const relationPersonReads = {
   organization: personReadEntry({
     id: "relations.organizations.get", resource: "space_object", url: "/api/v1/relations/organizations/:objectId", deps,
     pointers: objectRowPointers, modelBody: objectModelBody, modelRow: objectModelRow,
-    recordsReads: body => record(body)?.effective_access_level === "full",
+    recordsReads: body => optionalObject(body)?.effective_access_level === "full",
     read: (service, identity, { params, redisplay }) => service.getOrganization(identity, objectId(params), { record: !redisplay }),
   }),
   identities: personReadEntry({
     id: "relations.identities", resource: "space_object", url: "/api/v1/relations/:objectId/identities", deps,
-    pointers: subResourcePointers, recordsReads: body => record(body)?.effective_access_level === "full",
+    pointers: subResourcePointers, recordsReads: body => optionalObject(body)?.effective_access_level === "full",
     modelBody: subResourceModelBody, modelRow: subResourceModelRow("id_value"), browserBody: subResourceBody,
     read: (service, identity, { params, redisplay }) => service.readIdentities(identity, objectId(params), { record: !redisplay }),
   }),
   notes: personReadEntry({
     id: "relations.notes", resource: "space_object", url: "/api/v1/relations/:objectId/notes", deps,
-    pointers: subResourcePointers, recordsReads: body => record(body)?.effective_access_level === "full",
+    pointers: subResourcePointers, recordsReads: body => optionalObject(body)?.effective_access_level === "full",
     modelBody: subResourceModelBody, modelRow: subResourceModelRow("body"), browserBody: subResourceBody,
     read: (service, identity, { params, redisplay }) => service.readNotes(identity, objectId(params), { record: !redisplay }),
   }),
   sourceLinks: personReadEntry({
     id: "relations.source_links", resource: "space_object", url: "/api/v1/relations/:objectId/source-links", deps,
-    pointers: sourceLinkPointers, sourceGates: sourceLinkGates, recordsReads: body => record(body)?.effective_access_level === "full",
+    pointers: sourceLinkPointers, sourceGates: sourceLinkGates, recordsReads: body => optionalObject(body)?.effective_access_level === "full",
     modelBody: subResourceModelBody, modelRow: sourceLinkModelRow, browserBody: subResourceBody,
     read: (service, identity, { params, redisplay }) => service.readSourceLinks(identity, objectId(params), { record: !redisplay }),
   }),
@@ -216,7 +216,7 @@ export const relationPersonReads = {
   affiliations: personReadEntry({
     id: "relations.affiliations", resource: "object_relation", url: "/api/v1/relations/affiliations", deps,
     pointers: row => {
-      const levels = record(record(row)?.[LEVELS]);
+      const levels = optionalObject(optionalObject(row)?.[LEVELS]);
       if (!levels) return [null];
       const withheld = !released(row) || levels.person !== "full" || levels.organization !== "full";
       const relation = pointerAt("object_relation", row);
@@ -231,9 +231,9 @@ export const relationPersonReads = {
     },
     // Both ends of each row served in full are recorded once per card (`recordsRowReads`).
     recordsRowReads: body => (Array.isArray(body) ? body : []).flatMap(row => {
-      const levels = record(record(row)?.[LEVELS]);
+      const levels = optionalObject(optionalObject(row)?.[LEVELS]);
       return levels?.person === "full" && levels.organization === "full"
-        ? [record(row)!.person_object_id, record(row)!.organization_object_id].filter((id): id is string => typeof id === "string") : [];
+        ? [optionalObject(row)!.person_object_id, optionalObject(row)!.organization_object_id].filter((id): id is string => typeof id === "string") : [];
     }),
     modelBody: affiliationModelBody,
     modelRow: row => released(row) ? withoutLevels(row)

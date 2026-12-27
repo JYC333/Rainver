@@ -56,7 +56,7 @@ describe('Information Center details in place', () => {
   })
 
   it('reads its filters from the address and writes a changed filter back, so Back and links return to the same list', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderAt('/information?tab=all&space=team&project=p1')
     await waitFor(() => expect(informationCenterApi.items).toHaveBeenCalledWith(expect.objectContaining({ view: 'all', space_id: 'team', project_id: 'p1' }), undefined))
     await user.click(screen.getByRole('button', { name: 'Project' }))
@@ -66,7 +66,7 @@ describe('Information Center details in place', () => {
   })
 
   it('opens a result, then its follow, in a panel that says whose it is, what it affects and what the person may do; closing returns to the list', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderAt('/information?tab=all&space=team')
     await user.click(await screen.findByRole('button', { name: 'MemGPT' }))
     const panel = await screen.findByRole('dialog', { name: 'MemGPT' })
@@ -88,7 +88,7 @@ describe('Information Center details in place', () => {
   })
 
   it('opens a Source in one click from a result and refuses nothing silently: a lost read shows no stale Source', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const list: InformationSourceList = { sources: [source({})], counts: { total: 1, used: 1, unused: 0, paused: 0, attention: 0 }, unavailable_spaces: [], truncated: false, next_cursor: null }
     vi.mocked(informationCenterApi.sources).mockResolvedValueOnce(list)
     renderAt('/information?tab=all')
@@ -109,7 +109,7 @@ describe('Information Center details in place', () => {
   })
 
   it('shows a result a refresh no longer returned as unavailable, and narrows My follows by Project', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     renderAt('/information?tab=all&detail=item:url:gone')
     expect(await screen.findByText(/no longer in your list/)).toBeInTheDocument()
     await user.keyboard('{Escape}')
@@ -139,7 +139,7 @@ describe('Information Center details in place', () => {
   })
 
   it('tells a passing failure (offline, 503) that can be retried from a refusal that shows nothing', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     vi.mocked(informationCenterApi.items).mockReset().mockImplementation(query => query?.key
       ? Promise.reject(new ApiRequestError('down', 503))
       : Promise.resolve({ items: [], unavailable_spaces: [], truncated: false, next_cursor: null }))
@@ -172,7 +172,7 @@ describe('Information Center details in place', () => {
   })
 
   it('lets a refused result be tried again, and never shows a list read for another view as the detail', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     vi.mocked(informationCenterApi.items).mockReset().mockRejectedValue(new ApiRequestError('gone', 403))
     renderAt(`/information?tab=all&detail=item:${encodeURIComponent(item.key)}`)
     const dialog = await screen.findByRole('dialog')
@@ -186,7 +186,7 @@ describe('Information Center details in place', () => {
   })
 
   it('reads a detail opened on My follows by its own key, never from the list another view showed', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     let go: (to: string) => void = () => undefined
     function Nav() { const navigate = useNavigate(); go = navigate; return null }
     render(<MemoryRouter initialEntries={['/information?tab=all']}><InformationCenterPage /><Nav /></MemoryRouter>)

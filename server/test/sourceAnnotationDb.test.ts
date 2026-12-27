@@ -10,7 +10,7 @@ import { ensureSourceAnnotatorAgent } from "../src/modules/sourceAnnotation/agen
 import { SOURCE_ANNOTATION_SCHEMA_ID } from "../src/modules/sourceAnnotation/resultParser.js";
 import { SourceAnnotationService } from "../src/modules/sourceAnnotation/service.js";
 import { SourceAnnotationRecoveryNotifier } from "../src/modules/sourceAnnotation/notifier.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { registerSourceAnnotationHandler } from "../src/modules/sourceAnnotation/job.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { SOURCE_ANNOTATION_JOB_TYPE } from "../src/modules/sourceAnnotation/repository.js";
@@ -446,7 +446,7 @@ describe("annotation outcomes", () => {
 
 describe("annotation service", () => {
   function service(): SourceAnnotationService {
-    return new SourceAnnotationService(db.pool, { ...loadConfig({}), databaseUrl: db.connectionUri });
+    return new SourceAnnotationService(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
   }
 
   it("tells the annotator the schema version its output is parsed against", async () => {
@@ -623,7 +623,7 @@ describe("annotation service", () => {
   it("runs one annotation pass per space at a time, whoever queued the job", async () => {
     if (!db.available) return;
     const handlers = new JobHandlerRegistry();
-    registerSourceAnnotationHandler(handlers, { ...loadConfig({}), databaseUrl: db.connectionUri });
+    registerSourceAnnotationHandler(handlers, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
     const holder = await db.pool.connect();
     try {
       await holder.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [`source_annotation:${SPACE}`]);

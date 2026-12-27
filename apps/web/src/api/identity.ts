@@ -168,7 +168,7 @@ export const spacesApi = {
     return spacesApi.getSnapshotDefaults(spaceId)
   },
   getRetrievalSettings: (spaceId: string) =>
-    get<SpaceRetrievalSettings>(`/spaces/${spaceId}/retrieval-settings`),
+    get<SpaceRetrievalSettings>(`/spaces/${spaceId}/retrieval-settings`, { spaceId }),
   updateRetrievalSettings: async (spaceId: string, data: SpaceRetrievalSettingsUpdate, idempotencyKey: string = crypto.randomUUID()): Promise<SpaceRetrievalSettings> => {
     await commandReceipt('space.retrieval_settings.update', { ...data, space_id: spaceId }, idempotencyKey, { spaceId })
     return spacesApi.getRetrievalSettings(spaceId)

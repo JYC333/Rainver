@@ -6,6 +6,7 @@ import type {
   SourceConnectorHandler,
 } from "../catalog/sourceConnectorRegistry.js";
 import { scanPublicationWindowStart } from "./monitoringWindow.js";
+import { optionalString } from "../../routeUtils/values.js";
 
 const OPENALEX_FIELDS = "id,doi,title,display_name,publication_date,authorships,primary_location,type,cited_by_count,referenced_works_count,ids,abstract_inverted_index";
 const S2_FIELDS = "paperId,externalIds,url,title,abstract,authors,publicationDate,year,venue,publicationTypes,citationCount,referenceCount,openAccessPdf";
@@ -21,7 +22,7 @@ export class OpenAlexConnectorHandler implements SourceConnectorHandler {
       const cutoff = isoDate(windowStart);
       query.from_publication_date = laterDate(existing, cutoff);
     }
-    return { url: openAlexUrl(query, stringValue(cursor.cursor) ?? "*") };
+    return { url: openAlexUrl(query, optionalString(cursor.cursor) ?? "*") };
   }
 
   buildBackfillRequest(channel: { endpoint_url: string | null; compiled_query: unknown }, window: Record<string, unknown>, cursor: Record<string, unknown>): RequestSpec {
@@ -30,7 +31,7 @@ export class OpenAlexConnectorHandler implements SourceConnectorHandler {
     query.to_publication_date = isoDate(window.to) ?? query.to_publication_date;
     query.per_page = boundedInt(window.page_size ?? window.max_items ?? query.per_page, 100, 1, 100);
     const page = boundedInt(window.cursor, 0, 0, 9999) + 1;
-    return { url: openAlexUrl(query, stringValue(cursor.cursor) ?? "*", page) };
+    return { url: openAlexUrl(query, optionalString(cursor.cursor) ?? "*", page) };
   }
 
   parseResponse(response: string): NormalizedSourceItem[] {
@@ -40,7 +41,7 @@ export class OpenAlexConnectorHandler implements SourceConnectorHandler {
   }
 
   parseCursor(response: string): Record<string, unknown> {
-    return { cursor: stringValue(objectValue(parseJson(response, "OpenAlex").meta).next_cursor) };
+    return { cursor: optionalString(objectValue(parseJson(response, "OpenAlex").meta).next_cursor) };
   }
 
   getCapabilities(): SourceConnectorCapabilities {
@@ -96,11 +97,11 @@ export class BraveWebSearchConnectorHandler implements SourceConnectorHandler {
     const payload = parseJson(response, "Brave Search");
     const rows = Array.isArray(objectValue(payload.web).results) ? objectValue(payload.web).results as unknown[] : [];
     return rows.flatMap((value): NormalizedSourceItem[] => {
-      const row = objectValue(value); const url = stringValue(row.url); const title = stringValue(row.title);
+      const row = objectValue(value); const url = optionalString(row.url); const title = optionalString(row.title);
       if (!url || !title) return [];
       return [{ itemType: "external_url", externalId: url, title, sourceUri: url, canonicalUri: url, sourceExternalId: url,
-        author: null, occurredAt: null, excerpt: stringValue(row.description),
-        metadata: { web_provider: "brave", trust_tier: "web_untrusted", source_url: url, language: stringValue(row.language) } }];
+        author: null, occurredAt: null, excerpt: optionalString(row.description),
+        metadata: { web_provider: "brave", trust_tier: "web_untrusted", source_url: url, language: optionalString(row.language) } }];
     });
   }
   parseCursor(response: string): Record<string, unknown> {
@@ -134,7 +135,7 @@ function semanticScholarUrl(query: Record<string, unknown>, offset: number): str
   url.searchParams.set("limit", String(boundedInt(query.limit, 100, 1, 100)));
   url.searchParams.set("offset", String(offset));
   url.searchParams.set("fields", S2_FIELDS);
-  if (stringValue(query.publication_date_or_year)) url.searchParams.set("publicationDateOrYear", String(query.publication_date_or_year));
+  if (optionalString(query.publication_date_or_year)) url.searchParams.set("publicationDateOrYear", String(query.publication_date_or_year));
   return url.toString();
 }
 
@@ -142,31 +143,31 @@ function braveUrl(query: Record<string, unknown>, offset: number): string {
   const url = new URL("https://api.search.brave.com/res/v1/web/search");
   url.searchParams.set("q", String(query.q)); url.searchParams.set("count", String(boundedInt(query.count, 20, 1, 20)));
   url.searchParams.set("offset", String(offset)); url.searchParams.set("safesearch", "strict");
-  if (stringValue(query.freshness)) url.searchParams.set("freshness", String(query.freshness));
+  if (optionalString(query.freshness)) url.searchParams.set("freshness", String(query.freshness));
   return url.toString();
 }
 
 function openAlexItem(value: unknown): NormalizedSourceItem | null {
   const row = objectValue(value);
-  const openalexId = tailId(stringValue(row.id));
-  const title = stringValue(row.title) ?? stringValue(row.display_name);
+  const openalexId = tailId(optionalString(row.id));
+  const title = optionalString(row.title) ?? optionalString(row.display_name);
   if (!openalexId || !title) return null;
   const ids = objectValue(row.ids);
-  const doi = normalizeDoi(stringValue(row.doi) ?? stringValue(ids.doi));
-  const arxivId = arxivIdFrom(stringValue(ids.arxiv));
+  const doi = normalizeDoi(optionalString(row.doi) ?? optionalString(ids.doi));
+  const arxivId = arxivIdFrom(optionalString(ids.arxiv));
   const authors = (Array.isArray(row.authorships) ? row.authorships : [])
-    .map((entry) => stringValue(objectValue(objectValue(entry).author).display_name)).filter((name): name is string => Boolean(name));
+    .map((entry) => optionalString(objectValue(objectValue(entry).author).display_name)).filter((name): name is string => Boolean(name));
   const primaryLocation = objectValue(row.primary_location);
   const source = objectValue(primaryLocation.source);
-  const sourceUri = stringValue(primaryLocation.landing_page_url) ?? stringValue(row.id);
+  const sourceUri = optionalString(primaryLocation.landing_page_url) ?? optionalString(row.id);
   return {
     externalId: openalexId, title, sourceUri, canonicalUri: sourceUri, sourceExternalId: openalexId,
-    author: authors.join(", ") || null, occurredAt: stringValue(row.publication_date),
+    author: authors.join(", ") || null, occurredAt: optionalString(row.publication_date),
     excerpt: reconstructAbstract(row.abstract_inverted_index),
     metadata: {
       academic_provider: "openalex", openalex_id: openalexId, doi, arxiv_id: arxivId, authors,
-      published_at: stringValue(row.publication_date), venue: stringValue(source.display_name),
-      paper_type: paperType(stringValue(row.type)), cited_by_count: integerOrNull(row.cited_by_count),
+      published_at: optionalString(row.publication_date), venue: optionalString(source.display_name),
+      paper_type: paperType(optionalString(row.type)), cited_by_count: integerOrNull(row.cited_by_count),
       reference_count: integerOrNull(row.referenced_works_count), source_url: sourceUri,
     },
   };
@@ -174,26 +175,26 @@ function openAlexItem(value: unknown): NormalizedSourceItem | null {
 
 function semanticScholarItem(value: unknown): NormalizedSourceItem | null {
   const row = objectValue(value);
-  const paperId = stringValue(row.paperId);
-  const title = stringValue(row.title);
+  const paperId = optionalString(row.paperId);
+  const title = optionalString(row.title);
   if (!paperId || !title) return null;
   const externalIds = objectValue(row.externalIds);
-  const doi = normalizeDoi(stringValue(externalIds.DOI));
-  const arxivId = stringValue(externalIds.ArXiv);
+  const doi = normalizeDoi(optionalString(externalIds.DOI));
+  const arxivId = optionalString(externalIds.ArXiv);
   const authors = (Array.isArray(row.authors) ? row.authors : [])
-    .map((entry) => stringValue(objectValue(entry).name)).filter((name): name is string => Boolean(name));
-  const sourceUri = stringValue(row.url) ?? `https://www.semanticscholar.org/paper/${paperId}`;
+    .map((entry) => optionalString(objectValue(entry).name)).filter((name): name is string => Boolean(name));
+  const sourceUri = optionalString(row.url) ?? `https://www.semanticscholar.org/paper/${paperId}`;
   return {
     externalId: paperId, title, sourceUri, canonicalUri: sourceUri, sourceExternalId: paperId,
     author: authors.join(", ") || null,
-    occurredAt: stringValue(row.publicationDate) ?? (Number.isInteger(row.year) ? `${row.year}-01-01` : null),
-    excerpt: stringValue(row.abstract),
+    occurredAt: optionalString(row.publicationDate) ?? (Number.isInteger(row.year) ? `${row.year}-01-01` : null),
+    excerpt: optionalString(row.abstract),
     metadata: {
       academic_provider: "semantic_scholar", semantic_scholar_id: paperId, doi, arxiv_id: arxivId, authors,
-      published_at: stringValue(row.publicationDate), venue: stringValue(row.venue),
-      paper_type: paperType(Array.isArray(row.publicationTypes) ? stringValue(row.publicationTypes[0]) : null),
+      published_at: optionalString(row.publicationDate), venue: optionalString(row.venue),
+      paper_type: paperType(Array.isArray(row.publicationTypes) ? optionalString(row.publicationTypes[0]) : null),
       cited_by_count: integerOrNull(row.citationCount), reference_count: integerOrNull(row.referenceCount),
-      pdf_url: stringValue(objectValue(row.openAccessPdf).url), source_url: sourceUri,
+      pdf_url: optionalString(objectValue(row.openAccessPdf).url), source_url: sourceUri,
     },
   };
 }
@@ -201,13 +202,12 @@ function semanticScholarItem(value: unknown): NormalizedSourceItem | null {
 function parseJson(raw: string, provider: string): Record<string, unknown> {
   try { return objectValue(JSON.parse(raw)); } catch { throw new HttpError(502, `${provider} returned invalid JSON`); }
 }
-function stringValue(value: unknown): string | null { return typeof value === "string" && value.trim() ? value.trim() : null; }
 function integerOrNull(value: unknown): number | null { return Number.isInteger(value) ? Number(value) : null; }
 function boundedInt(value: unknown, fallback: number, min: number, max: number): number {
   return Number.isInteger(value) ? Math.min(max, Math.max(min, Number(value))) : fallback;
 }
 function isoDate(value: unknown): string | null {
-  const raw = stringValue(value); if (!raw) return null;
+  const raw = optionalString(value); if (!raw) return null;
   const time = Date.parse(raw); return Number.isNaN(time) ? null : new Date(time).toISOString().slice(0, 10);
 }
 function dateRange(from: unknown, to: unknown): string | null {

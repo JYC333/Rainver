@@ -1,3 +1,4 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
@@ -5,7 +6,7 @@ import {resetTables} from './support/resetTables.js';
 import {seedRun,seedSpaceMember,seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {waitForLockWaiter} from './support/lockWait.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {tasksModule} from '../src/modules/tasks/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
@@ -215,7 +216,7 @@ describe('one Task write closure for every entry',()=>{
  /** The real project.member.remove repository writer, held uncommitted. */
  async function removing(p:string,user:string){
   const client=await db.pool.connect();await client.query('BEGIN');
-  await new PgProjectRepository(client).removeMember({spaceId:space,userId:owner},p,user);
+  await new PgProjectRepository(client).removeMember({spaceId:space,userId:owner},p,user, endProjectDataConsents);
   return {release:async()=>{try{await client.query('COMMIT');}finally{client.release();}}};
  }
  beforeEach(async()=>{

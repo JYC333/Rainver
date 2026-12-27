@@ -50,13 +50,3 @@ export function agentOut(row: WithAccessLevel<AgentRecord>): AgentOut {
     updated_at: row.updated_at,
   };
 }
-
-export function recordValue(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-export function stringOrNull(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
-}

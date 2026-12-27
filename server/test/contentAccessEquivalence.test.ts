@@ -5,7 +5,7 @@ import { resetTables } from "./support/resetTables.js";
 import { contentDecisionFromDb } from "../src/modules/access/contentAccessQuery.js";
 import { decideContentAccess } from "../src/modules/access/contentAccessPolicy.js";
 import { contentResourceDefinition } from "../src/modules/access/contentAccessRegistry.js";
-import { contentAccessLevelSql, contentReadSql } from "../src/modules/access/contentAccessSql.js";
+import { contentAccessLevelSql, contentFullReadSql, contentReadSql } from "../src/modules/access/contentAccessSql.js";
 import type { ContentAccessGrant, OversightMode } from "../src/modules/access/contentAccessTypes.js";
 import { memoryAccessDecision } from "../src/modules/memory/memoryReadAuth.js";
 import { memoryAgentScopeReadSql, memorySensitivityReadSql } from "../src/modules/memory/memorySensitivitySql.js";
@@ -217,6 +217,16 @@ describe("content access SQL/in-memory equivalence", () => {
             sqlDecision,
             `oversight_mode=${oversightMode} visibility=${fixture.visibility} access_level=${fixture.accessLevel} viewer=${viewer}`,
           ).toBe(memoryDecision);
+          // The full read is one predicate of its own: it must stay the read and the level `full` together.
+          for (const includeOversight of [true, false]) {
+            const level = contentAccessLevelSql({ definition: contentResourceDefinition("artifact")!, alias: "a", userExpr: "$2", includeOversight });
+            const { rows } = await db.pool.query(
+              `SELECT (${contentReadSql("artifact", "a", "$2", { includeOversight, researchOrigin: false })} AND ${level} = 'full') IS TRUE AS both,
+                      ${contentFullReadSql("artifact", "a", "$2", { includeOversight, researchOrigin: false })} IS TRUE AS one
+                 FROM artifacts a WHERE a.id = $1`, [id, viewer]);
+            expect(rows[0].one, `includeOversight=${includeOversight} viewer=${viewer} ${fixture.visibility} ${fixture.accessLevel}`).toBe(rows[0].both);
+            if (includeOversight) expect(rows[0].one).toBe(memoryDecision === "full");
+          }
         }
       }
     },

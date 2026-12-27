@@ -1,4 +1,5 @@
 import { useSpace } from '../../contexts/SpaceContext'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { Button } from '../../components/ui/button'
 import { EmptyState } from '../../components/ui/empty-state'
 import { useAppTranslation } from '../../i18n'
@@ -11,6 +12,7 @@ const projectRow = (project: Project) => project
 export function AllSpaceProjects({ archived }: { archived: boolean }) {
   const { spaces } = useSpace()
   const { t } = useAppTranslation()
+  const label = useSpaceLabel()
   const { bySpace, retry } = useSpaceProjectLists(spaces.map(space => space.id), true, projectRow)
   const groups = spaces.map(space => {
     const entry = bySpace[space.id]
@@ -32,8 +34,8 @@ export function AllSpaceProjects({ archived }: { archived: boolean }) {
       {groups.map(({ space, status, projects }) => {
         if (status === 'denied' || (status === 'ready' && !projects.length)) return null
         return (
-          <section key={space.id} className="space-y-2" aria-label={space.name}>
-            <h2 className="break-words text-sm font-semibold">{space.name}</h2>
+          <section key={space.id} className="space-y-2" aria-label={label(space.id) ?? space.name}>
+            <h2 className="break-words text-sm font-semibold">{label(space.id)}</h2>
             {status === 'loading' ? (
               <p role="status" className="text-sm text-muted-foreground">{t('project_list.all_loading')}</p>
             ) : status !== 'ready' ? (

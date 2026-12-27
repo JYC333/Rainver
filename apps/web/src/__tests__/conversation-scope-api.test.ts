@@ -225,7 +225,7 @@ it('restores/trashes a Note once through core then reloads its current authorize
   const reply=(data:unknown)=>new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
   vi.mocked(fetch).mockImplementationOnce(async()=>reply({status:'succeeded',data:{id:'note',space_id:'source-space',version:3}})).mockImplementationOnce(async()=>reply({id:'note',version:3})).mockImplementationOnce(async()=>reply({status:'succeeded',data:{id:'note',space_id:'source-space',version:3}})).mockImplementationOnce(async()=>reply({id:'note',version:3,status:'deleted'}));
   expect(await notesApi.rollback('note',1,2,'restore-key')).toEqual({id:'note',version:3});expect(await notesApi.delete('note','trash-key')).toEqual({id:'note',version:3,status:'deleted'});
-  const calls=vi.mocked(fetch).mock.calls;expect(calls.map(c=>c[0])).toEqual(['/api/v1/actions/knowledge.note.rollback','/api/v1/knowledge/notes/note?editor=true','/api/v1/actions/knowledge.note.delete','/api/v1/knowledge/notes/note']);
+  const calls=vi.mocked(fetch).mock.calls;expect(calls.map(c=>c[0])).toEqual(['/api/v1/actions/knowledge.note.rollback','/api/v1/knowledge/notes/note?editor=true&plain_text=fallback','/api/v1/actions/knowledge.note.delete','/api/v1/knowledge/notes/note']);
   expect(JSON.parse(calls[0]![1]?.body as string)).toEqual({note_id:'note',to_version:1,expect_version:2});expect(JSON.parse(calls[2]![1]?.body as string)).toEqual({note_id:'note'});expect(new Headers(calls[0]![1]?.headers).get('Idempotency-Key')).toBe('restore-key');expect(new Headers(calls[2]![1]?.headers).get('Idempotency-Key')).toBe('trash-key');
   for(const i of [1,3])expect(new Headers(calls[i]![1]?.headers).get('X-Rainver-Space-Id')).toBe('source-space');expect(fetch).toHaveBeenCalledTimes(4);
 });
@@ -311,7 +311,7 @@ it('saves URLs and acts on Source items through keyed core commands, rereading o
   const receipt=reply.bind(null,{status:'succeeded',data:{id:'item',space_id:'personal'}}),item=()=>reply({id:'item',space_id:'personal',title:'Current'});
   vi.mocked(fetch).mockImplementationOnce(async()=>receipt()).mockImplementationOnce(async()=>item()).mockImplementationOnce(async()=>receipt()).mockImplementationOnce(async()=>item()).mockImplementationOnce(async()=>receipt()).mockImplementationOnce(async()=>item()).mockImplementationOnce(async()=>receipt()).mockImplementationOnce(async()=>item());
   expect(await sourcesApi.createManualUrl({url:'https://example.test',queue_content:false},{spaceId:'active-space'},'save-key')).toEqual({id:'item',space_id:'personal',title:'Current'});
-  await sourcesApi.itemAction('item','queue_content',{},'queue-key');await sourcesApi.itemAction('item','mark_selected',{},'triage-key');await sourcesApi.updateItem('item',{connection_id:null},'move-key');
+  await sourcesApi.itemAction('item','queue_content',{},'queue-key');await sourcesApi.itemAction('item','mark_discussed',{},'triage-key');await sourcesApi.updateItem('item',{connection_id:null},'move-key');
   const calls=vi.mocked(fetch).mock.calls;
   expect(calls.map(c=>c[0])).toEqual(['/api/v1/actions/source.item.save_url','/api/v1/sources/items/item','/api/v1/actions/source.item.queue','/api/v1/sources/items/item','/api/v1/actions/source.item.triage','/api/v1/sources/items/item','/api/v1/actions/source.item.update','/api/v1/sources/items/item']);
   expect(calls.filter((_,i)=>i%2===0).map(c=>new Headers(c[1]?.headers).get('Idempotency-Key'))).toEqual(['save-key','queue-key','triage-key','move-key']);
@@ -524,4 +524,12 @@ it('distinguishes a committed settings write from failed readback without replay
     .rejects.toMatchObject({ settingsSaved: true, status: 503 })
   expect(vi.mocked(fetch).mock.calls).toHaveLength(2)
   expect(vi.mocked(fetch).mock.calls.map(([,init]) => init?.method ?? 'GET')).toEqual(['POST','GET'])
+})
+
+it('asks for an editor read without the text its document already holds, and for the whole note otherwise', async () => {
+  vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ id: 'note' }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+  await notesApi.get('note', { editor: true }); await notesApi.get('note', { editor: 'project' }); await notesApi.get('note')
+  expect(vi.mocked(fetch).mock.calls.map(call => call[0])).toEqual([
+    '/api/v1/knowledge/notes/note?editor=true&plain_text=fallback', '/api/v1/knowledge/notes/note?editor=project&plain_text=fallback',
+    '/api/v1/knowledge/notes/note'])
 })

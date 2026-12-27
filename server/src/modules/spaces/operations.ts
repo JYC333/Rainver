@@ -5,7 +5,8 @@ import {OperationRefusal,hidden} from '../systemActions/operations/errors.js';
 import {keyedSecretFingerprint} from '../systemCommands/operationSupport.js';
 import {isSpaceOwnerOrAdmin} from '../access/roles.js';
 import type {Queryable} from '../routeUtils/common.js';
-import {SpaceCommandError,acceptInvitation,createInvitation,createSpace,lockSpaceRole,updateContentEgress,updateRetrievalSettings,updateSnapshotDefaults} from './writers.js';
+import { lockSpaceRole, SpaceCommandError } from './roleLock.js';
+import {acceptInvitation,createInvitation,createSpace,updateContentEgress,updateRetrievalSettings,updateSnapshotDefaults} from './writers.js';
 
 type Input=Record<string,any>;
 const SPACE_IDS=Object.keys(SPACE_OPERATION_SCHEMAS).filter(id=>id.startsWith('space.')) as SpaceOperationId[];

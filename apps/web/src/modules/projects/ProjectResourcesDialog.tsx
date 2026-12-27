@@ -30,20 +30,26 @@ interface Draft {
   outputs: string[]
   /** What it is offered for: a new offer starts with the kind's default; a change keeps exactly what was offered. */
   purposes: ProjectResourcePurpose[]
+  /** Gmail: the one Agent allowed to process the original mail ('' on a change: keep the one it has; on a new offer: the first). */
+  agentId: string
+  /** On a change: the Agent the offer has now. Only a different choice is sent, so an unchanged edit rebinds nothing. */
+  savedAgentId?: string
 }
 const STATUS_VARIANT = { active: 'success', revoked: 'muted', expired: 'warning', ended: 'muted' } as const
 const REQUEST_VARIANT = { pending: 'warning', approved: 'success', declined: 'muted', expired: 'muted' } as const
 
 function draftFor(option: ProjectResourceOption): Draft {
   return { kind: option.resource_kind, resourceId: option.resource_id, scope: 'current', people: [], mail: 'inbox_and_sent', channels: [],
-    maxTasks: '', maxRuns: '', expires: '', taskIds: [], hiddenTasks: 0, outputs: [], purposes: [...PROJECT_RESOURCE_DEFAULT_PURPOSES[option.resource_kind]] }
+    maxTasks: '', maxRuns: '', expires: '', taskIds: [], hiddenTasks: 0, outputs: [], purposes: [...PROJECT_RESOURCE_DEFAULT_PURPOSES[option.resource_kind]],
+    agentId: option.execution_choices?.[0]?.agent_id ?? '' }
 }
 function draftFromGrant(grant: ProjectResourceGrant): Draft {
   return { grantId: grant.grant_id, revision: grant.revision, kind: grant.resource_kind, resourceId: grant.resource_id,
     scope: grant.member_scope, people: grant.member_scope === 'selected' ? grant.member_user_ids ?? [] : [],
     mail: grant.read_scope.mail === 'inbox' ? 'inbox' : 'inbox_and_sent', channels: grant.read_scope.source_channel_ids ?? [],
     maxTasks: grant.max_tasks ? String(grant.max_tasks) : '', maxRuns: grant.max_runs_per_day ? String(grant.max_runs_per_day) : '',
-    expires: grant.expires_at ? grant.expires_at.slice(0, 10) : '', taskIds: grant.task_ids ?? [], hiddenTasks: grant.hidden_task_count, outputs: grant.outputs ?? [], purposes: [...grant.purposes] }
+    expires: grant.expires_at ? grant.expires_at.slice(0, 10) : '', taskIds: grant.task_ids ?? [], hiddenTasks: grant.hidden_task_count, outputs: grant.outputs ?? [], purposes: [...grant.purposes],
+    agentId: grant.execution_agent_id ?? '', savedAgentId: grant.execution_agent_id ?? '' }
 }
 type SourcePurpose = keyof typeof PROJECT_SOURCE_PURPOSE_OUTPUTS
 const RULE_OUTPUTS: readonly string[] = PROCESSING_RULE_OUTPUTS
@@ -120,6 +126,9 @@ export function ProjectResourcesDialog({ project, canEdit, onClose }: { project:
       max_tasks: limit(draft.maxTasks), max_runs_per_day: limit(draft.maxRuns),
       expires_at: draft.expires ? new Date(`${draft.expires}T23:59:59`).toISOString() : null,
       ...(draft.grantId ? { grant_id: draft.grantId, expected_revision: draft.revision } : {}),
+      // A change names an Agent only when the owner picked another one: naming the same one would make the server take
+      // its current model again and stop every rule on the offer that runs on the earlier one.
+      ...(draft.kind === 'gmail_mailbox' && draft.agentId && (!draft.grantId || draft.agentId !== draft.savedAgentId) ? { execution_agent_id: draft.agentId } : {}),
     }
     // One key per exact draft: a retry of the same draft replays, a changed one is a new command.
     const fingerprint = JSON.stringify(input)
@@ -300,6 +309,14 @@ function OfferForm({ draft, setDraft, data, busy, onSave, onCancel }: {
           <span className="font-medium">{t('project_resources.form.mail')}</span>
           <Select overlay ariaLabel={t('project_resources.form.mail')} disabled={busy} value={draft.mail} onChange={value => set({ mail: value as Draft['mail'] })}
             options={[{ value: 'inbox_and_sent', label: t('project_resources.form.mail_all') }, { value: 'inbox', label: t('project_resources.form.mail_inbox') }]} />
+          {/* ADR 0040: the owner names the one Agent (and the model it runs now) that may process the original mail. */}
+          {!!option?.execution_choices?.length && <span className="block space-y-1 pt-3">
+            <span className="block font-medium">{t('project_resources.form.agent')}</span>
+            <Select overlay ariaLabel={t('project_resources.form.agent')} disabled={busy} value={draft.agentId} onChange={value => set({ agentId: value })}
+              options={[...(draft.agentId ? [] : [{ value: '', label: t('project_resources.form.agent_keep') }]),
+                ...option.execution_choices.map(choice => ({ value: choice.agent_id, label: choice.label }))]} />
+            <span className="block text-xs text-muted-foreground">{t('project_resources.form.agent_hint')}</span>
+          </span>}
         </label>
         : <fieldset className="space-y-1 text-sm">
           <legend className="font-medium">{t('project_resources.form.channels')}</legend>

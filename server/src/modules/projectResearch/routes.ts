@@ -2,7 +2,7 @@ import {registerProblemResearchRoutes} from "./problemWorkspaceRoutes.js";
 import { ResearchProblemResultService } from "./researchProblemResults.js";
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import { HttpError, dbPool, jsonBody, optionalString, params, query, resolveIdentity, sendRouteError } from "../routeUtils/common.js";
+import { HttpError, dbPool, jsonBody, optionalString, query, resolveIdentity, sendRouteError, requireParam  } from "../routeUtils/common.js";
 import { ProjectResearchRepository } from "./repository.js";
 import { ProjectResearchPipelineService } from "./pipeline/researchPipelineService.js";
 import { ProjectResearchReportRepository } from "./reportRepository.js";
@@ -40,12 +40,6 @@ function repository(context: ModuleContext): ProjectResearchRepository {
 function orchestrator(context: ModuleContext): ProjectResearchPipelineService {
   if (orchestratorFactoryOverride) return orchestratorFactoryOverride(context);
   return new ProjectResearchPipelineService(dbPool(context.config), context.config);
-}
-
-function requireParam(request: Parameters<typeof params>[0], name: string): string {
-  const value = params(request)[name];
-  if (!value) throw new HttpError(422, `${name} is required`);
-  return value;
 }
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
@@ -152,7 +146,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 
 
 
-  app.post(`${base}/operations/:operationId/cancel`, async (request, reply) => {
+  app.post(`${base}/operations/:operationId/cancel`, { config: { work: "critical" } }, async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {

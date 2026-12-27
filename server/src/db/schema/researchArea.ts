@@ -1,8 +1,6 @@
 import { boolean, check, foreignKey, index, integer, jsonb, pgTable, text, timestamp, unique, varchar, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { projects } from "./projects.js";
-import { runs } from "./runs.js";
-import { sourceItems } from "./sources.js";
+import { projects, runs, sourceItems } from "./coreSchemaTables.js";
 import { spaceObjects } from "./knowledge.js";
 
 export const researchIntegrityAlerts = pgTable("research_integrity_alerts", {

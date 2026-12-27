@@ -1,4 +1,5 @@
 import { readServerSentEvents } from '../../api/streams'
+import { TabFeed } from '../../lib/tabFeed'
 import { fetchLatestBuild, type ServedAppBuild } from './appVersion'
 
 const HANDSHAKE_MS = 3000
@@ -6,12 +7,28 @@ const HANDSHAKE_MS = 3000
 // establish a stable connection or earn another fast retry.
 const STABLE_STREAM_MS = 25_000
 
+/**
+ * Learns of another frontend being served while this tab is in the foreground.
+ * One visible tab holds the release stream for all of them, whoever is signed
+ * in; each tab reads the manifest itself.
+ */
 export function watchAppBuild(onBuild: (build: ServedAppBuild) => void) {
   let foreground: AbortController | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   let manifest: AbortController | undefined
   let failures = 0
   let pageHidden = false
+  const feed = new TabFeed<'accepted'>('release', {
+    hold: () => {
+      const session = new AbortController()
+      void connect(session.signal, true)
+      return () => { session.abort(); clearTimeout(retry); retry = undefined }
+    },
+    // The frontend that accepted the shared stream is the one a read sees from now on.
+    follow: checkHere,
+    heard: checkHere,
+  })
+  function checkHere() { if (foreground) void check(foreground.signal) }
 
   async function check(session: AbortSignal) {
     manifest?.abort()
@@ -50,6 +67,7 @@ export function watchAppBuild(onBuild: (build: ServedAppBuild) => void) {
       stable = setTimeout(() => { failures = 0 }, STABLE_STREAM_MS)
       // Read after the handshake so a foreground check sees the frontend
       // that accepted the new stream, even across a container replacement.
+      feed.say('accepted')
       void check(session)
       for await (const _frame of readServerSentEvents(response)) {
         // Heartbeats and frames never cause a manifest read.
@@ -72,8 +90,7 @@ export function watchAppBuild(onBuild: (build: ServedAppBuild) => void) {
   function pause() {
     foreground?.abort()
     foreground = undefined
-    clearTimeout(retry)
-    retry = undefined
+    feed.leave()
   }
 
   function syncForeground() {
@@ -81,7 +98,7 @@ export function watchAppBuild(onBuild: (build: ServedAppBuild) => void) {
       pause()
     } else if (!foreground) {
       foreground = new AbortController()
-      void connect(foreground.signal, true)
+      feed.join()
     }
   }
 
@@ -96,6 +113,7 @@ export function watchAppBuild(onBuild: (build: ServedAppBuild) => void) {
   syncForeground()
   return () => {
     pause()
+    feed.close()
     document.removeEventListener('visibilitychange', syncForeground)
     window.removeEventListener('online', syncForeground)
     window.removeEventListener('offline', syncForeground)

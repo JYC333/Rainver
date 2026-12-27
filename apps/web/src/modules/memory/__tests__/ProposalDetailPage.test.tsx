@@ -4,7 +4,7 @@ import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProposalOutSchema } from '@rainver/protocol'
 import { deferred } from '../../projects/__tests__/deferred.test-support'
-import { clearTabResidue } from '../../../lib/sessionResidue'
+import { clearTabResidue, sessionEpoch } from '../../../lib/sessionResidue'
 import type { Proposal } from '../../../types/api'
 
 const mocked = vi.hoisted(() => ({ get: vi.fn(), accept: vi.fn(), reject: vi.fn(), approveEgress: vi.fn(), memoryGet: vi.fn(), reviseProposal: vi.fn() }))
@@ -88,7 +88,17 @@ describe('ProposalDetailPage application-update card', () => {
       <Routes><Route path="/proposals/:proposalId" element={<ProposalDetailPage />} /></Routes>
     </MemoryRouter>)
     expect(await screen.findByText('A proposal')).toBeVisible()
-    expect(screen.getByRole('link', { name: 'Proposals' })).toHaveAttribute('href', '/proposals')
+    expect(screen.getByRole('link', { name: 'Proposals' })).toHaveAttribute('href', '/spaces/space-1/proposals')
+  })
+
+  it('goes back to the list over all Spaces it was opened from', async () => {
+    mocked.get.mockResolvedValue(proposal({}))
+    const proposalList = { activeSpaceId: null, allSpaces: true, userId: 'user-owner', epoch: sessionEpoch(), search: 'urgency=high' }
+    render(<MemoryRouter initialEntries={[{ pathname: '/spaces/space-1/proposals/proposal-1', state: { proposalList } }]}>
+      <Routes><Route path="/spaces/:spaceId/proposals/:proposalId" element={<ProposalDetailPage />} /></Routes>
+    </MemoryRouter>)
+    expect(await screen.findByText('A proposal')).toBeVisible()
+    expect(screen.getByRole('link', { name: 'Proposals' })).toHaveAttribute('href', '/proposals?urgency=high')
   })
 
   it.each(cardTypes)('shows its Agent and model choice to its owner and accepts only on the revision it shows (%s)', async proposalType => {
@@ -311,6 +321,14 @@ describe('ProposalDetailPage', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull())
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull()
     expect(toast.success).not.toHaveBeenCalled()
+  })
+
+  it('says why a file share card that was put aside shared nothing, when it is opened again', async () => {
+    const file_share = { project_name: 'Robotics', title: 'Interview notes', file_name: 'notes.pdf' }
+    mocked.get.mockResolvedValue(proposal({ proposal_type: 'file_share', status: 'superseded', file_share }))
+    renderPage()
+    expect(await screen.findByText(/Not shared: the file has a newer version/)).toBeInTheDocument()
+    expect(screen.queryByText(/Nothing is shared until you accept/)).toBeNull()
   })
 
   it('links an accepted workflow save to the draft it created in Evolution', async () => {

@@ -10,7 +10,7 @@ import {PgTaskRepository} from '../src/modules/tasks/repository.js';
 import {tasksModule} from '../src/modules/tasks/index.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {resolveUserActorId} from '../src/db/actorResolver.js';
 import {registerProjectWorkSystemActionExecutors} from '../src/modules/projectWork/projectWorkSystemActionExecutors.js';
 import {SYSTEM_ACTION_REGISTRY} from '@rainver/protocol';

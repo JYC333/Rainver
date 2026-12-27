@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { assertResumedSkillsAndDataPacksAuthorized, discoverResumedResources, RevokedResumeResourceError } from "../src/modules/runtimeContext/resumedResources.js";
@@ -17,7 +18,8 @@ import { seedMainlineRoomsForAllProjects, seedServerHost } from "./support/domai
 import { createProductionRuntimeContextPlanningService } from "../src/modules/runtimeContext/productionAcquisition.js";
 import { InvocationSnapshotService } from "../src/modules/runtimeContext/invocationSnapshotService.js";
 import { PgInvocationDeliveryAuthorizer } from "../src/modules/runtimeContext/gateway.js";
-import { BUILTIN_SKILL_PACKAGES, builtinSkillPackageId, seedBuiltinSkillPackages, type BuiltinSkillPackage } from "../src/modules/skills/builtinPackages.js";
+import { BUILTIN_SKILL_PACKAGES, builtinSkillPackageId, type BuiltinSkillPackage } from "../src/modules/skills/builtinSkillCatalog.js";
+import { seedBuiltinSkillPackages } from "../src/modules/skills/builtinPackages.js";
 import { PHD_OPPORTUNITY_SOURCES } from "../src/modules/dataPacks/packs/phdOpportunitySources.js";
 import {
   SYSTEM_DATA_PACKS, dataPackContentSha256, dataPackDeliveryVersion, type SystemDataPack,
@@ -32,7 +34,7 @@ import { pluginServiceFor } from "../src/modules/plugins/service.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { withTransaction } from "../src/db/tx.js";
 import { loadConfig } from "../src/config.js";
-import { PluginHost } from "../src/modules/plugins/host/index.js";
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { PgSourcesRepository } from "../src/modules/sources/repository.js";
 import { seedSourceConnection, setSourceConnectionPolicy } from "./support/sourceConnectionSeed.js";
@@ -42,7 +44,7 @@ import { projectBriefContextText, projectBriefVersionFields } from "../src/modul
 import { normalizeContextItem } from "../src/modules/runtimeContext/itemNormalizer.js";
 import { RuntimeContextPlanner } from "../src/modules/runtimeContext/planner.js";
 import { waitForBlockedBy } from "./support/lockWait.js";
-import { runtimeContextModule } from "../src/modules/runtimeContext/index.js";
+import { runtimeContextModule } from "../src/modules/runtimeContext/routeModule.js";
 import { registerRuntimeContextPreviewJob } from "../src/modules/runtimeContext/previewRequests.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
@@ -96,7 +98,7 @@ beforeEach(async () => {
   config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
   // Activating the plugin registers its package for this config, as at startup.
   app = buildModuleServer(config, [runtimeContextModule, skillsModule, agentsModule, systemActionsModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   await app.ready();
   await resetTables(db.pool, ["system_data_pack_releases", "skill_bindings", "skill_package_files", "skill_packages", "skill_sources", "invocation_snapshots", "invocation_deliveries", "context_window_reconciliations",
     "execution_control_snapshots", "official_plugin_project_bindings", "official_plugin_enablements", "host_threads", "workspace_locations", "users", "spaces", "hosts", "machines"], { cascade: true });
@@ -710,7 +712,7 @@ describe("Role system Skill and Data Pack delivery", () => {
       const binding = await new PgSkillsRepository(db.pool).createSkillBindingProposal(identity, pkg.skill_package_id, {
         scope_type: "project", scope_id: PROJECT, enabled: true,
       });
-      await new PgProposalApplyService(config).accept(binding.id, identity);
+      await new PgProposalApplyService(config, createDefaultProposalApplierRegistry()).accept(binding.id, identity);
       const messageId = randomUUID();
       await db.pool.query(`INSERT INTO messages (id,space_id,session_id,user_id,role,content,path_depth,branch_path,created_at)
         VALUES ($1,$2,$3,$4,'user','Use this Skill.',0,'/',now())`, [messageId, SPACE, session, USER]);

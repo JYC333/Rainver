@@ -9,6 +9,7 @@ import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import type { RainverPlugin } from '@rainver/protocol';
 import { useTestDatabase } from './support/testDatabase.js';
+import { serveBuiltWeb, signedInPerson } from './support/builtWeb.js';
 import { requireCurrentWebDist, webRoot } from './support/webDist.js';
 import { seedSpaceOwnerProject, seedMainlineRoomsForAllProjects } from './support/domainSeeds.js';
 import { buildModuleServer } from './support/moduleServer.js';
@@ -19,16 +20,16 @@ import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { proposalsModule, __setProposalIdentityForTests } from '../src/modules/proposals/index.js';
 import { activityModule } from '../src/modules/activity/index.js';
 import { tasksModule } from '../src/modules/tasks/index.js';
-import { roomsModule } from '../src/modules/rooms/index.js';
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { agentsModule } from '../src/modules/agents/index.js';
 import { agentRolesModule } from '../src/modules/agentRoles/index.js';
-import { runtimeContextModule } from '../src/modules/runtimeContext/index.js';
-import { projectFoldersModule } from '../src/modules/projectFolders/index.js';
+import { runtimeContextModule } from "../src/modules/runtimeContext/routeModule.js";
+import { projectFoldersModule } from "../src/modules/projectFolders/routeModule.js";
 import { projectWorkModule } from '../src/modules/projectWork/index.js';
 import { agentAttentionModule } from '../src/modules/agentAttention/index.js';
 import { focusAreasModule } from '../src/modules/focusAreas/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { PluginHost } from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { BUILT_IN_PLUGINS } from '../src/modules/plugins/builtInPlugins.js';
 import { migrateOperationPlugin } from '../src/modules/plugins/operationMigrations.js';
 
@@ -46,6 +47,8 @@ afterEach(() => {
   __setAuthIdentityForTests(null);
   __setProposalIdentityForTests(null);
 });
+// How long an edit made in the page may take to be stored. The default second is too short on a busy machine.
+const saved = { timeout: 15_000 };
 const day = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
 
 it('edits an application in the standalone entry and opens the same application in Rainver; a non-member is refused', async () => {
@@ -67,7 +70,7 @@ it('edits an application in the standalone entry and opens the same application 
   });
   const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, PUBLIC_BASE_URL: `http://127.0.0.1:${port}` });
   const app = buildModuleServer(config, [calendarModule, projectsModule, activityModule, pluginsModule, systemActionsModule, proposalsModule, roomsModule, agentsModule, agentRolesModule, runtimeContextModule, projectFoldersModule, projectWorkModule, agentAttentionModule, focusAreasModule, tasksModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   let signedInUser = user;
   __setAuthIdentityForTests(request => ({ spaceId: String(request.headers['x-rainver-space-id'] ?? request.headers['x-space-id'] ?? space), userId: signedInUser }));
   __setProposalIdentityForTests(() => ({ spaceId: space, userId: user }));
@@ -113,25 +116,21 @@ it('edits an application in the standalone entry and opens the same application 
   const base = `http://127.0.0.1:${port}`;
   const standalone = `${base}/spaces/${space}/apply/projects/${project}/board`;
   const full = `${base}/spaces/${space}/projects/${project}/plugins/phd_application/board`;
-  const { preview } = await import(pathToFileURL(join(webRoot, 'node_modules/vite/dist/node/index.js')).href);
   const { chromium } = await import(pathToFileURL(join(webRoot, 'node_modules/playwright-core/index.mjs')).href);
-  let webServer: Awaited<ReturnType<typeof preview>> | undefined;
+  let web: Awaited<ReturnType<typeof serveBuiltWeb>> | undefined;
   let browser: any;
   try {
-    webServer = await preview({ root: webRoot, configFile: false, preview: {
-      host: '127.0.0.1', port, strictPort: true,
-      proxy: { '/api': { target: api, changeOrigin: true, xfwd: true } },
-    } });
+    web = await serveBuiltWeb(port, api, {
+      ...signedInPerson(() => ({ userId: signedInUser, spaceId: space, spaceType: 'household', role: signedInUser === user ? 'owner' : 'member' })),
+      // This server has no Gmail module; the Gmail owner contract runs in gmailApplicationUpdatesDb.
+      '/api/v1/sources/gmail/digests': () => ({ body: { digests: [] } }),
+    });
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
     page.setDefaultTimeout(60000);
     page.setDefaultNavigationTimeout(60000);
     const pageErrors: string[] = [];
     page.on('pageerror', (e: Error) => { pageErrors.push(e.message); });
-    // This server has no Gmail module; the Gmail owner contract runs in gmailApplicationUpdatesDb.
-    await page.route('**/api/v1/sources/gmail/digests*', (route: any) => route.fulfill({ json: { digests: [] } }));
-    await page.context().route('**/api/v1/me', (route: any) => route.fulfill({ json: { id: signedInUser, email: 'fixture@test.invalid', display_name: 'Fixture person', default_space_id: space, created_at: new Date().toISOString(), avatar_url: null, last_login_at: null } }));
-    await page.context().route('**/api/v1/me/spaces', (route: any) => route.fulfill({ json: [{ id: space, name: 'Test Space', type: 'household', role: signedInUser === user ? 'owner' : 'member', status: 'active' }] }));
     const prefs = (locale: string, theme: string) => page.evaluate(([l, t]: string[]) => { localStorage.setItem('rainver:locale', l!); localStorage.setItem('rainver:theme', t!); }, [locale, theme]);
     await page.addInitScript(() => {
       if (!localStorage.getItem('rainver:locale')) localStorage.setItem('rainver:locale', 'en');
@@ -253,22 +252,22 @@ it('edits an application in the standalone entry and opens the same application 
         await list('Unread reminders');
         await page.getByText('Project task reminder',{exact:true}).waitFor({timeout:10000}).catch(async(error:Error)=>{throw new Error(await page.locator('body').innerText(),{cause:error});});
         await page.getByRole('button',{name:/Mark read/}).first().click();
-        await expect.poll(async()=>(await db.pool.query("SELECT status FROM activity_records WHERE source_task_id=$1",[urgent.data.task_id])).rows[0].status).toBe('archived');
+        await expect.poll(async()=>(await db.pool.query("SELECT status FROM activity_records WHERE source_task_id=$1",[urgent.data.task_id])).rows[0].status, saved).toBe('archived');
         await list('Today');
         await first.getByRole('button',{name:'Record sent'}).click();
         await evidence.fill('Uploaded transcript');
         await page.getByRole('button',{name:'Apply changes'}).click();
-        await expect.poll(state).toMatchObject({state:'waiting',status:'done'});
+        await expect.poll(state, saved).toMatchObject({state:'waiting',status:'done'});
         expect(await calendar()).toEqual([]);
         await open.click();
-        await page.locator('[data-project-navigation]').waitFor();
+        await page.locator('[data-project-navigation]:visible').waitFor();
         await list('Waiting');
         await page.getByRole('button',{name:'Confirm received'}).waitFor();
         await shoot('parent-en');
         await page.getByRole('button',{name:'Confirm received'}).click();
         await page.getByLabel('Evidence of sending or receipt').fill('Registrar confirmed receipt');
         await page.getByRole('button',{name:'Apply changes'}).click();
-        await expect.poll(state).toMatchObject({state:'done',status:'done'});
+        await expect.poll(state, saved).toMatchObject({state:'done',status:'done'});
         const independent = await ok('actions/task.create', {project_id:project, title:'Call the registrar'});
         // Back leaves the Project's Waiting list, then the Project for the standalone entry.
         await page.goBack();
@@ -280,7 +279,7 @@ it('edits an application in the standalone entry and opens the same application 
         await call.waitFor();
         await page.getByRole('button',{name:'Complete',exact:true}).click();
         await expect.poll(async () => (await db.pool.query('SELECT status FROM tasks WHERE id=$1',
-          [independent.data.task_id])).rows[0]?.status).toBe('done');
+          [independent.data.task_id])).rows[0]?.status, saved).toBe('done');
         await call.waitFor({state:'hidden'});
         expect(await page.getByRole('button',{name:'Confirm received'}).count()).toBe(0);
         expect(await calendar()).toEqual([]);
@@ -312,7 +311,9 @@ it('edits an application in the standalone entry and opens the same application 
         if (!await target.count()) await page.getByRole('button', { name: 'Next month', exact: true }).click();
         await target.click();
         await page.getByRole('button', { name: 'Save', exact: true }).first().click();
-        await expect.poll(deadlineOn).toBe(day(23));
+        await expect.poll(deadlineOn, saved).toBe(day(23));
+        // Until it closes, the editor shows the new date a second time.
+        await page.getByRole('button', { name: 'Due date', exact: true }).waitFor({ state: 'hidden' });
       }
       const standaloneDeadlines = page.getByRole('region', { name: copy.deadlines, exact: true });
       await standaloneDeadlines.getByText(await formatted(day(23), copy.locale), { exact: false }).waitFor();
@@ -322,11 +323,12 @@ it('edits an application in the standalone entry and opens the same application 
       if (copy.locale === 'en') {
         await standaloneDeadlines.getByRole('button', { name: 'Edit deadline Application', exact: true }).click();
         await standaloneDeadlines.getByRole('button', { name: 'Create linked task', exact: true }).click();
-        await expect.poll(portalTask).toMatchObject({task_id: expect.any(String), status: 'inbox'});
-        // The page has read the revision the new Task left before the next edit uses it.
-        await standaloneDeadlines.getByRole('link', {name: 'Open linked task', exact: true}).waitFor();
+        await expect.poll(portalTask, saved).toMatchObject({task_id: expect.any(String), status: 'inbox'});
+        // The page has read the revision the new Task left before the next edit uses it. The transcript
+        // has such a link already, so only the new Task's own link shows that.
+        await standaloneDeadlines.locator(`a[href$="/tasks/${(await portalTask()).task_id}"]`).waitFor();
         await standaloneDeadlines.getByRole('button', {name: 'Remove deadline Application', exact: true}).click();
-        await expect.poll(portalTask).toMatchObject({state: 'cancelled', status: 'cancelled'});
+        await expect.poll(portalTask, saved).toMatchObject({state: 'cancelled', status: 'cancelled'});
         await standaloneDeadlines.getByText('Cancelled', {exact: true}).waitFor();
       }
       await noOverflow();
@@ -336,7 +338,7 @@ it('edits an application in the standalone entry and opens the same application 
       // The same application, with the change, in the full Project.
       await page.getByRole('link', { name: copy.open, exact: true }).click();
       await page.waitForURL(`${full}?record=${record}`);
-      await page.locator('[data-project-navigation]').waitFor();
+      await page.locator('[data-project-navigation]:visible').waitFor();
       expect(await shellChrome()).toBeGreaterThan(0);
       const fullDeadlines = page.getByRole('region', { name: copy.deadlines, exact: true });
       await fullDeadlines.getByText(await formatted(day(23), copy.locale), { exact: false }).waitFor();
@@ -344,7 +346,7 @@ it('edits an application in the standalone entry and opens the same application 
         const original = await portalTask();
         await fullDeadlines.getByRole('button', {name: 'Edit deadline Application', exact: true}).click();
         await fullDeadlines.getByRole('button', {name: 'Reopen', exact: true}).click();
-        await expect.poll(portalTask).toMatchObject({task_id: original.task_id, state: 'action', status: 'inbox'});
+        await expect.poll(portalTask, saved).toMatchObject({task_id: original.task_id, state: 'action', status: 'inbox'});
         await fullDeadlines.getByText('Action needed', {exact: true}).first().waitFor();
       }
       await page.getByRole('heading', { name: 'PhD in Computer Science' }).first().waitFor();
@@ -364,16 +366,19 @@ it('edits an application in the standalone entry and opens the same application 
     // A recorded submission blocks a misleading return to preparation in the real editor.
     await prefs('en', 'dark');
     await page.setViewportSize({ width: 1280, height: 900 });
+    // The page reads twice: at first, and once more when it hears the Project's changes. The second
+    // must be over before the revision moves below, or it would bring the new one to the draft.
+    let summaryReads = 0;
+    page.on('response', (response: any) => { if (response.url().includes('/queries/plugin.phd_application.application.summary')) summaryReads++; });
     await page.goto(standalone.replace(/board$/,'summary'));
+    await expect.poll(() => summaryReads, saved).toBeGreaterThanOrEqual(2);
     const receipt=page.getByRole('button',{name:'Record portal receipt'});
     await receipt.click();
     const proof=page.getByLabel('Evidence of sending or receipt');
     await proof.fill('Stale receipt');
     const current=async()=>(await db.pool.query('SELECT status,revision,result_note FROM plugin_phd_application.applications WHERE id=$1',[record])).rows[0];
     const revision=(await current()).revision;
-    // Race the browser after it has captured the target, without publishing a refresh.
-    await db.pool.query('UPDATE plugin_phd_application.applications SET revision=revision+1 WHERE id=$1',[record]);
-    // Hold the post-conflict read so a quick retry cannot capture the stale revision again.
+    // Hold the page's reads, so that after the conflict a quick retry cannot capture the stale revision again.
     const summaryRead = '**/queries/plugin.phd_application.application.summary*';
     const release = Promise.withResolvers<void>();
     const holdSummary = async (route: any) => {
@@ -382,6 +387,8 @@ it('edits an application in the standalone entry and opens the same application 
     };
     await page.route(summaryRead, holdSummary);
     try {
+      // Race the browser after it has captured the target, without publishing a refresh.
+      await db.pool.query('UPDATE plugin_phd_application.applications SET revision=revision+1 WHERE id=$1',[record]);
       await page.getByRole('button',{name:'Apply changes'}).click();
       await page.getByText(/changed elsewhere|no longer editable/).first().waitFor();
       expect(await proof.inputValue()).toBe('Stale receipt');
@@ -391,15 +398,16 @@ it('edits an application in the standalone entry and opens the same application 
       await shoot('receipt-refresh');
     } finally {
       release.resolve();
-      await page.unroute(summaryRead, holdSummary);
+      // Removing the page's last route lets its requests go on by themselves, so the held ones finish first.
+      await page.unrouteAll({ behavior: 'wait' });
     }
     await receipt.click();
     await proof.fill('Portal submitted receipt');
     await page.getByRole('button',{name:'Apply changes'}).click();
-    await expect.poll(current).toMatchObject({status:'submitted',result_note:'Portal submitted receipt'});
+    await expect.poll(current, saved).toMatchObject({status:'submitted',result_note:'Portal submitted receipt'});
     await receipt.waitFor({state:'hidden'});
     await page.getByRole('link',{name:'Open in Rainver',exact:true}).click();
-    await page.locator('[data-project-navigation]').waitFor();
+    await page.locator('[data-project-navigation]:visible').waitFor();
     // Submitted, it has left Today and waits for the institution.
     await page.getByRole('heading',{name:'Priorities',exact:true}).waitFor();
     expect(await receipt.count()).toBe(0);
@@ -437,7 +445,7 @@ it('edits an application in the standalone entry and opens the same application 
     signedInUser=user;
     await page.goto(desk);
     await page.getByRole('button',{name:'Complete',exact:true}).click();
-    await expect.poll(async ()=>(await db.pool.query('SELECT status FROM tasks WHERE id=$1',[independent.data.task_id])).rows[0].status).toBe('done');
+    await expect.poll(async ()=>(await db.pool.query('SELECT status FROM tasks WHERE id=$1',[independent.data.task_id])).rows[0].status, saved).toBe('done');
 
     // Unbinding drops the Project chrome on recheck.
     await page.goto(standalone);
@@ -474,8 +482,7 @@ it('edits an application in the standalone entry and opens the same application 
     expect(pageErrors).toEqual([]);
   } finally {
     await browser?.close();
-    const httpServer = webServer?.httpServer;
-    if (httpServer) await new Promise<void>(resolve => httpServer.close(() => resolve()));
+    await web?.close();
     await app.close();
   }
 }, 240000);

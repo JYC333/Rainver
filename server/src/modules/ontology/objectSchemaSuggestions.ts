@@ -9,7 +9,8 @@ import { contentReadSql } from "../access/contentAccessSql.js";
 import { reviewScopeValue, visibilityForReviewScope } from "../proposals/reviewPackets.js";
 import { RETRIEVAL_OBJECT_TYPE_VALUES } from "../retrieval/objectTypes.js";
 import { reportDependencyClosureMarker } from "../retrieval/reportClosureContract.js";
-import { objectSourceLineage, readableLineages, sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
+import { readableLineages } from "../retrieval/objectSourceConnections.js";
+import { objectSourceLineage, sourcedObjectKey } from "../retrieval/objectLineageRead.js";
 
 const OBJECT_SCHEMA_SUGGESTION_REPORT_ARTIFACT_TYPE = "object_schema_suggestion_report";
 

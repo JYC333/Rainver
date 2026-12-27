@@ -20,7 +20,7 @@ import {knowledgeRetrievalRegistry} from '../src/modules/knowledge/retrievalAdap
 import {registerContentRetrievalJob} from '../src/modules/retrieval/contentRequests.js';
 import {RetrievalArtifactWithheld} from '../src/modules/retrieval/artifactRelease.js';
 import {contentDecisionFromDb} from '../src/modules/access/contentAccessQuery.js';
-import {assertArtifactReadable} from '../src/modules/reader/repository.js';
+import { assertArtifactReadable } from "../src/modules/reader/documentAccess.js";
 import {JobHandlerRegistry} from '../src/modules/jobs/handlerRegistry.js';
 import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
 import {JobEffectLeaseLost} from '../src/modules/jobs/effectAuthority.js';

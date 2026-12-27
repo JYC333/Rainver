@@ -26,7 +26,7 @@ export async function queueGoalFollowUpExtraction(tx:Queryable,g:GoalRow,b:GoalB
     FROM source_items si
    WHERE si.space_id=$1 AND si.id=ANY($2::varchar[]) AND si.connection_id=$3 AND si.deleted_at IS NULL
      AND si.item_type IN ('external_url','feed_entry') AND si.content_state IN ('metadata_only','excerpt_saved')
-     AND NOT EXISTS(SELECT 1 FROM extraction_jobs j WHERE j.space_id=si.space_id AND j.source_item_id=si.id AND j.job_type=$4::varchar AND j.status IN ('pending','running'))
+     AND NOT EXISTS(SELECT 1 FROM extraction_jobs j WHERE j.space_id=si.space_id AND j.source_item_id=si.id AND j.job_type=$4::varchar AND j.status IN ('pending','running') AND NOT COALESCE(j.metadata_json->'stored_original'='true'::jsonb,false))
   RETURNING source_item_id`,[g.space_id,itemIds,connectionId,policy.followUpJobType,g.id,goalRunId]);
  const ids=queued.rows.map(r=>r.source_item_id);
  if(ids.length)await tx.query('UPDATE source_items SET content_state=$3,updated_at=now() WHERE space_id=$1 AND id=ANY($2::varchar[])',[g.space_id,ids,policy.contentState]);

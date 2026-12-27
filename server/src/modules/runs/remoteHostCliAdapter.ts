@@ -1,3 +1,4 @@
+import { executionTaskId, taskMergeIdOf, type TaskWorktreeRun } from "./taskWorktreeContract.js";
 import { runRequestText } from "../runtimeContext/runRequest.js";
 import { ResumeCheckBusy, withResumeCheck } from "./resumeCheck.js";
 import { transactionBoundaryKey } from "../../db/tx.js";
@@ -11,16 +12,21 @@ import {agentHostResetFence} from '../hosts/hostCommands.js';
 import {workspaceIntegrationRecoveryHints,workspaceClosureRecoveryHints} from '../projectFolders/workspaceRecovery.js';
 import {executionWorkspaceMountRef,resolveWorkspaceScope} from '../hosts/workspaceScopes.js';
 import {workspaceLocationFrame} from '../hosts/workspaceLocation.js';
-import {ensureExecutionWorkspace, ensurePrimaryExecutionWorkspace, integrationWorkspaceForRun, isolatedWorkspaceContract, recordWorkspaceLaunch} from "../projectFolders/executionWorkspaces.js";
-import { conversationWorkspaceInstruction, delegatedReviewInstruction, sharedDelegationInstruction } from "../projectFolders/delegatedWorkspaceInstructions.js";
+import {bindsUnlaunchedFork, ensureExecutionWorkspace, ensurePrimaryExecutionWorkspace, integrationWorkspaceForRun, isolatedWorkspaceContract, recordWorkspaceLaunch} from "../projectFolders/executionWorkspaces.js";
+import { readMergeCheck } from "./workspaceMergeCheckRead.js";
+import { conversationWorkspaceInstruction, mergeCheckInstruction, delegatedReviewInstruction, reviewedAttachmentInstruction, sharedDelegationInstruction } from "../projectFolders/delegatedWorkspaceInstructions.js";
 import {recordReviewRefusal} from "../projectFolders/delegatedWorkspaceReview.js";
 import { randomUUID } from "node:crypto";
 import { ordinaryToolsForLaunch } from "./ordinaryToolLaunch.js";
-import { REMOTE_CWD_PLACEHOLDER, WORK_SKILL_PATH_PLACEHOLDER, type ContextTraceNoteRecall, type HostEgressTransport, type HostLaunchIsolation, type HostLaunchModelChannel, type HostLaunchOrdinaryTools, type InvocationDelivery, type LaunchWorkspace, type RunAdapterResultEnvelope, type RuntimeSemanticEvent, type RuntimeSessionConfigDroppedSelection as DroppedSessionConfigSelection, type RuntimeSessionConfigOption } from "@rainver/protocol";
+import { withoutTools } from "./toolFreeController.js";
+import { AGENT_MODEL_REFUSED } from "../projectWorkDocs/agentRunContract.js";
+import { closedAnswerModel, isClosedAnswerRun } from "./closedAnswerRun.js";
+import { readerQuestionOf } from "./readerQuestionContract.js";
+import { READER_QUESTION_LIMITS, REMOTE_CWD_PLACEHOLDER, WORK_SKILL_PATH_PLACEHOLDER, type ContextTraceNoteRecall, type HostEgressTransport, type HostLaunchIsolation, type HostLaunchModelChannel, type HostLaunchOrdinaryTools, type InvocationDelivery, type LaunchWorkspace, type RunAdapterResultEnvelope, type RuntimeSemanticEvent, type RuntimeSessionConfigDroppedSelection as DroppedSessionConfigSelection, type RuntimeSessionConfigOption } from "@rainver/protocol";
 import { selectModelChannelLaunch } from "./modelChannelLaunch.js";
 import { runRequiresIsolatedLaunch, sensitiveLaunchRefusal } from "./sensitiveRuntimeProfile.js";
 import { launchResumeRefusal, type LaunchResumeRefusal } from "./launchResumeRefusal.js";
-import { diagnoseNoteRecallTerms, noteRecallTask, recallNote } from "../agents/noteRecall.js";
+import { assertSourceRunDispatch, runExecutionPolicy } from "./executionPolicyRuntime.js";
 import { buildActualContextTrace, defaultNoteRecallTrace, determineAcpLastConfirmedStage, summarizeAcpPromptDispatch } from "../runtimeContext/contextTrace.js";
 import { lockNoteAudienceRows } from "../agents/conversationNotes.js";
 import { launchBindGuard, lockPersonalLaunch, retireRefusedModelContext, type ContinuationSink } from "../agents/personalModelSources.js";
@@ -35,7 +41,7 @@ import { acpRuntimeContextPromptBlocks, type RunControlInstruction, type RunCont
 import { RUN_QUIET_STATUS, stallTimeoutSeconds } from "./stallTimeout.js";
 import { RUN_TIMED_OUT_ERROR_CODE } from "./runTimeLimit.js";
 import { classifyRuntimeFailure, MODEL_ROUTE_UNSETTLED } from "./retryPolicy.js";
-import { acpFailureRunCode, quotaFailureFromCompletedAcpReply, RETAINED_MODEL_HANDOFF_REQUIRED, withAcpFailureTimezone, type AcpRuntimeFailure } from "../runtimeAdapters/acpFailure.js";
+import { acpFailureRunCode, refusalFromCompletedAcpReply, RETAINED_MODEL_HANDOFF_REQUIRED, withAcpFailureTimezone, type AcpRuntimeFailure } from "../runtimeAdapters/acpFailure.js";
 import { workSkillPromptPointer } from "../skills/workSkill.js";
 import { PgRunToolIdentityRepository } from "./runToolIdentityRepository.js";
 import { assembleRunInputEnvelope } from "./runInputEnvelope.js";
@@ -52,6 +58,7 @@ import { sharedHostConnectionRegistry, type HostConnectionRegistry, type HostLau
 import { toolActivityReminder } from "./toolActivityReminder.js";
 import { createThreadEventNormalizer, type ThreadEventDraft } from "../hosts/threadEventNormalization.js";
 import { registerRunLiveInput } from "./liveInput.js";
+import { observingWaitOf, OBSERVING_WORKSPACE_INSTRUCTION } from "./observingWait.js";
 import { bindHostAttemptLaunch } from "./executionControl.js";
 import { launchModelWrites, recordRuntimeModelFallback } from "./runtimeModelFallback.js";
 import { canApplyConversationModel } from "./retainedModelSwitch.js";
@@ -115,6 +122,8 @@ export const REMOTE_HOST_ACP_CWD_PLACEHOLDER = REMOTE_CWD_PLACEHOLDER;
 
 export interface RemoteHostCliAdapterInput {
   usage_checkpoint_sink?: (checkpoint: import("./interruptedUsage.js").UsageCheckpoint) => Promise<void>;
+  /** Where a live launch keeps naming its vendor session (`sessionCheckpoint.ts`). */
+  session_checkpoint_sink?: (checkpoint: import("./sessionCheckpoint.js").SessionCheckpoint) => Promise<void>;
   workspace_reply_sink?:(finish:(gate:{allowed:boolean;reason?:string;deadline_signal?:AbortSignal})=>Promise<RunAdapterResultEnvelope>,release?:()=>void)=>void;
   run: AgentRunRecord;
   prompt: string | null;
@@ -141,6 +150,8 @@ export interface RemoteHostCliAdapterInput {
    * only reflect what the caller does with what has already resolved.
    */
   thread_event_sink?: (drafts: ThreadEventDraft[]) => Promise<void> | void;
+  /** The Agent's words as they come, for a Run whose live text is stored nowhere. */
+  text_delta_sink?: (delta: string) => void;
   process_registry?: CliProcessRegistry;
   workspace?: LaunchWorkspace;
   workspace_access?: import("@rainver/protocol").HostLaunchWorkspaceAccess[];
@@ -158,12 +169,15 @@ export interface RemoteHostCliAdapterInput {
 /**
  * Which copy on the host this dispatch launches.
  *
- * The dispatch's own override first — Task dispatch pins a thread's copy that
- * way — then the runtime profile's, which is where every other surface records
- * it. Do not read only the override. A Room turn and a direct chat would
- * launch `own`: on a paired machine that is the owner's logged-in CLI, and on
- * the built-in host there is no vendor CLI on PATH. The usage ledger and the
- * quota cache would also disagree about which copy had run.
+ * The `installation` on the Run's own override first, kept for a Run that
+ * still carries one, then the runtime profile snapshot's, then `own`. A
+ * thread's pinned copy arrives in the snapshot: Task admission and routing
+ * refuse a Profile that names another, routing stamps the thread's, and
+ * `createQueuedRun` drops `installation` from the override it is given. Do not
+ * read only the override. A Room turn and a direct chat would launch `own`: on
+ * a paired machine that is the owner's logged-in CLI, and on the built-in host
+ * there is no vendor CLI on PATH. The usage ledger and the quota cache would
+ * also disagree about which copy had run.
  */
 export function dispatchInstallation(run: {
   model_override_json?: unknown;
@@ -233,28 +247,29 @@ function chatTurnPromptCapabilities(value: unknown): {
  * `sandbox_mode` is the workspace: a `read_only` Run gets a read-only
  * workspace, everything else read-write.
  *
- * Egress is `default` unless this Run was granted package installs — the
- * general web, git and the vendor the subscription belongs to, with package
- * registries refused.
+ * Egress is this Run's own `model_override_json.egress_profile` — `none`,
+ * `default` or `install`, as `HostLaunchIsolationSchema` defines them — which
+ * the server composes and no request body reaches. Missing or unrecognized is
+ * `default`. A launch with a model channel narrows it to `none`.
  *
- * `install` widens that and comes only from the dispatch
- * (`model_override_json.egress_profile`), which the server composes and no
- * request body reaches. A standing grant on the Agent runtime profile is not
- * read: `runtime_config_json`
- * is free-form and `canWriteRuntimeProfiles` is a read predicate for an
- * ordinary Agent, so any member who can see the Agent could have widened what
- * its Runs reach. Granting `install` through the product needs an
- * authorization surface that does not exist yet — deferred register.
+ * The Agent runtime profile is not read for it: the right to change an
+ * Agent's configuration (`canWriteRuntimeProfiles`) is not the per-instance
+ * approval that package installs need (ADR 0017 §1). No product surface can
+ * give a Run that approval yet — deferred register, `install-egress`.
  *
- * Stated rather than omitted: an omitted policy falls closed on the daemon
- * side, which is right for a dispatch that forgot.
+ * Stated rather than omitted: a namespace launch falls closed on an omitted
+ * policy, which is right for a dispatch that forgot.
  */
 export function dispatchIsolation(run: {
   required_sandbox_level?: string | null;
   model_override_json?: unknown;
+  output_json?: unknown;
 }): HostLaunchIsolation {
+  // A coordinator woken while its delegated Agents work runs beside them, never in their way.
+  const observe = observingWaitOf(run) !== null;
   return {
-    sandbox_mode: run.required_sandbox_level === "read_only" ? "read_only" : "read_write",
+    sandbox_mode: observe || run.required_sandbox_level === "read_only" ? "read_only" : "read_write",
+    ...(observe ? { observe: true as const } : {}),
     egress_profile: dispatchEgressProfile(run),
   };
 }
@@ -510,7 +525,7 @@ async function runRemoteHostCliAdapter(
   leases: Array<() => void | Promise<void>>,
   traceState: RemoteDispatchTraceState,
 ): Promise<RunAdapterResultEnvelope> {
-  if((input.run.contract_snapshot_json as {workflow_input_json?:{source_goal?:{purpose?:string};material_processing?:unknown}})?.workflow_input_json?.material_processing||(input.run.contract_snapshot_json as {workflow_input_json?:{source_goal?:{purpose?:string}}})?.workflow_input_json?.source_goal?.purpose==='collect'){const {assertMaterialProcessingDispatch}=await import('../sources/index.js');if(!deps.config)throw new Error('source_native_context_refused');await assertMaterialProcessingDispatch(deps.config,input.run);}
+  await assertSourceRunDispatch(deps.config,input.run);
   const startedAt = new Date().toISOString();
   const runtimeKey = input.run.runtime_key;
   const spec = getLocalCliRuntimeAdapterSpec(runtimeKey);
@@ -661,6 +676,12 @@ async function runRemoteHostCliAdapter(
     if (stopRequested()) return stoppedBeforeLaunch();
   }
   let isolated:Awaited<ReturnType<typeof ensurePrimaryExecutionWorkspace>>|null=null;
+  const observing = observingWaitOf(input.run) !== null;
+  if (observing) {
+    // Attached folders are not needed to answer, and their isolated trees would need preparing.
+    input.workspace_access = [];
+    addRunControl("execution_workspace", OBSERVING_WORKSPACE_INSTRUCTION);
+  }
   const normalizedScopes=new Map<string,Awaited<ReturnType<typeof resolveWorkspaceScope>>>();
   const canonicalGrants=new Map<string,'read'|'write'>();
   if(isolatedWorkspaceContract(input.run.contract_snapshot_json)&&deps.config?.databaseUrl&&input.run.project_id&&!(input.run.contract_snapshot_json as {workspace_integration_id?:string}).workspace_integration_id){
@@ -677,7 +698,7 @@ async function runRemoteHostCliAdapter(
       const repairContract=input.run.contract_snapshot_json as {workspace_integration_id?:string};
       const scope=normalizedScopes.get(workspaceLocationId);
       isolated=await (repairContract.workspace_integration_id?integrationWorkspaceForRun:ensurePrimaryExecutionWorkspace)(workspaceDb,input.run,hostId,scope?.locationId??workspaceLocationId);
-      if(scope){isolated.ref=executionWorkspaceMountRef(isolated.ref,scope.subpath);await workspaceDb.query('UPDATE execution_workspace_runs SET launch_reference_json=$3::jsonb WHERE run_id=$1 AND workspace_id=$2',[input.run.id,isolated.workspace.id,JSON.stringify(isolated.ref)]);}
+      if(scope){isolated.ref=executionWorkspaceMountRef(isolated.ref,scope.subpath);if(!observing)await workspaceDb.query('UPDATE execution_workspace_runs SET launch_reference_json=$3::jsonb WHERE run_id=$1 AND workspace_id=$2',[input.run.id,isolated.workspace.id,JSON.stringify(isolated.ref)]);}
       input.workspace=repairContract.workspace_integration_id
         ?await workspaceLocationFrame(workspaceDb,isolated.workspace,isolated.ref,deps.config.workspaceRoot,input.run.instructed_by_user_id??input.run.owner_user_id??undefined)
         :{...(scope?.workspace??launchWorkspace(input.workspace,workspaceLocationId,input.workspace_relative_path??null)!),execution_workspace:isolated.ref} as LaunchWorkspace;
@@ -705,7 +726,8 @@ async function runRemoteHostCliAdapter(
         if(previous?.id!==isolated.workspace.id||previous.generation!==isolated.workspace.generation)input.resume_session_id=null;
       }
       if(input.run.host_task_thread_id)await (deps.db??getDbPool(deps.config.databaseUrl)).query("UPDATE host_threads SET execution_workspace_json=$2::jsonb WHERE id=$1 AND execution_host_id=$3",[input.run.host_task_thread_id,JSON.stringify({id:isolated.workspace.id,generation:isolated.workspace.generation,profile_container_id:isolated.ref.integration_id??isolated.workspace.id}),hostId]);
-      if (review) {
+      if (observing) { /* Stated above: this turn neither owns nor completes a change set. */ }
+      else if (review) {
         const previous = objectValue(objectValue(input.run.model_override_json).delegated_review).previous_commit;
         const reuse = input.resume_session_id && previous === review.commit
           ? " The verified commit is unchanged. Reuse prior findings and passing checks for unchanged scope. Focus on unresolved questions, new evidence and any required independent checks." : "";
@@ -719,6 +741,9 @@ async function runRemoteHostCliAdapter(
       } else if(sharedChild)addRunControl("execution_workspace",sharedDelegationInstruction(isolated.changeSetId!,isolated.changeRevision!,isolated.ref.base_commit));
       else if (!isolated.ref.integration_id) {
         addRunControl("execution_workspace", conversationWorkspaceInstruction(isolated.changeSetId!, isolated.changeRevision!));
+        const known = await readMergeCheck(workspaceDb, isolated.changeSetId!);
+        const conflict = known && mergeCheckInstruction(known.check, known.base_commit);
+        if (conflict) addRunControl("execution_workspace", conflict);
         if (input.run.trigger_origin === "manual" && !input.run.delegation_id && !isolated.ref.cwd_subpath) {
           const configured = await workspaceDb.query(
             `SELECT 1 FROM hosts WHERE id=$1 AND kind='remote' AND owner_user_id=$2
@@ -731,7 +756,7 @@ async function runRemoteHostCliAdapter(
         }
       }
       const recoveryUser=input.run.instructed_by_user_id??input.run.owner_user_id;
-      if(!readOnly&&!review&&!sharedChild&&!isolated.ref.integration_id&&recoveryUser){
+      if(!observing&&!readOnly&&!review&&!sharedChild&&!isolated.ref.integration_id&&recoveryUser){
         const recoverable=await workspaceIntegrationRecoveryHints(workspaceDb,input.run,recoveryUser,isolated.workspace.id);
         const closable=await workspaceClosureRecoveryHints(workspaceDb,input.run,recoveryUser,isolated.workspace.id);
         if (closable.length) {
@@ -741,7 +766,7 @@ async function runRemoteHostCliAdapter(
           addRunControl("execution_workspace", `Saved integrations eligible for recovery: ${JSON.stringify(recoverable)}. Use workspace.integration.retry and inspect workspace.change.get before continuing.`);
         }
       }
-      if(isolated.retainedWorkspaceId)addRunControl("execution_workspace",`This turn continues in a fresh workspace because an earlier workspace could not safely continue. Earlier changes remain preserved in workspace ${isolated.retainedWorkspaceId} and are not included here. Tell the user this when relevant; do not claim those changes were discarded, adopted or published.`);
+      if(isolated.retainedWorkspaceId&&!observing)addRunControl("execution_workspace",`This turn continues in a fresh workspace because an earlier workspace could not safely continue. Earlier changes remain preserved in workspace ${isolated.retainedWorkspaceId} and are not included here. Tell the user this when relevant; do not claim those changes were discarded, adopted or published.`);
     }catch(error){if(error instanceof JobDeferredError)throw error;return remoteFailureWithEvent(input,spec.runtime_key,"execution_workspace_unavailable",error instanceof Error?error.message:String(error),startedAt);}
   }
   if(isolatedWorkspaceContract(input.run.contract_snapshot_json)&&input.workspace_access?.length){
@@ -753,6 +778,13 @@ async function runRemoteHostCliAdapter(
         for(const attachment of input.workspace_access){
           const grant=(input.run.contract_snapshot_json as {workspace_access?:string}).workspace_access==='read'?'read':attachment.access_mode;
           const scope=normalizedScopes.get(attachment.workspace_location_id);
+          // As admitted (workspaceAdmission): the repository under review by another name binds nothing, and the Host
+          // is sent no workspace for it, except one that an earlier dispatch of this Run bound and none launched.
+          const underReview=isolated?.review&&scope?.locationId===isolated.workspace.workspace_location_id;
+          if(underReview){
+            addRunControl("execution_workspace",reviewedAttachmentInstruction(attachment.workspace_location_id,scope.subpath));
+            if(!await bindsUnlaunchedFork(deps.db??getDbPool(deps.config.databaseUrl),input.run,scope.locationId))continue;
+          }
           const attached=await ensureExecutionWorkspace(deps.db??getDbPool(deps.config.databaseUrl),input.run,hostId,scope?.locationId??attachment.workspace_location_id,grant);
           if(attached.retainedWorkspaceId){
             if(attached.workspace.state==='requested')input.resume_session_id=null;
@@ -761,7 +793,7 @@ async function runRemoteHostCliAdapter(
           const attachedRef=executionWorkspaceMountRef(attached.ref,scope?.subpath);
           const mounted=await workspaceLocationFrame(deps.db??getDbPool(deps.config.databaseUrl),attached.workspace,attachedRef,deps.config.workspaceRoot);
           references.push({...attachment,...mounted,mount_location_id:attachment.workspace_location_id,access_mode:grant,execution_workspace:attachedRef});
-          addRunControl("execution_workspace",`Attached isolated workspace ${attachment.workspace_location_id}: change set ${attached.changeSetId}, revision ${attached.changeRevision}, permission ${grant}. Complete each modified writable change set explicitly; multi-repository publication is independent and may partially succeed.`);
+          if(!underReview)addRunControl("execution_workspace",`Attached isolated workspace ${attachment.workspace_location_id}: change set ${attached.changeSetId}, revision ${attached.changeRevision}, permission ${grant}. Complete each modified writable change set explicitly; multi-repository publication is independent and may partially succeed.`);
           const recoveryUser=input.run.instructed_by_user_id??input.run.owner_user_id;
           if(grant==='write'&&recoveryUser){
             const recoverable=await workspaceIntegrationRecoveryHints(deps.db??getDbPool(deps.config.databaseUrl),input.run,recoveryUser,attached.workspace.id);
@@ -772,6 +804,8 @@ async function runRemoteHostCliAdapter(
       }
     }catch(error){if(error instanceof JobDeferredError)throw error;return remoteFailureWithEvent(input,spec.runtime_key,'execution_workspace_attachment_unavailable',String(error),startedAt);}
   }
+  /** A closed Run only answers: no permission is granted and its first tool call ends the Run. */
+  const toolFree = isClosedAnswerRun(input.run);
   const activityReminder = toolActivityReminder(Boolean(input.run.delegation_id));
   const threadEvents = createThreadEventNormalizer(drafts => { void input.thread_event_sink?.(drafts); });
   const runtimeEvents = createVendorEventNormalizer(spec.runtime_key);
@@ -811,7 +845,8 @@ async function runRemoteHostCliAdapter(
         ? { agent_id: input.run.agent_id, container_kind: "workspace" as const, container_id: isolated.ref.integration_id ?? isolated.workspace.id }
         : await bindings.profileScope(input.run, workspaceLocationId);
       const wechatOverride = objectValue(input.run.model_override_json);
-      const scope = wechatOverride.wechat_reply === true && wechatOverride.wechat_personal_reply !== true
+      // A closed Run too: its profile (vendor memory, history) is its own, so nothing the Agent keeps elsewhere reaches it or keeps the batch.
+      const scope = toolFree || (wechatOverride.wechat_reply === true && wechatOverride.wechat_personal_reply !== true)
         ? { agent_id: input.run.agent_id, container_kind: "run" as const, container_id: input.run.id }
         : conversationScope;
       profileScope = scope;
@@ -867,7 +902,7 @@ async function runRemoteHostCliAdapter(
       // An unbound Profile uses the runtime's own login, with a separate
       // profile directory for the Agent × container boundary.
       profileFrame = providerBinding?.frame
-        ?? buildUnboundRuntimeProfile(spec.runtime_key, scope);
+        ?? buildUnboundRuntimeProfile(spec.runtime_key, scope, dispatchInstallation(input.run));
       // Make the Run row say what this run actually executes against — the
       // router may have predicted a different provider at run start, and usage
       // attributes to the one the lease names, not the one the row does.
@@ -1125,6 +1160,21 @@ async function runRemoteHostCliAdapter(
     }
   }
 
+  // A question about an area of a PDF brings its picture.
+  const questionImageId = readerQuestionOf(input.run)?.image_id;
+  if (questionImageId) {
+    try {
+      if (!config?.databaseUrl) throw new Error("The picture of the area is unavailable without the server database.");
+      const media = new ConversationInputService(deps.db ?? getDbPool(config.databaseUrl), config);
+      const picture = await media.getPendingPng(input.run.space_id, input.run.instructed_by_user_id!, questionImageId, READER_QUESTION_LIMITS.image_bytes);
+      if (!picture) throw new Error("The picture of the area is no longer there. Nothing was sent; ask again.");
+      hydratedBlocks = [{ type: "image", data: (await media.readMedia(picture)).toString("base64"), mimeType: "image/png" }];
+      promptBlocks = [[...(prompt ? [{ type: "text", text: prompt } as ContentBlock] : []), ...hydratedBlocks]];
+    } catch (error) {
+      return remoteFailureWithEvent(input, spec.runtime_key, "conversation_input_unavailable", error instanceof Error ? error.message : "The picture of the area could not be prepared.", startedAt);
+    }
+  }
+
   if (stopRequested()) return stoppedBeforeLaunch();
 
   // Ordinary CLI tools and the instructing person's own account
@@ -1247,13 +1297,16 @@ async function runRemoteHostCliAdapter(
     // workspace; this says what the runtime must not undo inside it. A paired
     // machine keeps its owner's own settings (B62, ADR 0016 section 3).
     strictHost ? spec.strict_session_config : undefined,
-  );
+    // A work-document Run on a bound provider takes its chosen model from the binding (`conversationBindingModel`), in
+    // the runtime's own form where it has one; the bare name is not a choice every runtime's session lists.
+  ).filter(selection => !(toolFree && providerBinding && selection.category === "model"));
   // Named by the provider the binding's config declares (`RemoteProviderBinding.runtime_model`).
   const runtimeModel = providerBinding?.runtime_model ?? null;
   const modelSwitchDb = deps.db ?? (deps.config?.databaseUrl ? getDbPool(deps.config.databaseUrl) : null);
+  const requestedModel = requestedSessionConfig.find(selection => selection.category === "model")?.value;
   const allowResumedModelChange = !providerBinding && modelSwitchDb && input.run.session_id && input.resume_session_id
     && (conversationManagedModel || requestedSessionConfig.some(selection => selection.category === "model"))
-    ? await canApplyConversationModel(modelSwitchDb, input.run, input.resume_session_id)
+    ? await canApplyConversationModel(modelSwitchDb, input.run, input.resume_session_id, typeof requestedModel === "string" ? requestedModel : null)
     : undefined;
   // Clear the previous attempt's observation before launch; never present it as this attempt's model.
   await bindings?.observeModel?.(input.run.id, input.run.space_id);
@@ -1281,7 +1334,8 @@ async function runRemoteHostCliAdapter(
       // never failed as an orchestration error.
       unsettled: "route_unsettled" as ResumeRefusal,
     });
-    const task = noteRecallTask(input.run);
+    const noteRecall = runExecutionPolicy(deps.config).noteRecall;
+    const task = noteRecall.task(input.run);
     const stagedTask = task !== null && hasScopedPrompt(task);
     const stagedPrompt = promptBlocks
       ? promptBlocks.some(blocks => blocks.some(block => block.type === "text" && hasScopedPrompt(block.text)))
@@ -1346,7 +1400,7 @@ async function runRemoteHostCliAdapter(
       const recallTask = stagedTask && stagedPrompt
         ? await releaseScopedPrompt(tx,input.run,task,noteOptions,judged)
         : task;
-      const termDiag = diagnoseNoteRecallTerms(input.run, recallTask);
+      const termDiag = noteRecall.diagnoseTerms(input.run, recallTask);
       const terms = termDiag.terms;
       if (terms.length) {
         // A denied or unavailable optional read must leave neither a prompt
@@ -1357,7 +1411,7 @@ async function runRemoteHostCliAdapter(
           const timeout = (await tx.query<{lock_timeout:string}>("SHOW lock_timeout")).rows[0]!.lock_timeout;
           await tx.query("SET LOCAL lock_timeout = '250ms'");
           let candidate: ContentBlock[][] | undefined;
-          const given = await recallNote(tx,input.run,launchConfig,
+          const given = await noteRecall.recall(tx,input.run,launchConfig,
             launch,noteReference => {
               candidate = delivery && !releasedBlocks
                 ? [acpRuntimeContextPromptBlocks(delivery,hydratedBlocks,runControl,{noteReference})]
@@ -1455,7 +1509,16 @@ async function runRemoteHostCliAdapter(
     : undefined;
   let modelWrites!: ReturnType<typeof launchModelWrites>;
   let stdioController!: ReturnType<AcpRuntimeAdapter["createController"]>;
+  let toolGuard: ReturnType<typeof withoutTools> | null = null;
   let dependencyYieldRequested = false;
+  /** Stops only this launch, gently first; a late stop never reaches a later attempt of the same Run. */
+  const stopThisLaunch = (reason: string) => {
+    void registry.stopAttempt(hostId, input.run.id, launchId)
+      .then(({ confirmed_exit }) => {
+        if (!confirmed_exit) process.stderr.write(`[runs] ${reason} could not confirm exit for ${input.run.id}\n`);
+      })
+      .catch(error => process.stderr.write(`[runs] ${reason} stop failed for ${input.run.id}: ${String(error)}\n`));
+  };
   try {
     // The model observations, in the order they arrived, and a fallback report, started on receipt and never queued
     // behind them (`launchModelWrites`).
@@ -1491,11 +1554,15 @@ async function runRemoteHostCliAdapter(
         if (drafts.length > 0) void input.thread_event_sink?.(drafts);
       },
       on_text_delta: (delta) => {
+        input.text_delta_sink?.(delta);
         const drafts = threadEvents.pushAcpTextDelta(delta);
         if (drafts.length > 0) void input.thread_event_sink?.(drafts);
       },
       on_usage_checkpoint: providerBinding ? undefined : usage => {
         void input.usage_checkpoint_sink?.({ usage, launchId, installation });
+      },
+      on_session_progress: ({ session_id: sessionId, context_window: contextWindow }) => {
+        void input.session_checkpoint_sink?.({ launchId, sessionId, contextWindow });
       },
       on_model_selected: (model) => modelWrites.selected(model),
       on_model_fallback: (report) => modelWrites.fellBack(report),
@@ -1517,6 +1584,10 @@ async function runRemoteHostCliAdapter(
         }]);
       },
     });
+    if (toolFree) {
+      if (!stdioController) throw new Error("A tool-free Run needs a protocol controller");
+      toolGuard = withoutTools(stdioController, { refusal: "This Run may use no tools", stop: () => stopThisLaunch("tool refusal") });
+    }
     const controller = stdioController;
     if (input.invocation_delivery && controller && input.run.session_id) {
       let yieldTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1527,12 +1598,7 @@ async function runRemoteHostCliAdapter(
           // A runtime may ignore ACP cancellation while compacting. Stop only this launch;
           // a late timer must never reach the resumed attempt of the same logical Run.
           yieldTimer = setTimeout(() => {
-            void registry.stopAttempt(hostId, input.run.id, launchId, 5_000, false)
-              .then(confirmed => confirmed || registry.stopAttempt(hostId, input.run.id, launchId, 2_000, true))
-              .then(confirmed => {
-                if (!confirmed) process.stderr.write(`[runs] dependency yield could not confirm exit for ${input.run.id}\n`);
-              })
-              .catch(error => process.stderr.write(`[runs] dependency yield stop failed for ${input.run.id}: ${String(error)}\n`));
+            stopThisLaunch("dependency yield");
           }, 5_000);
           yieldTimer.unref?.();
         }
@@ -1573,7 +1639,7 @@ async function runRemoteHostCliAdapter(
     run_id: input.run.id,
     stdin: rendered.stdin,
     process_registry: input.process_registry,
-    stdio_controller: stdioController,
+    stdio_controller: toolGuard?.controller ?? stdioController,
     // ACP consumes protocol frames directly. Only a controller-less launch needs raw output.
     on_stdout_chunk: stdioController ? undefined : (chunk) => { stdoutText += chunk; },
     on_stderr_chunk: (chunk) => {
@@ -1620,9 +1686,9 @@ async function runRemoteHostCliAdapter(
   const completedNormally = result.returncode === 0 && (!protocolResult || (protocolResult.completed && !protocolResult.error));
   const reportedOutputTokens = (protocolResult?.usage?.output_tokens ?? 0) > 0
     || protocolResult?.model_usage?.some(row => (row.usage.output_tokens ?? 0) > 0);
-  const replyQuotaFailure = completedNormally && protocolResult?.single_text_reply && !protocolResult.failure
+  const replyRefusal = completedNormally && protocolResult?.single_text_reply && !protocolResult.failure
     && !reportedOutputTokens && !providerBinding && !result.timed_out && !result.failure_code && !stopRequested()
-    ? quotaFailureFromCompletedAcpReply(spec.runtime_key, protocolResult.text, new Date(completedAt))
+    ? refusalFromCompletedAcpReply(spec.runtime_key, protocolResult.text, new Date(completedAt))
     : undefined;
   const startupFailure: AcpRuntimeFailure | undefined = !completedNormally && spec.runtime_key === "claude_code"
     && !providerBinding && result.startup_failure ? {
@@ -1634,7 +1700,7 @@ async function runRemoteHostCliAdapter(
     } : undefined;
   const failure = protocolResult?.failure
     ? withAcpFailureTimezone(spec.runtime_key, protocolResult.failure, result.time_zone)
-    : startupFailure ?? replyQuotaFailure;
+    : startupFailure ?? replyRefusal;
   const resumedSessionInvalid = Boolean(
     input.resume_session_id
     && protocolResult
@@ -1642,7 +1708,7 @@ async function runRemoteHostCliAdapter(
   );
   traceState.acpPromptSent = Boolean(protocolResult?.prompt_sent || (protocolResult?.acp_prompt_count ?? 0) > 0);
   traceState.acpPromptCount = protocolResult?.acp_prompt_count ?? 0;
-  traceState.acpTurnCompleted = Boolean(completedNormally && !replyQuotaFailure);
+  traceState.acpTurnCompleted = Boolean(completedNormally && !replyRefusal);
   traceState.acpLastPhase = protocolResult?.last_phase ?? null;
   traceState.resumedSessionInvalid = resumedSessionInvalid;
   const measurement = protocolResult
@@ -1660,7 +1726,7 @@ async function runRemoteHostCliAdapter(
     await bindings?.observeDroppedSessionConfig?.(input.run.id, input.run.space_id, droppedSessionConfig)
       .catch(() => undefined);
   }
-  const observedSessionConfigOptions = observedLaunchScope && completedNormally && !replyQuotaFailure && !providerBinding
+  const observedSessionConfigOptions = observedLaunchScope && completedNormally && !replyRefusal && !providerBinding
     ? protocolResult?.observed_session_config_options ?? []
     : [];
   if (observedLaunchScope && observedSessionConfigOptions.length > 0) {
@@ -1698,7 +1764,7 @@ async function runRemoteHostCliAdapter(
     // worktree stood at when it started — the base its verification diffs
     // against and what the Run's settle squashes from (ADR 0016 §11).
     ...(result.task_worktree ? { task_worktree: result.task_worktree } : {}),
-    ...(isolated?{execution_workspace_ref:isolated.ref}:{}),
+    ...(isolated&&!observing?{execution_workspace_ref:isolated.ref}:{}),
     execution_workspace_access:input.workspace_access??[],
     execution_workspace_location:input.workspace??null,
     ...(result.execution_workspace_reports?{execution_workspace_reports:result.execution_workspace_reports}:{}),
@@ -1795,7 +1861,7 @@ async function runRemoteHostCliAdapter(
       model_usage: measurement.model_usage,
     };
   }
-  const success = completedNormally && !replyQuotaFailure;
+  const success = completedNormally && !replyRefusal && !toolGuard?.usedTools();
   if (override.wechat_personal_reply === true && modelSwitchDb) {
     // Record only evidence from this settled launch. A configuration echo can
     // name an alias, a previous turn's model, or a selection the runtime bypassed.
@@ -1811,7 +1877,7 @@ async function runRemoteHostCliAdapter(
     runtime_key: spec.runtime_key,
     adapter_kind: "local_cli",
     success,
-    output_text: replyQuotaFailure ? "" : protocolResult?.text ?? stdoutText,
+    output_text: replyRefusal ? "" : protocolResult?.text ?? stdoutText,
     output_json: {
       runtime_key: spec.runtime_key,
       external_session_id: measurement.external_session_id,
@@ -1828,6 +1894,10 @@ async function runRemoteHostCliAdapter(
     exit_code: result.returncode,
     error_code: success
       ? null
+      : toolGuard?.usedTools()
+        ? "tool_use_refused"
+      : closedAnswerModel(input.run) && protocolResult?.model_selection_refused
+        ? AGENT_MODEL_REFUSED
       : resumedSessionInvalid
         ? "runtime_session_invalid"
         : result.failure_code === "sandbox_runner_unavailable" ? "sandbox_runner_unavailable"
@@ -1843,7 +1913,7 @@ async function runRemoteHostCliAdapter(
       ? null
       : protocolResult?.error
         ?? startupFailure?.message
-        ?? replyQuotaFailure?.message
+        ?? replyRefusal?.message
         ?? `Process exited with code ${result.returncode}${result.stderr ? `: ${result.stderr}` : ""}`,
     started_at: startedAt,
     completed_at: completedAt,
@@ -1925,40 +1995,6 @@ export function withTaskWorktree(
   return location ? { ...location, worktree: { task_id: taskId, ...(mergeId ? { merge_id: mergeId } : {}) } } : undefined;
 }
 
-/**
- * The merge whose conflict this Run resolves (ADR 0016 §11):
- * it works in the Task worktree as the merge left it, and is never settled.
- */
-export function taskMergeIdOf(run: { contract_snapshot_json?: unknown }): string | null {
-  const contract = run.contract_snapshot_json;
-  if (!contract || typeof contract !== "object" || Array.isArray(contract)) return null;
-  const mergeId = (contract as Record<string, unknown>).task_merge_id;
-  return typeof mergeId === "string" && mergeId.length > 0 ? mergeId : null;
-}
-
-interface TaskWorktreeRun {
-  execution_workspace?: import("@rainver/protocol").ExecutionWorkspaceRef;
-  execution_workspace_location?:LaunchWorkspace;
-  contract_snapshot_json?: unknown;
-  run_type?: string | null;
-  required_sandbox_level?: string | null;
-}
-
-/**
- * The Task a Run executes, when it is an execution Run that may write: its
- * contract came from a Task, it is an `agent` Run (not `planning`), and its
- * workspace is not `read_only` — the same line `dispatchIsolation` draws.
- */
-export function executionTaskId(run: TaskWorktreeRun): string | null {
-  if (run.run_type !== "agent" || run.required_sandbox_level === "read_only") return null;
-  const contract = run.contract_snapshot_json;
-  if (!contract || typeof contract !== "object" || Array.isArray(contract)) return null;
-  const source = (contract as Record<string, unknown>).source;
-  if (!source || typeof source !== "object" || Array.isArray(source)) return null;
-  const { kind, id } = source as Record<string, unknown>;
-  return kind === "task" && typeof id === "string" && id.length > 0 ? id : null;
-}
-
 export async function hostIsStrict(databaseUrl: string | null | undefined, hostId: string, db?: Queryable): Promise<boolean> {
   if (!databaseUrl) return false;
   const result = await (db ?? getDbPool(databaseUrl))
@@ -2037,7 +2073,7 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
       media_type: string;
       size_bytes: number;
     }> = [],
-    /** The namespace policy a strict host applies; a trusted host ignores it. */
+    /** The namespace policy; a trusted host applies it to two kinds of launch only (`HostLaunchIsolationSchema`). */
     private readonly isolation: HostLaunchIsolation = { sandbox_mode: "read_write", egress_profile: "default" },
     /** Instance-selected public route for the built-in host; a trusted host ignores it. */
     private readonly egressTransport: HostEgressTransport = { mode: "direct" },
@@ -2160,8 +2196,8 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
     if (controller) void launchedPromise!.then(() => controller.start(sendToController));
     input.process_registry?.registerRemote?.(
       input.run_id,
-      () => { this.registry.sendTerminate(this.hostId, input.run_id, false); },
-      () => { this.registry.sendTerminate(this.hostId, input.run_id, true); },
+      () => { this.registry.sendTerminate(this.hostId, input.run_id, false, this.launchId); },
+      () => { this.registry.sendTerminate(this.hostId, input.run_id, true, this.launchId); },
     );
 
     // At an explicit time limit orchestration aborts the signal and then
@@ -2172,12 +2208,12 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
     let abandonTimer: ReturnType<typeof setTimeout> | undefined;
     const onDeadline = () => {
       abandonTimer = setTimeout(() => {
-        this.registry.sendTerminate(this.hostId, input.run_id, true);
-        this.registry.receiveComplete(
+        this.registry.sendTerminate(this.hostId, input.run_id, true, this.launchId);
+        this.registry.endDispatch(
           this.hostId,
           input.run_id,
-          { exit_code: -1, timed_out: true, error: "run_time_limit_reached" },
           this.launchId,
+          { exit_code: -1, timed_out: true, error: "run_time_limit_reached" },
         );
       }, REMOTE_TIME_LIMIT_ABANDON_MS);
       abandonTimer.unref?.();
@@ -2186,7 +2222,7 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
       // Unreachable while the check above and the dispatch share one tick;
       // kept so a launch that ever does race its deadline is stopped now,
       // not only when the abandon timer fires.
-      this.registry.sendTerminate(this.hostId, input.run_id, false);
+      this.registry.sendTerminate(this.hostId, input.run_id, false, this.launchId);
       onDeadline();
     } else input.deadline_signal?.addEventListener("abort", onDeadline, { once: true });
 

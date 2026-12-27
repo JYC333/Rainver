@@ -35,11 +35,9 @@ import {
   ACTIVITY_PROJECTION, NOTE_BODY_PROJECTION, NOTE_BODY_READS, NOTIFICATIONS_PROJECTION, READER_ANNOTATION_PROJECTION, READER_BODY_PROJECTION, READER_DISCUSSION_PROJECTION, READER_POSITION_PROJECTION, REVIEW_SUMMARY_PROJECTION, SOURCE_LINK_PROJECTION, RESEARCH_CARRYING_READS, RESEARCH_INPUT_PROJECTION, TASK_EVALUATION_PROJECTION, TASK_EVENT_LINK_PROJECTION, TASK_GATE_PROJECTION, TASK_GATED_READS, TASK_INQUIRY_LINK_PROJECTION, TASK_WORK_PROJECTION, launchDestinationFor, personalSourceRelease, recordedLaunchRun, type SourceDependencies, type SourceDependencyCollector,
 } from "./personalSourceRelease.js";
 import type { RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
-import {
-  ACCOUNT_SCAN_PROJECTION, ACCOUNT_SCAN_PROJECTION_KEY, egressSettingsFence, lockSourceSpaces, NOTES_SEARCH_PROJECTION, NOTES_SEARCH_PROJECTION_KEY, NOTES_SEARCH_WITHHOLDING, NOTES_SEARCH_WITHHOLDING_KEY, personalAssistantLockKey, recordModelContextSources,
-  ROW_HINT_PROJECTION, ROW_HINT_PROJECTION_KEY, ROW_PASSAGE_READS, sourceVerdict, type SourceVerdict,
-} from "./personalModelSources.js";
-import { recordRunContentEgress } from "../crossSpaceRetrieval/service.js";
+import { ACCOUNT_SCAN_PROJECTION, ACCOUNT_SCAN_PROJECTION_KEY, NOTES_SEARCH_PROJECTION, NOTES_SEARCH_PROJECTION_KEY, NOTES_SEARCH_WITHHOLDING, NOTES_SEARCH_WITHHOLDING_KEY, personalAssistantLockKey, recordModelContextSources, ROW_HINT_PROJECTION, ROW_HINT_PROJECTION_KEY, ROW_PASSAGE_READS } from "./personalModelSources.js";
+import { egressSettingsFence, lockSourceSpaces, sourceVerdict, type SourceVerdict } from "./sourceSpaceEgress.js";
+import { recordRunContentEgress } from "../crossSpaceRetrieval/requestService.js";
 import { egressGroup } from "../crossSpaceRetrieval/egressNotificationPointers.js";
 import { ContentAccessAuditService } from "../contentAccess/audit.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";

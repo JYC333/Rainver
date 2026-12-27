@@ -4,17 +4,20 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
 import ArtifactsPage from '../ArtifactsPage'
-import { artifactsApi, knowledgeApi } from '../../../api/client'
+import { allSpacesApi, artifactsApi, knowledgeApi } from '../../../api/client'
 import type { Artifact } from '../../../types/api'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
-vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Research Space' }) }))
+let activeSpaceId: string | null = 'space-1'
+const spaces = [{ id: 'space-1', name: 'Research Space', type: 'team' }, { id: 'space-2', name: 'Family', type: 'household' }]
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId, activeSpaceName: 'Research Space', spaces }) }))
 vi.mock('../../../core/spaceNav', async () => {
   const { Link } = await import('react-router-dom')
-  return { SpaceLink: ({ to, children, ...props }: { to: string; children: ReactNode }) => <Link to={to} {...props}>{children}</Link> }
+  return { SpaceLink: ({ to, spaceId, children, ...props }: { to: string; spaceId?: string; children: ReactNode }) => <Link to={activeSpaceId ? to : `/spaces/${spaceId}${to}`} {...props}>{children}</Link> }
 })
 vi.mock('../../../components/ProjectFolderSelectors', () => ({ ProjectFolderSelectors: () => null }))
 vi.mock('../../../api/client', () => ({
+  allSpacesApi: { list: vi.fn() },
   artifactsApi: { list: vi.fn(), export: vi.fn() },
   knowledgeApi: { diagnosticsReport: vi.fn(), explain: vi.fn(), calibrationDecision: vi.fn() },
 }))
@@ -23,7 +26,7 @@ function artifact(id: string, title: string, artifact_type: string): Artifact {
   return {
     id, space_id: 'space-1', run_id: null, proposal_id: null, artifact_type, surface_role: 'operational', title,
     mime_type: 'application/json', exportable: true, preview: false, storage_ref: null, storage_path: null,
-    has_inline_content: true, created_at: '2026-07-19T00:00:00.000Z', updated_at: '2026-07-19T00:00:00.000Z',
+    has_inline_content: true, has_file: false, created_at: '2026-07-19T00:00:00.000Z', updated_at: '2026-07-19T00:00:00.000Z',
   }
 }
 
@@ -45,7 +48,31 @@ function renderPage() {
 describe('ArtifactsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    activeSpaceId = 'space-1'
     vi.mocked(artifactsApi.list).mockResolvedValue({ items: [artifact('a-1', 'Context brief', 'context_brief')], total: 1, limit: 100, offset: 0 })
+  })
+
+  it('lists the artifacts of every Space, and reports only in the Space the person names', async () => {
+    activeSpaceId = null
+    vi.mocked(allSpacesApi.list).mockResolvedValue({
+      items: [{ ...artifact('a-2', 'Family plan', 'report'), space_id: 'space-2' }], total: 101, limit: 100, offset: 0, has_more: true, spaces: [],
+    } as never)
+    vi.mocked(knowledgeApi.diagnosticsReport).mockResolvedValue({ artifact_id: 'r-1', diagnostic_codes: [] } as never)
+    renderPage()
+    expect(await screen.findByRole('link', { name: 'Family plan' })).toHaveAttribute('href', '/spaces/space-2/artifacts/a-2')
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    expect(artifactsApi.export).toHaveBeenCalledWith('a-2', { project_folder_id: undefined }, { spaceId: 'space-2' })
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+    await waitFor(() => expect(allSpacesApi.list).toHaveBeenLastCalledWith('artifacts', expect.objectContaining({ offset: 100 })))
+
+    const generate = screen.getByRole('button', { name: 'Generate' })
+    expect(generate).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Space' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Research Space' }))
+    fireEvent.click(generate)
+    await waitFor(() => expect(knowledgeApi.diagnosticsReport).toHaveBeenCalledWith(expect.anything(), { spaceId: 'space-1' }))
+    expect(await screen.findByRole('link', { name: 'Open generated diagnostics report' })).toHaveAttribute('href', '/spaces/space-1/artifacts/r-1')
+    expect(artifactsApi.list).not.toHaveBeenCalled()
   })
 
   it('keeps known artifact types available after applying a filter', async () => {
@@ -80,7 +107,7 @@ describe('ArtifactsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'All types' }))
     fireEvent.click(screen.getByRole('option', { name: 'report' }))
     expect(await screen.findByText('Recent report')).toBeInTheDocument()
-    expect(artifactsApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0, artifact_type: 'report' }))
+    expect(artifactsApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0, artifact_type: 'report' }), { spaceId: 'space-1' })
   })
 
   it('tells the person when the eval delta cannot be parsed instead of failing silently', async () => {
@@ -156,7 +183,7 @@ describe('ArtifactsPage', () => {
     fireEvent.change(screen.getByDisplayValue('30'), { target: { value: '0.5' } })
     fireEvent.change(screen.getByDisplayValue('200'), { target: { value: '2000' } })
     fireEvent.click(screen.getByRole('button', { name: 'Generate' }))
-    expect(knowledgeApi.diagnosticsReport).toHaveBeenCalledWith(expect.objectContaining({ window_days: 1, limit: 1000 }))
+    expect(knowledgeApi.diagnosticsReport).toHaveBeenCalledWith(expect.objectContaining({ window_days: 1, limit: 1000 }), { spaceId: 'space-1' })
 
     expect(await screen.findByText('Eval report')).toBeInTheDocument()
     expect(screen.getByTestId('location')).toHaveTextContent('artifact_type=retrieval_eval_report')

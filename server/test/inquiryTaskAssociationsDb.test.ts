@@ -25,7 +25,7 @@ import {registerInquirySystemActionExecutors} from '../src/modules/inquiry/inqui
 import type {SystemActionExecutor} from '../src/modules/systemActions/gateway.js';
 import type {SystemActionId} from '@rainver/protocol';
 import type {AgentRunRecord} from '../src/modules/runs/repository.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 const db=useTestDatabase(import.meta.filename);
 let space:string,owner:string,project:string,thread:string,app:FastifyInstance|undefined;
 const identity=()=>({spaceId:space,userId:owner});

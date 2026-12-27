@@ -38,7 +38,7 @@ export function hostProblems(host: Host, provisioning: HostProvisioning | undefi
   if (state === 'failed') problems.push({ key: 'provisioning_failed' })
   else if (state === 'queued' || state === 'installing') problems.push({ key: 'provisioning_pending' })
   const installations = host.capabilities_json?.installations ?? {}
-  const loggedOut = Object.values(installations).flat().filter(entry => entry?.logged_in === false).length
+  const loggedOut = Object.values(installations).flat().filter(entry => entry?.logged_in === false && !entry.native_account?.disabled).length
   if (loggedOut > 0) problems.push({ key: 'runtime_logged_out', count: loggedOut })
   return problems
 }

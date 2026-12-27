@@ -1,20 +1,21 @@
 import { monitoringDeliveryCandidates } from '../../sources/monitoring/delivery.js';
+import { isMonitoringFailureReason } from './failureReasons.js';
 import { monitoringRecentCoverage } from '../../sources/monitoring/coverage.js';
 import { monitoringAcquisitionPlans } from '../../sources/monitoring/recent.js';
 import { MonitoringAdmissionError, monitoringAdmissionReason, monitoringAdmissionRunReason, checkMonitoringPermission } from './admission.js';
 import { JobDeferredError } from '../../jobs/handlerRegistry.js';
 import type { ServerConfig } from '../../../config.js';
 import { getDbPool } from '../../../db/pool.js';
-import { tryWithDedicatedSessionAdvisoryLock } from '../../../db/advisoryLock.js';
+import { tryWithJobAdvisoryLock } from '../../jobs/jobLock.js';
+import { SourceDispatchCapacityError } from '../../sources/sourceDispatchExecution.js';
 import type { JobHandlerRegistry } from '../../jobs/handlerRegistry.js';
 import { withQueryableTransaction, type Queryable, type SpaceUserIdentity } from '../../routeUtils/common.js';
-import { assertProjectWriter } from '../access.js';
 import { getVersion, versionOut } from './repository.js';
 import { requireMonitoringSource } from './service.js';
 import { SourceGrantRunsReached, admitSourceWorkRun } from '../../projectResources/sourceWork.js';
 import { PROJECT_MONITORING_OUTPUTS } from '@rainver/protocol';
 import { monitoringRunLock } from './lifecycle.js';
-import { projectDailyLimits } from './budget.js';
+import { monitoringExecutionBasis, projectDailyLimits } from './budget.js';
 import { SourceBackfillExecutionService } from '../../sources/sourceBackfillExecutionService.js';
 import { SourceExtractionWorker } from '../../sources/extractionWorker.js';
 import { SourceAnnotationService } from '../../sourceAnnotation/service.js';
@@ -41,20 +42,28 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
   }>(`SELECT project_id,created_by_user_id,progress_json,status FROM project_operations WHERE id=$1 AND space_id=$2 AND progress_json->>'purpose'='information_monitoring'`, [operationId, spaceId]);
   const op = lookup.rows[0];
   if (!op || op.status !== 'active') return;
+  // The person this collection runs as is its basis, read live below before every step — never who started it (ADR 0040).
   const identity = {
     spaceId,
-    userId: op.created_by_user_id
+    userId: ''
   };
   const monitoringId = typeof op.progress_json.monitoring_id === 'string' ? op.progress_json.monitoring_id : null;
   if (!monitoringId) return;
   // One collection at a time per monitoring; the Project's other monitorings collect beside it.
-  const lock = await tryWithDedicatedSessionAdvisoryLock(db, monitoringRunLock(spaceId, monitoringId), async () => {
+  const lock = await tryWithJobAdvisoryLock(db, monitoringRunLock(spaceId, monitoringId), async () => {
     const current = await db.query(`SELECT 1 FROM project_operations WHERE id=$1 AND space_id=$2 AND status='active'`, [operationId, spaceId]);
     if (!current.rows.length) return;
     let reason: string | null = null;
     try {
-      await checkMonitoringPermission(() => assertProjectWriter(db, spaceId, op.project_id, identity.userId));
       const version = await getVersion(db, spaceId, op.project_id, String(op.progress_json.version_id));
+      // The person it runs as is re-read before every step that acts as them (ADR 0040): a handover mid-run continues as
+      // the new responsible person, a lost basis stops it here — the person read at the start never carries on.
+      const rebase = async () => { identity.userId = await monitoringExecutionBasis(db, { spaceId, projectId: op.project_id, channelId: version.source_channel_id, monitoringId }); };
+      // At start, the public work decision as the monitoring itself (the same basis, `workSubjects.ts`), then its person.
+      const { workCapabilityRefusal } = await import('../../access/workSubjects.js');
+      const refused = await workCapabilityRefusal(db, 'project_monitoring', spaceId, monitoringId, 'execute');
+      if (refused) throw new MonitoringAdmissionError(refused.decision.reason === 'project_not_active' ? 'project_inactive' : refused.decision.reason === 'paused' ? 'paused' : 'permission_changed');
+      await rebase();
       const cfg = versionOut(version).config;
       let connectorKey = 'arxiv_api';
       await checkMonitoringPermission(async () => {connectorKey = (await requireMonitoringSource(db, identity, op.project_id, version.source_channel_id, version.query_fingerprint, { kind: 'run', monitoringId })).connector_key;}, 'source_changed');
@@ -69,8 +78,11 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
       for (const planId of plans) {
         // Re-open due quota/transient pauses without touching the persisted window or cap.
         await db.query(`UPDATE source_backfill_plans SET status='approved',next_eligible_at=NULL WHERE id=$1 AND space_id=$2 AND status='paused' AND (next_eligible_at IS NULL OR next_eligible_at<=now())`, [planId, spaceId]);
+        // A page this collection dispatched but never started (it was deferred, or its worker died) is still its own.
+        const unstarted = (await db.query<{ job_id: string }>(`SELECT s.extraction_job_id AS job_id FROM source_backfill_segments s JOIN extraction_jobs e ON e.id=s.extraction_job_id AND e.space_id=s.space_id
+          WHERE s.space_id=$1 AND s.plan_id=$2 AND s.status='running' AND e.status='pending' AND e.metadata_json->>'monitoring_operation_id'=$3 ORDER BY s.seq`, [spaceId, planId, operationId])).rows;
         while (pages < cfg.batch.pages) {
-          const dispatch = (await backfill.executeNext(spaceId, planId)) as {
+          const dispatch = unstarted.shift() ?? (await backfill.executeNext(spaceId, planId)) as {
             job_id?: string;
           } | null;
           if (!dispatch?.job_id) break;
@@ -91,6 +103,7 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
               break;
             }
           } catch (error) {
+            if (error instanceof SourceDispatchCapacityError) throw error;
             reason = error instanceof MonitoringAdmissionError ? monitoringAdmissionRunReason(error.reason) : 'source_failed';
             break;
           }
@@ -100,6 +113,7 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
         if (reason && reason !== 'source_failed' || remainingRecent.rows.length) break;
       }
       if (!(await phase(db, spaceId, operationId, 'processing'))) return;
+      await rebase();
       const candidates = await monitoringCandidates(db, identity, op.project_id, version, undefined, {
         pendingOnly: true
       });
@@ -119,6 +133,7 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
           source_item_id: string;
         }>(`SELECT source_item_id FROM source_item_annotations WHERE space_id=$1 AND source_item_id=ANY($2::varchar[]) AND status='pending'`, [spaceId, batch]);
         if (missing.rows.length) {
+          await rebase();
           const result = await new SourceAnnotationService(db, config).annotatePendingBatch(spaceId, {
             itemIds: missing.rows.map(r => r.source_item_id),
             agentId: cfg.agent_id,
@@ -132,6 +147,7 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
           source_item_id: string;
         }>(`SELECT a.source_item_id FROM source_item_annotations a WHERE a.space_id=$1 AND a.source_item_id=ANY($2::varchar[]) AND a.status='succeeded' AND NOT EXISTS(SELECT 1 FROM source_post_processing_item_decisions d WHERE d.space_id=a.space_id AND d.source_item_id=a.source_item_id AND d.rule_id=$3)`, [spaceId, batch, version.rule_id]);
         if (ready.rows.length) {
+          await rebase();
           const result = await new SourcePostProcessingService(db, config).runRuleForItems({
             spaceId,
             ruleId: version.rule_id!,
@@ -163,6 +179,8 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
         reason = !remaining.rows.some(row=>row.plan_id!==version.backfill_plan_id) && Number(total.rows[0]?.consumed) >= cfg.total_candidates ? 'history_cap_reached' : (['candidates', 'pages', 'source_requests', 'model_runs'] as const).some(key => (used[key] ?? 0) >= cfg.batch[key] || (daily.rows[0]?.used[key] ?? 0) >= Math.min(cfg.daily[key], projectDaily?.[key] ?? Infinity)) ? 'quota_paused' : 'coverage_partial';
       }
     } catch (error) {
+      // The page was not started: the operation stays open and this Job resumes it.
+      if (error instanceof SourceDispatchCapacityError) throw new JobDeferredError(error.message, 5000);
       reason = error instanceof MonitoringAdmissionError ? monitoringAdmissionRunReason(error.reason) : 'processing_failed';
     }
     await seal(db, identity, op.project_id, operationId, reason);
@@ -174,6 +192,7 @@ async function phase(db: Queryable, spaceId: string, id: string, value: string) 
   return changed.rows.length > 0;
 }
 async function seal(db: Queryable, identity: SpaceUserIdentity, projectId: string, operationId: string, reason: string | null) {
+  let sealRefused = false;
   await withQueryableTransaction(db, async tx => {
     await tx.query(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, [`monitoring-delivery:${identity.spaceId}:${projectId}`]);
     const op = await tx.query<{
@@ -182,7 +201,16 @@ async function seal(db: Queryable, identity: SpaceUserIdentity, projectId: strin
     }>(`SELECT progress_json,status FROM project_operations WHERE id=$1 AND space_id=$2 FOR UPDATE`, [operationId, identity.spaceId]);
     if (op.rows[0]?.status !== 'active') return;
     const version = await getVersion(tx, identity.spaceId, projectId, String(op.rows[0].progress_json.version_id));
-    const delivery = op.rows[0].progress_json.run_kind && op.rows[0].progress_json.run_kind !== 'initial' ? [] : await monitoringDeliveryCandidates(tx, identity.spaceId, projectId, new Date(0).toISOString(), new Date().toISOString(), versionOut(version).config.recommendation_count, version.rule_id);
+    // The seal delivers only on the basis still standing (ADR 0040): an archive, a pause or the Source's owner leaving
+    // since the last dispatch delivers nothing more, and says why.
+    try {
+      await monitoringExecutionBasis(tx, { spaceId: identity.spaceId, projectId, channelId: version.source_channel_id, monitoringId: String(op.rows[0].progress_json.monitoring_id ?? version.monitoring_id) });
+    } catch (error) {
+      if (!(error instanceof MonitoringAdmissionError)) throw error;
+      reason = monitoringAdmissionRunReason(error.reason);
+      sealRefused = true;
+    }
+    const delivery = sealRefused || (op.rows[0].progress_json.run_kind && op.rows[0].progress_json.run_kind !== 'initial') ? [] : await monitoringDeliveryCandidates(tx, identity.spaceId, projectId, new Date(0).toISOString(), new Date().toISOString(), versionOut(version).config.recommendation_count, version.rule_id);
     const selected = delivery.map(item => item.source_item_id);
     const coverage = await monitoringRecentCoverage(tx, identity.spaceId, version.source_channel_id);
     const finalReason = reason ?? (op.rows[0].progress_json.run_kind !== 'initial' && !['completed', 'no_new', 'current_only'].includes(coverage) ? coverage : null);
@@ -207,5 +235,18 @@ async function seal(db: Queryable, identity: SpaceUserIdentity, projectId: strin
       as_of: new Date().toISOString()
     };
     await tx.query(`UPDATE project_operations SET status='completed',progress_json=progress_json||$3::jsonb,updated_at=now() WHERE id=$1 AND space_id=$2`, [operationId, identity.spaceId, JSON.stringify(result)]);
+    // The run record (ADR 0040, `access/workRuns.ts`) for the monitoring version this run ran: a processing or admission
+    // failure fails it; recommendations or new candidates it took are what it wrote; "nothing new" is a real no match.
+    const progress = op.rows[0].progress_json as { monitoring_id?: unknown; run_kind?: unknown; version_id?: unknown; used?: { candidates?: number } };
+    const monitoringId = typeof progress.monitoring_id === 'string' ? progress.monitoring_id : null;
+    if (monitoringId) {
+      const failed = isMonitoringFailureReason(reason);
+      const outcome = failed ? 'failed' as const : selected.length > 0 || (progress.used?.candidates ?? 0) > 0 ? 'wrote' as const
+        : coverage === 'no_new' ? 'no_match' as const : 'unverified' as const;
+      const { recordWorkRunFinished } = await import('../../access/workRuns.js');
+      await recordWorkRunFinished(tx, { spaceId: identity.spaceId, category: 'project_monitoring', itemId: monitoringId, configVersion: String(progress.version_id ?? version.id),
+        trigger: progress.run_kind === 'check' || progress.run_kind === 'initial' ? 'manual' : 'scheduled', runKey: `monitoring_operation:${operationId}`,
+        outcome, failureCode: failed ? reason : null });
+    }
   });
 }

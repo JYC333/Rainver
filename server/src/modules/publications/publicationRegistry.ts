@@ -124,7 +124,7 @@ const artifactAdapter: PublicationAdapter = {
   schemaVersion: 1,
   async serialize(db, sourceSpaceId, resourceId) {
     const result = await db.query<Record<string, unknown>>(
-      `SELECT artifact_type, title, content, storage_ref, storage_path, mime_type,
+      `SELECT artifact_type, title, content, storage_ref, storage_path, file_version_id, mime_type,
               exportable, export_formats_json, canonical_format, preview,
               relevant_period_start::text, relevant_period_end::text,
               trust_level
@@ -135,14 +135,14 @@ const artifactAdapter: PublicationAdapter = {
     );
     const row = result.rows[0];
     if (!row) throw new HttpError(404, "Content not found");
-    if (row.storage_ref != null || row.storage_path != null || typeof row.content !== "string") {
+    if (row.storage_ref != null || row.storage_path != null || row.file_version_id != null || typeof row.content !== "string") {
       throw new HttpError(422, "Only inline artifacts can be published");
     }
     return artifactSnapshotSchema.parse({
       schema_version: 1,
       resource_type: "artifact",
       title: row.title,
-      payload: withoutKeys(row, ["storage_ref", "storage_path"]),
+      payload: withoutKeys(row, ["storage_ref", "storage_path", "file_version_id"]),
     });
   },
   async importSnapshot(db, context, snapshot) {

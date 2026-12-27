@@ -1,6 +1,7 @@
 import { useReducer } from 'react'
 import type { GraphLayoutSource, GraphRendererMode, GraphViewAction, GraphViewState } from '../types'
 import type { GraphProjectionLayoutMode } from '@rainver/protocol'
+import { isRecord } from '../../../lib/values'
 
 export const DEFAULT_GRAPH_VIEW_STATE: GraphViewState = {
   selectedNodeId: null,
@@ -112,10 +113,6 @@ function setListMembership<K extends 'hiddenEdgeKinds'>(
   if (member) values.add(value)
   else values.delete(value)
   return { ...state, [key]: Array.from(values).sort() }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
 function nullableString(value: unknown): string | null {

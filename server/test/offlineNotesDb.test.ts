@@ -13,7 +13,7 @@ import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { loadConfig } from "../src/config.js";
 import { OFFLINE_ATTACHMENT_MAX_BYTES, OFFLINE_NOTE_DENIED, OFFLINE_SCOPE_CHANGED } from "@rainver/protocol";
 import { initialState } from "../src/modules/knowledge/offlineBody.js";
-import { __setProviderHttpClientForTests } from "../src/modules/providers/index.js";
+import { __setProviderHttpClientForTests } from "../src/modules/providers/invocation/invocation.js";
 import { updateSpaceRetrievalSettings } from "../src/modules/retrieval/settings.js";
 import { seedTestModelProvider } from "./support/providerTaskFixture.js";
 import { openAiChatResponse } from "./support/piAiHttp.js";
@@ -361,7 +361,9 @@ it("preserves duplicate IDs only at their ancestor positions", async () => {
     ...block("dup", "x"), content: [{ type: "text", text: "x", marks: [{ type: "link", attrs: { href } }] }],
   }));
   const legacy = { type: "doc", content: [...old, block("last", "original")] };
-  const note = String((await repo.createNote(identity, { title: "old", content_json: legacy })).id);
+  const note = String((await repo.createNote(identity, { title: "old" })).id);
+  // Duplicate IDs originated before online writes validated document structure.
+  await db.pool.query("UPDATE notes SET content_json=$2 WHERE object_id=$1", [note, legacy]);
   const { base } = (await call({ action: "read", note })).note;
   const edit = (value: object) => push(note, { kind: "edit", base, slots: { 4: value }, length: 5 });
   await call(edit(block("dup", "more")), 422);
@@ -403,6 +405,15 @@ it("accepts editor links after insertions, removals, inline edits and initial bl
   expect((await call(push(randomUUID(), { kind: "create", title: "new links", body: legacy }))).result).toBe("applied");
 });
 
+it("keeps a reference to an annotation in an offline edit, by its id alone", async () => {
+  const reference = { type: "readingExcerpt", attrs: { blockId: "quote", excerptId: randomUUID() } };
+  const note = randomUUID();
+  const { base } = (await call(push(note, { kind: "create", title: "read", body: { type: "doc", content: [block("a", "mine"), { ...reference, attrs: { ...reference.attrs, quote: "must not persist" } }] } }))).note;
+  const saved = (await call(push(note, { kind: "edit", base, length: 2, slots: { 0: block("a", "edited") } }))).note;
+  expect(saved.detail.content_json.content).toEqual([block("a", "edited"), reference]);
+  await call(push(randomUUID(), { kind: "create", title: "nothing", body: { type: "doc", content: [{ type: "readingExcerpt", attrs: { blockId: "quote" } }] } }), 422);
+});
+
 it("rejects dangerous and control-character links and bounds the whole body", async () => {
   const document = (href: string) => ({ type: "doc", content: [{
     type: "paragraph", content: [{ type: "text", text: "link", marks: [{ type: "link", attrs: { href } }] }],
@@ -440,4 +451,28 @@ it("keeps the restore status of an archived note in Trash across offline reads",
   expect(downloaded.detail.restore_status).toBe("archived");
   const restored = (await call(push(note, { kind: "status", status: downloaded.detail.restore_status, base: downloaded.base }))).note;
   expect(restored.detail.status).toBe("archived");
+});
+
+it("preserves enriched Notes when a client using the old body schema attempts to save", async () => {
+  const original = await repo.createNote(identity, { title: "Rich compatibility", content_json: body });
+  const rich = { type: "doc", content: [
+    ...body.content,
+    { type: "noteCallout", attrs: { tone: "warning" }, content: [block("nested", "Preserve this warning")] },
+  ] };
+  await repo.updateNote(identity, String(original.id), {
+    expect_version: original.version, content_json: rich, content_schema_version: 2,
+  });
+  const loaded = await repo.getNote(identity, String(original.id));
+  expect(loaded?.content_schema_version).toBe(2);
+  await expect(repo.updateNote(identity, String(original.id), {
+    expect_version: loaded?.version, content_json: body, content_schema_version: 1,
+  })).rejects.toThrow(/Reload Rainver/);
+  const saved = await repo.getNote(identity, String(original.id));
+  expect(saved?.version).toBe(loaded?.version);
+  expect(saved?.plain_text).toContain("Preserve this warning");
+  await repo.updateNote(identity, String(original.id), { display_mode: "outline" });
+  const outline = await repo.getNote(identity, String(original.id));
+  expect(outline?.display_mode).toBe("outline");
+  expect(outline?.version).toBe(saved?.version);
+  expect(outline?.content_json).toEqual(saved?.content_json);
 });

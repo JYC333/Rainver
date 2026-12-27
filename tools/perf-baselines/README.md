@@ -1,4 +1,4 @@
-# Performance baselines (Project load, Reader, Run I/O, search)
+# Performance baselines (Project load, Reader, Run I/O, search, PWA, Agent attention)
 
 Reproducible measurements behind the changes on top of `1a88e2da7`. All data is
 synthetic; no instance, provider or production system is involved. Timings are
@@ -337,6 +337,69 @@ WebKit installed through it (15 entries) and reopened sign-in from the worker
 with the container stopped. No real deployment, reverse proxy or device was
 measured; Playwright's WebKit offline emulation still fails navigation in
 both builds.
+
+## ⑥ Agent attention (real PostgreSQL, and the built app in front of it)
+
+```sh
+cd server
+cp ../tools/perf-baselines/agentAttention.measure.ts test/zzAgentAttention.tmp.test.ts
+# On the server
+ATTENTION_OUT=/tmp/attention.json REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/zzAgentAttention.tmp.test.ts
+# What a person waits for: Chromium with the apps/web/dist of this checkout, in front of this server
+ATTENTION_BROWSER=1 ATTENTION_OUT=/tmp/attention-browser.json REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/zzAgentAttention.tmp.test.ts
+rm test/zzAgentAttention.tmp.test.ts
+```
+
+One person in three Spaces with 50, 500 or 1,500 conversations (`ATTENTION_SIZES`) of
+three finished exchanges each; one in 40 is still at work, and nearly all others hold an
+unread reply. HEAD is `59ad3b45e`, a copy of its tree with its own builds and the same
+harness, measured in turn on the same machine beside little other work (load 5 to 9 on
+32 cores). Medians of 3 to 10 on the server; in the browser of 5 with 50 conversations,
+and with more of 11 from three rounds of both builds. A fourth round is left out: other
+work held the machine at load 22 to 35, and single openings of one build differed by more
+than a factor of four. In ms unless given, `HEAD → change`.
+
+| On the server, by conversations | 50 | 500 | 1,500 |
+|---|---|---|---|
+| First frame, nothing stored or kept | 57 → 52 | 250 → 191 | 1,090 → 423 |
+| First frame from the stored summary, nothing kept | 4.0 → 4.0 | 20 → 22 | 51 → 58 |
+| Everybody left, one Run moved, somebody returns (HTTP) | 53 → 30 | 245 → 35 | 1,299 → 74 |
+| Connected: nothing changed | 0.8 → 1.0 | 0.6 → 0.7 | 0.6 → 1.9 |
+| Connected: one Run moved | 24 → 21 | 37 → 31 | 66 → 73 |
+| Connected: one reply changed | 39 → 41 | 144 → 139 | 244 → 249 |
+| For me, 50 rows | 3.1 → 2.8 | 2.5 → 4.4 | 3.0 → 3.6 |
+| Everything visible, 50 rows | 3.2 → 3.9 | 4.3 → 6.6 | 8.3 → 7.9 |
+| 50 conversation statuses | 1.4 → 2.1 | 1.8 → 3.1 | 2.3 → 2.2 |
+| Directory, read to its end: ms / requests / KB | 3.4 / 1 / 225 → 2.9 / 1 / 112 | 34 / 6 / 2,207 → 14 / 1 / 1,009 | 157 / 16 / 6,610 → 27 / 1 / 3,011 |
+
+| In the built app, by conversations | 50 | 500 | 1,500 |
+|---|---|---|---|
+| For me: first rows, nothing stored or kept, a browser that was never there | 1,256 → 1,275 | 1,688 → 1,482 | 2,556 → 1,768 |
+| For me: first rows, everybody left, one Run moved, opened again | 1,281 → 1,270 | 1,603 → 1,336 | 2,435 → 1,313 |
+| All conversations: a first number | 64 → 18 | 81 → 23 | 78 → 23 |
+| All conversations: every number as it stays | 64 → 18 | 295 → 96 | 847 → 135 |
+| Recent, where the three Spaces take 100, 300 and 2,000 ms: first rows / all three | 2,032 / 2,032 → 135 / 2,034 | | |
+
+In the browser every request takes 40 ms longer than loopback; the Shell's own requests
+and Recent's lists are synthetic, everything about attention is the server's answer. The
+first rows include the start of the app itself, the same in both builds and most of the
+time with 50 conversations.
+
+- **Cold.** The query for the facts carried the ids of all Runs on every row through its
+  last sort, which grew with the square of the history. They are now one value on the
+  first row.
+- **Coming back.** A person's projection is kept for five minutes after the last reader
+  has left, for all people together at most 12,000 Runs, and compared with every durable
+  revision before each use. HEAD had only the stored summary then, which any change voids.
+- **Directory.** It asks for outlines, up to 2,000 works in one request, where HEAD read
+  whole works 100 at a time, one page after the other. Its numbers also start from what
+  For me holds already.
+- **Recent.** Each Space shows its rows when it answers; the slowest sets only when the
+  list is complete.
+- **What it costs.** A page names the statuses of its conversations, so a list asks for
+  none of its own: 50 rows are 213 → 260 KB and a first frame 210 → 257 KB here, where
+  nearly every conversation has an unread version to name. Differences under about 5 ms,
+  and those of the connected reads, are within what repeated runs of one build differ by.
 
 ## Room polling and signed-in bundles (2026-12-01)
 

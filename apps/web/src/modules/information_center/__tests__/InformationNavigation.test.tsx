@@ -30,7 +30,7 @@ describe('Keeping a merged result', () => {
   beforeEach(() => vi.mocked(informationCenterApi.libraryKeep).mockReset())
 
   it('asks which origin to keep, sends only that one, and says precisely why one was refused', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     vi.mocked(informationCenterApi.libraryKeep)
       .mockRejectedValueOnce(new ApiRequestError('x', 409, 'operation_conflict', { error: { metadata: { code: 'information_library_blocked' } } }))
       .mockResolvedValueOnce({ entry_id: 'e1', status: 'retained' })
@@ -48,7 +48,7 @@ describe('Keeping a merged result', () => {
   })
 
   it('offers no choice for a single origin and reports a copy the person can no longer read', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     vi.mocked(informationCenterApi.libraryKeep).mockRejectedValueOnce(new ApiRequestError('gone', 404))
     render(<KeepButton item={item([copy({})])} />)
     expect(screen.queryByRole('combobox')).toBeNull()
@@ -70,7 +70,7 @@ describe('Project views of the Information Center', () => {
   })
 
   it('asks the server for this Project’s Sources only, counts what it returned and pages with Show more', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const source = (id: string, project: InformationSource['project'], state: InformationSource['state'] = 'healthy'): InformationSource => ({
       source_connection_id: id, name: `Source ${id}`, provider: 'RSS', space: { id: 'team', name: 'Lab', type: 'team' }, project, scope: project ? 'project' : 'personal',
       owner: { kind: 'you', name: null }, status: 'active', repair_status: 'ok', access_level: 'full', account: 'none', used: true, state, problem: null,
@@ -96,7 +96,7 @@ describe('Project views of the Information Center', () => {
 
 describe('Following something new', () => {
   it('offers a natural-language and an address example and carries the checked request into topic creation', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     vi.mocked(informationCenterApi.similar).mockReset().mockResolvedValue({ matches: [] })
     render(<MemoryRouter><NewFollow /></MemoryRouter>)
     await user.click(screen.getByRole('button', { name: 'Follow https://arxiv.org/list/cs.RO/new for new robotics papers' }))

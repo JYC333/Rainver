@@ -1,6 +1,7 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { JobWorker } from "../src/modules/jobs/worker.js";
@@ -632,7 +633,7 @@ describe("runToolGrantProvisioningDb", () => {
         [request.id],
       );
       expect(reconcileJob.rows).toHaveLength(1);
-      const queue = new PgJobQueueRepository(db.pool);
+      const queue = new PgJobQueueRepository(db.pool, settleRunBehindJob);
       const predecessor = await queue.enqueue({job_type:"agent_run", space_id:SPACE, user_id:USER, agent_id:AGENT, payload:{run_id:created.id}});
       expect((await queue.claimNextAgentRun("old-worker"))?.id).toBe(predecessor.id);
       expect(await queue.startJob(predecessor.id, "old-worker")).toBe(true);
@@ -645,7 +646,7 @@ describe("runToolGrantProvisioningDb", () => {
       registerAgentRunHandler(registry, loadConfig({
         SERVER_DATABASE_URL: db.connectionUri,
         SERVER_INTERNAL_TOKEN: "test-internal-token",
-      }));
+      }), settleRunBehindJob);
       const worker = new JobWorker(
         queue,
         registry,

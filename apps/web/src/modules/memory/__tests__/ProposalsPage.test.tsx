@@ -4,14 +4,17 @@ import { MemoryRouter, Routes, Route, useNavigate } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import type { Proposal } from '../../../types/api'
 
-const mocked = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), accept: vi.fn() }))
+const mocked = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), accept: vi.fn(), listAll: vi.fn(), activeSpaceId: 'space-1' as string | null }))
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Space One', userId: 'user-owner' }),
+  useSpace: () => ({ activeSpaceId: mocked.activeSpaceId, activeSpaceName: 'Space One', userId: 'user-owner', spaces: [
+    { id: 'space-1', name: 'Space One', type: 'personal' }, { id: 'space-2', name: 'Space Two', type: 'team' },
+  ] }),
 }))
 vi.mock('../../../components/ContentAccessControl', () => ({ ContentAccessControl: () => null }))
 vi.mock('../../../api/client', () => ({
+  allSpacesApi: { list: mocked.listAll },
   proposalsApi: { list: mocked.list, get: mocked.get, accept: mocked.accept, reject: vi.fn(), approveEgressGrantingUserProposal: vi.fn() },
 }))
 
@@ -38,6 +41,23 @@ function HistoryBack() {
 }
 
 describe('ProposalsPage', () => {
+  it('says what the list is for in the interface language, over all Spaces and inside one', async () => {
+    mocked.list.mockResolvedValue({ items: [], total: 0 })
+    mocked.listAll.mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0, has_more: false, spaces: [] })
+    try {
+      for (const spaceId of ['space-1', null]) {
+        mocked.activeSpaceId = spaceId
+        const view = render(<MemoryRouter><ProposalsPage /></MemoryRouter>)
+        expect(screen.getByText('Changes waiting for a decision. Each one is accepted or rejected in the space it belongs to.')).toBeVisible()
+        await act(async () => { await i18n.changeLanguage('zh-CN') })
+        expect(screen.getByText('等待决定的更改。每一项都在它所属的空间中接受或拒绝。')).toBeVisible()
+        expect(view.container).not.toHaveTextContent('/api/v1')
+        view.unmount()
+        await i18n.changeLanguage('en')
+      }
+    } finally { mocked.activeSpaceId = 'space-1'; await i18n.changeLanguage('en') }
+  })
+
   it('updates proposal review dates when the interface language changes', async () => {
     const deadline = '2026-11-30T13:00:00Z'
     const expires = '2026-12-01T14:00:00Z'
@@ -54,6 +74,21 @@ describe('ProposalsPage', () => {
       view.unmount()
       await i18n.changeLanguage('en')
     }
+  })
+
+  it('over all Spaces lists every review with its Space and decides each there', async () => {
+    mocked.activeSpaceId = null
+    try {
+      mocked.listAll.mockResolvedValue({ items: [proposal('mine', { proposal_type: 'plugin_proposal' }), proposal('theirs', { proposal_type: 'plugin_proposal', space_id: 'space-2' })],
+        total: 2, limit: 50, offset: 0, has_more: false, spaces: [{ space_id: 'space-1', status: 'ok', total: 1 }, { space_id: 'space-2', status: 'ok', total: 1 }] })
+      mocked.accept.mockResolvedValue({ proposal: proposal('theirs', {}), result_type: 'plugin', result: {} })
+      render(<MemoryRouter initialEntries={['/proposals?urgency=high']}><ProposalsPage /></MemoryRouter>)
+      expect(await screen.findByText('Space Two')).toBeInTheDocument()
+      expect(mocked.listAll).toHaveBeenCalledWith('proposals', expect.objectContaining({ status: 'pending', urgency: 'high' }), expect.anything())
+      fireEvent.click(screen.getAllByRole('button', { name: 'Accept' }).at(-1)!)
+      await waitFor(() => expect(mocked.accept).toHaveBeenCalledWith('theirs', expect.objectContaining({ spaceId: 'space-2' })))
+      await waitFor(() => expect(toast.success).toHaveBeenCalled())
+    } finally { mocked.activeSpaceId = 'space-1'; vi.mocked(toast.success).mockClear() }
   })
 
   it('requests a whole Knowledge page in review priority order and can reach the next page', async () => {
@@ -156,6 +191,12 @@ describe('ProposalsPage', () => {
     expect(screen.getByRole('link', { name: 'Choose mailbox' })).toHaveAttribute('href', '/spaces/space-1/proposals/monitor')
     expect(screen.getAllByRole('button', { name: 'Accept' })).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: 'Reject' })).toHaveLength(3)
+  })
+
+  it('says why a file share card that was put aside shared nothing', async () => {
+    mocked.list.mockResolvedValue({ items: [proposal('aside', { proposal_type: 'file_share', status: 'superseded', file_share: { project_name: 'Robotics', title: 'Interview notes', file_name: 'notes.pdf' } })], total: 1 })
+    render(<MemoryRouter><ProposalsPage /></MemoryRouter>)
+    expect(await screen.findByText(/Not shared: the file has a newer version/)).toBeInTheDocument()
   })
 
   it('offers no decision on an expired proposal, which stays pending', async () => {

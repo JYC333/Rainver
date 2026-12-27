@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool } from "../../db/pool.js";
 import { withTransaction } from "../../db/tx.js";
 import type { Queryable } from "../routeUtils/common.js";
+import { requiredDateIso } from "../routeUtils/common.js";
 
 export interface ProjectFileRevisionOut {
   id: string;
@@ -157,16 +158,10 @@ function revisionToOut(row: ProjectFileRevisionRow): ProjectFileRevisionOut {
     before_exists: row.before_exists,
     after_exists: row.after_exists,
     after_sha256: row.after_sha256,
-    created_at: dateIso(row.created_at),
-    expires_at: dateIso(row.expires_at),
+    created_at: requiredDateIso(row.created_at),
+    expires_at: requiredDateIso(row.expires_at),
     status: row.status,
   };
-}
-
-function dateIso(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === "string") return new Date(value).toISOString();
-  return new Date(0).toISOString();
 }
 
 function isPool(db: Queryable): db is Pool {

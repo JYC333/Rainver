@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { projectsApi } from '../../../api/client'
 import { useProjectLiveRefresh } from '../../../hooks/useProjectLiveRefresh'
 import { sessionEpoch } from '../../../lib/sessionResidue'
-import type { ProjectBoard, ProjectWorkUpdate } from '../../../types/api'
+import { useLocalClock, useLocalDay } from '../../../lib/useLocalDay'
+import type { ProjectTasksAheadQuery, ProjectTasksAheadResponse, ProjectWorkUpdate } from '../../../types/api'
 
 type Moving = Awaited<ReturnType<typeof projectsApi.getMovingCards>>['cards']
 type Conversations = Awaited<ReturnType<typeof projectsApi.conversations>>['items']
@@ -10,7 +11,8 @@ type Conversations = Awaited<ReturnType<typeof projectsApi.conversations>>['item
 export interface ProjectSituation {
   moving?: Moving | null
   updates?: ProjectWorkUpdate[] | null
-  cards?: ProjectBoard['cards'] | null
+  /** Open Tasks due in the days ahead, and the person's own in progress without a date in them. Not the Board. */
+  ahead?: ProjectTasksAheadResponse | null
   conversations?: Conversations | null
 }
 
@@ -22,10 +24,15 @@ const addDays = (day: string, days: number) => {
   return date.toISOString().slice(0, 10)
 }
 export const lastScheduleDay = (today: string) => addDays(today, SCHEDULE_DAYS - 1)
+/** Those days, with the moments they begin and end where the person is: what `dueDay` places a date and a time by. */
+export const scheduleDays = (today: string): ProjectTasksAheadQuery => ({
+  first_day: today, last_day: lastScheduleDay(today),
+  starts_at: new Date(`${today}T00:00:00`).toISOString(), ends_at: new Date(`${addDays(today, SCHEDULE_DAYS)}T00:00:00`).toISOString(),
+})
 
 /**
- * The reads behind the overview, each one the same authorized read its own
- * page makes. They settle separately: one that fails leaves the others shown.
+ * The reads behind the overview, each of what it shows and no more. They
+ * settle separately: one that fails leaves the others shown.
  *
  * The Space Calendar is deliberately not among them. Its events name no
  * Project, so one shown here would be a guess about somebody's personal or
@@ -34,6 +41,8 @@ export const lastScheduleDay = (today: string) => addDays(today, SCHEDULE_DAYS -
 export function useProjectSituation(projectId: string) {
   const [state, setState] = useState<{ projectId: string; value: ProjectSituation }>({ projectId, value: {} })
   const version = useRef(0)
+  // The days ahead are the person's: another day or time zone asks again.
+  const today = useLocalDay(), clock = useLocalClock()
   const put = useCallback((change: ProjectSituation) => setState(current =>
     ({ projectId, value: { ...(current.projectId === projectId ? current.value : {}), ...change } })), [projectId])
   useEffect(() => () => { version.current += 1 }, [projectId])
@@ -49,12 +58,12 @@ export function useProjectSituation(projectId: string) {
     await Promise.all([
       settle('moving', projectsApi.getMovingCards(projectId).then(page => page.cards)),
       settle('updates', projectsApi.updates(projectId, { limit: 3 }).then(page => page.items)),
-      settle('cards', projectsApi.getBoard(projectId).then(board => board.cards)),
+      settle('ahead', projectsApi.getTasksAhead(projectId, scheduleDays(today))),
       // `enrol: false`: looking at the overview joins no Room.
       settle('conversations', projectsApi.conversations(projectId, { limit: 3, enrol: false }).then(page => page.items)),
     ])
-  }, [projectId, put])
-  useProjectLiveRefresh(projectId, load, true, load)
+  }, [projectId, put, today])
+  useProjectLiveRefresh(projectId, load, true, load, clock)
 
   const value = state.projectId === projectId ? state.value : {}
   return {

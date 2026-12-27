@@ -165,10 +165,6 @@ export const sourceTopicsZhCN = {
       manageLink: '在来源设置中修改',
       direction: '此主题没有自己的计划，按来源的时间表保留来源监控“{{label}}”采集到的全部条目，不做筛选或判断。',
       source: '由来源自身的连接器按来源的计划采集',
-      hold: {
-        legacy_schedule_paused: '原有计划在来源仍开启时已被停止，因此保持暂停，直到你恢复它。',
-        topic_paused: '你曾在来源仍开启时暂停了这个主题，因此保持暂停，直到你恢复它。',
-      },
       blocked: {
         source_authority_revoked: '最近一次计划检查未执行：你已不能在这里采集此来源（空间、项目或来源权限有变化）。下次计划时间会再次检查。',
         source_policy_refused: '最近一次计划检查未执行：策略已不允许采集此来源。下次计划时间会再次检查。',

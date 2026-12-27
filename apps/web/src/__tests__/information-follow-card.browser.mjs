@@ -32,7 +32,7 @@ async function mockApi(page, state) {
     if (path === '/me/spaces') return json([{ id: personal, name: 'Personal', type: 'personal', role: 'owner' }])
     if (path === '/me/summary') return json({ spaces: [], accessible_spaces_count: 1, recent_runs: [], recent_participation: [], pending_proposals_count: 0, assigned_tasks_count: 0 })
     if (path === '/me/tasks') return json({ items: [], total: 0 })
-    if (path === '/plugins/effective') return json({ plugins: {} })
+    if (path === '/me/plugins/effective') return json({ spaces: [] })
     if (path === '/me/assistant') return json({ has_older: false, busy: false, failed: false, model_sources: [], messages: [
       { id: 'q1', role: 'user', content: 'Keep following robotics research releases for me, with these conditions.' },
       { id: 'a1', role: 'assistant', content: 'I drafted a card only you can see; accept it to start following.', action_previews: [preview_('f-create')] },

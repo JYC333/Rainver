@@ -7,6 +7,7 @@ import {
   type SourceRetentionPolicy,
 } from "./capturePolicy.js";
 import type { SourceConnectionRow } from "./sourceRepositoryRows.js";
+import { nonBlankStrings } from "../routeUtils/values.js";
 
 /** A consent refusal written for the person: the connection's retention policy
  * forbids the requested level. Still 403 for retained REST callers. */
@@ -73,7 +74,7 @@ export function normalizeSourceConnectionReadGovernance(row: SourceConnectionRow
   policy: SourceConnectionPolicy;
 } {
   const identity = { spaceId: row.space_id, userId: row.owner_user_id };
-  const existingPolicy = sourceRecord(row.policy_json);
+  const existingPolicy = objectValue(row.policy_json);
   const egressConfigured = existingPolicy.source_egress_configured === true;
   const defaults: SourceEgressDefaults = egressConfigured
     ? {}
@@ -81,7 +82,7 @@ export function normalizeSourceConnectionReadGovernance(row: SourceConnectionRow
         connector_type: row.connector_type,
         credential_id: row.credential_id,
       });
-  const consent = normalizeConsent(identity, {}, sourceRecord(row.consent_json), {
+  const consent = normalizeConsent(identity, {}, objectValue(row.consent_json), {
     ...defaults,
     preferEgressDefaults: !egressConfigured && defaults.allowExternalModelEgress === true,
   });
@@ -98,7 +99,7 @@ export function normalizeSourceConnectionReadGovernance(row: SourceConnectionRow
 }
 
 export function enforceSourceRetentionPolicy(policyJson: unknown, requested: RetentionPolicy): void {
-  const policy = sourceRecord(policyJson);
+  const policy = objectValue(policyJson);
   const retentionPolicy = enumValue(
     policy.retention_policy,
     SOURCE_RETENTION_POLICIES,
@@ -111,7 +112,7 @@ export function enforceSourceRetentionPolicy(policyJson: unknown, requested: Ret
 }
 
 export function enforceSourceDerivedImportTarget(policyJson: unknown, target: ImportTarget): void {
-  const policy = sourceRecord(policyJson);
+  const policy = objectValue(policyJson);
   const derivedWritePolicy = enumValue(
     policy.derived_write_policy,
     DERIVED_WRITE_POLICIES,
@@ -170,7 +171,7 @@ export function normalizeSourceConnectionUpdateGovernance(
 
   const ownerIdentity = { ...identity, userId: existing.owner_user_id };
   const consent = Object.hasOwn(body, "consent")
-    ? normalizeConsent(ownerIdentity, objectValue(body.consent), sourceRecord(existing.consent_json))
+    ? normalizeConsent(ownerIdentity, objectValue(body.consent), objectValue(existing.consent_json))
     : null;
 
   const shouldUpdatePolicy =
@@ -178,11 +179,11 @@ export function normalizeSourceConnectionUpdateGovernance(
   const policy = shouldUpdatePolicy
     ? normalizePolicy({
         raw: Object.hasOwn(body, "policy") ? objectValue(body.policy) : {},
-        existing: sourceRecord(existing.policy_json),
-        egressConfigured: sourceEgressConfiguredByRequest(body) || sourceRecord(existing.policy_json).source_egress_configured === true,
+        existing: objectValue(existing.policy_json),
+        egressConfigured: sourceEgressConfiguredByRequest(body) || objectValue(existing.policy_json).source_egress_configured === true,
         capturePolicy: capturePolicy ?? enumValue(existing.capture_policy, SOURCE_CAPTURE_POLICIES, "capture_policy", "reference_only"),
         trustLevel: trustLevel ?? enumValue(existing.trust_level, TRUST_LEVELS, "trust_level", "normal"),
-        consent: consent ?? normalizeConsent(ownerIdentity, {}, sourceRecord(existing.consent_json)),
+        consent: consent ?? normalizeConsent(ownerIdentity, {}, objectValue(existing.consent_json)),
       })
     : null;
 
@@ -196,8 +197,8 @@ function normalizeConsent(
   defaults: SourceEgressDefaults = {},
 ): SourceConnectionConsent {
   const ownerUserId = identity.userId;
-  const existingSubjects = strings(existing.subject_user_ids);
-  const existingReaders = strings(existing.allowed_reader_user_ids);
+  const existingSubjects = nonBlankStrings(existing.subject_user_ids);
+  const existingReaders = nonBlankStrings(existing.allowed_reader_user_ids);
   const localProviderFallback = defaults.preferEgressDefaults
     ? defaults.allowLocalProviderEgress ?? false
     : booleanValue(existing.allow_local_provider_egress, defaults.allowLocalProviderEgress ?? false);
@@ -214,7 +215,7 @@ function normalizeConsent(
       existingReaders.length ? existingReaders : [ownerUserId],
       100,
     ),
-    allowed_agent_ids: boundedStrings(raw.allowed_agent_ids, "consent.allowed_agent_ids", strings(existing.allowed_agent_ids), 100),
+    allowed_agent_ids: boundedStrings(raw.allowed_agent_ids, "consent.allowed_agent_ids", nonBlankStrings(existing.allowed_agent_ids), 100),
     allow_space_admins: booleanValue(raw.allow_space_admins, booleanValue(existing.allow_space_admins, true)),
     allow_local_provider_egress: booleanValue(
       raw.allow_local_provider_egress,
@@ -474,16 +475,4 @@ function boundedStrings(value: unknown, field: string, fallback: string[], max: 
 
 function booleanValue(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
-}
-
-function strings(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
-}
-
-function sourceRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }

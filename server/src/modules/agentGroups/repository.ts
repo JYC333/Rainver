@@ -1,4 +1,4 @@
-import { roomAgentUseSql } from "../rooms/agentUsageSql.js";
+import { roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
 import {
@@ -908,6 +908,13 @@ export class PgAgentGroupRepository {
           WHERE space_id=$1 AND group_id=$2 AND message_type='system_event'
             AND sender_actor_ref_json->>'reason'='agent_wait_for_results_resumed'
             AND metadata_json->'depends_on_run_ids' ? $3::text
+       ) OR EXISTS (
+         -- Its coordinator is awake for a person's message and waits for this result again afterwards.
+         SELECT 1 FROM runs
+          WHERE space_id=$1 AND run_group_id=$2 AND status IN ('queued','running')
+            AND output_json->'waiting_for_results'->>'status'='resumed'
+            AND output_json->'waiting_for_results' ? 'observe'
+            AND output_json->'waiting_for_results'->'depends_on_run_ids' ? $3::text
        ) AS delivered`,
       [spaceId, groupId, dependencyRunId],
     );
@@ -1115,6 +1122,17 @@ export class PgAgentGroupRepository {
     const result = await this.db.query<{ count: string }>(
       `SELECT count(*)::text AS count FROM run_delegations
         WHERE space_id = $1 AND parent_run_id = $2 AND status IN ('requested', 'queued', 'running')`,
+      [input.space_id, input.parent_run_id],
+    );
+    return Number(result.rows[0]?.count ?? 0);
+  }
+
+  /** Unfinished clones of the parent Run's own Agent (`ownClone.ts`). */
+  async countOutstandingClonesForParent(input: { space_id: string; parent_run_id: string }): Promise<number> {
+    const result = await this.db.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM run_delegations
+        WHERE space_id = $1 AND parent_run_id = $2 AND status IN ('requested', 'queued', 'running')
+          AND requesting_agent_id = target_agent_id`,
       [input.space_id, input.parent_run_id],
     );
     return Number(result.rows[0]?.count ?? 0);

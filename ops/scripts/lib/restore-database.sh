@@ -87,8 +87,8 @@ SQL
 
   # Restore strips dump ownership and ACLs. Repair and check access on the
   # isolated database while the active database still has its original name.
-  local_compose_run_restore_server "$candidate" node dist/db/migrateCli.js plugin-reconcile || return
-  local_compose_run_restore_server "$candidate" node dist/db/migrateCli.js runtime-roles-reconcile --if-present || return
+  local_compose_run_restore_server "$candidate" node dist/db/migrateCli.js plugin-reconcile </dev/null || return
+  local_compose_run_restore_server "$candidate" node dist/db/migrateCli.js runtime-roles-reconcile --if-present </dev/null || return
   restore_database_verify_runtime_roles "$candidate" || return
   local_compose_require_stopped_applications "$operation" "$force" || return
 

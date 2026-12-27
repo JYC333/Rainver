@@ -44,6 +44,7 @@ export interface RetrievalDomainAdapter {
     objectType: RetrievalObjectType,
     objectId: string,
     viewerUserId: string,
+    options?: { includeOversight?: boolean },
   ): Promise<RevalidatedObject | null>;
 
   /**
@@ -58,16 +59,20 @@ export interface RetrievalDomainAdapter {
     objectType: RetrievalObjectType,
     objectIds: readonly string[],
     viewerUserId: string,
+    options?: { includeOversight?: boolean },
   ): Promise<Map<string, RevalidatedObject>>;
 
-  /** Domain-specific derived edges (relations, links) for a projected object. */
+  /**
+   * Domain-specific derived edges (relations, links) for a projected object. One
+   * that leaves another indexed object must be given for that object as well.
+   */
   projectEdges?(
     db: Queryable,
     spaceId: string,
-    object: CanonicalObject,
+    object: RetrievalObjectRef,
   ): Promise<RetrievalEdge[]>;
 
-  /** Enumerate every indexable object in a space, for full rebuilds/backfill. */
+  /** Every object of a space that `loadCanonical` may load, for full rebuilds; more does no harm, less leaves it out. */
   listObjectIds(db: Queryable, spaceId: string): Promise<RetrievalObjectRef[]>;
 }
 

@@ -21,7 +21,7 @@ export function ReaderShortcutsDialog({ open, onOpenChange }: ReaderShortcutsDia
           <DialogDescription>{t('reading.shortcutsDescription')}</DialogDescription>
         </DialogHeader>
         <dl className="space-y-2 text-sm">
-          {READER_SHORTCUTS.map(({ id, action, configurable }) => (
+          {READER_SHORTCUTS.map(({ id, action, configurable, only }) => (
             <div key={id} className="flex items-center justify-between gap-4">
               <dt>
                 {configurable ? <input aria-label={t(action)} value={keys[id]} maxLength={1} className="min-h-[44px] min-w-[44px] w-12 rounded border bg-muted px-1.5 py-1 text-center font-mono text-[16px]"
@@ -29,7 +29,8 @@ export function ReaderShortcutsDialog({ open, onOpenChange }: ReaderShortcutsDia
                   onFocus={() => setError(false)} onClick={event => event.currentTarget.select()} />
                   : <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-xs">{keys[id]}</kbd>}
               </dt>
-              <dd className="text-muted-foreground text-right">{t(action)}</dd>
+              <dd className="text-muted-foreground text-right">{t(action)}{only && <span className="block text-xs">{t(only === 'pdf' ? 'reading.shortcutOnlyPdf' : 'reading.shortcutOnlyText')}</span>}
+                {!keys[id] && <span className="block text-xs">{t('reading.shortcutNotSet')}</span>}</dd>
             </div>
           ))}
         </dl>

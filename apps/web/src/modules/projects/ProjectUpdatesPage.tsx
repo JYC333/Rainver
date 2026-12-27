@@ -195,7 +195,7 @@ function ProjectUpdates({ projectId, entryKey, eventId, evidenceCursor }: {
             Try again
           </Button>
         </Card>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && !cursor ? (
         <EmptyState
           title="Nothing reported yet"
           description="Agents report here when they choose to, and every Task that closes shows up; you can post one too."
@@ -204,6 +204,10 @@ function ProjectUpdates({ projectId, entryKey, eventId, evidenceCursor }: {
         <div className="space-y-2">
           {eventId && !items.some(item => item.id === eventId) && (
             <p role="status" className="text-sm text-muted-foreground">{t('workspace_ui.weekly_review.evidence_missing')}</p>
+          )}
+          {/* A page this reader may see nothing of still has older ones behind it. */}
+          {items.length === 0 && !eventId && (
+            <p role="status" className="text-center text-sm text-muted-foreground">{t('project_ui.updates_page.none_here')}</p>
           )}
           {items.map(update => (
             <Card key={update.id} id={`project-update-${update.id}`} className={update.id === eventId ? "space-y-1 border-primary p-4" : "space-y-1 p-4"} data-testid={`update-${update.id}`}>

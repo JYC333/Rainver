@@ -1,14 +1,7 @@
 import type { ServerConfig } from "../../config.js";
 import { personReadEntry } from "../systemActions/personReadEntry.js";
 
-/**
- * The background job types the running server's worker registers (`buildJobHandlerRegistry`), sorted by name. The
- * worker runtime is loaded on use: it imports most modules, the shared read catalog and the notice judge among them.
- */
-export async function registeredJobHandlers(config: ServerConfig): Promise<string[]> {
-  const { buildJobHandlerRegistry } = await import("./workerRuntime.js");
-  return buildJobHandlerRegistry(config).registeredJobTypes();
-}
+import { registeredJobHandlers } from "./handlerCatalog.js";
 
 /**
  * The running server's job handler registry, which every signed-in member reads (`GET /api/v1/jobs/handlers`): a

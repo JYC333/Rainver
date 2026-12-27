@@ -1,8 +1,7 @@
 import { pgTable, index, uniqueIndex, check, foreignKey, varchar, bigint, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { actors } from "./agents.js";
+import { actors, projects } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
 
 /**
  * How a Project advanced: one append-only stream, and one fold of it.

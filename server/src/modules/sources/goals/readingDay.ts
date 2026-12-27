@@ -1,4 +1,5 @@
-import {themeCollectionDay,projectReadingDay,type EditionDay} from '../../informationDigest/index.js';
+import {themeCollectionDay,projectReadingDay} from '../../informationDigest/composition/day.js';
+import type {EditionDay} from '../../informationDigest/composition/types.js';
 import type {GoalRow} from './access.js';
 import type {Queryable} from '../../routeUtils/common.js';
 /** Safe collection metadata for the Project's daily edition. Bodies and native

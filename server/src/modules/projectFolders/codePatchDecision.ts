@@ -5,12 +5,14 @@ import { CodePatchDecisionReceiptSchema, type ProposalAcceptOut, type CodePatchD
 import type { ServerConfig } from '../../config.js';
 import { getDbPool } from '../../db/pool.js';
 import { tryWithDedicatedSessionAdvisoryLock } from '../../db/advisoryLock.js';
+import { tryWithJobAdvisoryLock } from '../jobs/jobLock.js';
 import { withQueryableTransaction, HttpError, type Queryable, type SpaceUserIdentity } from '../routeUtils/common.js';
 import { withCheckpointDecisionOwner } from '../systemActions/operations/proposalTransitions.js';
 import { withPolicyAuditRecovery } from '../policy/auditWriter.js';
 import { PgJobQueueRepository } from '../jobs/repository.js';
 import { JobDeferredError, type JobHandlerRegistry } from '../jobs/handlerRegistry.js';
-import { PgProposalApplyService, type ProposalAcceptOptions } from '../proposals/applyService.js';
+import type { PgProposalApplyService, ProposalAcceptOptions } from '../proposals/applyService.js';
+import { proposalApplyRuntime } from '../proposals/applyRuntime.js';
 import { assertCurrentActor, sessionActor } from '../systemActions/operations/actor.js';
 import { PgProposalRepository } from '../proposals/repository.js';
 import { sha256Json } from '../evolution/hash.js';
@@ -163,7 +165,7 @@ async function compensate(db: Queryable, r: Row, assertLease?: () => Promise<voi
   await assertLease?.();
   await db.query("UPDATE code_patch_decisions SET status='compensating',updated_at=now() WHERE id=$1", [r.id]);
   try {
-    const lock = await tryWithDedicatedSessionAdvisoryLock(db, `code-patch-folder:${r.effect_json.folderId}`, () => compensateCodePatchEffect(r.effect_json, () => save(db, r), assertLease));
+    const lock = await tryWithJobAdvisoryLock(db, `code-patch-folder:${r.effect_json.folderId}`, () => compensateCodePatchEffect(r.effect_json, () => save(db, r), assertLease));
     if (!lock.acquired) throw new JobDeferredError('Code patch compensation busy', 1000);
     await db.query("UPDATE code_patch_decisions SET status='failed',updated_at=now() WHERE id=$1", [r.id]);
   } catch (e) {
@@ -177,9 +179,9 @@ export async function executeCodePatchDecision(config: ServerConfig, id: string,
   workerId: string;
   userId: string | null;
   attempts: number;
-}, service = PgProposalApplyService.fromConfig(config)) {
+}, service = proposalApplyRuntime(config)) {
   const pool = getDbPool(config.databaseUrl!);
-  const gate = await tryWithDedicatedSessionAdvisoryLock(pool, `code-patch-decision:${id}`, async () => {
+  const gate = await tryWithJobAdvisoryLock(pool, `code-patch-decision:${id}`, async () => {
     const r = await load(pool, id, space),
       identity = {
         spaceId: space,
@@ -213,7 +215,7 @@ export async function executeCodePatchDecision(config: ServerConfig, id: string,
         }
         await db.query("UPDATE code_patch_decisions SET status='applying',effect_json=$2::jsonb,error=NULL,updated_at=now() WHERE id=$1", [id, JSON.stringify(r.effect_json)]);
       }, identity.userId))));
-      const folder = await tryWithDedicatedSessionAdvisoryLock(pool, `code-patch-folder:${r.effect_json.folderId}`, () => applyPreparedCodePatchEffect(r.effect_json, sha256Json(r.frozen_json.payload), () => save(pool, r), () => assertLease()));
+      const folder = await tryWithJobAdvisoryLock(pool, `code-patch-folder:${r.effect_json.folderId}`, () => applyPreparedCodePatchEffect(r.effect_json, sha256Json(r.frozen_json.payload), () => save(pool, r), () => assertLease()));
       if (!folder.acquired) throw new JobDeferredError('Code patch Folder busy', 1000);
       await withCodePatchDecisionAudit(id,'worker_commit',()=>withCodePatchEffectReceipts(new Map([[r.proposal_id, r.effect_json.receipt!]]), () => withPolicyAuditRecovery(config.databaseUrl, () => withQueryableTransaction(pool, db => withCheckpointDecisionOwner(db, space, [r.proposal_id], async () => {
         await assertLease(db, true);

@@ -284,7 +284,8 @@ export default function AgentFormPage() {
     }
     if (!inScope()) return
     // Opened from a Project's Agents page or a Room's members: go back there
-    // with the new Agent named, where one explicit confirmation adds it.
+    // with the new Agent named. Creation already put it on the Project's list;
+    // a Room adds it only on its own explicit confirmation.
     // The opened conversation says it by itself; a toast would lie over its Send button.
     if (attempt.back || attempt.then === 'open') toast.success(t('new_agent.created'))
     // The new Agent's own Space, which a user-scoped entry (My Agents) need not have in its URL.
@@ -511,7 +512,7 @@ export default function AgentFormPage() {
             </div>
           ) : (
             <div className="flex flex-wrap gap-2">
-              {/* Opened from a Project or Room, creating goes back there; the conversation starts after it is added. */}
+              {/* Opened from a Project or Room, creating only goes back there; a conversation starts from that page (in a Room, once it is added). */}
               {!back && <Button type="button" disabled={locked} onClick={() => create('chat')}>
                 {creation?.attempt.then === 'chat' ? creating : t('new_agent.create_chat')}
               </Button>}

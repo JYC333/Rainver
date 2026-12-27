@@ -6,7 +6,7 @@ import {RESEARCH_WORKSPACE_SCHEMAS,type OperationActor,type RegisteredSystemActi
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {assertProjectWriter,assertProjectReadable,assertProjectReadableLocked,canWriteProject,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
 import {contentReadSql} from '../access/contentAccessSql.js';
 import {ProjectResearchRepository} from './repository.js';
@@ -15,7 +15,7 @@ import {ResearchWorkspaceMutationError} from './workspaceErrors.js';
 import {researchWorkflowProjection} from './workflowOntology.js';
 import {assertThreadReadable} from '../inquiry/threadAccess.js';
 import {runReadSql} from '../access/contentAccessSql.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {ProjectResearchQuestionRefineService} from './questionRefineService.js';
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 type Input={project_id:string;item_id?:string;claim_id?:string;claim_link_id?:string;workflow_id?:string|null;thread_id?:string;run_id?:string|null;source_item_id?:string;advice_id?:string;batch_id?:string};
@@ -75,7 +75,7 @@ export function researchWorkspaceRegistrations(definitions:ReadonlyMap<string,Re
     const projection=researchWorkflowProjection({viewerPlaceholder:'$4'});
     if(!(await db.query(`SELECT w.object_id FROM ${projection.from} WHERE w.object_id=$1 AND w.space_id=$2 AND w.project_id=$3 AND ${projection.visibilityPredicate}`,[i.workflow_id,a.space_id,i.project_id,a.on_behalf_of_user_id])).rows.length)throw hidden();
    }
-   if(i.run_id){if(!(await db.query(`SELECT r.id FROM runs r WHERE r.id=$1 AND r.space_id=$2 AND r.project_id=$3 AND ${runReadSql('$4','r',{includeOversight:false})} FOR SHARE OF r`,[i.run_id,a.space_id,i.project_id,a.on_behalf_of_user_id])).rows.length||await contentDecisionFromDb(db,person(a),'run',i.run_id,{includeOversight:false})!=='full')throw hidden();}
+   if(i.run_id){if(!(await db.query(`SELECT r.id FROM runs r WHERE r.id=$1 AND r.space_id=$2 AND r.project_id=$3 AND ${runReadSql('$4','r',{includeOversight:false})} FOR SHARE OF r`,[i.run_id,a.space_id,i.project_id,a.on_behalf_of_user_id])).rows.length||await contentRowDecision(db,person(a),'run',i.run_id,{includeOversight:false})!=='full')throw hidden();}
    if(canonical(await discover(db,i,a))!==canonical(before))throw new OperationError('operation_conflict',409);
    if(i.advice_id&&!(await db.query('SELECT id FROM project_research_standing_advice WHERE id=$1 AND space_id=$2 AND project_id=$3 FOR UPDATE',[i.advice_id,a.space_id,i.project_id])).rows.length)throw hidden();
    if(i.batch_id&&!(await db.query('SELECT id FROM project_research_standing_batches WHERE id=$1 AND space_id=$2 AND project_id=$3 FOR UPDATE',[i.batch_id,a.space_id,i.project_id])).rows.length)throw hidden();

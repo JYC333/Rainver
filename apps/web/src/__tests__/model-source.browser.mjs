@@ -53,7 +53,7 @@ async function open({ locale, theme, width, state }) {
       if (!url.includes('/login/stream')) return real(input, init)
       const prompt = url.includes('guided_flow=browser') ? RETURNING : url.includes('codex_cli')
         ? { kind: 'device_code', url: 'https://auth.openai.com/codex/device', user_code: 'TEST-12345' }
-        : { kind: 'authorize', url: 'https://claude.com/cai/oauth/authorize?state=synthetic', accepts_code: true, loopback_url: 'https://claude.com/cai/oauth/authorize?state=synthetic-local', loopback_port: 45454 }
+        : { kind: 'authorize', url: 'https://claude.ai/oauth/authorize?z-synthetic0000', accepts_code: true, loopback_url: 'https://claude.com/cai/oauth/authorize?state=synthetic-local', loopback_port: 45454 }
       return Promise.resolve(new Response(new ReadableStream({ start(c) { stream = c; window.__loginSays({ type: 'prompt', prompt }) } }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
     }
   }, { locale, theme, RETURNING })
@@ -72,7 +72,7 @@ async function open({ locale, theme, width, state }) {
     let data
     if (path === '/me') data = { id: 'u1', name: 'Tester', email: 'test@example.invalid', default_space_id: space, instance_role: state.member ? 'member' : 'admin', is_instance_admin: !state.member }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Model Space', type: 'team', role: state.member ? 'member' : 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/agents/runtime-default') data = null
     else if (path === '/agents/a1') data = agent
     else if (path === '/agents/a1/versions') data = [version]
@@ -284,7 +284,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
         if (runtime === 'codex_cli') await capture(page, `host-${tag}`, row)
         await row.getByRole('button', { name: /^(Log in|登录)/ }).first().click()
         const dialog = page.getByRole('dialog')
-        await dialog.getByText(runtime === 'codex_cli' ? 'TEST-12345' : locale === 'en' ? 'Code from the official page' : '官方页面显示的代码').first().waitFor()
+        await dialog.getByText(runtime === 'codex_cli' ? 'TEST-12345' : locale === 'en' ? 'Code or return address' : '代码或返回地址').first().waitFor()
         await capture(page, `login-${runtime}-${tag}`)
       }
       assert.deepEqual(errors, [])

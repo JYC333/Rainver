@@ -88,6 +88,7 @@ export function mapProviderRowToDto(row: ProviderRow): Record<string, unknown> {
     ? row.credential_metadata_json as Record<string, unknown>
     : {};
   const hasSubscription = row.credential_type === "subscription_oauth";
+  const managedSubscription = hasSubscription || stringConfig(row.config_json, "credential_channel") === "managed_subscription_oauth";
   return {
     id: row.id,
     space_id: row.space_id,
@@ -107,7 +108,7 @@ export function mapProviderRowToDto(row: ProviderRow): Record<string, unknown> {
     is_default: isDefaultForRow(row),
     has_api_key: row.credential_type === "api_key",
     has_subscription: hasSubscription,
-    subscription_type: hasSubscription ? providerType : null,
+    subscription_type: managedSubscription ? providerType : null,
     subscription_quota: hasSubscription && metadata.quota && typeof metadata.quota === "object"
       ? metadata.quota
       : null,
@@ -178,7 +179,9 @@ class PgProvidersDbPort implements ProvidersDbPort {
           -- A disabled Provider stays listed for its owner, who can enable it
           -- again; nobody else sees it, and selectors filter on enabled.
           AND ((g.enabled = true AND p.enabled = true) OR p.owner_user_id = $2)
-          AND (c.credential_type IS DISTINCT FROM 'subscription_oauth' OR p.owner_user_id = $2)
+          -- A disconnected subscription is as private as a connected one, even if its owner enables it.
+          AND ((c.credential_type IS DISTINCT FROM 'subscription_oauth'
+            AND p.config_json->>'credential_channel' IS DISTINCT FROM 'managed_subscription_oauth') OR p.owner_user_id = $2)
         ORDER BY g.is_default DESC, p.created_at DESC`,
       [spaceId, userId],
     );
@@ -214,7 +217,9 @@ class PgProvidersDbPort implements ProvidersDbPort {
           -- The owner can read their disabled Provider; a runtime read (no
           -- person) and everyone else read only an enabled one.
           AND ((g.enabled = true AND p.enabled = true) OR p.owner_user_id = $3)
-          AND (c.credential_type IS DISTINCT FROM 'subscription_oauth' OR p.owner_user_id = $3)
+          -- A disconnected subscription is as private as a connected one, even if its owner enables it.
+          AND ((c.credential_type IS DISTINCT FROM 'subscription_oauth'
+            AND p.config_json->>'credential_channel' IS DISTINCT FROM 'managed_subscription_oauth') OR p.owner_user_id = $3)
         LIMIT 1`,
       [spaceId, configId, userId],
     );

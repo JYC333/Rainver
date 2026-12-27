@@ -14,7 +14,7 @@ import { sessionActor } from '../src/modules/systemActions/operations/actor.js';
 import { loadConfig } from '../src/config.js';
 import { buildModuleServer } from './support/moduleServer.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
-import { PluginHost } from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { setOperationPluginEnabled } from '../src/modules/plugins/lifecycle.js';
 
 const db = useTestDatabase(import.meta.filename, { max: 3 });
@@ -28,7 +28,7 @@ async function fixture() {
   await migrateOperationPlugin(db.pool, plugin);
   const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
   const app = buildModuleServer(config, [systemActionsModule]);
-  const host = new PluginHost([plugin]);
+  const host = createPluginHost([plugin]);
   host.activate(app, config);
   await app.ready();
   await setOperationPluginEnabled(config, plugin.id, space, user, true);

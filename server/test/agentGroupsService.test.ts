@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { AgentGroupRunService } from "../src/modules/agentGroups/service.js";
@@ -95,34 +96,17 @@ class AgentGroupServiceDb {
         rowCount: this.rootRunId ? 1 : 0,
       };
     }
-    // The timeline's message read carries the Run predicate, so its SQL mentions
-    // `room_read_run` too. Do not answer it with an `allowed` row. This arm
-    // stays ahead of the `room_read_run` arm, and the `FROM runs r` arm stays
-    // after it, for that reason.
+    // The timeline's message read carries the Run predicate, which names `runs` too, so it answers before them.
     if (sql.includes("FROM agent_run_messages")) {
       return { rows: [], rowCount: 0 };
     }
-    if (sql.includes("room_read_run")) {
-      // `roomRunReadAccessSql`, the Room-boundary probe `getVisibleRun` runs.
-      // This fake models neither `rooms` nor `room_user_members`, so it
-      // answers "allowed" and leaves that rule to `roomsDb.suite.ts`, which
-      // runs against real PostgreSQL. Two things about this arm:
-      // it must precede the `"FROM runs r"` arm, because the probe's subquery
-      // says `FROM runs room_run` and would otherwise be answered with a run
-      // row carrying no `allowed` column — reading as a denial; it keys on
-      // the predicate's own table alias rather than on `"AS allowed"`, which
-      // two unrelated queries also end in, so an unmodelled path still reaches
-      // the fallback that throws instead of being silently allowed; and it
-      // must not answer for a query that merely *embeds* the predicate. The
-      // delegation reads carry the Room term inline. Do not answer them with
-      // `{ allowed: true }`. Their callers would read that as one row of their
-      // own shape — a policy-record list of `[undefined]`.
-      return { rows: [{ allowed: true } as Row], rowCount: 1 };
-    }
     if (sql.includes("FROM runs r")) {
-      const runId = String(params[1] ?? this.rootRunId ?? "run-root");
+      // `getVisibleRun` reads the row and the viewer's level together, by a set of ids. This fake models neither
+      // `rooms` nor `room_user_members`, so every Run is readable in full here; `roomsDb.suite.ts` holds the Room
+      // rule against real PostgreSQL.
+      const runId = String([params[1]].flat()[0] ?? this.rootRunId ?? "run-root");
       const run = this.insertedRuns.get(runId) ?? runRecord(runId);
-      return { rows: [run as Row], rowCount: 1 };
+      return { rows: [{ ...run, effective_access_level: "full" } as Row], rowCount: 1 };
     }
     if (sql.includes("INSERT INTO agent_run_group_members")) {
       this.members.add(String(params[3]));
@@ -318,7 +302,9 @@ class AgentGroupServiceDb {
 }
 
 class FakePool {
-  constructor(readonly db: AgentGroupServiceDb) {}
+  constructor(readonly db: AgentGroupServiceDb) {
+    composeDatabaseReadPort(this);
+  }
   async query<Row = Record<string, unknown>>(
     sql: string,
     params: readonly unknown[] = [],
@@ -326,10 +312,11 @@ class FakePool {
     return this.db.query<Row>(sql, params);
   }
   async connect() {
-    return {
+    const client = {
       query: this.db.query.bind(this.db),
       release() {},
     };
+    return composeDatabaseReadPort(client);
   }
 }
 
@@ -579,13 +566,20 @@ describe("AgentGroupRunService", () => {
         Array.isArray(value) && value.includes("memory.remember"));
     expect(declared, JSON.stringify(runInsert!.params)).toEqual(["memory.remember", "memory.revise", "conversation.search", "conversation.read", "source.gmail.monitor.propose", "source.gmail.digest.propose",
       "source.gmail.application_updates.propose", "source.gmail.application_updates.list", "source.gmail.application_updates.set_status",
-      "source.gmail.monitoring.status", "monitoring.status.list", "source.gmail.mail.read", "source.gmail.setup.propose", "source.gmail.delegation.propose", "source.gmail.delegation.list", "source.gmail.delegation.end",
+      "source.gmail.monitoring.status", "monitoring.status.list",
+      // The person's own schedules, in their own turn (scheduleControl.ts); a conversation outside any Project addresses only
+      // their personal items there.
+      "schedule.preview", "schedule.update", "schedule.set_status", "schedule.run_now", "schedule.create_automation", "schedule.request_own", "schedule.request_status",
+      "source.gmail.mail.read", "source.gmail.setup.propose", "source.gmail.delegation.propose", "source.gmail.delegation.list", "source.gmail.delegation.end",
       "source.gmail.delegated.read", "calendar.event.create", "host.subscription_quota.read"]);
     // The Project write surface stays with the Room: its roster is fixed at
     // creation, and advancing a Project is the Room's capability, not a
     // capability of talking to an Agent.
     expect(declared).not.toContain("inquiry.create_thread");
     expect(declared).not.toContain("task.create");
+    // Project resource offers and Project Gmail rules act on a Project: nothing here to address.
+    for (const id of ["project.resource_grant.list", "project.resource_grant.propose", "project.resource_grant.propose_revoke",
+      "source.gmail.application_updates.project_create", "source.gmail.application_updates.project_change"]) expect(declared).not.toContain(id);
   });
 
   it("does not set a run instruction when the room has no goal", async () => {

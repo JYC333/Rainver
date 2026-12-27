@@ -63,11 +63,7 @@ elif [[ "$MODE" == "dev" && "$USE_DEV_SETUP" == "true" ]]; then
   echo "No private dev setup baseline exists; the reset will create an empty migrated database."
   echo "Create one first with: ops/scripts/db/save-dev-setup.sh"
 fi
-read -r -p "Type 'yes' to continue: " confirm
-if [[ "$confirm" != "yes" ]]; then
-  echo "Aborted."
-  exit 1
-fi
+local_compose_confirm || exit 1
 
 if ! local_compose_ensure_postgres_ready "reset" "$PGUSER"; then
   exit 1

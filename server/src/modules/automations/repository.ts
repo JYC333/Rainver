@@ -643,6 +643,10 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
     for (const task of tasks) {
       const row = await this.getBase(task.space_id ?? "", task.task_key);
       if (!row || row.trigger_type !== "schedule" || row.status !== "active") continue;
+      // An archived or deleted Project's Automation is not due: its slot stays where it is (nothing is fired, refused or
+      // alerted on every sweep), and an unarchived Project's next sweep decides it again (`assertWorkExecutes`).
+      if (row.project_id && !(await this.db.query(
+        `SELECT 1 FROM projects WHERE space_id=$1 AND id=$2 AND deleted_at IS NULL AND status='active'`, [row.space_id, row.project_id])).rows.length) continue;
       due.push(automationWithTask(row, task));
     }
     return due;
@@ -750,6 +754,8 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         now,
       ],
     );
+    const { automationRunStarted } = await import("./workRunRecords.js");
+    await automationRunStarted(this.db, id);
     return id;
   }
 
@@ -781,6 +787,8 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
     if (updated.rowCount !== 1) {
       throw new Error(`Native Automation run '${input.automationRunId}' was not active`);
     }
+    const { automationNativeRunFinished } = await import("./workRunRecords.js");
+    await automationNativeRunFinished(this.db, input.automationRunId, input.status, input.result, input.error);
   }
 
   async listWorkflowExecutions(

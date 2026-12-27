@@ -12,7 +12,7 @@ import { createBetterAuth } from "../../src/modules/auth/betterAuth.js";
 import { knowledgeModule } from "../../src/modules/knowledge/index.js";
 import { PgKnowledgeRepository } from "../../src/modules/knowledge/repository.js";
 import { projectsModule } from "../../src/modules/projects/index.js";
-import { roomsModule } from "../../src/modules/rooms/index.js";
+import { roomsModule } from "../../src/modules/rooms/routeModule.js";
 import { spacesModule } from "../../src/modules/spaces/index.js";
 import { systemActionsModule } from "../../src/modules/systemActions/index.js";
 import { captureModule } from "../../src/modules/capture/index.js";
@@ -20,10 +20,11 @@ import { activityModule } from "../../src/modules/activity/index.js";
 import { captureFilingModule } from "../../src/modules/captureFiling/index.js";
 import { projectWorkModule } from "../../src/modules/projectWork/index.js";
 import { frontendSupportModule } from "../../src/modules/frontendSupport/index.js";
-import { readerModule } from "../../src/modules/reader/index.js";
+import { readerModule } from "../../src/modules/reader/routeModule.js";
 import { seedProjectMainlineRoom } from "./domainSeeds.js";
 import { frontendHeaders } from "./frontendHeaders.js";
 import { buildModuleServer } from "./moduleServer.js";
+import type { ServerModule } from "../../src/gateway/routeRegistry.js";
 import type { TestDatabase } from "./testDatabase.js";
 
 const webRequire = createRequire(resolve("../apps/web/package.json"));
@@ -97,22 +98,24 @@ async function startPreview(apiPort: number) {
   };
 }
 
-export async function startNotesBrowser(db: TestDatabase) {
+/** `modules`: further server modules a Notes page entry needs (for example the Project work documents). `home`: a folder of its own for a test that stores files. */
+export async function startNotesBrowser(db: TestDatabase, options: { modules?: readonly ServerModule[]; home?: string } = {}) {
   const apiPort = await findPort();
   const { servePrevious, blockAsset, ...frontend } = await startPreview(apiPort);
-  return { ...await startNotesApp(db, apiPort, frontend), servePrevious, blockAsset };
+  return { ...await startNotesApp(db, apiPort, frontend, options), servePrevious, blockAsset };
 }
 
 /** The seeded API and a signed-in browser behind any frontend that proxies to `apiPort`. */
-export async function startNotesApp(db: TestDatabase, apiPort: number, frontend: NotesFrontend) {
+export async function startNotesApp(db: TestDatabase, apiPort: number, frontend: NotesFrontend, options: { modules?: readonly ServerModule[]; home?: string } = {}) {
   const { origin } = frontend;
   const config = loadConfig({
     SERVER_DATABASE_URL: db.connectionUri,
     BETTER_AUTH_SECRET: "notes-acceptance-test-secret-at-least-thirty-two",
     PUBLIC_BASE_URL: origin,
+    ...(options.home ? { RAINVER_HOME: options.home } : {}),
   });
   const app = buildModuleServer(config, [authModule, spacesModule, knowledgeModule, projectsModule, roomsModule, systemActionsModule,
-    captureModule, activityModule, captureFilingModule, projectWorkModule, readerModule, frontendSupportModule]);
+    captureModule, activityModule, captureFilingModule, projectWorkModule, readerModule, frontendSupportModule, ...(options.modules ?? [])]);
   let apiAvailable = true;
   app.addHook("onRequest", async (_request, reply) => {
     if (!apiAvailable) return reply.code(503).send({ detail: "Disconnected test fixture" });
@@ -220,7 +223,7 @@ export async function startNotesApp(db: TestDatabase, apiPort: number, frontend:
       return page;
     }
 
-    return { origin, space, project, owner, repo, identity, folder, projectNotes, globalNotes, createNote, cite,
+    return { origin, config, space, project, owner, repo, identity, folder, projectNotes, globalNotes, createNote, cite,
       ownerEmail, viewerEmail, viewer, signIn, submitSignIn, target, inside, outside, otherSpace, password,
       setApiAvailable(value: boolean) { apiAvailable = value; },
       close,
@@ -244,9 +247,21 @@ export function createPrivateNote(fixture: Awaited<ReturnType<typeof startNotesA
   }));
 }
 
+/** The settings are in the menu of the notes list; notes that are locked show no list and have a button for them. */
 export async function openOfflineSettings(page: Page) {
-  await page.getByRole("button", { name: "Offline notes", exact: true }).click();
-  return page.getByRole("dialog", { name: "Offline notes" });
+  const name = /^(Offline notes|离线笔记)$/;
+  const menu = page.getByRole("button", { name: /^(More note actions|更多笔记操作)$/ });
+  const locked = page.getByRole("button", { name });
+  // On a phone an open note covers the list.
+  const back = page.locator("[data-note-bar]").getByRole("button", { name: /^(Browse|浏览)$/ });
+  await menu.or(locked).or(back).first().waitFor();
+  if (await back.isVisible()) await back.click();
+  if (await locked.isVisible()) await locked.click();
+  else {
+    await menu.click();
+    await page.getByRole("menuitem", { name }).click();
+  }
+  return page.getByRole("dialog", { name });
 }
 
 export const trustedDevices = (page: Page) => page.evaluate(() =>

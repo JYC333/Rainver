@@ -5,7 +5,8 @@ import {
   syncProjectCorpusForSourceItem,
 } from "./corpusRepository.js";
 import { lockActiveProjectForMutation } from "./access.js";
-import { ProjectResearchStandingComparisonService } from "../projectResearch/standingComparisonService.js";
+import { collectStandingComparisonItem } from "../projectResearch/standingComparisonQueue.js";
+import { nonBlankStrings } from "../routeUtils/values.js";
 
 type ProjectSourceBindingFilterRow = {
   id: string;
@@ -57,12 +58,6 @@ export class ProjectSourceRoutingService {
   }
 }
 
-function stringList(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
-}
-
 function filterText(item: SourceItemFilterRow): string {
   return [
     item.title,
@@ -77,11 +72,11 @@ function sourceItemMatchesProjectFilters(item: SourceItemFilterRow, filters: unk
   if (!filters || typeof filters !== "object" || Array.isArray(filters)) return true;
   const values = filters as Record<string, unknown>;
   const text = filterText(item);
-  const keywordsAny = stringList(values.keywords_any).map((value) => value.toLowerCase());
-  const keywordsAll = stringList(values.keywords_all).map((value) => value.toLowerCase());
-  const excludeKeywords = stringList(values.exclude_keywords).map((value) => value.toLowerCase());
-  const itemTypes = stringList(values.item_types);
-  const sourceDomains = stringList(values.source_domains).map((value) => value.toLowerCase());
+  const keywordsAny = nonBlankStrings(values.keywords_any).map((value) => value.toLowerCase());
+  const keywordsAll = nonBlankStrings(values.keywords_all).map((value) => value.toLowerCase());
+  const excludeKeywords = nonBlankStrings(values.exclude_keywords).map((value) => value.toLowerCase());
+  const itemTypes = nonBlankStrings(values.item_types);
+  const sourceDomains = nonBlankStrings(values.source_domains).map((value) => value.toLowerCase());
 
   if (itemTypes.length && !itemTypes.includes(item.item_type)) return false;
   if (sourceDomains.length && (!item.source_domain || !sourceDomains.includes(item.source_domain.toLowerCase()))) return false;
@@ -351,7 +346,7 @@ async function materializeProjectSourceItemLinksFromPlan(
     });
   }
   for (const projectId of standingProjectIds) {
-    await new ProjectResearchStandingComparisonService(db).collect({
+    await collectStandingComparisonItem(db, {
       spaceId: input.spaceId,
       projectId,
       sourceItemId: input.sourceItemId,

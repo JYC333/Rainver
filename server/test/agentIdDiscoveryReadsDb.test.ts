@@ -12,7 +12,7 @@ import type { SystemActionId } from "@rainver/protocol";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedAgentWithVersion, seedSpaceMember, seedRun, seedSpaceOwnerProject } from "./support/domainSeeds.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgProjectRepository } from "../src/modules/projects/repository.js";
 import { InquiryThreadService } from "../src/modules/inquiry/threadService.js";
 import { registerInquirySystemActionExecutors } from "../src/modules/inquiry/inquirySystemActionExecutors.js";

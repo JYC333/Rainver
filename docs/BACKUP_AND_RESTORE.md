@@ -12,19 +12,36 @@ There is one full-system backup concept and one full-system restore concept.
 |---|---|
 | `BackupService` (`server/src/modules/backups/service.ts`) | **Canonical full-system backup** — scheduled, on-startup, and via API. Produces a manifested archive. |
 | server scheduler registry | Runs backup ticks and exposes manual/list API operations. |
-| `ops/scripts/system/backup.sh` | App-services-stopped full-system backup — same archive format as `BackupService`, for when `frontend`, `server`, `sandbox-runner`, and `deployer` are stopped while postgres remains running. |
+| `ops/scripts/system/backup.sh` | App-services-stopped full-system backup — runs the server image's own backup command, for when `frontend`, `server`, `sandbox-runner`, and `deployer` are stopped while postgres remains running. |
 | `ops/scripts/system/restore.sh` | Full-system restore — restores **both** the database and file data from one archive. |
 | `ops/scripts/db/dump.sh` | DB-only expert tool — `pg_dump` custom-format dump to `db/dumps/`. |
 | `ops/scripts/db/restore.sh` | DB-only expert tool — `pg_restore` from a `.dump` file. |
 
-A full-system backup archive contains a logical PostgreSQL snapshot **and** the file data, together with a manifest. Restore is a single command that rebuilds the database and the files.
+A full-system backup holds a logical PostgreSQL snapshot **and** the file data, together with a manifest. Restore is a single command that rebuilds the database and the files.
+
+### The two archive formats
+
+| `backup_format` | Files under `storage/` | Written by |
+|---|---|---|
+| `rainver-backup.v2`, incremental | Named with size and hash in `storage.manifest.jsonl`. Their bytes are kept once in `backups/objects/` and shared by all archives | Automatic and manual backups, and `backup.sh` without an option |
+| `rainver-backup.v1`, self-contained | In the archive itself | `backup.sh --self-contained` and `backup.sh --output DIR`, and every backup from before the incremental format |
+
+`restore.sh` accepts both. **An incremental archive alone is not a backup of the files.** To move a
+backup off the machine, write a self-contained one, or copy the archive together with the whole
+`backups/objects/` directory. An archive moved out of `backups/` also no longer protects its
+objects there: retention deletes what no archive in `backups/` names.
+
+A second backup of unchanged files adds no file content. The first one after the upgrade copies
+every file once into `backups/objects/`, so plan for that space.
+
+A release from before the incremental format cannot restore an incremental archive. Before going
+back to one, take a backup with `--self-contained`, which every release restores.
 
 **Two-person dogfooding must set `BACKUP_ENABLED=true`** in `.env`. The service defaults to `false` for test safety.
 
-The offline full-system backup and restore scripts use the bundled Compose
-`postgres` service. The DB-only dump and restore scripts also use that service.
-Online backups use `BACKUP_DATABASE_URL`, which Compose defaults to the bundled
-database. For an external database, configure that backup connection explicitly
+The offline full-system restore and the DB-only dump and restore scripts use the bundled
+Compose `postgres` service. Online and offline backups use `BACKUP_DATABASE_URL`, which
+Compose defaults to the bundled database. The role needs only to read. For an external database, configure that backup connection explicitly
 and use a recovery procedure for the external database. The verification script
 uses `DATABASE_URL` by default when set. External verification connects from
 the verification host using Python 3 and the libpq shared library (for example,
@@ -36,7 +53,8 @@ offline restore, use `--bundled-postgres` to verify the database that the restor
 script rebuilt.
 
 File backups include only the listed directories under the mode root. Back up a
-custom `ARTIFACT_STORAGE_ROOT` outside those directories separately.
+custom `ARTIFACT_STORAGE_ROOT` outside those directories separately. When stored files lie
+there, the archive's `warnings` and an alert to the instance administrator say how many.
 
 Across dev, test, and prod the client-facing API entrypoint is `server`.
 Dev publishes server at `http://localhost:3000/api/v1`; test publishes it at
@@ -69,7 +87,8 @@ The bundled PostgreSQL containers have stable names per mode:
 | `secrets/` | Credential master key and CLI login state | **No** — separate sensitive recovery archive only |
 | `.env` | Deployment settings and secrets | **No** — snapshotted as `instance.env` in the sensitive recovery archive |
 | `logs/` | Application logs | Optional (`BACKUP_INCLUDE_LOGS=true`) |
-| `backups/`, `cache/`, `sandboxes/` | Archives / ephemeral | No |
+| `backups/` | Archives, and in `backups/objects/` the bytes that incremental archives name | No |
+| `cache/`, `sandboxes/` | Ephemeral | No |
 
 ---
 
@@ -115,7 +134,8 @@ background and does not block readiness or dependent services.
 | Path in archive | Contents |
 |---|---|
 | `db/rainver.dump` | PostgreSQL snapshot (`pg_dump -Fc --no-owner --no-acl`) — all memory, proposals, runs, activity, artifacts, policies, run steps |
-| `storage/` | Artifact storage files |
+| `storage.manifest.jsonl` | Incremental archives: one line for each file under `storage/`, with size, time, mode, SHA-256 and when its bytes were last read |
+| `storage/` | Self-contained archives: the stored files themselves |
 | `artifacts/` | Artifact storage root |
 | `config/` | Runtime configuration (no secret values) |
 | `workspaces/` | Workspace metadata directories |
@@ -144,14 +164,15 @@ Every full-system backup archive — whether written by `BackupService` or by
 `ops/scripts/system/backup.sh` — contains a `backup_manifest.json` at its root with
 the same schema:
 
-- `backup_format: "rainver-backup.v1"` — backup format version
+- `backup_format` — `"rainver-backup.v2"` (incremental) or `"rainver-backup.v1"` (self-contained)
+- `storage` — incremental only: number and bytes of the files, and the hash of `storage.manifest.jsonl`
 - `kind` — `"auto"` | `"manual"`
 - `created_at` — ISO timestamp
 - `source_root` — absolute path of the data root at backup time
 - `included_paths` / `excluded_paths` — what was copied and what was skipped (with reasons)
 - `db_snapshot_method` — `"pg_dump_custom"`
 - `backup_interval_hours`, `backup_retention_count`
-- `warnings` — non-fatal issues
+- `warnings` — non-fatal issues: covers that were missing, stored files outside the backed-up directories
 - **Version metadata** (best-effort; `null` when undeterminable):
   - `app_version` — application version at backup time
   - `git_commit` — source commit if the instance is a git checkout
@@ -166,13 +187,14 @@ No raw secret values appear in the manifest. PostgreSQL is the server database.
 
 `BackupService` runs `pg_dump -Fc --no-owner --no-acl` for a consistent custom-format database snapshot using PostgreSQL MVCC — the server does not need to be stopped. The dump is restored with `pg_restore`. **If `BACKUP_DATABASE_URL` is unset or `pg_dump` fails, the backup fails closed**: no archive is produced.
 
-Full-system backup also copies non-credential file data (`storage/`, `artifacts/`, `config/`, `workspaces/`). The database dump and file copies are not one cross-resource transaction. Use `ops/scripts/system/verify-restore.sh` to verify restored `artifacts.storage_path` references against the target storage layout.
+The backup reads which stored files exist in the same snapshot as the dump, and nothing removes a stored file while it holds the backup lock. An archive is published only when every file that the dump calls available was captured with its recorded size and hash; uploads that are not finished are left out. A stored file that is missing or damaged therefore **fails the backup**. The backup then asks for that file to be checked first; the hourly integrity check records what is really lost, and later backups go on without it. When more than ten files are lost, that check records nothing and backups keep failing until an administrator has looked at the storage.
+
+The other directories (`artifacts/`, `config/`, `workspaces/`) are copied as they are at that moment.
 
 ### pg_dump client version (must match the server)
 
 `pg_dump` refuses to dump a server **newer** than the client. The online `BackupService`
-uses the PostgreSQL 18 client installed in the server image. The offline backup
-script runs `pg_dump` inside the postgres container. When the `postgres` server
+and the offline script use the PostgreSQL 18 client installed in the server image. When the `postgres` server
 major is upgraded, update the client package in `server/Dockerfile` at the same
 time. The server never mounts the Docker socket.
 
@@ -185,9 +207,26 @@ log a strong warning. See `server/src/modules/backups/guard.ts`.
 
 ### Overlap protection and retention
 
-- Local advisory lock file `backups/.backup.lock` prevents overlapping backups across server processes on the same host.
+- A lock on the file `backups/.backup.lock` prevents overlapping backups, and keeps the server from deleting stored files
+  while a backup copies them. The operating system holds it for the process that works, and frees it as soon as that
+  process is gone: after a crash, a killed or recreated container or a restart of the machine there is nothing to wait for or to clean up.
+  A backup waits up to 60 seconds for the holder.
+- The file always stays there, and that it exists says nothing. Never remove or replace it while the server or `backup.sh` runs:
+  a second holder could then start. A backup or cleanup whose file is gone stops before it publishes or deletes anything.
+  To see whether it is held, as the owner of the mode root and not as root, which would create a file the server cannot open:
+  `f="$RAINVER_ROOT/<mode>/backups/.backup.lock"; test -e "$f" && { flock --nonblock "$f" true || echo held; }`.
+- `backups/` must be on a local file system of one machine where `flock` works. On a network or shared file system, or with
+  two machines on one directory, the lock may let two holders in.
+- **Never run this release and an older one on the same `backups/` at the same time.** A release from before this lock does not ask the
+  operating system: it judges the file by its age and text, can take it for stale and removes it. Stop the old server, and any old
+  `backup.sh`, before the new one starts, also when going back to an older release.
+- A frozen holder (`docker pause`, a disk that does not answer) keeps the lock until it goes on or is stopped.
 - Auto backups: the latest configured count (default 7) are kept; older ones
-  are pruned after each run. Manual backups are never pruned automatically.
+  are pruned after each run. Manual and offline backups are never pruned automatically.
+- After that, the objects in `backups/objects/` that no archive in `backups/` names are deleted. While any
+  `*.tar.gz` there cannot be read, none is, and an alert names the archive: move a damaged one elsewhere.
+- Every stored file is read again at least once in 30 days, which also replaces a damaged object. Between those
+  days an object is trusted by its size; `restore.sh` and an offline `backup.sh` read them all.
 
 ### API
 
@@ -208,7 +247,7 @@ curl http://localhost:3000/api/v1/system/backups --cookie "$ADMIN_COOKIE_JAR"
 
 ## Offline full-system backup
 
-When app services are stopped, produce an identical-format archive with:
+When app services are stopped, run the same backup with:
 
 ```bash
 # Stop writers first; backup starts postgres automatically if needed.
@@ -216,10 +255,26 @@ docker compose --env-file "${RAINVER_ROOT:-$HOME/.rainver-data}/dev/.env" -p rai
 
 ops/scripts/system/backup.sh --mode dev
 ops/scripts/system/backup.sh --mode prod --include-logs
-ops/scripts/system/backup.sh --mode dev --output /mnt/backups
+ops/scripts/system/backup.sh --mode dev --self-contained        # one file with everything, in backups/
+ops/scripts/system/backup.sh --mode dev --output /mnt/backups    # the same, in another directory
 ```
 
-This runs `pg_dump` inside the postgres container, copies the file data, writes a `backup_manifest.json` with the same schema as `BackupService` (including `backup_interval_hours` and `backup_retention_count`, read from `BACKUP_INTERVAL_HOURS` / `BACKUP_RETENTION_COUNT` in the mode `.env`, defaulting to `24` / `7`), and produces `system-<timestamp>.tar.gz`. It starts PostgreSQL automatically if needed and stops it afterward only if backup started it. By default, `ops/scripts/system/backup.sh` refuses to run while `frontend`, `server`, `sandbox-runner`, or `deployer` are active because file data can change during the backup. Use `BackupService` or `POST /api/v1/system/backups/manual` for online backup while the server is running.
+This runs the server image's backup command with the server's own mounts and `BACKUP_DATABASE_URL`, and produces `system-<timestamp>.tar.gz`. It then checks the archive as `restore.sh` would, which reads every object it names; an archive that fails is kept as `*.unverified`. The image must be of a release that has the command: in `dev` and `test` run `start.sh --<mode> --build` once after updating. In `prod` it is the image of `RAINVER_IMAGE_TAG`; without a network, set the `sha-<commit>` tag that is already on the machine. It starts PostgreSQL automatically if needed and stops it afterward only if backup started it. By default, `ops/scripts/system/backup.sh` refuses to run while `frontend`, `server`, `sandbox-runner`, or `deployer` are active because file data can change during the backup. Use `BackupService` or `POST /api/v1/system/backups/manual` for online backup while the server is running.
+
+**Which user writes where**
+
+| Call | `backups/` is written as | The archive is written as |
+|---|---|---|
+| no option, or `--self-contained` | the server image's user (`node`, uid 1000) | the same, in `backups/` |
+| `--output DIR` | whoever runs the script | the same, in `DIR`, which is created with mode `0700` |
+
+Run it as the owner of the mode root, which is uid 1000 in a normal installation. With `--output` that user also has to be
+able to write to `DIR`. Root may run the first two forms. `--output` as root is refused, because root would leave files
+in `backups/` that the server can then not open, and so is every form for any other user, who could not read the archive to check it.
+
+**Another `BACKUP_ROOT`** is a path inside the server container, where the mode root is `/rainver`. The script follows
+one below it (`/rainver/archives` is `$RAINVER_ROOT/<mode>/archives`) and refuses any other, since it could not
+find there what it wrote. Read `backups/` in this guide as that directory.
 
 ## Separate sensitive recovery backup
 
@@ -258,15 +313,17 @@ from the reviewed mode `.env`.
 
 ### Manual encrypted offsite copy (required for host-loss protection)
 
-Local archives protect against accidental deletion, not disk or host loss. After producing a
-normal data archive and a credential archive, encrypt and transfer them as two separate files:
+Local archives protect against accidental deletion, not disk or host loss. Write a
+**self-contained** data archive (an automatic one lacks the stored files) and a credential
+archive, then encrypt and transfer them as two separate files:
 
 ```bash
-gpg --symmetric --cipher-algo AES256 ~/.rainver-data/dev/backups/<data-archive>.tar.gz
+ops/scripts/system/backup.sh --mode dev --output ~/offsite
+gpg --symmetric --cipher-algo AES256 ~/offsite/<data-archive>.tar.gz
 gpg --symmetric --cipher-algo AES256 ~/.rainver-data/dev/credential-backups/<credential-archive>.tar.gz
 
 # Verify the encrypted copies before transfer.
-gpg --decrypt ~/.rainver-data/dev/backups/<data-archive>.tar.gz.gpg | tar -tzf - >/dev/null
+gpg --decrypt ~/offsite/<data-archive>.tar.gz.gpg | tar -tzf - >/dev/null
 gpg --decrypt ~/.rainver-data/dev/credential-backups/<credential-archive>.tar.gz.gpg | tar -tzf - >/dev/null
 ```
 
@@ -299,8 +356,13 @@ ops/scripts/system/restore.sh ~/.rainver-data/dev/backups/auto-20260101-120000.t
 
 # 4. Start the app after restore succeeds, then verify
 ops/scripts/start.sh --dev
-ops/scripts/system/verify-restore.sh --mode dev --bundled-postgres
+ops/scripts/system/verify-restore.sh --mode dev --bundled-postgres --content
 ```
+
+For an incremental archive, `restore.sh` takes the stored files from `objects/` beside the
+archive, or from `--objects DIR`. Before it asks for confirmation it reads every one of them and
+compares size and hash, checks the paths in the storage manifest, and checks that there is room.
+When one is missing or damaged it stops and nothing is changed.
 
 After checking the archive and the selected server image, `restore.sh` copies
 each file directory beside its target. It then imports the dump with
@@ -310,6 +372,9 @@ runtime role grants in that staging database. If runtime-role activation is
 enabled, restore checks the configured application and backup roles before
 switching over. A failure in any of these steps leaves the active database name
 and existing file data intact.
+
+`--force` replaces `storage/` as a whole, also when the archive names no stored file. It is then empty, and that is
+a working state: the server sees a file store in which nothing was ever stored, and sets it up with the first upload.
 
 PostgreSQL switches both database names in one transaction. If the target
 already exists, it moves to the reported `rainver_restore_before_*` protection
@@ -335,7 +400,7 @@ in place.
 During preflight, `restore.sh` reads the manifest **version metadata** (`backup_format`,
 `app_version`, `git_commit`, `schema_migration_version`, `schema_migration_checksum`, `postgres_server_version`, `pg_dump_version`),
 prints the recorded values, and **fails closed before any destructive operation** on a missing
-or unexpected `backup_format`. When both versions are available, it rejects a PostgreSQL
+or unknown `backup_format`. When both versions are available, it rejects a PostgreSQL
 **major-version** mismatch between the source and target. Before staging the database it also verifies
 that the selected server image successfully runs migration CLI help and lists both
 required reconciliation commands. The
@@ -384,21 +449,24 @@ administration. Names beginning with `rainver_restore_` identify restore generat
 ## Restore verification checklist
 
 Use the restore verification script first. It checks the Compose `postgres` service,
-server migration rows, core table counts, and Artifact file presence.
+server migration rows, core table counts, the presence of Artifact files, and the presence and
+size of every shared file (saved PDFs, documents and uploads). `--content` also reads the
+shared files and compares their recorded hash.
 
 ```bash
-ops/scripts/system/verify-restore.sh --mode dev --bundled-postgres
-ops/scripts/system/verify-restore.sh --mode test --bundled-postgres
-ops/scripts/system/verify-restore.sh --mode prod --bundled-postgres
+ops/scripts/system/verify-restore.sh --mode dev --bundled-postgres --content
+ops/scripts/system/verify-restore.sh --mode test --bundled-postgres --content
+ops/scripts/system/verify-restore.sh --mode prod --bundled-postgres --content
 ```
 
-The verifier resolves the server's `ARTIFACT_STORAGE_ROOT` and most specific
-local bind mount from the target Compose configuration. It flags references
+Shared files lie in `storage/files`; PDFs and Project documents that an earlier version saved
+stay in Artifact storage. The verifier resolves the server's `ARTIFACT_STORAGE_ROOT` and
+most specific local bind mount from the target Compose configuration. It flags references
 outside the standard offline archive directories even when their files are
 present. Restore external mounts separately and validate their contents
-against your backup manifest. Artifact rows do not record a general content
-checksum, so file presence is the limit of this check. Invalid paths or
-missing mapped files fail verification. Exit status 2 means some paths could
+against your backup manifest. An Artifact file that is not a shared file has no recorded
+checksum, so its presence is the limit of this check. Invalid paths, missing mapped files and
+shared files of another size or content fail verification. Exit status 2 means some paths could
 not be checked, for example with a remote Docker daemon, a named volume, or
 a storage root without a local bind mapping.
 
@@ -449,7 +517,8 @@ curl -s "http://localhost:3000/api/v1/runs/<run_id>/trace?space_id=personal"   #
 | Automatic backup requires `BACKUP_ENABLED=true` | Prod fails fast at startup when backups are off unless `BACKUP_ACCEPT_NO_BACKUP=true`; dogfood operators set `BACKUP_ENABLED=true` in `.env` before first write |
 | `pg_dump` client older than the server would fail | Keep the server runtime/client and offline postgres image in lockstep with `POSTGRES_MAJOR` |
 | `BackupService` fails closed when `pg_dump` raises — no partial archive | Fix the underlying database/connection error before retrying |
-| Database dump and file copy are not one cross-resource transaction | Keep normal writers quiescent for offline backup, and run `ops/scripts/system/verify-restore.sh` after restore |
+| `artifacts/`, `config/` and `workspaces/` are copied while they may change; only stored files are tied to the dump's snapshot | Keep normal writers quiescent for offline backup, and run `ops/scripts/system/verify-restore.sh --content` after restore |
+| Incremental archives share one copy of each stored file, so one damaged object affects every archive that names it | Files are read again within 30 days, restore refuses a damaged object, and a self-contained archive kept elsewhere does not depend on it |
 | `workspaces/` captures directory structure, not external mount contents | Document external dependencies separately |
 | Local archives are lost with the host | Manually encrypt and store both data and credential archives offsite; until that exists backups protect deletion only |
 
@@ -457,7 +526,9 @@ curl -s "http://localhost:3000/api/v1/runs/<run_id>/trace?space_id=personal"   #
 
 ## Implementation notes
 
-- `BackupService`: `server/src/modules/backups/service.ts` — creates archives via `pg_dump`, prunes.
+- `BackupService`: `server/src/modules/backups/service.ts` — creates archives, prunes. `snapshot.ts` and `pgDump.ts` read the
+  database, `storage.ts` captures the files, `archives.ts` reads archives and frees objects, `cli.ts` is what `backup.sh` runs.
+- `ops/scripts/system/backup_archive.py` — reads both formats for `restore.sh` and the self-check of `backup.sh`.
 - server scheduler registry: backup tick and API helper.
 - `BackupManifest`: `server/src/modules/backups/manifest.ts` — `backup_manifest.json` structure.
 - Backup API: `GET /api/v1/system/backups`, `POST /api/v1/system/backups/manual`.

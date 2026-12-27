@@ -1,10 +1,10 @@
 import { DirectChatPicker } from './DirectChatPicker'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { spacePath } from "../../core/navigation"
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAssistantDock } from '../personal_assistant/AssistantDock'
 import { TransferredDraft, useSidecarTransfer, type Transfer } from '../conversation/SidecarTransfer'
-import { readDirectory } from './recentConversations'
+import { restoreConversation } from './recentConversations'
 import { ArrowLeft, Bell, Bot, History, MessagesSquare, ChevronDown, PanelLeftClose, PanelLeftOpen, RefreshCw, SlidersHorizontal } from 'lucide-react'
 import type { AgentAttentionReadState, AgentAttentionQueryInput, AgentWorkItem } from '@rainver/protocol'
 import { AgentAttentionGroupSchema, AgentAttentionQuerySchema, AgentWorkIdentitySchema } from '@rainver/protocol'
@@ -12,13 +12,14 @@ import { agentAttentionApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime, formatNumber } from '../../i18n/format'
+import { isTabShown, onTabReturn } from '../../lib/tabReturn'
 import { cn } from '../../lib/utils'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { DatePicker } from '../../components/ui/date-picker'
 import { EmptyState } from '../../components/ui/empty-state'
 import { Label } from '../../components/ui/label'
-import { PanelResizeHandle } from '../../components/ui/panel-resize-handle'
+import { PANEL_DIVIDER, PanelResizeHandle } from '../../components/ui/panel-resize-handle'
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
 import { Select } from '../../components/ui/select'
 import { Skeleton } from '../../components/ui/skeleton'
@@ -26,20 +27,21 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/ta
 import { WorkDetail } from './WorkDetail'
 import { ConversationDetail } from './ConversationDetail'
 import { ConversationTree, RecentConversations, treeRowKey } from './ConversationTree'
-import { conversationTarget, transferFor, type ConversationTarget } from './WorkConversation'
+import { conversationTarget, transferFor, type ConversationTarget } from './conversationTarget'
 import { WorkList } from './WorkList'
-import { sameReadingRevision } from './readingSubjectKey'
 import { AttentionControls, AttentionStatus } from './AttentionIndicators'
 import { useAttention, useAttentionState } from './AgentAttentionProvider'
-import { failureKind, useAgentWorkList } from './useAgentWorkList'
+import { failureKind, useAgentWorkList, useShownPage } from './useAgentWorkList'
 import { useNarrowViewport } from './useNarrowViewport'
 import { useMobileConversation } from '../conversation/mobile/useMobileConversation'
 import { useConversationSeam } from './useConversationSeam'
 import { focusFirst, useFocusHandoff } from './useFocusHandoff'
 import { ProjectFilter } from './ProjectFilter'
 import type { ProjectChoice } from './projectChoices'
-import { useListLayout } from './useListLayout'
-import { useSpaceLabels } from './spaceLabels'
+import { DETAIL_MIN, useListLayout } from './useListLayout'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
+import { preloadWhenIdle } from '../../core/preload'
+import { preloadWork } from './lazyParts'
 
 export default function AgentWorkPage() {
   const { userId } = useSpace()
@@ -66,20 +68,24 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
   const [restoreError, setRestoreError] = useState<'failed' | 'denied' | null>(null)
   const [restoreAttempt, setRestoreAttempt] = useState(0)
   const [recent, setRecent] = useState(false)
-  const spaceLabel = useSpaceLabels()
-  /** `?space=` opens the list already filtered to that Space (Home's per-Space entry). */
-  const [query, setQuery] = useState<AgentAttentionQueryInput>(() => {
-    const filtered = AgentAttentionQuerySchema.safeParse({ space_id: new URLSearchParams(location.search).get('space') ?? undefined })
-    return { scope: 'mine', view: 'current', ...(filtered.success && filtered.data.space_id ? { space_id: filtered.data.space_id } : {}) }
-  })
-  const list = useAgentWorkList(query)
+  const spaceLabel = useSpaceLabel()
+  // The list shows without the code of a work; fetch it before the first row is opened.
+  useEffect(() => preloadWhenIdle(preloadWork), [])
+  const [params, setParams] = useSearchParams()
+  const parsedScope = AgentAttentionQuerySchema.safeParse({ space_id: params.get('space') ?? undefined })
+  const spaceFilter = parsedScope.success ? parsedScope.data.space_id : undefined
+  const [filters, setFilters] = useState<AgentAttentionQueryInput>({ scope: 'mine', view: 'current' })
   /** The chosen Project (its name and Space label the filter); the query carries only its exact id. */
   const [project, setProject] = useState<ProjectChoice | null>(null)
+  const query = { ...filters, space_id: spaceFilter, project_id: !spaceFilter || project?.spaceId === spaceFilter ? project?.id : undefined }
+  const list = useAgentWorkList(query)
+  /** The page as its rows show it; `list.page` is what the server sent, with the readings confirmed since. */
+  const page = useShownPage(list.page, query)
   /** Says why a Space change removed the Project filter. */
   const [projectNotice, setProjectNotice] = useState<string | null>(null)
   const [sinceDraft, setSinceDraft] = useState('')
   const [selected, setSelectedWork] = useState<{
-    source: AgentWorkItem; open: number; keyboard?: boolean; previewRead?: boolean
+    source: AgentWorkItem; open: number; keyboard?: boolean
     restoredAt?: { revision: number; refreshToken: number; signal: AbortSignal }
   } | null>(null)
   /** A directory conversation without its own work; at most one of the two is open. */
@@ -108,26 +114,34 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
   const attention = useAttentionState()
-  const { soundPending } = useAttention()
+  const { soundPending, recalibrate } = useAttention()
   const lastVersion = useRef(attention.version)
   const restoration = useRef<AbortController | null>(null)
+  // A hidden tab reads nothing: what the stream announced meanwhile is followed when it returns.
+  const [returns, setReturns] = useState(0)
+  useEffect(() => onTabReturn(() => setReturns(value => value + 1)), [])
   // The directory's lists follow committed source changes at most every 10 s; its status marks are live.
   const [accessRevision, setAccessRevision] = useState(0)
   const [treeToken, setTreeToken] = useState(0)
   const treeRefreshed = useRef(0)
   const treeTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const treeDue = useRef(false)
   useEffect(() => {
+    if (!isTabShown()) return
     const changed = Boolean(lastVersion.current) && attention.version !== lastVersion.current
     // Either open detail rereads (and reverifies access) after committed source or ACL changes.
     // An in-flight restore must also discard a superseded authorization.
     if (changed && (opened || (restoration.current && !restoration.current.signal.aborted))) setDetailRevision(value => value + 1)
-    if (changed && !treeTimer.current) treeTimer.current = setTimeout(() => {
+    if (changed) treeDue.current = true
+    if (treeDue.current && !treeTimer.current) treeTimer.current = setTimeout(() => {
       treeTimer.current = undefined
+      if (!isTabShown()) return
+      treeDue.current = false
       treeRefreshed.current = Date.now()
       setTreeToken(value => value + 1)
     }, Math.max(0, treeRefreshed.current + 10_000 - Date.now()))
     lastVersion.current = attention.version
-  }, [attention.version, opened])
+  }, [attention.version, opened, returns])
   useEffect(() => () => clearTimeout(treeTimer.current), [])
   const opens = useRef(0)
   const storageKey = `rainver:agent-work:last-conversation:${userId}`
@@ -165,7 +179,7 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
     try {
       const requested = dock.requested?.current?.userId === userId
       const saved = transfer ?? (requested ? { personal: true } : JSON.parse(localStorage.getItem(storageKey) ?? 'null'))
-      if (!saved) return
+      if (!saved || (!transfer && !requested && spaceFilter && saved.spaceId !== spaceFilter)) return
       if (saved.personal === true) {
         if (requested) try { localStorage.setItem(storageKey, JSON.stringify({ personal: true })) } catch { /* optional */ }
         returnTo.current = { attribute: 'data-assistant-row', key: 'personal', scrollTop: 0 }
@@ -177,14 +191,9 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
         const controller = new AbortController()
         restoration.current = controller
         setRestoreError(null)
-        void readDirectory(saved.spaceId, userId, controller.signal, saved).then(({ entries, incomplete }) => {
+        void restoreConversation(saved, userId, controller.signal).then(row => {
           if (controller.signal.aborted) return
-          const row = entries.find(entry => entry.session_id === saved.sessionId && entry.room_id === saved.roomId && entry.project_id === saved.projectId)
-          if (!row) {
-            if (!incomplete) unavailable()
-            else if (transfer) setRestoreError('failed')
-            return
-          }
+          if (!row) return unavailable()
           openConversation({ ...row, title: row.title || t('agent_work.untitled_conversation') }, false)
         }).catch(error => {
           if (controller.signal.aborted) return
@@ -212,7 +221,7 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
       try { localStorage.removeItem(storageKey) } catch { /* Storage is optional. */ }
     })
     return () => controller.abort()
-  }, [storageKey, spacesLoading, spacesError, membership, restoreAttempt, stopRestore]) // eslint-disable-line react-hooks/exhaustive-deps -- restore once, after membership
+  }, [storageKey, spacesLoading, spacesError, membership, restoreAttempt, stopRestore, spaceFilter]) // eslint-disable-line react-hooks/exhaustive-deps -- restore once, after membership
   const restoredAt = selected?.restoredAt
   const restored = restoredAt?.revision === detailRevision && restoredAt.refreshToken === detailRetry && !restoredAt.signal.aborted
   const sourceSpace = conversation?.target.space_id ?? selected?.source.space_id
@@ -312,26 +321,26 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
       detailRoot.current?.querySelector<HTMLElement>(target)?.focus({ preventScroll: true })
     }
   }, [opened?.open]) // eslint-disable-line react-hooks/exhaustive-deps -- only a new open hands focus over
+  const lastSpaceFilter = useRef(spaceFilter)
+  useLayoutEffect(() => {
+    if (lastSpaceFilter.current === spaceFilter) return
+    lastSpaceFilter.current = spaceFilter
+    if (spaceFilter && project && project.spaceId !== spaceFilter) {
+      setProjectNotice(t('agent_work.project_cleared_space', { project: project.name }))
+      setProject(null)
+    }
+    if (!pendingTransfer()) stopRestore()
+    if (sourceSpace && spaceFilter && sourceSpace !== spaceFilter) setSelected(null)
+  }, [spaceFilter, project, pendingTransfer, stopRestore, sourceSpace, setSelected, t])
+
   const filter = (next: AgentAttentionQueryInput) => {
-    const value = { ...query, ...next }
-    if (JSON.stringify(value) === JSON.stringify(query)) return
     if (!pendingTransfer()) stopRestore()
     setSelected(null)
-    setQuery(value)
+    setFilters(current => ({ ...current, ...next }))
   }
   const readStateChanged = useCallback((state: AgentAttentionReadState) => {
-    if (selected) list.update(selected.source.work_key, state)
+    if (selected) list.update(selected.source.work_key, state, selected.source.space_id)
   }, [selected, list.update])
-  const selectedOpen = selected?.open
-  const cancelReadPreview = useCallback(() => {
-    setSelectedWork(current => current?.open === selectedOpen && current?.previewRead ? { ...current, previewRead: false } : current)
-  }, [selectedOpen])
-  const opening = selected?.previewRead ? selected.source : undefined
-  const current = opening && list.page?.items.find(item => item.work_key === opening.work_key)
-  const previewReadKey = opening && current && !current.runs_next_cursor && current.read_states.some(state => state.unread)
-    && current.read_states.every(state => !state.unread || opening.read_states.some(old =>
-      old.unread && old.state_version === state.state_version && sameReadingRevision(old.subject, state.subject)))
-    ? current.work_key : undefined
   const close = useCallback(() => {
     returning.current = true
     setSelected(null)
@@ -341,16 +350,16 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
     setAccessRevision(value => value + 1)
     setTreeToken(value => value + 1)
   }, [])
-  const changed = useCallback(() => { void list.refresh(); setDetailRevision(value => value + 1) }, [list.refresh])
-  const refresh = useCallback(() => { void list.refresh(); setDetailRetry(value => value + 1); setTreeToken(value => value + 1) }, [list.refresh])
+  const changed = useCallback(() => { recalibrate(); setDetailRevision(value => value + 1) }, [recalibrate])
+  const refresh = useCallback(() => { recalibrate(); setDetailRetry(value => value + 1); setTreeToken(value => value + 1) }, [recalibrate])
   const unread = useCallback(() => {
     // "Mark unread and return" returns to a shown desktop list.
     if (!single) layout.setCollapsed(false)
     close()
     setSinceDraft('')
-    setQuery(current => ({ ...current, view: 'current', since: undefined, until: undefined }))
-    void list.refresh()
-  }, [close, list.refresh, layout.setCollapsed, single])
+    setFilters(current => ({ ...current, view: 'current', since: undefined, until: undefined }))
+    recalibrate()
+  }, [close, recalibrate, layout.setCollapsed, single])
   const openWork = useCallback((source: AgentWorkItem, keyboard: boolean, attribute: 'data-work-row' | 'data-tree-row' = 'data-work-row', key = source.work_key) => {
     const transfer = stopRestore()
     setReferences(value => transferFor(transfer ?? value, conversationTarget(source)))
@@ -360,9 +369,7 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
       } catch { /* Storage is optional. */ }
     }
     returnTo.current = { attribute, key, scrollTop: activeRoot()?.scrollTop ?? 0 }
-    setSelected({ source, open: ++opens.current, keyboard,
-      previewRead: source.access_level === 'full' && !source.runs_next_cursor && source.operations.some(operation => operation.kind === 'open_session')
-        && source.read_states.some(state => state.unread && state.subject.kind === 'message') })
+    setSelected({ source, open: ++opens.current, keyboard })
   }, [storageKey, setSelected, stopRestore, mode, recent]) // eslint-disable-line react-hooks/exhaustive-deps -- activeRoot reads refs
   const openConversation = useCallback((target: ConversationTarget, keyboard: boolean) => {
     const transfer = stopRestore()
@@ -481,7 +488,11 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
         and hiding the list keeps it mounted at its width (invisible), so nothing in it is reset. */}
     <div ref={layout.frameRef} className={cn('flex min-h-0 flex-1 overflow-hidden bg-card', !mobileDetail && 'rounded-xl border border-border')}>
       <div id="agent-work-list" inert={listHidden} className={cn('flex min-h-0 flex-col bg-muted/50', single ? 'min-w-0 flex-1' : 'shrink-0 overflow-hidden', single && opened && 'hidden', listHidden && 'invisible')}
-        style={single ? undefined : { width: listHidden ? 0 : layout.width }}>
+        style={single ? undefined : {
+          width: listHidden ? 0 : layout.width,
+          // Reserve the detail and divider before ResizeObserver runs, so reflow keeps the reading position.
+          maxWidth: `calc(100% - ${DETAIL_MIN + 1}px)`,
+        }}>
         <Tabs value={mode} onValueChange={value => showDirectory(value as 'for_me' | 'all')} className="flex min-h-0 flex-1 flex-col" style={single ? undefined : { width: layout.width }}>
           {/* One toolbar row: the view switch, and the For me filters toggle beside it. */}
           <div data-work-list-header className={cn('reading-touch flex shrink-0 items-center gap-1.5 border-b border-border px-2', single ? 'py-0.5' : 'h-14')}>
@@ -540,11 +551,10 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
               </Filter>
               <Filter label={t('agent_work.space')}>
                 <Select ariaLabel={t('agent_work.space')} value={query.space_id ?? ''} onChange={value => {
-                  // A Project in the newly chosen Space (or any Space) stays chosen; one elsewhere cannot match, so it is cleared and said so.
-                  const keep = project && (!value || project.spaceId === value)
-                  setProjectNotice(project && !keep ? t('agent_work.project_cleared_space', { project: project.name }) : null)
-                  if (!keep) setProject(null)
-                  filter({ space_id: value || undefined, project_id: keep ? project.id : undefined })
+                  const next = new URLSearchParams(params)
+                  if (value) next.set('space', value)
+                  else next.delete('space')
+                  setParams(next)
                 }}
                   options={[{ value: '', label: t('agent_work.all_spaces') }, ...spaces.map(space => ({ value: space.id, label: spaceLabel(space.id) ?? space.name }))]} />
               </Filter>
@@ -555,7 +565,7 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
                 <ProjectFilter spaceId={query.space_id} value={project} onChange={choice => {
                   setProject(choice)
                   setProjectNotice(null)
-                  filter({ project_id: choice?.id })
+                  filter({})
                 }} />
               </Filter>
               {query.view === 'history' && <Filter label={t('agent_work.since')}>
@@ -567,26 +577,26 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
               {!list.page && list.loading && <div role="status" aria-label={t('agent_work.loading')} className="space-y-3 p-3">
                 <Skeleton className="h-20 w-full" /><Skeleton className="h-20 w-full" /><Skeleton className="h-20 w-full" />
               </div>}
-              {list.page && <>
-                {list.page.items.length === 0 && <EmptyState title={t('agent_work.empty')} />}
-                <WorkList page={list.page} group={query.group} selectedKey={selected?.source.work_key} previewReadKey={previewReadKey} onOpen={(source, keyboard) => openWork(source, keyboard)} />
-                {list.page.next_cursor && <div className="p-3"><Button size="sm" variant="outline" disabled={list.loading} onClick={() => void list.refresh(list.page!.next_cursor!)}>{t('agent_work.load_more')}</Button></div>}
+              {page && <>
+                {page.items.length === 0 && <EmptyState title={t('agent_work.empty')} />}
+                <WorkList page={page} group={query.group} selectedKey={selected?.source.work_key} onOpen={(source, keyboard) => openWork(source, keyboard)} />
+                {page.next_cursor && <div className="p-3"><Button size="sm" variant="outline" disabled={list.loading} onClick={() => void list.refresh(page.next_cursor!)}>{t('agent_work.load_more')}</Button></div>}
               </>}
             </div>
           </TabsContent>
           <TabsContent value="all" forceMount className="mt-0 flex min-h-0 flex-1 flex-col focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=inactive]:hidden">
             <div ref={treeRoot} hidden={recent} role="region" aria-label={t('agent_work.all_conversations')} className="reading-touch min-h-0 flex-1 overflow-auto overscroll-y-contain">
-              {list.error !== 'denied' && <ConversationTree active={mode === 'all' && !recent && listVisible} refreshToken={treeToken} selectedKey={treeSelectedKey} onOpenConversation={openConversation} onOpenWork={openTreeWork} />}
+              {list.error !== 'denied' && <ConversationTree key={spaceFilter} spaceFilter={spaceFilter} active={mode === 'all' && !recent && listVisible} refreshToken={treeToken} selectedKey={treeSelectedKey} onOpenConversation={openConversation} onOpenWork={openTreeWork} />}
             </div>
             {recent && list.error !== 'denied' && <div ref={recentRoot} role="region" aria-label={t('agent_work.recent_title')} className="reading-touch min-h-0 flex-1 overflow-auto overscroll-y-contain">
-              <RecentConversations key={JSON.stringify([membership, accessRevision])} active={listVisible} refreshToken={treeToken} selectedKey={treeSelectedKey} onOpenConversation={openConversation} onOpenWork={openTreeWork} />
+              <RecentConversations spaceFilter={spaceFilter} key={accessRevision} active={listVisible} refreshToken={treeToken} selectedKey={treeSelectedKey} onOpenConversation={openConversation} onOpenWork={openTreeWork} />
             </div>}
           </TabsContent>
         </Tabs>
       </div>
       {!single && !listHidden && <PanelResizeHandle label={t('agent_work.list_resize')} width={layout.width} min={layout.min} max={layout.max} side="left"
         controls="agent-work-list" onChange={layout.setWidth} onToggle={() => showList(false, 'expand')}
-        className="relative z-10 w-px shrink-0 bg-border outline-none transition-colors before:absolute before:inset-y-0 before:-left-1 before:-right-1 before:content-[''] hover:bg-primary/60 focus-visible:bg-primary focus-visible:ring-2 focus-visible:ring-ring" />}
+        className={PANEL_DIVIDER} />}
       {/* The hidden list's restore entry stays in the frame's left edge with the For me counts. */}
       {listHidden && <div className="reading-touch flex w-10 shrink-0 flex-col items-center gap-1.5 border-r border-border py-2">
         <Button ref={expandButton} size="icon-sm" variant="outline" aria-controls="agent-work-list" aria-label={t('agent_work.list_expand')} title={t('agent_work.list_expand')}
@@ -609,7 +619,7 @@ function AgentWorkPageContent({ userId }: { userId: string }) {
         </div> : selected && !lostSpace && list.error !== 'denied'
           ? <WorkDetail onDenied={refused} key={selected.open} source={selected.source} revision={detailRevision} refreshToken={detailRetry}
             restored={restored} compact={single} listError={mobileDetail ? list.error : null}
-            loading={list.loading} onRefresh={refresh} onClose={close} onUnread={unread} onChanged={changed} onReadState={readStateChanged} onReadPreviewCancelled={cancelReadPreview} />
+            loading={list.loading} onRefresh={refresh} onClose={close} onUnread={unread} onChanged={changed} onReadState={readStateChanged} />
           : conversation && !lostSpace && list.error !== 'denied'
           ? <ConversationDetail onDenied={refused} key={conversation.open} target={conversation.target} compact={single} loading={list.loading} listError={mobileDetail ? list.error : null}
             revision={detailRevision} refreshToken={detailRetry} onRefresh={refresh} onClose={close} onChanged={changed} />

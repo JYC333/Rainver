@@ -5,7 +5,7 @@ import { sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
 import { canWriteProject } from "../projects/access.js";
 import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
-import { canonical } from "../systemActions/operations/repository.js";
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import { noteOrganizerState, type NoteOrganizerState } from "./noteOrganizerState.js";
 import { NOTE_FROM, notePlacementsJoin } from "./knowledgeRepositoryRows.js";
 
@@ -36,6 +36,8 @@ export function organization(
         favorite,
         folders,
         files,
+        ...(detail.display_mode ? [detail.display_mode] : []),
+        ...(detail.metadata_revision || detail.type_revision ? [detail.metadata_revision, detail.type_revision] : []),
       ]),
     )
     .digest("hex");
@@ -59,7 +61,8 @@ export async function inventory(db: Queryable, person: SpaceUserIdentity) {
       generation: string | null;
       hash: string;
     }>(
-      `SELECT so.id,so.visibility,so.primary_project_id,so.title,n.status,n.version,
+      `SELECT so.id,so.visibility,so.primary_project_id,so.title,n.status,n.version,n.display_mode,n.metadata_revision,
+       COALESCE((SELECT ty.revision FROM note_types ty WHERE ty.space_id=n.space_id AND ty.id=n.note_type_id),0) AS type_revision,
        note_placements.items AS placements,b.generation,encode(sha256(b.state),'hex') AS hash,
        COALESCE((SELECT json_agg(json_build_object('id',r.operation,'filename',r.filename,
          'size',octet_length(r.attachment)) ORDER BY r.operation)

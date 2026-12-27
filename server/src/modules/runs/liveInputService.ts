@@ -23,6 +23,8 @@ export class LiveInputRefusal extends HttpError {
 }
 
 export const RUN_LIVE_INPUT_DELIVERY_JOB = "run_live_input_deliver";
+/** Wakes a Run that waits for delegated results, so it answers a saved input now (`agentGroups/personInputWakeJob.ts`). */
+export const RUN_LIVE_INPUT_WAKE_JOB = "run_live_input_wake";
 /** A delivery waiting for the channel's owner, or for another input ahead of it, retries at this pace. */
 const DELIVERY_RETRY_MS = 2_000;
 const ACTION = "run.live_input";
@@ -47,7 +49,8 @@ const knownOutcome = new Map<string, { state: Settled; deliveryId: string | null
  * this input to be durable, and the resume that follows reads it as owed. An
  * input is never accepted for a turn whose resume has already read its inputs.
  */
-export async function recordRunLiveInput(db: Queryable, config: ServerConfig, identity: SpaceUserIdentity, runId: string, bindingId: string, content: string): Promise<{ message_id: string }> {
+export async function recordRunLiveInput(db: Queryable, config: ServerConfig, identity: SpaceUserIdentity, runId: string, bindingId: string, content: string,
+  relay?: LiveInputRelay): Promise<{ message_id: string }> {
   const runs = new PgRunRepository(db, config);
   const run = await authorizeRunCommand(runs, identity, runId, "steer");
   const locked = await lockRunForLiveInput(db, identity.spaceId, runId);
@@ -58,13 +61,29 @@ export async function recordRunLiveInput(db: Queryable, config: ServerConfig, id
   const snapshot = await new InvocationSnapshotService(db as never).getSafe(identity.spaceId, channel.delivery.audit_refs.invocation_snapshot_id);
   if (!snapshot?.work_context_scope_id || !snapshot.setup_ref?.version) throw new LiveInputRefusal("Run has no live Runtime Context authority");
   const actorId = await resolveUserActorId(db as never, identity.spaceId, identity.userId);
-  const saved = await saveInputMessage(db, identity, run.session_id, runId, content);
+  const saved = relay ? await saveRelayedInstruction(db, identity, run.session_id, runId, content, relay)
+    : await saveInputMessage(db, identity, run.session_id, runId, content);
   await runs.appendRunEvent({ run_id: runId, space_id: identity.spaceId,
     actor_id: actorId, event_type: "action_invoked", status: "pending", summary: "Additional input awaiting Runtime Context authorization",
-    metadata_json: { action_name: ACTION, message_id: saved.id, binding_id: bindingId, user_id: identity.userId } });
+    metadata_json: { action_name: ACTION, message_id: saved.id, binding_id: bindingId, user_id: identity.userId,
+      ...(relay ? { relayed_by_run_id: relay.run_id, relayed_by_agent_id: relay.agent_id } : {}) } });
   await new PgJobQueueRepository(db).enqueue({ job_type: RUN_LIVE_INPUT_DELIVERY_JOB, space_id: identity.spaceId, user_id: identity.userId,
     agent_id: run.agent_id, max_attempts: 5, payload: { run_id: runId, binding_id: bindingId, message_id: saved.id } });
   return { message_id: saved.id };
+}
+
+/** A coordinating Agent passing a new requirement on to an Agent it delegated to (`agent.message_run`). */
+export interface LiveInputRelay { run_id: string; agent_id: string }
+
+/** A relayed requirement is the coordinator's, never shown as the person's own words: an internal message of the conversation. */
+async function saveRelayedInstruction(db: Queryable, identity: SpaceUserIdentity, sessionId: string, runId: string, content: string, relay: LiveInputRelay): Promise<{ id: string }> {
+  const sessions = new PgSessionRepository(db as never);
+  const room = await sessions.getRoomConversation(identity.spaceId, identity.userId, sessionId);
+  const saved = room?.room_id && await sessions.addRoomInternalInstruction(identity.spaceId, identity.userId, room.room_id, sessionId, {
+    content: `[From the Agent coordinating this work, while you work]\n${content}`, run_id: runId,
+    metadata: { relayed_by_run_id: relay.run_id } });
+  if (!saved) throw new HttpError(404, "Conversation not found");
+  return saved;
 }
 
 /** The person's input as a canonical message of the Run's conversation, linked to that Run. */
@@ -126,7 +145,13 @@ export async function recordDeferredRunLiveInput(db: Queryable, config: ServerCo
   await runs.appendRunEvent({ run_id: runId, space_id: identity.spaceId, actor_id: actorId, event_type: "action_invoked", status: "pending",
     summary: "Additional input saved; it is delivered with the waited results when this Run resumes",
     metadata_json: { action_name: ACTION, message_id: saved.id, binding_id: null, user_id: identity.userId, mode: WITH_RESULTS } });
+  await enqueueWake(db, identity.spaceId, runId, identity.userId);
   return { message_id: saved.id };
+}
+
+async function enqueueWake(db: Queryable, spaceId: string, runId: string, userId: string | null): Promise<void> {
+  await new PgJobQueueRepository(db).enqueue({ job_type: RUN_LIVE_INPUT_WAKE_JOB, space_id: spaceId, user_id: userId, max_attempts: 5,
+    payload: { run_id: runId } });
 }
 
 interface InputRecord { claimed: boolean; deferred: boolean; settled: Settled | null; }
@@ -203,7 +228,8 @@ export async function takeDeferredRunLiveInputs(db: Queryable, input: {
   const taken: DeferredRunLiveInputs = { carried: [], refused: [] };
   if (!run.session_id) return taken;
   const rows = await db.query<{ message_id: string; content: string; user_id: string | null; session_id: string; message_run_id: string | null }>(
-    `SELECT message.id AS message_id, message.content, message.user_id, message.session_id, message.run_id AS message_run_id
+    `SELECT message.id AS message_id, message.content, COALESCE(message.user_id, MIN(pending.metadata_json->>'user_id')) AS user_id,
+            message.session_id, message.run_id AS message_run_id
        FROM run_events pending
        JOIN messages message ON message.space_id = pending.space_id AND message.id = pending.metadata_json->>'message_id'
       WHERE pending.space_id = $1 AND pending.run_id = $2 AND pending.event_type = 'action_invoked' AND pending.status = 'pending'
@@ -231,10 +257,10 @@ export async function takeDeferredRunLiveInputs(db: Queryable, input: {
 }
 
 /** The resume that carried or refused these inputs committed with them: their one outcome, in the same transaction. */
-export async function settleDeferredRunLiveInputs(runs: Pick<PgRunRepository, "appendRunEvent">, spaceId: string, runId: string, taken: DeferredRunLiveInputs): Promise<void> {
+export async function settleDeferredRunLiveInputs(runs: Pick<PgRunRepository, "appendRunEvent">, spaceId: string, runId: string, taken: DeferredRunLiveInputs & { woken?: boolean }): Promise<void> {
   const outcomes = [
-    ...taken.carried.map(item => ({ messageId: item.message_id, state: "delivered_with_results" as const, status: "succeeded" as const,
-      summary: "Additional input delivered to the resumed Run with its waited results" })),
+    ...taken.carried.map(item => ({ messageId: item.message_id, state: taken.woken ? "injected" as const : "delivered_with_results" as const, status: "succeeded" as const,
+      summary: taken.woken ? "Additional input woke the waiting Run" : "Additional input delivered to the resumed Run with its waited results" })),
     ...taken.refused.map(messageId => ({ messageId, state: "not_injected" as const, status: "warning" as const,
       summary: "Additional input was not delivered: its sender may no longer steer this Run" })),
   ];
@@ -288,6 +314,7 @@ async function recoverInput(pool: Pool, config: ServerConfig, input: InputRef, s
         summary: "The Run paused for waited results; additional input is delivered with them when it resumes",
         metadata_json: { action_name: ACTION, message_id: input.messageId, binding_id: null, mode: WITH_RESULTS },
       });
+      if (!current.deferred) await enqueueWake(client, input.spaceId, input.runId, null);
       return { state: "deferred", settled: false };
     }
     const state = current.claimed ? "unconfirmed" : "not_injected";

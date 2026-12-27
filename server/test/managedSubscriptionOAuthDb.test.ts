@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerConfig } from "../src/config.js";
 import { resolveProviderCommandStore } from "../src/modules/providers/commands/store.js";
 import {
@@ -13,8 +13,16 @@ import {
   refreshManagedSubscriptionQuota,
   resolveManagedSubscriptionCredential,
 } from "../src/modules/providers/subscriptionOAuth.js";
+import { __setProviderHttpClientForTests, completeProviderText } from "../src/modules/providers/invocation/invocation.js";
+import { openAiChatResponse } from "./support/piAiHttp.js";
 import { getDbPool } from "../src/db/pool.js";
 import type { ManagedOAuthCredential } from "../src/modules/providers/managedOAuth.js";
+import { providersModule } from "../src/modules/providers/index.js";
+import { resolveProvidersDbPort } from "../src/modules/providers/dbReader.js";
+import { disconnectManagedSubscriptionIn } from "../src/modules/providers/subscriptionOAuth.js";
+import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
+import { loadConfig } from "../src/config.js";
+import { buildModuleServer } from "./support/moduleServer.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 
 const SPACE = "7b000000-0000-4000-8000-000000000001";
@@ -339,5 +347,253 @@ describe("managed subscription login writes only under the authority it still ha
   it("writes nothing when instance administration was withdrawn while the login waited", async () => {
     if (!db.available || !rainverHome) return;
     await waitingLogin((user) => db.pool.query(`UPDATE users SET email=$2 WHERE id=$1`, [user, `former-${user}@test.invalid`]).then(() => undefined));
+  });
+});
+
+describe("one person's several subscription accounts", () => {
+  type Dto = Record<string, unknown> & { id: string; name: string };
+  let space: string, otherSpace: string, admin: string, member: string, config: ServerConfig;
+  /** Synthetic accounts: every sign-in issues its own tokens, and a refresh token is spent once. */
+  let signsInAs = "acct-a";
+  let logins = 0;
+  let spent: string[] = [];
+  let expiresIn = 3_600_000;
+  let usedPercent = (_access: string) => 10;
+  let duringQuota: (() => Promise<void>) | undefined;
+
+  beforeEach(async () => {
+    if (!db.available) return;
+    [space, otherSpace, admin, member] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    signsInAs = "acct-a"; logins = 0; spent = []; expiresIn = 3_600_000; duringQuota = undefined; usedPercent = () => 10;
+    for (const id of [space, otherSpace]) await db.pool.query(`INSERT INTO spaces (id,name,type,created_at,updated_at) VALUES ($1,'Accounts','team',now(),now())`, [id]);
+    for (const id of [admin, member]) await db.pool.query(`INSERT INTO users (id,display_name,status,created_at,updated_at,email,registration_source) VALUES ($1,'P','active',now(),now(),$2,'system')`, [id, `${id}@test.invalid`]);
+    for (const [s, u, role] of [[space, admin, "owner"], [space, member, "member"], [otherSpace, admin, "owner"]]) {
+      await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES (gen_random_uuid(),$1,$2,$3,'active',now(),now())`, [s, u, role]);
+    }
+    config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: rainverHome, INSTANCE_ADMIN_EMAIL: `${admin}@test.invalid` });
+    __setManagedSubscriptionOAuthForTests(async () => ({
+      async login() {
+        logins += 1;
+        return { type: "oauth", access: `access-${logins}`, refresh: `refresh-${logins}`, expires: Date.now() + expiresIn, accountId: signsInAs };
+      },
+      async refresh(credential) {
+        if (spent.includes(credential.refresh)) throw new Error("token refresh failed (400): invalid_grant");
+        spent.push(credential.refresh);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { ...credential, access: `${credential.access}-renewed`, refresh: `${credential.refresh}-renewed`, expires: Date.now() + 3_600_000 };
+      },
+    }));
+    __setManagedSubscriptionFetchForTests(async (_url, init) => {
+      const access = new Headers(init?.headers).get("authorization")!.replace("Bearer ", "");
+      const wait = duringQuota;
+      duringQuota = undefined;
+      await wait?.();
+      return new Response(JSON.stringify({ rate_limit: {
+        primary_window: { used_percent: usedPercent(access), limit_window_seconds: 18_000 },
+        secondary_window: { used_percent: 1, limit_window_seconds: 604_800 },
+      } }), { status: 200 });
+    });
+  });
+  afterEach(() => __setAuthIdentityForTests(null));
+
+  const signIn = (connection?: string, inSpace = space, signal = new AbortController().signal) =>
+    loginManagedSubscription(config, "openai_codex", inSpace, admin, { ...interaction, signal }, connection) as Promise<Dto>;
+  const listed = async (user = admin, inSpace = space) => await resolveProvidersDbPort(config)!.listProviders(inSpace, user) as Dto[];
+  const stored = async (id: string) => (await db.pool.query<{ credential_id: string | null; secret_ref: string | null }>(
+    `SELECT p.credential_id,c.secret_ref FROM model_providers p LEFT JOIN credentials c ON c.id=p.credential_id WHERE p.id=$1`, [id])).rows[0]!;
+  const session = (p: { id: string }) => (p as Dto & { subscription_quota: { session_pct: number } }).subscription_quota.session_pct;
+
+  it("adds independent Providers, and signs in exactly the one that was named", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const first = await signIn("new");
+    signsInAs = "acct-b";
+    const second = await signIn("new");
+    expect([first.name, second.name]).toEqual(["OpenAI Codex subscription", "OpenAI Codex subscription 2"]);
+    const before = [await stored(first.id), await stored(second.id)];
+    expect(before[0]!.credential_id).not.toBe(before[1]!.credential_id);
+
+    const again = await signIn(second.id);
+    expect(again.id).toBe(second.id);
+    expect(await stored(first.id)).toEqual(before[0]);
+    expect((await stored(second.id)).credential_id).toBe(before[1]!.credential_id);
+    expect((await stored(second.id)).secret_ref).not.toBe(before[1]!.secret_ref);
+    expect(await listed()).toHaveLength(2);
+    // Each is spent through its own Provider id.
+    const store = resolveProviderCommandStore(config);
+    expect((await store.getInvocationTarget(space, first.id, admin)).candidates[0]!.api_key).toBe("access-1");
+    expect((await store.getInvocationTarget(space, second.id, admin)).candidates[0]!.api_key).toBe("access-3");
+  });
+
+  it("gives accounts added at the same moment distinct names", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const added = await Promise.all([signIn("new"), signIn("new"), signIn("new")]);
+    expect(added.map((p) => p.name).sort()).toEqual(["OpenAI Codex subscription", "OpenAI Codex subscription 2", "OpenAI Codex subscription 3"]);
+  });
+
+  it("keeps the connection's own name and models when it is signed in again", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const provider = await signIn("new");
+    await resolveProviderCommandStore(config).updateProvider(space, admin, provider.id, { name: "Work account", default_model: "gpt-custom", available_models: ["gpt-custom"] });
+    const again = await signIn(provider.id);
+    expect(again).toMatchObject({ name: "Work account", default_model: "gpt-custom" });
+    expect(again.available_models).toEqual(expect.arrayContaining(["gpt-custom", "gpt-5.6-sol"]));
+  });
+
+  it("refuses to put a definitely different account behind an existing connection", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const provider = await signIn("new");
+    const before = await stored(provider.id);
+    signsInAs = "acct-b";
+    await expect(signIn(provider.id)).rejects.toThrow(/different account/);
+    expect(await stored(provider.id)).toEqual(before);
+    // Disconnecting first is the explicit way to change it.
+    await disconnectManagedSubscriptionIn(db.pool, space, admin, provider.id);
+    expect(await signIn(provider.id)).toMatchObject({ id: provider.id, has_subscription: true });
+  });
+
+  it("disconnects one account only, and brings the same Provider back on a named sign-in", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const first = await signIn("new"), second = await signIn("new");
+    const kept = await stored(second.id);
+    expect(await disconnectManagedSubscriptionIn(db.pool, space, admin, first.id))
+      .toMatchObject({ id: first.id, enabled: false, has_subscription: false, subscription_type: "openai_codex", subscription_quota: null });
+    expect(await stored(second.id)).toEqual(kept);
+    expect((await listed()).find((p) => p.id === first.id)).toMatchObject({ enabled: false, subscription_type: "openai_codex" });
+    // A disconnected account is private too, even switched on by hand; so is a connected one.
+    await resolveProviderCommandStore(config).updateProvider(space, admin, first.id, { enabled: true });
+    expect(await listed(member)).toEqual([]);
+    expect(await signIn(first.id)).toMatchObject({ id: first.id, name: first.name, enabled: true, has_subscription: true });
+    expect(await listed()).toHaveLength(2);
+  });
+
+  it("renews two sign-ins of the same account independently, each once", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    expiresIn = -1;
+    const first = await signIn("new"), second = await signIn("new");
+    const pool = getDbPool(db.connectionUri);
+    const resolved = await Promise.all([first, first, second, second].map((p) => resolveManagedSubscriptionCredential(config, pool, space, p.id, admin)));
+    expect(resolved.map((r) => r.credential.access)).toEqual(["access-1-renewed", "access-1-renewed", "access-2-renewed", "access-2-renewed"]);
+    expect([...spent].sort()).toEqual(["refresh-1", "refresh-2"]);
+  });
+
+  describe("in one call, when the first account's sign-in cannot be renewed", () => {
+    let keysSent: string[];
+    let keyStatus: number;
+    beforeEach(() => {
+      keysSent = []; keyStatus = 200;
+      __setProviderHttpClientForTests({
+        async fetch(_url, init) {
+          keysSent.push(new Headers(init?.headers).get("authorization")!.replace("Bearer ", ""));
+          return openAiChatResponse(keyStatus === 200
+            ? { choices: [{ message: { content: "ok" } }], model: "gpt-test", usage: {} }
+            : { error: { message: "payment required" } }, keyStatus);
+        },
+      });
+    });
+    afterEach(() => __setProviderHttpClientForTests(null));
+
+    /** Two accounts due for renewal, the first one's refused by the vendor, and an API-key Provider. */
+    async function setUp() {
+      expiresIn = -1;
+      const store = resolveProviderCommandStore(config);
+      const first = await signIn("new"), second = await signIn("new");
+      const keyed = await store.createProvider(space, admin, { name: "Key", provider_type: "openai", base_url: "https://api.openai.com/v1", api_key: "sk-test", default_model: "gpt-test" }) as Dto;
+      spent.push("refresh-1");
+      const row = async () => (await db.pool.query(`SELECT c.* FROM credentials c JOIN model_providers p ON p.credential_id=c.id WHERE p.id=$1`, [second.id])).rows[0];
+      const before = await row();
+      const ask = async (own: string, chain?: string[]) => {
+        if (chain) await store.putTaskPolicy(space, admin, "reflector", chain.map((provider_id) => ({ provider_id, model: null })));
+        return completeProviderText(store, space, { provider_id: own, task: chain ? "reflector" : null, system: "s", user: "u",
+          spend: { kind: "person", user_id: admin }, metering: { subject_user_id: admin } });
+      };
+      /** Neither renewed, sent, nor even marked as being renewed. */
+      const secondUntouched = async () => { expect(spent).toEqual(["refresh-1"]); expect(await row()).toEqual(before); };
+      return { store, first, second, keyed, ask, secondUntouched };
+    }
+
+    it("answers with that failure and leaves the second account untouched, in a chain or as the caller's own", async (ctx) => {
+      if (!db.available) return ctx.skip();
+      const { first, second, ask, secondUntouched } = await setUp();
+      await expect(ask(first.id, [first.id, second.id])).rejects.toThrow(/invalid_grant/);
+      await secondUntouched();
+      await expect(ask(second.id, [first.id])).rejects.toThrow(/invalid_grant/);
+      await secondUntouched();
+      expect(keysSent).toEqual([]);
+    });
+
+    it("still reaches another Provider, from the chain or as the caller's own", async (ctx) => {
+      if (!db.available) return ctx.skip();
+      const { first, second, keyed, ask, secondUntouched } = await setUp();
+      expect((await ask(second.id, [first.id, second.id, keyed.id])).provider_id).toBe(keyed.id);
+      expect((await ask(keyed.id, [first.id, second.id])).provider_id).toBe(keyed.id);
+      expect(keysSent).toEqual(["sk-test", "sk-test"]);
+      await secondUntouched();
+    });
+
+    it("holds along one Provider's fallback list, and keeps that Provider's failure", async (ctx) => {
+      if (!db.available) return ctx.skip();
+      const { store, first, second, keyed, ask, secondUntouched } = await setUp();
+      await store.updatePoolConfig(space, admin, keyed.id, { fallback_provider_ids: [first.id, second.id] });
+      keyStatus = 402;
+      await expect(ask(keyed.id)).rejects.toMatchObject({ resilience: { failure_class: "payment_required" } });
+      await secondUntouched();
+    });
+
+    it("does not count an account the caller may not use, and renews the one the call names", async (ctx) => {
+      if (!db.available) return ctx.skip();
+      const { store, second, ask } = await setUp();
+      const admitted = vi.fn();
+      await expect(store.getInvocationTarget(space, second.id, member, admitted)).rejects.toThrow(/only be used by their owner/);
+      expect(admitted).not.toHaveBeenCalled();
+      await ask(second.id).catch(() => undefined);
+      expect(spent).toEqual(["refresh-1", "refresh-2"]);
+    });
+  });
+
+  it("does not write an earlier sign-in's quota over the one that replaced it", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    usedPercent = (access) => (access === "access-1" ? 90 : 5);
+    const provider = await signIn("new"), other = await signIn("new");
+    expect([session(provider), session(other)]).toEqual([90, 5]);
+    duringQuota = async () => { await signIn(provider.id); };
+    expect(session(await refreshManagedSubscriptionQuota(config, space, admin, provider.id) as Dto)).toBe(5);
+    expect(session((await listed()).find((p) => p.id === provider.id)!)).toBe(5);
+    // An uninterrupted read still lands, on its own account only.
+    usedPercent = () => 42;
+    expect(session(await refreshManagedSubscriptionQuota(config, space, admin, provider.id) as Dto)).toBe(42);
+    expect(session((await listed()).find((p) => p.id === other.id)!)).toBe(5);
+  });
+
+  it("writes nothing when the sign-in was left before it finished", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const left = new AbortController();
+    duringQuota = async () => left.abort();
+    await expect(signIn("new", space, left.signal)).rejects.toThrow();
+    expect(await listed()).toEqual([]);
+    expect(await signIn("new")).toMatchObject({ name: "OpenAI Codex subscription" });
+  });
+
+  it("answers a target that is not this person's subscription in this Space before contacting the vendor", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const mine = await signIn("new"), elsewhere = await signIn("new", otherSpace);
+    const keyed = await resolveProviderCommandStore(config).createProvider(space, admin, { name: "Key", provider_type: "openai", base_url: "https://api.openai.com/v1", api_key: "sk-test" }) as Dto;
+    const before = logins;
+    const app = buildModuleServer(config, [providersModule]);
+    try {
+      const open = (query: string) => app.inject({ method: "GET", url: `/api/v1/providers/subscriptions/login/stream?${query}`, headers: { "x-rainver-space-id": space } });
+      __setAuthIdentityForTests({ spaceId: space, userId: admin });
+      for (const target of [elsewhere.id, keyed.id, randomUUID()]) expect((await open(`type=openai_codex&connection=${target}`)).statusCode).toBe(404);
+      expect((await open(`type=anthropic&connection=${mine.id}`)).statusCode).toBe(404);
+      expect((await open("type=openai_codex&connection=")).statusCode).toBe(400);
+      __setAuthIdentityForTests({ spaceId: space, userId: member });
+      expect((await open("type=openai_codex&connection=new")).statusCode).toBe(403);
+      expect(logins).toBe(before);
+      __setAuthIdentityForTests({ spaceId: space, userId: admin });
+      const done = await open(`type=openai_codex&connection=${mine.id}`);
+      expect(done.payload).toContain('"type":"connected"');
+      expect(done.payload).not.toMatch(/access-|refresh-/);
+    } finally { await app.close(); }
+    // The write checks the target again under its own lock.
+    await expect(signIn(elsewhere.id)).rejects.toMatchObject({ statusCode: 404 });
   });
 });

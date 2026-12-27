@@ -20,7 +20,7 @@ import { join } from "node:path";
  *   then each component relative to the previous handle through
  *   `/proc/self/fd/<fd>/<name>` with `O_NOFOLLOW`. The same mechanism as the
  *   server's `code_patch` target.
- * - **macOS**: `O_NOFOLLOW_ANY` (macOS 11+, which is every macOS Node 24
+ * - **macOS**: `O_NOFOLLOW_ANY` (macOS 11+, which is every macOS Node 26
  *   runs on) makes one `open` fail with `ELOOP` if *any* component of the path
  *   is a link. The whole resolution is one syscall, so there is no window.
  * - **Anything else**: refused as unsupported. There is no unsafe fallback.
@@ -38,8 +38,10 @@ export type SafeOpenCapability =
 export type SafeOpenFailureCode = "symlink" | "not_found" | "not_directory" | "unsupported_platform";
 
 export class SafeOpenError extends Error {
-  constructor(readonly code: SafeOpenFailureCode, message: string) {
+  readonly code: SafeOpenFailureCode;
+  constructor(code: SafeOpenFailureCode, message: string) {
     super(message);
+    this.code = code;
     this.name = "SafeOpenError";
   }
 }

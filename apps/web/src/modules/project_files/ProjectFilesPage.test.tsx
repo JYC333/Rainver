@@ -2,7 +2,7 @@ import { EditorView } from '@codemirror/view'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { createMemoryRouter, Link, MemoryRouter, Route, RouterProvider, Routes } from 'react-router-dom'
 import { useEffect } from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { notesApi, projectFoldersApi } from '../../api/client'
 import ProjectFilesPage from './ProjectFilesPage'
 import { ProjectFolderConversationProvider, useProjectFolderConversation, type CurrentFileAttachment } from '../projects/ProjectFolderConversationContext'
@@ -43,7 +43,8 @@ vi.mock('../../api/client', () => ({
   },
 }))
 
-vi.mock('../../core/spaceNav', () => ({
+vi.mock('../../core/spaceNav', async () => ({
+  useSpaceNavigate: (await import('react-router-dom')).useNavigate,
   SpaceLink: ({ to, children, ...props }: React.ComponentProps<'a'> & { to: string }) => (
     <a href={to} {...props}>{children}</a>
   ),
@@ -73,12 +74,6 @@ function ConversationFolderSeed({ ids }: { ids: readonly string[] }) {
   return null
 }
 
-function SelectedFolderProbe({ onChange }: { onChange: (id: string | null) => void }) {
-  const { selectedFolderId } = useProjectFolderConversation()
-  useEffect(() => { onChange(selectedFolderId) }, [onChange, selectedFolderId])
-  return null
-}
-
 function CurrentFileProbe({ onChange }: { onChange: (attachment: CurrentFileAttachment | null) => void }) {
   const { currentFileAttachment } = useProjectFolderConversation()
   useEffect(() => { onChange(currentFileAttachment) }, [currentFileAttachment, onChange])
@@ -88,14 +83,12 @@ function CurrentFileProbe({ onChange }: { onChange: (attachment: CurrentFileAtta
 function renderPage(
   path = '/projects/project-1/files',
   conversationFolderIds?: readonly string[],
-  onSelectedFolderChange?: (id: string | null) => void,
   onCurrentFileChange?: (attachment: CurrentFileAttachment | null) => void,
 ) {
   return render(
     <ThemeProvider><MemoryRouter initialEntries={[path]}>
       <ProjectFolderConversationProvider projectId="project-1">
         {conversationFolderIds && <ConversationFolderSeed ids={conversationFolderIds} />}
-        {onSelectedFolderChange && <SelectedFolderProbe onChange={onSelectedFolderChange} />}
         {onCurrentFileChange && <CurrentFileProbe onChange={onCurrentFileChange} />}
         <Routes>
           <Route path="/projects/:projectId/files" element={<ProjectFilesPage />} />
@@ -556,20 +549,146 @@ describe('Project Files & Code Area', () => {
     expect(screen.getByTitle('created.txt · untracked')).toBeInTheDocument()
   })
 
-  it('publishes the selected Folder for a new Sidecar conversation', async () => {
+  it('tells Folders of the same name apart by keeper and path, and only browses', async () => {
     vi.mocked(projectFoldersApi.list).mockResolvedValue({
-      items: [folder('folder-1', 'Source'), folder('folder-2', 'Docs')], total: 2, limit: 200, offset: 0,
+      items: [{ ...(folder('folder-1', 'Source') as object), system_managed: true } as never, folder('folder-2', 'Source')], total: 2, limit: 200, offset: 0,
     })
+    vi.mocked(projectFoldersApi.locations).mockImplementation(async (_project, id) => [{
+      id: `loc-${id}`, status: 'active', execution_host_kind: id === 'folder-1' ? 'server' : 'remote', host_name: 'Laptop', host_online: false,
+      display_path: id === 'folder-1' ? '/managed/source' : '/home/me/source', branch: id === 'folder-1' ? null : 'main',
+    } as never])
     vi.mocked(projectFoldersApi.tree).mockResolvedValue({ name: 'source', path: '.', type: 'dir', children: [] })
     vi.mocked(projectFoldersApi.gitStatus).mockResolvedValue({ is_repo: false, branch: null, files: [], truncated: false })
-    const selected: Array<string | null> = []
+    renderPage('/projects/project-1/files', ['folder-1'])
 
-    renderPage('/projects/project-1/files', undefined, id => { selected.push(id) })
-
-    await waitFor(() => expect(selected).toContain('folder-1'))
     fireEvent.click(await screen.findByRole('button', { name: 'Source' }))
-    fireEvent.click(await screen.findByRole('option', { name: 'Docs' }))
-    await waitFor(() => expect(selected).toContain('folder-2'))
+    await waitFor(() => expect(screen.getAllByRole('option', { name: 'Source' }).map(option => option.getAttribute('aria-description'))).toEqual([
+      'Kept by Rainver · /managed/source', 'Laptop · Git · offline · /home/me/source',
+    ]))
+    fireEvent.click(screen.getAllByRole('option', { name: 'Source' })[1]!)
+    await waitFor(() => expect(projectFoldersApi.tree).toHaveBeenLastCalledWith('project-1', 'folder-2'))
+    expect(await screen.findByRole('status')).toHaveTextContent('remains pinned to its original execution context')
+  })
+
+  it('shows a phone one level at a time: Back leaves the file for the list, never the page, and keeps the editor', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('width < 48rem'), media: query, addEventListener: () => {}, removeEventListener: () => {} }))
+    vi.mocked(projectFoldersApi.list).mockResolvedValue({ items: [folder('folder-1', 'Source')], total: 1, limit: 200, offset: 0 })
+    vi.mocked(projectFoldersApi.tree).mockResolvedValue({ name: 'source', path: '.', type: 'dir', children: [{ name: 'a.txt', path: 'a.txt', type: 'file' }, { name: 'b.txt', path: 'b.txt', type: 'file' }] })
+    vi.mocked(projectFoldersApi.gitStatus).mockResolvedValue({ is_repo: false, branch: null, files: [], truncated: false })
+    vi.mocked(projectFoldersApi.file).mockImplementation(async (_project, _folder, path) => ({ path, content: `text of ${path}`, size: 5, line_count: 1, encoding: 'utf8', writable: true }))
+    try {
+      // Opened from a link to one file, as Materials search does.
+      const router = createMemoryRouter([{ path: '/projects/:projectId/files', element: <ProjectFolderConversationProvider projectId="project-1"><ProjectFilesPage /></ProjectFolderConversationProvider> }, { path: '*', element: <h1>Search results</h1> }],
+        { initialEntries: ['/search', '/projects/project-1/files?folder=folder-1&path=a.txt'], initialIndex: 1 })
+      render(<ThemeProvider><RouterProvider router={router} /></ThemeProvider>)
+      const sidebar = await screen.findByTestId('files-sidebar'), content = screen.getByTestId('files-content')
+      const editor = await screen.findByRole('textbox', { name: 'File content' })
+      await waitFor(() => expect(sidebar).toHaveClass('max-md:hidden'))
+      expect(content).not.toHaveClass('max-md:hidden')
+      await act(async () => { await router.navigate(-1) })
+      expect(content).toHaveClass('max-md:hidden')
+      expect(sidebar).not.toHaveClass('max-md:hidden')
+      expect(editor).toBeInTheDocument()
+
+      // Another file: the link that brought the person here does not come back over it.
+      fireEvent.click(screen.getByRole('button', { name: 'b.txt' }))
+      await waitFor(() => expect(within(content).getByRole('tab', { name: /b\.txt/ })).toHaveAttribute('aria-selected', 'true'))
+      expect(sidebar).toHaveClass('max-md:hidden')
+      fireEvent.click(screen.getByRole('button', { name: 'Back to the file list' }))
+      await waitFor(() => expect(content).toHaveClass('max-md:hidden'))
+      expect(vi.mocked(projectFoldersApi.file).mock.calls.map(call => call[2])).toEqual(['a.txt', 'b.txt'])
+      expect(router.state.location.pathname).toBe('/projects/project-1/files')
+      await act(async () => { await router.navigate(-1) })
+      expect(await screen.findByRole('heading', { name: 'Search results' })).toBeVisible()
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  describe('the address follows what is on screen', () => {
+    const files = '/projects/project-1/files'
+    function openFiles(entry: string, phone: boolean) {
+      if (phone) vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('width < 48rem'), media: query, addEventListener: () => {}, removeEventListener: () => {} }))
+      vi.mocked(projectFoldersApi.list).mockResolvedValue({ items: [folder('folder-1', 'Source'), folder('folder-2', 'Docs')], total: 2, limit: 200, offset: 0 })
+      vi.mocked(projectFoldersApi.tree).mockImplementation(async (_project, id) => ({ name: id, path: '.', type: 'dir', children: id === 'folder-1' ? [{ name: 'a.txt', path: 'a.txt', type: 'file' }] : [{ name: 'b.txt', path: 'b.txt', type: 'file' }, { name: 'c.txt', path: 'c.txt', type: 'file' }] }))
+      vi.mocked(projectFoldersApi.gitStatus).mockResolvedValue({ is_repo: false, branch: null, files: [], truncated: false })
+      vi.mocked(projectFoldersApi.file).mockImplementation(async (_project, id, path) => {
+        if (path === 'c.txt') throw new Error('gone')
+        return { path, content: `${id} ${path}`, size: 5, line_count: 1, encoding: 'utf8', writable: true, sha256: 'a'.repeat(64), line_ending_mode: 'lf' }
+      })
+      const router = createMemoryRouter([{ path: '/projects/:projectId/files', element: <ProjectFolderConversationProvider projectId="project-1"><ProjectFilesPage /></ProjectFolderConversationProvider> }, { path: '*', element: <h1>Materials</h1> }],
+        { initialEntries: ['/materials', entry], initialIndex: 1 })
+      render(<ThemeProvider><RouterProvider router={router} /></ThemeProvider>)
+      return { router, address: () => Object.fromEntries(new URLSearchParams(router.state.location.search)) }
+    }
+    async function pick(from: string, to: string) {
+      fireEvent.click(await screen.findByRole('button', { name: from }))
+      fireEvent.click(await screen.findByRole('option', { name: to }))
+      await waitFor(() => expect(screen.getByRole('button', { name: to })).toBeInTheDocument())
+    }
+    afterEach(() => { vi.unstubAllGlobals() })
+
+    it('on a phone, a Folder chosen by hand is not undone by the link that opened another one', async () => {
+      const { router, address } = openFiles(`${files}?folder=folder-1`, true)
+      await pick('Source', 'Docs')
+      expect(address()).toEqual({ folder: 'folder-2' })
+      fireEvent.click(await screen.findByRole('button', { name: 'b.txt' }))
+      expect(await screen.findByRole('textbox', { name: 'File content' })).toHaveTextContent('folder-2 b.txt')
+      expect(address()).toEqual({ folder: 'folder-2', path: 'b.txt', fileView: '1' })
+      const content = screen.getByTestId('files-content')
+      expect(content).not.toHaveClass('max-md:hidden')
+      // Back to the list, forward to the file again, back to the list, then where they came from.
+      await act(async () => { await router.navigate(-1) })
+      expect(address()).toEqual({ folder: 'folder-2' })
+      expect(content).toHaveClass('max-md:hidden')
+      await act(async () => { await router.navigate(1) })
+      expect(content).not.toHaveClass('max-md:hidden')
+      expect(screen.getByRole('textbox', { name: 'File content' })).toHaveTextContent('folder-2 b.txt')
+      fireEvent.click(screen.getByRole('button', { name: 'Back to the file list' }))
+      await waitFor(() => expect(content).toHaveClass('max-md:hidden'))
+      expect(vi.mocked(projectFoldersApi.tree).mock.calls.map(call => call[1])).toEqual(['folder-1', 'folder-2'])
+      expect(vi.mocked(projectFoldersApi.file)).toHaveBeenCalledTimes(1)
+      await act(async () => { await router.navigate(-1) })
+      expect(await screen.findByRole('heading', { name: 'Materials' })).toBeVisible()
+    })
+
+    it('on a phone, a file that cannot be opened leaves the list and an address that reloads to it', async () => {
+      const { router, address } = openFiles(`${files}?folder=folder-2`, true)
+      fireEvent.click(await screen.findByRole('button', { name: 'c.txt' }))
+      await waitFor(() => expect(address()).toEqual({ folder: 'folder-2' }))
+      expect(screen.getByTestId('files-content')).toHaveClass('max-md:hidden')
+      await act(async () => { await router.navigate(-1) })
+      expect(await screen.findByRole('heading', { name: 'Materials' })).toBeVisible()
+    })
+
+    it('reopens the file and its Folder from the address a reload finds', async () => {
+      const { address } = openFiles(`${files}?folder=folder-2&path=b.txt&fileView=1`, true)
+      expect(await screen.findByRole('textbox', { name: 'File content' })).toHaveTextContent('folder-2 b.txt')
+      expect(screen.getByTestId('files-content')).not.toHaveClass('max-md:hidden')
+      fireEvent.click(screen.getByRole('button', { name: 'Back to the file list' }))
+      await waitFor(() => expect(address()).toEqual({ folder: 'folder-2' }))
+      expect(screen.getByTestId('files-content')).toHaveClass('max-md:hidden')
+      expect(projectFoldersApi.file).toHaveBeenCalledTimes(1)
+    })
+
+    it('goes back to the Folder and file on screen when an edit there cannot be saved', async () => {
+      const { router, address } = openFiles(`${files}?folder=folder-1`, false)
+      vi.mocked(projectFoldersApi.upsertDraft).mockRejectedValue(new Error('offline'))
+      fireEvent.click(await screen.findByRole('button', { name: 'a.txt' }))
+      const textbox = await screen.findByRole('textbox', { name: 'File content' })
+      expect(address()).toEqual({ folder: 'folder-1', path: 'a.txt' })
+      await waitFor(() => expect(textbox).toHaveAttribute('contenteditable', 'true'))
+      const editor = EditorView.findFromDOM(textbox.closest('.cm-editor')!)!
+      act(() => { editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: 'only here' } }) })
+      await act(async () => { await router.navigate(`${files}?folder=folder-2&path=b.txt`) })
+      await waitFor(() => expect(address()).toEqual({ folder: 'folder-1', path: 'a.txt' }))
+      expect(screen.getByRole('textbox', { name: 'File content' })).toHaveTextContent('only here')
+      expect(projectFoldersApi.file).not.toHaveBeenCalledWith('project-1', 'folder-2', 'b.txt')
+      // Chosen by hand it is refused the same way.
+      fireEvent.click(screen.getByRole('button', { name: 'Source' }))
+      fireEvent.click(await screen.findByRole('option', { name: 'Docs' }))
+      await waitFor(() => expect(vi.mocked(projectFoldersApi.upsertDraft).mock.calls.length).toBeGreaterThan(1))
+      expect(screen.getByRole('textbox', { name: 'File content' })).toHaveTextContent('only here')
+      expect(address()).toEqual({ folder: 'folder-1', path: 'a.txt' })
+    })
   })
 
   it('explains that switching Folder does not retarget an existing conversation', async () => {
@@ -946,6 +1065,91 @@ describe('Project Files & Code Area', () => {
     expect(screen.queryByRole('textbox', { name: 'File content' })).not.toBeInTheDocument()
   })
 
+  describe('on a phone, edits kept behind the list', () => {
+    const files = '/projects/project-1/files'
+    async function editThenList(entry = `${files}?folder=folder-1`) {
+      vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('width < 48rem'), media: query, addEventListener: () => {}, removeEventListener: () => {} }))
+      vi.mocked(projectFoldersApi.list).mockResolvedValue({ items: [folder('folder-1', 'Source'), folder('folder-2', 'Docs')], total: 2, limit: 200, offset: 0 })
+      vi.mocked(projectFoldersApi.tree).mockResolvedValue({ name: 'source', path: '.', type: 'dir', children: [{ name: 'a.txt', path: 'a.txt', type: 'file' }, { name: 'b.txt', path: 'b.txt', type: 'file' }] })
+      vi.mocked(projectFoldersApi.gitStatus).mockResolvedValue({ is_repo: false, branch: null, files: [], truncated: false })
+      vi.mocked(projectFoldersApi.file).mockImplementation(async (_project, _folder, path) => ({ path, content: `text of ${path}`, size: 5, line_count: 1, encoding: 'utf8', writable: true, sha256: 'a'.repeat(64), line_ending_mode: 'lf' }))
+      const router = createMemoryRouter([{ path: '/projects/:projectId/files', element: <ProjectFolderConversationProvider projectId="project-1"><ProjectFilesPage /></ProjectFolderConversationProvider> }, { path: '*', element: <h1>Materials</h1> }],
+        { initialEntries: ['/materials', entry], initialIndex: 1 })
+      const view = render(<ThemeProvider><RouterProvider router={router} /></ThemeProvider>)
+      if (!entry.includes('path=')) fireEvent.click(await screen.findByRole('button', { name: 'a.txt' }))
+      const textbox = await screen.findByRole('textbox', { name: 'File content' })
+      await waitFor(() => expect(textbox).toHaveAttribute('contenteditable', 'true'))
+      const editor = EditorView.findFromDOM(textbox.closest('.cm-editor')!)!
+      act(() => { editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: 'only here' } }) })
+      const back = async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Back to the file list' }))
+        await waitFor(() => expect(screen.getByTestId('files-content')).toHaveClass('max-md:hidden'))
+      }
+      return { router, view, back, address: () => Object.fromEntries(new URLSearchParams(router.state.location.search)) }
+    }
+    const stillListed = () => {
+      expect(screen.getByTestId('files-content')).toHaveClass('max-md:hidden')
+      expect(screen.getByTestId('files-sidebar')).not.toHaveClass('max-md:hidden')
+      expect(screen.getByRole('textbox', { name: 'File content' })).toHaveTextContent('only here')
+    }
+    afterEach(() => { vi.mocked(projectFoldersApi.upsertDraft).mockReset(); vi.unstubAllGlobals() })
+
+    it.each([`${files}?folder=folder-1`, `${files}?folder=folder-1&path=a.txt&line=1`])('that cannot be saved leave the list in the address, whatever was asked for next (%s)', async entry => {
+      vi.mocked(projectFoldersApi.upsertDraft).mockRejectedValue(new Error('offline'))
+      const { router, view, back, address } = await editThenList(entry)
+      await back()
+      const refused = async (ask: () => unknown) => {
+        const calls = vi.mocked(projectFoldersApi.upsertDraft).mock.calls.length
+        await act(async () => { await ask() })
+        await waitFor(() => expect(vi.mocked(projectFoldersApi.upsertDraft).mock.calls.length).toBeGreaterThan(calls))
+        await waitFor(() => expect(address()).toEqual({ folder: 'folder-1' }))
+        stillListed()
+      }
+      await refused(() => fireEvent.click(screen.getByRole('button', { name: 'b.txt' })))
+      await refused(async () => { fireEvent.click(screen.getByRole('button', { name: 'Source' })); fireEvent.click(await screen.findByRole('option', { name: 'Docs' })) })
+      await refused(() => router.navigate(`${files}?folder=folder-1&path=b.txt&line=3`))
+      await refused(() => router.navigate(`${files}?folder=folder-2&path=b.txt`))
+      // An unavailable Folder in the address is put right the same way.
+      await act(async () => { await router.navigate(`${files}?folder=gone&path=x.txt`) })
+      await waitFor(() => expect(address()).toEqual({ folder: 'folder-1' }))
+      stillListed()
+      expect(vi.mocked(projectFoldersApi.file).mock.calls.map(call => call[2])).toEqual(['a.txt'])
+      // The file itself is still a tap away, edits and all.
+      fireEvent.click(screen.getByRole('button', { name: 'a.txt' }))
+      await waitFor(() => expect(screen.getByTestId('files-content')).not.toHaveClass('max-md:hidden'))
+      expect(address()).toEqual({ folder: 'folder-1', path: 'a.txt', fileView: '1' })
+      expect(screen.getByRole('textbox', { name: 'File content' })).toHaveTextContent('only here')
+      await back()
+      // What a reload finds is the list, with no file opened over it.
+      const url = router.state.location.pathname + router.state.location.search
+      view.unmount()
+      vi.mocked(projectFoldersApi.file).mockClear()
+      renderPage(url)
+      await screen.findByRole('button', { name: 'b.txt' })
+      expect(screen.getByTestId('files-content')).toHaveClass('max-md:hidden')
+      expect(projectFoldersApi.file).not.toHaveBeenCalled()
+    })
+
+    it('that finish saving to the Folder after Back do not put the file in the list’s address', async () => {
+      const text = 'only here'
+      const draft = { id: 'd', space_id: 'space-1', project_id: 'project-1', project_folder_id: 'folder-1', workspace_location_id: 'l', owner_user_id: 'u', target_kind: 'existing' as const, relative_path: 'a.txt', base_exists: true, base_sha256: 'a'.repeat(64),
+        content: text, content_sha256: await sha256Utf8(text), byte_size: 9, version: 1, source_encoding: 'utf8' as const, preserve_bom: false, line_ending_mode: 'lf' as const, created_at: '', updated_at: '', expires_at: '' }
+      const saving = deferred<never>()
+      vi.mocked(projectFoldersApi.upsertDraft).mockResolvedValue(draft)
+      vi.mocked(projectFoldersApi.saveDraft).mockReturnValue(saving.promise)
+      const { back, address } = await editThenList()
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Save to Folder' })).toBeEnabled(), { timeout: 4000 })
+      fireEvent.click(screen.getByRole('button', { name: 'Save to Folder' }))
+      await waitFor(() => expect(projectFoldersApi.saveDraft).toHaveBeenCalled())
+      await back()
+      await act(async () => { saving.resolve({ file: { path: 'a.txt', content: text, size: 9, line_count: 1, sha256: 'c'.repeat(64), encoding: 'utf8', writable: true }, draft_deleted: true, newer_draft_retained: false,
+        revision: { id: 'r', project_folder_id: 'folder-1', workspace_location_id: 'l', path: 'a.txt', before_exists: true, after_exists: true, after_sha256: 'c'.repeat(64), created_at: '', expires_at: '', status: 'available' } } as never) })
+      await waitFor(() => expect(screen.getByRole('button', { name: 'b.txt' })).toBeInTheDocument())
+      expect(address()).toEqual({ folder: 'folder-1' })
+      stillListed()
+    })
+  })
+
   it('preserves and pins edits made while the next preview is loading if draft save fails', async () => {
     const pendingFile = deferred<FileContent>()
     vi.mocked(projectFoldersApi.list).mockResolvedValue({ items: [folder('folder-1', 'Source')], total: 1 } as never)
@@ -1154,7 +1358,7 @@ describe('Project Files & Code Area', () => {
     }] as never)
 
     let attachment: CurrentFileAttachment | null = null
-    renderPage('/projects/project-1/files', undefined, undefined, next => { attachment = next })
+    renderPage('/projects/project-1/files', undefined, next => { attachment = next })
 
     fireEvent.click(await screen.findByRole('button', { name: /notes\.md/ }))
     await waitFor(() => expect(attachment?.relativePath).toBe('notes.md'))

@@ -5,7 +5,8 @@ import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { loadActionRegistry } from "../policy/actionRegistry.js";
 import { enforce } from "../policy/service.js";
-import { PgProposalRepository, proposalToOut, type ProposalRow } from "../proposals/repository.js";
+import { PgProposalRepository } from "../proposals/repository.js";
+import { proposalToOut, type ProposalRow } from "../proposals/rowProjection.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import { canReadMemory, type MemoryAuthFields } from "./memoryReadAuth.js";
 import { canAccessProject } from "./projectAccess.js";
@@ -22,6 +23,7 @@ import type {
   ProposalOut,
 } from "@rainver/protocol";
 import type { PolicyCheckRequest } from "@rainver/protocol";
+import { nonEmptyString } from "../routeUtils/values.js";
 
 interface QueryResult<Row> {
   rows: Row[];
@@ -388,10 +390,10 @@ export class PgMemoryProposalRepository {
       typeof changeData.title === "string" && changeData.title.length > 0
         ? changeData.title
         : target.title || `Update: ${memoryId.slice(0, 8)}`;
-    const targetScope = stringValue(payload.target_scope);
+    const targetScope = nonEmptyString(payload.target_scope);
     const targetVisibility =
-      stringValue(payload.target_visibility) ?? stringValue(payload.visibility);
-    const sensitivityLevel = stringValue(payload.sensitivity_level);
+      nonEmptyString(payload.target_visibility) ?? nonEmptyString(payload.visibility);
+    const sensitivityLevel = nonEmptyString(payload.sensitivity_level);
 
     await this.enforceProposalCreate({
       spaceId,
@@ -543,7 +545,7 @@ export class PgMemoryProposalRepository {
       if (proposal.status !== "pending") {
         throw new MemoryProposalValidationError("This proposal has already been decided");
       }
-      const targetId = stringValue(payload.target_memory_id);
+      const targetId = nonEmptyString(payload.target_memory_id);
       const target = targetId
         ? await new PgMemoryProposalRepository(tx, this.config).getVisibleTargetMemory(spaceId, userId, targetId)
         : null;
@@ -754,9 +756,9 @@ function normalizeMemoryScope(value: string): "user" | "project" | "agent" {
  * it no update could ever raise a private memory to `highly_restricted`.
  */
 function validateUpdatePayload(payload: Record<string, unknown>, targetVisibility: string | null): void {
-  const sensitivity = stringValue(payload.sensitivity_level);
+  const sensitivity = nonEmptyString(payload.sensitivity_level);
   const visibility =
-    stringValue(payload.target_visibility) ?? stringValue(payload.visibility) ?? targetVisibility;
+    nonEmptyString(payload.target_visibility) ?? nonEmptyString(payload.visibility) ?? targetVisibility;
   if (sensitivity === "highly_restricted" && visibility !== "private") {
     throw new MemoryProposalValidationError(
       "highly_restricted memories must use private visibility",
@@ -782,10 +784,10 @@ function mergeDistinctProvenanceEntries(
   const merged: Array<Record<string, unknown>> = [];
   const seen = new Set<string>();
   for (const entry of rawEntries) {
-    const sourceType = stringValue(entry.source_type);
-    const sourceId = stringValue(entry.source_id);
+    const sourceType = nonEmptyString(entry.source_type);
+    const sourceId = nonEmptyString(entry.source_id);
     if (!sourceType || !sourceId) continue;
-    const sourceTrust = stringValue(entry.source_trust);
+    const sourceTrust = nonEmptyString(entry.source_trust);
     const key = `${sourceType}:${sourceId}:${sourceTrust ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -806,8 +808,4 @@ function compactCommand(
     out[key] = value;
   }
   return out;
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
 }

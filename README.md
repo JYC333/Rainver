@@ -206,12 +206,13 @@ they leave already-running app stacks alone.
 
 ## Development
 
-For local development, use Node.js 24 (`>=24 <25`). Corepack uses the pnpm
-version pinned by `packageManager` in the root [package.json](package.json).
+For local development, use Node.js 26 (`>=26 <27`). Node no longer ships
+Corepack: install it once with npm, and it uses the pnpm version pinned by
+`packageManager` in the root [package.json](package.json).
 Run all commands below from the repository root.
 
 ```bash
-corepack enable
+npm install -g corepack && corepack enable
 pnpm install --frozen-lockfile
 ```
 

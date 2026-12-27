@@ -4,7 +4,7 @@ import type { RunContractSnapshotInput } from "../runs/contractSnapshot.js";
 import { enqueueProviderTaskRunJob, providerTaskRunPreparers } from "../runs/providerTaskRunHandler.js";
 import { publishMaterializedProviderTaskRun } from "../runs/providerTaskRunPublication.js";
 import { PgRunRepository } from "../runs/repository.js";
-import type { ProviderStructuredOutput } from "../providers/invocation/invocation.js";
+import type { ProviderStructuredOutput } from "../providers/invocation/structuredOutput.js";
 import type { ProviderSendTarget } from "../retrieval/egress/egressPolicy.js";
 import type { ResolvedResearchProvider } from "./executionProfileService.js";
 import { RESEARCH_STAGES } from "./researchStages.js";

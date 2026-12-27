@@ -12,6 +12,7 @@ import { PgSchedulerTaskStore, type SchedulerTaskRow } from "../scheduler/taskSt
 import { addLocalDays, isValidTimezone, zonedLocalToUtc, zonedParts } from "../scheduler/localDay.js";
 import { InvalidScheduleError, nextScheduleSlot, normalizeScheduleSpec, parseScheduleSpec } from "../scheduler/scheduleSpec.js";
 import type { ScheduleSpec } from "@rainver/protocol";
+import { stringOrNull } from "../routeUtils/values.js";
 
 /** How many complete local days one trigger of a time rule reports at most (oldest first; one report per day). */
 export const DAILY_REPORT_RULE_DAYS = 7;
@@ -377,7 +378,7 @@ function settingRowFromRead(
     memory_confidence_threshold: value.memory_confidence_threshold,
     max_experience_proposals_per_day: value.max_experience_proposals_per_day,
     max_memory_proposals_per_day: value.max_memory_proposals_per_day,
-    last_report_date: stringValue(task?.state_json.last_report_date),
+    last_report_date: stringOrNull(task?.state_json.last_report_date),
     next_run_at: nullableTimestampString(task?.next_run_at),
     created_at: timestampString(read.row.created_at),
     updated_at: timestampString(read.row.updated_at),
@@ -489,10 +490,6 @@ function timestampString(value: unknown): string {
 function nullableTimestampString(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   return timestampString(value);
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
 }
 
 function storedRule(value: unknown): ScheduleSpec | null {

@@ -42,6 +42,8 @@ it("builds 0025 over long legacy href and noteId runs and indexes citations afte
     SELECT id,space_id,$4,'prosemirror_json',1,'old' FROM seeded`, [legacy, space, owner, old]);
   expect((await migrate(db.pool, migrations)).applied[0]).toBe("0025");
   expect((await db.pool.query("SELECT content_json FROM notes WHERE object_id=$1", [legacy])).rows[0].content_json).toEqual(old);
+  // 0042 takes the bodies that are there already.
+  expect((await db.pool.query("SELECT object_id FROM notes WHERE rainver_note_has_references(content_json)")).rows).toEqual([{ object_id: legacy }]);
 
   const root = String((await repo.createNote(identity, { title: "Destination" })).id);
   const body = (encoded: boolean) => ({ type: "doc", content: [
@@ -56,7 +58,7 @@ it("builds 0025 over long legacy href and noteId runs and indexes citations afte
   expect(await incoming()).toMatchObject([{ id: saved.id, path: expect.stringContaining("#note-block-ordinary") }]);
   const mixed = body(true);
   const updated = await repo.updateNote(identity, String(saved.id), { content_json: mixed });
-  expect(updated.content_json).toMatchObject(mixed);
+  expect(updated.stored?.content_json).toMatchObject(mixed);
   expect(await incoming()).toMatchObject(["ordinary", "encoded"].map(id =>
     ({ id: saved.id, path: expect.stringContaining("#note-block-" + id) })));
   await repo.updateNote(identity, String(saved.id), { content_json: { type: "doc", content: [mixed.content[0], mixed.content[2]] } });

@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
-import { isKnownDomain } from "../sourceAnnotation/index.js";
+import { isKnownDomain } from "../sourceAnnotation/domainSkeleton.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { sourceItemProfileEvidenceClause } from "../sources/sourceItemAccess.js";
 import { topicKeyFor } from "./topicKey.js";
 import { DEFAULT_INTEREST_PROFILE_SETTINGS, type InterestProfileSettings } from "./settings.js";
+import { objectValue, stringArray } from "../routeUtils/values.js";
 
 export type TopicOrigin = "user" | "agent";
 export type TopicStatus = "active" | "archived";
@@ -89,7 +90,7 @@ export class PgInterestProfileRepository {
     );
     const row = result.rows[0];
     if (!row) throw new Error("interest profile missing after upsert");
-    return { ...row, settings_json: recordValue(row.settings_json) };
+    return { ...row, settings_json: objectValue(row.settings_json) };
   }
 
   async getProfile(spaceId: string, userId: string): Promise<InterestProfileRow | null> {
@@ -100,7 +101,7 @@ export class PgInterestProfileRepository {
       [spaceId, userId],
     );
     const row = result.rows[0];
-    return row ? { ...row, settings_json: recordValue(row.settings_json) } : null;
+    return row ? { ...row, settings_json: objectValue(row.settings_json) } : null;
   }
 
   async updateSettings(profileId: string, settings: InterestProfileSettings): Promise<void> {
@@ -292,7 +293,6 @@ export class PgInterestProfileRepository {
     domain_key: string;
     topic_candidates: string[];
     was_read: boolean;
-    was_ignored: boolean;
     already_observed: boolean;
   }[]> {
     const result = await this.db.query<{
@@ -300,14 +300,12 @@ export class PgInterestProfileRepository {
       domain_key: string;
       topic_candidates_json: unknown;
       was_read: boolean;
-      was_ignored: boolean;
       already_observed: boolean;
     }>(
       `SELECT a.source_item_id,
               a.domain_key,
               a.topic_candidates_json,
               (COALESCE(s.read_status, 'unread') <> 'unread' AND COALESCE(s.read_origin, 'library') = 'library') AS was_read,
-              COALESCE(s.library_status, 'new') = 'ignored' AS was_ignored,
               o.id IS NOT NULL AS already_observed
          FROM source_item_annotations a
          JOIN source_items si
@@ -341,7 +339,6 @@ export class PgInterestProfileRepository {
       domain_key: row.domain_key,
       topic_candidates: stringArray(row.topic_candidates_json),
       was_read: row.was_read,
-      was_ignored: row.was_ignored,
       already_observed: row.already_observed,
     }));
   }
@@ -505,12 +502,4 @@ function normalizeAliases(aliases: readonly string[], topicKey: string): string[
     out.push(key);
   }
   return out;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

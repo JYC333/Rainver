@@ -6,7 +6,7 @@ rejected together, and editor teardown attempts to flush pending edits through
 the original Space and session.
 
 ## Status
-Implemented. Files & Code is a Project-local Area, not a global operator console.
+Implemented. Files & Code is the Folder half of a Project's **Materials** tab, not a global operator console.
 
 The editor, recovery drafts, and message-owned lazy input
 resources are recorded in [ADR 0021](../decisions/0021-files-code-codemirror-drafts-and-input-resources.md).
@@ -55,7 +55,8 @@ filesystem directly.
   folder across subtab switches. Other uploads use create-only semantics,
   and a conflicting draft or destination surfaces a conflict. The neighbouring
   **PDF & Word** tab lists [Artifact originals](../architecture/ARTIFACTS.md#project-document-originals)
-  by title and offers **Download original** for exportable entries. Project
+  by title, opens a PDF in the shared viewer and offers **Download original**
+  for exportable entries. A Word file is only downloaded. Project
   writers can add a PDF or DOCX with **Upload document**.
   Folder and Agent workspace management remain available in Files & Code.
 - File tabs with individual close controls, CodeMirror editor lifecycle, draft autosave controller, and contextual history/restore UI
@@ -72,7 +73,8 @@ filesystem directly.
 ## UI Routes
 
 ```
-/projects/{projectId}/files                — file tree + git status/diff (Folder picker)
+/projects/{projectId}/files                — file tree + git status/diff (location selector)
+/projects/{projectId}/sources?tab=search&q= — reading materials and file names, place by place
 /projects/{projectId}/folders/{folderId}    — Folder info + snapshot settings
 ```
 
@@ -87,6 +89,7 @@ POST       /api/v1/projects/{projectId}/folders/{folderId}/locations/{locationId
 POST       /api/v1/projects/{projectId}/folders/{folderId}/unregister
 POST       /api/v1/projects/{projectId}/folders/scan
 GET        /api/v1/projects/{projectId}/folders/{folderId}/tree?path=...&offset=...
+GET        /api/v1/projects/{projectId}/folders/{folderId}/search?q=...
 GET        /api/v1/projects/{projectId}/folders/{folderId}/file?path=...
 GET        /api/v1/projects/{projectId}/folders/{folderId}/file?path=...&convert=utf8 (explicit UTF-16 preview)
 GET/PUT    /api/v1/projects/{projectId}/folders/{folderId}/file/draft?path=...
@@ -125,6 +128,16 @@ guide](knowledge-base.md) for the shared backlink contract.
   `next_offset` is present. A nested subtree never spends its parent's listing
   budget. Loaded children are reused until the tree is refreshed; failures can
   be retried. Browse refreshes and Folder switches discard the loaded tree.
+- File search (`projectFolders/fileSearch.ts`) matches every word of `q` (1–200
+  characters) against the path. It walks the tree listing itself, so access,
+  PathPolicy, exclusions and withheld paths are the tree's, and it reads no file
+  content. A Folder on the server is read within 2,000 directories or 4 seconds, one
+  on a paired computer within 40 listings or 8 seconds (each its own policy record), at
+  most 50 files. The time limit also ends the listing being read, not only the walk between
+  two of them, so one slow computer cannot hold a search past it; what was found by then is
+  returned. Leaving the page or changing the words cancels the search and the listing on the
+  Host with it. `incomplete` says when part was not looked at, and the page shows
+  it. An offline or not-owned host is named for that Folder alone.
 - Tree visibility uses exclusions, not a dotfile allowlist: ordinary dotfiles
   and directories such as `.agent` are visible. Dependency/build/Git internals
   in `IGNORE_DIRS`, symbolic links, and PathPolicy-forbidden paths are omitted.
@@ -327,12 +340,15 @@ guide](knowledge-base.md) for the shared backlink contract.
   middle, so long filenames and close controls remain inside the outline.
   Each segment has an independently positioned SVG viewport matching the tab's
   height; the middle ends at the cap boundary so its fill cannot cover the curve.
-  The Files & Code header stays on one line as its pane narrows. The Folder
-  selector truncates, long Host and branch labels truncate with their full names
-  available on hover, location metadata yields space, and creation actions
-  switch to labeled icons at compact widths. The file toolbar uses the shared
+  The sidebar's head holds the location selector, the materials search, the
+  Folder's path, Host and branch (truncated, full on hover) and labeled icon
+  actions. Every place in the selector says who keeps it, whether it is a Git
+  repository, whether its computer is offline and its path (`useDescribeFolder`), so
+  Folders of one name stay apart; Folders and repositories are never merged. The file toolbar uses the shared
   control sizes; size, encoding and
-  line-ending details live in a bottom status bar. CodeMirror uses application
+  line-ending details live in a bottom status bar. On a phone, whose lower edge belongs to the
+  floating chat and capture buttons, that bar sits under the toolbar instead, and the text ends
+  with `--launcher-clearance` to scroll clear of them. CodeMirror uses application
   color tokens and a color-mode compartment from the global Theme Context,
   including conflict comparisons. Theme changes preserve edits, selection and
   undo history; the code surface retains its monospace font and line numbers.
@@ -357,7 +373,8 @@ guide](knowledge-base.md) for the shared backlink contract.
   later return while the server revalidates it in the background; Folder content
   change notifications clear that in-memory cache.
 - Folder listing is Project-scoped and does not create one policy record per row.
-- Changing the Folder selector changes only the Files & Code view. An already-open
+- Changing the location changes only the Files & Code view: it is never sent as a
+  new conversation's Folder, repository or branch either. An already-open
   conversation remains pinned to its original Folder/execution context; the page
   shows a dismissible status hint after a manual switch, and the user must start
   a new conversation or explicitly Attach the new Folder to use it there.
@@ -401,6 +418,7 @@ guide](knowledge-base.md) for the shared backlink contract.
   both the server-host path and the paired host daemon
 - `server/src/modules/projectFolderExecutionConfigs/` — execution-config routes
 - `apps/web/src/modules/project_files/` — Files & Code and Folder settings pages
+- `apps/web/src/modules/projects/materials/` — location selector, search and place descriptions shared with Reading
 
 ### Operation-core metadata controls
 
@@ -486,13 +504,29 @@ the receipt and consuming the saved draft version.
 ## Opening a file from a reply
 
 `/projects/{projectId}/files?folder={folderId}&path={relativePath}&line={line}`
-opens that file through the ordinary selection path, including draft flushing,
+(also what a file search result uses) opens that file through the ordinary selection path, including draft flushing,
 stale-read fencing and error handling. A supplied Folder is also selected when
 Files & Code was already mounted. The optional line focuses the editor without
 changing its text. Conversation links are resolved through the producing
 Run's file-preview API before navigation; the server never uses a model's
 absolute path to read outside the authorized registered workspace. Raster
 image links open the conversation preview dialog instead of the text editor.
+
+The address always states what is on screen: choosing a Folder or a file writes it
+(`writeAddress`), so a reload, Back or Forward returns to it and an older link in the history
+never replaces a later choice. A link to an unavailable Folder, a file that fails to open and
+a draft that cannot be saved put back the address of what is still shown (`addressShown`): on a
+phone showing its list that is the Folder alone, although the editor behind the list keeps the
+file and its edits, and choosing that file again shows them even while they cannot be saved. On a phone the
+first file is one history entry over the list, a link to a file included; Back, or the page's
+own button, returns to the list, also after a reload, and Back again leaves the Folder.
+None of this says where an Agent works: a new conversation names no browsed Folder.
+
+A file that opened is noted in this browser (`materials/recentFiles.ts`, keyed by person,
+Space and Project, at most 30, cleared at sign-out) for Materials' **Recently opened**. The
+server keeps versions and drafts, not openings, so the list says it is this browser's only.
+It shows files of Folders the person reads now and drops the rest; a file refused or gone
+when opened is forgotten.
 
 ## Isolated Run output
 
@@ -590,6 +624,21 @@ its answer; it never relaunches a repair/configuration/summary phase. Only work
 still open on exit (a pending request or a prepared/conflicted/moved batch with
 no publish result) fails the Run; merged, `no_changes`, a private checkpoint and
 a reported failure are facts the Agent already read, so its answer stands.
+
+Folder settings use `project.folder.execution_config.create` or
+`project.folder.execution_config.update` with optional `conversation_merge_json`.
+Omission preserves the setting on update, and null restores inheritance.
+A human Project writer selects one active `location_id` (their own Host for
+remote locations), a short `target_branch`, `default_mode` (`quick`,
+`affected` or `full`), string arrays `affected_commands` and `full_commands`,
+and boolean `after_merge`. The server records the author. The workspace view
+exposes mode availability in `merge_options` without sharing command text.
+For an active code Folder with no matching policy and a Host with controlled
+rebase, the root conversation offers **Folder defaults** and **Git checks**
+beside Merge. The view's `inherit` choice omits `merge_mode`. Selecting Git
+checks submits `merge_mode: "quick"` for that click only. Affected and full
+choices require commands in the matching policy. See
+[configuration examples](../COMMANDS.md#conversation-merge-checks).
 
 `workspace.change.complete` is the unified Operation Core command:
 
@@ -823,6 +872,14 @@ A bounded, complete Git proof closes the old record as `no_changes` and records
 the observed target commit. Missing proof keeps an actionable blocked record;
 this check never publishes, runs verification or starts another repair.
 Ordinary retries share the same adoption proof before rebuilding conflicts.
+The check works even when a background Agent saved its checkpoint in a later
+turn or no publication chain was recorded. Periodic reconciliation also
+recognizes a stopped conversation merge whose entire saved delta reached
+the target in an external replay. See [adoption and record reconciliation](hosts.md#adoption-and-record-reconciliation).
+After a verification timeout the server can check the prepared version once.
+If those checks fail, the card retains the failure for a new choice. The
+one-time Git checks option is available for a completed background rebase
+saved exactly at its recorded tip.
 
 A successful saved standalone batch with no file differences closes automatically
 as `no_changes`, with durable cleanup. Waiting/failed/pending work, submitted
@@ -929,12 +986,12 @@ unfinished list as missing history; it never becomes a successful integration.
 
 ### Event-driven workspace overview
 
-The Agent workspace overview subscribes to the Project's shared content-free
-`/api/v1/projects/:projectId/updates/stream` SSE connection. Agent and background
+The Agent workspace overview subscribes to the content-free
+[Project updates](../architecture/PROJECT_WORK.md#live-project-read-invalidation). Agent and background
 workspace writes invalidate the list and any expanded detail; fresh cursors are
 followed for the number of pages the person loaded. Quiet reads retain the visible
 frame, open details and pagination. Late responses from another view/Project are
-ignored; a refusal clears cached rows. Hidden tabs disconnect; reconnect/focus
+ignored; a refusal clears cached rows. Hidden tabs do not listen; reconnect/focus
 revalidates once. There is no interval polling on this surface.
 
 Acknowledged removed branches are labelled closed history, including their
@@ -1145,7 +1202,11 @@ it never submits another merge. Unfinished lists include incomplete landing
 lifecycles and an exact outstanding discard intent. Operation idempotency keys
 replay one admission; a different stale request must reread the revision.
 
-A generation-wide cleanup block anchors to one visible record before pagination.
+A generation-wide cleanup block anchors to one visible record before pagination:
+the newest batch of that workspace the reader may see. `shownChangesSql` answers
+it once per workspace, newest first, together with the unfinished batches, for both
+the unfinished lists and Project attention, so the Run rule stands once in each statement. Asking it per batch repeats the contributor check for every pair of
+batches and took over 20 seconds on a workspace with 68.
 The conversation shows a cleanup-only alert without adding the historical record
 to its unfinished-change count. Per-batch integration and checkpoint failures
 remain visible under their own records.
@@ -1266,3 +1327,27 @@ whole directory with no failed Job has a path-free quarantine diagnostic and no
 retry action; direct retries return the specific inspection guidance. Reconciliation
 recomputes the cleanup summary after each fenced inspection, so removal or safe
 classification of the last protected remnant clears stale attention automatically.
+
+The Changes card and the work results drawer show a separate old-folder review
+when the Host supplies a review token. `workspace.retention.update` accepts
+`restore_quarantine` and `cleanup_quarantine` only from a person with management
+authority, the current change revision and that exact token. Both require UI
+confirmation. Recovery moves the entire folder to separate Host storage.
+Cleanup requires a verified duplicate. The browser receives a date, status
+and count without local paths or file contents. The existing cleanup worker
+performs the action outside the command transaction and then refreshes inventory.
+
+Five missing launch proofs pause the affected save check. The card offers
+`recover` for that change and revision independently of merging. Ordinary
+admissions cannot reset that budget. After the last reviewed folder is resolved
+the worker can request the same targeted recovery. Physical exit and unchanged
+workspace evidence remain mandatory.
+
+### Saved change operation dependencies
+
+`workspaceOperations.ts` assembles the saved-change operations.
+`workspaceChangeAuthority.ts` owns the shared authorization and locking for
+change sets and the coordinator publication restriction. Applicability,
+completion, verification, repair and retention use that same authority.
+`workspaceStateRefusal.ts` supplies the shared operation refusal and recovery
+text. Mutation and result admission run with the caller's query scope.

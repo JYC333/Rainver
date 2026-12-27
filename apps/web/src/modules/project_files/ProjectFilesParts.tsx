@@ -89,7 +89,7 @@ export function FileTreeNode({
         return { ...result, children }
       })
     } catch {
-      setError('Could not load directory')
+      setError(t('project_files.directory_failed'))
     } finally {
       setLoading(false)
     }
@@ -117,9 +117,9 @@ export function FileTreeNode({
           const bounds = event.currentTarget.getBoundingClientRect()
           setMenuPosition({ x: event.clientX || bounds.left, y: event.clientY || bounds.bottom })
         }}
-        title={status ? `${node.name} · ${status}` : undefined}
+        title={status ? `${node.name} · ${t(`project_files.status.${status}`)}` : undefined}
         className={[
-          'w-full flex items-center gap-1.5 py-[3px] text-xs text-left transition-colors rounded-sm',
+          'w-full flex items-center gap-1.5 py-[3px] text-xs text-left transition-colors rounded-sm max-md:min-h-[44px] max-md:gap-2.5 max-md:text-sm',
           active
             ? 'bg-primary/10 font-medium'
             : 'hover:bg-accent/50',
@@ -135,7 +135,7 @@ export function FileTreeNode({
               {formatBytes(node.size)}
             </span>
           )}
-          {tint && <span className="font-semibold" aria-label={status ?? undefined}>{tint.letter}</span>}
+          {tint && <span className="font-semibold" aria-label={status ? t(`project_files.status.${status}`) : undefined}>{tint.letter}</span>}
         </span>
       </button>
       <DropdownMenu open={menuPosition !== null} onOpenChange={next => { if (!next) setMenuPosition(null) }}>
@@ -160,7 +160,7 @@ export function FileTreeNode({
           if (!open && listing.children === undefined) void load()
         }}
         className={[
-          'w-full flex items-center gap-1 py-[3px] text-xs text-left hover:bg-accent/50 transition-colors rounded-sm',
+          'w-full flex items-center gap-1 py-[3px] text-xs text-left hover:bg-accent/50 transition-colors rounded-sm max-md:min-h-[44px] max-md:gap-2 max-md:text-sm',
           dirty ?? 'text-foreground/80 hover:text-foreground',
         ].join(' ')}
         style={{ paddingLeft: pl }}
@@ -193,11 +193,12 @@ export function FileTreeNode({
 }
 
 export function DiffViewer({ diff }: { diff: string }) {
+  const { t } = useAppTranslation()
   const lines = diff.split('\n')
   if (!diff.trim()) {
     return (
       <div className="flex items-center justify-center h-full text-sm text-muted-foreground">
-        No changes to diff
+        {t('project_files.no_diff')}
       </div>
     )
   }
@@ -228,10 +229,11 @@ export function DiffViewer({ diff }: { diff: string }) {
 }
 
 export function CenterEmpty({ message, action }: { message?: string; action?: React.ReactNode }) {
+  const { t } = useAppTranslation()
   return (
     <div className="flex flex-col items-center justify-center h-full gap-2 text-muted-foreground">
       <FileText className="size-8 opacity-30" />
-      <p className="text-sm text-center px-4">{message ?? 'Select a file or changed file'}</p>
+      <p className="text-sm text-center px-4">{message ?? t('project_files.select')}</p>
       {action}
     </div>
   )

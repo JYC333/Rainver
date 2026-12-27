@@ -1,10 +1,14 @@
+import { checkPayload, validateBody } from "./noteBodyValidation.js";
+import { NOTE_BODY_SCHEMA_VERSION, noteBodyUsesNewSchema } from "@rainver/reader-document";
 import {NoteObjectError} from './noteObjectErrors.js';
 import { randomUUID } from "node:crypto";
-import { NOTE_CROSS_PROJECT_SHARE_REQUIRED_CODE } from "@rainver/protocol";
-import { HttpError, type Queryable, withQueryableTransaction } from "../routeUtils/common.js";
+import { NOTE_CROSS_PROJECT_SHARE_REQUIRED_CODE, type NoteType, type StoredNoteProperty } from "@rainver/protocol";
+import { bestEffortStep, HttpError, type Queryable, withQueryableTransaction } from "../routeUtils/common.js";
 import { buildSpaceObjectInsert } from "../../db/spaceObjectWriter.js";
 import { assertProjectWriter } from "../projects/access.js";
-import { RetrievalProjectionService } from "../retrieval/index.js";
+import { embedAfterEdit } from "../retrieval/embedding/afterEdit.js";
+import { RetrievalProjectionService } from "../retrieval/projectionService.js";
+import type { ProjectedObject } from "../retrieval/projectionRows.js";
 import { knowledgeRetrievalRegistry } from "./retrievalAdapter.js";
 import { containsReference, stripNoteAtomPayloads } from "./noteBlockReferences.js";
 import { blockIds, withBlockIds } from "./noteBlockIds.js";
@@ -54,9 +58,10 @@ export interface NoteWriteScope {
   /**
    * Marks a note as changed without writing its content — a rename, an
    * archive, a move. Retrieval indexes the title and the status too, so a
-   * metadata-only edit still has to reach the projection.
+   * metadata-only edit still has to reach the projection. `userId`: whoever
+   * changed it, when somebody did.
    */
-  touch(spaceId: string, noteId: string): Promise<void>;
+  touch(spaceId: string, noteId: string, userId?: string): Promise<void>;
 }
 
 /**
@@ -75,12 +80,16 @@ function actingUserId(actor: NoteActor): string | null {
 
 export interface NoteInsert {
   offlineId?: string;
+  noteTypeId?: string;
+  propertyValues?: Record<string, StoredNoteProperty>;
   spaceId: string;
   actor: NoteActor;
   title: string;
   summary?: string | null;
   visibility?: "private" | "space_shared";
   doc: Record<string, unknown>;
+  /** Install imported file uses after the Note root exists, before its first revision. */
+  installAttachments?: (db: Queryable, noteId: string) => Promise<void>;
   plainText?: string | null;
   contentFormat?: string;
   contentSchemaVersion?: number | null;
@@ -103,6 +112,8 @@ export interface NoteInsert {
   marginaliaOwnerUserId?: string | null;
   /** Null for the Project-level note, set for a note about one object. */
   marginaliaTargetObjectId?: string | null;
+  /** The first revision's source, for a writer whose History attribution is its own (`ai_work_docs`). */
+  initialRevisionSource?: NoteRevisionSource;
   at?: string;
 }
 
@@ -110,6 +121,8 @@ export interface NoteContentInput {
   spaceId: string;
   noteId: string;
   expectVersion?: number | null;
+  schemaVersion?: number | null;
+  editorInput?: boolean;
   content: { kind: "doc"; doc: Record<string, unknown>; plainText?: string | null } | { kind: "ops"; ops: NoteOp[] };
   source: NoteRevisionSource;
   userId?: string | null;
@@ -178,47 +191,48 @@ export async function withNoteWrites<T>(
   db: Queryable,
   run: (scope: NoteWriteScope) => Promise<T>,
 ): Promise<T> {
-  const pool = db as Queryable & { release?: () => void; connect?: () => Promise<unknown> };
-  const joined = typeof pool.release === "function" || typeof pool.connect !== "function";
-  const touched = new Map<string, string>();
+  const touched: Touched = new Map();
   const result = await withQueryableTransaction(db, (tx) => run(scopeFor(tx, touched)));
-  if (joined) await reindexInTransaction(db, touched);
-  else await reindexTouched(db, touched);
+  await reindexTouched(db, touched);
   return result;
 }
 
-function scopeFor(tx: Queryable, touched: Map<string, string>): NoteWriteScope {
-  const track = (noteId: string, spaceId: string): void => {
-    touched.set(noteId, spaceId);
+/** The notes one scope wrote, each with whoever last wrote it. */
+type Touched = Map<string, { spaceId: string; userId: string | null; runId: string | null }>;
+
+function scopeFor(tx: Queryable, touched: Touched): NoteWriteScope {
+  const track = (noteId: string, spaceId: string, by: { userId?: string | null; runId?: string | null } = {}): void => {
+    const before = touched.get(noteId);
+    touched.set(noteId, { spaceId, userId: by.userId ?? before?.userId ?? null, runId: by.runId ?? before?.runId ?? null });
   };
   const scope: NoteWriteScope = {
     db: tx,
     async create(input) {
       const created = await insertNote(tx, input);
-      track(created.id, input.spaceId);
+      track(created.id, input.spaceId, { userId: actingUserId(input.actor), runId: input.createdByRunId });
       return created;
     },
     async write(input) {
       const result = await writeNote(tx, input);
-      if (result.outcome === "written") track(input.noteId, input.spaceId);
+      if (result.outcome === "written") track(input.noteId, input.spaceId, input);
       return result;
     },
     async applyOps(input) {
       const applied = await applyNoteOpsWithConflictFallback(tx, input);
-      if (applied) track(input.noteId, input.spaceId);
+      if (applied) track(input.noteId, input.spaceId, input);
       return applied;
     },
     async rollback(input) {
       const note = await rollbackNote(tx, input);
-      track(input.noteId, input.spaceId);
+      track(input.noteId, input.spaceId, input);
       return note;
     },
     async setProjectRole(input) {
       await assignNoteProjectRole(tx, input);
-      track(input.noteId, input.spaceId);
+      track(input.noteId, input.spaceId, { userId: actingUserId(input.actor) });
     },
-    async touch(spaceId, noteId) {
-      track(noteId, spaceId);
+    async touch(spaceId, noteId, userId) {
+      track(noteId, spaceId, { userId });
     },
   };
   return scope;
@@ -227,55 +241,31 @@ function scopeFor(tx: Queryable, touched: Map<string, string>): NoteWriteScope {
 /**
  * A projection failure is logged, not raised: `retrieval_objects` is derived
  * from the canonical tables and rebuildable, so losing an index refresh must
- * not undo a write the user already saw succeed.
+ * not undo a write the user already saw succeed. In the caller's transaction
+ * each refresh runs behind a savepoint (`bestEffortStep`), so its failure does
+ * not abort what surrounds it either.
  */
-async function reindexTouched(db: Queryable, touched: Map<string, string>): Promise<void> {
-  if (touched.size === 0) return;
+async function reindexTouched(db: Queryable, touched: Touched): Promise<void> {
   const projection = new RetrievalProjectionService(db, knowledgeRetrievalRegistry);
-  for (const [noteId, spaceId] of touched) {
-    try {
-      await projection.reindex(spaceId, "note", noteId);
-    } catch (error) {
-      process.stderr.write(
-        `[knowledge.retrieval] note reindex failed after commit (${noteId}): ${String((error as Error)?.message ?? error)}\n`,
-      );
-    }
+  for (const [noteId, { spaceId, userId, runId }] of touched) {
+    const failed = (error: unknown): void => {
+      process.stderr.write(`[knowledge.retrieval] note reindex failed (${noteId}): ${String((error as Error)?.message ?? error)}\n`);
+    };
+    let indexed: ProjectedObject | null = null;
+    await bestEffortStep(db, "note_reindex", async () => { indexed = await projection.reindex(spaceId, "note", noteId); }, failed);
+    if (!(indexed as ProjectedObject | null)?.unembedded) continue;
+    // Its own step: the text is searchable by its words even when nothing can be queued.
+    await bestEffortStep(db, "note_embedding", async () => {
+      await embedAfterEdit(db, spaceId, userId ?? await instructingUser(db, spaceId, runId), "note_edit", [indexed]);
+    }, failed);
   }
 }
 
-/**
- * The joined case: same work, behind a savepoint so a failure is contained.
- *
- * The savepoint is also the capability check. A `Queryable` that is not
- * actually inside a transaction — a test double, or a pool handed in by a
- * caller that only looked like a client — cannot take one, and without one a
- * projection failure would abort whatever transaction *is* open. Skipping the
- * refresh is the safe answer there: the index is rebuildable, the canonical
- * write is not.
- */
-async function reindexInTransaction(tx: Queryable, touched: Map<string, string>): Promise<void> {
-  if (touched.size === 0) return;
-  const projection = new RetrievalProjectionService(tx, knowledgeRetrievalRegistry);
-  for (const [noteId, spaceId] of touched) {
-    try {
-      await tx.query("SAVEPOINT note_reindex");
-    } catch (error) {
-      process.stderr.write(
-        `[knowledge.retrieval] note reindex skipped, no savepoint available (${noteId}): ${String((error as Error)?.message ?? error)}\n`,
-      );
-      return;
-    }
-    try {
-      await projection.reindex(spaceId, "note", noteId);
-      await tx.query("RELEASE SAVEPOINT note_reindex");
-    } catch (error) {
-      await tx.query("ROLLBACK TO SAVEPOINT note_reindex").catch(() => {});
-      await tx.query("RELEASE SAVEPOINT note_reindex").catch(() => {});
-      process.stderr.write(
-        `[knowledge.retrieval] note reindex failed inside caller transaction (${noteId}): ${String((error as Error)?.message ?? error)}\n`,
-      );
-    }
-  }
+/** A Run writes for whoever asked it to. */
+async function instructingUser(db: Queryable, spaceId: string, runId: string | null): Promise<string | null> {
+  if (!runId) return null;
+  const run = await db.query<{ instructed_by_user_id: string | null }>("SELECT instructed_by_user_id FROM runs WHERE space_id = $1 AND id = $2", [spaceId, runId]);
+  return run.rows[0]?.instructed_by_user_id ?? null;
 }
 
 /**
@@ -300,8 +290,11 @@ async function insertNote(
   // otherwise a note's first blocks would be the only ones in the system
   // without identity, and a capture that creates its marginalia note would
   // have nothing to anchor on.
-  const doc = withBlockIds(stripNoteAtomPayloads(input.doc));
-  const plainText = !containsReference(doc) && input.plainText !== undefined ? input.plainText : normalizePmText(doc);
+  if (actorUserId) checkPayload(input.doc);
+  const clean = stripNoteAtomPayloads(input.doc);
+  // An omitted body still supports the legacy plain-text creation flow.
+  const doc = withBlockIds(actorUserId && Object.keys(clean).length ? validateBody(clean) : clean);
+  const plainText = !noteBodyUsesNewSchema(doc) && !containsReference(doc) && input.plainText !== undefined ? input.plainText : normalizePmText(doc);
   const ownerUserId = input.ownerUserId !== undefined ? input.ownerUserId : actorUserId;
   const createdByUserId = input.createdByUserId !== undefined ? input.createdByUserId : actorUserId;
   const object = buildSpaceObjectInsert({
@@ -326,11 +319,11 @@ async function insertNote(
      INSERT INTO notes (
        object_id, space_id, status, content_json, content_format, content_schema_version,
        plain_text, created_from_activity_id, version, content_hash,
-       marginalia_project_id, marginalia_owner_user_id, marginalia_target_object_id
+       marginalia_project_id, marginalia_owner_user_id, marginalia_target_object_id, note_type_id, property_values
      ) VALUES (
        $${n + 1}, $${n + 2}, 'active', $${n + 3}::jsonb, $${n + 4}, COALESCE($${n + 5}::int, 1),
        $${n + 6}, $${n + 7}, 1, $${n + 8},
-       $${n + 9}, $${n + 10}, $${n + 11}
+       $${n + 9}, $${n + 10}, $${n + 11}, $${n + 12}, $${n + 13}::jsonb
      )`,
     [
       ...object.params,
@@ -338,24 +331,29 @@ async function insertNote(
       input.spaceId,
       JSON.stringify(doc),
       input.contentFormat ?? "prosemirror_json",
-      input.contentSchemaVersion ?? null,
+      Math.max(input.contentSchemaVersion ?? 1, noteBodyUsesNewSchema(doc) ? NOTE_BODY_SCHEMA_VERSION : 1),
       plainText,
       input.createdFromActivityId ?? null,
       sha256(plainText ?? ""),
       input.marginaliaProjectId ?? null,
       input.marginaliaOwnerUserId ?? null,
       input.marginaliaTargetObjectId ?? null,
+      input.noteTypeId ?? null,
+      JSON.stringify(input.propertyValues ?? {}),
     ],
   );
+  await input.installAttachments?.(db, objectId);
   await insertInitialNoteRevision(db, {
     spaceId: input.spaceId,
     noteId: objectId,
     doc,
     at,
+    plainText,
     userId: createdByUserId,
     // A notebook workflow first seeds an empty document and then applies
     // its operations. Attribute only the revision that carries the content.
     runId: plainText?.trim() ? input.createdByRunId : null,
+    source: input.initialRevisionSource,
   });
   // A Project note's first entry is in its Project: a caller that names no
   // folder gets the Project's notes folder, and a folder it does name has to
@@ -692,4 +690,25 @@ async function noteProjectId(db: Queryable, spaceId: string, noteId: string): Pr
     [noteId, spaceId],
   );
   return result.rows[0]?.primary_project_id ?? null;
+}
+
+/** Read-only creation defaults under a type lock. Type and template settings
+ * stay under their separate human administration command. */
+export async function noteCreationDefaults(
+  db: Queryable, spaceId: string, typeId: string | null, templateId: string | null,
+): Promise<Partial<NoteInsert>> {
+  if (!typeId && !templateId) return {};
+  if (!typeId) throw new NoteObjectError(422, "Select a type for the template");
+  const type = (await db.query<NoteType>(`SELECT * FROM note_types
+    WHERE space_id=$1 AND id=$2 AND active FOR SHARE`, [spaceId, typeId])).rows[0];
+  if (!type) throw new NoteObjectError(422, "Note type is unavailable");
+  if (!templateId) return { noteTypeId: typeId };
+  const template = type.templates.find(item => item.id === templateId);
+  if (!template) throw new NoteObjectError(422, "Note template is unavailable");
+  const propertyValues = Object.fromEntries(type.properties.flatMap(definition =>
+    Object.hasOwn(template.values, definition.id) ? [[definition.id, {
+      definition, value: template.values[definition.id], revision: 0, local: false,
+    }]] : []));
+  return { noteTypeId: typeId, propertyValues, doc: template.body, contentFormat: "prosemirror_json",
+    contentSchemaVersion: NOTE_BODY_SCHEMA_VERSION, plainText: undefined };
 }

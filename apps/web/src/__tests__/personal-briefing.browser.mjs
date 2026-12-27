@@ -54,7 +54,7 @@ test('Personal briefing above Reading: generate, follow progress, open the cited
       if (method !== 'GET') { writes.push(path); return route.fulfill({ status: 404, json: { detail: 'Not part of the browser fixture' } }) }
       if (path === '/me') return json({ id: 'user-p', name: 'Tester', default_space_id: spaceId, instance_role: 'member' })
       if (path === '/me/spaces') return json([{ id: spaceId, name: 'Personal Space', type: 'personal', role: 'owner' }])
-      if (path === '/plugins/effective') return json({ plugins: {} })
+      if (path === '/me/plugins/effective') return json({ spaces: [] })
       if (path === '/sources/goals') return json({ goals: [] })
       if (path === `/spaces/${spaceId}/reading`) return json({ items: Array.from({ length: 6 }, (_, n) => listItem(n + 1)), total: 6, next_cursor: null })
       return route.fulfill({ status: 404, json: { detail: 'Not part of the browser fixture' } })
@@ -68,9 +68,9 @@ test('Personal briefing above Reading: generate, follow progress, open the cited
     assert.equal(writes.length, 0, 'Opening Reading must not generate a briefing')
     // Before generating: the server's own limits, and no money claimed.
     const limits = panel.getByTestId('briefing-limits')
-    await limits.getByText('Limits the server enforces: 2 of 6 runs started in the last 24 hours (retries count)').waitFor()
+    await limits.getByText('Limits the server enforces: 2 of 6 attempts started in the last 24 hours (retries count)').waitFor()
     await limits.locator('summary').click()
-    await limits.getByText('There is no token or cost cap during a run', { exact: false }).waitFor()
+    await limits.getByText('There is no token or cost cap while it works', { exact: false }).waitFor()
     await mkdir('/tmp/rainver-briefing-limits', { recursive: true })
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 900 })
@@ -82,7 +82,7 @@ test('Personal briefing above Reading: generate, follow progress, open the cited
     await page.setViewportSize({ width: 390, height: 900 })
     await limits.locator('summary').click()
     await panel.getByRole('button', { name: 'Generate briefing', exact: true }).click()
-    await panel.getByText('Synthesizing… (Run running)', { exact: true }).waitFor()
+    await panel.getByRole('status').filter({ hasText: 'Synthesizing…' }).waitFor()
     await panel.getByText(ready.overview.text).waitFor({ timeout: 15000 })
     assert.deepEqual(writes, ['/actions/briefing.personal.request'])
     // Collapsed: the list stays within reach right under it.
@@ -95,7 +95,7 @@ test('Personal briefing above Reading: generate, follow progress, open the cited
     await panel.getByText(/Project "Robotics": Corpus/).waitFor()
     await panel.getByText('Impact on your focus:').waitFor()
     assert.equal(await panel.getByText('Impact on the Project:').count(), 0)
-    assert.equal(await panel.getByRole('link', { name: 'Fixture launch report', exact: true }).getAttribute('href'), `/library/items/${ITEM}?from=library&returnTo=%2Flibrary%2Freading`)
+    assert.equal(await panel.getByRole('link', { name: 'Fixture launch report', exact: true }).getAttribute('href'), `/spaces/${spaceId}/library/items/${ITEM}?from=library&returnTo=%2Flibrary%2Freading`)
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 1000 })
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))

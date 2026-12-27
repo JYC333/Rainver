@@ -26,13 +26,12 @@ function sourceNotice(raw:Binding|undefined,error:string|null):string|null{
  return null
 }
 
-const CHANNEL_HOLDS=new Set(['legacy_schedule_paused','topic_paused'])
 const CHANNEL_BLOCKS=new Set(['source_authority_revoked','source_policy_refused','source_goal_source_inactive','source_repair_disabled','source_channel_not_scannable'])
-/** A channel topic's own reason: why it is held paused, or why its last due slot queued nothing (checked again at its next time). */
+/** A channel topic's own reason: why its last due slot queued nothing (checked again at its next time). */
 function channelNote(state:SourceGoalFollowState):string|null{
  const reason=state.blocked_reason
  if(state.collector!=='channel'||!reason)return null
- if(state.intent==='paused')return CHANNEL_HOLDS.has(reason)?`topics.channel.hold.${reason}`:null
+ if(state.intent==='paused')return null
  return CHANNEL_BLOCKS.has(reason)?`topics.channel.blocked.${reason}`:null
 }
 const PHASE_VARIANT:Record<SourceGoalFollowState['phase'],BadgeProps['variant']>={none:'muted',preparing:'warning',waiting_for_permission:'warning',first_collection:'warning',checking:'warning',scheduled:'success',stopped:'muted',blocked:'destructive'}

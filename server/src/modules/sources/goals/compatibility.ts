@@ -1,9 +1,11 @@
+import { hasGoalSchedulingOwner } from "./scheduleOwnership.js";
+export { hasGoalSchedulingOwner, assertLegacySourceOwner, SourceGoalSchedulingConflict } from "./scheduleOwnership.js";
 import {lockSourceChannelReference} from '../sourceMonitorParent.js';
 import {pauseTransfer,assertTransferUnchanged,transferRows,type TransferState} from './transferState.js';
 import {syncChannelCollectionSchedule} from '../sourceConnectionScheduler.js';
 import type {ServerConfig} from '../../../config.js';
 import {HttpError,type Queryable,type Pool,type SpaceUserIdentity} from '../../routeUtils/common.js';
-import {contentDecisionFromDb} from '../../access/contentAccessQuery.js';
+import { contentRowDecision } from "../../access/contentRowAccess.js";
 import {requireGoal,requireLegacyGoalSource} from './access.js';
 /**
  * Channel topics (`sourceConnectionScheduler.ts#isChannelTopic`) and a confirmed plan's takeover of a Channel.
@@ -60,16 +62,8 @@ export async function setLegacyGoalPaused(db:Queryable,identity:SpaceUserIdentit
  }
  await db.query('UPDATE source_channels SET status=$2 WHERE id=$1',[g.legacy_channel_id,paused?'paused':'active']);
  // Its collection timing is the topic's own tick, set from the Channel's rule (nothing due while paused or manual).
- await syncChannelCollectionSchedule(db,g.legacy_channel_id,{resume:!paused});
+ await syncChannelCollectionSchedule(db,g.legacy_channel_id);
  return true;
-}
-
-export async function hasGoalSchedulingOwner(db:Queryable,spaceId:string,channelId:string,exceptGoalId?:string){
- const owner=await db.query(`SELECT 1 FROM source_goal_bindings b JOIN source_goals g ON g.id=b.goal_id AND g.space_id=b.space_id WHERE g.space_id=$1 AND b.spec_json->>'source_channel_id'=$2 AND g.active_version_id IS NOT NULL AND g.status<>'deleted' AND ($3::varchar IS NULL OR g.id<>$3)`,[spaceId,channelId,exceptGoalId??null]);return owner.rows.length>0;
-}
-export class SourceGoalSchedulingConflict extends HttpError {}
-export async function assertLegacySourceOwner(db:Queryable,spaceId:string,channelId:string,exceptGoalId?:string){
- if(await hasGoalSchedulingOwner(db,spaceId,channelId,exceptGoalId))throw new SourceGoalSchedulingConflict(409,'source_goal_owns_schedule');
 }
 
 /** Read projection of a topic's Channel and its collection timing (its own tick, or the Project monitoring task). */
@@ -85,7 +79,7 @@ export async function legacyGoalView(db:Queryable,g:{id:string;space_id:string;l
 export async function findLegacyGoal(db:Pool,config:ServerConfig,identity:SpaceUserIdentity,channelId:string){
  const c=(await db.query('SELECT sc.id,sc.owner_user_id FROM source_connections sc JOIN source_channels ch ON ch.source_connection_id=sc.id AND ch.space_id=sc.space_id WHERE ch.id=$1 AND sc.space_id=$2 AND sc.deleted_at IS NULL',[channelId,identity.spaceId])).rows[0];
  if(!c||c.owner_user_id!==identity.userId)throw new HttpError(404,'Source unavailable');
- if(await contentDecisionFromDb(db,identity,'source_connection',String(c.id),{includeOversight:false})!=='full')throw new HttpError(404,'Source unavailable');
+ if(await contentRowDecision(db,identity,'source_connection',String(c.id),{includeOversight:false})!=='full')throw new HttpError(404,'Source unavailable');
  const found=(await db.query(`SELECT g.id,g.status FROM source_goals g WHERE g.space_id=$1 AND g.owner_user_id=$3 AND (g.legacy_channel_id=$2 OR (g.active_version_id IS NOT NULL AND g.status<>'deleted' AND EXISTS(SELECT 1 FROM source_goal_bindings b WHERE b.goal_id=g.id AND b.space_id=g.space_id AND b.spec_json->>'source_channel_id'=$2))) ORDER BY (g.active_version_id IS NOT NULL AND g.status<>'deleted') DESC LIMIT 1`,[identity.spaceId,channelId,identity.userId])).rows[0];
  if(!found)return {goal_id:null};if(found.status==='deleted')throw new HttpError(409,'source_goal_stopped');
  const g=await requireGoal(db,identity,String(found.id));await requireLegacyGoalSource(db,config,identity,g);return {goal_id:g.id};

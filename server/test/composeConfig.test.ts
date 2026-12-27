@@ -185,7 +185,7 @@ describe("compose server config", () => {
       join(repoRoot, "apps", "web", "Dockerfile"),
       "utf8",
     );
-    const workspaceInstall = dockerfile.indexOf("RUN pnpm install --frozen-lockfile");
+    const workspaceInstall = dockerfile.indexOf("pnpm install --frozen-lockfile");
     const protocolBuild = dockerfile.indexOf("WORKDIR /repo/packages/protocol");
     const webInstall = dockerfile.indexOf("WORKDIR /repo/apps/web");
 

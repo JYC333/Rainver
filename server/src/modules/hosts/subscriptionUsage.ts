@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { HostUsageQuotaSchema, subscriptionBillingName, type HostUsageQuota, type SubscriptionAccountIdentity, type SubscriptionQuotaPool, type SubscriptionUsageList } from "@rainver/protocol";
+import { HostUsageQuotaSchema, subscriptionBillingName, subscriptionUsageProbe, type ConversationQuotaDisplayWindow, type HostUsageQuota, type SubscriptionAccountIdentity, type SubscriptionQuotaPool, type SubscriptionUsageList } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
-import { normalizeHostCapabilities, hasSubscriptionQuota } from "./capabilities.js";
+import { installationNote, normalizeHostCapabilities, hasSubscriptionQuota } from "./capabilities.js";
 import { isStale } from "./liveness.js";
 import { getRuntimeAdapterSpec } from "../runtimeAdapters/specs.js";
 
@@ -40,6 +40,24 @@ export function quotaWindows(quota: HostUsageQuota): NonNullable<HostUsageQuota[
       ? [{ id: "week", label: "Weekly", used_pct: quota.week_pct, resets: quota.week_resets }] : []),
     ...named,
   ];
+}
+
+/** The windows of one login as a conversation shows them, each in the allowance it belongs to. */
+export function quotaDisplayWindows(runtimeKey: string, quota: HostUsageQuota, checkedAt: string): ConversationQuotaDisplayWindow[] {
+  if (!quota.available) return [];
+  const antigravity = quota.account?.product === "antigravity" || subscriptionUsageProbe(runtimeKey)?.billing_product === "antigravity";
+  const group = (window: { id: string; scope?: string }): ConversationQuotaDisplayWindow["group"] =>
+    window.id === "cursor_own_models" || (antigravity && /^gemini-/.test(window.id)) ? "native"
+      : window.id === "cursor_other_models" || (antigravity && /^3p-/.test(window.id)) ? "third_party"
+        : window.scope === "model" || window.scope === "family" ? "other" : "account";
+  return quotaWindows(quota).filter(window => window.id.length > 0).slice(0, 64).map(window => ({
+    id: window.id, label: window.label || window.id,
+    ...(window.starts_at ? { starts_at: window.starts_at } : {}),
+    group: group(window),
+    utilization: window.used_pct === null ? null : Math.max(0, Math.min(100, window.used_pct)),
+    resets: window.resets?.slice(0, 512) ?? null,
+    checked_at: quota.window_checked_at?.[window.id] ?? checkedAt,
+  }));
 }
 
 interface SourceRow {
@@ -92,7 +110,7 @@ export async function readSubscriptionUsage(db: Queryable, userId: string, insta
     for (const [runtimeKey, copies] of Object.entries(capabilities.installations)) {
       const runtimeName = getRuntimeAdapterSpec(runtimeKey)?.display_name ?? runtimeKey;
       if (!hasSubscriptionQuota(runtimeKey)) {
-        for (const copy of copies) unsupported.push({ host_id: host.host_id, host_name: host.host_name, runtime_key: runtimeKey, runtime_name: runtimeName, installation: copy.id });
+        for (const copy of copies) unsupported.push({ host_id: host.host_id, host_name: host.host_name, runtime_key: runtimeKey, runtime_name: runtimeName, installation: copy.id, ...(copy.native_account ? { account_label: copy.native_account.label } : {}) });
         continue;
       }
       const usageByInstallation = usageByRuntime.get(runtimeKey);
@@ -103,7 +121,7 @@ export async function readSubscriptionUsage(db: Queryable, userId: string, insta
         const account = quota?.account ?? null;
         const id = subscriptionPoolId(host.host_id, runtimeKey, copy.id, account);
         const productName = subscriptionBillingName(account?.product) ?? runtimeName;
-        const pool: SubscriptionQuotaPool = pools.get(id) ?? { id, account, label: account ? `${productName} · ${account.account_id.slice(0, 8)}${account.organization_id ? ` / ${account.organization_id.slice(0, 6)}` : ''}` : `${runtimeName} · ${host.host_name} · ${copy.id}`, windows: [], connections: [] };
+        const pool: SubscriptionQuotaPool = pools.get(id) ?? { id, account, label: account ? `${productName} · ${account.account_id.slice(0, 8)}${account.organization_id ? ` / ${account.organization_id.slice(0, 6)}` : ''}` : `${runtimeName} · ${host.host_name} · ${installationNote(copy.id, copy.native_account?.label) ?? copy.id}`, windows: [], connections: [] };
         const measurement = row?.checked_at ? new Date(row.checked_at) : null;
         const measuredAtMs = measurement?.getTime() ?? NaN;
         const latestCheckedAt = latestCheckedAtByPool.get(id) ?? -Infinity;
@@ -114,8 +132,9 @@ export async function readSubscriptionUsage(db: Queryable, userId: string, insta
         const checkedAt = measurement?.toISOString() ?? null;
         latestCheckedAtByPool.set(id, Math.max(latestCheckedAt, measuredAtMs || 0));
         pool.connections.push({ host_id: host.host_id, host_name: host.host_name, runtime_key: runtimeKey, runtime_name: runtimeName,
-          installation: copy.id, online: host.status === "online" && !isStale(host.last_heartbeat_at), can_refresh: true,
-          checked_at: checkedAt, error: copy.logged_in === false ? "not_logged_in" : quota?.error ?? null });
+          installation: copy.id, ...(copy.native_account ? { account_label: copy.native_account.label } : {}), online: host.status === "online" && !isStale(host.last_heartbeat_at), can_refresh: true,
+          checked_at: checkedAt, error: copy.logged_in === false ? "not_logged_in" : quota?.error ?? null,
+          ...(quota?.verification_url ? { verification_url: quota.verification_url } : {}) });
         if (quota?.available && checkedAt) {
           let windowIndexes = windowIndexesByPool.get(id);
           if (!windowIndexes) {

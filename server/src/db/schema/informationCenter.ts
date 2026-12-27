@@ -2,7 +2,7 @@ import { pgTable, index, uniqueIndex, check, foreignKey, varchar, jsonb, text, t
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
+import { projects } from "./coreSchemaTables.js";
 import { sourceGoals } from "./sourceGoals.js";
 
 /**

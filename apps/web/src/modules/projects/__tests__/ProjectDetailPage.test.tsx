@@ -24,7 +24,7 @@ vi.mock('../../../api/client', () => ({
   focusAreasApi: { list: vi.fn().mockResolvedValue([]), setForProject: vi.fn().mockResolvedValue(undefined) },
   spacesApi: { members: vi.fn() },
   // The bundled Project-level plugin's binding card and Pulse slot read plugin state; nothing is bound here.
-  pluginsApi: { effective: vi.fn().mockResolvedValue([]), list: vi.fn().mockResolvedValue({ items: [] }) },
+  pluginsApi: { effectiveBySpace: vi.fn().mockResolvedValue({ spaces: [] }), list: vi.fn().mockResolvedValue({ items: [] }) },
   queryOperation: vi.fn().mockResolvedValue({ status: 'succeeded', data: { project_id: 'project-1', can_manage: false, items: [] } }),
   callOperation: vi.fn(),
   projectsApi: {
@@ -48,7 +48,7 @@ vi.mock('../../../api/client', () => ({
     publishInstruction: vi.fn(),
     archive: vi.fn(),
     getMovingCards: vi.fn(),
-    getBoard: vi.fn(),
+    getTasksAhead: vi.fn(),
     conversations: vi.fn(),
     updates: vi.fn(),
   },
@@ -114,7 +114,7 @@ function freshReadEachTime() {
 
 /** Every other read of the overview answered, with nothing in it. */
 function nothingYet() {
-  vi.mocked(projectsApi.getBoard).mockResolvedValue({ project: { id: 'project-1', name: 'Project One' }, columns: [], cards: [], viewer_user_id: 'user-1', viewer_can_write: true } as never)
+  vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards: [], more_ahead: false })
   vi.mocked(projectsApi.conversations).mockResolvedValue({ items: [], empty_rooms: [], total: 0, limit: 3, offset: 0, viewer_can_write: true } as never)
 }
 
@@ -200,7 +200,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     await openGoal()
     expect(await screen.findByRole('heading', { name: 'Project One' })).toBeInTheDocument()
     fireEvent.keyDown(screen.getByRole('button', { name: 'Project options' }), { key: 'Enter' })
-    expect((await screen.findAllByRole('menuitem')).map(item => item.textContent)).toEqual(['Runtime settings', 'Notifications', 'Shared resources'])
+    expect((await screen.findAllByRole('menuitem')).map(item => item.textContent)).toEqual(['Runtime settings', 'Notifications', 'Shared resources', 'Automatic work'])
     expect(screen.queryByRole('button', { name: 'Edit goal' })).not.toBeInTheDocument()
     expect(screen.queryByText('Project access required')).not.toBeInTheDocument()
   })

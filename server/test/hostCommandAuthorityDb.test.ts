@@ -21,7 +21,7 @@ import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 /**
  * Who may still read a Host command, and replay a recorded change, is decided
  * by the authority its kind needs today (`authorizeHostCommandResource`) —
- * for every one of the thirteen kinds and whatever state it settled in — and
+ * for every kind and whatever state it settled in — and
  * an imported session's replayed change by its service's own authority. A
  * history import's report says what it committed: success, definite failure,
  * or a partial commit that is neither.
@@ -56,6 +56,7 @@ const SETTLED: Record<HostCommandKind, { frozen: Record<string, unknown>; agent?
   ordinary_account_logout: { frozen: { tool_id: "gh", account_key: "acct" } },
   agent_host_state_reset: { frozen: { sessions_retired: 0 }, agent: AGENT },
   ambient_sync: { frozen: { location_id: LOCATION, runtime_key: "claude_code", installation: "own" } },
+  runtime_account: { frozen: { runtime_key: "claude_code", installation: "own", operation: { action: "remove", account_id: "aaaaaaaaaa" } } },
 };
 const KINDS = Object.keys(SETTLED) as HostCommandKind[];
 const STATES = ["succeeded", "failed", "needs_attention"] as const;

@@ -2,6 +2,9 @@ import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from 'rea
 import { EditorContent, useEditor } from '@tiptap/react'
 import { Extension, Mark, Node as TiptapNode, mergeAttributes } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
+import { noteMediaPath } from './NoteMedia'
+import { noteContentExtensions } from './noteContentExtensions'
+import './noteContent.css'
 import { BlockIdAttribute } from './blockIds'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
@@ -73,6 +76,7 @@ export interface ReadOnlyTiptapReaderHandle {
 export interface ReaderCodeCopyLabels { copy: string; copied: string; failed: string }
 
 interface ReadOnlyTiptapReaderProps {
+  noteBody?: boolean
   contentJson: Record<string, unknown>
   /** Canonical normalized text: trim → split on ≥2 newlines → trim paragraphs → join ' '.
    *  Must match the server's normalizeReaderText output. A new anchor's text_range is
@@ -212,6 +216,9 @@ const ReaderImage = TiptapNode.create<{ remoteImagesAllowed: () => boolean }>({
       title: { default: null },
       width: { default: null },
       height: { default: null },
+      fileId: { default: null, rendered: false },
+      noteId: { default: null, rendered: false },
+      spaceId: { default: null, rendered: false },
     }
   },
 
@@ -219,10 +226,10 @@ const ReaderImage = TiptapNode.create<{ remoteImagesAllowed: () => boolean }>({
     return [{ tag: 'img[src]' }]
   },
 
-  renderHTML({ HTMLAttributes }) {
+  renderHTML({ node, HTMLAttributes }) {
     const { src: rawSrc, ...rest } = HTMLAttributes
     const raw = typeof rawSrc === 'string' ? rawSrc : null
-    const src = safeAppPath(raw) ?? safeHttpUrl(raw)
+    const src = noteMediaPath(node.attrs, true) ?? safeAppPath(raw) ?? safeHttpUrl(raw)
     if (!src) return ['span', mergeAttributes(rest, { class: 'reader-image-missing' })]
     if (!this.options.remoteImagesAllowed() && !isSameOriginImage(src)) {
       // Named, not silently dropped: the person can see that the document had
@@ -368,6 +375,7 @@ function annotationColor(ann: ReaderAnnotation): string {
 export const ReadOnlyTiptapReader = forwardRef<ReadOnlyTiptapReaderHandle, ReadOnlyTiptapReaderProps>(
   function ReadOnlyTiptapReader({
     contentJson,
+    noteBody = false,
     normalizedText,
     className,
     remoteImages = false,
@@ -527,7 +535,7 @@ export const ReadOnlyTiptapReader = forwardRef<ReadOnlyTiptapReaderHandle, ReadO
     // applies to: see ReaderImagePolicy.
     const imagePolicy = useRef<ReaderImagePolicy>({ remoteImages }).current
     const extensions = useMemo(
-      () => [...readerContentExtensions(imagePolicy), highlightExtension],
+      () => [...readerContentExtensions(imagePolicy, noteBody), highlightExtension],
       // The policy holder and the highlight extension are stable for this instance.
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [],
@@ -688,7 +696,9 @@ export const ReadOnlyTiptapReader = forwardRef<ReadOnlyTiptapReaderHandle, ReadO
       // Matches belong to the text they were found in.
       findRef.current = { matches: [], active: -1 }
       decorationVersion.current++
-      editor.commands.setContent(contentJson)
+      // useEditor already rendered the initial tree with its initial policy.
+      // Replacing that tree would trigger the same image load a second time.
+      if (last) editor.commands.setContent(contentJson)
       drawn.current = { contentKey, remoteImages }
       // contentKey stands in for contentJson: an equal document in a new object must not reset the reader.
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -784,7 +794,7 @@ export const ReadOnlyTiptapReader = forwardRef<ReadOnlyTiptapReaderHandle, ReadO
  * may contain (`@rainver/reader-document` normalizes to exactly this). Exported
  * so tests check stored trees against the schema the Reader actually uses.
  */
-export function readerContentExtensions(imagePolicy: ReaderImagePolicy = { remoteImages: false }) {
+export function readerContentExtensions(imagePolicy: ReaderImagePolicy = { remoteImages: false }, noteBody = false) {
   return [
     StarterKit.configure({ link: false }),
     // Declared, not generated: the reader never saves, but a schema
@@ -797,6 +807,7 @@ export function readerContentExtensions(imagePolicy: ReaderImagePolicy = { remot
     ReaderTableRow,
     ReaderTableCell,
     ReaderTableHeader,
+    ...(noteBody ? noteContentExtensions({ reader: true }) : []),
   ]
 }
 

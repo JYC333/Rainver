@@ -17,6 +17,7 @@ import {
   withQueryableTransaction,
 } from "../../routeUtils/common.js";
 import { MAX_RESEARCH_QUERY_ATTEMPTS } from "./queryPolicy.js";
+import { objectValue } from "../../routeUtils/values.js";
 
 export interface CreateResearchQueryStrategyInput {
   projectId: string;
@@ -542,8 +543,8 @@ export class ResearchQueryRepository {
       question_snapshot: strategy.question_snapshot,
       status: strategy.status,
       policy_version: strategy.policy_version,
-      policy: recordValue(strategy.policy_json),
-      execution_budget: recordValue(strategy.execution_budget_json),
+      policy: objectValue(strategy.policy_json),
+      execution_budget: objectValue(strategy.execution_budget_json),
       version: Number(strategy.version),
       parent_strategy_id: strategy.parent_strategy_id,
       adaptation_direction: strategy.adaptation_direction === "broaden" || strategy.adaptation_direction === "narrow" || strategy.adaptation_direction === "rollback"
@@ -604,8 +605,8 @@ function groupRows<Row>(rows: readonly Row[], keyOf: (row: Row) => string): Map<
 }
 
 function mapAttempt(row: AttemptRow, protocol: typeof import("@rainver/protocol")): StoredResearchQueryAttempt {
-  const sampleSummary = recordValue(row.sample_summary_json);
-  const metrics = recordValue(row.relevance_metrics_json);
+  const sampleSummary = objectValue(row.sample_summary_json);
+  const metrics = objectValue(row.relevance_metrics_json);
   const observation = row.provider_hit_count === null || row.accessible_hit_count === null
     ? null
     : protocol.ResearchPreviewObservationSchema.parse({
@@ -634,10 +635,4 @@ function mapAttempt(row: AttemptRow, protocol: typeof import("@rainver/protocol"
     created_at: dateIso(row.created_at) ?? new Date(0).toISOString(),
     completed_at: dateIso(row.completed_at),
   };
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }

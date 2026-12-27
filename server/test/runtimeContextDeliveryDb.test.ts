@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { retrievalProjectsByItem } from "../src/modules/runtimeContext/retrievalProjects.js";
 import { waitForBlockedBy } from "./support/lockWait.js";
 import { seedSpaceMember } from "./support/domainSeeds.js";
@@ -6,7 +7,7 @@ import { SkillPackageSchema } from "@rainver/protocol";
 import { previewSkillFiles } from "../src/modules/skills/skillImporter.js";
 import { applySkillPackageBinding } from "../src/modules/skills/skillBindings.js";
 import type { ApplyProposal } from "../src/modules/memory/memoryApplyRepository.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { withTransaction } from "../src/db/tx.js";
 import { PgSkillsRepository, approveSkillImportInTransaction } from "../src/modules/skills/repository.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -539,7 +540,7 @@ describe("Invocation Delivery and Snapshot persistence", () => {
       const proposal = await new PgSkillsRepository(db.pool).createSkillBindingProposal({ spaceId: SPACE, userId: USER }, pkg.id, { scope_type: sourceState === "skill_project" ? "project" : "agent", scope_id: sourceState === "skill_project" ? PROJECT : AGENT, enabled: true });
       if (sourceState === "builtin_skill") {
         expect((await db.pool.query("SELECT id FROM skill_bindings")).rows).toEqual([]);
-        await new PgProposalApplyService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri })).accept(proposal.id, identity);
+        await new PgProposalApplyService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), createDefaultProposalApplierRegistry()).accept(proposal.id, identity);
         // Upgrading the shipped release must not move the accepted binding.
         await syncBuiltinSkillPackages(db.pool, [builtinSkillFixture("2.0.0")]);
         expect((await repo.listSkillBindings(identity, pkg.id))[0]).toMatchObject({ skill_package_id: pkg.id, enabled: true, proposal_id: proposal.id });
@@ -891,7 +892,7 @@ describe("Invocation Delivery and Snapshot persistence", () => {
     });
     expect(second.snapshot.attempt).toBe(2);
     expect(second.delivery.id).not.toBe(first.delivery.id);
-    const safeAttempts = await snapshots.listSafeForInvocation(SPACE, RUN);
+    const safeAttempts = (await snapshots.safeSnapshotsFor(SPACE, [RUN]))(RUN);
     expect(safeAttempts.map((attempt) => attempt.attempt)).toEqual([1, 2]);
     expect(safeAttempts[0]).toMatchObject({
       id: first.snapshot.id,
@@ -1913,7 +1914,7 @@ describe("Invocation Delivery and Snapshot persistence", () => {
         expect(received[0]).toContain("Also protect cancellation.");
         expect((await db.pool.query(`SELECT content,run_id FROM messages WHERE id=$1`, [result.message_id])).rows)
           .toEqual([{ content: "Also protect cancellation.", run_id: RUN }]);
-        expect((await new InvocationSnapshotService(db.pool).listSafeForInvocation(SPACE, RUN))
+        expect((await new InvocationSnapshotService(db.pool).safeSnapshotsFor(SPACE, [RUN]))(RUN)
           .find(snapshot => snapshot.delivery_id === result.delivery_id)?.acknowledgement?.status).toBe("accepted");
         expect((await db.pool.query(`SELECT metadata_json->>'message_id' AS message_id FROM run_events WHERE run_id=$1 AND event_type='action_completed' AND metadata_json->>'action_name'='run.live_input'`, [RUN])).rows)
           .toEqual([{ message_id: result.message_id }]);
@@ -1923,7 +1924,7 @@ describe("Invocation Delivery and Snapshot persistence", () => {
         channel.inject = async () => "promptRequired";
         const late = await submitRunLiveInput(db.pool, loadConfig({}), { spaceId: SPACE, userId: USER }, RUN, delivery.id, "Ended-turn race");
         expect(late.state).toBe("not_injected");
-        expect((await new InvocationSnapshotService(db.pool).listSafeForInvocation(SPACE, RUN))
+        expect((await new InvocationSnapshotService(db.pool).safeSnapshotsFor(SPACE, [RUN]))(RUN)
           .find(snapshot => snapshot.delivery_id === late.delivery_id)?.acknowledgement?.status).toBe("rejected");
         expect(received).toHaveLength(1);
 

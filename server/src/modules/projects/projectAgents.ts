@@ -1,4 +1,5 @@
-import { roomAgentUseSql } from "../rooms/agentUsageSql.js";
+import { projectUsesAgent } from "../access/projectAgentAdmission.js";
+import { roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { randomUUID } from "node:crypto";
 import type { ProjectAgent, ProjectAgentCandidate, ProjectAgentConversationDefault } from "@rainver/protocol";
 import { contentReadSql, runReadSql } from "../access/contentAccessSql.js";
@@ -9,19 +10,22 @@ import { assertProjectReadable, canWriteProject } from "./access.js";
  * A Project's Agent list (`project_agent_links`).
  *
  * The link is a reference to one existing Agent, never a copy, and it grants
- * nothing on its own: the Agent's content ACL still decides who may see or use
- * it, Room rosters still decide which conversations it is in, and a Room's
- * history is never readable through it. Every read here therefore ANDs the
- * viewer's own Agent read gate, and Room names only come from Rooms the viewer
- * is an active member of.
+ * nothing on its own: the Agent's content ACL still decides who may read it,
+ * Room rosters still decide which conversations it is in, and a Room's
+ * history is never readable through it. `list` and `get` show an Agent in full
+ * only to its content readers; a viewer who cannot read it but may use it in
+ * one of this Project's Rooms (`roomAgentUseSql`: an owner's live Room-only
+ * grant) gets a `room_only` entry without its description. Room names only
+ * come from Rooms the viewer is an active member of.
  */
 
 /**
- * Which Agents a person may link to a Project: their own library entries in the
- * Project's Space that they can read, not bound to another Project, and — for
- * an Agent that is not shared with the Space — only their own. Linking a
- * private Agent never shares it; the Project list keeps hiding it from everyone
- * the Agent's own ACL hides it from.
+ * Which Agents a person may link to a Project: active `standard` Agents in the
+ * Project's Space that they can read, with no execution-owning `project_id` of
+ * another Project, and — unless `space_shared` — only their own. Another
+ * Project's retained `access_project_id` does not block the link, since reading
+ * the Agent already requires reading that Project; such an Agent is marked
+ * `private`. Linking never shares an Agent: content stays with its own readers.
  *
  * Placeholders: `$1` Space, `$2` person, `$3` Project.
  */
@@ -92,36 +96,8 @@ export class PgProjectAgentRepository {
     return result.rows[0] ?? null;
   }
 
-  /**
-   * Whether this Agent may start new work placed in this Project: it is on the
-   * Project's Agent list, or it is the Project's own managed Assistant.
-   */
-  async projectUsesAgent(input: { spaceId: string; projectId: string; agentId: string; lock?: boolean }): Promise<boolean> {
-    // `lock`: the admitting transaction holds the link, so a concurrent removal waits for it.
-    if (input.lock) {
-      const link = await this.db.query(
-        `SELECT link.id FROM project_agent_links link
-           JOIN agents a ON a.id = link.agent_id AND a.space_id = link.space_id
-          WHERE link.space_id = $1 AND link.project_id = $2 AND link.agent_id = $3 AND link.status = 'active'
-          FOR SHARE OF link`,
-        [input.spaceId, input.projectId, input.agentId],
-      );
-      if (link.rows.length > 0) return true;
-    }
-    const result = await this.db.query(
-      `SELECT 1 FROM agents a
-        WHERE a.space_id = $1 AND a.id = $3
-          AND (
-            (a.agent_kind = 'system_assistant' AND a.project_id = $2)
-            OR EXISTS (
-              SELECT 1 FROM project_agent_links link
-               WHERE link.space_id = a.space_id AND link.project_id = $2
-                 AND link.agent_id = a.id AND link.status = 'active'
-            )
-          )`,
-      [input.spaceId, input.projectId, input.agentId],
-    );
-    return result.rows.length > 0;
+  projectUsesAgent(input: Parameters<typeof projectUsesAgent>[1]): Promise<boolean> {
+    return projectUsesAgent(this.db, input);
   }
 
   async markRemoved(input: { spaceId: string; linkId: string }): Promise<void> {

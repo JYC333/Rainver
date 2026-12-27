@@ -38,7 +38,7 @@ export const GMAIL_READ_LIMITS = Object.freeze({
   perSendDeadlineMs: 15_000,
   /** One whole page — routing, admission, every send, token refresh, quota, release — not 21 × 15 s. */
   pageDeadlineMs: 60_000,
-  /** 1 thread-metadata + 20 message sends. */
+  /** Default physical sends for one page when a reader names no budget of its own. */
   sendsPerPage: 21,
 });
 
@@ -51,7 +51,6 @@ export class GmailContractError extends Error {
 
 // Gmail thread/message ids are lowercase hex; anything else is refused rather than encoded.
 const GMAIL_ID = /^[0-9a-f]{1,64}$/;
-const METADATA_HEADERS = ["Subject", "From", "To", "Date"] as const;
 
 function gmailId(value: string): string {
   if (!GMAIL_ID.test(value)) throw new GmailContractError("gmail_id_invalid");
@@ -60,14 +59,6 @@ function gmailId(value: string): string {
 
 export function gmailProfileUrl(): string {
   return `${GMAIL_API_ORIGIN}${USER}/profile`;
-}
-
-/** Headers and message ids only; Gmail returns the whole thread, never a page of it. */
-export function gmailThreadMetadataUrl(threadId: string): string {
-  const url = new URL(`${GMAIL_API_ORIGIN}${USER}/threads/${gmailId(threadId)}`);
-  url.searchParams.set("format", "metadata");
-  for (const header of METADATA_HEADERS) url.searchParams.append("metadataHeaders", header);
-  return url.toString();
 }
 
 export function gmailMessageFullUrl(messageId: string): string {
@@ -79,17 +70,8 @@ export function gmailMessageFullUrl(messageId: string): string {
 type ReadShape = { path: RegExp; query: (params: URLSearchParams) => boolean };
 const only = (params: URLSearchParams, keys: readonly string[]) => [...params.keys()].every((key) => keys.includes(key));
 const single = (params: URLSearchParams, key: string) => params.getAll(key).length === 1;
-/** Exactly the four headers, each once: a missing header would let Gmail return every header. */
-const sameHeaderSet = (headers: string[]) => headers.length === METADATA_HEADERS.length
-  && new Set(headers).size === headers.length
-  && headers.every((h) => (METADATA_HEADERS as readonly string[]).includes(h));
 const READ_SHAPES: readonly ReadShape[] = [
   { path: /^\/gmail\/v1\/users\/me\/profile$/, query: (p) => [...p.keys()].length === 0 },
-  {
-    path: /^\/gmail\/v1\/users\/me\/threads\/[0-9a-f]{1,64}$/,
-    query: (p) => only(p, ["format", "metadataHeaders"]) && single(p, "format") && p.get("format") === "metadata"
-      && sameHeaderSet(p.getAll("metadataHeaders")),
-  },
   {
     path: /^\/gmail\/v1\/users\/me\/messages\/[0-9a-f]{1,64}$/,
     query: (p) => only(p, ["format"]) && single(p, "format") && p.get("format") === "full",
@@ -97,8 +79,8 @@ const READ_SHAPES: readonly ReadShape[] = [
 ];
 
 /**
- * The only Gmail requests an owner read may send: profile, thread metadata and
- * one full message (thread search was retired with Gmail V2). Send, drafts,
+ * The only Gmail requests this default policy may send: the profile and one
+ * full message. Send, drafts,
  * modify, trash, labels, history, settings, watch, attachments, raw format and
  * other mailboxes are refused. Background sync has its own, separate
  * allowlist (`gmailSyncContract.ts`).
@@ -123,7 +105,6 @@ export function assertGmailReadUrl(raw: string): URL {
 export function gmailSourceRequestRoutes(credentialHeaders: () => Promise<Record<string, string>>): SourceRequestRoute[] {
   return [
     { origin: GMAIL_API_ORIGIN, path_prefix: `${USER}/profile`, methods: ["GET"], query_keys: [], credentialHeaders },
-    { origin: GMAIL_API_ORIGIN, path_prefix: `${USER}/threads`, methods: ["GET"], query_keys: ["format", "metadataHeaders"], credentialHeaders },
     { origin: GMAIL_API_ORIGIN, path_prefix: `${USER}/messages`, methods: ["GET"], query_keys: ["format"], credentialHeaders },
   ];
 }

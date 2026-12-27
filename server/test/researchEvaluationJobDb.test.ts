@@ -1,8 +1,9 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {rollBackAndRelease,startRacing,waitForBlockedBy,waitForLockWaiter} from './support/lockWait.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {researchModule} from '../src/modules/research/index.js';
 import {jobsModule} from '../src/modules/jobs/index.js';
-import {runsModule} from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {registerAgentRunHandler} from '../src/modules/runs/agentRunHandler.js';
 import {RUN_CANCELLATION_RECONCILE_JOB} from '../src/modules/jobs/agentRunGeneration.js';
@@ -43,18 +44,18 @@ async function seed(){
 }
 const request=(id:string,input:ResearchEvaluationInput)=>withQueryableTransaction(db.pool,tx=>requestRunJob(tx,config(),actor,id,input));
 async function claim():Promise<JobEnvelopeForHandler>{
- const q=new PgJobQueueRepository(db.pool),j=await q.claimNext('evaluation-test',[RESEARCH_EVALUATION_JOB]);expect(j).not.toBeNull();await q.startJob(j!.id,'evaluation-test');
+ const q=new PgJobQueueRepository(db.pool, settleRunBehindJob),j=await q.claimNext('evaluation-test',[RESEARCH_EVALUATION_JOB]);expect(j).not.toBeNull();await q.startJob(j!.id,'evaluation-test');
  return {job_id:j!.id,space_id:space,user_id:user,job_type:RESEARCH_EVALUATION_JOB,worker_id:'evaluation-test',attempts:j!.attempts,max_attempts:j!.max_attempts,payload:j!.payload_json};
 }
 function handler(effect?:()=>Promise<void>){
  let sends=0;const r=new JobHandlerRegistry();
- registerResearchEvaluationJob(r,config(),{previewGateway:{preview:async()=>performJobEffect(async()=>{sends++;await effect?.();return {providerHitCount:20,accessibleHitCount:20,candidates:[]};})},assessor:{assess:()=>({schema_version:'research_preview_observation.v1',provider_hit_count:20,accessible_hit_count:20,samples:[],relevance_rate:0.8,relevance_lower_bound:0.6,diversity_score:0.7,duplicate_rate:0})}});
+ registerResearchEvaluationJob(r,config(), settleRunBehindJob,{previewGateway:{preview:async()=>performJobEffect(async()=>{sends++;await effect?.();return {providerHitCount:20,accessibleHitCount:20,candidates:[]};})},assessor:{assess:()=>({schema_version:'research_preview_observation.v1',provider_hit_count:20,accessible_hit_count:20,samples:[],relevance_rate:0.8,relevance_lower_bound:0.6,diversity_score:0.7,duplicate_rate:0})}});
  return {run:(j:JobEnvelopeForHandler)=>r.dispatch(j),registry:r,sends:()=>sends};
 }
 it('deduplicates admission and settles strategy, Run and exact Job receipt atomically',async()=>{
  const {strategy,input}=await seed(),accepted=await request(strategy.id,input);expect(await request(strategy.id,input)).toEqual(accepted);
  const job=await claim(),h=handler(),out=await h.run(job);expect(h.sends()).toBe(2);expect(out).toMatchObject({strategy:{id:strategy.id,status:'selected'}});
- expect(await new PgJobQueueRepository(db.pool).confirmCompletedJob(job.job_id,out,job.worker_id,job.attempts)).toBe(true);
+ expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).confirmCompletedJob(job.job_id,out,job.worker_id,job.attempts)).toBe(true);
  expect(accepted.run_id).toBeNull();expect((await db.pool.query('SELECT id FROM runs WHERE space_id=$1',[space])).rowCount).toBe(0);
  expect((await db.pool.query('SELECT id FROM jobs WHERE space_id=$1',[space])).rowCount).toBe(1);
 });
@@ -75,12 +76,12 @@ it('unknown send refuses replacement intent and publishes no partial strategy',a
 it('late audit failure rolls back attempts, strategy, Run output and Job receipt',async()=>{
  const {strategy,input}=await seed(),accepted=await request(strategy.id,input),job=await claim();let effects=0;
  const h=handler(async()=>{if(++effects!==2)return;await db.pool.query("CREATE FUNCTION reject_evaluation_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'late evaluation audit failure'; END $$");await db.pool.query('CREATE CONSTRAINT TRIGGER reject_evaluation_audit AFTER INSERT ON policy_decision_records DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_evaluation_audit()');});
- try{await expect(h.run(job)).rejects.toBeDefined();expect(h.sends()).toBe(2);expect((await db.pool.query('SELECT id FROM research_query_attempts WHERE space_id=$1',[space])).rowCount).toBe(0);expect(accepted.run_id).toBeNull();expect((await new PgJobQueueRepository(db.pool).getJob(job.job_id))?.status).toBe('running');}
+ try{await expect(h.run(job)).rejects.toBeDefined();expect(h.sends()).toBe(2);expect((await db.pool.query('SELECT id FROM research_query_attempts WHERE space_id=$1',[space])).rowCount).toBe(0);expect(accepted.run_id).toBeNull();expect((await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(job.job_id))?.status).toBe('running');}
  finally{await db.pool.query('DROP TRIGGER reject_evaluation_audit ON policy_decision_records');await db.pool.query('DROP FUNCTION reject_evaluation_audit()');}
  expect((await request(strategy.id,input)).job_id).toBe(job.job_id);const replay=handler();await expect(replay.run(job)).rejects.toBeDefined();expect(replay.sends()).toBe(0);
 });
 it('review regression: a Job cancelled during its send gets no failure settlement or failure event from its old worker',async()=>{
- const {strategy,input}=await seed(),accepted=await request(strategy.id,input),queue=new PgJobQueueRepository(db.pool);let cancelled:boolean|undefined;
+ const {strategy,input}=await seed(),accepted=await request(strategy.id,input),queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);let cancelled:boolean|undefined;
  // The canonical queue cancellation takes the running Job while its first send is in flight; that send then fails.
  const h=handler(async()=>{cancelled=await queue.cancelJob(accepted.job_id,null);throw new Error('synthetic provider failure');});
  expect(await new JobWorker(queue,h.registry,'evaluation-test',[RESEARCH_EVALUATION_JOB]).processOne()).toEqual({status:'skipped',job_id:accepted.job_id});
@@ -262,7 +263,7 @@ describe('public job.cancel of a model-planned evaluation (review P2)',()=>{
    expect(await state(pending.job_id,pending.run_id)).toEqual({job:'cancelled',run:{status:'cancelled',code:'run_cancelled'},events:1});
 
    // Claimed: the worker loses its claim-conditioned start and never reaches the transport.
-   const claimed=await admitModelPlanned(app,provider,'claimed'),queue=new PgJobQueueRepository(db.pool);
+   const claimed=await admitModelPlanned(app,provider,'claimed'),queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
    expect((await queue.claimNext('evaluation-test',[RESEARCH_EVALUATION_JOB]))?.id).toBe(claimed.job_id);
    expect((await cancel(app,claimed.job_id,'cancel-claimed')).statusCode).toBe(200);
    expect(await state(claimed.job_id,claimed.run_id)).toEqual({job:'cancelled',run:{status:'cancelled',code:'run_cancelled'},events:1});
@@ -289,7 +290,7 @@ describe('public job.cancel of a model-planned evaluation (review P2)',()=>{
   const {strategy,input}=await seed(),provider=await seedPlanner();let sends=0;
   input.request.execution={model_provider_id:provider,model_name:'test-model'};
   __setProviderHttpClientForTests({fetch:async()=>{sends++;throw new Error('synthetic transport must not be reached');}});
-  const accepted=await request(strategy.id,input),job=await claim(),queue=new PgJobQueueRepository(db.pool),canceller=await db.pool.connect();
+  const accepted=await request(strategy.id,input),job=await claim(),queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),canceller=await db.pool.connect();
   try{
    // The queue canceller's first lock (lockBackingRun) is the Run row.
    await canceller.query('BEGIN');const pid=(await canceller.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
@@ -300,7 +301,7 @@ describe('public job.cancel of a model-planned evaluation (review P2)',()=>{
    const probe=await db.pool.connect();
    try{await probe.query('BEGIN');expect((await probe.query('SELECT id FROM jobs WHERE id=$1 FOR UPDATE NOWAIT',[accepted.job_id])).rowCount).toBe(1);}
    finally{await probe.query('ROLLBACK');probe.release();}
-   expect(await new PgJobQueueRepository(canceller).cancelJob(accepted.job_id,null)).toBe(true);
+   expect(await new PgJobQueueRepository(canceller, settleRunBehindJob).cancelJob(accepted.job_id,null)).toBe(true);
    await canceller.query('COMMIT');
    expect(await worker).toBeInstanceOf(JobEffectLeaseLost);
   }finally{await canceller.query('ROLLBACK').catch(()=>undefined);canceller.release();}
@@ -316,7 +317,7 @@ describe('public job.cancel of a model-planned evaluation (review P2)',()=>{
   const counts=async()=>(await db.pool.query<{jobs:string;runs:string}>('SELECT (SELECT count(*) FROM jobs WHERE space_id=$1) AS jobs,(SELECT count(*) FROM runs WHERE space_id=$1) AS runs',[space])).rows[0];
   try{
    // A Job cancelled after its worker recorded dispatch carries no marker and refuses a fresh key.
-   const started=await seed(),queue=new PgJobQueueRepository(db.pool);
+   const started=await seed(),queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
    const dispatched=await request(started.strategy.id,started.input),job=await claim();expect(job.job_id).toBe(dispatched.job_id);
    await db.pool.query(`UPDATE jobs SET result_json='{"source_dispatch":"started"}'::jsonb WHERE id=$1 AND result_json IS NULL`,[dispatched.job_id]);
    expect(await queue.cancelJob(dispatched.job_id,null)).toBe(true);
@@ -373,7 +374,7 @@ describe('result reads and the worker gate share strategy admission (review P1)'
    await blocker.query('COMMIT');
    const got=await response!;expect(got.statusCode,got.body).toBe(200);
    expect(await worked!).toMatchObject({out:{strategy:{id:strategy.id,status:'selected'}}});expect(h.sends()).toBe(2);
-   expect(await new PgJobQueueRepository(db.pool).getJob(job.job_id)).toMatchObject({status:'completed'});
+   expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(job.job_id)).toMatchObject({status:'completed'});
   }finally{await blocker.query('ROLLBACK').catch(()=>undefined);blocker.release();await Promise.allSettled([response,worked]);await app.close();}
  });
  it('a Source monitor creator holding the key still refuses the result read and the worker gate before any send',async()=>{
@@ -524,7 +525,7 @@ describe('result GET across the worker final settlement commit (review P2)',()=>
 describe('replacement after pre-dispatch exhaustion and legacy cancellation (review P2)',()=>{
  const counts=async()=>(await db.pool.query<{jobs:string;runs:string}>('SELECT (SELECT count(*) FROM jobs WHERE space_id=$1) AS jobs,(SELECT count(*) FROM runs WHERE space_id=$1) AS runs',[space])).rows[0];
  // The canonical sweep, run as if the claim's heartbeat went stale an hour ago.
- const reclaim=()=>new PgJobQueueRepository(db.pool).reclaimStuckJobs(600,new Date(Date.now()+3_600_000));
+ const reclaim=()=>new PgJobQueueRepository(db.pool, settleRunBehindJob).reclaimStuckJobs(600,new Date(Date.now()+3_600_000));
  const job=async(id:string)=>(await db.pool.query('SELECT status,error,result_json FROM jobs WHERE id=$1',[id])).rows[0];
  it('a claim exhausted by reclaim before dispatch is replaceable once; its old worker, old key and active replacement keep their contracts',async()=>{
   const provider=await seedPlanner();let sends=0;
@@ -663,7 +664,7 @@ describe('a legacy cancellation that left its model Run queued (review P2)',()=>
 
    // A second legacy pair: another terminal writer holds its Run; the replacement waits on the
    // Run row (before the Job), then sees it ended and writes no second terminal.
-   await new PgJobQueueRepository(db.pool).cancelJob(accepted.job_id,null);
+   await new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(accepted.job_id,null);
    const later=await legacyPair(app,'later');
    await holder.query('BEGIN');const pid=(await holder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
    await holder.query('SELECT id FROM runs WHERE id=$1 FOR UPDATE',[later.old.run_id]);
@@ -730,8 +731,8 @@ describe('a legacy cancellation that left its model Run queued (review P2)',()=>
    const ended=await runRow(old.run_id);
    // The stop's pending reconcile Job settles against the ended Run without writing it again.
    expect(await reconciles(old.run_id)).toEqual(['pending']);
-   const registry=new JobHandlerRegistry();registerAgentRunHandler(registry,config());
-   expect(await new JobWorker(new PgJobQueueRepository(db.pool),registry,'evaluation-stop-reconcile',[RUN_CANCELLATION_RECONCILE_JOB]).processOne()).toMatchObject({status:'completed'});
+   const registry=new JobHandlerRegistry();registerAgentRunHandler(registry,config(), settleRunBehindJob);
+   expect(await new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),registry,'evaluation-stop-reconcile',[RUN_CANCELLATION_RECONCILE_JOB]).processOne()).toMatchObject({status:'completed'});
    expect(await reconciles(old.run_id)).toEqual(['completed']);expect(await runRow(old.run_id)).toBe(ended);
    // A later fresh key replaces once and leaves the ended Run as it is.
    const later=await formalRequest(app,input,'later');expect(later.statusCode,later.body).toBe(202);
@@ -775,7 +776,7 @@ describe('a later-stamped safe predecessor cannot shadow an active or started re
  it('provider retry reuses its active replacement, then refuses once that replacement started a send',async()=>{
   const {strategy,input}=await seed();await request(strategy.id,input);await handler().run(await claim());
   const retry:ResearchEvaluationInput={kind:'retry',provider_key:'openalex',request:{project_id:project}};
-  const safe=await request(strategy.id,retry);expect(await new PgJobQueueRepository(db.pool).cancelJob(safe.job_id,null)).toBe(true);
+  const safe=await request(strategy.id,retry);expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(safe.job_id,null)).toBe(true);
   const replacement=await request(strategy.id,retry);expect(replacement.job_id).not.toBe(safe.job_id);
   await stampAfter(safe.job_id,replacement.job_id);
   expect(await request(strategy.id,retry)).toEqual(replacement);expect(await jobs()).toBe(3);
@@ -786,7 +787,7 @@ describe('a later-stamped safe predecessor cannot shadow an active or started re
  it('evaluation under a fresh strategy is refused behind an active or started replacement; formal active reuse is kept',async()=>{
   const {strategy,input}=await seed(),context=input.request.research_context_version_id;
   const another=()=>new ResearchQueryRepository(db.pool).createStrategy(identity,{projectId:project,researchContextVersionId:context,providers:['openalex'],policyVersion:'adaptive-recall.v1',policy:{},executionBudget:{candidate_budget:100,provider_candidate_budget:100}});
-  const safe=await request(strategy.id,input);expect(await new PgJobQueueRepository(db.pool).cancelJob(safe.job_id,null)).toBe(true);
+  const safe=await request(strategy.id,input);expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(safe.job_id,null)).toBe(true);
   const replacement=await request((await another()).id,input);expect(replacement.job_id).not.toBe(safe.job_id);
   await stampAfter(safe.job_id,replacement.job_id);
   __setAuthIdentityForTests(identity);const app=buildModuleServer(config(),[researchModule]);
@@ -807,7 +808,7 @@ describe('a later-stamped safe predecessor cannot shadow an active or started re
   __setAuthIdentityForTests(identity);const app=buildModuleServer(config(),[researchModule]);
   try{
    const first=await formalRetry(app,strategy.id,'first');expect(first.statusCode,first.body).toBe(202);
-   expect(await new PgJobQueueRepository(db.pool).cancelJob(first.json().data.job_id,null)).toBe(true);
+   expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(first.json().data.job_id,null)).toBe(true);
    const second=await formalRetry(app,strategy.id,'second');expect(second.statusCode,second.body).toBe(202);expect(second.json().data.job_id).not.toBe(first.json().data.job_id);
    const h=handler();expect(await h.run(await claim())).toMatchObject({strategy:{id:strategy.id,status:'selected'}});expect(h.sends()).toBe(2);
    await stampAfter(first.json().data.job_id,second.json().data.job_id);

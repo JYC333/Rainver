@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,11 +9,12 @@ import { resetTables } from "./support/resetTables.js";
 import { seedRun, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
-import { sourcesModule } from "../src/modules/sources/index.js";
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { policyModule } from "../src/modules/policy/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import { type ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { __setGmailOAuthGuardForTests } from "../src/modules/sources/gmail/gmailOAuthTransport.js";
 import { __setGmailProfileGuardForTests } from "../src/modules/sources/gmail/gmailOAuthFlow.js";
 import { __setGmailReadGuardForTests } from "../src/modules/sources/gmail/gmailMailReads.js";
@@ -202,8 +203,18 @@ const transport = () => new CliAgentToolTransport(config, { actionEventSink: asy
 const call = async (run: AgentRunRecord, args: Record<string, unknown> = {}) =>
   (await transport().call((await db.pool.query<AgentRunRecord>("SELECT * FROM runs WHERE id=$1", [run.id])).rows[0]!, { id: randomUUID(), name: ACTION, arguments: args })) as OperationToolResponse;
 const mailGets = () => google.calls.filter((c) => c.url.includes("/messages"));
+/**
+ * The owner ended Gmail in this Project, so reads for their own eyes do not come with the connection there: what the
+ * consent card, its freezing and its races are about below.
+ */
+async function endedInProject(projectId = project) {
+  await db.pool.query(`INSERT INTO plugin_data_grants (id,space_id,plugin_id,toolset,data_class,scope,data_owner_user_id,granted_by_user_id,plugin_version,authority_hash,expanded_json,status,revoked_at,revoked_by_user_id,project_id,connection_id,connection_generation,purpose,created_at,updated_at)
+    SELECT gen_random_uuid()::text,space_id,'core:gmail','read','sensitive','project',owner_user_id,owner_user_id,'1','test','[]','revoked',clock_timestamp(),owner_user_id,$2,id,generation,'owner_only_read',now(),now()
+      FROM gmail_connections WHERE owner_user_id=$1`, [member, projectId]);
+}
 /** The one in-conversation consent: approving the request writes the owner's standing consent for this Project and mailbox. */
-async function consent(run: AgentRunRecord, connectionId?: string, projectId = project): Promise<string> {
+async function consent(run: AgentRunRecord, connectionId?: string, projectId = project, asked: "on_demand_read" | "project_results" = "on_demand_read"): Promise<string> {
+  await endedInProject(projectId);
   const denied = await call(run);
   expect(denied.httpStatus).toBe(403);
   expect(denied.body).toMatchObject({ ok: false, error: { code: "operation_consent_required" } });
@@ -213,7 +224,7 @@ async function consent(run: AgentRunRecord, connectionId?: string, projectId = p
   // The request froze exactly what it asks for (ADR 0033).
   expect((await db.pool.query(`SELECT consent_owner_user_id,consent_project_id,consent_connection_id,consent_purpose,
       consent_connection_generation=(SELECT generation FROM gmail_connections WHERE id=consent_connection_id) AS current_generation FROM authorization_requests WHERE id=$1`, [request.id])).rows[0])
-    .toEqual({ consent_owner_user_id: member, consent_project_id: projectId, consent_connection_id: connectionId ?? expect.any(String), consent_purpose: "on_demand_read", current_generation: true });
+    .toEqual({ consent_owner_user_id: member, consent_project_id: projectId, consent_connection_id: connectionId ?? expect.any(String), consent_purpose: asked, current_generation: true });
   expect((await requests.listForRun({ spaceId: space, userId: member }, run.id))[0]).toMatchObject({ approver: "data_owner", consent_state: "approvable" });
   // Neither the Space owner (with full oversight) nor anyone else decides for the mailbox owner: the
   // owner-only Run's request does not exist for them.
@@ -226,6 +237,8 @@ async function consent(run: AgentRunRecord, connectionId?: string, projectId = p
       connection_generation=(SELECT generation FROM gmail_connections WHERE id=connection_id) AS current_generation FROM plugin_data_grants WHERE id=$1`, [approved.resulting_plugin_data_grant_id])).rows[0];
   expect(grant).toEqual({ plugin_id: "core:gmail", toolset: "read", data_class: "sensitive", scope: "project", target_run_id: null, data_owner_user_id: member, granted_by_user_id: member,
     expires_at: null, project_id: projectId, purpose: "on_demand_read", connection_id: connectionId ?? expect.any(String), current_generation: true });
+  // Asked where others hear the answer, the one approval also lets the Project keep what is organised from the mail.
+  expect((await db.pool.query(`SELECT 1 FROM plugin_data_grants WHERE project_id=$1 AND purpose='project_results' AND status='active' AND data_owner_user_id=$2`, [projectId, member])).rows).toHaveLength(asked === "project_results" ? 1 : 0);
   return approved.resulting_plugin_data_grant_id!;
 }
 
@@ -234,7 +247,10 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     const connectionId = await connect();
     const direct = await directSession();
     const names = async (sessionId: string | null, s?: RunScenario) => (await grants(sessionId, s)).map((g) => g.action_id);
-    // Connected but not opted in: absent.
+    // Connecting is enough (the mailbox owner's own reads come with it); turned off, it is absent.
+    expect(await names(direct)).toContain(ACTION);
+    as(member);
+    expect((await setAgentRead(connectionId, false)).statusCode).toBe(200);
     expect(await names(direct)).not.toContain(ACTION);
     as(member);
     const enabled = await setAgentRead(connectionId, true);
@@ -361,6 +377,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
 
   it("treats a private Project chat as one that may read from the opt-in on, before any Run of it exists", async () => {
     const connectionId = await connect();
+    as(member); await setAgentRead(connectionId, false);
     const direct = await directSession(), room = await roomSession();
     const may = (sessionId: string) => directChatMayReadSensitive(db.pool, { spaceId: space, userId: member, sessionId });
     expect(await may(direct)).toBe(false);
@@ -446,6 +463,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     const session = await directSession();
     // Ordinary egress (the conversation's own runtime): no isolation refusal; the only gate is the owner's consent.
     const open = await agentRun(session, await grants(session), "default");
+    await endedInProject();
     const asked = await call(open);
     expect(asked.httpStatus).toBe(403);
     expect(asked.body).toMatchObject({ ok: false, error: { code: "operation_consent_required" } });
@@ -682,8 +700,8 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     expect(frame.provider_binding).toMatchObject({ credential_source: "host_login" });
     expect(JSON.stringify(frame)).not.toMatch(/ya29\.|refresh_token|1\/\/r-/);
     try {
-      // First read in this Project: the owner's one confirmation in place (the waiting turn continues on approval).
-      await consent(run, connectionId);
+      // First read where others hear the answer: the owner's one confirmation in place (the waiting turn continues on approval).
+      await consent(run, connectionId, project, "project_results");
       // The newest five inbox messages, each with its body.
       const recent = await call(run);
       expect(recent.httpStatus, JSON.stringify(recent.body)).toBe(200);
@@ -709,6 +727,8 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
       const otherSession = await directSession(member, elsewhere);
       const otherRun = await agentRun(otherSession, await grants(otherSession));
       await db.pool.query(`UPDATE runs SET project_id=$2 WHERE id=$1`, [otherRun.id, elsewhere]);
+      // (Reads for the owner's own eyes were ended there, so nothing but this consent could admit it.)
+      await endedInProject(elsewhere);
       google.calls = [];
       const crossed = await call(otherRun);
       expect(crossed.httpStatus).toBe(403);
@@ -750,12 +770,15 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     expect(reused.httpStatus, JSON.stringify(reused.body)).toBe(200);
     expect((await db.pool.query(`SELECT grant_id FROM agent_data_read_logs WHERE run_id=$1`, [secondRun.id])).rows).toEqual([{ grant_id: grantId }]);
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM authorization_requests`)).rows[0].n).toBe(1);
-    // Another Project of the same owner needs its own consent.
-    const elsewhere = await directSession(member, await otherProject());
+    // It never reaches another Project of the same owner: there their own reads come with the connection, under a row of that Project.
+    const otherId = await otherProject();
+    const elsewhere = await directSession(member, otherId);
     const elsewhereRun = await agentRun(elsewhere, await grants(elsewhere));
     google.calls = [];
-    expect((await call(elsewhereRun)).body).toMatchObject({ ok: false, error: { code: "operation_consent_required" } });
-    expect(mailGets()).toEqual([]);
+    expect((await call(elsewhereRun)).httpStatus).toBe(200);
+    expect((await db.pool.query(`SELECT g.id=$2 AS same, g.project_id, g.purpose FROM agent_data_read_logs l JOIN plugin_data_grants g ON g.id=l.grant_id WHERE l.run_id=$1`, [elsewhereRun.id, grantId])).rows)
+      .toEqual([{ same: false, project_id: otherId, purpose: "owner_only_read" }]);
+    google.calls = [];
     // Nobody else's Run uses it: another member's private conversation of the same Project, or a Run
     // in a conversation that belongs to someone else, even when it names the owner.
     const foreign = await directSession(spaceOwner);
@@ -765,25 +788,6 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     // No per-Run consent can be written for Gmail any more, by the request flow or directly.
     await expect(db.pool.query(`INSERT INTO plugin_data_grants (id,space_id,plugin_id,toolset,data_class,scope,data_owner_user_id,granted_by_user_id,target_run_id,plugin_version,authority_hash,expanded_json,status,expires_at,created_at,updated_at)
       VALUES ($1,$2,'core:gmail','read','sensitive','run',$3,$3,$4,'1','x','[]'::jsonb,'active',now()+interval '1 hour',now(),now())`, [randomUUID(), space, member, secondRun.id])).rejects.toMatchObject({ code: "23514" });
-  });
-
-  it("refuses a Run a withdrawn private Gmail check card started, without a Gmail request; the conversation's ordinary turns still read", async () => {
-    const connectionId = await connect();
-    as(member); await setAgentRead(connectionId, true);
-    const chat = await directSession();
-    const ordinary = await agentRun(chat, await grants(chat));
-    await consent(ordinary, connectionId);
-    // A turn still queued at the upgrade carries the card's binding; there is no compatible execution for it.
-    const legacy = await agentRun(chat, await grants(chat));
-    const generation = (await db.pool.query(`SELECT generation FROM gmail_connections WHERE id=$1`, [connectionId])).rows[0].generation;
-    await db.pool.query(`UPDATE runs SET model_override_json=$2::jsonb WHERE id=$1`, [legacy.id, JSON.stringify({ gmail_private_read: {
-      schema_version: "gmail_private_read_turn.v1", proposal_id: randomUUID(), connection_id: connectionId, connection_generation: generation } })]);
-    google.calls = [];
-    for (const args of [{}, { mailbox_email: "member@gmail.example" }])
-      expect((await call(legacy, args)).body).toMatchObject({ ok: false, error: { metadata: { code: "gmail_agent_read_unavailable" } } });
-    expect(mailGets()).toEqual([]);
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM agent_data_read_logs WHERE run_id=$1`, [legacy.id])).rows[0].n).toBe(0);
-    expect((await call(ordinary)).httpStatus).toBe(200);
   });
 
   it("ends the Project consent on revocation, opt-out, disconnect and reconnect, and never restores it", async () => {
@@ -801,23 +805,29 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     expect((await setAgentRead(connectionId, false)).statusCode).toBe(200);
     expect(await status(optedOutId)).toBe("revoked");
     await setAgentRead(connectionId, true);
-    expect((await call(await fresh())).body).toMatchObject({ error: { code: "operation_consent_required" } });
     expect(((await app.inject({ method: "GET", url: "/api/v1/sources/gmail/connections" })).json().connections[0]).agent_read_grants).toEqual([]);
+    // Turning reads on allows the owner's own reads again, under a new row.
+    expect((await call(await fresh())).httpStatus).toBe(200);
+    expect(((await app.inject({ method: "GET", url: "/api/v1/sources/gmail/connections" })).json().connections[0]).agent_read_grants)
+      .toEqual([expect.objectContaining({ purpose: "owner_only_read", project_id: project })]);
+    expect(await status(optedOutId)).toBe("revoked");
+    await userCall("plugin_data_grant.revoke", { grant_id: (await db.pool.query(`SELECT id FROM plugin_data_grants WHERE purpose='owner_only_read' AND status='active'`)).rows[0].id });
     // A consent whose connection generation changed (reconnect, re-authorization) stops admitting at once.
     const staleId = await consent(await fresh(), connectionId);
     await db.pool.query(`UPDATE gmail_connections SET generation=generation+1 WHERE id=$1`, [connectionId]);
     google.calls = [];
+    await endedInProject();
     expect((await call(await fresh())).body).toMatchObject({ error: { code: "operation_consent_required" } });
     expect(mailGets()).toEqual([]);
     await db.pool.query(`UPDATE gmail_connections SET generation=generation-1 WHERE id=$1`, [connectionId]);
-    // Disconnect ends it, and reconnecting the same account needs the opt-in and a new consent.
+    // Disconnect ends it, and reconnecting the same account restores no consent; the owner's own reads come with the new connection.
     expect((await userCall("source.gmail.connection.disconnect", { connection_id: connectionId })).statusCode).toBe(200);
     expect(await status(staleId)).toBe("revoked");
     expect(await connect()).toBe(connectionId);
-    as(member); await setAgentRead(connectionId, true);
-    expect((await call(await fresh())).body).toMatchObject({ error: { code: "operation_consent_required" } });
+    expect(await status(staleId)).toBe("revoked");
+    expect((await call(await fresh())).httpStatus).toBe(200);
     // The ended consents stay as history; only a new one is active.
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE plugin_id='core:gmail' AND status='active'`)).rows[0].n).toBe(0);
+    expect((await db.pool.query(`SELECT purpose FROM plugin_data_grants WHERE plugin_id='core:gmail' AND status='active'`)).rows).toEqual([{ purpose: "owner_only_read" }]);
   });
 
   it("freezes what a consent request asks for, shows the mailbox and Project to the owner alone, and approves only exactly that", async () => {
@@ -825,6 +835,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     as(member); await setAgentRead(connectionId, true);
     const session = await directSession();
     const run = await agentRun(session, await grants(session));
+    await endedInProject();
     const denied = await call(run);
     const requests = new AuthorizationRequestService(db.pool, config);
     const request = await requests.createFromDeniedDecision({ spaceId: space, runId: run.id, agentId: run.agent_id!, policyDecisionRecordId: denied.body.policy_decision_record_id as string, reason: "Read my mail" });
@@ -880,6 +891,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     as(member); await setAgentRead(connectionId, true);
     const session = await directSession();
     const run = await agentRun(session, await grants(session));
+    await endedInProject();
     const denied = await call(run);
     const requests = new AuthorizationRequestService(db.pool, config);
     const request = await requests.createFromDeniedDecision({ spaceId: space, runId: run.id, agentId: run.agent_id!, policyDecisionRecordId: denied.body.policy_decision_record_id as string, reason: "Read my mail" });
@@ -887,7 +899,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     await db.pool.query(`UPDATE authorization_requests SET consent_owner_user_id=NULL,consent_project_id=NULL,consent_connection_id=NULL,consent_connection_generation=NULL,consent_purpose=NULL WHERE id=$1`, [request.id]);
     expect((await requests.listForRun({ spaceId: space, userId: member }, run.id))[0]).toMatchObject({ consent_target: null, consent_state: "superseded" });
     await expect(requests.decide({ spaceId: space, userId: member }, request.id, "approved")).rejects.toMatchObject({ statusCode: 409 });
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants`)).rows[0].n).toBe(0);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE purpose<>'owner_only_read'`)).rows[0].n).toBe(0);
     // The owner can still close it.
     expect(await requests.decide({ spaceId: space, userId: member }, request.id, "rejected")).toMatchObject({ status: "rejected", resulting_plugin_data_grant_id: null });
     // A partly frozen request cannot be stored at all.
@@ -902,6 +914,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     const requests = new AuthorizationRequestService(db.pool, config);
     const pending = async () => {
       const run = await agentRun(session, await grants(session));
+      await endedInProject();
       const denied = await call(run);
       const request = await requests.createFromDeniedDecision({ spaceId: space, runId: run.id, agentId: run.agent_id!, policyDecisionRecordId: denied.body.policy_decision_record_id as string, reason: "Read my mail" });
       expect((await requests.listForRun({ spaceId: space, userId: member }, run.id))[0]).toMatchObject({ status: "pending", consent_state: "approvable" });
@@ -939,7 +952,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     as(member); await setAgentRead(connectionId, true);
     await neverApproves(disconnected);
     // None of the ended cards ever wrote a consent.
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE plugin_id='core:gmail'`)).rows[0].n).toBe(0);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE plugin_id='core:gmail' AND purpose<>'owner_only_read'`)).rows[0].n).toBe(0);
   });
 
   it("approves only while the Run still waits for exactly this request; otherwise the card can only be rejected", async () => {
@@ -949,6 +962,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     const requests = new AuthorizationRequestService(db.pool, config);
     const pending = async () => {
       const run = await agentRun(session, await grants(session));
+      await endedInProject();
       const denied = await call(run);
       return { run, request: await requests.createFromDeniedDecision({ spaceId: space, runId: run.id, agentId: run.agent_id!, policyDecisionRecordId: denied.body.policy_decision_record_id as string, reason: "Read my mail" }) };
     };
@@ -964,7 +978,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     await db.pool.query(`UPDATE runs SET status='waiting_for_review',error_json=jsonb_build_object('error_code','authorization_request_pending','authorization_request_id',$2::text) WHERE id=$1`, [stopped.run.id, randomUUID()]);
     await notWaiting(stopped.request.id);
     expect((await db.pool.query(`SELECT status FROM authorization_requests WHERE id=$1`, [stopped.request.id])).rows[0].status).toBe("pending");
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE plugin_id='core:gmail'`)).rows[0].n).toBe(0);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE plugin_id='core:gmail' AND purpose<>'owner_only_read'`)).rows[0].n).toBe(0);
     // Rejecting it needs no waiting Run, so an ended card is always closable; a second decision is refused.
     expect(await requests.decide({ spaceId: space, userId: member }, stopped.request.id, "rejected")).toMatchObject({ status: "rejected", resulting_plugin_data_grant_id: null });
     await expect(requests.decide({ spaceId: space, userId: member }, stopped.request.id, "approved")).rejects.toMatchObject({ statusCode: 409 });
@@ -984,6 +998,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     const requests = new AuthorizationRequestService(db.pool, config);
     const pending = async () => {
       const run = await agentRun(session, await grants(session));
+      await endedInProject();
       const denied = await call(run);
       return { run, request: await requests.createFromDeniedDecision({ spaceId: space, runId: run.id, agentId: run.agent_id!, policyDecisionRecordId: denied.body.policy_decision_record_id as string, reason: "Read my mail" }) };
     };
@@ -1014,7 +1029,7 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
       finally { await end(probe, false); }
     };
     const status = async (id: string) => (await db.pool.query(`SELECT status FROM authorization_requests WHERE id=$1`, [id])).rows[0].status;
-    const consents = async () => (await db.pool.query<{ status: string }>(`SELECT status FROM plugin_data_grants WHERE plugin_id='core:gmail' ORDER BY created_at`)).rows.map((r) => r.status);
+    const consents = async () => (await db.pool.query<{ status: string }>(`SELECT status FROM plugin_data_grants WHERE plugin_id='core:gmail' AND purpose<>'owner_only_read' ORDER BY created_at`)).rows.map((r) => r.status);
 
     try {
     // 1. The opt-out holds the connection first. The approval waits there holding the Run but not yet the
@@ -1106,13 +1121,13 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     expect((await db.pool.query(`SELECT status FROM authorization_requests WHERE id=$1`, [pendingRequest.id])).rows[0].status).toBe("expired");
     // Even an old consent row put back to active by hand names a connection that no longer exists: it admits nothing.
     await db.pool.query(`UPDATE plugin_data_grants SET status='active',revoked_at=NULL,revoked_by_user_id=NULL WHERE id=$1`, [grantId]);
-    // Connecting the same account again is a new connection; neither it nor the old consent admits without a new one.
+    // Connecting the same account again is a new connection: it carries the owner's own reads, and the old consent admits nothing.
     const again = await connect();
     expect(again).not.toBe(connectionId);
     as(member); await setAgentRead(again, true);
-    google.calls = [];
-    expect((await call(await agentRun(session, await grants(session)))).body).toMatchObject({ error: { code: "operation_consent_required" } });
-    expect(mailGets()).toEqual([]);
+    const anew = await agentRun(session, await grants(session));
+    expect((await call(anew)).httpStatus).toBe(200);
+    expect((await db.pool.query(`SELECT grant_id=$2 AS old FROM agent_data_read_logs WHERE run_id=$1`, [anew.id, grantId])).rows).toEqual([{ old: false }]);
   });
 
   it("rechecks the owner's current Project access at admission, before every Gmail send and at release; losing it ends the consent for good", async () => {
@@ -1159,6 +1174,63 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     expect((await db.pool.query(`SELECT status FROM plugin_data_grants WHERE id=$1`, [grantId])).rows[0].status).toBe("revoked");
   });
 
+  it("a reader who comes while a read only its owner hears is under way stops the next request to Google", async () => {
+    const connectionId = await connect();
+    as(member); await setAgentRead(connectionId, true);
+    const session = await directSession();
+    const run = await agentRun(session, await grants(session));
+    google.calls = [];
+    // The conversation is opened to somebody else of the Project between two requests of one read.
+    google.afterMailGet = async (count) => {
+      if (count !== 2) return;
+      await db.pool.query(`UPDATE runs SET visibility='selected_users' WHERE id=$1`, [run.id]);
+      await db.pool.query(`INSERT INTO content_access_grants (id,space_id,resource_type,resource_id,grantee_user_id,granted_by_user_id,access_level,created_at,updated_at) VALUES ($1,$2,'run',$3,$4,$5,'full',now(),now())`, [randomUUID(), space, run.id, spaceOwner, member]);
+      await db.pool.query(`UPDATE sessions SET room_id=(SELECT id FROM rooms WHERE project_id=$2 LIMIT 1) WHERE id=$1`, [session, project]);
+      await db.pool.query(`INSERT INTO room_user_members (id,space_id,room_id,user_id,role,status,created_at,updated_at) SELECT gen_random_uuid(),$1,r.id,u,'member','active',now(),now() FROM rooms r, unnest($2::varchar[]) u WHERE r.project_id=$3 ON CONFLICT DO NOTHING`, [space, [member, spaceOwner], project]);
+    };
+    await roomSession();
+    const refused = await call(run);
+    google.afterMailGet = null;
+    expect(refused.httpStatus).not.toBe(200);
+    expect(JSON.stringify(refused.body)).not.toContain(BODY);
+    expect(mailGets()).toHaveLength(2);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM agent_data_read_logs WHERE run_id=$1`, [run.id])).rows[0].n).toBe(0);
+  });
+
+  it("ending the reads ends what the Project may keep from them, by whichever way, and allowing reads again never brings it back", async () => {
+    const connectionId = await connect();
+    as(member); await setAgentRead(connectionId, true);
+    const { PluginDataGrantRepository } = await import("../src/modules/plugins/dataGrantRepository.js");
+    const { mailboxesSharingResults } = await import("../src/modules/sources/gmail/gmailProjectResults.js");
+    const repository = new PluginDataGrantRepository(db.pool, config), identity = { spaceId: space, userId: member };
+    const { generation } = (await db.pool.query(`SELECT generation FROM gmail_connections WHERE id=$1`, [connectionId])).rows[0];
+    const create = (purpose: string) => repository.createCoreProjectConsent(identity, { consentId: "core:gmail", projectId: project, connectionId, generation, purpose });
+    const sharing = async () => (await mailboxesSharingResults(db.pool, { spaceId: space, projectId: project, ownerUserId: member })).has(connectionId);
+    const shown = async () => (await app.inject({ method: "GET", url: "/api/v1/sources/gmail/connections" })).json().connections[0].agent_read_grants.map((grant: { purpose: string }) => grant.purpose);
+    const active = async () => (await db.pool.query(`SELECT purpose FROM plugin_data_grants WHERE status='active' AND plugin_id='core:gmail' ORDER BY purpose`)).rows.map(row => row.purpose);
+    for (const end of ["one consent", "a Run's consents", "behind its back"]) {
+      const reading = await create("on_demand_read"); await create("project_results");
+      expect(await sharing(), end).toBe(true);
+      if (end === "one consent") expect((await userCall("plugin_data_grant.revoke", { grant_id: reading })).statusCode).toBe(200);
+      else if (end === "a Run's consents") {
+        const run = await agentRun(await directSession(), []);
+        await db.pool.query(`INSERT INTO agent_data_read_logs (id,space_id,owner_user_id,run_id,action_id,resource_type,resource_ids_json,data_class,grant_id,accessed_at) VALUES ($1,$2,$3,$4,$5,'gmail_message','["1b01"]','sensitive',$6,now())`, [randomUUID(), space, member, run.id, ACTION, reading]);
+        await repository.revokeRun(identity, run.id);
+      } else await db.pool.query(`UPDATE plugin_data_grants SET status='revoked',revoked_at=now() WHERE id=$1`, [reading]);
+      expect(await sharing(), end).toBe(false);
+      // Nothing is listed as in force that is not.
+      expect(await shown(), end).toEqual([]);
+      const again = await create("on_demand_read");
+      expect(await sharing(), end).toBe(false);
+      expect(await active(), end).toEqual(["on_demand_read"]);
+      await repository.revoke(identity, again);
+    }
+    // Ending the sharing alone leaves the reads.
+    await create("on_demand_read");
+    await repository.revoke(identity, await create("project_results"));
+    expect(await active()).toEqual(["on_demand_read"]);
+  });
+
   it("refuses a Project consent with any part missing or a time limit (no NULL hole in its shape)", async () => {
     const connectionId = await connect();
     const insert = (overrides: Record<string, unknown>) => {
@@ -1174,40 +1246,6 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     // A sensitive per-Run row without its owner was a NULL hole too.
     await expect(insert({ plugin_id: "plug", scope: "run", data_owner_user_id: null, project_id: null, connection_id: null, connection_generation: null, purpose: null,
       expires_at: new Date(Date.now() + 3_600_000).toISOString() })).rejects.toMatchObject({ code: "23514" });
-  });
-
-  it("upgrade: a per-Run Gmail consent still active before ADR 0033 is ended by its migration and never admits", async () => {
-    const connectionId = await connect();
-    as(member); await setAgentRead(connectionId, true);
-    const session = await directSession();
-    const run = await agentRun(session, await grants(session));
-    const statements = readFileSync(join(import.meta.dirname, "./fixtures/preSquash/0033_gmail_project_agent_read_consent.sql"), "utf8").split("--> statement-breakpoint").map((part) => part.trim());
-    const upgrade = statements.filter((part) => part.includes(`UPDATE "plugin_data_grants" SET "status" = 'expired'`) || part.includes(`ADD CONSTRAINT "ck_plugin_data_grants_core_scope"`));
-    expect(upgrade).toHaveLength(2);
-    const pin = JSON.stringify([{ action_id: ACTION, action_version: 1, data_class: "sensitive", side_effects: "none", gate_class: null }]);
-    const legacy = randomUUID();
-    const client = await db.pool.connect();
-    try {
-      await client.query("BEGIN");
-      // The schema before 0033 held this row: the owner's one-hour consent bound to the Run.
-      await client.query(`ALTER TABLE plugin_data_grants DROP CONSTRAINT ck_plugin_data_grants_core_scope`);
-      await client.query(`INSERT INTO plugin_data_grants (id,space_id,plugin_id,toolset,data_class,scope,data_owner_user_id,granted_by_user_id,target_run_id,plugin_version,authority_hash,expanded_json,status,expires_at,created_at,updated_at)
-        VALUES ($1,$2,'core:gmail','read','sensitive','run',$3,$3,$4,'1','x',$5::jsonb,'active',now()+interval '1 hour',now(),now())`, [legacy, space, member, run.id, pin]);
-      for (const statement of upgrade) await client.query(statement);
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-    expect((await db.pool.query(`SELECT status,revoked_at FROM plugin_data_grants WHERE id=$1`, [legacy])).rows[0]).toEqual({ status: "expired", revoked_at: null });
-    // The Run it was bound to reads nothing with it; only a new Project consent would admit.
-    google.calls = [];
-    expect((await call(run)).body).toMatchObject({ ok: false, error: { code: "operation_consent_required" } });
-    expect(mailGets()).toEqual([]);
-    // It cannot be brought back, and no new one can be written.
-    await expect(db.pool.query(`UPDATE plugin_data_grants SET status='active' WHERE id=$1`, [legacy])).rejects.toMatchObject({ code: "23514" });
   });
 
   it("keeps the call's words and result out of the Run's event logs", () => {

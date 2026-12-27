@@ -3,6 +3,7 @@ import * as protocol from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { nonSupersededMessageSql, visibleMessagePathSql } from "../sessions/messagePath.js";
 import { historyFilterActive, historyRecordWithheld, messageOutputRef, personalHistoryWithheld, PERSONAL_HISTORY_WITHHELD_TEXT } from "../agents/personalModelSources.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 // Read at call time, not copied at load: this module and `personalModelSources` import each other.
 
@@ -219,11 +220,7 @@ function messageOut(row: MessageRow): MessageOut {
     id: row.id, session_id: row.session_id, space_id: row.space_id,
     user_id: row.user_id, sender_agent_id: row.sender_agent_id,
     role: row.role, content: row.content,
-    metadata_json: recordOrNull(row.metadata_json),
+    metadata_json: optionalObject(row.metadata_json),
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : new Date(row.created_at).toISOString(),
   };
-}
-
-function recordOrNull(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }

@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {AgentInitialRuntimeSchema,AgentRuntimeProfileCreateBodySchema,AgentRuntimeProfileUpdateBodySchema,SpaceAgentRuntimeDefaultWriteSchema} from './agents.js';
-import {ChatTurnAcceptedSchema,ChatTurnRequestSchema,ConversationRetryRequestSchema,ConversationRetryResponseSchema,ConversationSessionConfigSaveSchema} from './memorySessions.js';
+import {CliAccountChoiceSaveSchema,ConversationAccountModelSchema,IdleSummarySaveSchema} from './conversationAccounts.js';
+import {ChatTurnAcceptedSchema,ChatTurnRequestSchema,ConversationRetryRequestSchema,ConversationRetryResponseSchema,ConversationCloneConfigSchema,ConversationSessionConfigSaveSchema} from './memorySessions.js';
 
 const id=z.string().trim().min(1).max(36);
 const agent={agent_id:id};
@@ -37,15 +38,24 @@ export type AgentSystemResources=z.infer<typeof AgentSystemResourcesSchema>;
 const conversationSettings=ConversationSessionConfigSaveSchema.extend({
  ...agent,
  allow_quota_auto_continue:z.boolean().optional(),
+ /** Which accounts this conversation's Agent, or every Agent on its CLI, may use. */
+ account_choice:CliAccountChoiceSaveSchema.optional(),
+ /** Fix this conversation's Agent to an account and use a model that account offers. */
+ account_model:ConversationAccountModelSchema.optional(),
+ idle_summary:IdleSummarySaveSchema.optional(),
+ /** What this Agent's clones use in this conversation; null follows the Agent. */
+ clone_config:ConversationCloneConfigSchema.nullable().optional(),
 }).partial({runtime_profile_id:true,session_config:true}).strict().refine(body=>
- body.model_source!==undefined
+ body.account_choice!==undefined||body.account_model!==undefined||body.idle_summary!==undefined||body.clone_config!==undefined
+  ? Object.keys(body).filter(key=>body[key as keyof typeof body]!==undefined).length===3
+  : body.model_source!==undefined
   ? body.runtime_profile_id!==undefined && body.session_config===undefined && body.adopt_backend===undefined && body.allow_quota_model_switch===undefined && body.allow_quota_auto_continue===undefined
   : body.adopt_backend!==undefined
   ? body.runtime_profile_id!==undefined && body.session_config===undefined && body.allow_quota_model_switch===undefined && body.allow_quota_auto_continue===undefined
   : body.allow_quota_auto_continue===undefined
   ? body.runtime_profile_id!==undefined && body.session_config!==undefined
   : body.runtime_profile_id===undefined && body.session_config===undefined && body.allow_quota_model_switch===undefined,
- {message:'Save one of: runtime configuration, a confirmed backend switch, a confirmed model-source switch, or the conversation auto-continue preference'});
+ {message:'Save one of: runtime configuration, a confirmed backend switch, a confirmed model-source switch, the account choice, an account with its model, the idle summary setting, the clone setting, or the conversation auto-continue preference'});
 
 /**
  * `runtime`: the person's own choice. Otherwise the Space's default decides, and

@@ -1,8 +1,13 @@
 import { referenceReadableSql } from "../inquiry/problemReferences.js";
 import { threadReadableSql } from "../inquiry/threadAccess.js";
 import {
+  MAX_DAYS_AHEAD,
+  ProjectTasksAheadQuerySchema,
   type ProjectBoardCard,
   type ProjectBoardResponse,
+  type ProjectMovingTasksResponse,
+  type ProjectTaskGlance,
+  type ProjectTasksAheadResponse,
   type TaskWorkViewResponse,
 } from "@rainver/protocol";
 import { dateIso, HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
@@ -16,6 +21,7 @@ import {
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { artifactReadLevel } from "../artifacts/repository.js";
 import { assertProjectReadable, canWriteProject } from "../projects/access.js";
+import { ATTENTION_SHOWN } from "../projects/attentionRegistry.js";
 import { completionFrom } from "./completion.js";
 import { declaredRequiredOutputs } from "./settlement.js";
 import { PERSON_ONLY_STATUSES, responsibleActorOf, responsibleAgentSql, responsibleUserSql } from "./responsibility.js";
@@ -68,11 +74,8 @@ export const ARCHIVED_CARD_STATUSES = ["cancelled"];
  */
 export const COLUMN_FOR_STATUS: Record<string, string> = { blocked: "in_progress" };
 
-const CARD_ACTORS_AND_ACTIVE_RUNS = `
-    FROM tasks t
-    JOIN projects p ON p.id = t.project_id AND p.space_id = t.space_id
-    LEFT JOIN users ru ON ru.id = ${responsibleUserSql("t", "p")}
-    LEFT JOIN agents ra ON ra.id = ${responsibleAgentSql("t")}
+/** `active.total`: how many Runs of Task `t` that `$3` may read are not over. */
+const ACTIVE_RUNS = `
     LEFT JOIN LATERAL (
       SELECT count(*)::int AS total
         FROM task_runs tr
@@ -81,6 +84,14 @@ const CARD_ACTORS_AND_ACTIVE_RUNS = `
          AND ${runReadSql("$3")}
          AND r.status NOT IN ('succeeded', 'failed', 'degraded', 'cancelled', 'orphaned', 'waiting_for_review')
     ) active ON true
+`;
+
+const CARD_ACTORS_AND_ACTIVE_RUNS = `
+    FROM tasks t
+    JOIN projects p ON p.id = t.project_id AND p.space_id = t.space_id
+    LEFT JOIN users ru ON ru.id = ${responsibleUserSql("t", "p")}
+    LEFT JOIN agents ra ON ra.id = ${responsibleAgentSql("t")}
+    ${ACTIVE_RUNS}
 `;
 
 const CARD_SELECT = `
@@ -121,15 +132,23 @@ ${CARD_ACTORS_AND_ACTIVE_RUNS}
     ) outputs ON true
 `;
 
-export async function getProjectMovingCards(db: Queryable, identity: SpaceUserIdentity, projectId: string) {
+type GlanceRow = Pick<BoardCardRow, "id" | "title" | "status" | "due_at" | "due_date_only" | "updated_at" | "responsible_agent_id" | "responsible_user_id"
+  | "responsible_agent_name" | "responsible_user_name" | "active_run_count">;
+const GLANCE_SELECT = `
+  SELECT t.id, t.title, t.status, t.due_at, t.due_date_only, t.updated_at,
+         ${responsibleUserSql("t", "p")} AS responsible_user_id, ${responsibleAgentSql("t")} AS responsible_agent_id,
+         ru.display_name AS responsible_user_name, ra.name AS responsible_agent_name, active.total AS active_run_count
+  ${CARD_ACTORS_AND_ACTIVE_RUNS}
+`;
+const glanceOf = (row: GlanceRow): ProjectTaskGlance => ({
+  id: row.id, title: row.title, status: row.status, due_at: dateIso(row.due_at), due_date_only: row.due_date_only, updated_at: dateIso(row.updated_at)!,
+  responsible: responsibleActorOf(row), active_run_count: Number(row.active_run_count),
+});
+
+export async function getProjectMovingCards(db: Queryable, identity: SpaceUserIdentity, projectId: string): Promise<ProjectMovingTasksResponse> {
   await assertProjectReadable(db, identity.spaceId, projectId, identity.userId);
-  const rows = await db.query<Pick<BoardCardRow, "id" | "title" | "responsible_agent_id" | "responsible_user_id"
-    | "responsible_agent_name" | "responsible_user_name" | "active_run_count">>(
-    `SELECT t.id, t.title, ${responsibleUserSql("t", "p")} AS responsible_user_id,
-            ${responsibleAgentSql("t")} AS responsible_agent_id,
-            ru.display_name AS responsible_user_name, ra.name AS responsible_agent_name,
-            active.total AS active_run_count
-       ${CARD_ACTORS_AND_ACTIVE_RUNS}
+  const rows = await db.query<GlanceRow>(
+    `${GLANCE_SELECT}
       WHERE t.space_id = $1 AND t.project_id = $2 AND t.deleted_at IS NULL
         AND t.status NOT IN ('done', 'cancelled')
         AND (t.status = 'in_progress' OR (${responsibleAgentSql("t")}) IS NOT NULL)
@@ -137,9 +156,70 @@ export async function getProjectMovingCards(db: Queryable, identity: SpaceUserId
       ORDER BY active.total DESC, t.updated_at DESC, t.id DESC LIMIT 6`,
     [identity.spaceId, projectId, identity.userId],
   );
-  return { cards: rows.rows.map(row => ({
-    id: row.id, title: row.title, active_run_count: Number(row.active_run_count), responsible: responsibleActorOf(row),
-  })) };
+  return { cards: rows.rows.map(row => {
+    const { status: _status, updated_at: _updated, ...card } = glanceOf(row);
+    return card;
+  }) };
+}
+
+/** How many of the reader's own Tasks in progress the front page offers to go on with. */
+const CONTINUED_SHOWN = 2;
+/** How many Tasks due in the days ahead the front page takes; beyond that it says there are more and the Board has them. */
+const AHEAD_SHOWN = 100;
+
+/**
+ * What the front page needs of the Board: the open Tasks due in the days it
+ * looks ahead, and the reader's own Tasks in progress that nobody runs and that
+ * have no date there. The page leaves out of the latter what it already lists
+ * as needing attention, so as many more are read as it can list. The days are
+ * the reader's (`ProjectTasksAheadQuery`); the page reads each card's day again
+ * with the rule it writes the date with.
+ */
+export async function getProjectTasksAhead(
+  db: Queryable, identity: SpaceUserIdentity, projectId: string, query: Record<string, string | undefined>,
+): Promise<ProjectTasksAheadResponse> {
+  await assertProjectReadable(db, identity.spaceId, projectId, identity.userId);
+  const parsed = ProjectTasksAheadQuerySchema.safeParse({ first_day: query.first_day, last_day: query.last_day, starts_at: query.starts_at, ends_at: query.ends_at });
+  if (!parsed.success) throw new HttpError(422, `The days ahead need first_day, last_day, starts_at and ends_at, over at most ${MAX_DAYS_AHEAD} days`);
+  const days = parsed.data;
+  // A date is stored as that day's midnight in UTC and is the same date everywhere.
+  const ahead = `COALESCE(CASE WHEN t.due_date_only THEN (t.due_at AT TIME ZONE 'UTC')::date BETWEEN $4::date AND $5::date
+                      ELSE t.due_at >= $6::timestamptz AND t.due_at < $7::timestamptz END, false)`;
+  // A Project can have any number of Tasks due in those days. Whoever is cut loses the farthest ones, and others' before the reader's own.
+  // The reader's time zone is not known here, so the day of a due with a time is counted in 24 hours. After the clocks change it can be off by
+  // one for a due within an hour of midnight, which moves only who is cut: the page reads the day of each card it gets again.
+  const day = `CASE WHEN t.due_date_only THEN (t.due_at AT TIME ZONE 'UTC')::date - $4::date ELSE floor(extract(epoch FROM t.due_at - $6::timestamptz) / 86400) END`;
+  const rows = await db.query<GlanceRow & { place: number | null }>(
+    `WITH readable AS NOT MATERIALIZED (
+       SELECT t.* FROM tasks t WHERE t.space_id = $1 AND t.project_id = $2 AND t.deleted_at IS NULL AND ${contentReadSql("task", "t", "$3")}
+     ), due AS (
+       SELECT t.id, row_number() OVER (ORDER BY ${day}, (${responsibleUserSql("t", "p")} IS DISTINCT FROM $3), t.updated_at DESC, t.id DESC) AS place
+         FROM readable t JOIN projects p ON p.id = t.project_id AND p.space_id = t.space_id
+        WHERE t.status NOT IN ('done', 'cancelled') AND ${ahead}
+        ORDER BY place LIMIT ${AHEAD_SHOWN + 1}
+     ), own AS (
+       SELECT t.id FROM readable t JOIN projects p ON p.id = t.project_id AND p.space_id = t.space_id ${ACTIVE_RUNS}
+        WHERE t.status = 'in_progress' AND active.total = 0 AND NOT ${ahead}
+          AND ${responsibleUserSql("t", "p")} = $3
+        ORDER BY t.updated_at DESC, t.id DESC LIMIT $8::int
+     )
+     SELECT card.*, due.place FROM (${GLANCE_SELECT}
+      WHERE t.space_id = $1 AND t.id IN (SELECT id FROM due UNION ALL SELECT id FROM own)) card
+      LEFT JOIN due ON due.id = card.id
+      ORDER BY card.updated_at DESC, card.id DESC`,
+    [identity.spaceId, projectId, identity.userId, days.first_day, days.last_day, days.starts_at, days.ends_at, ATTENTION_SHOWN + CONTINUED_SHOWN],
+  );
+  return { cards: rows.rows.filter(row => !(Number(row.place) > AHEAD_SHOWN)).map(glanceOf), more_ahead: rows.rows.some(row => Number(row.place) > AHEAD_SHOWN) };
+}
+
+/** For each of these Tasks, how many of its Runs this reader may see are not over: the number its card shows. */
+export async function activeRunCounts(db: Queryable, identity: SpaceUserIdentity, taskIds: readonly string[]): Promise<Map<string, number>> {
+  if (!taskIds.length) return new Map();
+  const rows = await db.query<{ id: string; total: number }>(
+    `SELECT t.id, active.total FROM tasks t ${ACTIVE_RUNS} WHERE t.space_id = $1 AND t.id = ANY ($2::text[])`,
+    [identity.spaceId, taskIds, identity.userId],
+  );
+  return new Map(rows.rows.map(row => [row.id, Number(row.total)]));
 }
 
 export async function getProjectBoard(

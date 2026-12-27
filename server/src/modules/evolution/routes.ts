@@ -1,3 +1,4 @@
+import type { ReadGeneratedVersion } from "./assetAccess.js";
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
@@ -13,11 +14,11 @@ import { EvolutionRepository } from "./repository.js";
 import { registerEvolvableAssetRoutes } from "./assetRoutes.js";
 import { registerEvolutionBundleRoutes } from "./bundleRoutes.js";
 import { registerEvolutionOperationRoutes } from "./operations.js";
-import { registerEvolutionAssetOperationRoutes } from "./assetOperations.js";
+import { registerEvolutionAssetOperationRoutes } from "./assetOperationRoutes.js";
 
-export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
+export function registerRoutes(app: FastifyInstance, context: ModuleContext, readGeneratedVersion: ReadGeneratedVersion): void {
   const repository = () => new EvolutionRepository(dbPool(context.config));
-  registerEvolvableAssetRoutes(app, context);
+  registerEvolvableAssetRoutes(app, context, readGeneratedVersion);
   registerEvolutionBundleRoutes(app, context);
   registerEvolutionOperationRoutes(app, context.config);
   registerEvolutionAssetOperationRoutes(app, context.config);

@@ -1,10 +1,12 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SourceGoalBindingSpec } from "@rainver/protocol";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import { type ServerConfig } from "../src/config.js";
+import { loadConfig } from "../src/config.js";
 import { CliAgentToolTransport } from "../src/modules/runs/cliToolTransport.js";
 import type { OperationToolResponse } from "../src/modules/systemActions/operations/agentResult.js";
 import { listMonitoringStatus } from "../src/modules/monitoringStatus/monitoringStatusTool.js";
@@ -12,7 +14,7 @@ import { SourceGoalService, type GoalExecutionPort } from "../src/modules/source
 import { enqueueDueSourceGoals, runSourceGoalTick } from "../src/modules/sources/goals/worker.js";
 import { SourceRecipeCreateService } from "../src/modules/sources/sourceRecipes/recipeCreateService.js";
 import { SourceRecipeDryRunService } from "../src/modules/sources/sourceRecipes/recipeDryRunService.js";
-import { seedCalendarRun } from "./support/calendarRun.js";
+import { linkProjectAgent, seedCalendarRun } from "./support/calendarRun.js";
 import { seedCustomSourceWorld, upsertCustomSourceSpacePolicy } from "./support/customSourceWorld.js";
 import { sourcePolicyEnvelope } from "./support/customSourceFixtures.js";
 import { seedProjectMainlineRoom, seedRun, seedServerRuntimeProfile, seedSpaceMember } from "./support/domainSeeds.js";
@@ -52,7 +54,7 @@ beforeEach(async () => {
   await db.pool.query("INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at) VALUES ($1,$2,$3,'Research','active',now(),now())", [project, space, owner]);
   await seedProjectMainlineRoom(db.pool, { space, project, owner });
   root = await mkdtemp(join(tmpdir(), "schedule-source-goal-"));
-  config = { ...loadConfig({}), databaseUrl: db.connectionUri, rainverHome: root, artifactStorageRoot: join(root, "artifacts") };
+  config = runtimeConfig({ ...loadConfig({}), databaseUrl: db.connectionUri, rainverHome: root, artifactStorageRoot: join(root, "artifacts") });
   await upsertCustomSourceSpacePolicy(db.pool, space, { default_capture_policy: "reference_only", default_retention_policy: "metadata_only" });
   authorRun = randomUUID();
   await seedRun(db.pool, { id: authorRun, space, owner, agent: "goal-agent", version: "goal-agent-version" });
@@ -83,6 +85,7 @@ async function privateRun(): Promise<Run> {
   const run = await seedCalendarRun(db.pool, { space, instructingUser: owner });
   await seedServerRuntimeProfile(db.pool, { space, agent: run.agent_id!, hostId: host });
   await db.pool.query("UPDATE sessions SET project_id=$2 WHERE id=$1", [run.session_id, project]);
+  await linkProjectAgent(db.pool, { space, project, agent: run.agent_id, user: run.instructed_by_user_id! });
   return (await db.pool.query<Run>("UPDATE runs SET project_id=$2 WHERE id=$1 RETURNING *", [run.id, project])).rows[0]!;
 }
 
@@ -305,6 +308,7 @@ describe("schedule control of a followed topic", () => {
       const seeded = await seedCalendarRun(db.pool, { space, instructingUser: user });
       await seedServerRuntimeProfile(db.pool, { space, agent: seeded.agent_id!, hostId: host });
       await db.pool.query("UPDATE sessions SET project_id=$2 WHERE id=$1", [seeded.session_id, project]);
+      await linkProjectAgent(db.pool, { space, project, agent: seeded.agent_id, user: seeded.instructed_by_user_id! });
       return (await db.pool.query<Run>("UPDATE runs SET project_id=$2 WHERE id=$1 RETURNING *", [seeded.id, project])).rows[0]!;
     };
     const writerRun = await turn(writer);
@@ -363,7 +367,7 @@ describe("schedule control of a followed topic", () => {
     const { systemActionsModule } = await import("../src/modules/systemActions/index.js");
     const { proposalsModule } = await import("../src/modules/proposals/index.js");
     const { policyModule } = await import("../src/modules/policy/index.js");
-    const { runsModule } = await import("../src/modules/runs/index.js");
+    const { runsModule } = await import("../src/modules/runs/routeModule.js");
     const { __setAuthIdentityForTests } = await import("../src/modules/auth/identity.js");
     const app = buildModuleServer(config, [systemActionsModule, proposalsModule, policyModule, runsModule]);
     try {
@@ -386,5 +390,70 @@ describe("schedule control of a followed topic", () => {
     expect(await runSourceGoalTick(db.pool, config, goal, space, executor)).toMatchObject({ status: "stopped" });
     expect((await db.pool.query("SELECT count(*)::int AS n FROM source_goal_runs WHERE goal_id=$1", [goal])).rows[0].n).toBe(0);
     expect(data(await call(room, "schedule.request_status", { request_id: requestId }))).toMatchObject({ state: "applied" });
+  });
+
+  it("its real collection asks the shared work decision first: a removed owner, or a Project topic whose owner lost write, collects nothing; a handover to a writer collects again", async () => {
+    let calls = 0;
+    const counting: GoalExecutionPort = { async execute(...args) { calls += 1; return executor.execute(...args); } };
+    const runs = async () => (await db.pool.query("SELECT count(*)::int AS n FROM source_goal_runs WHERE goal_id=$1", [goal])).rows[0].n as number;
+    // The owner leaves the Space: refused at dequeue with the decision's code, nothing read or written.
+    await db.pool.query("UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2", [space, owner]);
+    expect(await runSourceGoalTick(db.pool, config, goal, space, counting)).toEqual({ status: "refused", error: "work_resource_owner_left" });
+    expect([calls, await runs()]).toEqual([0, 0]);
+    await db.pool.query("UPDATE space_memberships SET status='active' WHERE space_id=$1 AND user_id=$2", [space, owner]);
+    // A Project topic in a team Space: its owner is its basis; a Project manager's or creator's authority never stands in.
+    const writer = randomUUID();
+    await db.pool.query("UPDATE spaces SET type='team' WHERE id=$1", [space]);
+    await seedSpaceMember(db.pool, { space, user: writer });
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), space, project, writer]);
+    await db.pool.query("UPDATE source_goals SET project_id=$2 WHERE id=$1", [goal, project]);
+    await db.pool.query("UPDATE projects SET owner_user_id=$2 WHERE id=$1", [project, writer]);
+    await db.pool.query("UPDATE space_memberships SET role='member' WHERE space_id=$1 AND user_id=$2", [space, owner]);
+    expect(await runSourceGoalTick(db.pool, config, goal, space, counting)).toEqual({ status: "refused", error: "work_resource_owner_left" });
+    expect([calls, await runs()]).toEqual([0, 0]);
+    // An archived Project runs nothing of its work either.
+    await db.pool.query("UPDATE projects SET owner_user_id=$2,status='archived' WHERE id=$1", [project, owner]);
+    expect(await runSourceGoalTick(db.pool, config, goal, space, counting)).toEqual({ status: "refused", error: "work_project_not_active" });
+    expect([calls, await runs()]).toEqual([0, 0]);
+    await db.pool.query("UPDATE projects SET status='active' WHERE id=$1", [project]);
+    // Active again with its owner writing it: the decision admits it (the collection itself is covered above).
+    expect(await runSourceGoalTick(db.pool, config, goal, space, counting)).toHaveProperty("results");
+  });
+
+  it("a collection whose Project is archived while it runs writes nothing (the commit's write decision), keeps its bindings schedulable and pauses or announces nothing; once active again the next round collects", async () => {
+    // The followed topic is a Project topic on the owner's Sources in that Project.
+    await db.pool.query("UPDATE source_goals SET project_id=$2 WHERE id=$1", [goal, project]);
+    await db.pool.query("UPDATE source_connections SET project_id=$2 WHERE space_id=$1", [space, project]);
+    const { goalSourceRow, goalSourceFingerprint } = await import("../src/modules/sources/goals/access.js");
+    for (const binding of (await db.pool.query<{ id: string; spec_json: SourceGoalBindingSpec }>("SELECT id,spec_json FROM source_goal_bindings WHERE goal_id=$1", [goal])).rows) {
+      const source = await goalSourceRow(db.pool, space, binding.spec_json);
+      await db.pool.query("UPDATE source_goal_bindings SET fixture_json=jsonb_set(fixture_json,'{authority_sha256}',to_jsonb($2::text)) WHERE id=$1", [binding.id, goalSourceFingerprint(source!)]);
+    }
+    const bindings = async () => (await db.pool.query("SELECT id,status,failures,lease_token,retry_at,cursor_json FROM source_goal_bindings WHERE goal_id=$1 ORDER BY id", [goal])).rows;
+    const collected = async () => (await db.pool.query("SELECT count(*)::int AS n FROM source_goal_items WHERE goal_id=$1", [goal])).rows[0].n as number;
+    const notices = async () => (await db.pool.query("SELECT count(*)::int AS n FROM activity_records WHERE space_id=$1 AND activity_type='operational_alert'", [space])).rows[0].n as number;
+    const before = await bindings(), quiet = await notices(), had = await collected();
+    let calls = 0;
+    const archiving: GoalExecutionPort = { async execute(...args) {
+      calls += 1;
+      await db.pool.query("UPDATE projects SET status='archived' WHERE id=$1", [project]);
+      return executor.execute(...args);
+    } };
+    const refused = await runSourceGoalTick(db.pool, config, goal, space, archiving) as { results: { status: string; error?: string }[] };
+    expect(calls).toBeGreaterThan(0);
+    expect(refused.results.map((result) => [result.status, result.error])).toEqual(before.map(() => ["failed", "work_project_not_active"]));
+    expect(await collected()).toBe(had);
+    // No failure is counted, nothing is paused or backed off, no lease is left: the bindings are as schedulable as before.
+    expect(await bindings()).toEqual(before);
+    expect(await notices()).toBe(quiet);
+    expect((await db.pool.query("SELECT outcome,failure_code FROM work_run_records WHERE item_id=$1 ORDER BY started_at", [goal])).rows)
+      .toEqual(before.map(() => ({ outcome: "unverified", failure_code: null })));
+    // While archived nothing starts; active again, the same bindings collect and land.
+    expect(await runSourceGoalTick(db.pool, config, goal, space, executor)).toEqual({ status: "refused", error: "work_project_not_active" });
+    await db.pool.query("UPDATE projects SET status='active' WHERE id=$1", [project]);
+    const resumed = await runSourceGoalTick(db.pool, config, goal, space, executor) as { results: { status: string }[] };
+    expect(resumed.results.map((result) => result.status)).toEqual(before.map(() => "succeeded"));
+    expect(await collected()).toBeGreaterThan(had);
+    expect((await bindings()).map((binding) => [binding.status, binding.lease_token])).toEqual(before.map(() => ["active", null]));
   });
 });

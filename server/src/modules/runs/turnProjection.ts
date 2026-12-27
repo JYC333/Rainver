@@ -14,6 +14,7 @@ import { MAX_RESOLVED_READ_CALLS } from "../runtimeAdapters/acpReadRecovery.js";
 import { ACP_SUBAGENT_STATUS } from "../hosts/acpSubagentObservations.js";
 import { outputRef } from "../hosts/runOutputDelivery.js";
 import { RUN_QUIET_STATUS } from "./stallTimeout.js";
+import { nonBlankString, objectValue } from "../routeUtils/values.js";
 
 /**
  * One Agent turn, folded from whichever event log recorded it.
@@ -55,6 +56,7 @@ export interface HostThreadEventRow {
   status: string | null;
   /** The launch that wrote the row (`host_thread_events.launch_id`); null on older rows. */
   launch_id?: string | null;
+  created_at?: string | Date | null;
 }
 
 /** A `run_events` row, in the shape the projection needs. */
@@ -67,6 +69,7 @@ export interface RunEventRow {
   error_code: string | null;
   error_message: string | null;
   metadata_json: unknown;
+  created_at?: string | Date | null;
 }
 
 /**
@@ -77,6 +80,31 @@ export interface RunEventRow {
 type UnindexedTurnPart = TurnPart extends infer Part
   ? Part extends { index: number } ? Omit<Part, "index"> : never
   : never;
+
+function rowTime(value: string | Date | null | undefined): string | undefined {
+  if (!value) return undefined;
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? undefined : at.toISOString();
+}
+
+/**
+ * Appends a later write to a text part, noting when it came. Every distinct
+ * time is kept: a message can land between any two writes. The log holds prose
+ * by the line, and lines stored together share one time, so there is at most
+ * one mark per line.
+ */
+function extendText(part: Extract<TurnPart, { type: "text" }>, text: string, at: string | undefined): TurnPart {
+  const last = part.marks?.at(-1)?.at ?? part.started_at;
+  const marked = at && last && at > last;
+  return { ...part, text: part.text + text, ...(marked ? { marks: [...(part.marks ?? []), { offset: part.text.length, at }] } : {}) };
+}
+
+/** The times of one slice of a text part. */
+function textTimes(part: Extract<TurnPart, { type: "text" }>, from: number, to = part.text.length) {
+  const started_at = part.marks?.filter(mark => mark.offset <= from).at(-1)?.at ?? part.started_at;
+  const marks = part.marks?.filter(mark => mark.offset > from && mark.offset < to).map(mark => ({ ...mark, offset: mark.offset - from }));
+  return { ...(started_at ? { started_at } : {}), ...(marks?.length ? { marks } : {}) };
+}
 
 interface TurnProjection {
   parts: TurnPart[];
@@ -116,21 +144,24 @@ export function createHostTurnProjector() {
   let openText: { kind: "text" | "reasoning"; index: number; ref: string | undefined } | null = null;
   let state: TurnState = "working";
   let cursor = 0;
+  /** When the row being folded was written: the start of any part it adds. */
+  let at: string | undefined;
 
   const append = (part: UnindexedTurnPart): number => {
     const index = parts.length;
-    parts.push({ ...part, index } as TurnPart);
+    parts.push({ ...part, index, ...(at ? { started_at: at } : {}) } as TurnPart);
     return index;
   };
 
   function appendRows(rows: readonly HostThreadEventRow[]): void {
     for (const row of rows) {
-      const { presentation_reset: resetMarker, retry_resolves, ...storedDetails } = recordValue(row.tool_details_json);
+      const { presentation_reset: resetMarker, retry_resolves, ...storedDetails } = objectValue(row.tool_details_json);
       const resetsPresentation = resetMarker === true;
       const toolDetails = Object.keys(storedDetails).length ? ToolCallDetailsSchema.safeParse(storedDetails) : null;
       const details: ToolCallDetails | undefined = toolDetails?.success ? toolDetails.data : undefined;
       const callKey = row.tool_call_id ? JSON.stringify([row.launch_id ?? null, row.tool_call_id]) : null;
       cursor = Math.max(cursor, row.event_index);
+      at = rowTime(row.created_at);
       if (row.launch_id && callKey && toolStatus(row.status, "pending") === "succeeded") {
         recoverPriorReads(parts, toolIndexByCallId, row.launch_id, retry_resolves);
       }
@@ -144,7 +175,9 @@ export function createHostTurnProjector() {
           const ref = row.launch_id ? outputRef(row.launch_id) : undefined;
           if (openText !== null && openText.kind === kind && openText.ref === ref) {
             const existing = parts[openText.index] as Extract<TurnPart, { type: "text" | "reasoning" }>;
-            parts[openText.index] = { ...existing, text: existing.text + row.text };
+            parts[openText.index] = existing.type === "text"
+              ? extendText(existing, row.text, at)
+              : { ...existing, text: existing.text + row.text };
           } else {
             const index: number = kind === "text"
               ? append({ type: "text", text: row.text, ...(ref ? { output_ref: ref } : {}) })
@@ -304,9 +337,10 @@ export function createHostTurnProjector() {
     if (last?.type === "text" && last.text.endsWith(replyText)) {
       const progress = last.text.slice(0, -replyText.length);
       if (progress.trim()) {
-        result[lastText] = { ...last, text: progress };
-        result.push({ ...reply, index: result.length });
-      } else result[lastText] = { ...reply, index: last.index };
+        const { marks: _marks, ...rest } = last;
+        result[lastText] = { ...rest, text: progress, ...textTimes(last, 0, progress.length) };
+        result.push({ ...reply, index: result.length, ...textTimes(last, progress.length) });
+      } else result[lastText] = { ...reply, index: last.index, ...textTimes(last, progress.length) };
     } else result.push({ ...reply, index: result.length });
     return { parts: result, state, source: "host_thread_events", cursor };
   }
@@ -337,10 +371,12 @@ export function createRunTurnProjector() {
   const failedTools = new Set<number>();
   let state: TurnState = "working";
   let cursor = 0;
+  /** When the row being folded was written: the start of any part it adds. */
+  let at: string | undefined;
 
   const append = (part: UnindexedTurnPart): number => {
     const index = parts.length;
-    parts.push({ ...part, index } as TurnPart);
+    parts.push({ ...part, index, ...(at ? { started_at: at } : {}) } as TurnPart);
     return index;
   };
 
@@ -363,8 +399,9 @@ export function createRunTurnProjector() {
   function appendRows(rows: readonly RunEventRow[]): void {
     for (const row of rows) {
       cursor = Math.max(cursor, row.event_index);
-      const metadata = recordValue(row.metadata_json);
-      const callId = stringValue(metadata.call_id);
+      at = rowTime(row.created_at);
+      const metadata = objectValue(row.metadata_json);
+      const callId = nonBlankString(metadata.call_id);
       const callKey = callId ? JSON.stringify([row.attempt_number ?? null, callId]) : null;
       switch (row.event_type) {
         case "tool_call_started": {
@@ -372,14 +409,14 @@ export function createRunTurnProjector() {
           if (existingIndex !== undefined) {
             const existing = { ...(parts[existingIndex] as Extract<TurnPart, { type: "tool_call" }>) };
             parts[existingIndex] = existing;
-            existing.name = stringValue(metadata.tool_name) ?? existing.name;
+            existing.name = nonBlankString(metadata.tool_name) ?? existing.name;
             updateToolStatus(existing, "running", existingIndex, failedTools, row.attempt_number != null);
             break;
           }
           const index = append({
             type: "tool_call",
             call_id: callId,
-            name: toolLabel(stringValue(metadata.tool_name), null),
+            name: toolLabel(nonBlankString(metadata.tool_name), null),
             kind: null,
             status: "running",
             input: null,
@@ -394,7 +431,7 @@ export function createRunTurnProjector() {
           if (status === "succeeded" && callKey && row.attempt_number != null) {
             recoverPriorReads(parts, toolIndexByCallId, row.attempt_number, metadata.retry_resolves);
           }
-          const toolName = stringValue(metadata.tool_name);
+          const toolName = nonBlankString(metadata.tool_name);
           const index = findToolPart(parts, toolIndexByCallId, callKey, toolName);
           if (index === undefined) {
             // A completion with no matching start is reconstructed from the
@@ -437,7 +474,7 @@ export function createRunTurnProjector() {
           // Only ever downgrades to failed. `succeeded` here means the adapter
           // returned, which is several steps before the turn is finished — see
           // `chat_completed`.
-          if (runStatusToTurnState(stringValue(recordValue(row.metadata_json).state)) === "failed") {
+          if (runStatusToTurnState(nonBlankString(objectValue(row.metadata_json).state)) === "failed") {
             state = "failed";
           }
           break;
@@ -639,14 +676,4 @@ function parsePlanEntries(text: string | null): PlanTurnPart["entries"] | null {
   } catch {
     return null;
   }
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }

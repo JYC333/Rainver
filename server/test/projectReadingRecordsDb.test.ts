@@ -1,9 +1,9 @@
 import {ProjectReadingTools} from '../src/modules/sources/projectReadingTools.js';
 import type {RunRecord} from '../src/modules/runs/repository.js';
 import {conversationToolGrantInput} from '../src/modules/systemActions/scenarioToolAllowance.js';
-import {PgArtifactRepository} from '../src/modules/artifacts/repository.js';
+import { PgArtifactFileReader } from "../src/modules/artifacts/fileReader.js";
 import {buildModuleServer} from './support/moduleServer.js';
-import {readerModule} from '../src/modules/reader/index.js';
+import { readerModule } from "../src/modules/reader/routeModule.js";
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
@@ -12,7 +12,7 @@ import {seedSpaceOwnerProject,seedRun,seedProjectMainlineRoom} from './support/d
 import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {resetTables} from './support/resetTables.js';
 import {withDbTransaction} from '../src/modules/routeUtils/common.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import {agentReadingDocument,agentReadingMetadata,saveSourceReadingDocument} from '../src/modules/sources/materialProcessing/documents.js';
 import {PgReaderRepository,PgAnnotationRepository} from '../src/modules/reader/repository.js';
 import {ReaderPositionStore} from '../src/modules/reader/positions.js';
@@ -53,7 +53,7 @@ async function sourceFor(id:string){
  return connection;
 }
 async function expectReportVisible(id:string,d:{snapshotId:string;artifactId:string},visible:boolean){
- const artifacts=new PgArtifactRepository(db.pool,config());
+ const artifacts=new PgArtifactFileReader(db.pool,config());
  const actual={
   reader:Boolean(await reader().getDocument(identity,'source_snapshot',d.snapshotId)),
   detail:Boolean(await artifacts.getVisible(space,owner,d.artifactId,true)),
@@ -79,7 +79,7 @@ it.each([
   : `UPDATE source_connections SET policy_json=policy_json||'{"retention_policy":"metadata_only"}' WHERE id=$1`,[connection]);
  await expectReportVisible(id,d,false);
  expect((await reader().getDocument(identity,'source_item',personal,{recordOpen:false}))?.artifact_id).toBe(p.artifactId);
- expect(await new PgArtifactRepository(db.pool,config()).exportVisible(space,owner,p.artifactId)).not.toBeNull();
+ expect(await new PgArtifactFileReader(db.pool,config()).exportVisible(space,owner,p.artifactId)).not.toBeNull();
  await db.pool.query(`UPDATE source_connections SET capture_policy='extract_text',policy_json=policy_json||'{"retention_policy":"full_text"}' WHERE id=$1`,[connection]);
  await expectReportVisible(id,d,true);
 });
@@ -172,9 +172,9 @@ it('Source permission/actual external egress revocation withholds derived snapsh
  const id=await item(),connection=randomUUID();await seedArxivSourceChain(db.pool,{space,owner,connection,connector:randomUUID(),channel:randomUUID(),now:new Date().toISOString()});
  await db.pool.query(`UPDATE source_connections SET project_id=$2,capture_policy='extract_text',policy_json=policy_json||'{"retention_policy":"full_text","source_egress_class":"external_provider_allowed"}',consent_json=consent_json||'{"allow_external_model_egress":true}' WHERE id=$1`,[connection,project]);
  await db.pool.query('UPDATE source_items SET connection_id=$2 WHERE id=$1',[id,connection]);await original(id);const d=await report(id,'Independent report',await run());
- expect(await reader().getDocument(identity,'source_snapshot',d.snapshotId)).not.toBeNull();expect(await new PgArtifactRepository(db.pool,config()).getVisible(space,owner,d.artifactId,true)).not.toBeNull();
+ expect(await reader().getDocument(identity,'source_snapshot',d.snapshotId)).not.toBeNull();expect(await new PgArtifactFileReader(db.pool,config()).getVisible(space,owner,d.artifactId,true)).not.toBeNull();
  await db.pool.query(`UPDATE source_connections SET consent_json=consent_json||'{"allow_external_model_egress":false}' WHERE id=$1`,[connection]);
- expect(await reader().getDocument(identity,'source_snapshot',d.snapshotId)).toBeNull();expect(await new PgArtifactRepository(db.pool,config()).getVisible(space,owner,d.artifactId,true)).toBeNull();expect((await new PgArtifactRepository(db.pool,config()).listVisible(space,owner,{limit:25,offset:0})).items.some(a=>a.id===d.artifactId)).toBe(false);expect((await projectReadingRecords(db.pool,identity,id)).items.some(x=>x.role==='analysis')).toBe(false);
+ expect(await reader().getDocument(identity,'source_snapshot',d.snapshotId)).toBeNull();expect(await new PgArtifactFileReader(db.pool,config()).getVisible(space,owner,d.artifactId,true)).toBeNull();expect((await new PgArtifactFileReader(db.pool,config()).listVisible(space,owner,{limit:25,offset:0})).items.some(a=>a.id===d.artifactId)).toBe(false);expect((await projectReadingRecords(db.pool,identity,id)).items.some(x=>x.role==='analysis')).toBe(false);
  await db.pool.query("UPDATE source_connections SET status='archived' WHERE id=$1",[connection]);await expect(projectReadingRecords(db.pool,identity,id)).rejects.toThrow();
 });
 
@@ -213,7 +213,7 @@ it('deterministic fetch failures remain gaps, PDF and Markdown retain their own 
  const safeConfig={...config(),rainverHome:root,artifactStorageRoot:join(root,'artifacts')};
  const fetch=vi.spyOn(globalThis,'fetch');
  async function extract(id:string,response:Response|Error){
-  const job=randomUUID();await db.pool.query("INSERT INTO extraction_jobs(id,space_id,source_item_id,job_type,status,metadata_json,created_at) VALUES($1,$2,$3,'extract_text','pending','{}',now())",[job,space,id]);
+  const job=randomUUID();await db.pool.query("INSERT INTO extraction_jobs(id,space_id,source_item_id,job_type,status,metadata_json,created_at) VALUES($1,$2,$3,'extract_text','pending',jsonb_build_object('text_requested',true,'text_requesters',jsonb_build_array($4::text)),now())",[job,space,id,owner]);
   if(response instanceof Error)fetch.mockRejectedValueOnce(response);else fetch.mockResolvedValueOnce(response);
   return new SourceExtractionWorker(db.pool,safeConfig,publicAddressGuard).runPendingJob(job,space);
  }

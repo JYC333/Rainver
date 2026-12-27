@@ -7,7 +7,8 @@ import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectChatSidecar, { focusRefsFor } from '../sidecar/ProjectChatSidecar'
 import { ProjectFolderConversationProvider, useProjectFolderConversation, type CurrentFileAttachment } from '../ProjectFolderConversationContext'
-import { conversationInputApi, projectsApi, proposalsApi, roomsApi, runsApi, sessionsApi } from '../../../api/client'
+import { agentAttentionApi, conversationInputApi, projectsApi, proposalsApi, roomsApi, runsApi, sessionsApi } from '../../../api/client'
+import { AgentAttentionProvider } from '../../agent_work/AgentAttentionProvider'
 import { projectTaskHref } from '../taskHref'
 import { openProjectChat } from '../sidecar/projectChatOpen'
 import { subscribeProjectFolderContentChanged } from '../../../core/projectFolderEvents'
@@ -23,13 +24,10 @@ vi.mock('../ProjectConversationBackendCard', () => ({
 // is what is under test here, not the editor.
 vi.mock('../../agent_groups/RoomMessageComposer', async () => {
   // The real route rule and helpers; only the editor is stood in for.
-  const actual = await vi.importActual<typeof import('../../agent_groups/RoomMessageComposer')>('../../agent_groups/RoomMessageComposer')
+  const actual = await vi.importActual<typeof import('../../agent_groups/roomMessageDraft')>('../../agent_groups/roomMessageDraft')
   const { agentMentionRoute, normalizeMentionText } = await vi.importActual<typeof import('@rainver/protocol')>('@rainver/protocol')
   type Value = ReturnType<typeof actual.emptyRoomMessageComposerValue>
   return {
-    emptyRoomMessageComposerValue: actual.emptyRoomMessageComposerValue,
-    roomMessageRoute: actual.roomMessageRoute,
-    roomMessageRecipientIds: actual.roomMessageRecipientIds,
     // `@agent-<n>` stands in for a mention node: the real editor is covered
     // by its own test, this only has to hand the mentions over.
     RoomMessageComposer: ({ value, onChange, onInputPartsChange }: { value: Value; onChange: (value: Value) => void; onInputPartsChange?: (parts: ConversationInputPart[]) => void }) => (
@@ -69,6 +67,7 @@ vi.mock('../../../api/client', async () => {
   projectsApi: { mainlineRoom: vi.fn(), rooms: vi.fn() },
   agentWorkspacesApi: { conversationChanges: vi.fn(async () => ({ items: [], next_cursor: null })) },
   proposalsApi: { get: vi.fn(), accept: vi.fn(), reject: vi.fn() },
+  agentAttentionApi: { stream: vi.fn(() => new Promise(() => {})), snapshot: vi.fn(), list: vi.fn(() => new Promise(() => {})), conversationStatuses: vi.fn(() => new Promise(() => {})), recordViews: vi.fn(async () => ({ read_count: 0, read_states: [] })) },
   runsApi: { get: vi.fn(), streamTurn: vi.fn(), turn: vi.fn(), authorizationRequests: vi.fn().mockResolvedValue([]) },
   roomsApi: {
     get: vi.fn(),
@@ -238,7 +237,7 @@ describe('focus refs', () => {
 })
 
 describe('Project chat sidecar', () => {
-  it('sorts the switcher by message activity and marks the running thread without disabling it', async () => {
+  it('sorts the switcher by message activity and leaves a running thread selectable', async () => {
     vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [
       { id: 'conv-2', title: 'Newer empty', created_at: '2026-01-02T00:00:00Z' },
       { id: 'conv-1', title: 'Older active', created_at: '2026-01-01T00:00:00Z', last_message_at: '2026-01-03T00:00:00Z', is_running: true },
@@ -250,7 +249,6 @@ describe('Project chat sidecar', () => {
     expect(screen.getByRole('tab', { name: 'Rooms' })).toBeInTheDocument()
     const rows = within(screen.getByRole('list', { name: 'Conversations' })).getAllByRole('button')
     expect(rows[0]).toHaveTextContent('Older active')
-    expect(within(rows[0]).getByRole('status', { name: 'Conversation running' })).toHaveClass('animate-spin')
     expect(rows[0]).not.toBeDisabled()
   })
 
@@ -259,7 +257,7 @@ describe('Project chat sidecar', () => {
       { room: { id: 'room-1', title: 'Project Room', is_mainline: true }, other_member_names: [], person_count: 1, agent_count: 1, conversation_count: 2, last_activity_at: null },
       { room: { id: 'room-2', title: 'Design review', is_mainline: false }, other_member_names: ['Alice'], person_count: 2, agent_count: 1, conversation_count: 2, last_activity_at: null },
     ], total: 2, limit: 100, offset: 0, viewer_can_write: true } as never)
-    vi.mocked(roomsApi.get).mockResolvedValue({ room: { id: 'room-2', project_id: PROJECT, title: 'Design review', is_mainline: false }, other_member_names: ['Alice'] } as never)
+    vi.mocked(roomsApi.get).mockResolvedValue({ room: { id: 'room-2', project_id: PROJECT, title: 'Design review', is_mainline: false }, other_member_names: ['Alice'], agent_members: [], user_members: [] } as never)
     vi.mocked(roomsApi.conversations).mockImplementation(async (roomId: string) => (roomId === 'room-2'
       ? { items: [
         { id: 'conv-b2', title: 'Latest review', created_at: '2026-01-04T00:00:00Z', audience: { restricted: false, other_member_names: ['Alice'] } },
@@ -384,7 +382,7 @@ describe('Project chat sidecar', () => {
     // was most recently active".
     await waitFor(() => expect(projectsApi.mainlineRoom).toHaveBeenCalledWith(PROJECT, expect.objectContaining({ spaceId: 'space-1' })))
     await waitFor(() => expect(roomsApi.conversations).toHaveBeenCalledWith('room-1', { limit: 50 }, expect.any(Object)))
-    await waitFor(() => expect(roomsApi.messages).toHaveBeenCalledWith('room-1', 'conv-2', { limit: 50, offset: 0 }, expect.any(Object)))
+    await waitFor(() => expect(roomsApi.messages).toHaveBeenCalledWith('room-1', 'conv-2', { limit: 50, offset: 0, knownRevision: '' }, expect.any(Object)))
   })
 
   it('opens the composer on a Project nobody has spoken in, creating nothing', async () => {
@@ -482,7 +480,7 @@ describe('Project chat sidecar', () => {
       clock.mockReturnValue(10_000)
       await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
 
-      await waitFor(() => expect(roomsApi.messages).toHaveBeenCalledWith('room-1', 'conv-1', { limit: 50, offset: 0 }, expect.any(Object)))
+      await waitFor(() => expect(roomsApi.messages).toHaveBeenCalledWith('room-1', 'conv-1', { limit: 50, offset: 0, knownRevision: '' }, expect.any(Object)))
       expect(screen.queryByText('Protected words')).not.toBeInTheDocument()
       await waitFor(() => expect(screen.getByTestId('sidecar-switcher')).toHaveTextContent('Main'))
       // The Room was read again as the viewer now is, and the refused conversation is not remembered.
@@ -1422,7 +1420,32 @@ describe('Project chat sidecar', () => {
     expect(conversationInputApi.imageBlob).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['files', 'sources', 'sources/goals/g-1'])('waits behind its button beside Materials (%s) until someone opens it, and then stays open there', async area => {
+    const page = (path: string) => render(<MemoryRouter initialEntries={[`/spaces/space-1/projects/${PROJECT}/${path}`]}>
+      <Routes><Route path="/spaces/:spaceId/projects/:projectId/*" element={<ProjectChatSidecar />} /></Routes>
+    </MemoryRouter>)
+    const view = page(area)
+    const trigger = await screen.findByRole('button', { name: 'Open Project chat' })
+    expect(screen.queryByTestId('sidecar-switcher')).not.toBeInTheDocument()
+    // The default is not a choice: elsewhere the panel is still there.
+    expect(localStorage.getItem(`project.sidecar.${PROJECT}.open`)).toBeNull()
+    fireEvent.click(trigger)
+    expect(await screen.findByTestId('sidecar-switcher')).toBeInTheDocument()
+    expect(localStorage.getItem(`project.sidecar.${PROJECT}.open`)).toBe('true')
+    view.unmount()
+    page(area)
+    expect(await screen.findByTestId('sidecar-switcher')).toBeInTheDocument()
+  })
+
+  it('is open by default beside the other Areas', async () => {
+    render(<MemoryRouter initialEntries={[`/spaces/space-1/projects/${PROJECT}/board`]}>
+      <Routes><Route path="/spaces/:spaceId/projects/:projectId/*" element={<ProjectChatSidecar />} /></Routes>
+    </MemoryRouter>)
+    expect(await screen.findByTestId('sidecar-switcher')).toBeInTheDocument()
+  })
+
   it('shows the Files current-file bar and includes the acknowledged resource by default', async () => {
+    localStorage.setItem(`project.sidecar.${PROJECT}.open`, 'true')
     vi.mocked(sessionsApi.executionContext).mockResolvedValue({
       summary: {
         session_id: 'conv-2', state: 'initialized',
@@ -1451,6 +1474,7 @@ describe('Project chat sidecar', () => {
   })
 
   it('explains a current file that exceeds the message limit by one byte', async () => {
+    localStorage.setItem(`project.sidecar.${PROJECT}.open`, 'true')
     renderWithCurrentFile(`/spaces/space-1/projects/${PROJECT}/files`, {
       ...currentFileAttachment(), byteSize: 512 * 1024 + 1,
     })
@@ -1460,6 +1484,7 @@ describe('Project chat sidecar', () => {
   })
 
   it('can remove and re-add the current file without changing the editor', async () => {
+    localStorage.setItem(`project.sidecar.${PROJECT}.open`, 'true')
     vi.mocked(sessionsApi.executionContext).mockResolvedValue({
       summary: {
         session_id: 'conv-2', state: 'initialized',
@@ -1515,7 +1540,7 @@ describe('Project chat sidecar', () => {
 
   it('opens the full Room on the conversation being read', async () => {
     renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
-    await waitFor(() => expect(roomsApi.messages).toHaveBeenCalledWith('room-1', 'conv-2', { limit: 50, offset: 0 }, expect.any(Object)))
+    await waitFor(() => expect(roomsApi.messages).toHaveBeenCalledWith('room-1', 'conv-2', { limit: 50, offset: 0, knownRevision: '' }, expect.any(Object)))
     // "Open in Room" opens the conversation being read. Do not land on the Rooms list.
     expect(screen.getByRole('link', { name: /Open in Room/ }))
       .toHaveAttribute('href', `/projects/${PROJECT}/rooms?room=room-1&conversation=conv-2`)
@@ -1767,6 +1792,43 @@ describe('Project chat sidecar', () => {
       expect(panel()).toBeInTheDocument()
       expect(screen.getByRole('textbox', { name: 'Room message' })).toHaveValue('Half a thought')
       expect(localStorage.getItem(open)).toBe('true')
+    })
+
+    describe('what it showed the person', () => {
+      const sent = () => vi.mocked(agentAttentionApi.recordViews).mock.calls.map(([body]) => body.message_ids)
+      const shown = () => screen.findByText('A reply')
+      /** Longer than a report waits for more to be shown. */
+      const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+      beforeEach(() => {
+        vi.mocked(roomsApi.messages).mockResolvedValue({ items: [{ id: 'm1', role: 'assistant', content: 'A reply', created_at: '2026-10-20T12:00:00Z', metadata_json: {} }], task_group_ids: [], limit: 50, offset: 0,
+          conversation: { id: 'conv-2', room_id: 'room-1', title: 'Depth repair' } } as never)
+        render(<MemoryRouter initialEntries={[`/spaces/space-1/projects/${PROJECT}/board`]}><AgentAttentionProvider userId="user-1"><Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/*" element={<ProjectChatSidecar />} />
+        </Routes></AgentAttentionProvider></MemoryRouter>)
+      })
+
+      it('is not what it goes on holding once the width has put it away', async () => {
+        await shown()
+        resizeTo(1100)
+        await settle()
+        expect(sent()).toEqual([])
+        resizeTo(1440)
+        await settle()
+        expect(sent()).toEqual([['m1']])
+      })
+
+      it('is not what the phone’s switcher covers', async () => {
+        resizeTo(390)
+        fireEvent.click(opener()!)
+        await shown()
+        fireEvent.click(screen.getByRole('button', { name: 'Conversations and Room details' }))
+        fireEvent.click(await screen.findByTestId('sidecar-mobile-rooms'))
+        await settle()
+        const before = sent().length
+        fireEvent.click(screen.getByTestId('sidecar-mobile-back-to-conversation'))
+        await settle()
+        expect(sent().length).toBe(before + 1)
+      })
     })
 
     it('is drawn no wider than the page beside it allows, and keeps the width the person set', async () => {

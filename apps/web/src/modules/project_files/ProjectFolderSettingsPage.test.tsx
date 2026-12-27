@@ -13,6 +13,7 @@ vi.mock('sonner', () => ({
 
 vi.mock('../../api/client', () => ({
   projectFoldersApi: {
+    mergeConfig: vi.fn(async()=>null), saveMergeConfig: vi.fn(),
     get: vi.fn(),
     locations: vi.fn(),
     activateLocation: vi.fn(),
@@ -202,4 +203,19 @@ describe('Project Folder settings route', () => {
       await i18n.changeLanguage('en')
     }
   })
+})
+
+it('saves only the conversation policy for the active location, independently of Task commands',async()=>{
+ await i18n.changeLanguage('en')
+ vi.mocked(projectFoldersApi.mergeConfig).mockResolvedValueOnce({conversation_merge_json:null})
+ render(<MemoryRouter initialEntries={['/projects/project-1/folders/folder-1']}><Routes>
+  <Route path="/projects/:projectId/folders/:folderId" element={<ProjectFolderSettingsPage/>}/>
+ </Routes></MemoryRouter>)
+ fireEvent.click(await screen.findByRole('button',{name:'Default checks'}))
+ fireEvent.click(screen.getByRole('option',{name:'Git checks'}))
+ fireEvent.change(screen.getByLabelText('Target branch'),{target:{value:'dev'}})
+ fireEvent.click(screen.getByRole('button',{name:'Save merge settings'}))
+ await waitFor(()=>expect(projectFoldersApi.saveMergeConfig).toHaveBeenCalledWith('project-1','folder-1',{
+  location_id:'location-1',target_branch:'dev',default_mode:'quick',after_merge:false,affected_commands:[],full_commands:[],
+ },true,expect.any(String)))
 })

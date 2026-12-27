@@ -13,7 +13,7 @@ import {requireCurrentWebDist,webRoot} from './support/webDist.js';
 import {tasksModule} from '../src/modules/tasks/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {PgTaskRepository} from '../src/modules/tasks/repository.js';
 import {CliAgentToolTransport} from '../src/modules/runs/cliToolTransport.js';
 import {operationRuntime} from '../src/modules/systemActions/operations/runtime.js';
@@ -303,7 +303,7 @@ it('saves Project contracts and standalone Board changes from the rendered Task 
     if(path==='/me')return route.fulfill({json:{id:owner,display_name:'Contract reviewer',email:'fixture@test.invalid',default_space_id:space}});
     if(path==='/me/spaces')return route.fulfill({json:[{id:space,name:'Test Space',type:'household',role:'owner',status:'active'}]});
     if(path==='/agents')return route.fulfill({json:[]});
-    if(path==='/plugins/effective')return route.fulfill({json:{plugins:{}}});
+    if(path==='/me/plugins/effective')return route.fulfill({json:{ spaces: [] }});
     if(path==='/me/agent-attention/snapshot')return route.fulfill({json:{type:'attention.snapshot',seq:1,version:'fixture',unread_count:0,page:{items:[],total:0,limit:100,offset:0},notices:[]}});
     return route.fulfill({status:404,json:{detail:'Unavailable in contract fixture'}});
    });

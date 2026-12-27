@@ -64,9 +64,7 @@ describe('DailyReportSettingsPage schedule', () => {
     vi.mocked(dailyReportApi.updateSettings)
       .mockRejectedValueOnce(new Error('400 invalid timezone'))
       .mockResolvedValueOnce({ ...setting, timezone: 'Asia/Shanghai' })
-    // Let initial settings and the schedule synchronization effect settle
-    // before editing; otherwise that effect can clear this edit under load.
-    await act(async () => { render(<DailyReportSettingsPage />) })
+    render(<DailyReportSettingsPage />)
 
     fireEvent.change(await screen.findByDisplayValue('UTC'), { target: { value: 'Asia/Shanghaii' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))

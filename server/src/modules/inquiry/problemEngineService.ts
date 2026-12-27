@@ -56,12 +56,14 @@ export class InquiryProblemEngineService {
     const safeContext = contextReadableSql("s.context_refs", "$4", "s.space_id", "s.project_id");
     const steps = await this.db.query<Record<string, unknown>>(`SELECT s.*,left(s.note,4000) AS note,length(s.note)>4000 AS note_truncated FROM inquiry_thread_steps s WHERE s.thread_id=$1 AND s.space_id=$2 AND ($3::bigint IS NULL OR s.fact_order<$3) AND ${safeContext} ORDER BY s.fact_order DESC LIMIT $5`, [threadId, identity.spaceId, options.before_step ?? null, identity.userId, limit + 1]);
     const closeouts = await this.db.query<Record<string, unknown>>(`SELECT c.id,c.thread_id,c.round_number,c.method_version,c.iteration_id,c.created_at,
-      CASE WHEN NOT EXISTS(SELECT 1 FROM jsonb_array_elements(c.input_refs) ref WHERE NOT COALESCE(${referenceReadableSql("ref", "$4", "c.space_id", "c.project_id")},false)) THEN c.next_focus ELSE NULL END AS next_focus,
-      CASE WHEN NOT EXISTS(SELECT 1 FROM jsonb_array_elements(c.input_refs) ref WHERE NOT COALESCE(${referenceReadableSql("ref", "$4", "c.space_id", "c.project_id")},false)) THEN left(c.summary,4000) ELSE NULL END AS summary,
-      CASE WHEN NOT EXISTS(SELECT 1 FROM jsonb_array_elements(c.input_refs) ref WHERE NOT COALESCE(${referenceReadableSql("ref", "$4", "c.space_id", "c.project_id")},false)) THEN c.input_refs ELSE '[]'::jsonb END AS input_refs,
-      EXISTS(SELECT 1 FROM jsonb_array_elements(c.input_refs) ref WHERE NOT COALESCE(${referenceReadableSql("ref", "$4", "c.space_id", "c.project_id")},false)) AS content_withheld,
+      CASE WHEN content.readable THEN c.next_focus ELSE NULL END AS next_focus,
+      CASE WHEN content.readable THEN left(c.summary,4000) ELSE NULL END AS summary,
+      CASE WHEN content.readable THEN c.input_refs ELSE '[]'::jsonb END AS input_refs,
+      NOT content.readable AS content_withheld,
       EXISTS(SELECT 1 FROM project_work_events e WHERE e.space_id=c.space_id AND e.subject_id=c.thread_id AND e.event_kind='thread.round_closeout_reverted' AND e.data_json->>'closeout_id'=c.id) AS compensated
-      FROM inquiry_round_closeouts c WHERE c.thread_id=$1 AND c.space_id=$2 AND ($3::integer IS NULL OR c.round_number<$3) ORDER BY c.round_number DESC LIMIT $5`, [threadId, identity.spaceId, options.before_closeout ?? null, identity.userId, limit + 1]);
+      FROM inquiry_round_closeouts c
+      CROSS JOIN LATERAL (SELECT NOT EXISTS(SELECT 1 FROM jsonb_array_elements(c.input_refs) ref WHERE NOT COALESCE(${referenceReadableSql("ref", "$4", "c.space_id", "c.project_id")},false)) AS readable) content
+      WHERE c.thread_id=$1 AND c.space_id=$2 AND ($3::integer IS NULL OR c.round_number<$3) ORDER BY c.round_number DESC LIMIT $5`, [threadId, identity.spaceId, options.before_closeout ?? null, identity.userId, limit + 1]);
     const facts = await this.db.query<{
       stage: string;
       worked: boolean;

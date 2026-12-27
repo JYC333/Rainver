@@ -1,8 +1,10 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {beforeEach,afterEach,expect} from 'vitest';
+import {beforeEach,afterEach,expect,vi} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
+import {savePdfVersion} from './support/savedPdf.js';
 import {briefingWorld,SPACE,PROJECT,OWNER,MEMBER,NEWCOMER,AGENT,PROFILE,CONNECTION,HOST} from './support/briefingFixture.js';
 import {buildServerDist,startWorkerProcess,isPrompted,isCancelled,isFrame,settledCommands,until,type WorkerProcess} from './support/briefingWorkerHarness.js';
 import {syncBuiltinPrompts} from '../src/modules/prompts/builtins.js';
@@ -10,7 +12,8 @@ import {favoriteMaterial,favoriteList,startDeepReading,readDeepOperations,cancel
 /** Deep-reading starts that queue always name their operation and Run. */
 const deepStart=async(...args:Parameters<typeof startDeepReading>)=>(await startDeepReading(...args)) as Awaited<ReturnType<typeof startDeepReading>>&{processing_id:string;run_id:string};
 import {agentReadingDocument,saveSourceReadingDocument} from '../src/modules/sources/materialProcessing/documents.js';
-import {MaterialItemProcessingService,assertItemProcessingDispatch} from '../src/modules/sources/materialProcessing/items.js';
+import { MaterialItemProcessingService } from "../src/modules/sources/materialProcessing/items.js";
+import { assertItemProcessingDispatch } from "../src/modules/sources/materialProcessing/itemDispatchAuthority.js";
 import {CliAgentToolTransport} from '../src/modules/runs/cliToolTransport.js';
 import {PgRunRepository,type RunRecord} from '../src/modules/runs/repository.js';
 import {PgReaderRepository} from '../src/modules/reader/repository.js';
@@ -19,9 +22,9 @@ import {RuntimeContextPolicyRepository} from '../src/modules/policy/runtimeConte
 import {randomUUID} from 'node:crypto';
 import {seedProjectMainlineRoom} from './support/domainSeeds.js';
 import {assertReadingRunDispatch} from '../src/modules/prompts/reading/dispatch.js';
-import {lockReadingRunAuthority} from '../src/modules/runtimeContext/index.js';
+import {lockReadingRunAuthority} from '../src/composition/readingReadLocks.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 
 import type {TestPartition} from './support/testPartition.js';
@@ -30,7 +33,7 @@ import type {TestPartition} from './support/testPartition.js';
 export function defineProjectDeepReadingDbSuite(filename: string, {it}: TestPartition): void {
 const db=useTestDatabase(filename,{max:6}),w=briefingWorld(db),identity={spaceId:SPACE,userId:OWNER};
 let root='',itemId='',originalId='',worker:WorkerProcess|undefined;
-const config=()=>({...w.config(),rainverHome:root,artifactStorageRoot:join(root,'artifacts'),sandboxRoot:join(root,'sandbox')});
+const config=()=>runtimeConfig({...w.config(),rainverHome:root,artifactStorageRoot:join(root,'artifacts'),sandboxRoot:join(root,'sandbox')});
 const selection={agent_id:AGENT,runtime_profile_id:PROFILE};
 beforeEach(async()=>{if(!db.available)return;root=await mkdtemp(join(tmpdir(),'deep-reading-'));await w.seed();await syncBuiltinPrompts(db.pool,config().catalogRoot,['reading.project_investigation']);await db.pool.query("UPDATE source_connections SET capture_policy='extract_text',policy_json=policy_json||'{\"retention_policy\":\"full_text\"}'::jsonb WHERE id=$1",[CONNECTION]);itemId=await w.material('Evidence material',{uri:'https://news.test/deep'});await db.pool.query('UPDATE source_items SET project_id=$2 WHERE id=$1',[itemId,PROJECT]);originalId=(await original('Author original A with stable mechanisms.')).snapshotId;});
 afterEach(async()=>{if(worker){await worker.kill();worker=undefined;}if(root)await rm(root,{recursive:true,force:true});});
@@ -101,7 +104,7 @@ it.each(['claude_code','codex_cli','opencode'])('private investigation preserves
  const tools=(await new CliAgentToolTransport(config()).list(run)).map(t=>t.name);expect(tools).toEqual(expect.arrayContaining(['source.material.submit','source.material.investigate']));expect(tools).not.toContain('source.item_update');expect(tools).not.toContain('agent.delegate');
 });
 it('API-bound OpenCode keeps its authorized local model destination without fallback to a native external model',async()=>{
- const provider=randomUUID();await db.pool.query("INSERT INTO model_providers(id,space_id,owner_user_id,name,provider_type,base_url,default_model,enabled,capabilities_json,config_json,created_at,updated_at) VALUES($1,$2,$3,'Synthetic local','openai','http://127.0.0.1:11434/v1','llama3',true,'{}','{\"deployment\":\"trusted_local\",\"openai_compatible_base_url\":\"http://127.0.0.1:11434/v1\"}',now(),now())",[provider,SPACE,OWNER]);await db.pool.query('INSERT INTO model_provider_space_grants(id,provider_id,space_id,owner_user_id,granted_by_user_id,enabled,is_default,created_at,updated_at) VALUES($1,$2,$3,$4,$4,true,false,now(),now())',[randomUUID(),provider,SPACE,OWNER]);
+ const provider=randomUUID();await db.pool.query("INSERT INTO model_providers(id,space_id,owner_user_id,name,provider_type,base_url,default_model,enabled,capabilities_json,config_json,created_at,updated_at) VALUES($1,$2,$3,'Synthetic local','ollama','http://127.0.0.1:11434/v1','llama3',true,'{}','{\"deployment\":\"trusted_local\",\"openai_compatible_base_url\":\"http://127.0.0.1:11434/v1\"}',now(),now())",[provider,SPACE,OWNER]);await db.pool.query('INSERT INTO model_provider_space_grants(id,provider_id,space_id,owner_user_id,granted_by_user_id,enabled,is_default,created_at,updated_at) VALUES($1,$2,$3,$4,$4,true,false,now(),now())',[randomUUID(),provider,SPACE,OWNER]);
  await db.pool.query("UPDATE agent_runtime_profiles SET runtime_key='opencode',backend_mode='model_provider',model_provider_id=$2,model_name='llama3' WHERE id=$1",[PROFILE,provider]);await db.pool.query('UPDATE hosts SET capabilities_json=$2 WHERE id=$1',[HOST,{runtimes:['opencode'],versions:{opencode:'fixture'},installations:{opencode:[{id:'own',version:'fixture',logged_in:true,options:{session_available:true,config_options:[]},health_check_protocol:'acp'}]}}]);await db.pool.query(`UPDATE source_connections SET consent_json=consent_json||'{"allow_external_model_egress":false,"allow_local_provider_egress":true}' WHERE id=$1`,[CONNECTION]);const op=await start(),run=await running(op.run_id!);await db.pool.query("UPDATE runs SET model_provider_id=$2 WHERE id=$1",[run.id,provider]);const bound=(await new PgRunRepository(db.pool).getRun(SPACE,run.id))!;await expect(assertItemProcessingDispatch(db.pool,config(),bound)).resolves.toBeTruthy();await db.pool.query('UPDATE model_provider_space_grants SET enabled=false WHERE provider_id=$1',[provider]);await expect(assertItemProcessingDispatch(db.pool,config(),bound)).rejects.toBeTruthy();expect(await w.count('runs')).toBe(1);
 });
 
@@ -150,6 +153,64 @@ it('historical reads use live permissions rather than Source configuration equal
  expect((await readDeepOperations(db.pool,identity,PROJECT,op.processing_id)).items[0]).toMatchObject({withheld:false,report});expect(await new PgRunRepository(db.pool).getVisibleRun(SPACE,OWNER,op.run_id!)).not.toBeNull();await expect(assertItemProcessingDispatch(db.pool,config(),(await new PgRunRepository(db.pool).getRun(SPACE,queued.run_id!))!)).rejects.toMatchObject({statusCode:403});
 });
 
+it('a deep read freezes the saved PDF that is current, takes its text on demand, and never lets an earlier text or report stand for it',async()=>{
+ const pdf=(text:string)=>savePdfVersion(db.pool,config().artifactStorageRoot,itemId,text),app=buildModuleServer(config(),[sourcesModule]);__setAuthIdentityForTests(identity);
+ try{
+  const old=await start();await finish(old.processing_id,old.run_id!,'V1');
+  const {snapshot}=await pdf('Second edition text');
+  // The core command (HTTP and Agent surfaces) prepares it before its transaction.
+  const reply=await app.inject({method:'POST',headers:{'idempotency-key':randomUUID()},url:`/api/v1/spaces/${SPACE}/projects/${PROJECT}/reading/items/${itemId}/deep-reads`,payload:selection});expect(reply.statusCode,reply.body).toBe(200);
+  const op=reply.json().data;expect(op.run_id).not.toBe(old.run_id);
+  const run=await running(op.run_id);expect(run.prompt).toContain('Second edition text');expect(run.prompt).not.toContain('Author original A');expect(run.prompt).toContain('Do not download the PDF');
+  const text=(await db.pool.query("SELECT id FROM source_snapshots WHERE source_item_id=$1 AND metadata_json->>'raw_source_snapshot_id'=$2",[itemId,snapshot])).rows;expect(text).toHaveLength(1);
+  expect((await readDeepOperations(db.pool,identity,PROJECT,op.processing_id)).items[0].original).toMatchObject({snapshot_id:text[0].id});
+  expect(await start()).toMatchObject({processing_id:op.processing_id,run_id:op.run_id});
+  // A version saved while it runs changes neither its frozen original nor what it reads on.
+  await pdf('Third edition text');
+  const own=await new CliAgentToolTransport(config()).call(run,{id:'own',name:'source.material.investigate',arguments:{operation:'read',item_id:itemId,offset:7}});
+  expect(own,JSON.stringify(own)).toMatchObject({ok:true});expect(JSON.stringify(own)).toContain('edition text');expect(JSON.stringify(own)).not.toMatch(/Second|Third/);
+  await finish(op.processing_id,op.run_id,'V2');
+  const next=await start();expect(next.run_id).not.toBe(op.run_id);expect((await running(next.run_id)).prompt).toContain('Third edition text');
+ }finally{__setAuthIdentityForTests(null);await app.close();}
+});
+it('a deep read of a saved PDF without usable text is refused by name; nothing is queued, and the file and history stay',async()=>{
+ const pdfExtract=await import('../src/modules/sources/pdfExtract.js'),parse=vi.spyOn(pdfExtract,'extractPdfReaderContent').mockRejectedValue(new Error('no text layer'));
+ const app=buildModuleServer(config(),[sourcesModule]);__setAuthIdentityForTests(identity);
+ try{
+  const {snapshot}=await savePdfVersion(db.pool,config().artifactStorageRoot,itemId,'A scan');
+  await expect(start()).rejects.toMatchObject({statusCode:422,responseBody:{code:'pdf_text_unavailable',reason:'no text layer'}});
+  const reply=await app.inject({method:'POST',headers:{'idempotency-key':randomUUID()},url:`/api/v1/spaces/${SPACE}/projects/${PROJECT}/reading/items/${itemId}/deep-reads`,payload:selection});
+  expect(reply.statusCode,reply.body).toBe(422);expect(reply.body).toContain('no text layer');
+  expect(await w.count('runs')).toBe(0);
+  expect((await db.pool.query('SELECT id FROM source_snapshots WHERE source_item_id=$1 AND id=ANY($2)',[itemId,[snapshot,originalId]])).rowCount).toBe(2);
+ }finally{parse.mockRestore();__setAuthIdentityForTests(null);await app.close();}
+});
+it('a replayed or refused deep read takes no text of a saved PDF, and an admitted one takes it once under its own key',async()=>{
+ const pdfExtract=await import('../src/modules/sources/pdfExtract.js'),parse=vi.spyOn(pdfExtract,'extractPdfReaderContent');
+ const app=buildModuleServer(config(),[sourcesModule]);__setAuthIdentityForTests(identity);
+ const post=(key:string,payload:Record<string,unknown>)=>app.inject({method:'POST',headers:{'idempotency-key':key},url:`/api/v1/spaces/${SPACE}/projects/${PROJECT}/reading/items/${itemId}/deep-reads`,payload});
+ const untouched=async()=>{expect(parse).not.toHaveBeenCalled();expect((await db.pool.query("SELECT 1 FROM extraction_jobs WHERE source_item_id=$1 AND metadata_json->'stored_original'='true'::jsonb",[itemId])).rowCount).toBe(0);};
+ try{
+  const key=randomUUID(),first=await post(key,selection);expect(first.statusCode,first.body).toBe(200);
+  const {snapshot}=await savePdfVersion(db.pool,config().artifactStorageRoot,itemId,'Second edition text');
+  const replay=await post(key,selection);expect(replay.statusCode,replay.body).toBe(200);expect(replay.json().data).toEqual(first.json().data);await untouched();
+  expect((await post(key,{...selection,rerun_of:first.json().data.processing_id})).body).toContain('idempotency_key_reused');await untouched();
+  expect((await post(randomUUID(),{...selection,following:{goal_id:randomUUID(),version_id:randomUUID(),connection_id:CONNECTION}})).body).toContain('deep_read_purpose_changed');await untouched();
+  const retried=await post(randomUUID(),{...selection,retry_of:randomUUID()});expect(retried.body).toContain('deep_read_inputs_changed');await untouched();
+  await db.pool.query("UPDATE agent_runtime_profiles SET enabled=false,is_default=false WHERE id=$1",[PROFILE]);
+  const disabled=await post(randomUUID(),selection);expect(disabled.statusCode,disabled.body).toBe(404);await untouched();
+  await expect(start()).rejects.toThrow();await untouched();
+  await db.pool.query("UPDATE agent_runtime_profiles SET enabled=true,is_default=true WHERE id=$1",[PROFILE]);
+  __setAuthIdentityForTests({spaceId:SPACE,userId:NEWCOMER});const outsider=await post(randomUUID(),selection);expect(outsider.statusCode,outsider.body).toBe(404);await untouched();__setAuthIdentityForTests(identity);
+
+  const runs=await w.count('runs'),again=randomUUID(),admitted=await post(again,selection);expect(admitted.statusCode,admitted.body).toBe(200);
+  expect(parse).toHaveBeenCalledTimes(1);expect(await w.count('runs')).toBe(runs+1);
+  expect((await running(admitted.json().data.run_id)).prompt).toContain('Second edition text');
+  expect((await db.pool.query("SELECT 1 FROM source_snapshots WHERE source_item_id=$1 AND metadata_json->>'raw_source_snapshot_id'=$2",[itemId,snapshot])).rowCount).toBe(1);
+  await savePdfVersion(db.pool,config().artifactStorageRoot,itemId,'Third edition text');
+  expect((await post(again,selection)).json().data).toEqual(admitted.json().data);expect(parse).toHaveBeenCalledTimes(1);
+ }finally{parse.mockRestore();__setAuthIdentityForTests(null);await app.close();}
+});
 it('missing deterministic original stays unknown and source_text cannot be submitted as an investigation',async()=>{
  itemId=await w.material('No retained author original',{uri:'https://news.test/unretained'});
  await db.pool.query('UPDATE source_items SET project_id=$2 WHERE id=$1',[itemId,PROJECT]);

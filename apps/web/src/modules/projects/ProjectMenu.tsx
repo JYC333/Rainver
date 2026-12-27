@@ -1,20 +1,29 @@
 import { useEffect, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
-import { Archive, Bell, Cpu, MoreHorizontal, Settings, Share2, Users } from 'lucide-react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { Archive, Bell, Clock, Cpu, MoreHorizontal, Puzzle, Settings, Share2, Users, type LucideIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { projectsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
+import { SpaceLink } from '../../core/spaceNav'
 import { useAppTranslation } from '../../i18n'
 import { errMsg } from '../../lib/utils'
 import type { Project } from '../../types/api'
 import { Button } from '../../components/ui/button'
 import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../../components/ui/dropdown-menu'
+import ErrorBoundary from '../../core/ErrorBoundary'
+import { useProjectPluginEntries } from '../plugins/ProjectPluginNavigation'
 import ProjectConversationBackendCard from './ProjectConversationBackendCard'
 import ProjectMembersDialog from './ProjectMembersDialog'
 import { ProjectNotificationsDialog } from './ProjectNotificationsDialog'
 import { ProjectResourcesDialog } from './ProjectResourcesDialog'
 import { ProjectSettingsDialog } from './ProjectSettingsDialog'
+
+function PluginMenuItems({ projectId, exclude }: { projectId: string; exclude?: string }) {
+  return <>{useProjectPluginEntries(projectId, exclude).map(entry => <DropdownMenuItem key={entry.id} asChild>
+    <Link to={entry.to}><Puzzle className="size-4" aria-hidden />{entry.label}</Link>
+  </DropdownMenuItem>)}</>
+}
 
 type Panel = 'members' | 'runtime' | 'notifications' | 'resources' | 'settings' | 'archive'
 
@@ -23,8 +32,14 @@ type Panel = 'members' | 'runtime' | 'notifications' | 'resources' | 'settings' 
  * to a person who may take it, and the server checks again. It also answers
  * the `?settings=runtime|project|resources` links, so those open from any Area.
  */
-export function ProjectMenu({ project, onProjectChange, onAccessChanged }: {
+export function ProjectMenu({ project, onProjectChange, onAccessChanged, areas = [], plugins, automations = false }: {
   project: Project
+  /** Project pages that are not tabs here, listed first. */
+  areas?: readonly { path: string; label: string; icon: LucideIcon }[]
+  /** Offer the enabled packages' Project pages too; `exclude` names one whose own navigation lists them. */
+  plugins?: { exclude?: string }
+  /** Where no tab leads to this Project's automations. */
+  automations?: boolean
   onProjectChange: (project: Project) => void
   onAccessChanged: () => void
 }) {
@@ -72,11 +87,17 @@ export function ProjectMenu({ project, onProjectChange, onAccessChanged }: {
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="min-w-48" onCloseAutoFocus={() => { if (chosen.current) setPanel(chosen.current); chosen.current = null }}>
+        {readable && (areas.length > 0 || plugins) && <>
+          {areas.map(({ path, label, icon: Icon }) => <DropdownMenuItem key={path} asChild><SpaceLink to={`/projects/${project.id}/${path}`}><Icon className="size-4" aria-hidden />{t(label)}</SpaceLink></DropdownMenuItem>)}
+          {plugins && <ErrorBoundary fallback={() => null}><PluginMenuItems projectId={project.id} exclude={plugins.exclude} /></ErrorBoundary>}
+          <DropdownMenuSeparator />
+        </>}
         {canManageMembers && <DropdownMenuItem onSelect={choose('members')}><Users className="size-4" aria-hidden />{t('management_ui.project_members.title')}</DropdownMenuItem>}
         {readable && <>
           <DropdownMenuItem onSelect={choose('runtime')}><Cpu className="size-4" aria-hidden />{t('conversation_ui.preflight.runtime_settings')}</DropdownMenuItem>
           <DropdownMenuItem onSelect={choose('notifications')}><Bell className="size-4" aria-hidden />{t('notifications.projectTitle')}</DropdownMenuItem>
           <DropdownMenuItem onSelect={choose('resources')} data-testid="project-menu-resources"><Share2 className="size-4" aria-hidden />{t('project_resources.menu')}</DropdownMenuItem>
+          {automations && <DropdownMenuItem asChild data-testid="project-menu-automations"><SpaceLink to={`/projects/${project.id}/automations`}><Clock className="size-4" aria-hidden />{t('work_center.project_menu')}</SpaceLink></DropdownMenuItem>}
         </>}
         {canEdit && <DropdownMenuItem onSelect={choose('settings')}><Settings className="size-4" aria-hidden />{t('project_ui.menu.settings')}</DropdownMenuItem>}
         {canEdit && project.status === 'active' && <>

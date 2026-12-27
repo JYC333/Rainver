@@ -1,5 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { seedRun, seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
 import { useTestDatabase } from "./support/testDatabase.js";

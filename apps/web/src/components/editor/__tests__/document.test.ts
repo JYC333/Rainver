@@ -32,7 +32,7 @@ describe('rich text document helpers', () => {
     expect(richTextSnapshotFromDocument(doc)).toEqual({
       content_json: doc,
       content_format: 'prosemirror_json',
-      content_schema_version: 1,
+      content_schema_version: 2,
     })
   })
 })

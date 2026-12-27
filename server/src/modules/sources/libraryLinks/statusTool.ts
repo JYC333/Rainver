@@ -24,7 +24,8 @@ import { LibraryLinkStatusInputSchema, type LibraryLinkStatusOutput, type System
 import type { ServerConfig } from "../../../config.js";
 import { recordAgentDataRead } from "../../contentAccess/agentReads.js";
 import { launchReads } from "../../agents/personalAccountRead.js";
-import { egressSettingsFence, lockPersonalAssistant, personalAssistantLockKey, recordModelContextSources, sourceVerdict } from "../../agents/personalModelSources.js";
+import { lockPersonalAssistant, personalAssistantLockKey, recordModelContextSources } from "../../agents/personalModelSources.js";
+import { egressSettingsFence, sourceVerdict } from "../../agents/sourceSpaceEgress.js";
 import { launchDestinationFor, personalSourceRelease, recordedLaunchRun, type SourceDependencyCollector } from "../../agents/personalSourceRelease.js";
 import { canReadProject } from "../../projects/access.js";
 import { withProviderRouteHold } from "../../providers/routeHold.js";

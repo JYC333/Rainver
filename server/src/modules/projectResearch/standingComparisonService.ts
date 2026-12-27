@@ -1,3 +1,5 @@
+import { collectStandingComparisonItem, enqueueStandingComparisonDispatch, isStandingBatchOverdue, standingBatchItemIds, STANDING_COMPARISON_JOB_TYPE, type StandingBatchRow } from "./standingComparisonQueue.js";
+export { STANDING_COMPARISON_JOB_TYPE } from "./standingComparisonQueue.js";
 import {ResearchWorkspaceMutationError} from './workspaceErrors.js';
 import { RESEARCH_STAGES } from "./researchStages.js";
 import { randomUUID } from "node:crypto";
@@ -20,36 +22,7 @@ import {
 import { comparisonBaselineAdmission, resolveNotebookNote } from "./notebookNotes.js";
 
 export const STANDING_COMPARISON_DAILY_RUN_LIMIT = 20;
-const STANDING_COMPARISON_WINDOW_MINUTES = 15;
-export const STANDING_COMPARISON_JOB_TYPE = "project_research_standing_dispatch";
 export const STANDING_COMPARISON_RECONCILE_JOB_TYPE = "project_research_standing_reconcile";
-
-type StandingBatchRow = {
-  id: string;
-  space_id: string;
-  project_id: string;
-  status: string;
-  source_item_ids_json: unknown;
-  ready_at: unknown;
-  run_id: string | null;
-  missing_baseline_role: string | null;
-  error: string | null;
-  created_at: unknown;
-  updated_at: unknown;
-  completed_at: unknown;
-};
-
-/** Pending past its window: the only dispatch it had is no longer coming. */
-function isOverdue(batch: { ready_at: unknown }, now: Date): boolean {
-  const readyAt = batch.ready_at instanceof Date ? batch.ready_at : new Date(String(batch.ready_at));
-  return !Number.isNaN(readyAt.getTime()) && readyAt.getTime() + STANDING_COMPARISON_WINDOW_MINUTES * 60_000 < now.getTime();
-}
-
-function stringIds(value: unknown): string[] {
-  return Array.isArray(value)
-    ? [...new Set(value.filter((item): item is string => typeof item === "string" && item.length > 0))]
-    : [];
-}
 
 const TERMINAL_RUN_STATUSES = new Set(["succeeded", "degraded", "failed", "cancelled", "orphaned"]);
 
@@ -57,62 +30,8 @@ const TERMINAL_RUN_STATUSES = new Set(["succeeded", "degraded", "failed", "cance
 export class ProjectResearchStandingComparisonService {
   constructor(private readonly db: Queryable, private readonly config?: ServerConfig) {}
 
-  /** Called inside the Project routing transaction after a matching item lands. */
   async collect(input: { spaceId: string; projectId: string; sourceItemId: string }, now = new Date()): Promise<string> {
-    // Routing already owns this lock. Taking it here as well makes direct
-    // callers safe and establishes the one lock order used by collection and
-    // dispatch: Project first, then its pending batch.
-    await lockActiveProjectForMutation(this.db, input.spaceId, input.projectId);
-    const existing = await this.db.query<StandingBatchRow>(
-      `SELECT * FROM project_research_standing_batches
-        WHERE space_id=$1 AND project_id=$2 AND status='pending'
-        FOR UPDATE`,
-      [input.spaceId, input.projectId],
-    );
-    const row = existing.rows[0];
-    if (row) {
-      const ids = stringIds(row.source_item_ids_json);
-      if (!ids.includes(input.sourceItemId)) ids.push(input.sourceItemId);
-      await this.db.query(
-        `UPDATE project_research_standing_batches
-            SET source_item_ids_json=$4::jsonb,updated_at=$5
-          WHERE id=$1 AND space_id=$2 AND project_id=$3`,
-        [row.id, input.spaceId, input.projectId, JSON.stringify(ids), now.toISOString()],
-      );
-      // A batch still pending after its window is one whose dispatch job gave
-      // up. New material re-arms it; dispatch is idempotent under its lock.
-      if (isOverdue(row, now)) await this.enqueueDispatch(input.spaceId, input.projectId, row.id, null, now);
-      return row.id;
-    }
-
-    const batchId = randomUUID();
-    const readyAt = new Date(now.getTime() + STANDING_COMPARISON_WINDOW_MINUTES * 60_000);
-    await this.db.query(
-      `INSERT INTO project_research_standing_batches (
-         id,space_id,project_id,status,source_item_ids_json,window_started_at,ready_at,created_at,updated_at
-       ) VALUES ($1,$2,$3,'pending',$4::jsonb,$5,$6,$5,$5)`,
-      [batchId, input.spaceId, input.projectId, JSON.stringify([input.sourceItemId]), now.toISOString(), readyAt.toISOString()],
-    );
-    await this.enqueueDispatch(input.spaceId, input.projectId, batchId, null, now, readyAt);
-    return batchId;
-  }
-
-  private async enqueueDispatch(
-    spaceId: string,
-    projectId: string,
-    batchId: string,
-    userId: string | null,
-    now: Date,
-    scheduledAt: Date = now,
-    db: Queryable = this.db,
-  ): Promise<void> {
-    await new PgJobQueueRepository(db).enqueue({
-      job_type: STANDING_COMPARISON_JOB_TYPE,
-      space_id: spaceId,
-      user_id: userId,
-      scheduled_at: scheduledAt,
-      payload: { batch_id: batchId, project_id: projectId },
-    }, now);
+    return collectStandingComparisonItem(this.db, input, now);
   }
 
   async dispatchBatch(spaceId: string, batchId: string, now = new Date()): Promise<Record<string, unknown>> {
@@ -147,7 +66,7 @@ export class ProjectResearchStandingComparisonService {
         return { batch_id: row.id, status: "budget_exhausted", daily_used: used, daily_limit: STANDING_COMPARISON_DAILY_RUN_LIMIT };
       }
 
-      const allIds = stringIds(row.source_item_ids_json);
+      const allIds = standingBatchItemIds(row.source_item_ids_json);
       const selectedIds = allIds.slice(0, COMPARISON_BATCH_SIZE);
       if (selectedIds.length === 0) {
         await markBatch(db, row, "completed", now);
@@ -232,7 +151,7 @@ export class ProjectResearchStandingComparisonService {
       await markBatch(db, batch, "failed", now, { error: `Standing comparison baseline ${admission === "not_frozen" ? "was not frozen" : "is no longer admissible"}` });
       return { batch_id: batch.id, status: "failed" };
     }
-    const expected = stringIds(batch.source_item_ids_json);
+    const expected = standingBatchItemIds(batch.source_item_ids_json);
     const comparisons = parseMonitorComparisons(runOutputResult(terminal.output_json), expected);
     await this.persistResults(db, batch, runId, comparisons, now);
     await markBatch(db, batch, "completed", now);
@@ -304,9 +223,9 @@ export class ProjectResearchStandingComparisonService {
       );
       let batch = result.rows[0];
       if (!batch) throw new HttpError(404, "Standing comparison batch not found");
-      if (batch.status === "pending" && isOverdue(batch, now)) {
+      if (batch.status === "pending" && isStandingBatchOverdue(batch, now)) {
         // Its dispatch job ran out of retries; retrying is how it runs again.
-        await this.enqueueDispatch(identity.spaceId, projectId, batchId, identity.userId, now, now, db);
+        await enqueueStandingComparisonDispatch(db, identity.spaceId, projectId, batchId, identity.userId, now);
         return batchOut(batch);
       }
       if (batch.status === "running" && batch.run_id) {
@@ -463,7 +382,7 @@ export class ProjectResearchStandingComparisonService {
        ) VALUES ($1::varchar,$2::varchar,$3::varchar,NULL,NULL,$4::varchar,$5::timestamptz,$6::timestamptz,$6::timestamptz,$7::integer,$7::integer,0,0,$8::integer,$9::integer,$10::integer,$11::jsonb,'[]'::jsonb,$6::timestamptz)
        ON CONFLICT (space_id,project_id,scan_key) WHERE workflow_id IS NULL DO NOTHING`,
       [randomUUID(), batch.space_id, batch.project_id, `standing:${batch.id}`,
-        dateIso(batch.created_at), now.toISOString(), stringIds(batch.source_item_ids_json).length,
+        dateIso(batch.created_at), now.toISOString(), standingBatchItemIds(batch.source_item_ids_json).length,
         counts.supports, counts.contradicts, counts.new_direction, JSON.stringify(comparisons)],
     );
   }
@@ -523,7 +442,7 @@ function batchOut(row: StandingBatchRow): Record<string, unknown> {
   return {
     id: row.id,
     status: row.status,
-    source_item_ids: stringIds(row.source_item_ids_json),
+    source_item_ids: standingBatchItemIds(row.source_item_ids_json),
     ready_at: dateIso(row.ready_at),
     run_id: row.run_id,
     missing_baseline_role: row.missing_baseline_role,

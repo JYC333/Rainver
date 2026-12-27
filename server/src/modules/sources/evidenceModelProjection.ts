@@ -4,6 +4,7 @@ import { evidenceModelInputs } from "../runs/runModelClosure.js";
 import type { RunModelInputs } from "../runs/runModelProjection.js";
 import { namedOnly, optionalPointer, pointerAt, referenceOnly, type DeliveredSourceGate, type ReadPointer } from "../systemActions/personReadEntry.js";
 import { attributedBatchMetadata } from "./postProcessingModelMetadata.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 /**
  * Where the model channel keeps, on a browser evidence row (`evidenceOut`), what its text carries besides the evidence
@@ -61,10 +62,8 @@ function stableValue(field: string, value: unknown): unknown {
   return field === "source_object_type" && resolveContentResourceType(value) ? value : null;
 }
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-
 function modelInputs(row: Record<string, unknown>): RunModelInputs | null {
-  const inputs = record(row[EVIDENCE_MODEL_INPUTS]);
+  const inputs = optionalObject(row[EVIDENCE_MODEL_INPUTS]);
   return inputs && Array.isArray(inputs.pointers) && Array.isArray(inputs.gates) ? inputs as unknown as RunModelInputs : null;
 }
 
@@ -100,10 +99,10 @@ function idPointers(row: Record<string, unknown>): Array<ReadPointer | null> {
  * transaction's connection.
  */
 export async function annotateEvidenceModelInputs(db: Queryable, identity: { spaceId: string; userId: string }, body: unknown): Promise<unknown> {
-  const page = record(body);
+  const page = optionalObject(body);
   const rows = page && Array.isArray(page.items) ? page.items : [body];
   for (const value of rows) {
-    const row = record(value);
+    const row = optionalObject(value);
     if (!row || typeof row.id !== "string") continue;
     row[EVIDENCE_MODEL_INPUTS] = row.effective_access_level === "full" ? await evidenceModelInputs(db, identity, row.id) : null;
   }
@@ -121,24 +120,24 @@ export async function annotateEvidenceModelInputs(db: Queryable, identity: { spa
  * did not annotate (the browser card's) carries the evidence as before.
  */
 export function evidenceModelPointers(row: unknown): Array<ReadPointer | null> {
-  const value = record(row);
+  const value = optionalObject(row);
   const self = pointerAt("extracted_evidence", value);
   if (!value || !self) return [null];
   if (!(EVIDENCE_MODEL_INPUTS in value)) return [self, ...namedPointers(value)];
-  const named = idPointers(record(evidenceModelRow(value))!).map(referenceOnly);
+  const named = idPointers(optionalObject(evidenceModelRow(value))!).map(referenceOnly);
   const inputs = modelInputs(value);
   return inputs ? [{ ...self, ownGate: true }, ...inputs.pointers, ...named] : [{ ...self, contentRead: false }, ...named];
 }
 
 /** How the row delivers the Source items its producing Runs read (each through its own read gate, in full). */
 export function evidenceModelGates(row: unknown): DeliveredSourceGate[] {
-  const value = record(row);
+  const value = optionalObject(row);
   return value ? modelInputs(value)?.gates ?? [] : [];
 }
 
 /** The row when the release refuses what its text carries for this destination: its own record alone. */
 export function evidenceWithoutText(row: unknown): unknown {
-  const value = record(row);
+  const value = optionalObject(row);
   return value ? { ...value, [EVIDENCE_MODEL_INPUTS]: null } : row;
 }
 
@@ -149,7 +148,7 @@ export function evidenceWithoutText(row: unknown): unknown {
  * saying the text stayed on the card.
  */
 export function evidenceModelRow(row: unknown): unknown {
-  const value = record(row);
+  const value = optionalObject(row);
   if (!value) return row;
   const { [EVIDENCE_MODEL_INPUTS]: _inputs, ...rest } = value;
   const inputs = modelInputs(value);
@@ -174,7 +173,7 @@ export function evidenceModelRow(row: unknown): unknown {
  * so the model's copy omits them; the first writer's own fields stay at the top level. The browser card keeps them.
  */
 function withoutObservations(row: Record<string, unknown>): Record<string, unknown> {
-  const metadata = record(row.metadata_json);
+  const metadata = optionalObject(row.metadata_json);
   if (!metadata || !("evidence_observations" in metadata)) return row;
   const { evidence_observations: _observations, ...own } = metadata;
   return { ...row, metadata_json: own };

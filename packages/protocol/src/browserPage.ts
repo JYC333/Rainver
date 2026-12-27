@@ -117,7 +117,25 @@ export const BrowserInteractionResultSchema = z.discriminatedUnion('status', [
   }).strict(),
   z.object({ status: z.literal('interaction_disabled') }).strict(),
 ]);
+/** Which rule held a page back. Content-free, so the owner can be told what to change. */
+export const BrowserPageStopSchema = z.enum([
+  'tab_not_selected',
+  'tab_in_other_use',
+  'other_site',
+  'embedded_page',
+  'background_worker',
+  'not_a_web_page',
+  'load_failed',
+  'popup',
+  'download',
+  'person_used_tab',
+  'paused',
+]);
+const PageChanged = z
+  .object({ status: z.literal('page_changed'), reason: BrowserPageStopSchema.optional() })
+  .strict();
 export const BrowserInteractionOutputSchema = z.union([
+  PageChanged,
   BrowserInteractionResultSchema,
   z
     .object({
@@ -126,7 +144,6 @@ export const BrowserInteractionOutputSchema = z.union([
         'busy',
         'timed_out',
         'disconnected',
-        'page_changed',
         'unavailable',
       ]),
     })
@@ -165,7 +182,7 @@ const Page = z
 export const BrowserPageResultSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('page'), page: Page }).strict(),
   z.object({ status: z.literal('navigated') }).strict(),
-  z.object({ status: z.literal('page_changed') }).strict(),
+  PageChanged,
   z.object({ status: z.literal('unavailable') }).strict(),
   z
     .object({
@@ -239,6 +256,8 @@ export const BrowserSettingsSchema = z
     automation_id: target.optional(),
     catch_up_minutes: z.number().int().min(1).max(1440).optional(),
     task_scope: z.boolean().optional(),
+    /** Set by the server on a Project grant; never sent to a Host. */
+    project_scope: z.boolean().optional(),
     edit: z.boolean(),
     capture: z.boolean(),
     navigate: z.boolean(),
@@ -262,6 +281,8 @@ export const BrowserManagementSchema = z.discriminatedUnion('action', [
       agent_id: target,
       run_id: target.nullable(),
       task_id: target.optional(),
+      /** The owner's own conversations in this Project receive the page itself. */
+      project_id: target.optional(),
       settings: BrowserSettingsSchema,
     })
     .strict(),
@@ -320,7 +341,8 @@ export const BrowserReplySchema = z.union([
 export type BrowserReply = z.infer<typeof BrowserReplySchema>;
 export interface BrowserConnectorState {
   hosts: { id: string; name: string; online: boolean }[];
-  agents: { id: string; name: string }[];
+  agents: { id: string; name: string; space_id?: string }[];
+  projects?: { id: string; name: string; space_id: string }[];
   automations?: { id: string; name: string; agent_id: string }[];
   tasks?: { id: string; title: string; private_tab?: boolean }[];
   runs: { id: string; agent_id: string; created_at: string; private_tab?: boolean }[];

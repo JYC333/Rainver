@@ -15,7 +15,9 @@ import { StatusBadge } from '../../components/ui/badge'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
 import { FocusAreaField } from '../focusAreas/FocusAreaField'
-import { PluginSlot, ProjectPluginSlots } from '../plugins/PluginSlot'
+import { LazyPart } from '../../core/SuspensePage'
+import { lazyPart } from '../../core/lazyPart'
+import { preloadNow } from '../../core/preload'
 import EditProjectBriefGoalDialog from './EditProjectBriefGoalDialog'
 import EditProjectInstructionDialog from './EditProjectInstructionDialog'
 import type { ProjectAreaOutletContext } from './ProjectAreaLayout'
@@ -23,13 +25,29 @@ import { ProjectGoalSummary } from './overview/ProjectGoalSummary'
 import { WorkDisclosure } from './overview/WorkList'
 import { ProjectHistoryImport } from './ProjectHistoryImport'
 import { ProjectMenu } from './ProjectMenu'
+import { secondaryAreas } from './projectNavigationItems'
 import { ProjectPageHeading } from './ProjectPageHeading'
 import ProjectPublicSummaryCard from './ProjectPublicSummaryCard'
 import ProjectPulse from './ProjectPulse'
 import { ProjectSettingsDialog } from './ProjectSettingsDialog'
 
+// The Project layout loads this page with every Area; package slots belong to
+// the Overview alone and bring their forms and Gmail views with them.
+const PluginSlot = lazyPart(() => import('../plugins/PluginSlot').then(module => module.PluginSlot))
+const ProjectPluginSlots = lazyPart(() => import('../plugins/PluginSlot').then(module => module.ProjectPluginSlots))
+
 function isProjectAccessError(error: unknown) {
   return error instanceof Error && 'status' in error && [401, 403, 404].includes(Number(error.status))
+}
+
+/** Records and history that have no tab of their own. */
+function ProjectMoreAreas({ projectId }: { projectId: string }) {
+  const { t } = useAppTranslation()
+  return <nav aria-label={t('project_ui.more_areas')} className="flex flex-wrap items-center gap-x-1 border-t border-border pt-3">
+    {secondaryAreas.map(({ path, label, icon: Icon }) => <Button key={path} asChild size="sm" variant="ghost" className="text-muted-foreground max-md:min-h-[44px]">
+      <Link to={`/projects/${projectId}/${path}`}><Icon className="size-4" aria-hidden />{t(label)}</Link>
+    </Button>)}
+  </nav>
 }
 
 /* ── Main page ─────────────────────────────────────────────────────────────── */
@@ -40,8 +58,9 @@ function isProjectAccessError(error: unknown) {
  * The heading and the goal are this page's own. The situation — what needs
  * attention, what is moving, what is coming up — is `ProjectPulse`, or the
  * overview of the package the Project's type selects. Occasional actions are
- * in `ProjectMenu`. Do not add Area links, a raw-material queue, an Area list
- * with counts, or a mode selector here: each of those is already on this screen.
+ * in `ProjectMenu`. The pages that are not tabs are linked once, at the end; do
+ * not add links to the tabs, a raw-material queue, counts per page, or a mode
+ * selector here: each of those is already on this screen.
  */
 export default function ProjectDetailPage({ onAccessChanged, snapshot }: { onAccessChanged?: () => void; snapshot?: ProjectAreaOutletContext['snapshot'] } = {}) {
   const layout = useOutletContext<Partial<ProjectAreaOutletContext> | null>()
@@ -59,12 +78,16 @@ export default function ProjectDetailPage({ onAccessChanged, snapshot }: { onAcc
   const shared = snapshot ?? layout?.snapshot
   const project = shared ? shared.project : ownProject
   const kernelOverview = shared ? shared.overview : ownOverview
-  const setProject = shared?.setProject ?? setOwnProject
-  const setKernelOverview = shared?.setOverview ?? setOwnOverview
+  // A save that ends after another Project was opened belongs to the one it was started in.
+  const setProject = shared?.setProject ?? (next => { if (currentScope.current === scope) setOwnProject(next) })
+  const setKernelOverview = shared?.setOverview ?? (next => { if (currentScope.current === scope) setOwnOverview(next) })
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
   const [ownAccessLimited, setAccessLimited] = useState(false)
   const accessLimited = shared ? shared.project?.current_user_can_read === false : ownAccessLimited
+  // Beside the Project's own read. Both cards are of one module.
+  const unavailable = accessLimited || shared?.failed || shared?.project === null
+  useEffect(() => { if (!unavailable) preloadNow(() => Promise.all([PluginSlot.preload(), ProjectPluginSlots.preload()])) }, [unavailable])
   const [editOpen, setEditOpen] = useState(false)
   const [briefGoalOpen, setBriefGoalOpen] = useState(false)
   const [instructionOpen, setInstructionOpen] = useState(false)
@@ -204,10 +227,10 @@ export default function ProjectDetailPage({ onAccessChanged, snapshot }: { onAcc
   return (
     // The page colour runs on under the launcher clearance its Area keeps on a phone.
     <div className="min-h-full space-y-6 bg-canvas/60 p-4 max-md:mb-[calc(-1*var(--launcher-clearance,0px))] max-md:pb-[max(1rem,var(--launcher-clearance,0px))] md:p-6 md:pb-24">
-      {/* Inside the Project layout the sidebar already names the Project and holds its
+      {/* Inside the Project layout the header already names the Project and holds its
           menu. Without that layout (no access to the content) this page does both. */}
       {layout?.snapshot
-        ? <ProjectPageHeading title={t(layout.pluginLayout ? layout.pluginLayout.overviewLabel : 'project_ui.nav.overview')} archived={project.status !== 'active'} />
+        ? <ProjectPageHeading title={t(layout.pluginLayout ? layout.pluginLayout.overviewLabel : 'project_ui.nav.overview')} archived={project.status !== 'active'} projectId={project.id} canWrite={canEdit && project.status === 'active'} />
         : <header className="space-y-2 border-b border-border pb-4">
           <Link to="/projects" className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
             <ChevronLeft className="size-3.5" aria-hidden />{t('project_ui.nav.projects')}
@@ -216,7 +239,7 @@ export default function ProjectDetailPage({ onAccessChanged, snapshot }: { onAcc
             <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent text-accent-foreground"><FolderKanban className="size-5" aria-hidden /></span>
             <h1 className="min-w-0 break-words text-xl font-semibold">{project.name}</h1>
             {project.status !== 'active' && <StatusBadge status={project.status} label={t('project_ui.overview.archived')} />}
-            <ProjectMenu project={project} onProjectChange={setProject} onAccessChanged={refreshAccess} />
+            <ProjectMenu project={project} onProjectChange={setProject} onAccessChanged={refreshAccess} automations />
           </div>
           {project.description && <p className="max-w-2xl text-sm text-muted-foreground">{project.description}</p>}
         </header>}
@@ -230,17 +253,20 @@ export default function ProjectDetailPage({ onAccessChanged, snapshot }: { onAcc
       {/* A package's overview leads with its own work; the Project's goal follows it. */}
       {layout?.pluginLayout
         ? <>
-          <PluginSlot
+          <LazyPart fallback={<Skeleton className="h-32 w-full" />}><PluginSlot
             pluginId={layout.pluginLayout.pluginId}
             entryId={layout.pluginLayout.overview}
             placement="project.overview.card"
             fallback={pulse}
-          />
+          /></LazyPart>
           {goal}
         </>
-        : <>{goal}{pulse}</>}
+        // What needs the person comes first; the goal leads only while there is none to work towards.
+        : needsGoal ? <>{goal}{pulse}</> : <>{pulse}{goal}</>}
 
-      <ProjectPluginSlots placement="project.overview.card" />
+      <LazyPart><ProjectPluginSlots placement="project.overview.card" /></LazyPart>
+
+      {layout?.snapshot && !layout.pluginLayout && <ProjectMoreAreas projectId={project.id} />}
 
       {/* Owner-only pending history and manual entry; opening settings is not completion. */}
       {projectId && <ProjectHistoryImport projectId={projectId} />}

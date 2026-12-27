@@ -5,6 +5,7 @@ import { agentsApi } from '../../api/client'
 import { Button } from '../../components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { readRange, type MyAgentsRange } from '../agents/myAgentsPaging'
 
 export function DirectChatPicker() {
@@ -23,6 +24,7 @@ export function DirectChatPicker() {
 
 function DirectTargets() {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const [page, setPage] = useState<MyAgentsRange>()
   const [limit, setLimit] = useState(50)
   const [retry, setRetry] = useState(0)
@@ -49,7 +51,7 @@ function DirectTargets() {
         {targets?.map(agent => <Button asChild key={agent.agent_id} variant="ghost" className="w-full justify-start">
           <Link to={`/spaces/${encodeURIComponent(agent.space_id)}/agents/${encodeURIComponent(agent.agent_id)}/chat`}>
             <span className="truncate">{agent.name}</span>
-            <span className="truncate text-xs text-muted-foreground">{agent.space_name}</span>
+            <span className="truncate text-xs text-muted-foreground">{spaceLabel(agent.space_id) ?? agent.space_name}</span>
           </Link>
         </Button>)}
         {!targets?.length && <p className="p-2 text-sm text-muted-foreground">{t('my_agents_ui.empty_filtered')}</p>}

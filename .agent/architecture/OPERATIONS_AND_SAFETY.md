@@ -21,7 +21,7 @@ RAINVER_HOME/
   secrets/     Provider-key master key (`provider_keys.key`); no CLI credentials
   config/      Runtime configuration
   workspaces/  Project Folder files
-  backups/     Backup archives (auto-pruned to BACKUP_RETENTION_COUNT)
+  backups/     Backup archives (auto-pruned to BACKUP_RETENTION_COUNT); objects/ holds the bytes incremental archives share
   credential-backups/ Sensitive recovery archives (operator-managed; never in normal backups)
   logs/        Application logs (optional; excluded from backup by default)
   sandboxes/   Ephemeral sandbox state and stable CLI conversation cwd state (never backed up)
@@ -83,13 +83,24 @@ local subprocess fallback, and has no vendor CLI of its own to fall
 back to. Namespace failure is terminal. Runtime Context Delivery is sent directly to the adapter and no
 read-only-context staging directory or generated vendor context file exists.
 
+**Formats** ([ADR 0042](../decisions/0042-incremental-file-backup.md)). Automatic and manual archives are
+incremental (`rainver-backup.v2`): they name the files under `storage/` in `storage.manifest.jsonl`, and the
+bytes are kept once in `backups/objects/<first two>/<sha256>`. An incremental archive must be copied together
+with `backups/objects/`. A self-contained archive (`rainver-backup.v1`) holds everything and is what leaves the
+machine: `backup.sh --self-contained` or `--output DIR`. Restore accepts both.
+
+**Stored files:** the dump and the list of stored files come from one exported snapshot, and the lock below
+keeps every object in place. A stored file that is missing or damaged fails the backup, no archive is
+published, the instance admin gets an alert, and the next integrity check looks at that file first. A missing
+cover and files outside the backed-up directories (`ARTIFACT_STORAGE_ROOT`) are warnings in the manifest.
+
 **PostgreSQL backup:** `BackupService` uses `pg_dump -Fc --no-owner --no-acl` (custom format) for a consistent snapshot. It fails closed if `BACKUP_DATABASE_URL` is unset or `pg_dump` fails — no partial archive is produced. `db_snapshot_method` in the manifest is `"pg_dump_custom"`. `BACKUP_DATABASE_URL` reaches `pg_dump` only as libpq connection environment variables (host, port, user, password, database and every URI query parameter such as `sslmode`/`sslrootcert`); the command line carries no URL or password, the child receives only `PATH`/`HOME`/locale/`TMPDIR` and libpq `PG*` variables (no provider keys or other server secrets), and a URI parameter libpq does not define (for example node-postgres `ssl=true`) fails the backup instead of being dropped. The dump is restored with `pg_restore`. The live `db/postgres` data directory is **never** copied into an archive — the database is only captured logically.
 
 For file-bearing restores, directory exchange support is probed beside each
 existing target before the database is replaced. The probe leaves live targets
 untouched.
 
-**Manifest version metadata:** every manifest records `backup_format`, `app_version`, `git_commit`, `schema_migration_version`, `schema_migration_checksum`, `postgres_server_version`, and `pg_dump_version` (best-effort, `null` when undeterminable). `ops/scripts/system/restore.sh` reads these during preflight and **fails** on an incompatible `backup_format`, a PostgreSQL major-version mismatch, a `schema_migration_version` this build's `server/migrations/` chain does not contain (the archive came from a newer build), or a `schema_migration_checksum` that differs from this build's copy of that file, unless `--force-incompatible-backup` is supplied — the metadata is never silently ignored. A mismatch can also mean the archive belongs to the prior schema epoch: restoring it would produce a database the migration runner refuses to start against. An archive from an older build within this same epoch is compatible: append-only migrations (`server/migrations/README.md`) let the normal migrate step at the next `start.sh` bring it forward. A prior-epoch archive has no upgrade path; do not bypass preflight with `--force-incompatible-backup` to cross the epoch. Recreate the instance from the new baseline instead.
+**Manifest version metadata:** every manifest records `backup_format`, `app_version`, `git_commit`, `schema_migration_version`, `schema_migration_checksum`, `postgres_server_version`, and `pg_dump_version` (best-effort, `null` when undeterminable). `ops/scripts/system/restore.sh` reads these during preflight and **fails** on an unknown `backup_format`, a PostgreSQL major-version mismatch, a `schema_migration_version` this build's `server/migrations/` chain does not contain (the archive came from a newer build), or a `schema_migration_checksum` that differs from this build's copy of that file, unless `--force-incompatible-backup` is supplied — the metadata is never silently ignored. A mismatch can also mean the archive belongs to the prior schema epoch: restoring it would produce a database the migration runner refuses to start against. An archive from an older build within this same epoch is compatible: append-only migrations (`server/migrations/README.md`) let the normal migrate step at the next `start.sh` bring it forward. A prior-epoch archive has no upgrade path; do not bypass preflight with `--force-incompatible-backup` to cross the epoch. Recreate the instance from the new baseline instead.
 
 **Pre-migration backup:** `ops/scripts/db/migrate.sh --mode prod` takes a `pg_dump` custom-format dump to `$RAINVER_ROOT/<mode>/db/dumps/pre-migrate-<ts>-from-<applied version>.dump` before server migrations run whenever the runner's `pending` check reports a pending migration (an unanswered check still dumps, without the version suffix), and aborts if it fails; non-prod opts in via `PRE_MIGRATION_BACKUP=1` / `--pre-migration-backup`.
 
@@ -98,10 +109,21 @@ untouched.
 - Manual (API): `$RAINVER_ROOT/<mode>/backups/manual-YYYYMMDD-HHMMSS.tar.gz`
 - Offline CLI: `$RAINVER_ROOT/<mode>/backups/system-YYYYMMDD-HHMMSS.tar.gz`
 
-**Local overlap protection:** `backups/.backup.lock` (local lock file with stale-lock recovery). Fails closed if `pg_dump` fails.
+**Overlap protection:** `backups/.backup.lock` (`backups/lock.ts`) is shared by backups and the
+[removal of stored files](../modules/files.md#lifecycle). It is a kernel lock (`flock`) that the holder
+keeps on the open file, so it holds between containers of one machine and is free as soon as its
+holder is gone, however that ended. There is no stale lock and nothing to clean up: the file stays, and
+its text only tells people who held it last. Do not remove or replace it while the server or `backup.sh` runs.
+That lets a second holder in; the first notices before it publishes an archive or deletes anything, and stops.
+A backup waits up to 60 seconds for the holder. A removal holds it for 30 at most and skips its
+turn while a backup runs. The directory must be on a local file system of one machine where `flock`
+holds ([ADR 0042](../decisions/0042-incremental-file-backup.md)). A build from before this lock judges the file by age and text instead and may
+remove it, so an older build and this one must not run against one backup directory at the same time. Fails closed if `pg_dump` fails, or if `flock` (util-linux) is missing.
 
 **Retention:** The configured number of latest auto archives are kept; older
-ones are pruned. Manual archives are never pruned automatically.
+ones are pruned. Manual and offline archives are never pruned automatically. Afterwards the objects
+that no `*.tar.gz` in `backups/` names are deleted. If one archive cannot be read or does not say completely
+what it needs, no object is deleted and an alert names it.
 
 The hourly `migration_artifact_retention` task also applies the same retained
 count to generated `db/dumps/pre-migrate-*.dump` and `pre-squash-*.dump` files,
@@ -147,7 +169,7 @@ curl http://localhost:3000/api/v1/system/commands/<command-id> --cookie 'better-
 
 ## Backup — Offline: ops/scripts/system/backup.sh
 
-Use `ops/scripts/system/backup.sh` when app services are stopped. It produces the same archive format as `BackupService` (PostgreSQL snapshot + file data + `backup_manifest.json`) and starts PostgreSQL if needed. Offline operations check for running, restarting, and paused app containers and hold the instance lock shared by the bundled lifecycle commands.
+Use `ops/scripts/system/backup.sh` when app services are stopped. It runs the server image's backup command (`dist/modules/backups/cli.js`) with the server's mounts, so there is one implementation, then checks the archive with the helper `restore.sh` uses (`backup_archive.py`). It starts PostgreSQL if needed. Offline operations check for running, restarting, and paused app containers and hold the instance lock shared by the bundled lifecycle commands.
 
 Sensitive recovery state is separate: `ops/scripts/system/backup-credentials.sh` writes an
 archive containing `secrets/` plus the mode `.env` as `instance.env`, and
@@ -160,6 +182,7 @@ passphrase stored separately, before claiming host-loss protection.
 ```bash
 ops/scripts/system/backup.sh --mode dev
 ops/scripts/system/backup.sh --mode prod --include-logs
+ops/scripts/system/backup.sh --mode prod --output DIR   # self-contained, for another machine
 ```
 
 DB-only expert tools live under `ops/scripts/db/` (`dump.sh`, `restore.sh`).
@@ -182,9 +205,12 @@ previous generation remains available under the reported protection name
 with connections disabled. Full-system restore replaces each prepared file
 directory after the database switch. It prints the protection name and the
 replaced directories if a later file step fails. `--force` overwrites existing
-file data. The PostgreSQL storage directory stays in place.
+file data. The PostgreSQL storage directory stays in place. For an incremental archive the preflight
+reads every object the archive names, from `objects/` beside it or `--objects DIR`, and stops before any
+change when one is missing or damaged, a path is unsafe, or there is no room.
 
-**After restore, verify before resuming writes:**
+**After restore, verify before resuming writes:** `verify-restore.sh --bundled-postgres --content` compares every
+stored file with its recorded size and hash. Then:
 1. `curl -s http://localhost:3000/api/v1/server/health` — expected: `{"status":"ok","service":"server","checks":{"database":"ok"}}`
 1b. `GET /api/v1/status` as a space owner/admin — expected `overall: "ok"`, a
    running `jobs_worker`, and no `stalled` entry in `scheduler_tasks`. A
@@ -212,7 +238,32 @@ file data. The PostgreSQL storage directory stays in place.
 
 - **Archive** — marks object `archived`. Reversible. Full provenance preserved. Not shown in default reads.
 - **Soft delete** — marks status `deleted`. Row retained for audit. Content may be redacted.
+- **Purge** — destroys the content of something in a recycle bin, at the word of the person who
+  manages it or 30 days after it went there. The row stays as a tombstone without content. It
+  exists for files ([`file.purge`](../modules/files.md#lifecycle)) and for Room conversations
+  (`rooms/conversationTrash.ts`). It never happens without the recycle bin first, and no Agent
+  can ask for it.
 - **Hard delete** — permanently removes row and linked files. **Not exposed through any public API.** Reserved for legal compliance only, requiring `pending_delete` → review → execute sequence.
+
+### Stored files
+
+Four scheduled tasks end unfinished uploads, purge files, remove objects and check integrity
+([Lifecycle](../modules/files.md#lifecycle)). They stop by themselves and alert the instance
+admin when
+
+- the storage is not mounted (its marker is absent): no row changes and nothing is removed.
+  Mount it again; never create the marker by hand in an empty directory;
+- more than 100 objects, or more than a tenth of them, belong to no file: none is removed. The
+  usual cause is a database restored without its files. Restore the matching pair before
+  deleting anything;
+- one integrity run finds more than 10 lost or damaged objects: none of these losses is recorded,
+  and damaged copies and covers stay as they are. Copies it found good before it stopped are
+  noted as checked, and those that had been lost are available again. Check the disk or restore
+  the files.
+
+Each of these alerts comes once while its state goes on, however many runs meet it, and again when
+the state returns after it was over. Mark the notice as reviewed to keep it quiet meanwhile; one
+archived by hand comes back with the next run.
 
 ## Project Folder Lifecycle
 

@@ -1,8 +1,10 @@
 import { pathBoundMounts, type PathBoundLogin } from "./pathBoundLogin.js";
+import type { ChildProcess } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { HostLaunchIsolation } from "@rainver/protocol";
 import { MODEL_CHANNEL_FORWARDER_SOURCE } from "./modelChannel.js";
+import { followPath, namespaceKeeps, type NeededPackage } from "./namespacePaths.js";
 
 /**
  * The strict-mode namespace: one rootless bubblewrap mount/PID namespace per
@@ -20,6 +22,12 @@ import { MODEL_CHANNEL_FORWARDER_SOURCE } from "./modelChannel.js";
  */
 export interface StrictBind {
   path: string;
+  /**
+   * The file or directory `path` was already found to lead to, when the caller
+   * resolved it. It is mounted at `path` and no link of `path` is followed
+   * again, so one led elsewhere since cannot change what is mounted.
+   */
+  source?: string;
   access: "read_only" | "read_write";
 }
 
@@ -33,6 +41,17 @@ export interface StrictNamespaceRequest {
   home: string;
   /** Everything else this Run must see: its run directory, a managed copy's tree, the daemon's own package. */
   binds: StrictBind[];
+  /**
+   * Links of the Host to have in the namespace with their own text, and
+   * directories to have there with nothing in them, for a path to lead where it
+   * does on the Host. None is itself reached through a link, and nothing is
+   * visible for them being there. A bind whose path leads through such a link is
+   * mounted where that leads.
+   */
+  links?: ReadonlyArray<{ path: string; target: string }>;
+  directories?: readonly string[];
+  /** Scripts and packages for which Node must not get another file, or run it as another kind of script: else there is no namespace. Nothing is mounted for them. */
+  needed?: readonly NeededPackage[];
   isolation: HostLaunchIsolation;
   env: Record<string, string>;
   /**
@@ -123,18 +142,19 @@ function assertAbsolute(label: string, path: string): string {
  * bound read-only would look correct and be read-only. Resolving it here keeps
  * the argv a statement of intent.
  */
-function mergeBinds(binds: StrictBind[]): StrictBind[] {
-  const byPath = new Map<string, StrictBind["access"]>();
+function mergeBinds(binds: StrictBind[], placed: (path: string) => string): StrictBind[] {
+  const byPath = new Map<string, StrictBind>();
   for (const bind of binds) {
-    const path = assertAbsolute("bind", bind.path);
+    const path = placed(assertAbsolute("bind", bind.path));
     const existing = byPath.get(path);
-    byPath.set(path, existing === "read_write" || bind.access === "read_write" ? "read_write" : "read_only");
+    const source = existing?.source ?? (bind.source === undefined ? undefined : assertAbsolute("bind source", bind.source));
+    byPath.set(path, { path, ...(source === undefined ? {} : { source }),
+      access: existing?.access === "read_write" || bind.access === "read_write" ? "read_write" : "read_only" });
   }
   // Parents before children: a child bound inside a parent must be applied
   // after it, or the parent's bind replaces the child's mountpoint.
-  return [...byPath.entries()]
-    .sort(([a], [b]) => (a.length === b.length ? a.localeCompare(b) : a.length - b.length))
-    .map(([path, access]) => ({ path, access }));
+  return [...byPath.values()]
+    .sort(({ path: a }, { path: b }) => (a.length === b.length ? a.localeCompare(b) : a.length - b.length));
 }
 
 /** Whether `path` is one of `roots` or inside one, other than itself. */
@@ -152,11 +172,13 @@ function coveredBy(path: string, roots: readonly string[]): boolean {
  * `codex-code-mode-host` beside `~/.local/bin/codex`'s real target — looks in
  * the link's directory and finds nothing. Such an alias becomes a link to the
  * real path instead. One whose target is not otherwise visible stays a bind.
+ * The real path is the caller's (`source`), who knows what follows the link, or
+ * else the one the system has.
  */
-function visibleAliasTarget(path: string, visible: readonly string[]): string | null {
+function visibleAliasTarget({ path, source }: StrictBind, visible: readonly string[]): string | null {
   try {
     if (!lstatSync(path).isSymbolicLink()) return null;
-    const target = realpathSync(path);
+    const target = source ?? realpathSync.native(path);
     return target !== path && visible.some((root) => target === root || target.startsWith(`${root}/`) || root === "/")
       ? target
       : null;
@@ -165,13 +187,43 @@ function visibleAliasTarget(path: string, visible: readonly string[]): string | 
   }
 }
 
+/** What a namespace says on fd 3 once it is built, right before its command is executed. */
+const NAMESPACE_READY = "ready\n";
+
+/**
+ * Tells once whether what a namespace said on fd 3 is that it is built, as soon
+ * as that is clear. If it ends without having said either, this tells nothing.
+ * The child's `close` comes after all that was said, so who has been told
+ * nothing by then knows that the command was never executed. It does not know
+ * that it was, if told it is built: `exec` comes after that and can fail.
+ *
+ * The command has fd 3 too. What it writes there is read and dropped, so that
+ * it neither gets anywhere nor blocks the command.
+ */
+export function onNamespaceReport(child: ChildProcess, report: (built: boolean) => void): void {
+  // None if the process could not even be made. Its `error` event says so.
+  const stream = child.stdio?.[3];
+  let said = "";
+  let reported = false;
+  stream?.on("data", (chunk: Buffer) => {
+    if (reported) return;
+    said = (said + chunk.toString("latin1")).slice(0, NAMESPACE_READY.length);
+    if (said !== NAMESPACE_READY && NAMESPACE_READY.startsWith(said)) return;
+    reported = true;
+    report(said === NAMESPACE_READY);
+  });
+  // What cannot be read was not said. Unheard, the error would end the daemon.
+  stream?.on("error", () => {});
+}
+
 /**
  * Builds the full `bwrap` argv for one Run.
  *
  * The child is started through `sh -c` so the namespace can report readiness
  * on fd 3 before `exec`ing the runtime. That is how "the namespace could not
  * be built" stays distinct from "the runtime exited immediately", which are
- * the same exit code otherwise. Do not drop the readiness report.
+ * the same exit code otherwise. Do not drop the readiness report
+ * (`onNamespaceReport`).
  */
 export function buildStrictNamespaceCommand(request: StrictNamespaceRequest): { command: string; args: string[]; env:Record<string,string> } {
   const cwd = assertAbsolute("cwd", request.cwd);
@@ -189,7 +241,12 @@ export function buildStrictNamespaceCommand(request: StrictNamespaceRequest): { 
     "--tmpfs",
     "/tmp",
   ];
-  for (const root of SYSTEM_ROOTS) if (exists(root)) args.push("--ro-bind", root, root);
+  const links = new Map((request.links ?? []).map(({ path, target }) => [assertAbsolute("link", path), target]));
+  const placed = (path: string) => followPath(path, (at) => links.get(at) ?? null);
+  // `/bin` as the link it is on the Host, if what that leads to is mounted anyway.
+  for (const root of SYSTEM_ROOTS) if (links.has(root) && !coveredBy(placed(root), SYSTEM_ROOTS)) links.delete(root);
+  const systemRoots = SYSTEM_ROOTS.filter((root) => exists(root) && !links.has(root));
+  for (const root of systemRoots) args.push("--ro-bind", root, root);
   for (const path of ETC) if (exists(path)) args.push("--ro-bind", path, path);
   for (const path of CPU_TOPOLOGY_FILES) if (exists(path)) args.push("--ro-bind", path, path);
   // `none` receives a network namespace of its own, and is the only profile
@@ -202,11 +259,11 @@ export function buildStrictNamespaceCommand(request: StrictNamespaceRequest): { 
   const channel = request.modelChannel;
   if (channel && request.isolation.egress_profile !== "none") throw new Error("A model channel is only valid in a namespace with egress none");
   const channelBinds: StrictBind[] = channel
-    ? [{ path: assertAbsolute("model channel", channel.directory), access: "read_only" }, { path: assertAbsolute("node", channel.node), access: "read_only" }]
+    ? [{ path: placed(assertAbsolute("model channel", channel.directory)), access: "read_only" }, { path: placed(assertAbsolute("node", channel.node)), access: "read_only" }]
     : [];
 
   const workspaceAccess = request.isolation.sandbox_mode === "read_only" ? "read_only" : "read_write";
-  const merged = mergeBinds([{ path: cwd, access: workspaceAccess }, { path: home, access: "read_write" }, ...request.binds]);
+  const merged = mergeBinds([{ path: cwd, access: workspaceAccess }, { path: home, access: "read_write" }, ...request.binds], placed);
   // After the merge, never widened by it: the socket directory sits inside the
   // read-write run directory and must stay read-only on top of it.
   for (const bind of channelBinds) {
@@ -214,24 +271,40 @@ export function buildStrictNamespaceCommand(request: StrictNamespaceRequest): { 
     if (index >= 0) merged.splice(index, 1);
     merged.push(bind);
   }
-  const visible = [...SYSTEM_ROOTS.filter(exists), ...merged.map((bind) => bind.path)];
-  const links: Array<{ path: string; target: string }> = [];
+  const visible = [...systemRoots, ...merged.map((bind) => bind.path)];
+  const aliases: Array<{ path: string; target: string }> = [];
   for (const bind of merged) {
-    const target = bind.access === "read_only" ? visibleAliasTarget(bind.path, visible) : null;
+    const target = bind.access === "read_only" ? visibleAliasTarget(bind, visible) : null;
     if (target) {
       // Inside an already visible directory the host's own link is there.
-      if (!coveredBy(bind.path, visible)) links.push({ path: bind.path, target });
+      if (!coveredBy(bind.path, visible)) aliases.push({ path: bind.path, target });
       continue;
     }
     // No `--dir` first: bwrap creates a missing destination for a bind, and an
     // explicit `--dir` on a path whose parent is also bound would replace that
     // parent's content with an empty directory.
-    args.push(bind.access === "read_only" ? "--ro-bind" : "--bind", bind.path, bind.path);
+    args.push(bind.access === "read_only" ? "--ro-bind" : "--bind", bind.source ?? bind.path, bind.path);
   }
   // After every bind, so none can shadow a link or the directory it is made in.
-  for (const link of links) args.push("--symlink", link.target, link.path);
+  for (const alias of aliases) args.push("--symlink", alias.target, alias.path);
+  // What is visible already has its own of these.
+  const there = [...visible, ...ETC, "/proc", "/dev"];
+  const missing = (path: string) => !there.includes(path) && !coveredBy(path, there);
+  const made = [...links].filter(([path]) => missing(path));
+  for (const [path, target] of made) args.push("--symlink", target, path);
+  // Each of the above has made the directories that it is in.
+  const parents = new Set<string>();
+  for (const path of [...visible, ...aliases.map((alias) => alias.path), ...made.map(([path]) => path)]) {
+    for (let parent = dirname(path); !parents.has(parent); parent = dirname(parent)) parents.add(parent);
+  }
+  for (const path of new Set(request.directories)) if (missing(assertAbsolute("directory", path)) && !parents.has(path)) args.push("--dir", path);
 
   if (request.pathBoundLogin) args.push(...pathBoundMounts(request.pathBoundLogin));
+
+  // Of all that is made above, the last for each path.
+  if (request.needed?.length && !request.needed.every(namespaceKeeps(args))) {
+    throw new Error("A Node script or package takes a file from outside itself that this namespace does not have; without it Node would load another file, or the same one in another way");
+  }
 
   if (channel) {
     // The forwarder gets no stdin, stdout or readiness fd: those belong to the

@@ -24,7 +24,7 @@ it.each(['folder_io_busy', 'folder_io_needs_attention', 'failed'])('retries the 
     .mockResolvedValueOnce(json({ status: 'succeeded', result: { kind: 'save_draft', path: 'sample.txt' } }))
   vi.stubGlobal('fetch', fetch)
 
-  const { files } = projectDocuments('project', textUploadState(), async () => ({ spaceId: 'space' }))
+  const { files } = projectDocuments('project', textUploadState(), async () => ({ spaceId: 'space' }), { document: vi.fn(), upload: vi.fn() })
   const file = new File(['sample'], 'sample.txt')
   await expect(files.uploadText('folder', '.', file)).rejects.toMatchObject({ status: 409 })
   await expect(files.uploadText('folder', '.', file)).resolves.toBe('sample.txt')
@@ -42,7 +42,7 @@ it.each(['folder_io_busy', 'folder_io_needs_attention', 'failed'])('retries the 
 function syntheticUpload() {
   const fetch = vi.fn<typeof globalThis.fetch>()
   vi.stubGlobal('fetch', fetch)
-  const { files } = projectDocuments('project', textUploadState(), async () => ({ spaceId: 'space' }))
+  const { files } = projectDocuments('project', textUploadState(), async () => ({ spaceId: 'space' }), { document: vi.fn(), upload: vi.fn() })
   const file = new File(['synthetic text'], 'sample.txt')
   return {
     fetch,
@@ -127,4 +127,22 @@ it('keeps the create key when admission hides an earlier unknown outcome', async
   const [first, replay, recovered, save] = posts()
   expect([replay, recovered]).toEqual([first, first])
   expect(save.body).toMatchObject({ draft_id: 'original', draft_version: 7 })
+})
+
+it('uploads a PDF or Word original as a Project document, and refuses another file before sending it', async () => {
+  const use = { kind: 'project_document', id: 'document' }
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(receipt({ upload_id: 'up', chunk_bytes: 1024 }))
+    .mockResolvedValueOnce(json({ state: 'committed', receipt: { use } }))
+  vi.stubGlobal('fetch', fetch)
+  const { files } = projectDocuments('project', textUploadState(), async () => ({ spaceId: 'space' }), { document: vi.fn(), upload: vi.fn() })
+  for (const wrong of [new File(['plain'], 'a.pdf'), new File(['%PDF-1.7'], 'a.docx'), new File(['%PDF-1.7'], 'a.txt'), new File([], 'a.pdf')]) {
+    await expect(files.uploadOriginal(wrong, 'key')).rejects.toMatchObject({ status: 422 })
+  }
+  expect(fetch).not.toHaveBeenCalled()
+  await expect(files.uploadOriginal(new File(['PK\u0003\u0004'], 'a.docx'), 'key')).resolves.toEqual({ artifact_id: 'document' })
+  const [url, init] = fetch.mock.calls[0]!
+  expect(String(url)).toMatch(/\/actions\/file\.upload\.begin$/)
+  expect(new Headers(init?.headers).get('Idempotency-Key')).toBe('key')
+  expect(JSON.parse(String(init?.body))).toMatchObject({ file_name: 'a.docx', target: { kind: 'project_document', project_id: 'project' } })
 })

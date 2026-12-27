@@ -181,6 +181,13 @@
       "version": "7",
       "when": 1797796287325,
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "tag": "0026_project_work_docs_reading_and_execution",
+      "version": "7",
+      "when": 1798340545525,
+      "breakpoints": true
     }
   ],
   "version": "7",

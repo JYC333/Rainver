@@ -19,6 +19,7 @@ import { memoryAgentScopeReadSql, memorySensitivityReadSql } from "./memorySensi
 import { ContentAccessAuditService } from "../contentAccess/audit.js";
 import { escapeLikePattern, HttpError } from "../routeUtils/common.js";
 import { runBodyReadableSql } from "../runs/runBodyReadSql.js";
+import { isoOrNull } from "../routeUtils/values.js";
 
 export interface QueryResult<Row> {
   rows: Row[];
@@ -216,7 +217,8 @@ export class PgMemoryReadRepository {
               ${contentAccessLevelSql({ definition: MEMORY_DEFINITION, alias: "me", userExpr })} AS effective_access_level
          FROM memory_entries me
         WHERE ${where.join(" AND ")}
-        ORDER BY importance DESC, updated_at DESC`,
+        -- A unique last key: OFFSET pages over tied rows would repeat one and skip another.
+        ORDER BY importance DESC, updated_at DESC, id DESC`,
       params,
     );
     const oversightLevel = await resolveOversightLevel(this.db, spaceId, userId);
@@ -558,15 +560,4 @@ function numeric(value: number | string): number {
 
 function normalizeArray(value: unknown): unknown[] | null {
   return Array.isArray(value) ? value : null;
-}
-
-function isoOrNull(value: unknown): string | null {
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : value.toISOString();
-  }
-  if (typeof value === "string" && value.trim()) {
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? null : date.toISOString();
-  }
-  return null;
 }

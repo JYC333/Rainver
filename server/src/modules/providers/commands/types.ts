@@ -177,6 +177,8 @@ export interface ProviderSpaceGrantInput {
   network_profile_id?: string | null;
 }
 
+export type ManagedSubscriptionAdmission = (account: { provider_id: string; provider_type: string }) => void;
+
 export interface ProviderCommandStore {
   createProvider(spaceId: string, userId: string, input: ModelProviderCreateInput): Promise<unknown>;
   updateProvider(
@@ -207,10 +209,16 @@ export interface ProviderCommandStore {
     providerId: string | null,
     basis: CredentialSpendBasis,
   ): Promise<CredentialSpendAuthorization>;
+  /**
+   * `admitSubscription` hears of a managed subscription once its owner check
+   * passed and before its sign-in is read or renewed; what it throws ends the
+   * resolution there, with that account untouched.
+   */
   getInvocationTarget(
     spaceId: string,
     providerId?: string | null,
     subjectUserId?: string | null,
+    admitSubscription?: ManagedSubscriptionAdmission,
   ): Promise<InvocationTarget>;
   recordPoolOutcome(memberId: string, outcome: PoolOutcome): Promise<void>;
   resolveUsageAttribution(input: UsageObservation): Promise<UsageAttribution>;

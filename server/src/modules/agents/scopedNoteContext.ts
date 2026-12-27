@@ -4,7 +4,7 @@ import type { ServerConfig } from '../../config.js'
 import { mergeReaderAuthority, parseReaderAuthority, pinReaderAuthority, readerAuthorityHeld, serializeReaderAuthority, type ReaderAuthority } from '../access/readerAuthority.js'
 import { PgHostThreadRepository } from '../hosts/threadRepository.js'
 import { withProviderRouteHold } from '../providers/routeHold.js'
-import { conversationAgentParticipatesSql, roomAgentUseSql } from '../rooms/agentUsageSql.js'
+import { conversationAgentParticipatesSql, roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { HttpError, type Queryable } from '../routeUtils/common.js'
 import { runToolRequest } from '../runs/runToolRequest.js'
 import type { AgentRunRecord } from '../runs/repository.js'
@@ -254,12 +254,15 @@ async function recipientGate(db: Queryable, run: Run, options: Parameters<typeof
   const destination = options.destination ?? (options.launch
     ? launchDestinationFor(db,recorded,options.launch,{lock:options.lock,guardCommit:options.lock})
     : runDestinationFor(db,recorded,{lock:options.lock}))
-  const {sourceVerdict} = await import('./personalModelSources.js')
+  const {sourceVerdict} = await import('./sourceSpaceEgress.js')
   if ((await sourceVerdict(db,user,space,space,options.lock ?? true)).verdict) return null
   const actual = await destination(space)
   if (!actual) return null
   try {
-    const audience = await noteAudience(db,to,user,noteSelector(to,{read:'notes.list'}),true)
+    const selector = options.writeNoteId
+      ? noteSelector(to,{read:'notes.get',note_id:options.writeNoteId})
+      : noteSelector(to,{read:'notes.list'})
+    const audience = await noteAudience(db,to,user,selector,true)
     const current = new Map<string,ReaderAuthority>()
     for (const reader of [...audience.audience].sort()) {
       const pin = await pinReaderAuthority(db,space,reader,[],{projectId:to.project_id,roomId:audience.roomId})
@@ -348,6 +351,8 @@ async function receiptRelease(db: Queryable, gate: RecipientGate, entry: Receipt
 
 export async function scopedNoteRelease(db: Queryable, run: Run, producers: readonly string[], options: {
   config?: ServerConfig; launch?: Launch; lock?: boolean;
+  /** Only for rechecking an explicit edit of this Note within the live Run. */
+  writeNoteId?: string;
   destination?: ReturnType<typeof launchDestinationFor>;
   /** Same-request reuse; only for one recipient, one transaction and the same options. */
   memo?: ScopedReleaseMemo;
@@ -476,10 +481,42 @@ export async function releaseScopedPrompt(db: Queryable, run: Run, text: string,
   return text.replace(fragment,(_match,id:string)=>released.get(id) ?? SCOPED_NOTE_WITHHELD)
 }
 
+/**
+ * The most tokens the launch can add to `text` by expanding its staged references, before any of them may be released.
+ * Only stored lengths leave the database: `estimateModelTokens` charges at most one token a character, and a withheld
+ * reference becomes a notice shorter than the reference itself.
+ */
+export async function stagedPromptReserve(db: Queryable, run: Pick<Run,'space_id'|'session_id'>, text: string): Promise<number> {
+  const markers = (value: string) => [...value.matchAll(fragment)].map(match=>match[1]!)
+  const parts = new Map<string,{size:number; nested:string[]}>()
+  for (let wanted = [...new Set(markers(text))]; wanted.length;) {
+    const {rows} = await db.query<{id:string;size:number;nested:string[]}>(`SELECT parts.key AS id,
+        length(parts.value->>'text')::int AS size,
+        ARRAY(SELECT found[1] FROM regexp_matches(parts.value->>'text','\\[rainver-note-context:([a-f0-9]{64})\\]','g') found) AS nested
+      FROM sessions s CROSS JOIN LATERAL jsonb_each(s.metadata_json->'scoped_note_fragments') parts
+      WHERE s.id=$1 AND s.space_id=$2 AND parts.key=ANY($3::text[])`,[run.session_id,run.space_id,wanted])
+    for (const id of wanted) parts.set(id,{size:0,nested:[]})
+    for (const row of rows) parts.set(row.id,row)
+    wanted = [...new Set(rows.flatMap(row=>row.nested))].filter(id=>!parts.has(id))
+  }
+  // A reference is the hash of its own text, so none can contain itself.
+  const costs = new Map<string,number>()
+  const cost = (id: string): number => {
+    const known = costs.get(id)
+    if (known !== undefined) return known
+    costs.set(id,0)
+    const {size,nested} = parts.get(id)!
+    const total = nested.reduce((sum,child)=>sum+cost(child),size)
+    costs.set(id,total)
+    return total
+  }
+  return markers(text).reduce((sum,id)=>sum+cost(id),0)
+}
+
 /** The calling tool token must still name the active attempt. The ready
  * subset of a parked wait can be delivered by its next launch instead. */
 export async function scopedToolRelease(db: Queryable, run: Run, producers: readonly string[], config?: ServerConfig,
-  options: {record?: boolean} = {}) {
+  options: {record?: boolean; writeNoteId?: string} = {}) {
   const caller = runToolRequest()
   if (!caller?.launchId || caller.signal?.aborted) return null
   if (options.record) {
@@ -494,7 +531,7 @@ export async function scopedToolRelease(db: Queryable, run: Run, producers: read
     FOR SHARE OF r,a`,[run.space_id,run.id,caller.launchId])).rows[0]
   if (!live) return null
   const released = await scopedNoteRelease(db,run,producers,{
-    config,lock:true,launch:{ launchId:caller.launchId,providerId:live.model_provider_id },
+    config,lock:true,launch:{ launchId:caller.launchId,providerId:live.model_provider_id },writeNoteId:options.writeNoteId,
   })
   caller.signal?.throwIfAborted()
   if (released && options.record) await recordScopedRelease(db,run,released)

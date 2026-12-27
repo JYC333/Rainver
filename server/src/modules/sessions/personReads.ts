@@ -1,4 +1,4 @@
-import { HttpError, type Queryable } from "../routeUtils/common.js";
+import { HttpError, type Queryable, intQuery } from "../routeUtils/common.js";
 import { personReadEntry, type PersonReadInput } from "../systemActions/personReadEntry.js";
 import { rowTextWindow } from "../systemActions/rowTextPassage.js";
 import { PgSessionRepository } from "./repository.js";
@@ -9,17 +9,11 @@ export type SessionReader = Pick<PgSessionRepository, "listSessions" | "getSessi
 const deps = (db: Queryable): SessionReader => new PgSessionRepository(db);
 
 function page(q: PersonReadInput["query"], opts: { limit: number; maxLimit: number }) {
-  const limit = integer(q.limit, opts.limit);
-  const offset = integer(q.offset, 0);
+  const limit = intQuery(q.limit, opts.limit);
+  const offset = intQuery(q.offset, 0);
   if (limit === null || limit < 0 || limit > opts.maxLimit) throw new HttpError(422, `limit must be between 0 and ${opts.maxLimit}`);
   if (offset === null || offset < 0) throw new HttpError(422, "offset must be non-negative");
   return { limit, offset };
-}
-
-function integer(value: string | undefined, fallback: number): number | null {
-  if (value === undefined || value === "") return fallback;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) ? parsed : null;
 }
 
 export const sessionPersonReads = {

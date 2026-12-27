@@ -1,8 +1,8 @@
 import type { ContextItem, RetrievalObjectType } from "@rainver/protocol";
 import { assertProjectHeld } from "../projects/access.js";
-import { citedSourceLineages, lineageArtifacts, lineageSourceRows, lineageSpaceObjects, objectSourceLineage, retrievalLineageRef, sourcedObjectKey, summaryVersionTable, type ObjectSourceLineage, type ResolvedObjectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import { citedSourceLineages, lineageArtifacts, lineageSourceRows, lineageSpaceObjects, objectSourceLineage, retrievalLineageRef, sourcedObjectKey, summaryVersionTable, type ObjectSourceLineage, type ResolvedObjectSourceLineage } from "../retrieval/objectLineageRead.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
-import { canonical } from "../systemActions/operations/repository.js";
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import { assertIsolatedRetrievalProjects, discoverArtifactOwnership, holdArtifactOwnership, lockRetrievalReleaseBatch, projectSummaryPublication, retrievalReleaseAuthority, type ReleaseGroup, type ReleaseLineagePins } from "../retrieval/releaseClosure.js";
 import { sourceRetrievalReleaseProjects } from "../sources/retrievalReleaseLocks.js";
 import { lockSourceLineageRows } from "../retrieval/sourcePolicy.js";

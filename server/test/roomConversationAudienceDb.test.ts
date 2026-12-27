@@ -1,11 +1,13 @@
+import { recentConversations } from "../src/modules/sessions/recentConversations.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { RoomService } from "../src/modules/rooms/service.js";
 import { RoomRosterService } from "../src/modules/rooms/rosterService.js";
+import { roomConversationPersonReads } from "../src/modules/rooms/personReads.js";
 import { PgRoomRepository } from "../src/modules/rooms/repository.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
@@ -115,6 +117,23 @@ async function seedRoomWithHistory(): Promise<{ roomId: string; oldId: string }>
 const notFound = { statusCode: 404 };
 
 describe("conversation audience on invitation", () => {
+  it("limits Recent and exact restoration to the same Room, Project and frozen audience", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const { roomId, oldId } = await seedRoomWithHistory();
+    const invite = await roster.inviteUser(owner, roomId, { user_id: newcomer.userId }) as { shared_conversation_id: string };
+    const ids = async (user: string, id?: string) =>
+      (await recentConversations(db.pool, SPACE, user, 20, 0, id)).items.map(row => row.id);
+    expect(await ids(member.userId)).toEqual(expect.arrayContaining([oldId, invite.shared_conversation_id]));
+    expect(await ids(newcomer.userId)).toEqual([invite.shared_conversation_id]);
+    expect(await ids(newcomer.userId, oldId)).toEqual([]);
+    expect(await ids(later.userId)).toEqual([]);
+    await db.pool.query("UPDATE projects SET status='archived' WHERE id=$1", [PROJECT]);
+    expect(await ids(member.userId)).toEqual([]);
+    expect(await ids(member.userId, oldId)).toEqual([oldId]);
+    await db.pool.query("UPDATE room_user_members SET status='removed' WHERE room_id=$1 AND user_id=$2", [roomId, member.userId]);
+    expect(await ids(member.userId, oldId)).toEqual([]);
+  });
+
   it("names a conversation in a member's content egress notice only within its frozen audience and its Room", async (ctx) => {
     if (!db.available) return ctx.skip();
     const { roomId, oldId } = await seedRoomWithHistory();
@@ -199,6 +218,41 @@ describe("conversation audience on invitation", () => {
     const changed = await rooms.listConversations(owner, roomId, { ...page, knownRevision: next.revision });
     expect(changed.revision).not.toBe(first.revision);
     expect(changed.items[0].id).toBe(oldId);
+  });
+
+  it("answers a message page without its content only while the viewer would be given the same page", async ctx => {
+    if (!db.available) return ctx.skip();
+    const { roomId, oldId } = await seedRoomWithHistory();
+    type Page = { items: { id: string }[]; revision: string; unchanged?: true };
+    const read = (known_revision?: string) => roomConversationPersonReads.messages.read(rooms, member, {
+      params: { roomId, sessionId: oldId }, query: { limit: "50", known_revision },
+    }) as Promise<Page>;
+    const ordinary = await read();
+    expect(ordinary).not.toHaveProperty("revision");
+    const { revision, ...body } = await read("");
+    expect(revision).toBeTruthy();
+    expect(body).toEqual(ordinary);
+    expect(await read(revision)).toEqual({ items: [], task_group_ids: [], limit: 50, offset: 0, revision, unchanged: true });
+
+    let known = revision;
+    const [message] = body.items;
+    for (const [what, sql, values] of [
+      ["an edit", "UPDATE messages SET content='edited' WHERE id=$1", [message!.id]],
+      ["a queued message", `INSERT INTO room_queued_messages (id, space_id, room_id, session_id, user_id, content, created_at, updated_at)
+        VALUES (gen_random_uuid(), $1, $2, $3, $4, 'later', now(), now())`, [SPACE, roomId, oldId, member.userId]],
+      ["the title", "UPDATE sessions SET title='Renamed' WHERE id=$1", [oldId]],
+      ["a deletion", "DELETE FROM room_queued_messages WHERE session_id=$1", [oldId]],
+    ] as const) {
+      await db.pool.query(sql, [...values]);
+      const next = await read(known);
+      expect(next, what).not.toHaveProperty("unchanged");
+      expect(next.items.length, what).toBe(body.items.length);
+      expect(await read(next.revision), what).toMatchObject({ unchanged: true });
+      known = next.revision;
+    }
+    // A revision still held is no pass: whoever lost the Room is refused like anyone outside it.
+    await db.pool.query("UPDATE room_user_members SET status='removed' WHERE room_id=$1 AND user_id=$2", [roomId, member.userId]);
+    await expect(read(known)).rejects.toMatchObject({ statusCode: 404 });
   });
 
   it("uses only the epoch probe for a warm poll and keeps hidden Room activity out of the public revision", async ctx => {

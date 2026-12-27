@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { currentRoomActivity, delegatedChildren, roomLiveRunAnchors, roomTurnGroups, retryBatchRunIds, roomRetryBlock } from '../roomTimeline'
+import { currentRoomActivity, delegatedChildren, roomLiveRunAnchors, roomTurnGroups, retryBatchRunIds, roomRetryBlock, cloneNumbers } from '../roomTimeline'
 import type { RoomMessage, Run } from '../../../types/api'
 const request = (id: string, roots: string[], children: string[] = []) => ({ id, role: 'user', metadata_json: { run_ids: roots, delegated_run_ids: children } }) as RoomMessage
 const reply = (id: string, run_id: string) => ({ id, role: 'assistant', run_id }) as RoomMessage
@@ -215,5 +215,15 @@ describe('a Room retry is judged for the whole message', () => {
     expect(roomRetryBlock('a', batch, { a: { status: 'failed' }, b: { status: 'running' } })).toBe('unsettled')
     expect(roomRetryBlock('a', batch, { a: { status: 'failed' } })).toBe('unsettled')
     expect(roomRetryBlock('a', undefined, { a: { status: 'failed' } })).toBe('unsettled')
+  })
+})
+
+describe('cloneNumbers', () => {
+  it("numbers one turn's own clones in the order they were started, and nothing else", () => {
+    const run = (id: string, minute: number, extra: Partial<Run> = {}) => ({ id, agent_id: 'claude', instructed_by_agent_id: 'claude', delegation_id: `d-${id}`,
+      parent_run_id: 'turn', status: 'running', created_at: `2026-12-24T00:0${minute}:00.000Z`, ...extra }) as Run
+    const runs = Object.fromEntries([run('later', 3), run('first', 1), run('codex', 2, { agent_id: 'codex' }), run('other-turn', 1, { parent_run_id: 'next' }),
+      run('turn', 0, { delegation_id: null, parent_run_id: null, instructed_by_agent_id: null })].map(item => [item.id, item]))
+    expect(Object.fromEntries(cloneNumbers(runs))).toEqual({ first: 1, later: 2, 'other-turn': 1 })
   })
 })

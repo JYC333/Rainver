@@ -6,6 +6,24 @@ import { PluginInvocationSerial } from './invocationSerial.js';
 import { assertPluginSql } from './operationSqlPolicy.js';
 import { operationTransaction, operationTransactionHost, isOperationTransaction } from '../../db/operationTransaction.js';
 import { poisonTransaction } from '../../db/tx.js';
+interface ScopeSettings {
+  role: string;
+  path: string;
+  plugin: string | null;
+  space: string | null;
+  person: string | null;
+}
+/** Every invocation reads its scope twice and writes it twice, so each is one statement and one round trip. */
+const readScope = async (host: Queryable) => (await host.query<ScopeSettings>(
+  `SELECT current_user AS role,current_setting('search_path') AS path,current_setting('rainver.plugin_id',true) AS plugin,
+    current_setting('rainver.space_id',true) AS space,current_setting('rainver.user_id',true) AS person`)).rows[0]!;
+const enterScope = (host: Queryable, scope: ScopeSettings) => host.query(
+  `SELECT set_config('role',$1,true),set_config('search_path',$2,true),set_config('rainver.plugin_id',$3,true),
+    set_config('rainver.space_id',$4,true),set_config('rainver.user_id',$5,true)`,
+  [scope.role, scope.path, scope.plugin ?? '', scope.space ?? '', scope.person ?? '']);
+/** As `SET LOCAL ROLE` and `SET LOCAL search_path`: until the transaction or its savepoint ends. */
+const enterRole = (host: Queryable, role: string, path: string) =>
+  host.query("SELECT set_config('role',$1,true),set_config('search_path',$2,true)", [role, path]);
 const hostInvocations = new WeakMap<PluginDb, {
   host: Queryable;
   role: string;
@@ -27,11 +45,9 @@ export function pluginHostWrite<T>(db: PluginDb, fn: (host: Queryable) => Promis
     await state.host.query(`SAVEPOINT ${point}`);
     const port = operationTransaction(state.host);
     try {
-      await state.host.query(`SET LOCAL ROLE ${state.role}`);
-      await state.host.query("SELECT set_config('search_path',$1,true)", [state.path]);
+      await enterRole(state.host, state.role, state.path);
       const result = await fn(port.db);
-      await state.host.query(`SET LOCAL ROLE ${state.runtime}`);
-      await state.host.query(`SET LOCAL search_path=${state.schema},pg_temp`);
+      await enterRole(state.host, state.runtime, `${state.schema},pg_temp`);
       await state.host.query(`RELEASE SAVEPOINT ${point}`);
       return result;
     } catch (e) {
@@ -55,17 +71,9 @@ export async function withPluginDb<T>(port: Queryable, id: string, actor: Operat
     } = pluginRoleNames(id);
   await assertPluginRuntimeRole(host, id);
   const savepoint = `plugin_${randomUUID().replaceAll('-', '')}`;
-  const gucs = ['rainver.plugin_id', 'rainver.space_id', 'rainver.user_id'] as const;
-  const expected = [id, actor.space_id, actor.on_behalf_of_user_id!];
-  const original = (await host.query<{
-    role: string;
-    path: string;
-  }>('SELECT current_user AS role,current_setting(\'search_path\') AS path')).rows[0]!;
+  const expected: ScopeSettings = { role: runtime, path: `${schema},pg_temp`, plugin: id, space: actor.space_id, person: actor.on_behalf_of_user_id! };
+  const original = await readScope(host);
   if (!/^[a-z_][a-z0-9_]*$/.test(original.role)) throw new Error('Unsupported host role');
-  const old = [];
-  for (const g of gucs) old.push(await host.query<{
-    v: string | null;
-  }>('SELECT current_setting($1,true) AS v', [g]));
   await host.query(`SAVEPOINT ${savepoint}`);
   const bounded = operationTransaction(host);
   let active = true;
@@ -96,9 +104,7 @@ export async function withPluginDb<T>(port: Queryable, id: string, actor: Operat
     }
   };
   try {
-    await host.query(`SET LOCAL ROLE ${runtime}`);
-    await host.query(`SET LOCAL search_path = ${schema}, pg_temp`);
-    for (let i = 0; i < gucs.length; i++) await host.query('SELECT set_config($1,$2,true)', [gucs[i], expected[i]]);
+    await enterScope(host, expected);
     hostInvocations.set(db, {
       host,
       role: original.role,
@@ -108,25 +114,16 @@ export async function withPluginDb<T>(port: Queryable, id: string, actor: Operat
       serial
     });
     const output = await serial.scope(() => fn(db));
-    const current = (await host.query<{
-      role: string;
-    }>('SELECT current_user AS role')).rows[0]!.role;
-    for (let i = 0; i < gucs.length; i++) {
-      const value = (await host.query<{
-        v: string;
-      }>('SELECT current_setting($1,true) AS v', [gucs[i]])).rows[0]!.v;
-      if (value !== expected[i]) {
-        poisonTransaction(host);
-        throw new Error('Plugin scope tripwire');
-      }
+    const current = await readScope(host);
+    if (current.plugin !== expected.plugin || current.space !== expected.space || current.person !== expected.person) {
+      poisonTransaction(host);
+      throw new Error('Plugin scope tripwire');
     }
-    if (current !== runtime) {
+    if (current.role !== runtime) {
       poisonTransaction(host);
       throw new Error('Plugin role tripwire');
     }
-    await host.query(`SET LOCAL ROLE ${original.role}`);
-    await host.query("SELECT set_config('search_path',$1,true)", [original.path]);
-    for (let i = 0; i < gucs.length; i++) await host.query('SELECT set_config($1,$2,true)', [gucs[i], old[i]!.rows[0]!.v ?? '']);
+    await enterScope(host, original);
     await host.query(`RELEASE SAVEPOINT ${savepoint}`);
     return output;
   } catch (error) {

@@ -1,3 +1,4 @@
+import {materialItemContext} from './itemAuthority.js';
 import {materialRunExpired} from './executionBudget.js';
 import {isDeepStrictEqual} from 'node:util';
 import {SourceMaterialSubmissionSchema, type SourceMaterialSubmission} from '@rainver/protocol';
@@ -8,7 +9,7 @@ import {HttpError,withDbTransaction,type Queryable} from '../../routeUtils/commo
 import {assertSafeGoalMessage} from '../goals/messageSafety.js';
 import {agentReadingPolicy} from './policy.js';
 import {assertMaterialProcessingDispatch} from './dispatch.js';
-import {materialItemContext,lockMaterialReadingMutation} from './items.js';
+import { lockMaterialReadingMutation } from "./itemDispatchAuthority.js";
 const MAX_SUBMISSIONS=3;
 /** Bound to the authenticated canonical Run, never to caller-supplied identity.
  * Invalid attempts consume the same finite allowance as corrected submissions. */

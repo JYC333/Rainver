@@ -21,3 +21,12 @@ export function SuspensePage({ children }: { children: ReactNode }) {
     </ErrorBoundary>
   )
 }
+
+/**
+ * Part of a page whose code loads when it is first shown. The rest of the page
+ * stays usable meanwhile, and a failed import replaces only this part.
+ * `onFailed` tells the rest that this part will not report anything itself.
+ */
+export function LazyPart({ fallback = null, onFailed, children }: { fallback?: ReactNode; onFailed?: () => void; children: ReactNode }) {
+  return <ErrorBoundary onFailed={onFailed}><Suspense fallback={fallback}>{children}</Suspense></ErrorBoundary>
+}

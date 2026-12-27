@@ -25,6 +25,7 @@ import {
   type AutonomyCandidateKind,
   type DiscoveredAutonomyCandidate,
 } from "./registry.js";
+import { objectValue } from '../routeUtils/values.js';
 
 interface ObserveAutonomyTickInput {
   spaceId: string;
@@ -360,7 +361,7 @@ export class AutonomyService {
           if (!candidate || !candidateKind || !autonomyDiscovererRegistry.get(candidateKind)) {
             return { eligible: false, reason: "candidate_not_launchable" };
           }
-          const interactive = recordValue(candidate.discovery_snapshot_json)
+          const interactive = objectValue(candidate.discovery_snapshot_json)
             .may_require_interactive_authorization;
           if (interactive === true) return { eligible: false, reason: "interactive_authorization_possible" };
           if (candidate.project_id) {
@@ -636,10 +637,4 @@ async function persistCandidateDecision(
       WHERE space_id = $1 AND tick_id = $2 AND candidate_id = $3`,
     [input.spaceId, input.tickId, input.candidateId, input.decision, input.reason, JSON.stringify({ autonomous_admission: input.trace })],
   );
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }

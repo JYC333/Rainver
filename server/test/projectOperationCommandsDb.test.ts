@@ -3,7 +3,7 @@ import {NO_STORE_CACHE_CONTROL} from '../src/gateway/cacheControl.js';
 import {REQUEST_ID_HEADER} from '../src/gateway/requestContext.js';
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,expect,it} from 'vitest';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {projectsModule} from '../src/modules/projects/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {ProjectOperationService} from '../src/modules/projects/projectOperationService.js';

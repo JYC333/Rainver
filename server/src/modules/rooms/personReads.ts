@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { HttpError, optionalString, parsePage, type Queryable } from "../routeUtils/common.js";
 import { MODEL_NARROWED, namedOnly, optionalPointer, personReadEntry, pointerAt, pointersOf, referenceOnly, type PersonReadInput } from "../systemActions/personReadEntry.js";
@@ -90,6 +91,19 @@ const messagePage = (query: PersonReadInput["query"]) =>
   ({ ...parsePage(query, 200), ...(query.message_id ? { message_id: query.message_id } : {}) });
 
 /**
+ * A reader that sends `known_revision` (empty for none held) also gets the page's revision, a digest of everything it
+ * was given, and is answered `unchanged`, without the content, while it would be given the same again. The page is
+ * read and judged all the same: a revision saves the transfer, never an access check.
+ */
+function sinceRevision<Page extends { limit: number; offset: number }>(page: Page, known: unknown) {
+  if (typeof known !== "string") return page;
+  const revision = createHash("sha256").update(JSON.stringify(page)).digest("base64url");
+  return revision === known
+    ? { items: [], task_group_ids: [], limit: page.limit, offset: page.offset, revision, unchanged: true }
+    : { ...page, revision };
+}
+
+/**
  * The active conversations of one Room (`GET /api/v1/rooms/:roomId/conversations`) and one conversation's transcript
  * (`.../conversations/:sessionId/messages`), shared with the personal Assistant. The browser routes and the person's
  * card read them exactly as before — the same refusals, paging, `known_revision` and recycle bin.
@@ -150,7 +164,7 @@ export const roomConversationPersonReads = {
     // A page is the newest `limit` after `offset`, oldest first: a smaller page at the same `offset` is this page's tail.
     deps, limitQuery: true, pagedKeepsNewest: true,
     read: (rooms, identity, { params, query }) =>
-      roomRead(() => rooms.listMessages(identity, params.roomId ?? "", params.sessionId ?? "", messagePage(query))),
+      roomRead(async () => sinceRevision(await rooms.listMessages(identity, params.roomId ?? "", params.sessionId ?? "", messagePage(query)), query.known_revision)),
     // A message row is announced by its conversation (its root); the message, its author and Room are named beside it.
     pointers: row => [
       referenceOnly(pointerAt("room_conversation", row, "session_id")), pointerAt("room_message", row),

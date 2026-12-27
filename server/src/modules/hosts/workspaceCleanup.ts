@@ -1,7 +1,5 @@
-import {closedCheckpointHistorySql} from '../projectFolders/workspaceReleaseState.js';
 import {workspaceDiscardDependenciesActive} from '../projectFolders/workspaceDiscardDependencies.js';
 import {canPreserveTemporarySource} from './workspacePreservation.js';
-import {refreshWorkspaceLifecycle} from './workspaceLifecycle.js';
 import {recoverUnlaunchedWorkspaceCheckpoint} from '../projectFolders/workspaceUnlaunchedCheckpoint.js';
 import {renewCandidateCleanup} from './workspaceCandidateCleanup.js';
 import {recordIdleWorkspaceCapture} from './workspaceIdleCapture.js';
@@ -10,7 +8,7 @@ import {workspaceLocationFrame,workspaceProfileFrame} from './workspaceLocation.
 import {randomUUID} from 'node:crypto';
 import type {ExecutionWorkspaceRef} from '@rainver/protocol';
 import {PgJobQueueRepository} from '../jobs/repository.js';
-import {JobDeferredError,type JobHandlerRegistry} from '../jobs/handlerRegistry.js';
+import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import {withQueryableTransaction,type Queryable} from '../routeUtils/common.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import {sharedHostConnectionRegistry,type HostConnectionRegistry,type HostRequestPayload} from './connectionRegistry.js';
@@ -18,6 +16,7 @@ import type {ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.
 import {assessWorkspaceRetention,hasAdoptionPins,reclaimCheckpoint,reclaimTarget,hostReleasesRefs,recordRetention,reclaimProofCommits,reclaimBaseCommits,runHistoryCommits,refReleasePlan,localPreimageReleases,workspaceRetentionSettings,REF_RELEASE_PAGE,type RefRelease} from './workspaceRetention.js';
 import {hostJournalsManagedWorkspaceOperations,hostJournalsWorkspaceProfileArchives,nextManagedWorkspaceGeneration} from './managedWorkspaceOperations.js';
 import {advanceRefRelease,enqueueRefRelease,sameRelease,type DelayedRefKind,type RefInflight} from './workspaceRefRelease.js';
+import { refreshCleanupSummary } from "./workspaceCleanupSummary.js";
 
 export interface WorkspaceCleanupResource {
  kind?:'legacy_profiles'|DelayedRefKind;legacy_agent_id?:string;legacy_container_id?:string;
@@ -27,6 +26,9 @@ export interface WorkspaceCleanupResource {
  /** Profile archive identity, fixed before the first send; `sent_unfenced`: once sent to a Host that could not fence it. */
  archive_generation?:number;sent_unfenced?:boolean;
  attempt_merge_id?:string;
+ /** Candidate checked before a click (workspacePreverification); no merge owns it. */
+ preverification?:boolean;
+ regression?:boolean;
  profile_agents?:string[];profile_run_ids?:string[];profile_thread_run_ids?:string[];profiles_archived?:boolean;owner_integration_id?:string;lifecycle_linked?:boolean;
  capture?:Pick<HostRequestPayload<'workspace_integration'>,'source_commit'|'base_commit'|'target_ref'|'author'>;
  /** Branch release: the materialization epoch being released; the row was raised past it before sending. */
@@ -256,7 +258,7 @@ async function advanceWorkspaceCleanupAttempt(db:Queryable,workspaceId:string,ke
     if(inspected.ok&&i?.active)throw new JobDeferredError('workspace_candidate_in_use',30000);
     if(!inspected.ok||!i||i.branch||i.worktree||i.registration||i.run_record||i.merge_record||i.quarantined_whole>0)throw new Error(captured.error??'workspace_evidence_capture_required');
     // A failure before allocation leaves no candidate to capture or reclaim.
-    await db.query('UPDATE execution_workspaces SET inventory_json=$2::jsonb WHERE id=$1',[w.id,JSON.stringify(i)]);
+    // `i` describes that candidate, never this workspace's own branch or tree.
     delete next.capture;await save({...next,state:'cleaned',error:null,next_retry_at:null});return {cleanup_state:'cleaned'};
    }
    next.expected_commit=captured.candidate_commit;delete next.capture;await save(next);
@@ -354,7 +356,9 @@ async function advanceWorkspaceCleanupAttempt(db:Queryable,workspaceId:string,ke
   next.cleanup_sent=true;await save(next);
   reply=await hosts.requestTaskBranch(w.execution_host_id,'execution_workspace_command',next.cleanup_request);
   if(next.lifecycle_linked&&reply.ok&&reply.lifecycle_operation_id!==next.owner_integration_id)reply={...reply,ok:false,cleanup_state:'blocked',error:'workspace_lifecycle_host_upgrade_required'};
-  if(reply.inventory)await db.query(`UPDATE execution_workspaces SET inventory_json=$2::jsonb WHERE id=$1 AND cleanup_json->$3->>'operation_id'=$4 AND ($5::boolean OR (retention_json->>'slot_use_id') IS NOT DISTINCT FROM $6::text) AND generation=$7 AND materialization_epoch=$8`,[w.id,JSON.stringify(reply.inventory),key,operationId,Boolean(r.kind||r.workspace.integration_id),r.slot_use_id??null,w.generation,w.materialization_epoch]);
+  // A candidate's reply inspects the candidate's own branch and tree. Recording its
+  // absence here would report this workspace's saved branch as removed.
+  if(reply.inventory&&!r.workspace.integration_id)await db.query(`UPDATE execution_workspaces SET inventory_json=$2::jsonb WHERE id=$1 AND cleanup_json->$3->>'operation_id'=$4 AND ($5::boolean OR (retention_json->>'slot_use_id') IS NOT DISTINCT FROM $6::text) AND generation=$7 AND materialization_epoch=$8`,[w.id,JSON.stringify(reply.inventory),key,operationId,Boolean(r.kind),r.slot_use_id??null,w.generation,w.materialization_epoch]);
  }catch(error){
   if(error instanceof JobDeferredError){await defer(error);}
   reply={ok:false,error:String(error),branch:null,commit:null};
@@ -513,25 +517,6 @@ async function advanceWorkspaceCleanupAttempt(db:Queryable,workspaceId:string,ke
   });
  }
 }
-export function registerWorkspaceCleanupJobs(registry:JobHandlerRegistry,db:Queryable,hosts=sharedHostConnectionRegistry,workspaceRoot?:string){
- registry.register('execution_workspace_cleanup',async job=>{
-  if(!job.user_id)throw new Error('workspace_cleanup_actor_missing');
-  return advanceWorkspaceCleanup(db,String(job.payload.workspace_id),String(job.payload.resource_key),String(job.payload.operation_id),job.user_id,hosts,workspaceRoot);
- });
-}
-
-
-export async function refreshCleanupSummary(db:Queryable,workspaceId:string){
-   await db.query(`UPDATE execution_workspaces w SET cleanup_state=CASE
-     WHEN (inventory_json ? 'checkpoint_reconciliation_failed_at' OR inventory_json->>'reconciliation_error'='workspace_checkpoint_blocked') AND NOT COALESCE(${closedCheckpointHistorySql('w')},false) THEN 'blocked'
-     WHEN EXISTS(SELECT 1 FROM jsonb_each(cleanup_json) r WHERE r.value->>'state'='blocked') THEN 'blocked'
-     WHEN COALESCE((inventory_json->>'quarantined_whole')::int,0)>0 THEN 'blocked'
-     WHEN EXISTS(SELECT 1 FROM jsonb_each(cleanup_json) r WHERE r.value->>'state'='retry_wait') THEN 'retry_wait'
-     WHEN NOT EXISTS(SELECT 1 FROM jsonb_each(cleanup_json) r WHERE r.value->>'state'<>'cleaned' AND NOT(COALESCE(r.value->>'kind','') IN ('local_preimages','run_history') AND r.value->>'state'='pending')) THEN 'cleaned'
-     ELSE 'pending' END WHERE id=$1`,[workspaceId]);
-   await refreshWorkspaceLifecycle(db,workspaceId);
-}
-
 /** A cutover detaches the old cache; archive it without touching the Conversation cwd. */
 export async function enqueueLegacyWorkspaceProfileArchive(db:Queryable,w:ExecutionWorkspaceRow,agentId:string,sessionId:string,userId:string){
  const key=`legacy-profile:${agentId}`;

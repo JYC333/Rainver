@@ -4,8 +4,8 @@ import { ActivityQueue } from './ActivityQueue'
 import { useAppTranslation } from '../../i18n'
 
 /**
- * The Space's raw-review queue. The queue itself lives in {@link ActivityQueue}
- * — this page is its Space-wide mounting, and a Project's Raw material page is
+ * The raw-review queue of one Space, or of every Space the person is in. The queue itself lives in {@link ActivityQueue}
+ * — this page is its Space-wide (or all-Spaces) mounting, and a Project's Raw material page is
  * the same queue pinned to one Project.
  */
 export default function ActivityInboxPage() {
@@ -28,7 +28,7 @@ export default function ActivityInboxPage() {
           <div>
             <h1 className="text-xl font-semibold tracking-tight">{t('activity_ui.inbox.title')}</h1>
             <p className="text-sm text-muted-foreground">{t('activity_ui.inbox.subtitle')}</p>
-            <p className="text-xs text-muted-foreground">{t('activity_ui.detail.viewing', { space: activeSpaceName ?? activeSpaceId ?? t('activity_ui.detail.no_space_selected') })}</p>
+            <p className="text-xs text-muted-foreground">{t('activity_ui.detail.viewing', { space: activeSpaceId ? activeSpaceName ?? activeSpaceId : t('space.all') })}</p>
           </div>
         </div>
       </div>

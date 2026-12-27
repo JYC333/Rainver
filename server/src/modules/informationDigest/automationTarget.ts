@@ -15,12 +15,12 @@ import {
 import {
   lockAndCheckAutomationBudget,
   markAutomationScheduleHandled,
-  recordValue,
-} from "../automations/targetSupport.js";
+  } from "../automations/targetSupport.js";
 import { HttpError } from "../routeUtils/common.js";
 import { InformationDigestService } from "./service.js";
 import { digestPeriod, digestTimezone, scheduledDigestDate } from "./digestPeriod.js";
 import { BraveSerendipityProbeProvider, SerendipityProbeService } from "./serendipityProbe.js";
+import { objectValue } from '../routeUtils/values.js';
 
 const TARGET_TYPE = "information_digest";
 
@@ -208,7 +208,7 @@ export function registerInformationDigestAutomationTarget(): void {
 }
 
 function requestFromConfig(configJson: Record<string, unknown> | null | undefined, boundProjectId?: string | null) {
-  const config = recordValue(configJson);
+  const config = objectValue(configJson);
   const scope = config.scope === "project" ? "project" as const : "personal" as const;
   const projectId = typeof config.project_id === "string" ? config.project_id : boundProjectId ?? null;
   const operation = config.operation === "probe" ? "probe" as const : "daily" as const;

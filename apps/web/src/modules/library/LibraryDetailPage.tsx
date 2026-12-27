@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { useParams } from 'react-router-dom'
+import { Link as RouterLink, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ArrowLeft, BookOpenText } from 'lucide-react'
 import { SpaceLink as Link } from '../../core/spaceNav'
@@ -100,6 +100,8 @@ export default function LibraryDetailPage() {
 }
 
 function BriefingDetail({ connectionId, date, spaceId }: { connectionId: string; date: string; spaceId: string | null }) {
+  // Opened from the editions of all Spaces: back leads to them, not to this Space's.
+  const BackLink = useSearchParams()[0].get('all') === '1' ? RouterLink : Link
   const inScope = useMountedSession()
   const [briefing, setBriefing] = useState<SourcePostProcessingBriefingDetail | null>(null)
   const [loading, setLoading] = useState(Boolean(connectionId && date && spaceId))
@@ -133,7 +135,7 @@ function BriefingDetail({ connectionId, date, spaceId }: { connectionId: string;
     return (
       <div className="p-6 space-y-4">
         <Button variant="ghost" size="sm" asChild>
-          <Link to="/library/digests"><ArrowLeft className="size-4" />Library</Link>
+          <BackLink to="/library/digests"><ArrowLeft className="size-4" />Library</BackLink>
         </Button>
         <EmptyState title="Digest not found" description="This source has no digest for that date." />
       </div>
@@ -147,7 +149,7 @@ function BriefingDetail({ connectionId, date, spaceId }: { connectionId: string;
     <div className="p-6 space-y-6 max-w-3xl">
       <div className="space-y-2">
         <Button variant="ghost" size="sm" asChild>
-          <Link to="/library/digests"><ArrowLeft className="size-4" />Library</Link>
+          <BackLink to="/library/digests"><ArrowLeft className="size-4" />Library</BackLink>
         </Button>
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{briefing.connection_name}</h1>

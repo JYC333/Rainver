@@ -5,9 +5,10 @@ import { buildModuleServer } from "./support/moduleServer.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedRun } from "./support/domainSeeds.js";
+import { liveTexts, openTurnStream, receivedTurns, TURN_STREAM_CLIENTS } from "./support/turnStreamClient.js";
 import { streamingModule } from "../src/modules/streaming/index.js";
 import { TurnEventCursor } from "../src/modules/runs/turnReadModel.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { publishChatTextDelta } from "../src/modules/streaming/conversationDeltaBus.js";
@@ -195,6 +196,25 @@ describe("run turn", () => {
     expect(turn.parts[1]).toMatchObject({ type: "text", text: "Found three." });
   });
 
+  it("gives a reader without a stream the live text, and only the parts it does not have", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    await seedManagedRun("run-followed");
+    await db.pool.query("UPDATE runs SET status='running', visibility='private' WHERE id='run-followed'");
+    for (const index of [0, 1]) await appendRunEvent("run-followed", index, "warning", { summary: `step ${index}` });
+    const read = async (query = "") => (await app!.inject({ method: "GET", url: `/api/v1/runs/run-followed/turn${query}` })).json();
+    publishChatTextDelta("run-followed", "Reading ");
+    publishChatTextDelta("run-followed", "the file");
+    const opening = await read("?held=");
+    expect(opening).toMatchObject({ state: "working", parts_from: 0, parts: [{ text: "step 0" }, { text: "step 1" }, { type: "text", text: "Reading the file", streamed: true }] });
+    // Everyone else reads what is recorded.
+    expect((await read()).parts).toHaveLength(2);
+    publishChatTextDelta("run-followed", " now");
+    expect(await read(`?held=${encodeURIComponent(opening.held)}`)).toMatchObject({ parts_from: 2, parts: [{ text: "Reading the file now" }] });
+    // Access is judged on every read, whatever the reader has.
+    __setAuthIdentityForTests({ spaceId: SPACE, userId: "user-2" });
+    expect((await app.inject({ method: "GET", url: `/api/v1/runs/run-followed/turn?held=${encodeURIComponent(opening.held)}` })).statusCode).toBe(404);
+  });
+
   it("updates an earlier failed Gmail page after a separate successful read of the same request", async (ctx) => {
     if (!db.available || !app) return ctx.skip();
     await seedManagedRun("read-retry");
@@ -351,7 +371,9 @@ describe("run turn", () => {
     await db.pool!.query(
       `INSERT INTO sessions (id,space_id,user_id,status,created_at,updated_at) VALUES ('sess4',$1,$2,'active',now(),now())`, [SPACE, USER]);
 
-    const streaming = app.inject({ method: "GET", url: "/api/v1/runs/run-4/turn/stream" });
+    // Over a connection: an injected response never drains, so after a reply this long it would take nothing more.
+    const baseUrl = await app.listen({ host: "127.0.0.1", port: 0 });
+    const streaming = fetch(`${baseUrl}/api/v1/runs/run-4/turn/stream`).then((response) => response.text());
     await tick();
 
     // Prose arrives on the delta bus while the projection is still growing —
@@ -372,7 +394,7 @@ describe("run turn", () => {
     await appendRunEvent("run-4", 3, "chat_completed", { status: "succeeded" });
     await db.pool!.query("UPDATE runs SET status='succeeded' WHERE id='run-4'");
 
-    const body = (await streaming).body;
+    const body = await streaming;
     const frames = body
       .split(/\n\n/)
       .filter((frame) => frame.includes("data:"))
@@ -621,33 +643,100 @@ describe("run turn", () => {
     }));
   });
 
-  it("retracts the live prose once the persisted reply is in the projection", async (ctx) => {
-    if (!db.available || !app) return ctx.skip();
-    await seedManagedRun("run-9");
-    await db.pool!.query("UPDATE runs SET status='running' WHERE id='run-9'");
+  it.each(TURN_STREAM_CLIENTS)("retracts the live prose once the persisted reply is in the projection (a client that takes %s)", async (takes, headers) => {
+    if (!db.available || !app) return;
+    const runId = `run-9-${takes}`;
+    await seedManagedRun(runId);
+    await db.pool!.query("UPDATE runs SET status='running' WHERE id=$1", [runId]);
     await db.pool!.query(
       `INSERT INTO sessions (id,space_id,user_id,status,created_at,updated_at) VALUES ('sess9',$1,$2,'active',now(),now())`, [SPACE, USER]);
 
-    const streaming = app.inject({ method: "GET", url: "/api/v1/runs/run-9/turn/stream" });
-    await tick();
-    publishChatTextDelta("run-9", "The answer.");
-    await tick(2);
-    await db.pool!.query(
-      `INSERT INTO messages (id,space_id,session_id,user_id,role,content,run_id,path_depth,branch_path,created_at)
-       VALUES ('m9',$1,'sess9',$2,'assistant','The answer.','run-9',0,'/',now())`, [SPACE, USER]);
-    await db.pool!.query("UPDATE sessions SET head_message_id='m9' WHERE id='sess9'");
-    await appendRunEvent("run-9", 0, "chat_completed", { status: "succeeded" });
-    await db.pool!.query("UPDATE runs SET status='succeeded' WHERE id='run-9'");
-
-    const frames = (await streaming).body
-      .split(/\n\n/)
-      .filter((frame) => frame.includes("data:"))
-      .map((frame) => JSON.parse(frame.split("data:")[1]!.trim()) as TurnStreamFrame);
+    const client = openTurnStream(`${await app.listen({ host: "127.0.0.1", port: 0 })}/api/v1/runs/${runId}/turn/stream`, headers);
+    try {
+      publishChatTextDelta(runId, "The ");
+      await client.until(() => liveTexts(client.frames).at(-1) === "The ");
+      publishChatTextDelta(runId, "answer.");
+      await client.until(() => liveTexts(client.frames).at(-1) === "The answer.");
+      await db.pool!.query(
+        `INSERT INTO messages (id,space_id,session_id,user_id,role,content,run_id,path_depth,branch_path,created_at)
+         VALUES ('m9',$1,'sess9',$2,'assistant','The answer.',$3,0,'/',now())`, [SPACE, USER, runId]);
+      await db.pool!.query("UPDATE sessions SET head_message_id='m9' WHERE id='sess9'");
+      await appendRunEvent(runId, 0, "chat_completed", { status: "succeeded" });
+      await db.pool!.query("UPDATE runs SET status='succeeded' WHERE id=$1", [runId]);
+      expect(await client.done).toBe(200);
+    } finally { client.abort(); }
 
     // The live copy is retracted with an empty text once its persisted twin
     // arrives, so a client that keeps it beside the list stops showing both.
-    expect(frames.some((frame) =>
-      frame.type === "turn.part_updated" && frame.part.type === "text"
-      && frame.part.streamed === true && frame.part.text === "")).toBe(true);
+    expect(client.frames.map((frame) => frame.data)).toContainEqual(expect.objectContaining({
+      type: "turn.part_updated", part: expect.objectContaining({ type: "text", streamed: true, text: "" }) }));
+    expect(receivedTurns(client.frames).at(-1)).toMatchObject({ live: null, turn: { state: "done", parts: [{ type: "text", text: "The answer." }] } });
+  });
+
+  it("sends each piece of a growing host reply once to a client that takes what a text went on with, and brings both kinds of client to the recorded turn", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    await seedManagedRun("run-grow");
+    await db.pool.query(
+      `INSERT INTO host_threads (id, workspace_mode, runtime_key, runtime_installation, agent_id, container_kind, container_user_id,
+                                 retired_vendor_session_ids, status, created_by_user_id, created_at, updated_at)
+       VALUES ('thread-grow', 'managed', 'claude_code', 'own', 'agent-run-grow', 'direct', $1, '[]'::jsonb, 'active', $1, now(), now())`, [USER]);
+    await db.pool.query(`UPDATE runs SET status='running', host_task_thread_id='thread-grow' WHERE id='run-grow'`);
+    const url = `${await app.listen({ host: "127.0.0.1", port: 0 })}/api/v1/runs/run-grow/turn`;
+    const clients = TURN_STREAM_CLIENTS.map(([, headers]) => openTurnStream(`${url}/stream`, headers));
+    const pieces = ["先看 README。\n", "再读 😀 文件。\n", "答案是 42。"];
+    try {
+      for (const [index, piece] of pieces.entries()) {
+        await db.pool.query(
+          `INSERT INTO host_thread_events (id, host_task_thread_id, run_id, event_index, event_type, text, created_at)
+           VALUES (gen_random_uuid()::text, 'thread-grow', 'run-grow', $1::int, 'assistant_text', $2, now() + $1::int * interval '1 minute')`, [index, piece]);
+        const text = pieces.slice(0, index + 1).join("");
+        for (const client of clients) await client.until(() => receivedTurns(client.frames).at(-1)?.turn.parts.some((part) => "text" in part && part.text === text) ?? false);
+      }
+      await db.pool.query("UPDATE runs SET status='succeeded' WHERE id='run-grow'");
+      for (const client of clients) expect(await client.done).toBe(200);
+      const recorded = await (await fetch(url)).json() as RunTurn;
+      expect(recorded.parts).toMatchObject([{ type: "text", text: pieces.join(""), marks: [{}, {}] }]);
+      for (const client of clients) expect(receivedTurns(client.frames).at(-1)!.turn).toMatchObject({ state: "done", parts: recorded.parts });
+    } finally { for (const client of clients) client.abort(); }
+    const [whole, appended] = clients;
+    expect(whole!.frames.map((frame) => frame.event)).not.toContain("turn.text_appended");
+    for (const [index, piece] of pieces.entries()) {
+      expect(appended!.text().split(JSON.stringify(piece).slice(1, -1))).toHaveLength(2);
+      // The time a later piece was written comes with it, and once as well.
+      if (index) expect(appended!.text().split(`"offset":${pieces.slice(0, index).join("").length}`)).toHaveLength(2);
+    }
+  });
+
+  it("sends the live prose whole again after a mid-stream snapshot and to whoever opens the stream later", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    await seedManagedRun("run-restart");
+    await db.pool.query("UPDATE runs SET status='running' WHERE id='run-restart'");
+    for (const index of [0, 1]) await appendRunEvent("run-restart", index, "tool_call_started", { status: "running", metadata: { call_id: `c${index}`, tool_name: "grep" } });
+    const url = `${await app.listen({ host: "127.0.0.1", port: 0 })}/api/v1/runs/run-restart/turn/stream`;
+    const [, headers] = TURN_STREAM_CLIENTS[1]!;
+    const opened = [openTurnStream(url, headers)];
+    const shows = (text: string) => Promise.all(opened.map((client) => client.until(() => liveTexts(client.frames).at(-1) === text)));
+    try {
+      // An emoji split between two flushes.
+      publishChatTextDelta("run-restart", "Reading \ud83d");
+      await shows("Reading \ud83d");
+      publishChatTextDelta("run-restart", "\ude00 the file");
+      await shows("Reading 😀 the file");
+      // A newer attempt has fewer steps, so the turn goes out again as a snapshot.
+      await db.pool.query(`INSERT INTO run_events(id,space_id,run_id,event_index,event_type,status,summary,attempt_number,metadata_json,created_at)
+        VALUES(gen_random_uuid(),$1,'run-restart',2,'warning','succeeded','retry',2,'{}',now())`, [SPACE]);
+      const [first] = opened;
+      await first!.until(() => first!.frames.filter((frame) => frame.event === "turn.snapshot").length === 2);
+      await shows("Reading 😀 the file");
+      opened.push(openTurnStream(url, headers));
+      await shows("Reading 😀 the file");
+      publishChatTextDelta("run-restart", " now");
+      await shows("Reading 😀 the file now");
+      const afterSnapshot = first!.frames.slice(first!.frames.findLastIndex((frame) => frame.event === "turn.snapshot") + 1);
+      expect(afterSnapshot.flatMap(({ event, data }) => event ? [data] : [])).toMatchObject([
+        { type: "turn.part_updated", part: { text: "Reading 😀 the file", streamed: true } },
+        { type: "turn.text_appended", streamed: true, from: 19, text: " now" },
+      ]);
+    } finally { for (const client of opened) client.abort(); }
   });
 });

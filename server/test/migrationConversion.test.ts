@@ -84,7 +84,7 @@ describe("root migration operations entrypoint", () => {
     expect(readFileSync(join(modeRoot, ".server.env"), "utf8")).toBe("SERVER_DATABASE_URL=postgresql://fixture\n");
   });
 
-  it.for([["prepare", "--from", "0001", "--name", "plan"], ["convert", "--host", "--target", "."]])("refuses host-side %s on a Node other than 24", (args) => {
+  it.for([["prepare", "--from", "0001", "--name", "plan"], ["convert", "--host", "--target", "."]])("refuses host-side %s on a Node other than 26", (args) => {
     const bin = join(root, "node-bin");
     mkdirSync(bin);
     writeFileSync(join(bin, "node"), "#!/bin/sh\necho 25.2.1\n", { mode: 0o755 });
@@ -92,7 +92,7 @@ describe("root migration operations entrypoint", () => {
       encoding: "utf8", cwd: root, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RAINVER_ROOT: join(root, "absent-runtime") },
     });
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("requires Node 24 (found: 25.2.1)");
+    expect(result.stderr).toContain("requires Node 26 (found: 25.2.1)");
     expect(existsSync(join(root, "absent-runtime"))).toBe(false);
   });
 

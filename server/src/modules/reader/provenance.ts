@@ -1,5 +1,6 @@
 import { ResearchCallSchema } from '@rainver/protocol';
-import { researchArtifactOriginSql } from '../projectResearch/researchArtifactAccess.js';
+import type { ProjectsElsewhere } from '../files/index.js';
+import { researchArtifactOriginSql } from '../access/researchArtifactOriginSql.js';
 import { lockSourceRetrievalRelease } from '../sources/retrievalReleaseLocks.js';
 import { HttpError, objectValue, type Queryable, type SpaceUserIdentity } from '../routeUtils/common.js';
 
@@ -91,10 +92,11 @@ async function discover(db: Queryable, spaceId: string, roots: readonly ReaderRe
  * conflict, never permission to follow another root. The caller then runs the
  * ordinary gate (`assertDocumentReadable`) inside the same transaction, so each
  * nested dependency is rechecked against its own canonical rule while held.
+ * `alsoProjects`, and those `elsewhere` in other Spaces, are of what else the write changes.
  */
-export async function lockReaderDocumentClosure(db: Queryable, identity: SpaceUserIdentity, roots: readonly ReaderReleaseRef[], reportIds: readonly string[] = []): Promise<void> {
+export async function lockReaderDocumentClosure(db: Queryable, identity: SpaceUserIdentity, roots: readonly ReaderReleaseRef[], reportIds: readonly string[] = [], alsoProjects: readonly string[] = [], elsewhere: readonly ProjectsElsewhere[] = []): Promise<void> {
   const before = await discover(db, identity.spaceId, roots, reportIds);
-  await lockSourceRetrievalRelease(db, identity.spaceId, identity.userId, before.release, before.projects);
+  await lockSourceRetrievalRelease(db, identity.spaceId, identity.userId, before.release, [...before.projects, ...alsoProjects], undefined, [], [], [], [], elsewhere);
   if (before.reports.length) await db.query('SELECT id FROM project_research_reports WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE', [identity.spaceId, before.reports]);
   if (before.operations.length) await db.query('SELECT id FROM project_operations WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE', [identity.spaceId, before.operations]);
   if (before.runs.length) {

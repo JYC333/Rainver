@@ -1,6 +1,7 @@
 import { isRunOutputCheck, KNOWN_VERIFIER_TYPES } from "./requiredOutputs.js";
 import {redactEvidenceText} from '../evidenceRedaction.js';
 import {verificationCommandArgv} from './commandArgv.js';
+import { createHash } from "node:crypto";
 import { basename, isAbsolute, } from "node:path";
 import type { RunMaterializationItemSummary } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
@@ -22,6 +23,7 @@ import { PgVerificationRepository, type VerificationPlanReader } from "./reposit
 import type { Queryable } from "../runRepositoryTypes.js";
 import type { CliExecutionResult } from "../localCliExecution.js";
 import { HostCommandVerificationExecutor } from "./hostCommandExecutor.js";
+import { arrayValue, finiteNumber, nonBlankString, objectValue } from "../../routeUtils/values.js";
 
 const MAX_COMMAND_TIMEOUT_SECONDS = 300;
 /** The verifiers whose answer comes from the workspace's git state. */
@@ -45,15 +47,24 @@ interface RawVerificationResult {
 interface ChangedFiles {
   paths: string[];
   error: string | null;
+  unanswered?: true;
 }
 
+/**
+ * No answer from the Host is not an answer. `waiting`: the command keeps its
+ * identity, and asking for it again yields the one result it has or will have.
+ * `lost`: whether it ran, ended or is still running cannot be learned.
+ */
+export type UnansweredCommand = "waiting" | "lost";
+export type VerificationCommandResult = CliExecutionResult & { unanswered?: UnansweredCommand };
 export interface VerificationCommandExecutor {
-  run(input: { runId: string; target: VerificationTarget; command: string[]; timeoutSeconds: number }): Promise<CliExecutionResult>;
+  /** With `commandId` the Host runs the command at most once, however often it is asked for it. */
+  run(input: { runId: string; target: VerificationTarget; command: string[]; timeoutSeconds: number; commandId?: string }): Promise<VerificationCommandResult>;
 }
 
 export class PgVerificationEngine {
   /** See `verifyTaskWorkspace`. */
-  verifyTaskWorkspace(input: { run: RunRecord; target: VerificationTarget; base_commit_sha: string; include_diagnostics?: boolean }): Promise<WorkspaceVerificationOutcome> {
+  verifyTaskWorkspace(input: WorkspaceVerificationInput): Promise<WorkspaceVerificationOutcome> {
     return verifyTaskWorkspace(this.planReader, this.commandExecutor, input);
   }
 
@@ -85,7 +96,7 @@ export class PgVerificationEngine {
     phase: "all" | "pre_materialization" | "post_materialization" = "all",
   ): Promise<VerificationResultRecord[]> {
     const plan = await this.planReader.getPlan(input.run, {
-      include_folder_defaults: recordValue(recordValue(input.run.model_override_json).chat_turn).schema_version !== "chat_turn.v1",
+      include_folder_defaults: objectValue(objectValue(input.run.model_override_json).chat_turn).schema_version !== "chat_turn.v1",
     });
     const declarations = buildVerificationDeclarations(
       input.run,
@@ -131,13 +142,110 @@ export interface WorkspaceVerificationCheck {
   summary: string;
   /** Private bounded command output for the assigned repair, excluded from progress. */
   diagnostics?: string;
+  /** This engine passed it earlier for the same bound tree, configuration and environment; it was not run again. */
+  reused?: true;
 }
 
 export interface WorkspaceVerificationOutcome {
   level?: 'project' | 'basic';
-  /** `not_required` when the Task declares no check a workspace can answer. */
-  status: "passed" | "failed" | "not_required";
+  /** `not_required` when the Task declares no check a workspace can answer;
+   * `plan_changed` when the declarations are not `approved_plan`, so nothing was run. */
+  status: "passed" | "failed" | "not_required" | "plan_changed";
   checks: WorkspaceVerificationCheck[];
+  /** Which declarations these checks answered; compare with `workspaceVerificationPlan`. */
+  plan?: string;
+  /** `unattended` only: a check has no result yet (`failed` says no more than that nothing passed here). */
+  unanswered?: UnansweredCommand;
+  /** `unattended` only: the Host stopped a command at its time limit. */
+  timed_out?: true;
+}
+
+/**
+ * Command results this engine already produced for the exact tree and
+ * environment being verified. The caller owns that binding and proves it before
+ * passing anything here; the engine only decides which commands it covers.
+ */
+export interface WorkspaceVerificationReuse {
+  /** Fingerprints of the commands that passed, in the order they ran. */
+  passed: readonly string[];
+  /** The candidate worktree they ran in still stands, with what they left in it. */
+  same_worktree: boolean;
+  /** Before a command runs, with those already passed: from here on it may have changed the worktree. */
+  begin?: (passed: string[], command: string) => Promise<void>;
+  /** Each time the unbroken run of passed commands grows, so an interruption resumes there. */
+  record?: (passed: string[]) => Promise<void>;
+  /** The identity under which the Host runs this command once; the same position in the same candidate always gets the same. */
+  command_id?: (position: number, command: string) => string;
+}
+
+export interface WorkspaceVerificationInput {
+  run: RunRecord;
+  target: VerificationTarget;
+  base_commit_sha: string;
+  include_diagnostics?: boolean;
+  /** Nobody reviews the result before it is published: a declared command is
+   * required (file and git checks alone answer `not_required`), and the first
+   * check that does not pass ends the round, because nothing after it can
+   * change the answer. Checks left out are reported as skipped. */
+  unattended?: boolean;
+  reuse?: WorkspaceVerificationReuse;
+  /** The `workspaceVerificationPlan` the caller decided on. The declarations
+   * actually read must equal it before anything reaches the Host. */
+  approved_plan?: string;
+}
+
+const COMMAND_VERIFIERS = new Set(["command", "test", "lint", "typecheck"]);
+
+async function workspaceDeclarations(planReader: VerificationPlanReader, run: RunRecord): Promise<VerificationDeclaration[]> {
+  return buildVerificationDeclarations(run, await planReader.getPlan(run), [])
+    .filter((declaration) => WORKSPACE_VERIFIER_TYPES.has(declaration.verifier_type));
+}
+
+/** Whether the configuration declares a command that can judge a merged tree. File and git checks alone cannot. */
+export async function declaresWorkspaceCommand(planReader: VerificationPlanReader, run: RunRecord): Promise<boolean> {
+  return declaresCommand(await workspaceDeclarations(planReader, run));
+}
+
+function declaresCommand(declarations: readonly VerificationDeclaration[]): boolean {
+  return declarations.some((declaration) => COMMAND_VERIFIERS.has(declaration.verifier_type) && declaration.config.command !== undefined);
+}
+
+/**
+ * Identifies the effective declarations as they stand now: every workspace
+ * check with its configuration, in order. A passed outcome is evidence for a
+ * publication only while this still equals its `plan`.
+ */
+export async function workspaceVerificationPlan(planReader: VerificationPlanReader, run: RunRecord): Promise<string> {
+  return planFingerprint(await workspaceDeclarations(planReader, run));
+}
+
+function planFingerprint(declarations: readonly VerificationDeclaration[]): string {
+  return createHash("sha256").update(stableJson(declarations.map(declarationFingerprint))).digest("hex");
+}
+
+function declarationFingerprint(declaration: VerificationDeclaration): string {
+  return createHash("sha256")
+    .update(stableJson([VERIFICATION_ENGINE_VERSION, declaration.verifier_type, declaration.config]))
+    .digest("hex");
+}
+
+/**
+ * How many leading commands earlier results cover. Commands run in order in one
+ * worktree and a later one may need what an earlier one built, so only an
+ * unbroken leading run is reusable, and in a fresh worktree only the complete,
+ * unchanged list: then nothing is left that could miss the skipped output.
+ */
+function reusableCommands(commands: readonly string[], reuse: WorkspaceVerificationReuse | undefined): number {
+  if (!reuse) return 0;
+  let covered = 0;
+  while (covered < commands.length && commands[covered] === reuse.passed[covered]) covered += 1;
+  return reuse.same_worktree || (covered === commands.length && covered === reuse.passed.length) ? covered : 0;
+}
+
+/** One reading of the declarations: their plan and, in order, the fingerprints and kinds of their commands. */
+export async function workspaceVerificationCommands(planReader: VerificationPlanReader, run: RunRecord): Promise<{ plan: string; commands: string[]; kinds: string[] }> {
+  const declarations = await workspaceDeclarations(planReader, run), commands = declarations.filter((declaration) => COMMAND_VERIFIERS.has(declaration.verifier_type));
+  return { plan: planFingerprint(declarations), commands: commands.map(declarationFingerprint), kinds: commands.map((declaration) => declaration.verifier_type) };
 }
 
 /**
@@ -149,16 +257,22 @@ export interface WorkspaceVerificationOutcome {
  * verification already happened, and this is a different question about a
  * different tree. Git-backed checks compare against `base_commit_sha`, the
  * main branch the Task commit now sits on.
+ *
+ * With `reuse`, commands already passed for the same bound subject are not run
+ * again; file and git checks always are. In a fresh worktree a required file
+ * may be missing only because the command that builds it was not repeated, so
+ * that failure alone runs everything afresh. Nothing else is repeated: the
+ * worktree the commands ran in still holds their output, and git checks read
+ * the tree as it was before any command.
  */
 export async function verifyTaskWorkspace(
   planReader: VerificationPlanReader,
   commandExecutor: VerificationCommandExecutor | undefined,
-  input: { run: RunRecord; target: VerificationTarget; base_commit_sha: string; include_diagnostics?: boolean },
+  input: WorkspaceVerificationInput,
 ): Promise<WorkspaceVerificationOutcome> {
-  const plan = await planReader.getPlan(input.run);
-  const declarations = buildVerificationDeclarations(input.run, plan, [])
-    .filter((declaration) => WORKSPACE_VERIFIER_TYPES.has(declaration.verifier_type));
-  if (declarations.length === 0) return { status: "not_required", checks: [] };
+  const declarations = await workspaceDeclarations(planReader, input.run);
+  if (input.approved_plan !== undefined && planFingerprint(declarations) !== input.approved_plan) return { status: "plan_changed", checks: [] };
+  if (declarations.length === 0 || (input.unattended && !declaresCommand(declarations))) return { status: "not_required", checks: [] };
   const verificationInput: VerificationInput = {
     run: input.run,
     execution_target: input.target,
@@ -169,15 +283,45 @@ export async function verifyTaskWorkspace(
   const changed = declarations.some((declaration) => GIT_BACKED_VERIFIERS.has(declaration.verifier_type))
     ? await changedFiles(input.run.id, input.target, input.base_commit_sha, commandExecutor)
     : { paths: [], error: null };
+  // Nothing ran yet, and reading changes nothing: ask again later.
+  if (input.unattended && changed.unanswered) return { status: "failed", checks: [], plan: planFingerprint(declarations), unanswered: "waiting" };
   const checks: WorkspaceVerificationCheck[] = [];
+  const commands = declarations.filter((declaration) => COMMAND_VERIFIERS.has(declaration.verifier_type));
+  const fingerprints = commands.map(declarationFingerprint);
+  const covered = reusableCommands(fingerprints, input.reuse);
+  let unbroken = covered;
+  let unanswered: UnansweredCommand | undefined, timedOut = false;
   for (const declaration of declarations) {
-    const result = await evaluateDeclaration(verificationInput, declaration, changed, commandExecutor);
+    if (input.unattended && checks.some((check) => check.status !== "passed")) {
+      checks.push({ verifier_type: declaration.verifier_type, key: declaration.key, status: "skipped", summary: `${declaration.verifier_type} was not run because an earlier check did not pass.` });
+      continue;
+    }
+    const position = commands.indexOf(declaration);
+    if (position >= 0 && position < covered) {
+      checks.push({ verifier_type: declaration.verifier_type, key: declaration.key, status: "passed", summary: `${declaration.verifier_type} command passed earlier for this exact tree and environment.`, reused: true });
+      continue;
+    }
+    if (position >= 0) await input.reuse?.begin?.(fingerprints.slice(0, unbroken), fingerprints[position]!);
+    const commandId = position >= 0 ? input.reuse?.command_id?.(position, fingerprints[position]!) : undefined;
+    const executor = commandId && commandExecutor ? { run: (command: Parameters<VerificationCommandExecutor["run"]>[0]) => commandExecutor.run({ ...command, commandId }) } : commandExecutor;
+    const result = await evaluateDeclaration(verificationInput, declaration, changed, executor);
+    if (input.unattended) {
+      if (result.details_json.unanswered === "waiting" || result.details_json.unanswered === "lost") unanswered = result.details_json.unanswered;
+      if (position >= 0 && result.details_json.timed_out === true) timedOut = true;
+    }
+    if (position >= 0 && position === unbroken && result.status === "passed") {
+      unbroken += 1;
+      await input.reuse?.record?.(fingerprints.slice(0, unbroken));
+    }
     checks.push({ verifier_type: result.verifier_type, key: result.key, status: result.status, summary: result.summary, ...(input.include_diagnostics&&typeof result.details_json.command_diagnostics==='string'?{diagnostics:result.details_json.command_diagnostics}:{}) });
   }
   // A skipped check (a missing recipe) is not a pass: the gate is what the
   // Task declared, and a check that could not run did not say yes.
   const passed = checks.every((check) => check.status === "passed");
-  return { status: passed ? "passed" : "failed", checks };
+  const missingOutput = covered > 0 && !input.reuse!.same_worktree
+    && checks.some((check) => check.verifier_type === "file_exists" && check.status === "failed");
+  if (missingOutput) return verifyTaskWorkspace(planReader, commandExecutor, { ...input, reuse: { ...input.reuse!, passed: [] } });
+  return { status: passed ? "passed" : "failed", checks, plan: planFingerprint(declarations), ...(unanswered ? { unanswered } : {}), ...(timedOut && !unanswered ? { timed_out: true as const } : {}) };
 }
 
 export function buildVerificationDeclarations(
@@ -186,14 +330,20 @@ export function buildVerificationDeclarations(
   materializationItems: RunMaterializationItemSummary[],
 ): VerificationDeclaration[] {
   const declarations: VerificationDeclaration[] = [];
-  const contract = recordValue(run.contract_snapshot_json);
-  const acceptance = recordValue(contract.acceptance_criteria_json);
-  const routeHints = recordValue(contract.route_hints_json);
+  const contract = objectValue(run.contract_snapshot_json);
+  const acceptance = objectValue(contract.acceptance_criteria_json);
+  const routeHints = objectValue(contract.route_hints_json);
 
   addCheckList(declarations, contract.acceptance_criteria_json);
   addCheckList(declarations, acceptance.checks ?? acceptance.verifiers ?? acceptance.validation);
   addCheckList(declarations, routeHints.verification ?? routeHints.verifications);
   addCommandList(declarations, plan.commands, undefined, plan.timeout_seconds);
+  if (plan.merge_commands) {
+    addCommandList(declarations, plan.merge_commands, "command");
+    if (Array.isArray(plan.forbidden_paths) && plan.forbidden_paths.length) {
+      addDeclaration(declarations, "no_forbidden_change", "merge:forbidden_paths", { forbidden_paths: plan.forbidden_paths });
+    }
+  }
 
   if (!hasExecutableCommandDeclarations(declarations)) {
     addCommandList(declarations, plan.profile_test_commands, "test");
@@ -224,9 +374,9 @@ export function buildVerificationDeclarations(
 export function hasDeclaredVerificationChecks(
   run: Pick<RunRecord, "contract_snapshot_json" | "output_json">,
 ): boolean {
-  const contract = recordValue(run.contract_snapshot_json);
-  const acceptance = recordValue(contract.acceptance_criteria_json);
-  const routeHints = recordValue(contract.route_hints_json);
+  const contract = objectValue(run.contract_snapshot_json);
+  const acceptance = objectValue(contract.acceptance_criteria_json);
+  const routeHints = objectValue(contract.route_hints_json);
   // The same parse `buildVerificationDeclarations` runs on the contract, so
   // "declared" means "would build a check": a list of prose criteria builds
   // none, and a successful Run must not be recorded as missing a verification
@@ -280,15 +430,15 @@ export function summarizeVerificationResults(
 export function verifyEvaluationOutput(outputJson: unknown, recipe: Record<string, unknown>): EvaluationVerificationResult {
   const checks = Array.isArray(recipe.checks) ? recipe.checks : [];
   const results = checks.map((check, index) => {
-    const declaration = recordValue(check);
-    const type = stringValue(declaration.type ?? declaration.verifier_type) ?? "";
+    const declaration = objectValue(check);
+    const type = nonBlankString(declaration.type ?? declaration.verifier_type) ?? "";
     if (type === "output_schema") {
       const result = schemaResult(outputJson, declaration.schema, "Output schema passed.", "Output schema failed.");
       return {
         type,
         status: result.status,
         summary: result.summary ?? `output_schema check ${index + 1} completed.`,
-        details: recordValue(result.details_json),
+        details: objectValue(result.details_json),
       };
     }
     if (type === "exact_json") {
@@ -359,9 +509,9 @@ function addRequiredCheckList(declarations: VerificationDeclaration[], value: un
     const type = typeof item === "string"
       ? item.split(":", 1)[0]
       : item && typeof item === "object" && !Array.isArray(item)
-        ? stringValue((item as Record<string, unknown>).verifier_type)
-          ?? stringValue((item as Record<string, unknown>).type)
-          ?? stringValue((item as Record<string, unknown>).kind)
+        ? nonBlankString((item as Record<string, unknown>).verifier_type)
+          ?? nonBlankString((item as Record<string, unknown>).type)
+          ?? nonBlankString((item as Record<string, unknown>).kind)
         : null;
     if (type && ["command", "test", "lint", "typecheck"].includes(type)
       && declarations.some((declaration) => declaration.verifier_type === type && declaration.config.command !== undefined)) {
@@ -381,13 +531,13 @@ function addCheck(declarations: VerificationDeclaration[], value: unknown): void
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const record = value as Record<string, unknown>;
-  const type = stringValue(record.verifier_type) ?? stringValue(record.type) ?? stringValue(record.kind);
+  const type = nonBlankString(record.verifier_type) ?? nonBlankString(record.type) ?? nonBlankString(record.kind);
   if (!type) return;
   const config = { ...record };
   delete config.verifier_type;
   delete config.type;
   delete config.kind;
-  const key = stringValue(record.id) ?? stringValue(record.name) ?? `check:${type}:${declarations.length}`;
+  const key = nonBlankString(record.id) ?? nonBlankString(record.name) ?? `check:${type}:${declarations.length}`;
   addDeclaration(declarations, type, key, config);
 }
 
@@ -427,8 +577,8 @@ function addCommandList(
     const record = item as Record<string, unknown>;
     const command = record.command ?? record.argv ?? record.value;
     if (command === undefined) continue;
-    const type = stringValue(record.verifier_type)
-      ?? stringValue(record.type)
+    const type = nonBlankString(record.verifier_type)
+      ?? nonBlankString(record.type)
       ?? defaultType
       ?? inferredCommandType(command);
     const config: Record<string, unknown> = { ...record, command };
@@ -452,7 +602,7 @@ function addDeclaration(
 
 function runRequiredOutputs(contract: Record<string, unknown>): unknown[] {
   const outputs = arrayValue(contract.required_outputs_json);
-  const fromTask = recordValue(contract.source).kind === "task";
+  const fromTask = objectValue(contract.source).kind === "task";
   return outputs.flatMap<unknown>((item) => {
     if (fromTask && !isRunOutputCheck(item)) return [];
     if (typeof item !== "string") return [item];
@@ -478,9 +628,9 @@ function inferredCommandType(command: unknown): string {
 }
 
 function hasCollectedPatchInOutput(value: unknown): boolean {
-  const output = recordValue(value);
+  const output = objectValue(value);
   return arrayValue(output.materialization).some((item) => {
-    const record = recordValue(item);
+    const record = objectValue(item);
     return record.kind === "code_patch" && ["succeeded", "warning"].includes(String(record.status));
   });
 }
@@ -552,7 +702,7 @@ async function evaluateByType(
   if (type === "recipe_ref") {
     return {
       status: "error",
-      summary: `Verification recipe '${stringValue(declaration.config.recipe_ref) ?? "unknown"}' could not be resolved in this space.`,
+      summary: `Verification recipe '${nonBlankString(declaration.config.recipe_ref) ?? "unknown"}' could not be resolved in this space.`,
       evidence_refs_json: { source: "validation_recipe", recipe_ref: declaration.config.recipe_ref },
       details_json: { implementation_status: "recipe_not_found" },
     };
@@ -575,7 +725,7 @@ async function evaluateCommand(
   if (!executor) return unavailable("Host command verification is unavailable.");
   const command = verificationCommandArgv(declaration.config.command);
   if(!command)return unavailable('Invalid validation command: use one executable with quoted arguments, without shell operators, environment expansion or empty arguments.');
-  const requestedTimeout = numberValue(declaration.config.timeout_seconds);
+  const requestedTimeout = finiteNumber(declaration.config.timeout_seconds);
   const timeout = Math.min(
     MAX_COMMAND_TIMEOUT_SECONDS,
     Math.max(1, requestedTimeout ?? MAX_COMMAND_TIMEOUT_SECONDS),
@@ -620,6 +770,7 @@ async function evaluateCommand(
       exit_code: execution.returncode,
       timed_out: execution.timed_out,
       failure_code: execution.failure_code ?? null,
+      ...(execution.unanswered ? { unanswered: execution.unanswered } : {}),
       duration_ms: Date.now() - started,
       ...(said ? { host_message: said } : {}),
       ...(diagnostics?{command_diagnostics:diagnostics}:{}),
@@ -638,13 +789,15 @@ async function evaluateFileExistsAsync(
   config: Record<string, unknown>,
   executor?: VerificationCommandExecutor,
 ): Promise<Omit<RawVerificationResult, "started_at" | "completed_at" | "verifier_type" | "key">> {
-  const path = stringValue(config.path) ?? stringValue(config.value);
+  const path = nonBlankString(config.path) ?? nonBlankString(config.value);
   if (!target) return unavailable("An execution host workspace is required for file_exists verification.");
   if (!executor) return unavailable("Host command verification is unavailable.");
   if (!path || !safeRelativePath(path)) return unavailable("file_exists requires a safe relative path.");
   const execution = await executor.run({ runId, target, command: ["test", "-e", path], timeoutSeconds: 30 });
   if (execution.failure_code || execution.timed_out) {
-    return unavailable(`file_exists verification could not reach the execution host: ${execution.stderr || execution.failure_code || "timed out"}`);
+    const result = unavailable(`file_exists verification could not reach the execution host: ${execution.stderr || execution.failure_code || "timed out"}`);
+    // It changes nothing, so it can simply be asked again.
+    return execution.unanswered ? { ...result, details_json: { ...result.details_json, unanswered: "waiting" } } : result;
   }
   const exists = execution.returncode === 0;
   return {
@@ -660,7 +813,7 @@ function evaluateFileChanged(
   config: Record<string, unknown>,
 ): Omit<RawVerificationResult, "started_at" | "completed_at" | "verifier_type" | "key"> {
   if (changed.error) return unavailable(changed.error);
-  const requested = stringValue(config.path);
+  const requested = nonBlankString(config.path);
   const matched = changed.paths.filter((path) => !requested || requested === "*" || matchesPath(path, requested));
   return {
     status: matched.length > 0 ? "passed" : "failed",
@@ -708,13 +861,13 @@ function evaluateArtifactExists(
   items: RunMaterializationItemSummary[],
   config: Record<string, unknown>,
 ): Omit<RawVerificationResult, "started_at" | "completed_at" | "verifier_type" | "key"> {
-  const expectedTitle = stringValue(config.title) ?? stringValue(config.name);
-  const expectedType = stringValue(config.artifact_type) ?? stringValue(config.artifactType);
+  const expectedTitle = nonBlankString(config.title) ?? nonBlankString(config.name);
+  const expectedType = nonBlankString(config.artifact_type) ?? nonBlankString(config.artifactType);
   const candidates = items.filter((item) => item.kind === "artifact" && item.status === "succeeded");
   const matched = candidates.filter((item) => {
-    const metadata = recordValue(item.metadata_json);
-    return (!expectedTitle || stringValue(metadata.title) === expectedTitle)
-      && (!expectedType || stringValue(metadata.artifact_type) === expectedType);
+    const metadata = objectValue(item.metadata_json);
+    return (!expectedTitle || nonBlankString(metadata.title) === expectedTitle)
+      && (!expectedType || nonBlankString(metadata.artifact_type) === expectedType);
   });
   return {
     status: matched.length > 0 ? "passed" : "failed",
@@ -728,13 +881,13 @@ function evaluateProposalCreated(
   items: RunMaterializationItemSummary[],
   config: Record<string, unknown>,
 ): Omit<RawVerificationResult, "started_at" | "completed_at" | "verifier_type" | "key"> {
-  const expectedType = stringValue(config.proposal_type) ?? stringValue(config.type);
+  const expectedType = nonBlankString(config.proposal_type) ?? nonBlankString(config.type);
   const candidates = items.filter(
     (item) => ["proposal", "code_patch"].includes(item.kind) && item.status === "succeeded" && Boolean(item.proposal_id),
   );
   const matched = candidates.filter((item) => {
-    const metadata = recordValue(item.metadata_json);
-    return !expectedType || item.kind === "code_patch" || stringValue(metadata.proposal_type) === expectedType;
+    const metadata = objectValue(item.metadata_json);
+    return !expectedType || item.kind === "code_patch" || nonBlankString(metadata.proposal_type) === expectedType;
   });
   return {
     status: matched.length > 0 ? "passed" : "failed",
@@ -748,11 +901,11 @@ function evaluateArtifactSchema(
   outputJson: unknown,
   config: Record<string, unknown>,
 ): Omit<RawVerificationResult, "started_at" | "completed_at" | "verifier_type" | "key"> {
-  const artifacts = arrayValue(recordValue(outputJson).artifacts);
-  const index = numberValue(config.index);
+  const artifacts = arrayValue(objectValue(outputJson).artifacts);
+  const index = finiteNumber(config.index);
   const candidate = index === null ? artifacts[0] : artifacts[index];
   if (!candidate) return failed("Expected output artifact was not present.");
-  const content = stringValue(recordValue(candidate).content);
+  const content = nonBlankString(objectValue(candidate).content);
   if (content === null) return unavailable("Artifact schema verification requires inline artifact content.");
   let parsed: unknown;
   try {
@@ -788,7 +941,7 @@ function schemaResult(
 }
 
 function validateSchema(value: unknown, schema: Record<string, unknown>, path: string, errors: string[]): void {
-  const type = stringValue(schema.type);
+  const type = nonBlankString(schema.type);
   if (type && !matchesJsonType(value, type)) errors.push(`${path}:type:${type}`);
   if (Array.isArray(schema.enum) && !schema.enum.some((candidate) => JSON.stringify(candidate) === JSON.stringify(value))) {
     errors.push(`${path}:enum`);
@@ -803,7 +956,7 @@ function validateSchema(value: unknown, schema: Record<string, unknown>, path: s
     for (const required of stringArray(schema.required)) {
       if (!Object.hasOwn(object, required)) errors.push(`${path}.${required}:required`);
     }
-    const properties = recordValue(schema.properties);
+    const properties = objectValue(schema.properties);
     for (const [key, childSchema] of Object.entries(properties)) {
       if (Object.hasOwn(object, key) && childSchema && typeof childSchema === "object") {
         validateSchema(object[key], childSchema as Record<string, unknown>, `${path}.${key}`, errors);
@@ -840,6 +993,7 @@ async function changedFiles(
     const status = await executor.run({
       runId, target, command: ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], timeoutSeconds: 30,
     });
+    if (diff.unanswered || status.unanswered) return { paths: [], error: "The execution host did not answer the Git inspection.", unanswered: true };
     if (diff.returncode !== 0 || status.returncode !== 0 || diff.failure_code || status.failure_code || diff.timed_out || status.timed_out) throw new Error("git failed or returned incomplete evidence");
     const paths = new Set<string>();
     for (const value of diff.stdout.split("\0")) if (value) paths.add(normalizeGitPath(value));
@@ -953,24 +1107,6 @@ function normalizeGitPath(value: string): string {
 
 function stringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
-function numberValue(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
 }
 
 function stableJson(value: unknown): string {

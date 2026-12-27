@@ -71,7 +71,7 @@ describe("projectResearchReportReferenceResolver", () => {
   class ReferenceDb implements Queryable {
     constructor(private readonly sourceRows: Record<string, unknown>[]) {}
     async query<Row = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) {
-      expect(sql).toContain("content_access_grants");
+      expect(sql).toContain("access_grants($3, 'source_item')");
       expect(sql).toContain("allowed_reader_user_ids");
       expect(params.slice(1)).toEqual(["space-1", "user-1"]);
       const sourceId = params[0]

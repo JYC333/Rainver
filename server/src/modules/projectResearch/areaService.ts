@@ -1,3 +1,4 @@
+import { asNoteAgentReader } from "../access/noteAgentPrivacy.js";
 import {recordDetailRead} from '../contentAccess/audit.js';
 import {ResearchContentReadAuditError} from './workspaceErrors.js';
 import {assertResearchReportCallReadable} from './reportAccess.js';
@@ -11,7 +12,7 @@ import { assertProjectReadable, assertProjectWriter, canWriteProject, lockActive
 import { ProjectCorpusRepository } from "../projects/corpusRepository.js";
 import { sourceItemFullContentReadClause, sourceItemReadableClause } from "../sources/sourceItemAccess.js";
 import { lockSourceLineageEntries, sourceLineageReadable, sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
-import { lineageConnectionIds } from "../retrieval/objectSourceConnections.js";
+import { lineageConnectionIds } from "../retrieval/objectLineageRead.js";
 import { inheritNoteSourceLineage, recordNoteSourceItemLineage, sourceItemLineagePins } from "../knowledge/noteSourceLineage.js";
 import type { ServerConfig } from "../../config.js";
 import { ProjectResearchExecutionProfileService } from "./executionProfileService.js";
@@ -19,7 +20,7 @@ import {withRunTerminalOwner} from '../systemActions/operations/proposalTransiti
 import {canonicalRunOutput} from '../runs/orchestrationResults.js';
 import {NotebookChatMutationError,NotebookChatBudgetError} from './notebookChatErrors.js';
 import {authorizeNotebookChatAttempt} from './notebookChatAdmission.js';
-import {authorizeResearchAdhocAttempt} from './adhocOperation.js';
+import { authorizeResearchAdhocAttempt } from "./adhocAttemptAuthority.js";
 import {assertResearchProviderSourceEgress,assertResearchNoteSourceAudience,assertResearchProjectSourceAudience,freezeSourceItemConnections,frozenResearchSourcePins,parseSourceItemConnections} from './providerSourceAccess.js';
 import { enqueueProviderTaskRunJob, providerTaskRunPreparers } from "../runs/providerTaskRunHandler.js";
 import { PgRunRepository } from "../runs/repository.js";
@@ -33,6 +34,7 @@ import { assertWritableSpaceObject } from "../knowledge/knowledgeWriteAccess.js"
 import { ensureProjectNotesFolder } from "../knowledge/noteProjectFolders.js";
 import { NOTEBOOK_SECTION_KEYS, SECTION_LABELS, resolveNotebookNote, resolveNotebookNotes, type NotebookNoteRow, type SectionKey } from "./notebookNotes.js";
 import { isNoteProjectRole, type NoteProjectRole } from "../knowledge/noteProjectRoles.js";
+import { stringArray } from '../routeUtils/values.js';
 
 export { SECTION_LABELS };
 
@@ -477,7 +479,7 @@ export class ProjectResearchAreaService {
     const resolved = await new ProjectResearchExecutionProfileService(this.db, this.config)
       .resolveProvider(identity, { modelProviderId: optionalString(execution.model_provider_id), modelName: optionalString(execution.model_name) });
 
-    const notes = (await this.listProjectNotes(identity, projectId)).filter((note) => !note.body_withheld);
+    const notes = (await asNoteAgentReader({}, () => this.listProjectNotes(identity, projectId))).filter((note) => !note.body_withheld);
     const notebookText = notes.map((note) => {
       const blocks = pmBlocksText(note.content_json ?? { type: "doc", content: [] });
       return `## [${note.id}] ${note.title} (base version ${note.version}, ${blocks.length} blocks)\n${blocks.map((value, index) => `[${index}] ${value || "(empty)"}`).join("\n") || "(empty document)"}`;
@@ -734,7 +736,7 @@ export class ProjectResearchAreaService {
       await service.ensureArea(scope, input.spaceId, input.projectId);
       const sections: Record<SectionKey, string> = {
         understanding: [text(input.report.summary, 20_000), ...arrayObjects(input.report.findings).map((v) => `- ${text(v.title, 1000) || text(v.claim, 1000)} ${text(v.detail, 4000)}`)].filter(Boolean).join("\n\n"),
-        questions: arrayStrings(input.report.limitations).map((v) => `- ${v}`).join("\n"),
+        questions: stringArray(input.report.limitations).map((v) => `- ${v}`).join("\n"),
         ideas: arrayObjects(input.report.ideas).map((v) => `- ${text(v.title, 1000) || text(v.idea, 1000)} ${text(v.detail, 4000)}`).join("\n"), experiments: "",
       };
       const reportRefs = collectSourceItemRefs(input.report);
@@ -753,7 +755,7 @@ export class ProjectResearchAreaService {
       }
       const actions = [
         ...arrayObjects(input.report.ideas).map((idea) => text(idea.title, 1000) || text(idea.idea, 1000) || text(idea.detail, 2000)),
-        ...arrayStrings(input.report.limitations).map((limitation) => `Resolve limitation: ${limitation}`),
+        ...stringArray(input.report.limitations).map((limitation) => `Resolve limitation: ${limitation}`),
       ].filter(Boolean);
       if (actions.length) {
         const existing = await db.query(`SELECT 1 FROM research_checklist_items WHERE space_id=$1 AND project_id=$2 AND origin_run_id=$3 LIMIT 1`, [input.spaceId, input.projectId, input.runId]);
@@ -976,7 +978,6 @@ export class ProjectResearchAreaService {
 }
 
 function text(value: unknown, max: number): string { return typeof value === "string" ? value.trim().slice(0, max) : ""; }
-function arrayStrings(value: unknown): string[] { return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []; }
 function arrayObjects(value: unknown): Record<string, unknown>[] { return Array.isArray(value) ? value.map(objectValue) : []; }
 function collectSourceItemRefs(value: unknown, refs = new Set<string>()): string[] {
   if (Array.isArray(value)) for (const item of value) collectSourceItemRefs(item, refs);

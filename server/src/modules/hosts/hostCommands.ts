@@ -2,7 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {HostCommandStatusSchema,type HostCommandKind,type HostCommandReceipt,type HostCommandStatus,type HostCommandStatusValue} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import {canWriteProject} from '../projects/access.js';
 

@@ -16,6 +16,7 @@ import { OrdinaryToolsHostReportSchema } from "./ordinaryTools.js";
 import { OrdinaryToolAccountsCapabilitySchema, OrdinaryToolsRunCapabilitySchema } from "./ordinaryToolAccounts.js";
 import { RuntimePromptCapabilitiesSchema, type RuntimePromptCapabilities } from "./conversationInput.js";
 import { AcpRuntimeInfoSchema } from "./acp.js";
+import { NativeAccountsCapabilitySchema, RuntimeNativeAccountSchema } from "./nativeAccounts.js";
 
 export const RuntimeOptionChoiceSchema = z.object({
   value: z.string(),
@@ -249,8 +250,10 @@ export const RuntimeAccountSchema = z.object({
 export type RuntimeAccount = z.infer<typeof RuntimeAccountSchema>;
 
 export const RuntimeInstallationSchema = z.object({
-  /** `own` or `managed:<version>`. */
+  /** `own` or `managed:<version>`, with `~<account id>` for an added account (`nativeAccounts.ts`). */
   id: z.string(),
+  /** Present only on an added account; the copy's own login has none. */
+  native_account: RuntimeNativeAccountSchema.optional(),
   version: z.string().nullable(),
   /** Version reported by the selected native CLI. */
   runtime_version: z.string().nullable().optional(),
@@ -268,6 +271,8 @@ export const RuntimeInstallationSchema = z.object({
    * what an Agent session really gets. Absent otherwise.
    */
   login_unshareable: z.literal(true).optional(),
+  /** The daemon can run this copy's own logout although its adapter declares no login command. */
+  logout_available: z.literal(true).optional(),
   /** Native CLI rollback version for repository bridges, Agent package version otherwise. */
   rollback_version: z.string().nullable().optional(),
   /**
@@ -287,9 +292,13 @@ export const HostCapabilitiesSchema = z.object({
   development_verification: DevelopmentVerificationHostCapabilitySchema.optional(),
   /** Native integration supports the `rebase` publication strategy. */
   native_workspace_rebase:z.literal(true).optional(),
+  /** The controlled `prepare` replays a rebase plan into its isolated candidate, without an Agent session. */
+  controlled_workspace_rebase:z.literal(true).optional(),
+  /** `workspace_integration` answers the read-only `preview`. */
+  workspace_merge_preview:z.literal(true).optional(),
   antigravity_own_updates: z.literal(true).optional(),
   managed_cli_updates: z.literal(true).optional(),
-  workspace_read_only: z.object({supported:z.boolean(),mechanism:z.literal("bwrap-v1"),reason:z.string().nullable()}).optional(),
+  workspace_read_only: z.object({supported:z.boolean(),mechanism:z.literal("bwrap-v1"),reason:z.string().nullable(),/** Launches with `isolation.observe`, beside writers of the same workspace. */observe:z.literal(1).optional()}).optional(),
   /** PATH binaries the daemon found (vendor CLIs and git), for display only. */
   runtimes: z.array(z.string()),
   versions: z.record(z.string(), z.string()),
@@ -334,6 +343,12 @@ export const HostCapabilitiesSchema = z.object({
    */
   host_command_receipts: z.literal(1).optional(),
   /**
+   * `host_command` also takes `command_run`: a verification command whose
+   * answer was lost is asked for again by its id instead of being run again.
+   * Absent: an unanswered command has an unknown end.
+   */
+  verification_command_receipts: z.literal(1).optional(),
+  /**
    * `model_channel: 1`: a strict Host can launch a provider-bound Run with
    * egress `none` and a single model channel (`HostLaunchModelChannelSchema`).
    * Absent: the control plane never selects that path, so sensitive plugin
@@ -342,6 +357,10 @@ export const HostCapabilitiesSchema = z.object({
   model_channel: z.literal(1).optional(),
   /** Codex and Claude Code can be signed in without a terminal (`guidedLogin.ts`). Absent: only the terminal login is offered. */
   guided_login: z.literal(1).optional(),
+  /** The same for Antigravity. Absent: only the login methods its CLI offers. */
+  antigravity_guided_login: z.literal(1).optional(),
+  /** Several vendor accounts per CLI copy (`nativeAccounts.ts`). Absent: this Host must be updated first. */
+  native_accounts: NativeAccountsCapabilitySchema.optional(),
 });
 export type HostCapabilities = z.infer<typeof HostCapabilitiesSchema>;
 
@@ -356,7 +375,7 @@ export type HostExecutionTargetLocation = z.infer<typeof HostExecutionTargetLoca
 
 /** A copy as an execution choice: enough to say which version runs and what its own account can do for an Agent. */
 export const HostExecutionTargetInstallationSchema = RuntimeInstallationSchema
-  .pick({ id: true, version: true, logged_in: true, runtime_version: true, login_unshareable: true })
+  .pick({ id: true, version: true, logged_in: true, runtime_version: true, login_unshareable: true, native_account: true })
   .extend({
     /** How many models the copy itself listed at its last report; null when it listed none it could confirm. */
     native_model_count: z.number().int().nonnegative().nullable().optional(),
@@ -488,7 +507,26 @@ export const SubscriptionAccountDisplaySchema = z.object({
 }).strict();
 export type SubscriptionAccountDisplay = z.infer<typeof SubscriptionAccountDisplaySchema>;
 
+/**
+ * `quota.error` when the vendor holds an account back until its owner confirms
+ * it on the vendor's own page. Signing in again does not help.
+ */
+export const ACCOUNT_VERIFICATION_REQUIRED = "account_verification_required";
+
+/** The vendor's page for that; nothing but a Google account page is ever offered. */
+export function isAccountVerificationUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && url.hostname === "accounts.google.com" && !url.port && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+export const AccountVerificationUrlSchema = z.string().max(4096).refine(isAccountVerificationUrl, { message: "Not an account verification page" });
+
 export const HostUsageQuotaSchema = z.object({
+  /** With `ACCOUNT_VERIFICATION_REQUIRED`: where the account's owner confirms it. Only for those who manage the Host. */
+  verification_url: AccountVerificationUrlSchema.optional(),
   account_display: SubscriptionAccountDisplaySchema.nullable().optional(),
   /** Missing on older daemons; null means this probe could not establish identity. */
   account: SubscriptionAccountIdentitySchema.nullable().optional(),
@@ -534,8 +572,8 @@ export const SubscriptionQuotaPoolSchema = z.object({
   })),
   connections: z.array(z.object({
     host_id: IdSchema, host_name: z.string(), runtime_key: z.string(), runtime_name: z.string(),
-    installation: z.string(), online: z.boolean(), can_refresh: z.boolean(),
-    checked_at: ISODateTimeSchema.nullable(), error: z.string().nullable(),
+    installation: z.string(), account_label: z.string().optional(), online: z.boolean(), can_refresh: z.boolean(),
+    checked_at: ISODateTimeSchema.nullable(), error: z.string().nullable(), verification_url: AccountVerificationUrlSchema.optional(),
   })),
 }).strict();
 export type SubscriptionQuotaPool = z.infer<typeof SubscriptionQuotaPoolSchema>;
@@ -546,7 +584,7 @@ export type SubscriptionQuotaPool = z.infer<typeof SubscriptionQuotaPoolSchema>;
  * pools so its owner sees it is unsupported; never probed, never pooled.
  */
 export const SubscriptionQuotaUnsupportedConnectionSchema = z.object({
-  host_id: IdSchema, host_name: z.string(), runtime_key: z.string(), runtime_name: z.string(), installation: z.string(),
+  host_id: IdSchema, host_name: z.string(), runtime_key: z.string(), runtime_name: z.string(), installation: z.string(), account_label: z.string().optional(),
 }).strict();
 export type SubscriptionQuotaUnsupportedConnection = z.infer<typeof SubscriptionQuotaUnsupportedConnectionSchema>;
 

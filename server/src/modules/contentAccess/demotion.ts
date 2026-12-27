@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import { RETRIEVAL_OBJECT_TYPE_VALUES } from "@rainver/protocol";
 import { isContentVisibility, type ContentVisibility } from "../access/contentAccessTypes.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { contentPolicyGuard } from "../access/contentPolicyGuards.js";
 import { contentAccessLevelSql, contentOwnerOnlySql, runReadSql } from "../access/contentAccessSql.js";
 import { artifactTitleReleased } from "../artifacts/repository.js";
 import { proposalTitleReleased } from "../proposals/repository.js";
 import { HttpError, type Queryable, type SpaceUserIdentity, withQueryableTransaction } from "../routeUtils/common.js";
 import { contentResourceTypeForRetrievalObject } from "./audit.js";
-import { lockDemotionReleaseClosure } from "./demotionReleaseClosure.js";
+import { lockingTransaction } from "../files/index.js";
+import { lockDemotionReleaseClosure, prepareDemotionReleaseClosure } from "./demotionReleaseClosure.js";
 
 const DISCLOSURE_TTL_MS = 15 * 60 * 1000;
 
@@ -43,6 +45,24 @@ interface DemotionDisclosure {
   exposure: DemotionExposure;
 }
 
+/** The Runs and outputs whose read closure a transaction holds together with a guarded row. */
+const heldTogether = new WeakMap<object, string>();
+
+/**
+ * Whether the type's guard covers the row, which the guard then holds. A guarded row lies behind its document's file,
+ * where no Project and no Run may be locked any more. So the read closure of the Runs and outputs that the row's exposure
+ * names, or of these `objects`, is locked in the same pass, ahead of the file.
+ */
+export async function lockGuardedContent(
+  tx: Queryable, identity: SpaceUserIdentity, resourceType: string, resourceId: string, objects?: ExposureObjects,
+): Promise<boolean> {
+  return await contentPolicyGuard(resourceType)?.lockForUpdate(tx, identity, resourceId, async () => {
+    const named = objects ?? exposureObjects(await new ContentDemotionService(tx).exposure(identity, resourceType, resourceId));
+    heldTogether.set(lockingTransaction(tx), stableJson(named));
+    return prepareDemotionReleaseClosure(tx, identity, { resource: { type: resourceType, id: resourceId }, resourceElsewhere: true, ...named });
+  }) ?? false;
+}
+
 export class ContentDemotionService {
   constructor(private readonly db: Queryable) {}
 
@@ -53,6 +73,7 @@ export class ContentDemotionService {
     targetVisibility: ContentVisibility,
   ): Promise<DemotionDisclosure> {
     return failClosedOnLockConflict(() => withQueryableTransaction(this.db, async (tx) => {
+      await lockGuardedContent(tx, identity, resourceType, resourceId);
       const currentVisibility = await this.requireOwner(tx, identity, resourceType, resourceId);
       if (!narrowsVisibility(currentVisibility, targetVisibility)) {
         throw new HttpError(422, "Demotion target must be narrower than current visibility");
@@ -96,17 +117,18 @@ export class ContentDemotionService {
    */
   async read(identity: SpaceUserIdentity, resourceType: string, resourceId: string, confirmationId: string): Promise<DemotionDisclosure & { consumed: boolean }> {
     return failClosedOnLockConflict(() => withQueryableTransaction(this.db, async (tx) => {
-      await this.requireOwner(tx, identity, resourceType, resourceId);
       const disclosure = async (lock: boolean) => (await tx.query<{ target_visibility: string; exposure_snapshot_json: DemotionExposure; expires_at: Date | string; consumed_at: Date | string | null }>(
         `SELECT target_visibility, exposure_snapshot_json, expires_at, consumed_at
            FROM content_demotion_disclosures
           WHERE id = $1 AND space_id = $2 AND resource_type = $3 AND resource_id = $4 AND owner_user_id = $5${lock ? " FOR SHARE" : ""}`,
         [confirmationId, identity.spaceId, resourceType, resourceId, identity.userId],
       )).rows[0];
-      const recorded = await disclosure(false);
-      if (!recorded) throw new HttpError(404, "Demotion disclosure not found");
-      const objects = exposureObjects(recorded.exposure_snapshot_json);
-      await lockDemotionReleaseClosure(tx, identity, { resource: { type: resourceType, id: resourceId }, ...objects });
+      const recorded = await disclosure(false), objects = recorded && exposureObjects(recorded.exposure_snapshot_json);
+      // A guarded row is held before anything is said of it.
+      await lockGuardedContent(tx, identity, resourceType, resourceId, objects ?? NO_OBJECTS);
+      await this.requireOwner(tx, identity, resourceType, resourceId);
+      if (!objects) throw new HttpError(404, "Demotion disclosure not found");
+      await this.lockReleaseClosure(tx, identity, resourceType, resourceId, objects);
       // After the locks: the resource row, then its disclosure (the demotion writer's order).
       await this.requireOwner(tx, identity, resourceType, resourceId);
       const row = await disclosure(true);
@@ -126,6 +148,7 @@ export class ContentDemotionService {
 
   /** Whether the person still owns the active resource (a replayed disclosure receipt is released only then). */
   async ownsResource(identity: SpaceUserIdentity, resourceType: string, resourceId: string): Promise<boolean> {
+    if (await contentPolicyGuard(resourceType)?.manageable(this.db, identity, resourceId) === false) return false;
     try { await this.requireOwner(this.db, identity, resourceType, resourceId); return true; } catch { return false; }
   }
 
@@ -172,6 +195,21 @@ export class ContentDemotionService {
     );
   }
 
+  /** What the row reached, with no title released. */
+  exposure(identity: SpaceUserIdentity, resourceType: string, resourceId: string): Promise<DemotionExposure> {
+    return this.loadExposure(this.db, identity, resourceType, resourceId, null);
+  }
+
+  /** The read closure of the Runs and outputs that an exposure names. For a guarded row it is held with the row, or the exposure changed since. */
+  private async lockReleaseClosure(tx: Queryable, identity: SpaceUserIdentity, resourceType: string, resourceId: string, objects: ExposureObjects): Promise<void> {
+    if (!await lockGuardedContent(tx, identity, resourceType, resourceId)) {
+      return lockDemotionReleaseClosure(tx, identity, { resource: { type: resourceType, id: resourceId }, ...objects });
+    }
+    if (heldTogether.get(lockingTransaction(tx)) !== stableJson(objects)) {
+      throw new HttpError(409, "Exposure changed; review demotion again", { code: "demotion_exposure_changed" });
+    }
+  }
+
   private async requireOwner(
     db: Queryable,
     identity: SpaceUserIdentity,
@@ -203,7 +241,7 @@ export class ContentDemotionService {
    */
   private async lockedExposure(db: Queryable, identity: SpaceUserIdentity, resourceType: string, resourceId: string): Promise<DemotionExposure> {
     const first = exposureObjects(await this.loadExposure(db, identity, resourceType, resourceId, null));
-    await lockDemotionReleaseClosure(db, identity, { resource: { type: resourceType, id: resourceId }, ...first });
+    await this.lockReleaseClosure(db, identity, resourceType, resourceId, first);
     const objects = exposureObjects(await this.loadExposure(db, identity, resourceType, resourceId, null));
     if (stableJson(objects) !== stableJson(first)) {
       throw new HttpError(409, "Exposure changed; review demotion again", { code: "demotion_exposure_changed" });
@@ -250,8 +288,14 @@ export class ContentDemotionService {
               FROM jsonb_array_elements(snapshot.safe_snapshot_json->'source_refs') AS source_ref
              WHERE source_ref->>'id' = $2
                AND source_ref->>'type' = ANY($3::varchar[])
-          )`,
-      [spaceId, resourceId, contextTypes],
+          )
+       UNION
+       SELECT r.id, COALESCE(NULLIF(r.instruction, ''), NULLIF(r.prompt, ''), 'Run ' || left(r.id, 8)), r.status
+         FROM runs r
+        WHERE r.space_id = $1 AND r.id IN (
+          SELECT given.run_id FROM agent_data_read_logs given
+           WHERE given.space_id = $1 AND given.resource_type = $4 AND given.action_id = ANY($5::varchar[]) AND given.resource_ids_json ? $2)`,
+      [spaceId, resourceId, contextTypes, resourceType, contentPolicyGuard(resourceType)?.releasedBy ?? []],
     );
     const runIds = runs.rows.map((row) => row.run_id);
     const outputs = runIds.length === 0
@@ -316,7 +360,10 @@ export class ContentDemotionService {
 
 interface ReleasedTitles { runs: Set<string>; artifacts: Set<string>; proposals: Set<string> }
 
-function exposureObjects(exposure: DemotionExposure) {
+interface ExposureObjects { runIds: string[]; artifactIds: string[]; proposalIds: string[] }
+const NO_OBJECTS: ExposureObjects = { runIds: [], artifactIds: [], proposalIds: [] };
+
+function exposureObjects(exposure: DemotionExposure): ExposureObjects {
   return {
     runIds: [...new Set(exposure.consuming_runs.map((run) => run.run_id))].sort(),
     artifactIds: [...new Set(exposure.shared_derived_outputs.filter((o) => o.resource_type === "artifact").map((o) => o.id))].sort(),
@@ -333,7 +380,7 @@ function exposureObjects(exposure: DemotionExposure) {
  * report-derived release). Creation, readback and the confirming recompute
  * share this one decision; the caller holds the read closure.
  */
-async function releasedTitles(db: Queryable, identity: SpaceUserIdentity, objects: ReturnType<typeof exposureObjects>): Promise<ReleasedTitles> {
+async function releasedTitles(db: Queryable, identity: SpaceUserIdentity, objects: ExposureObjects): Promise<ReleasedTitles> {
   const runs = objects.runIds.length === 0 ? new Set<string>() : new Set((await db.query<{ id: string }>(
     `SELECT r.id FROM runs r WHERE r.space_id = $1 AND r.id = ANY($2::varchar[]) AND ${runTitleReadableSql("$3", "r")}`,
     [identity.spaceId, objects.runIds, identity.userId],

@@ -2,7 +2,7 @@ import { isRepositoryAcpRegistryId } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { ScopedSettingsStore } from "../settings/scopedSettings.js";
 import { listRuntimeAdapterSpecs, setDynamicRuntimeAdapterSpecs, type RuntimeAdapterSpec } from "../runtimeAdapters/index.js";
-import { AcpRegistryError, cachedAcpRegistry, fetchAcpRegistry, setResolvedRegistryEntries } from "./registry.js";
+import { AcpRegistryError, cachedAcpRegistry, fetchAcpRegistry, setResolvedRegistryEntries, type AcpRegistryEntry } from "./registry.js";
 import { ACP_AGENTS_SCOPE_ID, ACP_AGENTS_SETTINGS, ACP_REGISTRY_CACHE_SETTINGS, type EnabledAcpAgent } from "./settings.js";
 import { acpAgentStateBoundary } from "./stateBoundaries.js";
 
@@ -65,10 +65,13 @@ export function acpAgentRuntimeAdapterSpec(agent: EnabledAcpAgent): RuntimeAdapt
       model_config_behavior: "uses_model",
     },
     permissions: { supports_permission_bypass: false },
-    usage: { usage_accuracy: "unknown" },
+    usage: { usage_accuracy: "unknown", ...(agent.id === "cursor" ? { quota_exhausted_patterns: CURSOR_QUOTA_REFUSALS } : {}) },
     output: { patch_strategy: "git_diff", artifact_path_strategy: "none" },
   };
 }
+
+/** What Cursor's CLI prints when a plan's allowance is spent. "Upgrade your plan" alone also answers for a model the plan lacks. */
+const CURSOR_QUOTA_REFUSALS = ["you['’]ve hit your usage limit", "total usage limit reached"];
 
 export class AcpAgentService {
   private readonly store: ScopedSettingsStore;
@@ -163,6 +166,25 @@ export class AcpAgentService {
   }
 
   /**
+   * The same catalog from the database alone, with the last registry answer.
+   * A Host looks only for what this process names, and a copy missing from its
+   * report counts as removed, so this is complete before any Host is answered.
+   */
+  async loadRuntimeAdapterSpecs(): Promise<void> {
+    publish(await this.listEnabled());
+    setResolvedRegistryEntries(await this.storedRegistryEntries());
+  }
+
+  /** The last registry answer. Enabled snapshots are an offline bootstrap, not the latest release. */
+  private async storedRegistryEntries(): Promise<AcpRegistryEntry[]> {
+    const entries = [...(await this.store.get(ACP_REGISTRY_CACHE_SETTINGS, ACP_AGENTS_SCOPE_ID)).value.entries];
+    for (const agent of await this.listEnabled()) {
+      if (!entries.some(entry => entry.id === agent.id)) entries.push(agent);
+    }
+    return entries;
+  }
+
+  /**
    * Resolves the registry entries builtin adapters install from and keeps
    * them where `hello_ack` can read them without the network: in memory,
    * persisted so a restart without the CDN still has the last answer.
@@ -171,12 +193,8 @@ export class AcpAgentService {
     const wanted = new Set(listRuntimeAdapterSpecs().flatMap((spec) =>
       spec.distribution && "registry_id" in spec.distribution ? [spec.distribution.registry_id] : []));
     const stored = (await this.store.get(ACP_REGISTRY_CACHE_SETTINGS, ACP_AGENTS_SCOPE_ID)).value;
-    // Enabled snapshots are an offline bootstrap, not the latest release.
     // Installed copies remain owned and reported by each Host.
-    let entries = [...stored.entries];
-    for (const agent of await this.listEnabled()) {
-      if (!entries.some(entry => entry.id === agent.id)) entries.push(agent);
-    }
+    let entries = await this.storedRegistryEntries();
     try {
       const fresh = (await fetchAcpRegistry()).filter((entry) => wanted.has(entry.id));
       const changed = JSON.stringify(fresh) !== JSON.stringify(stored.entries);

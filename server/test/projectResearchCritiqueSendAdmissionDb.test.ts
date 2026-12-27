@@ -1,3 +1,5 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { connect as netConnect, type AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
@@ -17,7 +19,8 @@ import {
   ARCHIVE_MARKER, CONNECTION, OWNER, PEER, PROVIDER, SPACE,
   makeProviderLocal, nameLocalOnlySource, queueCritiqueAs, seedCritiqueCandidate, seedCritiqueWorld,
 } from "./support/critiqueAttemptFixture.js";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import { type ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { registerProjectResearchExecutionHandlers } from "../src/modules/projectResearch/executionRegistration.js";
 import { admitResearchCritiqueSend } from "../src/modules/projectResearch/critiqueAttemptAuthority.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
@@ -88,7 +91,7 @@ async function workerJob(runId: string): Promise<string> {
   )).rows[0]!.id;
 }
 
-const cancelWorkerJob = async (runId: string) => new PgJobQueueRepository(db.pool).cancelJob(await workerJob(runId), null);
+const cancelWorkerJob = async (runId: string) => new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(await workerJob(runId), null);
 /** Another worker now holds the Job (as a reclaim and new claim leave it). */
 const reclaimWorkerJob = async (runId: string) => db.pool.query(
   `UPDATE jobs SET claimed_by='other-worker', attempts=attempts+1 WHERE id=$1`, [await workerJob(runId)],
@@ -377,7 +380,7 @@ describe("the final send admission holds the Job claim and the Run's sendable st
       await admission.query("BEGIN");
       await admitResearchCritiqueSend(admission, run, job, target);
       let cancelled: boolean | null = null;
-      const cancel = new PgJobQueueRepository(db.pool).cancelJob(job.job_id, null).then((done) => { cancelled = done; });
+      const cancel = new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(job.job_id, null).then((done) => { cancelled = done; });
       await untilBlocked();
       expect(cancelled).toBeNull();
       await admission.query("COMMIT");
@@ -419,17 +422,17 @@ describe("the final send admission holds the Job claim and the Run's sendable st
     let providerWritten!: () => void;
     const providerWrite = new Promise<void>((resolve) => { providerWritten = resolve; });
     // The formal writer, paused between its Provider write and its grant write.
-    const paused = {
+    const paused = composeDatabaseReadPort({
       query: async (text: string, params?: unknown[]) => {
         if (/UPDATE model_provider_space_grants/.test(text)) { providerWritten(); await grantWriteHeld; }
         return writer.query(text, params);
       },
-    } as unknown as PoolClient;
+    } as unknown as PoolClient);
     try {
       await writer.query("BEGIN");
       await reader.query("BEGIN");
       const deleted = providerCommandStoreIn(CONFIG, paused).deleteProvider(SPACE, OWNER, PROVIDER);
-      await providerWrite;
+      await Promise.race([providerWrite, deleted]);
       const locked = lockGrantedProviderInfo(reader, SPACE, PROVIDER);
       await untilBlocked();
       releaseGrantWrite();
@@ -454,17 +457,17 @@ describe("the final send admission holds the Job claim and the Run's sendable st
     let providerWritten!: () => void;
     const providerWrite = new Promise<void>((resolve) => { providerWritten = resolve; });
     // The formal writer, paused between its Provider write and its grant write.
-    const paused = {
+    const paused = composeDatabaseReadPort({
       query: async (text: string, params?: unknown[]) => {
         if (/UPDATE model_provider_space_grants/.test(text)) { providerWritten(); await grantWriteHeld; }
         return writer.query(text, params);
       },
-    } as unknown as PoolClient;
+    } as unknown as PoolClient);
     try {
       await writer.query("BEGIN");
       await reader.query("BEGIN");
       const deleted = providerCommandStoreIn(CONFIG, paused).deleteProvider(SPACE, OWNER, PROVIDER);
-      await providerWrite;
+      await Promise.race([providerWrite, deleted]);
       // Its Provider row, then its grant, by separate statements: a join's `FOR SHARE OF` could take the grant first.
       const locked = loadRunProvider(reader, SPACE, PROVIDER, { lock: true });
       await untilBlocked();
@@ -491,7 +494,7 @@ describe("the Job retries only what a retry can change: refusals fail at once, o
   function failAttemptGateOnce(fault: unknown): void {
     const real = resolveProviderCommandStore(CONFIG);
     let thrown = false;
-    const faulty = (db: Queryable): Queryable => ({
+    const faulty = (db: Queryable): Queryable => composeDatabaseReadPort({
       query: (async (text: string, params?: unknown[]) => {
         if (!thrown && /pg_advisory_xact_lock_shared/.test(text)) { thrown = true; throw fault; }
         return db.query(text, params);
@@ -705,17 +708,17 @@ describe("the formal network profile delete and an open send admission take Prov
     let grantLocked!: () => void;
     const grantLock = new Promise<void>((resolve) => { grantLocked = resolve; });
     // The admission, paused after its Provider and grant locks, right before it locks the profile.
-    const paused = {
+    const paused = composeDatabaseReadPort({
       query: async (text: string, params?: unknown[]) => {
         // The grant query also mentions network_profiles in a subquery.
         if (/^\s*FROM network_profiles\s*$/m.test(text)) { grantLocked(); await profileLockHeld; }
         return admission.query(text, params);
       },
-    } as unknown as PoolClient;
+    } as unknown as PoolClient);
     try {
       await admission.query("BEGIN");
       const admitted = admitResearchCritiqueSend(paused, run, job, resolved);
-      await grantLock;
+      await Promise.race([grantLock, admitted]);
       await writer.query("BEGIN");
       let deleted = false;
       // Its foreign keys null the grant's profile: it waits on the grant the admission holds, never
@@ -783,7 +786,7 @@ describe("the formal profile delete and an attach to a grant share one serializa
     const { run, job } = await runningCritique();
     // The test pool holds three connections; the admission takes its own, so the pool can still watch the locks.
     const { Client } = await import("pg");
-    const admission = new Client({ connectionString: db.connectionUri });
+    const admission = composeDatabaseReadPort(new Client({ connectionString: db.connectionUri }));
     await admission.connect();
     const deleter = await db.pool.connect(), attacher = await db.pool.connect();
     let releaseDelete!: () => void;
@@ -791,17 +794,17 @@ describe("the formal profile delete and an attach to a grant share one serializa
     let scanned!: () => void;
     const scanDone = new Promise<void>((resolve) => { scanned = resolve; });
     // The delete, paused after its scan of the rows naming the profile, right before the DELETE.
-    const paused = {
+    const paused = composeDatabaseReadPort({
       query: async (text: string, params?: unknown[]) => {
         if (/DELETE FROM network_profiles/.test(text)) { scanned(); await deleteHeld; }
         return deleter.query(text, params);
       },
-    } as unknown as PoolClient;
+    } as unknown as PoolClient);
     try {
       await deleter.query("BEGIN");
       await deleter.query("SET LOCAL lock_timeout = '10s'");
       const deleting = networkProfileRepositoryIn(paused).delete(SPACE, profileId);
-      await scanDone;
+      await Promise.race([scanDone, deleting]);
       // The formal grant writer attaches the profile to the critique's grant: it waits for the delete,
       // instead of committing a reference the delete's scan did not lock.
       await attacher.query("BEGIN");
@@ -900,18 +903,18 @@ describe("the formal Provider writers and the profile delete take the Provider, 
     let locked!: () => void;
     const firstLock = new Promise<void>((resolve) => { locked = resolve; });
     let statements = 0;
-    const paused = {
+    const paused = composeDatabaseReadPort({
       query: async (text: string, params?: unknown[]) => {
         const result = await deleter.query(text, params);
         if (++statements === after) { locked(); await held; }
         return result;
       },
-    } as unknown as PoolClient;
+    } as unknown as PoolClient);
     await deleter.query("BEGIN");
     await deleter.query("SET LOCAL lock_timeout = '10s'");
     const deleting = networkProfileRepositoryIn(paused).delete(SPACE, profileId);
     deleting.catch(() => undefined);
-    await firstLock;
+    await Promise.race([firstLock, deleting]);
     return {
       release, deleting,
       async commit() { release(); await deleting; await deleter.query("COMMIT"); },

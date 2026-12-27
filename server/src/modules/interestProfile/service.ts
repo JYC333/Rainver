@@ -1,5 +1,5 @@
 import { HttpError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
-import { domainDefinitions, isKnownDomain } from "../sourceAnnotation/index.js";
+import { domainDefinitions, isKnownDomain } from "../sourceAnnotation/domainSkeleton.js";
 import {
   PgInterestProfileRepository,
   type CoverageEntry,
@@ -167,7 +167,6 @@ export class InterestProfileService {
       occurrenceIsNew: boolean;
     }[] = [];
     for (const item of pending) {
-      if (item.was_ignored) continue;
       // Spellings the annotator kept apart ("LLMs", "LLM") normalize to one
       // key; an item counts once per key, or one item could drive a
       // candidate's thresholds on its own.

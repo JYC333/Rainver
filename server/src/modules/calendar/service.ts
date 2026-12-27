@@ -8,7 +8,7 @@ import {
   HttpError, parseBody, withQueryableTransaction, type Queryable, type SpaceUserIdentity,
 } from "../routeUtils/common.js";
 import { isKnownSpaceRole } from "../access/roles.js";
-import { lockSpaceRole } from "../spaces/writers.js";
+import { lockSpaceRole } from "../spaces/roleLock.js";
 
 type Schedule = CalendarEvent["schedule"];
 type CalendarScope = OperationInput<"calendar.event.create">["calendar_scope"];

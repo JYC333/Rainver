@@ -1,10 +1,12 @@
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import type { HostUsageQuota, RuntimeStateBoundary } from "@rainver/protocol";
-import { helperProcessEnv } from "./providerBinding.js";
+import { ACCOUNT_VERIFICATION_REQUIRED, isAccountVerificationUrl, type HostUsageQuota } from "@rainver/protocol";
+import { ANTIGRAVITY_ACCOUNT_ENV, ANTIGRAVITY_RUNTIME, antigravityEmail, antigravityLoggedIn } from "./antigravityLogin.js";
+import { clearStateRootEnv, helperProcessEnv } from "./providerBinding.js";
 import { subscriptionAccountDisplay } from "./subscriptionIdentity.js";
 import { killProcessGroup, settleProcessGroup } from "./processGroup.js";
 import { terminalAuthAvailable, ptyArgv, terminalShellCommand } from "./terminalAuth.js";
@@ -63,29 +65,48 @@ export function parseAntigravityQuota(value: unknown): HostUsageQuota {
   return result;
 }
 
+/**
+ * What the CLI's own log says when Google answers every request of an account
+ * with "verify your account": the reason, and the page where its owner does so.
+ */
+export function parseAntigravityVerification(log: string): HostUsageQuota | null {
+  if (!/"reason":\s*"VALIDATION_REQUIRED"/.test(log)) return null;
+  const written = [...log.matchAll(/"validation_url":\s*("(?:[^"\\\n]|\\.)*")/g)].at(-1)?.[1];
+  let url: unknown = null;
+  try { url = written ? JSON.parse(written) : null; } catch { /* the answer stands without its link */ }
+  return {
+    ...empty(ACCOUNT_VERIFICATION_REQUIRED),
+    ...(typeof url === "string" && url.length <= 4096 && isAccountVerificationUrl(url) ? { verification_url: url } : {}),
+  };
+}
+
+/** After that answer, how long a quota may still arrive and count for more. */
+const VERIFICATION_GRACE_MS = 2_000;
+
 /** Read the selected CLI's documented statusLine JSON without a prompt or model request. */
 export async function probeAntigravity(
   home: string,
-  state: RuntimeStateBoundary | null,
   seconds: number,
   executable = "agy",
   entryArgs: string[] = [],
+  /** `home` is an added account's: the reading must be about the login in it, and nothing else may answer. */
+  addedAccount = false,
 ): Promise<HostUsageQuota> {
-  try {
-    await access(join(home, state?.home_subdir ?? ".gemini/antigravity-cli", state?.credential_file ?? "antigravity-oauth-token"));
-  } catch {
-    return empty("Log in to this Antigravity CLI copy before reading usage.");
-  }
+  if (await antigravityLoggedIn(home) !== true) return empty("Log in to this Antigravity CLI copy before reading usage.");
   if (!terminalAuthAvailable()) return empty("Antigravity native quota inspection requires the script(1) terminal utility on this Host.");
   const scratch = await mkdtemp(join(tmpdir(), "rainver-antigravity-quota-"));
   const destination = join(scratch, "quota.json");
   const capture = join(scratch, "capture.mjs");
   await writeFile(capture, STATUSLINE_CAPTURE, { mode: 0o600, flag: "wx" });
   const settings = { statusLine: { type: "command", command: terminalShellCommand([process.execPath, capture, destination]) } };
-  const pty = ptyArgv([executable, ...entryArgs, "--settings", JSON.stringify(settings), "--log-file", join(scratch, "native.log")]);
+  const nativeLog = join(scratch, "native.log");
+  const pty = ptyArgv([executable, ...entryArgs, "--settings", JSON.stringify(settings), "--log-file", nativeLog]);
   const child = spawn(pty.command, pty.args, {
     cwd: scratch,
-    env: { ...helperProcessEnv(process.env, "acp_antigravity_acp"), HOME: home, TERM: "xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+    env: {
+      ...(addedAccount ? { ...clearStateRootEnv(process.env, ANTIGRAVITY_RUNTIME), ...ANTIGRAVITY_ACCOUNT_ENV } : helperProcessEnv(process.env, ANTIGRAVITY_RUNTIME)),
+      HOME: home, TERM: "xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    },
     stdio: ["pipe", "ignore", "ignore"], detached: true,
   });
   let closed = false;
@@ -95,7 +116,10 @@ export async function probeAntigravity(
     child.once("close", () => { closed = true; resolve(); });
   });
   child.stdin?.on("error", () => {});
-  const deadline = Date.now() + Math.max(1, seconds) * 1000;
+  let deadline = Date.now() + Math.max(1, seconds) * 1000;
+  const verification = async () => parseAntigravityVerification(await readFile(nativeLog, "utf8").catch(() => ""));
+  let nextLogCheck = Date.now() + 1000;
+  let held = false;
   try {
     while (Date.now() < deadline) {
       try {
@@ -105,18 +129,32 @@ export async function probeAntigravity(
         const quota = parseAntigravityQuota({ groups: [{ displayName: "Antigravity", buckets }] });
         quota.account = Array.isArray(captured) ? null : captured.account ?? null;
         quota.account_display = Array.isArray(captured) ? null : subscriptionAccountDisplay(captured.account_display?.email);
-        if (quota.available) return quota;
+        if (!quota.available) continue;
+        if (addedAccount) {
+          const email = await antigravityEmail(home);
+          if (!email || quota.account?.account_id !== createHash("sha256").update(email).digest("hex")) {
+            return { ...empty("Antigravity CLI did not confirm that this quota belongs to the selected account."), account: null };
+          }
+        }
+        return quota;
       } catch { /* The native CLI has not published a measured quota yet. */ }
       if (closed) break;
+      if (!held && Date.now() >= nextLogCheck) {
+        nextLogCheck = Date.now() + 1000;
+        // Such an account reports no quota, so little is left to wait for.
+        if (await verification()) { held = true; deadline = Math.min(deadline, Date.now() + VERIFICATION_GRACE_MS); }
+      }
       await delay(100);
     }
+    const verify = await verification();
+    if (verify) return verify;
     return empty(failed ? "Antigravity native quota inspection could not start." : "Antigravity CLI did not report measured quota before the check ended. Login status does not establish remaining capacity.");
   } finally {
     if (!closed) killProcessGroup(child, "SIGTERM");
     await Promise.race([drained, delay(3000)]);
     if (!closed) killProcessGroup(child, "SIGKILL");
     await drained;
-    await settleProcessGroup(child.pid, () => {}, { graceMs: 1000 });
+    await settleProcessGroup(child, () => {}, { graceMs: 1000 });
     await rm(scratch, { recursive: true, force: true });
   }
 }

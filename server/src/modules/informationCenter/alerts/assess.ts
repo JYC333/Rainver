@@ -1,8 +1,8 @@
 import type { Queryable } from "../../routeUtils/common.js";
 import { GOAL_MEMBERSHIP_SQL } from "../../sources/goals/membership.js";
-import { readableCopies, type ReadableCopy } from "../readModel.js";
+import { readableCopies, type ReadableCopy } from "../resultCopies.js";
 import { keyHash, readablePreferenceTarget } from "../recommendation/preferences.js";
-import { settingsRow } from "./store.js";
+import { settingsRow } from "./settingsRead.js";
 import { assessUrgency, type Urgency } from "./urgency.js";
 
 /**

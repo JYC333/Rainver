@@ -1,4 +1,5 @@
-import { lineageConnectionIds } from '../retrieval/objectSourceConnections.js'
+import { lineageConnectionIds } from "../retrieval/objectLineageRead.js";
+import { holdAgentNotePrivacy, noteAgentContentSql, publicToAgentsNoteSql } from "../access/noteAgentPrivacy.js";
 import { isDeepStrictEqual } from 'node:util'
 import type { PersonalAccountReadRequest } from '@rainver/protocol'
 import { contentAccessLevelSql, contentAccessSql, roomAudienceMemberSql, roomConversationAudienceSql } from '../access/contentAccessSql.js'
@@ -14,7 +15,7 @@ import type { Delivery } from './personalAccountDelivery.js'
 const refuse = (): never => { throw new HttpError(403, 'Note unavailable for this conversation') }
 type Selector = Extract<PersonalAccountReadRequest,{ kind: 'entry' }>
 export function noteSelector(run: Pick<AgentRunRecord,'space_id'|'project_id'>, raw: unknown): Selector {
-  const {read,note_id,q,block_id,text_offset,text_version} = raw as Record<string,unknown>
+  const {read,note_id,q,block_id,text_offset,text_version,include_metadata} = raw as Record<string,unknown>
   if (!['notes.get','notes.list','notes.block_reference','notes.block_backlinks','notes.revisions','notes.links','notes.backlinks'].includes(String(read))) return refuse()
   if (read !== 'notes.list' && typeof note_id !== 'string') return refuse()
   const query: Record<string,string> = {}
@@ -35,6 +36,7 @@ export function noteSelector(run: Pick<AgentRunRecord,'space_id'|'project_id'>, 
     query.limit = '3'
     if (text_version) query.version = String(text_version)
   }
+  if (read === 'notes.get' && include_metadata === true) query.include_metadata = 'true'
   return { kind: 'entry', read: read as Selector['read'], space_id: run.space_id,
     params: typeof note_id === 'string' ? { noteId: note_id } : {}, query }
 }
@@ -66,9 +68,10 @@ export async function lockNoteAudienceRows(db: Queryable, run: Pick<AgentRunReco
   if (scope.room_id) await db.query(`SELECT id FROM rooms WHERE id=$1 AND space_id=$2 ${lock}`,[scope.room_id,run.space_id])
 }
 
-export async function noteAudience(db: Queryable, run: Pick<AgentRunRecord, 'id' | 'space_id' | 'project_id' | 'session_id'>, user: string, input: PersonalAccountReadRequest, recheck = false) {
+export async function noteAudience(db: Queryable, run: Pick<AgentRunRecord, 'id' | 'space_id' | 'project_id' | 'session_id'>, user: string, input: PersonalAccountReadRequest, recheck = false, automatic = false) {
   if (!run.session_id || input.kind !== 'entry' || input.space_id !== run.space_id) return refuse()
   const space = run.space_id, project = run.project_id
+  const selectedNote = input.params?.noteId;
   let grant: NoteGrant | undefined
   let audience = [user]
   let roomId: string | null = null
@@ -92,13 +95,18 @@ export async function noteAudience(db: Queryable, run: Pick<AgentRunRecord, 'id'
   async function guardMany(ids: readonly string[]) {
     const wanted = [...new Set(ids)].sort()
     if (grant) {
-      for (const id of wanted) await requirePrivateNote(db,space,user,id,grant)
+      for (const id of wanted) {
+        await requirePrivateNote(db,space,user,id,grant);
+        const explicit = !automatic && selectedNote === id;
+        if (!await holdAgentNotePrivacy(db,space,id,explicit ? run.id : null)) return refuse();
+      }
       return
     }
     const locked = await db.query(`SELECT o.id FROM space_objects o JOIN notes n ON n.object_id=o.id AND n.space_id=o.space_id
       WHERE o.id=ANY($1::varchar[]) AND o.space_id=$2 AND o.primary_project_id=$3 AND o.visibility='space_shared'
-        AND o.deleted_at IS NULL AND n.status='active' ORDER BY o.id FOR SHARE OF o,n`,[wanted,space,project])
+        AND o.deleted_at IS NULL AND n.status='active' AND ${publicToAgentsNoteSql('o.space_id','o.id')} ORDER BY o.id FOR SHARE OF o,n`,[wanted,space,project])
     if (locked.rows.length !== wanted.length) return refuse()
+    for (const id of wanted) if (!await holdAgentNotePrivacy(db,space,id,null)) return refuse()
     const definition = contentResourceDefinition('space_object')!
     const access = {definition,alias:'o',userExpr:'$3',includeOversight:false}
     for (const userId of audience) {
@@ -111,8 +119,10 @@ export async function noteAudience(db: Queryable, run: Pick<AgentRunRecord, 'id'
   const guard = (id: string) => guardMany([id])
   if (input.params?.noteId) await guard(input.params.noteId)
   async function candidates(ids: string[]) {
-    const rows = await db.query<{id:string}>(`SELECT id FROM space_objects WHERE space_id=$1 AND id=ANY($2::varchar[])
-      AND object_type='note' AND primary_project_id IS NOT DISTINCT FROM $3::varchar AND deleted_at IS NULL
+    const rows = await db.query<{id:string}>(`SELECT root.id FROM space_objects root WHERE root.space_id=$1 AND root.id=ANY($2::varchar[])
+      AND root.object_type='note'
+      AND ${automatic ? publicToAgentsNoteSql("root.space_id", "root.id") : noteAgentContentSql("root.space_id", "root.id")}
+      AND primary_project_id IS NOT DISTINCT FROM $3::varchar AND deleted_at IS NULL
       AND (CASE WHEN $3::varchar IS NULL THEN owner_user_id=$4 AND visibility='private' ELSE visibility='space_shared' END)`,
       [space,ids,project,user])
     return new Set(rows.rows.map(row=>row.id))

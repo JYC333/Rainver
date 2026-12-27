@@ -8,7 +8,8 @@ import {
 } from '../src/modules/hosts/connectionRegistry.js';
 import { loadConfig } from '../src/config.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { notificationsModule } from '../src/modules/notifications/index.js';
+import { notificationsModule } from "../src/modules/notifications/routeModule.js";
+import { browserGrant } from '../src/modules/runs/browserHost.js';
 import { PgRunRepository } from '../src/modules/runs/repository.js';
 import { PgRouteDecisionRepository } from '../src/modules/routing/repository.js';
 import { PgTaskRepository } from '../src/modules/tasks/repository.js';
@@ -515,6 +516,165 @@ it('delegates only the intersection and stops when the live delegation is cancel
     await q("UPDATE run_delegations SET status='cancelled' WHERE id=$1", [delegation]);
     expect((await inspect()).body).not.toContain('Keyword signals');
     expect(calls).toBe(1);
+  } finally {
+    hosts.unregisterConnection(host, sink);
+  }
+});
+
+it('opens page content to a Project grant only in its owner’s own turns there', async () => {
+  const agent = randomUUID(), run = randomUUID(), session = randomUUID(), launch = randomUUID();
+  const other = randomUUID();
+  const q = db.pool.query.bind(db.pool);
+  const remote = await new PgHostRepository(db.pool).issuePairingCode(ids.owner, 'Project');
+  if (!('host_id' in remote)) throw Error(remote.detail);
+  const host = remote.host_id;
+  await q("UPDATE hosts SET status='online' WHERE id=$1", [host]);
+  await seedRun(db.pool, { id: run, space: ids.space, owner: ids.owner, agent, version: randomUUID() });
+  await q(`INSERT INTO projects(id,space_id,owner_user_id,name,status,created_at,updated_at)
+    SELECT $1,space_id,owner_user_id,'Other',status,now(),now() FROM projects WHERE id=$2`, [other, ids.project]);
+  const roomId = (await q('SELECT id FROM rooms WHERE project_id=$1 AND is_mainline', [ids.project])).rows[0].id as string;
+  await q(`INSERT INTO sessions(id,space_id,room_id,project_id,status,created_at,updated_at)
+    VALUES($1,$2,$3,$4,'active',now(),now())`, [session, ids.space, roomId, ids.project]);
+  const scenario = conversationToolGrantInput({ room_id: roomId, project_id: ids.project });
+  const grants = await buildRunToolGrants(scenario.capabilities_json, {
+    allowed_tools: [...scenario.scenario_tool_allowance],
+  });
+  await q(`UPDATE runs SET session_id=$2,project_id=$3,instructed_by_user_id=$4,status='running',visibility='space_shared',
+    capabilities_json=$5,permission_snapshot_json=$6,created_at=now()+interval '1 hour' WHERE id=$1`,
+    [run, session, ids.project, ids.owner, JSON.stringify(scenario.capabilities_json), JSON.stringify({ tool_grants: grants })]);
+  await q(`INSERT INTO run_attempts(id,space_id,run_id,launch_id,attempt_number,status,created_at,updated_at,launch_isolation_json)
+    VALUES($1,$2,$3,$4,1,'running',now(),now(),$5)`,
+    [randomUUID(), ids.space, run, launch, JSON.stringify({ launch_id: launch, host_id: host })]);
+  const token = await new PgRunToolIdentityRepository(db.pool).issue({ id: run, space_id: ids.space }, 60000, null, launch);
+  const post = (payload: object) => app.inject({ method: 'POST', url: connector, payload });
+  const settings = { browser: 'chrome', origin, edit: false, capture: true, navigate: true, unknown_effects: true, share_counts: false };
+  const grant = { action: 'grant', host_id: host, agent_id: agent, run_id: null, project_id: ids.project, settings };
+  const target = randomUUID();
+  const seen: string[] = [];
+  const tasks: string[] = [];
+  const released: string[] = [];
+  let hold = false, pending = '';
+  const sink: HostFrameSink = {
+    close() {},
+    send(frame) {
+      if (frame.type !== 'browser_request') return;
+      const r = frame.request;
+      if (r.kind !== 'execute') {
+        released.push(r.kind);
+        return hosts.browserReply(host, frame.request_id, { status: 'released' });
+      }
+      if (r.settings.existing_tab) tasks.push(r.task);
+      // Hosts that predate Project grants reject unknown settings.
+      expect(r.settings).not.toHaveProperty('project_scope');
+      if (r.summary) return hosts.browserReply(host, frame.request_id, { status: 'page', page: { ...outcome.page, text: '7' } });
+      seen.push(r.command.action);
+      if (hold) { pending = frame.request_id; return; }
+      const reply = r.command.action === 'capture'
+        ? { status: 'image', image: { mime_type: 'image/png', data: 'YQ==', width: 1, height: 1 }, masked: 0 }
+        : r.command.action === 'list_controls' ? { status: 'controls', controls: [{ kind: 'click', label: 'Open menu' }] }
+        : r.command.action === 'prepare' ? { status: 'prepared', target }
+        : r.command.action === 'click' ? { status: 'effect_uncertain' } : outcome;
+      hosts.browserReply(host, frame.request_id, reply as Parameters<typeof hosts.browserReply>[2]);
+    },
+  };
+  hosts.registerConnection(host, sink);
+  const use = (command: object, action: string = BROWSER_PAGE_ACTION) =>
+    runTool(config, run, token, action, command, randomUUID(), { imageFiles: true });
+  const inspect = async () => (await use({ action: 'inspect' })).body;
+  try {
+    // Someone who cannot read the Project cannot allow a browser there.
+    expect((await post(grant)).statusCode).toBe(409);
+    await q(`INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at)
+      VALUES($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), ids.space, ids.project, ids.owner]);
+    await q(`INSERT INTO room_user_members(id,space_id,room_id,user_id,role,status,created_at,updated_at)
+      VALUES($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), ids.space, roomId, ids.owner]);
+    expect((await app.inject(connector)).json().projects.map((p: { id: string }) => p.id)).toEqual([ids.project]);
+    for (const extra of [{ delegated: true }, { scheduled: true }, { share_counts: true }, { sites: [{ origin: rainver, browser: 'chrome' }] }])
+      expect((await post({ ...grant, settings: { ...settings, ...extra } })).statusCode).toBe(422);
+    expect((await post({ ...grant, project_id: other })).statusCode).toBe(409);
+
+    // A standing grant alone gives a Project conversation only the count.
+    expect((await post({ ...grant, project_id: undefined, settings: { ...settings, share_counts: true, scheduled: true } })).statusCode).toBe(200);
+    expect(await inspect()).toContain('Visible characters (bounded): 7');
+
+    expect((await post(grant)).statusCode).toBe(200);
+    const listed = (await app.inject(connector)).json().grants as { id: string; task_key: string; settings: object }[];
+    const id = listed.find((g) => g.task_key === ids.project)!.id;
+    const standing = listed.find((g) => g.task_key === '*')!.id;
+    expect(await inspect()).toContain('Tab content');
+    expect((await use({ action: 'capture' })).body).toContain('"status":"image"');
+    expect((await use({ action: 'list_controls' }, BROWSER_INTERACTION_ACTION)).body).toContain('Open menu');
+    expect((await use({ action: 'prepare', kind: 'click', label: 'Open menu' }, BROWSER_INTERACTION_ACTION)).body).toContain(target);
+    expect((await use({ action: 'click', target }, BROWSER_INTERACTION_ACTION)).body).toContain('effect_uncertain');
+    // Typing was not allowed.
+    expect((await use({ action: 'insert_text', target, text: 'x' }, BROWSER_INTERACTION_ACTION)).body).toContain('unavailable');
+    expect(seen).toEqual(['inspect', 'capture', 'list_controls', 'prepare', 'click']);
+    expect(hasSensitivePluginRead(await readRunContextTaint(db.pool, ids.space, run))).toBe(true);
+
+    // Delegated, scheduled and Task Runs, and another person, never resolve it.
+    const resolve = (userId = ids.owner) => browserGrant(db.pool, {
+      runId: run, spaceId: ids.space, userId, launchId: launch, actionId: BROWSER_PAGE_ACTION,
+    });
+    expect(await resolve()).toMatchObject({ id, project: true });
+    expect(await resolve(ids.admin)).toBeUndefined();
+    for (const [change, restore] of [
+      ["trigger_origin='automation'", "trigger_origin='manual'"],
+      [`contract_snapshot_json=jsonb_set(coalesce(contract_snapshot_json,'{}'),'{source}','{"kind":"task"}')`, 'contract_snapshot_json=contract_snapshot_json'],
+    ]) {
+      await q(`UPDATE runs SET ${change} WHERE id=$1`, [run]);
+      expect((await resolve())?.id).not.toBe(id);
+      if (change.startsWith('trigger')) expect(await resolve()).toMatchObject({ id: standing, project: false });
+      await q(`UPDATE runs SET ${restore} WHERE id=$1`, [run]);
+    }
+    await q("UPDATE runs SET contract_snapshot_json='{}' WHERE id=$1", [run]);
+    await q('UPDATE runs SET project_id=$2 WHERE id=$1', [run, other]);
+    expect((await resolve())?.id).toBe(standing);
+    await q('UPDATE runs SET project_id=$2 WHERE id=$1', [run, ids.project]);
+    expect(await inspect()).toContain('Tab content');
+
+    // Another member asking the same Agent cannot borrow the browser.
+    const before = seen.length;
+    await q('UPDATE runs SET instructed_by_user_id=$2 WHERE id=$1', [run, ids.admin]);
+    expect(await inspect()).not.toContain('Tab content');
+    expect(seen).toHaveLength(before);
+    await q('UPDATE runs SET instructed_by_user_id=$2 WHERE id=$1', [run, ids.owner]);
+
+    // Leaving the Project ends it at once.
+    await q("UPDATE project_members SET status='revoked' WHERE user_id=$1", [ids.owner]);
+    expect(await inspect()).not.toContain('Tab content');
+    await q("UPDATE project_members SET status='active' WHERE user_id=$1", [ids.owner]);
+
+    // Revocation withholds a page already on its way, and the standing grant does not take its place.
+    hold = true;
+    const held = inspect();
+    await expect.poll(() => pending).not.toBe('');
+    expect((await post({ action: 'revoke', id })).statusCode).toBe(200);
+    hosts.browserReply(host, pending, outcome as Parameters<typeof hosts.browserReply>[2]);
+    expect(await held).not.toContain('Tab content');
+    hold = false;
+    expect(await inspect()).toContain('waiting_for_browser');
+    expect((await post(grant)).statusCode).toBe(200);
+    expect(await inspect()).toContain('Tab content');
+
+    // With the tab the person selected, every turn is one Host task, held only while a turn runs.
+    const current = async () => ((await app.inject(connector)).json().grants as { id: string; task_key: string }[])
+      .find((g) => g.task_key === ids.project)!.id;
+    expect((await post({ action: 'revoke', id: await current() })).statusCode).toBe(200);
+    expect((await post({ ...grant, settings: { ...settings, existing_tab: true } })).statusCode).toBe(200);
+    const tab = await current();
+    expect(await inspect()).toContain('Tab content');
+    expect(tasks).toEqual([tab]);
+    const reconcile = () => hosts.browserPages.reconcile(db.pool, host, async (b, success) => {
+      if (b.grant === tab) released.push(success ? 'tab finished' : 'tab stopped');
+      return true;
+    });
+    released.length = 0;
+    await reconcile();
+    expect(released).toEqual([]);
+    await q("UPDATE runs SET status='failed' WHERE id=$1", [run]);
+    await reconcile();
+    await reconcile();
+    expect(released).toEqual(['tab finished']);
   } finally {
     hosts.unregisterConnection(host, sink);
   }

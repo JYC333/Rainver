@@ -25,12 +25,13 @@ import type { ServerConfig } from "../../../config.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import type { Pool } from "../../../db/pool.js";
 import type { SourceRequestGrant, SourceRequestRoute } from "../sourceRequestBroker.js";
-import { admit, pageTransport, record } from "./gmailMailReads.js";
+import { admit, pageTransport } from "./gmailMailReads.js";
 import { GmailReadError, type GmailReadSnapshot } from "./gmailReadAuthority.js";
 import { gmailPageScope } from "./gmailReadDeadline.js";
 import { GMAIL_AGENT_EXCLUDED_LABELS } from "./gmailAgentReadContract.js";
 import { createGmailSendBudget, GMAIL_API_ORIGIN, GMAIL_READ_LIMITS, GmailContractError, gmailMessageFullUrl } from "./gmailReadContract.js";
 import { gmailId, headerValue, internalDateIso, normalizeMessageBody, type GmailApiMessage } from "./gmailMessageText.js";
+import { objectValue } from "../../routeUtils/values.js";
 
 const MESSAGES = "/gmail/v1/users/me/messages";
 const PAGE_TOKEN = /^[A-Za-z0-9_-]{1,256}$/;
@@ -125,7 +126,7 @@ export async function readGmailDigestPage(config: ServerConfig, pool: Pool, inpu
     }
   } else if (input.pageToken !== null && !PAGE_TOKEN.test(input.pageToken)) throw new GmailReadError(422, "gmail_cursor_invalid");
   const scope = gmailPageScope(config, pool, input.signal, input.deadlineAt);
-  const snapshot = await admit(scope, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, projectId: null, connectionId: input.connectionId, agentRead: true }, async () => {});
+  const snapshot = await admit(scope, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, connectionId: input.connectionId }, async () => {});
   const transport = pageTransport(config, scope, snapshot, {
     scopeId: `gmail-digest-read:${snapshot.connectionId}`,
     policy: gmailDigestSourceRequestPolicy,
@@ -137,12 +138,12 @@ export async function readGmailDigestPage(config: ServerConfig, pool: Pool, inpu
   if (input.kind === "daily") {
     const list = await transport.get(gmailDigestListUrl({ start: input.window.start, end: input.window.end, pageToken: input.pageToken }));
     if (list.kind !== "ok") throw new GmailReadError(502, "gmail_upstream_error");
-    const body = record(list.json);
+    const body = objectValue(list.json);
     if (!list.json || typeof list.json !== "object" || Array.isArray(list.json)) throw new GmailReadError(502, "gmail_upstream_error");
     const entries = body.messages === undefined ? [] : body.messages;
     if (!Array.isArray(entries) || entries.length > GMAIL_DIGEST_LIMITS.messagesPerCall) throw new GmailReadError(502, "gmail_upstream_error");
     ids = [...new Set(entries.map((entry) => {
-      const id = gmailId(record(entry).id);
+      const id = gmailId(objectValue(entry).id);
       if (!id) throw new GmailReadError(502, "gmail_upstream_error");
       return id;
     }))];
@@ -168,7 +169,7 @@ export async function readGmailDigestPage(config: ServerConfig, pool: Pool, inpu
     // Only Gmail's explicit 404 of a frozen message is final; it never stops the automation's other mail.
     if (got.kind === "not_found" && input.kind === "application") { goneIds.push(id); continue; }
     if (got.kind !== "ok") throw new GmailReadError(502, "gmail_upstream_error");
-    const full = record(got.json) as GmailApiMessage;
+    const full = objectValue(got.json) as GmailApiMessage;
     const labels = Array.isArray(full.labelIds) ? full.labelIds.filter((l): l is string => typeof l === "string") : [];
     const at = internalDateIso(full.internalDate);
     if (gmailId(full.id) !== id || !at || !Array.isArray(full.labelIds)) throw new GmailReadError(502, "gmail_upstream_error");

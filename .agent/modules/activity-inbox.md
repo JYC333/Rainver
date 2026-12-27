@@ -168,13 +168,14 @@ queue stops being reviewable at all. Aggregating user captures into "3 things
 captured today" drops the per-record decision the queue collects.
 
 Project-owned raw material stays in **the Space's one queue** — but that queue
-has two mountings, because checking on a capture is something done from inside
+has these mountings, because checking on a capture is something done from inside
 the Project and bouncing out to the Space Inbox to do it cost the reader their
 place every time:
 
 | Surface | Scope |
 |---|---|
-| `/activity` (Activity Inbox) | the whole Space; a Project filter the reader can set and clear |
+| `/activity` (Activity Inbox) | every Space the person belongs to (`GET /me/lists/activity`); each record is opened, reviewed and archived in its own |
+| `/spaces/:spaceId/activity` | the whole Space; a Project filter the reader can set and clear |
 | `/projects/:projectId/sources?tab=raw` (Raw material; `/projects/:projectId/raw` redirects here) | pinned to that Project |
 
 One queue, one implementation: both render `ActivityQueue`, which owns the

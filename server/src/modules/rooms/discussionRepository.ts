@@ -9,6 +9,7 @@ import type {
 } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { discussionSubscriptionUsage } from "./subscriptionLogins.js";
+import { stringArray } from "../routeUtils/values.js";
 
 /**
  * Storage for Room discussions (`db/schema/roomDiscussions.ts`). Owns the row
@@ -242,10 +243,6 @@ function toRecord(row: DiscussionRow): DiscussionRecord {
 export function discussionOut(record: DiscussionRecord): RoomDiscussion {
   const { space_id: _space, ...discussion } = record;
   return discussion;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
 function iso(value: unknown): string {

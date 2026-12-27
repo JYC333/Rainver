@@ -3,7 +3,7 @@ import type {
   SystemActionDefinition,
   SystemActionId,
 } from "@rainver/protocol";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import type { AgentRunRecord } from "../src/modules/runs/repository.js";
 
 const registryState = vi.hoisted(() => ({

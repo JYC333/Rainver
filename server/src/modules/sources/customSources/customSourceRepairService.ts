@@ -9,6 +9,8 @@ import { HttpError, optionalString, withQueryableTransaction, type Queryable, ty
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import {
   HANDLER_VERSION_COLUMNS,
+  handlerPolicyEnvelope,
+  requireHandlerVersion,
   PgCustomSourceHandlerRepository,
   handlerVersionOut,
   type HandlerVersionRow,
@@ -84,9 +86,9 @@ export class CustomSourceRepairService {
     if (connection.repair_status === "repair_pending") {
       throw new SourceObjectRefusal(409, "A repair is already in progress for this Custom Source");
     }
-    const activeVersion = await this.requireHandlerVersion(identity, connectionId, connection.active_handler_version_id);
+    const activeVersion = await requireHandlerVersion(this.pool, identity.spaceId, connectionId, connection.active_handler_version_id);
     assertDeclarativeHandlerVersion(activeVersion);
-    const activeEnvelope = envelopeOf(activeVersion);
+    const activeEnvelope = handlerPolicyEnvelope(activeVersion);
     const manifest = (activeVersion.manifest_json ?? {}) as { pipeline?: unknown };
 
     await this.setRepairStatus(identity, connectionId, "repair_pending");
@@ -345,7 +347,7 @@ export class CustomSourceRepairService {
     const connection = await this.requireRepairableConnection(identity, connectionId);
     const targetVersionId = optionalString(body.target_version_id);
     const target = targetVersionId
-      ? await this.requireHandlerVersion(identity, connectionId, targetVersionId)
+      ? await requireHandlerVersion(this.pool, identity.spaceId, connectionId, targetVersionId)
       : await this.mostRecentlySupersededVersion(identity, connectionId);
     if (!target) throw new HttpError(404, "No previous handler version available to roll back to");
     assertDeclarativeHandlerVersion(target);
@@ -402,21 +404,6 @@ export class CustomSourceRepairService {
     return { id: row.id, active_handler_version_id: row.active_handler_version_id, repair_status: row.repair_status, status: row.status, channel_state: await channelState(this.pool, identity.spaceId, row.id) };
   }
 
-  private async requireHandlerVersion(
-    identity: SpaceUserIdentity,
-    connectionId: string,
-    versionId: string,
-  ): Promise<HandlerVersionRow> {
-    const result = await this.pool.query<HandlerVersionRow>(
-      `SELECT ${HANDLER_VERSION_COLUMNS} FROM source_handler_versions
-        WHERE space_id = $1 AND source_connection_id = $2 AND id = $3`,
-      [identity.spaceId, connectionId, versionId],
-    );
-    const row = result.rows[0];
-    if (!row) throw new HttpError(404, "Handler version not found");
-    return row;
-  }
-
   /**
    * The version most recently superseded is exactly the one that was active
    * immediately before the current one — only one version is ever
@@ -448,8 +435,4 @@ export class CustomSourceRepairService {
       [connectionId, identity.spaceId, status, new Date().toISOString()],
     );
   }
-}
-
-function envelopeOf(version: HandlerVersionRow): CustomSourcePolicyEnvelope {
-  return version.policy_envelope_json as CustomSourcePolicyEnvelope;
 }

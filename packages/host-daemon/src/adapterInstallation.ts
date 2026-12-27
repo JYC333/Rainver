@@ -2,11 +2,11 @@ import { spawn } from "node:child_process";
 import { helperProcessEnv } from "./providerBinding.js";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
-const ENTRYPOINTS: Readonly<Record<string, string>> = {
-  "claude-agent-acp": "@agentclientprotocol/claude-agent-acp/dist/index.js",
-  "codex-acp": "@agentclientprotocol/codex-acp/dist/index.js",
+const PACKAGES: Readonly<Record<string, string>> = {
+  "claude-agent-acp": "@agentclientprotocol/claude-agent-acp",
+  "codex-acp": "@agentclientprotocol/codex-acp",
 };
 
 let installing: Promise<boolean> | null = null;
@@ -14,17 +14,19 @@ let retryAfter = 0;
 const FAILED_INSTALL_RETRY_MS = 5 * 60 * 1000;
 
 export function isPackagedAdapter(command: string): boolean {
-  return Object.hasOwn(ENTRYPOINTS, command);
+  return Object.hasOwn(PACKAGES, command);
 }
 
 export function resolvePackagedAdapter(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  const specifier = ENTRYPOINTS[command];
-  if (!specifier) return null;
+  const name = PACKAGES[command];
+  if (!name) return null;
   const adapterRoot = env.RAINVER_HOST_ADAPTER_ROOT;
   if (adapterRoot && !existsSync(join(adapterRoot, "package.json"))) return null;
   const requireFrom = adapterRoot ? createRequire(join(adapterRoot, "package.json")) : createRequire(import.meta.url);
   try {
-    return requireFrom.resolve(specifier);
+    // Through the manifest: a package's `exports` may hide the entry its `bin` runs.
+    const entry = join(dirname(requireFrom.resolve(`${name}/package.json`)), "dist/index.js");
+    return existsSync(entry) ? entry : null;
   } catch {
     return null;
   }

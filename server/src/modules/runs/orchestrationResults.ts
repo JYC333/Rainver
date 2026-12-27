@@ -13,6 +13,7 @@ import {
 import { RunPreparationError } from "./orchestrationErrors.js";
 import type { RunRecord } from "./repository.js";
 import type { VerificationResultRecord } from "./verification/types.js";
+import { optionalString } from "../routeUtils/values.js";
 
 interface PreparedRuntimeInput {
   prompt: string | null;
@@ -214,8 +215,8 @@ function normalizeOutputManifest(value: unknown): CanonicalRunOutput["output_man
   if (!Array.isArray(value)) return [];
   return value.flatMap((item) => {
     const record = recordValue(item);
-    const name = stringValue(record.name ?? record.path);
-    const status = stringValue(record.status);
+    const name = optionalString(record.name ?? record.path);
+    const status = optionalString(record.status);
     if (
       !name ||
       !["valid", "missing", "invalid", "oversized", "undeclared"].includes(status ?? "")
@@ -223,8 +224,8 @@ function normalizeOutputManifest(value: unknown): CanonicalRunOutput["output_man
     return [{
       name,
       status: status as CanonicalRunOutput["output_manifest"][number]["status"],
-      artifact_id: stringValue(record.artifact_id),
-      media_type: stringValue(record.media_type),
+      artifact_id: optionalString(record.artifact_id),
+      media_type: optionalString(record.media_type),
       size_bytes: typeof record.size_bytes === "number" &&
         Number.isInteger(record.size_bytes) &&
         record.size_bytes >= 0
@@ -232,7 +233,7 @@ function normalizeOutputManifest(value: unknown): CanonicalRunOutput["output_man
         : null,
       validation_errors: Array.isArray(record.validation_errors)
         ? record.validation_errors.flatMap((error) => {
-            const text = stringValue(error);
+            const text = optionalString(error);
             return text ? [text] : [];
           })
         : [],
@@ -373,8 +374,4 @@ export function recordValue(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

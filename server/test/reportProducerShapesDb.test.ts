@@ -21,7 +21,7 @@ import {contextOpsModule} from '../src/modules/contextOps/index.js';
 import {projectsModule} from '../src/modules/projects/index.js';
 import {proposalsModule,__setProposalIdentityForTests} from '../src/modules/proposals/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {assertArtifactReadable} from '../src/modules/reader/repository.js';
+import { assertArtifactReadable } from "../src/modules/reader/documentAccess.js";
 import {createClaimCandidatePacketFromArtifacts} from '../src/modules/knowledge/claimCandidatePackets.js';
 import {insertArtifactRow} from '../src/modules/artifacts/reviewArtifactWriter.js';
 import {registerContentRetrievalJob} from '../src/modules/retrieval/contentRequests.js';

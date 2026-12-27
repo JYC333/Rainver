@@ -1,4 +1,4 @@
-import { effectiveRoomAgentGrantSql, roomAgentUseSql } from "./agentUsageSql.js";
+import { effectiveRoomAgentGrantSql, roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { randomUUID } from "node:crypto";
 import { escapeLikePattern, type Queryable } from "../routeUtils/common.js";
 import { contentReadSql } from "../access/contentAccessSql.js";

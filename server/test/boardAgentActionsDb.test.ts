@@ -14,7 +14,7 @@ import {beforeEach,expect,it} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedSpaceOwnerProject,seedRun} from './support/domainSeeds.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {registerProjectWorkSystemActionExecutors} from '../src/modules/projectWork/projectWorkSystemActionExecutors.js';
 import {PgTaskRepository} from '../src/modules/tasks/repository.js';
 import {getProjectBoard} from '../src/modules/projectWork/boardReadModel.js';

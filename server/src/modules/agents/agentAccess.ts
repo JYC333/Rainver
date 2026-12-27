@@ -1,5 +1,5 @@
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
-import { contentDecisionFromDb, contentOwnerFromDb } from "../access/contentAccessQuery.js";
+import { agentContentReadable, contentOwnerFromDb } from "../access/contentRowAccess.js";
 import { isSpaceOwnerOrAdmin } from "../access/roles.js";
 
 /**
@@ -9,8 +9,9 @@ import { isSpaceOwnerOrAdmin } from "../access/roles.js";
  * daily capture reports):
  * reading it is not standing to reconfigure it for everyone, so the Space's
  * owner or admin may. The Assistant is never changed through these paths: its
- * runtime profiles follow its Project's write boundary
- * (`PgAgentRepository.canWriteRuntimeProfiles`).
+ * runtime profiles, like its settings, are changed by the one person who
+ * configures it (`canConfigureAssistant`). Being a Project writer or Space
+ * admin is not enough. `canConfigureLoadedAgent` picks between the two rules.
  */
 export async function canChangeAgent(
   db: Queryable,
@@ -34,8 +35,9 @@ export async function canChangeAgent(
 }
 
 /**
- * Who configures a managed Assistant — its soft settings and its Skill
- * overlays. There are three Assistants and three answers (plan decision 2):
+ * Who configures a managed Assistant — its soft settings, runtime profiles,
+ * system resources, Skills, and agent-scope prompt and workflow versions.
+ * There are three Assistants and three answers (plan decision 2):
  * the personal Space's Assistant is its person's; a shared Space's Assistant
  * is the Space creator's, by `spaces.created_by_user_id` and not by role, so
  * another owner/admin does not reconfigure what the creator set; a Project's
@@ -72,17 +74,34 @@ export async function canConfigureAssistant(
   return row.created_by_user_id !== null && row.created_by_user_id === identity.userId;
 }
 
+/**
+ * Whether this person configures an Agent, for a caller that has already read
+ * its row: a managed Assistant by `canConfigureAssistant`, any other Agent by
+ * `canChangeAgent`. `agent` must be the `agents` row read by this Space and
+ * `agentId`, never request data: nothing here reads an Assistant's kind or
+ * `project_id` again. `canConfigureAgentResources` reads the row itself.
+ */
+export async function canConfigureLoadedAgent(
+  db: Queryable,
+  identity: SpaceUserIdentity,
+  agentId: string,
+  agent: { agent_kind: string; project_id: string | null },
+): Promise<boolean> {
+  return agent.agent_kind === "system_assistant"
+    ? canConfigureAssistant(db, identity, { projectId: agent.project_id })
+    : canChangeAgent(db, identity, agentId);
+}
+
 /** Resource-only configuration of a managed Assistant follows its existing settings owner. */
 export async function canConfigureAgentResources(db: Queryable, identity: SpaceUserIdentity, agentId: string): Promise<boolean> {
   const row = (await db.query<{ project_id: string | null; agent_kind: string }>(
     "SELECT project_id,agent_kind FROM agents WHERE id=$1 AND space_id=$2",
     [agentId, identity.spaceId],
   )).rows[0];
-  if (row?.agent_kind === "system_assistant") return canConfigureAssistant(db, identity, { projectId: row.project_id });
-  return !!row && canChangeAgent(db, identity, agentId);
+  return !!row && canConfigureLoadedAgent(db, identity, agentId, row);
 }
 
-/** The one gate on every Agent mutation; refuses as "not found". */
+/** The gate on identity, definition edits and version restore; refuses as "not found". */
 export async function assertAgentOwner(
   db: Queryable,
   identity: SpaceUserIdentity,
@@ -97,5 +116,5 @@ export async function canReadAgent(
   identity: SpaceUserIdentity,
   agentId: string,
 ): Promise<boolean> {
-  return (await contentDecisionFromDb(db, identity, "agent", agentId)) !== "deny";
+  return agentContentReadable(db, identity, agentId);
 }

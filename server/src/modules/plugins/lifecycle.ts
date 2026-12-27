@@ -2,7 +2,7 @@ import type { ServerConfig } from '../../config.js';
 import { randomUUID } from 'node:crypto';
 import type { OfficialPluginCleanupStatus, PluginScope, PluginRetainedEffects } from '@rainver/protocol';
 import type { PluginBackground } from './background.js';
-import { operationPackages } from './operationRegistry.js';
+import { operationPackages } from './registry.js';
 import { dependencyIds, pluginDependenciesEnabled, lockOperationPluginScope, operationPluginEnabled } from './operationEnablement.js';
 import { pluginServiceFor } from './service.js';
 import { getOfficialPlugin, listOfficialPlugins } from './registry.js';

@@ -1,3 +1,5 @@
+import type { Queryable } from "../src/modules/routeUtils/common.js";
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -173,8 +175,8 @@ async function pausedReader() {
     }
     return result;
   };
-  const client = { query, release: () => release() };
-  const pool = { query, connect: async () => ({ query, release: () => {} }) } as unknown as typeof db.pool;
+  const client = composeDatabaseReadPort({ query, release: () => release() } as Queryable & { release(): void });
+  const pool = composeDatabaseReadPort({ query, connect: async () => composeDatabaseReadPort({ query, release: () => {} } as Queryable) } as unknown as typeof db.pool);
   /** Resolves once `read` (started on this reader) stopped there, or rejects with its own failure before it got there. */
   const reachedBy = (read: Promise<unknown>) => {
     reading = read;

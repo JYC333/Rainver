@@ -5,8 +5,9 @@ import { dispatchInstallation, dispatchIsolation } from "../src/modules/runs/rem
  * What a dispatched Run may reach. `default` is the ordinary answer — the
  * general web, git and the vendor a subscription belongs to, with package
  * registries refused. `install` widens it and comes only from the dispatch,
- * which the server composes: a standing grant on the Agent runtime profile
- * would sit behind a read predicate, so it is deliberately not read.
+ * which the server composes. The Agent runtime profile is deliberately not
+ * read for it: the right to change an Agent's configuration is not the
+ * per-instance approval that package installs need (ADR 0017 §1).
  */
 describe("the egress policy a dispatch states", () => {
   it("gives an ordinary Run default, not the reach of an install", () => {
@@ -22,9 +23,10 @@ describe("the egress policy a dispatch states", () => {
   });
 
   it("reads no standing grant off the Agent's runtime config", () => {
-    // Writing a runtime profile takes only read access to an ordinary Agent,
-    // and `runtime_config_json` is free-form — so a privilege honoured from
-    // there is one any member who can see the Agent could grant themselves.
+    // Writing a runtime profile takes the right to change the Agent or, for a
+    // managed Assistant, to configure it (`canWriteRuntimeProfiles`). That is
+    // not approval for a package install: profile create and update refuse
+    // `egress_install`, and dispatch does not read it.
     expect(dispatchIsolation({
       // @ts-expect-error — deliberately passing what an older shape carried.
       runtime_profile_snapshot_json: { runtime_config_json: { egress_install: true } },

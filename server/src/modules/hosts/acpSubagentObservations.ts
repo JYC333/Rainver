@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import type { SubagentObservation } from "@rainver/protocol";
-import { recordValue as record, safeToolText } from "./acpToolPresentation.js";
+import { safeToolText } from "./acpToolPresentation.js";
 import type { ThreadEventDraft } from "./threadEventNormalization.js";
+import { objectValue } from "../routeUtils/values.js";
 
 export const ACP_SUBAGENT_STATUS = "runtime_subagent";
 
 const MAX_OUTPUT_CHARS = 8_000;
 
 function subagentState(value: unknown): SubagentObservation["state"] {
-  const state = record(value);
+  const state = objectValue(value);
   switch (state.state) {
     case "running": return "running";
     case "requires_action": return "waiting";
@@ -33,7 +34,7 @@ function messageText(content: unknown): string {
 }
 
 function textBlock(value: unknown): string {
-  const block = record(value);
+  const block = objectValue(value);
   return block.type === "text" && typeof block.text === "string" ? block.text : "";
 }
 
@@ -51,8 +52,8 @@ export function createAcpSubagentObservations() {
   return {
     push(event: Record<string, unknown>) {
       if (event.method !== "session/update") return pass();
-      const params = record(event.params);
-      const update = record(params.update);
+      const params = objectValue(event.params);
+      const update = objectValue(params.update);
       if (update.sessionUpdate === "subagent_update" && typeof update.sessionId === "string") {
         const id = update.sessionId;
         if (!id || id.length > 256) return handled();

@@ -53,6 +53,13 @@ export async function browserFixture(dir) {
       res.end("self.addEventListener('activate', event => event.waitUntil(clients.claim()))");
       return;
     }
+    if (req.url === '/fetching-worker.js') {
+      res.writeHead(200, { 'Content-Type': 'text/javascript' });
+      res.end(`self.addEventListener('install', () => skipWaiting());
+        self.addEventListener('activate', event => event.waitUntil(clients.claim()));
+        self.addEventListener('fetch', event => event.respondWith(fetch(event.request)));`);
+      return;
+    }
     if (req.url === '/missing') {
       res.writeHead(404).end();
       return;
@@ -65,6 +72,8 @@ export async function browserFixture(dir) {
       <button onclick="history.pushState({}, '', '/work/pushed')">Push state</button>
       <button onclick="history.replaceState({}, '', '/work/replaced')">Replace state</button>
       <button onclick="history.pushState({}, '', '/#/x')">Hash state</button>
+      <style>@keyframes drift { to { transform: translateX(9px) } }</style>
+      <button onclick="this.dataset.clicks = 1 + +(this.dataset.clicks || 0)">Moving</button>
       <form method="post" action="/submit"><input aria-label="Entry" name="entry"><button>Submit ordinary form</button></form>
       <form method="post" action="/submit" onsubmit="event.preventDefault()"><button>Prevented submission</button></form>
       <form method="post" action="/submit"><textarea aria-label="Form textarea" name="entry"></textarea></form>

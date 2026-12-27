@@ -319,7 +319,7 @@ describe("Information recommendation preferences (real PG)", () => {
     expect(await starred()).toBe(0);
     // Only progress is saved afterwards (moves updated_at, not the star): still not counted, still starred.
     await store.upsert(owner, ids.r1!, {
-      libraryStatus: null, readStatus: null, firstOpenedAt: null, lastOpenedAt: null, progress: { reader_position: 0.4 }, readOrigin: null });
+      readStatus: null, firstOpenedAt: null, lastOpenedAt: null, progress: { reader_position: 0.4 }, readOrigin: null });
     expect(await starred()).toBe(0);
     const state = (await db.pool.query(`SELECT favorite, favorited_at < updated_at AS older FROM source_item_user_states WHERE user_id=$1 AND source_item_id=$2`, [OWNER, ids.r1])).rows[0];
     expect(state).toEqual({ favorite: true, older: true });

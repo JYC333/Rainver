@@ -10,7 +10,7 @@ import { resetTables } from './support/resetTables.js';
 import { seedSpaceOwnerProject, seedSpaceMember } from './support/domainSeeds.js';
 import { buildModuleServer } from './support/moduleServer.js';
 import { claimJobForHandler } from './support/jobClaim.js';
-import { readerModule } from '../src/modules/reader/index.js';
+import { readerModule } from "../src/modules/reader/routeModule.js";
 import { jobsModule } from '../src/modules/jobs/index.js';
 import { loadConfig } from '../src/config.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';

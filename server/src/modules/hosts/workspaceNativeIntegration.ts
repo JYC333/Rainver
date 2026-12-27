@@ -10,13 +10,15 @@ import type {z} from 'zod';
 import type {Pool} from '../../db/pool.js';
 import type {ServerConfig} from '../../config.js';
 import {withQueryableTransaction} from '../routeUtils/common.js';
-import {tryWithDedicatedSessionAdvisoryLock} from '../../db/advisoryLock.js';
+import {tryWithJobAdvisoryLock} from '../jobs/jobLock.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {bodyWithheld} from '../access/contentAccessTypes.js';
+import {keptMergeSteps} from '../projectFolders/workspaceMergeProgress.js';
 import {recordWorkspaceLaunch,type ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.js';
 import {hostLocationGit,pinRegisteredSource} from '../projectFolders/workspaceCommitSubmission.js';
 import {workspacePublicationNeedsReview} from '../projectFolders/workspacePublication.js';
+import {enqueueMergeCheck,enqueueMergeChecksAfterPublication} from '../projectFolders/workspaceMergeCheck.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import {sharedHostConnectionRegistry,type HostConnectionRegistry} from './connectionRegistry.js';
 import {workspaceLocationFrame} from './workspaceLocation.js';
@@ -32,7 +34,7 @@ interface Request {id:string;saved_replay_id?:string;action:'prepare'|'checkpoin
 /** A Git operation requested by the still-running native Agent. No repair Run,
  * fresh profile, command executor or final-summary model call is created. */
 export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfig,changeId:string,spaceId:string,requestId:string,hosts:HostConnectionRegistry=sharedHostConnectionRegistry){
- const lock=await tryWithDedicatedSessionAdvisoryLock(pool,`workspace-native:${changeId}`,async()=>{
+ const lock=await tryWithJobAdvisoryLock(pool,`workspace-native:${changeId}`,async()=>{
   const c=(await pool.query<{workspace_id:string;state:string;base_commit:string|null;source_commit:string|null;summary:string;originating_run_id:string;verification_json:{native_request?:Request;native_progress?:{status:string}}}>('SELECT * FROM workspace_change_sets WHERE id=$1 AND space_id=$2',[changeId,spaceId])).rows[0];
   const request=c?.verification_json.native_request;
   if(!c||!request||request.id!==requestId||c.verification_json.native_progress?.status!=='pending')return;
@@ -62,6 +64,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
     if(!saved.rowCount)return;
     // The requesting Run produced this version: it is a recorded contributor (workspaceContributors).
     if(commit&&['prepared','conflict','checkpointed'].includes(status))await tx.query(`UPDATE workspace_change_sets SET source_commit=$2,verification_json=${appendContributorSql('$3')} WHERE id=$1`,[changeId,commit,request!.run_id]);
+    if(status==='checkpointed'&&!merge)await enqueueMergeCheck(tx,changeId,request!.run_id);
     if(merge){
      const mStatus=status==='merged'?'merged':status==='no_changes'?'no_changes':failed?'failed':status==='conflict'?'resolving':'verifying';
      const verification=request!.verification?{status:'passed',level:request!.verification.checks.length?'project':'basic',execution:'agent_native',candidate_commit:commit,checked_commit:request!.verification.commit,note:redactEvidenceText(request!.verification.note),checks:request!.verification.checks.map(check=>({verifier_type:'agent',key:redactEvidenceText(check.command),status:'passed',summary:redactEvidenceText(check.summary)}))}:null;
@@ -70,6 +73,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
        slot_use_id:w!.retention_json?.slot_use_id??null,native_progress:progress,
        ...(merge.detail_json.native_target_retry_used?{native_target_retry_used:true}:{}),
        ...(merge.detail_json.background_merge_run_id?{background_merge_run_id:merge.detail_json.background_merge_run_id,background_merge_retries:merge.detail_json.background_merge_retries}:{}),
+       ...(merge.detail_json.background_merge_run_id===request!.run_id?keptMergeSteps(merge.detail_json):{}),
        native_publication_handoff:{run_id:request!.run_id,launch_sequence:binding.launch_sequence,candidate_commit:commit,onto_commit:onto,
         source_commit:merge.source_commit,base_commit:merge.base_commit},
        previous_attempt:merge.attempt_id,previous_detail:{native_integration:true,native_progress:progress,verification}};
@@ -114,6 +118,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
       await refreshWorkspaceLifecycle(tx,w.id);
      }
      if(status==='merged'||status==='no_changes'||failed)await postWorkspaceIntegrationNotice(tx,merge.id,merge.attempt_id,status==='merged'?'integrated':status as 'no_changes'|'failed');
+     if(status==='merged')await enqueueMergeChecksAfterPublication(tx,merge.id);
      if(status==='merged'&&verification){
       const at=new Date().toISOString();
       await new PgVerificationRepository(tx).upsertResults(spaceId,request!.run_id,[{verifier_type:'workspace_native',verifier_version:'agent_attested.v1',status:'passed',summary:'Agent checks in the original runtime environment; published tree matches checked version',evidence_refs_json:{integration_id:merge.id,candidate_commit:commit,checked_commit:request!.verification!.commit},details_json:{verification},started_at:at,completed_at:at}]);
@@ -125,7 +130,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
    if(workspace.parent_workspace_id)return effect();
    const folder=(await pool.query<{project_folder_id:string}>('SELECT project_folder_id FROM workspace_locations WHERE id=$1 AND space_id=$2',[workspace.workspace_location_id,spaceId])).rows[0];
    if(!folder)throw new Error('integration_source_folder_unavailable');
-   const gate=await tryWithDedicatedSessionAdvisoryLock(pool,`code-patch-folder:${folder.project_folder_id}`,effect);
+   const gate=await tryWithJobAdvisoryLock(pool,`code-patch-folder:${folder.project_folder_id}`,effect);
    if(!gate.acquired)throw new JobDeferredError('integration_source_folder_busy',1000);
    return gate.value;
   }
@@ -164,9 +169,10 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
    if(request.action==='publish'&&!inspected.ok&&workspaceHostFailureIsTemporary(inspected.error))throw new JobDeferredError(inspected.error!,hostRetryMs);
    if(!inspected.ok||!inspected.launch_info)throw new Error(inspected.error??'workspace_launch_identity_missing');
    await recordWorkspaceLaunch(pool,run,inspected.launch_info);
-   const current=(await pool.query<{base_commit:string;source_commit:string|null}>('SELECT base_commit,source_commit FROM workspace_change_sets WHERE id=$1',[changeId])).rows[0]!;
+   const current=(await pool.query<{base_commit:string;source_commit:string|null;target_ref:string|null}>(`SELECT c.base_commit,c.source_commit,w.target_ref FROM workspace_change_sets c
+    JOIN execution_workspaces w ON w.id=c.workspace_id WHERE c.id=$1`,[changeId])).rows[0]!;
    const base=merge?.base_commit??current.base_commit,source=merge?.source_commit??current.source_commit??inspected.commit??inspected.launch_info.start_commit;
-   if(!base||!w.target_ref&&request.action!=='checkpoint')throw new Error('workspace_publish_basis_unavailable');
+   if(!base||!current.target_ref&&request.action!=='checkpoint')throw new Error('workspace_publish_basis_unavailable');
    // The worktree holds the batch bound to this Run. Any other batch of the
    // workspace is historical: it is prepared from its recorded commits, and
    // only while the bound batch has no unsubmitted changes of its own.
@@ -181,7 +187,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
     // Durable dependency first, Host step after; the source-release fence
     // trigger admits it only while no unconfirmed deletion of its commits exists.
     await withQueryableTransaction(pool,async tx=>{
-     await tx.query(`INSERT INTO task_merges(id,space_id,workspace_id,change_set_id,workspace_location_id,basis,generation,attempt_id,source_commit,base_commit,target_ref,status,requested_by_user_id,detail_json,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$4,$6,$7,$8,$9,$10,'verifying',$11,$12::jsonb,now(),now()) ON CONFLICT(change_set_id) DO NOTHING`,[id,spaceId,w.id,changeId,w.workspace_location_id,w.generation,attempt,source,base,request.publication?.target_ref??w.target_ref,request.user_id,JSON.stringify({slot_use_id:w.retention_json?.slot_use_id??null,native_integration:true,reply_owner_run_id:run.id,...(request.publication?{publication_plan:{...request.publication,requested_by_user_id:request.user_id,requested_by_run_id:run.id}}:{})})]);
+     await tx.query(`INSERT INTO task_merges(id,space_id,workspace_id,change_set_id,workspace_location_id,basis,generation,attempt_id,source_commit,base_commit,target_ref,status,requested_by_user_id,detail_json,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$4,$6,$7,$8,$9,$10,'verifying',$11,$12::jsonb,now(),now()) ON CONFLICT(change_set_id) DO NOTHING`,[id,spaceId,w.id,changeId,w.workspace_location_id,w.generation,attempt,source,base,request.publication?.target_ref??current.target_ref,request.user_id,JSON.stringify({slot_use_id:w.retention_json?.slot_use_id??null,native_integration:true,reply_owner_run_id:run.id,...(request.publication?{publication_plan:{...request.publication,requested_by_user_id:request.user_id,requested_by_run_id:run.id}}:{})})]);
     });
     merge=(await pool.query('SELECT * FROM task_merges WHERE change_set_id=$1',[changeId])).rows[0];
    }
@@ -194,7 +200,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
    // A chain publication names the chain recorded at prepare.
    const recordedTip=(m?.detail_json?.publication as {chain_tip?:unknown}|undefined)?.chain_tip;
    if(requiresNativePublication(plan)&&request.action==='publish'&&typeof recordedTip!=='string')throw new Error('native_publication_chain_unrecorded');
-   const targetRef=m?.target_ref??plan?.target_ref??w.target_ref;
+   const targetRef=m?.target_ref??plan?.target_ref??current.target_ref;
    const frame={workspace:{...sourceFrame,execution_workspace:{id:w.id,generation:w.generation,integration_id:request.saved_replay_id??m?.id??changeId}},action:`native_${request.action}` as 'native_prepare'|'native_checkpoint'|'native_publish'|'native_reconcile',run_id:run.id,operation_id:requestId,source_commit:source,base_commit:worktreeBase,target_ref:targetRef??`refs/heads/rainver/workspace-${w.id}-g${w.generation}`,author:agentGitIdentity(run.agent_id,null),message:c.summary,...(plan&&plan.strategy!=='squash'?{publication_strategy:plan.strategy,...(request.action==='publish'?{publication_chain_tip:recordedTip as string}:{})}:{}),...(request.verification?{verified_commit:request.verification.commit}:{}),...explicit};
    if(w.parent_workspace_id){
     const parent=(await pool.query<ExecutionWorkspaceRow>('SELECT * FROM execution_workspaces WHERE id=$1 AND space_id=$2',[w.parent_workspace_id,spaceId])).rows[0];

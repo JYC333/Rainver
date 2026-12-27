@@ -4,13 +4,12 @@ import { PgJobQueueRepository } from "../../jobs/repository.js";
 import { personalReceiptSpace } from "../../access/personalSpace.js";
 import type { TopicSignals } from "../../sources/goals/topicJudgment.js";
 import { addressKeySql } from "../keys.js";
-import { readableCopies } from "../readModel.js";
+import { readableCopies } from "../resultCopies.js";
 import { keyHash, readablePreferenceTarget } from "../recommendation/preferences.js";
 import { GOAL_MEMBERSHIP_SQL } from "../../sources/goals/membership.js";
 import { channelScanSucceededSql, channelTopicSql } from "../../sources/sourceConnectionScheduler.js";
 import { alertPriority, ruleMatches, urgencyOf, viewOf, type AlertFacts } from "./assess.js";
-
-export const ALERT_DISPATCH_JOB = "information_alert_dispatch";
+import { ALERT_DISPATCH_JOB } from "./dispatchContract.js";
 
 type Candidate = Omit<AlertFacts, "agent_urgent"> & { source_item_id: string; source_connection_id: string; url: string | null; source_uri: string | null; key: string };
 type RuleRow = {

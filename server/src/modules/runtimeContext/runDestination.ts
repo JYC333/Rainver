@@ -16,6 +16,7 @@ export interface RunDestinationSubject {
   model_provider_id?: string | null;
   model_override_json?: unknown;
   runtime_profile_snapshot_json?: unknown;
+  contract_snapshot_json?: unknown;
 }
 
 export interface RunDestinationProvider {

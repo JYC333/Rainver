@@ -1,0 +1,23 @@
+/** PDF 以外的文件（components/file/），以及上传过程中阅读的文件。 */
+export const fileViewerUiZhCN = { file_viewer: {
+  loading: '正在打开文件…', retry: '重试', empty: '这个文件是空的。',
+  text_cut: '仅显示前 2 MB，下载文件可阅读全部内容。',
+  no_access: '无法打开此文件', no_access_hint: '它可能已被移除，或你在当前空间没有访问权限。',
+  missing: '已保存的文件缺失', missing_hint: '记录仍在，但存储中已没有该文件。',
+  damaged: '已保存的文件已损坏', damaged_hint: '文件内容与保存时不一致，其他内容没有改动。',
+  changed: '这个文件有更新的版本', changed_hint: '阅读期间文件已被替换，重新打开即可查看当前版本。',
+  failed: '文件未能打开', failed_hint: '请检查网络后重试。',
+  unplayable: '此浏览器无法显示该文件', unplayable_hint: '文件本身仍然完好，可以下载后用其他程序打开。',
+  download_only: '此类文件无法在这里显示', download_only_hint: '请下载后用其他程序打开。',
+  not_exportable: '此文件无法在这里显示，也不可下载。',
+  download: '下载', download_failed: '文件未能下载，请重试。', details: '详细信息',
+  upload_receiving: '仍在上传：{{done}} / {{total}}', upload_verifying: '已上传，正在检查文件…', upload_received: '已上传并检查完毕，尚未保存到目标位置。',
+  upload_saved: '上传完成，文件已保存。', upload_progress: '上传进度',
+  upload_waiting: '再收到一部分内容后即可显示此文件。', upload_after: '此类文件无法在这里显示，上传完成后可以下载。',
+  upload_open: '打开已保存的文件',
+  upload_ended: '上传已结束', upload_ended_hint: '上传已取消、已过期，或你已退出登录。如果文件没有保存，请重新上传。',
+  upload_failed: '上传未成功', upload_failed_check: '收到的文件与发送的文件不一致，没有保存任何内容。',
+  upload_failed_lost: '服务器丢失了部分上传内容，没有保存任何内容。', upload_failed_place: '文件未能保存到目标位置：{{reason}}',
+  upload_failed_here: '文件仍在这台设备上，可以重新发送。', upload_failed_elsewhere: '请在存有该文件的设备上重新上传。',
+  back: '返回',
+} }

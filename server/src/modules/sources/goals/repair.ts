@@ -5,7 +5,7 @@ import {sourceGoalError} from './dispatchError.js';
 import {GOAL_CURSOR_RESET_SQL} from './selection.js';
 import {retainGoalSample,cleanGoalSamples} from './samples.js';
 import {publicGoalValidation} from './privacy.js';
-import {enforce} from '../../policy/index.js';
+import { enforce } from "../../policy/service.js";
 import {loadActionRegistry} from '../../policy/actionRegistry.js';
 import {randomUUID} from 'node:crypto';
 import {CustomSourceHandlerOutputSchema,SourceGoalRepairSchema,type SourceGoalBindingSpec} from '@rainver/protocol';

@@ -1,10 +1,19 @@
 import {withJobEffectAuthority,JobEffectLeaseLost} from '../jobs/effectAuthority.js';
+import {DedicatedLockCapacityError} from '../../db/advisoryLock.js';
 import {HttpError} from '../routeUtils/common.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {JobEnvelopeForHandler,JobHandlerResult} from '../jobs/handlerRegistry.js';
 /** Only a canonical pre-effect claim failure may release a start fence. */
 export class SourceDispatchBusyError extends HttpError {constructor(message='Source work is currently claimed',readonly resourceId?:string){super(409,message);}}
+/** No lock connection was free, so the claim was never tried: as pre-effect as a busy one, and not evidence of another holder. */
+export class SourceDispatchCapacityError extends SourceDispatchBusyError {constructor(resourceId:string){super('Source work is waiting for a free lock connection',resourceId);}}
+/** `claim` with an exhausted lock budget reported as such. Capacity errors raised by the claimed work itself pass through. */
+export async function withSourceClaim<T>(resourceId:string,claim:(entered:()=>void)=>Promise<T>):Promise<T>{
+ let started=false;
+ try{return await claim(()=>{started=true;});}
+ catch(error){if(!started&&error instanceof DedicatedLockCapacityError)throw new SourceDispatchCapacityError(resourceId);throw error;}
+}
 /** The worker no longer holds this Job's claim (reclaimed, exhausted, cancelled or claimed again). */
 export {JobEffectLeaseLost as SourceDispatchLeaseLost} from '../jobs/effectAuthority.js';
 const SourceDispatchLeaseLost=JobEffectLeaseLost;

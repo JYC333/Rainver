@@ -17,6 +17,7 @@ export function FocusAreaField({
   focusAreaId,
   canEdit,
   compact = false,
+  hideLabel = false,
   onChanged,
 }: {
   sourceSpaceId?: string
@@ -24,6 +25,7 @@ export function FocusAreaField({
   targetId: string
   focusAreaId: string | null | undefined
   compact?: boolean
+  hideLabel?: boolean
   canEdit: boolean
   onChanged: (focusAreaId: string | null) => void
 }) {
@@ -87,13 +89,14 @@ export function FocusAreaField({
 
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
-      <span>{t('focus_area.label')}</span>
+      {!hideLabel && <span>{t('focus_area.label')}</span>}
       {compact && !canEdit ? (
         <span>{options.find(option => option.value === value)?.label}</span>
       ) : (
         <Select
           ariaLabel={t('focus_area.label')}
           size="sm"
+          variant={hideLabel ? 'ghost' : 'default'}
           className={compact ? 'w-32 max-w-full' : 'w-44 max-w-full'}
           options={options}
           value={value}

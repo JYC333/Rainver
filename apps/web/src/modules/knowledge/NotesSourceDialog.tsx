@@ -33,7 +33,7 @@ export function NotesSourceDialog(props: Props) {
     <DialogContent className="max-h-[85dvh] overflow-y-auto">
       <DialogHeader>
         <DialogTitle>{t(target.note ? 'knowledge_ui.workbench.fileOriginal' : 'knowledge_ui.workbench.manageSources')}</DialogTitle>
-        <DialogDescription>{target.note ? target.note.title + ' · ' + target.note.space_name : t('knowledge_ui.workbench.sourceHelp')}</DialogDescription>
+        <DialogDescription>{target.note ? target.note.title + ' · ' + (catalog.spaces.find(row => row.id === target.note!.space_id)?.name ?? target.note.space_name) : t('knowledge_ui.workbench.sourceHelp')}</DialogDescription>
       </DialogHeader>
       {!target.note && <Select overlay className="mb-3 w-full" disabled={busy} value={space} onChange={setSpace}
         ariaLabel={t('knowledge_ui.workbench.spaceFilter')} options={catalog.spaces.map(row => ({ value: row.id, label: row.name }))} />}

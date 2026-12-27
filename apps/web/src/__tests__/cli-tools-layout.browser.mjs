@@ -57,7 +57,7 @@ async function mockApi(page, counts, hostList = hosts) {
     let data
     if (path === '/me') data = { id: 'user-cli', name: 'CLI tester', email: 'cli@example.test', default_space_id: space, instance_role: 'member', is_instance_admin: false }
     else if (path === '/me/spaces') data = [{ id: space, name: 'CLI Space', type: 'personal', role: 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/hosts') { counts.hosts += 1; data = { items: hostList() } }
     else if (path === '/hosts/runtime-definitions') data = { items: runtimeDefinitions }
     else if (/^\/hosts\/[^/]+\/(usage|tool-operations)$/.test(path)) data = { items: [] }
@@ -213,19 +213,23 @@ for (const locale of ['en', 'zh-CN']) {
         assert.equal(sseOpen, 0)
         assert.match(new URL(page.url()).search, /host=desk/)
 
-        // The owner's paired Host: Runtime rows and CLI rows share one shape.
+        // The owner's paired Host: Runtime rows and CLI rows share one shape. What a row
+        // adds below its first line (a Runtime's accounts) is its own.
         await page.getByRole('button', { name: c.show('Desk workstation') }).click()
         await page.getByRole('button', { name: c.install }).waitFor()
         const agentRow = await page.getByTestId('host-agent-desk-claude_code').boundingBox()
         const toolRow = await page.getByTestId('host-cli-tool-desk-git').boundingBox()
         assert.ok(agentRow && toolRow, 'both rows render')
-        assert.ok(Math.abs(agentRow.height - toolRow.height) <= 2, `row heights: agent ${agentRow.height}, tool ${toolRow.height}`)
         assert.ok(Math.abs(agentRow.x - toolRow.x) <= 1 && Math.abs(agentRow.width - toolRow.width) <= 1, `row boxes: ${JSON.stringify({ agentRow, toolRow })}`)
-        const nameBoxes = await page.evaluate(() => ['host-agent-desk-claude_code', 'host-cli-tool-desk-git'].map(id => {
-          const name = document.querySelector(`[data-testid="${id}"] span.font-medium`)?.getBoundingClientRect()
-          return name ? { x: Math.round(name.x), width: Math.round(name.width) } : null
+        const names = await page.evaluate(() => ['host-agent-desk-claude_code', 'host-cli-tool-desk-git'].map(id => {
+          const row = document.querySelector(`[data-testid="${id}"]`), name = row?.querySelector('span.font-medium')
+          if (!row || !name) return null
+          const box = name.getBoundingClientRect(), line = name.parentElement.getBoundingClientRect()
+          return { x: Math.round(box.x), width: Math.round(box.width), middle: (line.top + line.bottom) / 2 - row.getBoundingClientRect().top }
         }))
-        assert.deepEqual(nameBoxes[0], nameBoxes[1])
+        assert.ok(names[0] && names[1], 'both rows name what they are')
+        assert.deepEqual([names[0].x, names[0].width], [names[1].x, names[1].width])
+        assert.ok(Math.abs(names[0].middle - names[1].middle) <= 2, `first lines: agent ${names[0].middle}, tool ${names[1].middle}`)
         await settled(page)
         await page.screenshot({ path: `${shots}/cli-desk-${tag}-1280.png`, fullPage: true })
 

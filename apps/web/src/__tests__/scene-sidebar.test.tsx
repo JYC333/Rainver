@@ -4,6 +4,10 @@ import { MemoryRouter, useLocation } from 'react-router-dom'
 import { SCENES, sceneForPath, type FilterScene, type RouteScene } from '../core/navigation'
 import { SceneSidebar, SceneTabs } from '../components/shell/SceneSidebar'
 import i18n from '../i18n'
+import type { NavigationScope } from '../core/navigationScope'
+
+const personal = { id: 'personal-1', name: 'Mine', type: 'personal', role: 'owner', oversight_mode: 'none', egress_notifications_enabled: false, member_count: 1, created_at: '', updated_at: '' } as const
+const scope: NavigationScope = { space: personal, spaces: [personal], allSpaces: false }
 
 const agents = SCENES.find(s => s.id === 'agents') as RouteScene
 const inbox = SCENES.find(s => s.id === 'inbox') as FilterScene
@@ -14,8 +18,8 @@ function NavigableAgents({ mobile }: { mobile: boolean }) {
   const { pathname } = useLocation()
   const scene = sceneForPath(pathname)
   return <>
-    {scene && (mobile ? <SceneTabs scene={scene} spaceId="personal-1" />
-      : <SceneSidebar scene={scene} onCollapse={() => {}} spaceId="personal-1" />)}
+    {scene && (mobile ? <SceneTabs scene={scene} scope={scope} />
+      : <SceneSidebar scene={scene} onCollapse={() => {}} scope={scope} />)}
     <output data-testid="destination">{pathname}</output>
   </>
 }
@@ -29,7 +33,7 @@ describe('SceneSidebar changes by scene', () => {
     ['/library/readingX', []],
   ] as const)('marks only the longest matching Library link for %s', (path, active) => {
     render(<MemoryRouter initialEntries={[`/spaces/personal-1${path}`]} future={routerFuture}>
-      <SceneSidebar scene={library} onCollapse={() => {}} spaceId="personal-1" />
+      <SceneSidebar scene={library} onCollapse={() => {}} scope={scope} />
     </MemoryRouter>)
     expect(screen.getAllByRole('link').filter(link => link.getAttribute('aria-current') === 'page')
       .map(link => link.textContent?.trim())).toEqual(active)
@@ -53,7 +57,7 @@ describe('SceneSidebar changes by scene', () => {
   })
 
   it('shows Agents sub-areas on the Agents scene', () => {
-    render(<MemoryRouter initialEntries={['/spaces/personal-1/agents']} future={routerFuture}><SceneSidebar scene={agents} onCollapse={() => {}} spaceId="personal-1" /></MemoryRouter>)
+    render(<MemoryRouter initialEntries={['/spaces/personal-1/agents']} future={routerFuture}><SceneSidebar scene={agents} onCollapse={() => {}} scope={scope} /></MemoryRouter>)
     expect(screen.getByText('My agents')).toBeInTheDocument()
     expect(screen.queryByText('Runs')).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Roles' })).toHaveAttribute('href', '/spaces/personal-1/agents/roles')
@@ -63,8 +67,16 @@ describe('SceneSidebar changes by scene', () => {
     expect(screen.queryByText('Raw')).toBeNull()
   })
 
+  it('keeps every Reading link over all Spaces, and offers what one Space alone has through a choice', () => {
+    render(<MemoryRouter initialEntries={['/library/reading']} future={routerFuture}>
+      <SceneSidebar scene={library} onCollapse={() => {}} scope={{ spaces: [personal, { ...personal, id: 'team-1', type: 'team' }], allSpaces: true }} />
+    </MemoryRouter>)
+    expect(screen.getByRole('link', { name: 'Daily editions' })).toHaveAttribute('href', '/library/digests')
+    expect(screen.getByRole('link', { name: 'PDFs' })).toHaveAttribute('href', '/library/items/pdfs')
+  })
+
   it('shows Inbox items on the Inbox scene', () => {
-    render(<MemoryRouter initialEntries={['/spaces/personal-1/activity']} future={routerFuture}><SceneSidebar scene={inbox} onCollapse={() => {}} spaceId="personal-1" /></MemoryRouter>)
+    render(<MemoryRouter initialEntries={['/spaces/personal-1/activity']} future={routerFuture}><SceneSidebar scene={inbox} onCollapse={() => {}} scope={scope} /></MemoryRouter>)
     expect(screen.getByText('Raw')).toBeInTheDocument()
     expect(screen.getByText('Archived')).toBeInTheDocument()
     expect(screen.queryByText('My agents')).toBeNull()

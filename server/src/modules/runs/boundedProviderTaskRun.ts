@@ -2,13 +2,9 @@ import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import type { CredentialSpendBasis } from "../policy/credentialSpend.js";
 import { resolveProviderCommandStore } from "../providers/commands/store.js";
-import {
-  completeProviderMessages,
-  isSendFenceVerdict,
-  ProviderInvocationError,
-  ProviderSendRefusedError,
-  type ProviderStructuredOutput,
-} from "../providers/invocation/invocation.js";
+import { completeProviderMessages, isSendFenceVerdict, ProviderSendRefusedError } from "../providers/invocation/invocation.js";
+import { type ProviderStructuredOutput } from "../providers/invocation/structuredOutput.js";
+import { ProviderInvocationError } from "../providers/invocation/invocationError.js";
 import { PgRunRepository } from "./repository.js";
 import type { RunContractSnapshotInput } from "./contractSnapshot.js";
 import { canonicalRunOutput } from "./orchestrationResults.js";

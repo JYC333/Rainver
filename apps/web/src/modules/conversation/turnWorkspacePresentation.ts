@@ -77,8 +77,8 @@ export function usePresentedChanges() {
  * shares, so it holds that batch's merge action until the later Run settles.
  */
 export function useBusyChangeSets(runs: Record<string, Run | undefined>): ReadonlySet<string> {
-  const key = Object.values(runs).flatMap(run => run && workspaceRunActive(run.status)
-    ? (run.workspace_changes ?? []).map(change => change.change_set_id) : []).sort().join(',')
+  const key = useMemo(() => Object.values(runs).flatMap(run => run && workspaceRunActive(run.status)
+    ? (run.workspace_changes ?? []).map(change => change.change_set_id) : []).sort().join(','), [runs])
   return useMemo(() => new Set(key ? key.split(',') : []), [key])
 }
 

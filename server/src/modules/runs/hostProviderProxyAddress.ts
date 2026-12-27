@@ -7,6 +7,7 @@ import {
   providerProxyLeaseUrl,
   type ProviderProxyRoute,
 } from "../providers/proxy/lease.js";
+import { nonBlankString } from "../routeUtils/values.js";
 
 /** Preflight, settings and trial share this code when no safe proxy address exists. */
 export const PROVIDER_PROXY_UNREACHABLE = "provider_proxy_unreachable";
@@ -66,10 +67,10 @@ export function hostProviderProxyBaseUrl(
   /** Needed only to derive a paired Host's address; without it (`null`) a paired Host derives none. */
   config: ServerConfig | null,
 ): string | null {
-  const override = stringValue(host.provider_proxy_base_url);
+  const override = nonBlankString(host.provider_proxy_base_url);
   if (override) return override.replace(/\/+$/, "");
   if (host.kind === "server") return providerProxyInNetworkBaseUrl();
-  const external = stringValue(providerProxyExternalBaseUrl());
+  const external = nonBlankString(providerProxyExternalBaseUrl());
   if (external) return external.replace(/\/+$/, "");
   if (!config) return null;
   let declared: URL;
@@ -100,8 +101,4 @@ export function hostProviderProxyBaseUrl(
   url.search = "";
   url.hash = "";
   return url.toString().replace(/\/+$/, "");
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }

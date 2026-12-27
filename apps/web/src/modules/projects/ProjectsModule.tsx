@@ -1,11 +1,12 @@
-import {ProjectPluginPage} from '../plugins/PluginSlot'
 import { lazy, Suspense } from 'react'
 import {spacePath} from '../../core/navigation'
 import {useParams} from 'react-router-dom'
 import {researchPageDestination} from './problemWorkspace/researchLinks'
 import { Routes, Route, Navigate, useOutletContext, useSearchParams } from 'react-router-dom'
 import type { ProjectAreaOutletContext } from './ProjectAreaLayout'
-import { Skeleton } from '../../components/ui/skeleton'
+import { PageFallback } from '../../components/shell/PageFallback'
+import { lazyPage } from '../../core/lazyPage'
+import { ProjectPluginPage } from '../plugins/lazyPluginPages'
 
 // Each project sub-route is its own page. The research Area pulls in a
 // large tree — notebook, reading list, checklist, chat panel. Load each
@@ -14,9 +15,9 @@ import { Skeleton } from '../../components/ui/skeleton'
 // data requests.
 const GoalPage=lazy(()=>import('../sources/SourceGoalPage'))
 const GoalList=lazy(()=>import('../sources/SourceGoalsList'))
-const ProjectsPage = lazy(() => import('./ProjectsPage'))
-const SourcesAreaPage = lazy(() => import('./SourcesAreaPage'))
-const ProjectFilesPage = lazy(() => import('../project_files/ProjectFilesPage'))
+const ProjectsPage = lazyPage('projects/ProjectsPage.tsx', () => import('./ProjectsPage'))
+const SourcesAreaPage = lazyPage('projects/SourcesAreaPage.tsx', () => import('./SourcesAreaPage'))
+const ProjectFilesPage = lazyPage('project_files/ProjectFilesPage.tsx', () => import('../project_files/ProjectFilesPage'))
 const ProjectFolderSettingsPage = lazy(() => import('../project_files/ProjectFolderSettingsPage'))
 const ProjectAgentWorkspacesPage = lazy(() => import('../project_files/ProjectAgentWorkspacesPage'))
 const InquiryAreaPage = lazy(() => import('./InquiryAreaPage'))
@@ -25,24 +26,22 @@ const DecisionAreaPage = lazy(() => import('./DecisionAreaPage'))
 const ResearchReportPage = lazy(() => import('./ResearchReportPage'))
 const ResearchRecordsPage=lazy(()=>import('./DeepResearchAreaPage'))
 const ResearchAreaPage = lazy(() => import('./ResearchAreaPage'))
-const ProjectAreaLayout = lazy(() => import('./ProjectAreaLayout'))
-const ProjectBoardPage = lazy(() => import('./board/ProjectBoardPage'))
-const ProjectConversationsPage = lazy(() => import('./ProjectConversationsPage'))
+const ProjectAreaLayout = lazyPage('projects/ProjectAreaLayout.tsx', () => import('./ProjectAreaLayout'))
+const ProjectBoardPage = lazyPage('projects/board/ProjectBoardPage.tsx', () => import('./board/ProjectBoardPage'))
+const ProjectConversationsPage = lazyPage('projects/ProjectConversationsPage.tsx', () => import('./ProjectConversationsPage'))
 const ImportedSessionView = lazy(() => import('./ImportedSessionView'))
-const TaskDetailPage = lazy(() => import('../tasks/TaskDetailPage'))
+const TaskDetailPage = lazyPage('tasks/TaskDetailPage.tsx', () => import('../tasks/TaskDetailPage'))
 const ProjectUpdatesPage = lazy(() => import('./ProjectUpdatesPage'))
-const ProjectRoomsPage = lazy(() => import('../agent_groups/AgentGroupsPage'))
-const ProjectNotesPage = lazy(() => import('./notes/ProjectNotesPage'))
+const ProjectRoomsPage = lazyPage('agent_groups/AgentGroupsPage.tsx', () => import('../agent_groups/AgentGroupsPage'))
+const ProjectNotesPage = lazyPage('projects/notes/ProjectNotesPage.tsx', () => import('./notes/ProjectNotesPage'))
 const ProjectAgentsPage = lazy(() => import('./agents/ProjectAgentsPage'))
 const ProjectAgentChatPage = lazy(() => import('./agents/ProjectAgentChatPage'))
 
-function PageFallback() {
-  return (
-    <div className="p-6 space-y-4">
-      <Skeleton className="h-8 w-48" />
-      <Skeleton className="h-64 w-full" />
-    </div>
-  )
+const ProjectAutomations = lazy(() => import('../automations/AutomationsPage').then(module => ({ default: module.ProjectAutomations })))
+
+function ProjectAutomationsRoute() {
+  const { spaceId = '', projectId = '' } = useParams()
+  return <ProjectAutomations spaceId={spaceId} projectId={projectId} />
 }
 
 /** The Project's index page, already loaded by `ProjectAreaLayout`. */
@@ -57,13 +56,14 @@ export default function ProjectsModule() {
       <Route index element={<Suspense fallback={<PageFallback />}><ProjectsPage /></Suspense>} />
       <Route path=":projectId" element={<Suspense fallback={<PageFallback />}><ProjectAreaLayout /></Suspense>}>
         <Route index element={<ProjectOverviewRoute />} />
-        <Route path="plugins/:pluginId/:entryId" element={<ProjectPluginPage/>} />
+        <Route path="plugins/:pluginId/:entryId" element={<Suspense fallback={<PageFallback />}><ProjectPluginPage /></Suspense>} />
         <Route path="sources/goals" element={<Suspense fallback={<PageFallback />}><GoalList /></Suspense>} />
         <Route path="sources/goals/:goalId" element={<Suspense fallback={<PageFallback />}><GoalPage /></Suspense>} />
         <Route path="sources" element={<Suspense fallback={<PageFallback />}><SourcesAreaPage /></Suspense>} />
         {/* `digest` and `raw` redirect to Sources tabs. */}
         <Route path="digest" element={<ProjectDailyRedirect />} />
         <Route path="raw" element={<Navigate to="../sources?tab=raw" replace />} />
+        <Route path="automations" element={<Suspense fallback={<PageFallback />}><ProjectAutomationsRoute /></Suspense>} />
         <Route path="files" element={<Suspense fallback={<PageFallback />}><ProjectFilesPage /></Suspense>} />
         <Route path="files/workspaces" element={<Suspense fallback={<PageFallback />}><ProjectAgentWorkspacesPage /></Suspense>} />
         <Route path="folders/:folderId" element={<Suspense fallback={<PageFallback />}><ProjectFolderSettingsPage /></Suspense>} />

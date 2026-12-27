@@ -5,6 +5,7 @@ import type { InformationSource, InformationSourceFollow, InformationSourceList,
 import { informationCenterApi } from '../../api/informationCenter'
 import { refusalCode } from '../../api/transport'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { formatDateTime } from '../../i18n/format'
 import { spaceHref } from '../../core/spacePath'
 import { readingGoalPath } from '../sources/sourceGoalNavigation'
@@ -27,8 +28,9 @@ const STATE_VARIANT: Record<InformationSource['state'], 'success' | 'info' | 'mu
  * pins, excludes or clears a Source for that follow only, and can undo the latest change; nothing here deletes a Source,
  * connects an account or widens access — those stay on Source settings and their own confirmations.
  */
-export function SourcesPanel({ projectScope }: { projectScope?: { spaceId: string; projectId: string } } = {}) {
+export function SourcesPanel({ projectScope, spaceId = '' }: { projectScope?: { spaceId: string; projectId: string }; /** The Space the page is narrowed to; '' reads every one. */ spaceId?: string } = {}) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const [list, setList] = useState<InformationSourceList | null>(null)
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [scope, setScope] = useState<Scope>('')
@@ -38,7 +40,7 @@ export function SourcesPanel({ projectScope }: { projectScope?: { spaceId: strin
   const seq = useRef(0)
   // A Project's view is scoped on the server (only that Project's Sources are read, after the person's own read of the
   // Project); the person-wide view reads everything. Either way pages follow `next_cursor`.
-  const scopeQuery = useMemo(() => projectScope ? { space_id: projectScope.spaceId, project_id: projectScope.projectId } : {}, [projectScope?.spaceId, projectScope?.projectId])
+  const scopeQuery = useMemo(() => projectScope ? { space_id: projectScope.spaceId, project_id: projectScope.projectId } : spaceId ? { space_id: spaceId } : {}, [projectScope?.spaceId, projectScope?.projectId, spaceId])
   const load = useCallback(async (quiet = false) => {
     const current = ++seq.current
     if (!quiet) setState('loading')
@@ -75,7 +77,7 @@ export function SourcesPanel({ projectScope }: { projectScope?: { spaceId: strin
     if (filter === 'paused' && source.state !== 'paused') return false
     if (filter === 'attention' && !source.problem) return false
     const q = query.trim().toLowerCase()
-    return !q || `${source.name} ${source.provider ?? ''} ${source.space.name} ${source.project?.name ?? ''}`.toLowerCase().includes(q)
+    return !q || `${source.name} ${source.provider ?? ''} ${spaceLabel(source.space.id) ?? source.space.name} ${source.project?.name ?? ''}`.toLowerCase().includes(q)
   }), [list, scope, filter, query])
   const names = useMemo(() => new Map((list?.sources ?? []).map(s => [s.source_connection_id, s.name])), [list])
 
@@ -134,6 +136,7 @@ export function SourcesPanel({ projectScope }: { projectScope?: { spaceId: strin
 
 export function SourceRow({ source, names, onChanged }: { source: InformationSource; names: Map<string, string>; onChanged: () => void }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const [historyOpen, setHistoryOpen] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -158,7 +161,7 @@ export function SourceRow({ source, names, onChanged }: { source: InformationSou
             <Badge variant={source.scope === 'personal' ? 'secondary' : 'info'}>
               {source.project ? t('information_center.follows.project', { project: source.project.name }) : t('information_center.follows.personal')}
             </Badge>
-            <Badge variant="outline">{source.space.name}</Badge>
+            <Badge variant="outline">{spaceLabel(source.space.id) ?? source.space.name}</Badge>
             {source.provider && <Badge variant="muted">{source.provider}</Badge>}
             {source.access_level === 'summary' && <Badge variant="muted">{t('information_center.sources_panel.summary_only')}</Badge>}
           </div>

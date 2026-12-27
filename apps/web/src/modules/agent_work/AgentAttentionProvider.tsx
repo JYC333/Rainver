@@ -2,46 +2,57 @@ import { createContext, useCallback, useContext, useEffect, useState, useRef, us
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import type { AgentAttentionNotice } from '@rainver/protocol'
-import { AgentAttentionStreamFrameSchema } from '@rainver/protocol'
 import { agentAttentionApi } from '../../api/client'
-import { AttentionStore, failureKind, PERSONAL_QUERY } from './attentionStore'
+import { currentAccountHandle } from '../../api/transport'
+import { AttentionStore, PERSONAL_QUERY } from './attentionStore'
 import { AttentionDelivery } from './attentionDelivery'
+import { AttentionUpdates } from './attentionUpdates'
 import { isReadingForeground, shownVersion, ViewReporter, type ShownRunResult, type ViewReportGroup } from './viewReports'
 import { useAppTranslation } from '../../i18n'
-import { LocalActivityStore } from './localActivity'
+import { nextOrder, type LocalActivityStore } from './localActivity'
 
-type AttentionContext = { store: AttentionStore
+type AttentionContext = { userId: string; store: AttentionStore
   /** This tab's in-flight command hints for list rows; presentation only. */
   activity: LocalActivityStore; delivery: AttentionDelivery | null; views: ViewReporter; sound: boolean; desktop: boolean
   /** Sound is on but this delivery tab needs a user gesture before it can play. */
   soundPending: boolean
   /** Alert delivery failed or permission was refused; separate from data freshness. */
   deliveryLimited: boolean
+  /** The person asked for, or a confirmed action needs, everything shown to be read again now; also reopens a stream that is not live. */
+  recalibrate: () => void
+  /** The Spaces the person is in now. */
+  membership: (spaces: readonly string[]) => void
   enableSound: () => Promise<void>; enableDesktop: () => Promise<void> }
 const Context = createContext<AttentionContext | null>(null)
 /** The explicit open whose manual decision may pause the conversation surfaces below it. */
 const ViewingGroup = createContext<ViewReportGroup | undefined>(undefined)
 export const AttentionViewingGroup = ViewingGroup.Provider
+/** Whether the conversation surfaces below can be seen. One kept mounted out of sight shows nobody anything; once it is back in sight it is a new view. */
+const InSight = createContext(true)
+export const AttentionInSight = InSight.Provider
 export const useOptionalAttention = () => useContext(Context)
 export function useAttention() { const value = useContext(Context); if (!value) throw new Error('AgentAttentionProvider is required'); return value }
-export const RECONNECT_BASE_MS = 5000
-export const RECONNECT_MAX_MS = 60_000
-/** Capped exponential backoff with equal jitter, so failed tabs do not retry in lockstep. */
-export function reconnectDelay(failures: number, random: () => number = Math.random) {
-  const ceiling = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** failures)
-  return Math.round(ceiling / 2 + random() * ceiling / 2)
-}
 export function AgentAttentionProvider({ userId, children }: { userId: string; children: ReactNode }) {
   return <AccountAttention key={userId} userId={userId}>{children}</AccountAttention>
 }
 function AccountAttention({ userId, children }: { userId: string; children: ReactNode }) {
-  const [store] = useState(() => new AttentionStore())
-  const [activity] = useState(() => new LocalActivityStore())
+  const [store] = useState(() => new AttentionStore(userId))
+  const { activity } = store
+  const connection = useRef<AttentionUpdates | null>(null)
   const [views] = useState(() => new ViewReporter(async (body, signal, idempotencyKey) => {
-    const result = await agentAttentionApi.recordViews(body, { signal, idempotencyKey })
-    if (!signal.aborted) store.confirmViews(body.space_id, result.read_states)
+    const began = nextOrder(), result = await agentAttentionApi.recordViews(body, { signal, idempotencyKey })
+    if (!signal.aborted) store.confirmViews(body.space_id, result.read_states, body.session_id, began)
     return result
   }))
+  const recalibrate = useCallback(() => {
+    connection.current?.reopen()
+    views.recover()
+    store.recalibrate()
+  }, [store, views])
+  const membership = useCallback((spaces: readonly string[]) => {
+    // Refused before: a person who is in one more Space now may be let in again.
+    if (store.membership(spaces) && store.state.freshness === 'denied') connection.current?.reopen()
+  }, [store])
   const [delivery, setDelivery] = useState<AttentionDelivery | null>(null)
   const [, render] = useState(0)
   const [deliveryLimited, setDeliveryLimited] = useState(false)
@@ -50,14 +61,10 @@ function AccountAttention({ userId, children }: { userId: string; children: Reac
   const navigate = useNavigate()
   const display = useRef({ t, navigate }); display.current = { t, navigate }
   useEffect(() => {
-    store.closed = false
-    activity.open()
+    store.open()
     views.start()
     for (const entry of store.entries.values()) if (entry.key !== PERSONAL_QUERY && entry.listeners.size && !entry.state.page && !entry.state.loading) void store.refresh(entry)
     let alive = true
-    let connection: AbortController | undefined
-    let retry: ReturnType<typeof setTimeout> | undefined
-    let failures = 0
     const coordinator = new AttentionDelivery(userId, () => { if (alive) render(value => value + 1) })
     setDelivery(coordinator)
     const notifications = new Set<Notification>()
@@ -66,8 +73,7 @@ function AccountAttention({ userId, children }: { userId: string; children: Reac
       toast(t(`agent_work.alerts.${notice.kind}`), { action: { label: t('agent_work.title'), onClick: () => navigate('/agent-work') } })
       coordinator.toasted(notice.key)
     }
-    const deliver = (notice: AgentAttentionNotice) => {
-      if (coordinator.acceptToast(notice)) showToast(notice)
+    const alert = (notice: AgentAttentionNotice) => {
       const canNotify = coordinator.preferences.desktop && typeof Notification !== 'undefined' && Notification.permission === 'granted'
       const sound = audio.current
       const canSound = coordinator.preferences.sound && sound?.state === 'running'
@@ -86,57 +92,25 @@ function AccountAttention({ userId, children }: { userId: string; children: Reac
         } catch { setDeliveryLimited(true) }
       }
     }
-    const connect = async () => {
-      if (!alive) return
-      connection?.abort(); const request = new AbortController(); connection = request
-      store.begin()
-      try {
-        // Resolves only when aborted; a server disconnect rejects.
-        await agentAttentionApi.stream(frame => {
-          if (!alive || request.signal.aborted) return
-          if (!store.apply(frame)) { if (frame.seq > store.state.seq) throw new Error('Attention resync required'); return }
-          failures = 0
-          if (frame.type === 'attention.denied') { coordinator.clearPending(); request.abort(); return }
-          if (frame.type === 'attention.snapshot' || frame.type === 'attention.resync') coordinator.clearPending()
-          if (frame.type === 'attention.invalidation') frame.notices.forEach(deliver)
-        }, { signal: request.signal })
-      } catch (cause) {
-        if (!alive || request.signal.aborted) return
-        if (failureKind(cause) === 'denied') { coordinator.clearPending(); store.deny(); return }
-        store.status('stale', failureKind(cause))
-        try {
-          const snapshot = AgentAttentionStreamFrameSchema.parse(await agentAttentionApi.snapshot({ signal: request.signal }))
-          if (alive && !request.signal.aborted) { coordinator.clearPending(); store.apply(snapshot, false) }
-        } catch (error) { if (alive && !request.signal.aborted && failureKind(error) === 'denied') { coordinator.clearPending(); store.deny(); return } }
-        if (alive && !request.signal.aborted) retry = setTimeout(() => { void connect() }, reconnectDelay(failures++))
-      }
-    }
-    const online = () => { views.resume(); clearTimeout(retry); void store.refresh(store.entry(PERSONAL_QUERY), undefined, true); void connect() }
-    const offline = () => { connection?.abort(); clearTimeout(retry); store.status('offline', 'offline') }
+    const updates = new AttentionUpdates(currentAccountHandle(), store, coordinator, views, { toast: showToast, alert })
     let readingForeground = isReadingForeground()
     const readingFocusChanged = () => {
       const foreground = isReadingForeground()
       if (foreground && !readingForeground) views.resume()
       readingForeground = foreground
     }
-    const visible = () => {
-      readingFocusChanged()
-      if (document.visibilityState === 'visible') {
-        coordinator.flushToasts(notice => !store.isWorkRead(notice.work_key)).forEach(showToast)
-        if (store.state.freshness !== 'live') { clearTimeout(retry); void connect() }
-      }
-    }
-    window.addEventListener('online', online); window.addEventListener('offline', offline)
     window.addEventListener('focus', readingFocusChanged); window.addEventListener('blur', readingFocusChanged)
-    document.addEventListener('visibilitychange', visible)
-    void connect()
+    document.addEventListener('visibilitychange', readingFocusChanged)
+    connection.current = updates; store.readmitted = () => updates.reopen()
+    updates.start()
     return () => {
-      alive = false; for (const notification of notifications) notification.close(); connection?.abort(); clearTimeout(retry); coordinator.close(); views.close(); store.close(); activity.close()
-      window.removeEventListener('online', online); window.removeEventListener('offline', offline); document.removeEventListener('visibilitychange', visible)
+      connection.current = null; store.readmitted = () => {}
+      alive = false; for (const notification of notifications) notification.close(); updates.close(); coordinator.close(); views.close(); store.close()
+      document.removeEventListener('visibilitychange', readingFocusChanged)
       window.removeEventListener('focus', readingFocusChanged); window.removeEventListener('blur', readingFocusChanged)
       void audio.current?.close().catch(() => {}); audio.current = null
     }
-  }, [store, views, activity, userId])
+  }, [store, views, userId])
   // Every same-account tab shows the shared choice; only the delivery tab changes or uses it.
   const coordinated = Boolean(delivery?.supported)
   const ready = coordinated && Boolean(delivery?.leader)
@@ -174,7 +148,13 @@ function AccountAttention({ userId, children }: { userId: string; children: Reac
       delivery.setPreferences({ ...delivery.preferences, desktop: allowed === 'granted' }); setDeliveryLimited(allowed !== 'granted')
     } catch { setDeliveryLimited(true) }
   }
-  return <Context.Provider value={{ store, activity, delivery, views, sound, desktop, soundPending, deliveryLimited, enableSound, enableDesktop }}>{children}</Context.Provider>
+  return <Context.Provider value={{ userId, store, activity, delivery, views, sound, desktop, soundPending, deliveryLimited, recalibrate, membership, enableSound, enableDesktop }}>{children}</Context.Provider>
+}
+/** For the Shell: the Spaces the person is in, once `known`. */
+export function useAttentionMembership(spaces: readonly { id: string }[], known: boolean) {
+  const membership = useOptionalAttention()?.membership
+  const ids = JSON.stringify(spaces.map(space => space.id).sort())
+  useEffect(() => { if (known) membership?.(JSON.parse(ids) as string[]) }, [membership, ids, known])
 }
 export function useAttentionState() {
   const { store } = useAttention()
@@ -183,7 +163,15 @@ export function useAttentionState() {
 
 /** One message a conversation surface displays, with the body it shows. */
 export type DisplayedMessage = { id: string; content: string; awaitingAnswer?: boolean | null }
-const ENTRY = '\u0001', SEPARATOR = '\u0002'
+type ShownBody = { content: string; awaiting: boolean; shown: string }
+
+/** What is displayed now, with each body's fingerprint: taken from `held` where the body is the same, so only a new body is hashed. */
+function shownBodies(messages: readonly DisplayedMessage[], held: ReadonlyMap<string, ShownBody> | undefined) {
+  return new Map(messages.map(({ id, content, awaitingAnswer }): [string, ShownBody] => {
+    const awaiting = awaitingAnswer === true, same = held?.get(id)
+    return [id, same?.content === content && same.awaiting === awaiting ? same : { content, awaiting, shown: shownVersion(content, awaiting) }]
+  }))
+}
 
 /**
  * A mounted conversation surface, wherever it is in the product. The messages
@@ -195,28 +183,25 @@ export function useAttentionViewing(spaceId: string | undefined, sessionId: stri
   const context = useOptionalAttention()
   const views = context?.views
   const group = useContext(ViewingGroup)
+  const seen = useContext(InSight) ? sessionId : null
   // Each mounted surface registers separately; two surfaces of one Session report their union.
   const [surface] = useState(() => ({}))
+  /** What this surface last handed over of this conversation: exactly the bodies displayed then, none it displayed before. */
+  const handed = useRef<{ bodies: ReadonlyMap<string, ShownBody>; results: string; group: ViewReportGroup | undefined } | null>(null)
   useEffect(() => {
-    if (!views || !spaceId || !sessionId) return
-    return () => views.left(surface, spaceId, sessionId)
-  }, [views, spaceId, sessionId, surface])
-  // Fingerprint each body once; an unchanged string is not rehashed on rerender.
-  const fingerprints = useRef(new Map<string, { content: string; awaiting: boolean; shown: string }>())
-  const shown = displayed?.ready ? (displayed.messages ?? []).map(message => {
-    const awaiting = message.awaitingAnswer === true
-    const cached = fingerprints.current.get(message.id)
-    if (cached && cached.content === message.content && cached.awaiting === awaiting) return `${message.id}${ENTRY}${cached.shown}`
-    const next = { content: message.content, awaiting, shown: shownVersion(message.content, awaiting) }
-    fingerprints.current.set(message.id, next)
-    return `${message.id}${ENTRY}${next.shown}`
-  }).join(SEPARATOR) : ''
-  const results = JSON.stringify(displayed?.ready ? displayed.results ?? [] : [])
+    if (!views || !spaceId || !seen) return
+    return () => { handed.current = null; views.left(surface, spaceId, seen) }
+  }, [views, spaceId, seen, surface])
   useEffect(() => {
-    if (!views || !spaceId || !sessionId) return
-    views.displayed(surface, spaceId, sessionId, (shown ? shown.split(SEPARATOR) : []).map(entry => {
-      const [id = '', version = ''] = entry.split(ENTRY)
-      return { id, shown: version }
-    }), group, JSON.parse(results) as ShownRunResult[])
-  }, [views, spaceId, sessionId, shown, results, surface, group])
+    if (!views || !spaceId || !seen) return
+    const held = handed.current
+    const bodies = shownBodies(displayed?.ready ? displayed.messages ?? [] : [], held?.bodies)
+    const shownResults = displayed?.ready ? displayed.results ?? [] : []
+    const results = JSON.stringify(shownResults)
+    // A caller may describe the same display anew on every render, as typing does: only a change of it is handed over.
+    if (held && held.group === group && held.results === results && held.bodies.size === bodies.size
+      && [...bodies].every(([id, body]) => held.bodies.get(id) === body)) return
+    handed.current = { bodies, results, group }
+    views.displayed(surface, spaceId, seen, [...bodies].map(([id, { shown }]) => ({ id, shown })), group, shownResults)
+  }, [views, spaceId, seen, displayed, surface, group])
 }

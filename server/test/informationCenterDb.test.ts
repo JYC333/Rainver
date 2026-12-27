@@ -1,3 +1,4 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
@@ -447,7 +448,7 @@ describe("Information Center (real PG)", () => {
     // A Space admin whose member row is removed still writes the Project: nothing stopped, nobody is told.
     await db.pool.query(`UPDATE activity_records SET status='archived' WHERE payload_json->>'pointer_type'='information_supply_stopped'`);
     await db.pool.query(`UPDATE space_memberships SET role='admin' WHERE space_id=$1 AND user_id=$2`, [TEAM, OWNER]);
-    await projects.removeMember({ spaceId: TEAM, userId: MEMBER }, TEAM_PROJECT, OWNER);
+    await projects.removeMember({ spaceId: TEAM, userId: MEMBER }, TEAM_PROJECT, OWNER, endProjectDataConsents);
     expect((await supplyOf()).supplies[0]).toMatchObject({ state: "supplying" });
     expect(await notices()).toHaveLength(2);
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM activity_records WHERE payload_json->>'pointer_type'='information_supply_stopped' AND status='raw'`)).rows[0].n).toBe(0);
@@ -455,7 +456,7 @@ describe("Information Center (real PG)", () => {
     await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), TEAM, TEAM_PROJECT, OWNER]);
     // Leaving the Project for real: the giver still reads their notice in their own Inbox read after the Project is
     // gone to them, the manager reads theirs, and nobody else reads either.
-    await projects.removeMember({ spaceId: TEAM, userId: MEMBER }, TEAM_PROJECT, OWNER);
+    await projects.removeMember({ spaceId: TEAM, userId: MEMBER }, TEAM_PROJECT, OWNER, endProjectDataConsents);
     expect((await supplyOf()).supplies[0]).toMatchObject({ state: "paused_access" });
     const inbox = async (user: string) => (await readPersonalNotifications(db.pool, user, TEAM)).filter(n => /supply/.test(n.title ?? ""));
     expect((await inbox(OWNER)).map(n => n.title)).toEqual(["Your supply to a Project stopped"]);

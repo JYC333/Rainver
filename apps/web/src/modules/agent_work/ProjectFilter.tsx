@@ -4,7 +4,7 @@ import { useAppTranslation } from '../../i18n'
 import { Button } from '../../components/ui/button'
 import { SearchableSelect, type SearchableSelectOption } from '../../components/ui/searchable-select'
 import { useProjectChoices, type ProjectChoice } from './projectChoices'
-import { useSpaceLabels } from './spaceLabels'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 
 /**
  * The Project filter: search and choose a Project by name. The choice is
@@ -26,7 +26,7 @@ export function ProjectFilter({ spaceId, value, onChange, placement }: {
   const [open, setOpen] = useState(false)
   const scope = useMemo(() => spaceId ? [spaceId] : spaces.map(space => space.id), [spaceId, spaces])
   const { bySpace, retry } = useProjectChoices(scope, open)
-  const spaceLabel = useSpaceLabels()
+  const spaceLabel = useSpaceLabel()
   const spaceName = (id: string) => spaceLabel(id) ?? t('agent_work.source_space')
   const describe = (choice: ProjectChoice) => [spaceName(choice.spaceId), t(`agent_work.project_access.${choice.access}`), choice.archived && t('agent_work.project_archived')]
     .filter(Boolean).join(' · ')

@@ -1,7 +1,8 @@
 import {releaseAskResult} from '../askSpace/requestResult.js';
 import {lockCurrentJobClaim} from '../jobs/effectAuthority.js';
 import {settleJobReceipt} from '../jobs/settleReceipt.js';
-import {authorizeContextReport,runContextReport,releaseContextReport,isContextReport} from './contextReports.js';
+import {authorizeContextReport,releaseContextReport,isContextReport} from './contextReports.js';
+import {runContextReport} from './contextReportWork.js';
 import {CONTENT_RETRIEVAL_JOB,CONTENT_RETRIEVAL_OPERATION_SCHEMAS,type RegisteredSystemActionDefinition,type RetrievalObjectType} from '@rainver/protocol';
 import type {FastifyInstance} from 'fastify';
 import type {ServerConfig} from '../../config.js';

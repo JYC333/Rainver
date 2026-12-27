@@ -1,11 +1,12 @@
 import { lazy, Suspense } from 'react'
 import { Navigate, Routes, Route } from 'react-router-dom'
-import { Skeleton } from '../../components/ui/skeleton'
+import { PageFallback } from '../../components/shell/PageFallback'
+import { lazyPage } from '../../core/lazyPage'
 
 const GoalPage=lazy(()=>import('../sources/SourceGoalPage'))
 const GoalList=lazy(()=>import('../sources/SourceGoalsList'))
-const ReadingWorkspace = lazy(() => import('./ReadingWorkspace'))
-const LibraryPage = lazy(() => import('./LibraryPage'))
+const ReadingWorkspace = lazyPage('library/ReadingWorkspace.tsx', () => import('./ReadingWorkspace'))
+const LibraryPage = lazyPage('library/LibraryPage.tsx', () => import('./LibraryPage'))
 const LibraryItemsPage = lazy(() => import('./LibraryPage').then(module => ({ default: module.LibraryItemsPage })))
 const LibraryArticlesPage = lazy(() => import('./LibraryPage').then(module => ({ default: module.LibraryArticlesPage })))
 const LibraryEmailsPage = lazy(() => import('./LibraryPage').then(module => ({ default: module.LibraryEmailsPage })))
@@ -14,16 +15,7 @@ const LibraryPodcastsPage = lazy(() => import('./LibraryPage').then(module => ({
 const LibraryPdfsPage = lazy(() => import('./LibraryPage').then(module => ({ default: module.LibraryPdfsPage })))
 const LibraryDigestsPage = lazy(() => import('./LibraryPage').then(module => ({ default: module.LibraryDigestsPage })))
 const LibraryDetailPage = lazy(() => import('./LibraryDetailPage'))
-const LibraryItemReaderPage = lazy(() => import('./LibraryItemReaderPage'))
-
-function PageFallback() {
-  return (
-    <div className="p-6 space-y-4">
-      <Skeleton className="h-8 w-48" />
-      <Skeleton className="h-64 w-full" />
-    </div>
-  )
-}
+const LibraryItemReaderPage = lazyPage('library/LibraryItemReaderPage.tsx', () => import('./LibraryItemReaderPage'))
 
 export default function LibraryModule() {
   return (

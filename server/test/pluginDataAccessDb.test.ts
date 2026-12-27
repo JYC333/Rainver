@@ -6,15 +6,15 @@ import {beforeAll, beforeEach, afterEach, describe, it, expect, vi} from 'vitest
 import {z} from 'zod';
 import pg from 'pg';
 import type {PluginOperationId, RainverPlugin, PluginOperationManifest, RunToolGrant} from '@rainver/protocol';
-import {PluginHost} from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import {provisionPluginRoles, pluginRoleNames} from '../src/modules/plugins/operationDb.js';
 import {withTransaction} from '../src/db/tx.js';
 import {withQueryableTransaction} from '../src/modules/routeUtils/common.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {useTestDatabase} from './support/testDatabase.js';
 import {seedSpaceOwnerProject, seedRun} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {runsModule} from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {pluginRepository} from '../src/modules/plugins/repository.js';
@@ -103,7 +103,7 @@ beforeEach(async () => {
   await personalSpace(owner, 'o'); await personalSpace(member, 'm');
   config = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
   app = buildModuleServer(config, [systemActionsModule, runsModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   await app.ready();
   await pluginRepository.upsertInstall(db.pool, {pluginId: pid, installedVersion: '1.0.0', source: 'local', manifest: {operation_api: 1, operation_contract: operationPackageIdentity(plugin)}, actorUserId: owner});
   await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
@@ -238,7 +238,7 @@ describe('ADR 0030 plugin data access', () => {
       activate(ctx) { for (const o of [...manifest.operations, search]) ctx.actions!.register(o.id as PluginOperationId, async () => ({items: []})); return {activated: true}; }};
     const nextConfig = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
     const next = buildModuleServer(nextConfig, [systemActionsModule, runsModule]);
-    new PluginHost([upgraded]).activate(next, nextConfig);
+    createPluginHost([upgraded]).activate(next, nextConfig);
     await next.ready();
     try {
       await pluginRepository.upsertInstall(db.pool, {pluginId: pid, installedVersion: '1.1.0', source: 'local', manifest: {operation_api: 1, operation_contract: operationPackageIdentity(upgraded)}, actorUserId: owner});

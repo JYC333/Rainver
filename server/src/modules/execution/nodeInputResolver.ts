@@ -1,6 +1,7 @@
 import type { WorkflowNodeInputBinding } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { runOutputResult } from "../runs/orchestrationResults.js";
+import { objectValue } from "../routeUtils/values.js";
 
 const MAX_BINDING_CHARS = 12_000;
 
@@ -115,10 +116,10 @@ export async function resolveNodeInputs(
     const hasPassedRun = Boolean(row?.run_id);
     const hasActionAttempt = Boolean(row?.action_attempt_id);
     const rawOutput = hasPassedRun ? row?.output_json : row?.action_output_json;
-    const canonicalOutput = hasPassedRun ? record(rawOutput) : {};
+    const canonicalOutput = hasPassedRun ? objectValue(rawOutput) : {};
     const hasCanonicalOutput = hasPassedRun && canonicalOutput.schema_version === "run_output.v1";
     const canonicalResult = hasCanonicalOutput ? runOutputResult(rawOutput) : {};
-    const actionOutput = hasActionAttempt ? record(rawOutput) : {};
+    const actionOutput = hasActionAttempt ? objectValue(rawOutput) : {};
     const sourceAvailable = hasPassedRun || hasActionAttempt;
     let value: unknown = null;
     let artifactId: string | null = null;
@@ -186,8 +187,4 @@ function boundValue(value: unknown): { value: unknown; truncated: boolean } {
   const serialized = typeof value === "string" ? value : JSON.stringify(value);
   if (!serialized || serialized.length <= MAX_BINDING_CHARS) return { value, truncated: false };
   return { value: `${serialized.slice(0, MAX_BINDING_CHARS)}\n[truncated upstream input]`, truncated: true };
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

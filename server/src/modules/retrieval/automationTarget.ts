@@ -9,8 +9,7 @@ import {
 import {
   lockAndCheckAutomationBudget,
   markAutomationScheduleHandled,
-  recordValue,
-} from "../automations/targetSupport.js";
+  } from "../automations/targetSupport.js";
 import { knowledgeRetrievalRegistry } from "../knowledge/retrievalAdapter.js";
 import { HttpError } from "../routeUtils/common.js";
 import { PgAutomationRepository } from "../automations/repository.js";
@@ -20,6 +19,7 @@ import {
 } from "./maintenance/artifacts.js";
 import { RetrievalMaintenanceService } from "./maintenance/service.js";
 import { readSpaceRetrievalSettings } from "./settings.js";
+import { objectValue } from '../routeUtils/values.js';
 
 const TARGET_TYPE = "knowledge_retrieval_maintenance";
 
@@ -175,5 +175,5 @@ export function registerRetrievalMaintenanceAutomationTarget(): void {
 }
 
 function shouldCreatePacket(configJson: Record<string, unknown> | null | undefined): boolean {
-  return recordValue(configJson).create_packet === true;
+  return objectValue(configJson).create_packet === true;
 }

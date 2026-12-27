@@ -13,11 +13,14 @@ export function workTitle(item: Pick<AgentWorkItem, 'title' | 'runs'>, t: Transl
   return agent ? t('work_ui.untitled', { agent }) : t('work_ui.untitled_plain')
 }
 
+/** One conversation's own page: its Room, else the direct chat with its Agent. */
+export const conversationPath = ({ projectId, roomId, sessionId, agentId }: { projectId: string | null; roomId: string | null; sessionId: string; agentId: string }) =>
+  roomId ? roomConversationPath(projectId, roomId, sessionId) : `/agents/${encodeURIComponent(agentId)}/chat?session=${encodeURIComponent(sessionId)}`
+
 export function conversationHref(item: AgentWorkItem): string | null {
   const target = item.operations.find(operation => operation.kind === 'open_session')
   if (target?.kind !== 'open_session') return null
-  return target.room_id ? roomConversationPath(item.project_id, target.room_id, target.session_id)
-    : `/agents/${encodeURIComponent(target.agent_id)}/chat?session=${encodeURIComponent(target.session_id)}`
+  return conversationPath({ projectId: item.project_id, roomId: target.room_id, sessionId: target.session_id, agentId: target.agent_id })
 }
 
 /** The page that already owns this whole work: its Task, else its conversation. Null when neither exists. */

@@ -35,7 +35,7 @@ async function fixtures(page, state) {
     let data
     if (path === '/me') data = { id: 'quota-user', name: 'Quota tester', email: 'test@example.invalid', default_space_id: space, instance_role: 'admin', is_instance_admin: true }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Quota Space', type: 'personal', role: 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/hosts') data = { items: [host] }
     else if (path === '/providers/plan-usage') data = { items: state.apiPlans ? [{ provider_id: 'mini', name: 'My MiniMax Token Plan', vendor: 'minimax' }] : [],
       ...(state.cliCopies ? { cli_copies: [{ host_id: host.id, host_name: host.name, runtime_key: 'acp_minimax_code', runtime_name: 'MiniMax Code', installation: 'managed:0.8.8', state: state.linked ? 'linked' : 'unlinked', provider_id: state.linked ? 'mini' : null }] } : {}) }
@@ -355,13 +355,12 @@ for (const { locale, theme, width } of [
       await back.waitFor()
       await page.locator('main h1, main h2').first().waitFor()
       if (target.endsWith('/usage')) {
-        if (width >= 768) assert.equal(await page.getByRole('navigation', { name: locale === 'en' ? 'Global navigation' : '全局导航' }).getByRole('link', { name: locale === 'en' ? 'Settings' : '设置', exact: true }).getAttribute('aria-current'), 'page')
-        if (width < 768) {
-          await page.getByRole('button', { name: locale === 'en' ? 'More' : '更多', exact: true }).click()
-          assert.equal(await page.getByRole('dialog').getByRole('link', { name: locale === 'en' ? 'Settings' : '设置', exact: true }).getAttribute('aria-current'), 'page')
-          await page.keyboard.press('Escape')
-          await page.getByRole('dialog').waitFor({ state: 'hidden' })
-        }
+        const account = page.getByRole('button', { name: locale === 'en' ? /Account menu for/ : /账号菜单/ })
+        assert.equal(await account.getAttribute('aria-current'), 'true')
+        await account.click()
+        assert.equal(await page.getByRole('menuitem', { name: locale === 'en' ? 'Settings' : '设置', exact: true }).getAttribute('aria-current'), 'page')
+        await page.keyboard.press('Escape')
+        await page.getByRole('menu').waitFor({ state: 'hidden' })
         await capture(page, `settings-usage-${locale}-${theme}-${width}`)
       }
       await back.click()

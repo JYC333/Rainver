@@ -1,3 +1,4 @@
+import { phoneCompact } from '../../components/ui/phoneCompact'
 import { ArrowRight, Bot, CircleAlert, CircleCheck, CircleDot, ExternalLink, FolderOpen, Loader2, MessagesSquare, RefreshCw, User } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -48,7 +49,8 @@ export default function ProjectPulse({ projectId, overview, canWrite = false, go
   const today = useLocalDay()
   const space = spaces?.find(item => item.id === activeSpaceId)
   const calendar = space !== undefined && calendarSpaceAvailable(space)
-  const { moving, updates, cards, conversations, failed, retry } = useProjectSituation(projectId)
+  const { moving, updates, ahead, conversations, failed, retry } = useProjectSituation(projectId)
+  const cards = ahead && ahead.cards
 
   const priorities = buildPriorities(overview?.attention ?? [], cards ?? [], userId ?? null, today)
   const shown = new Set(priorities.map(row => row.kind === 'task' ? row.card.id : row.item.source_type === 'task' ? row.item.source_id : null))
@@ -73,10 +75,9 @@ export default function ProjectPulse({ projectId, overview, canWrite = false, go
   const running = overview?.in_progress ?? []
   const rest = new Set(once(moving ?? []).map(card => card.id))
   const active = (moving ?? []).filter(card => beingRun.has(card.id) || rest.has(card.id))
-  // The moving list carries no date; the Board's card does.
-  const dated = (id: string) => {
-    const card = cards?.find(item => item.id === id), day = card && dueDay(card)
-    if (!card || !day) return null
+  const dated = (card: (typeof active)[number]) => {
+    const day = dueDay(card)
+    if (!day) return null
     return day < today ? t('project_ui.overview.basis.was_due', { date: dayLabel(t, locale, day, today) })
       : t('project_ui.overview.due', { when: moment(t, locale, day, card.due_date_only ? null : card.due_at, today) })
   }
@@ -91,7 +92,7 @@ export default function ProjectPulse({ projectId, overview, canWrite = false, go
     const title = row.kind === 'task' ? row.card.title : row.item.title
     return <WorkRow key={row.key} tone={row.tone} testId={row.kind === 'attention' ? `attention-${row.item.attention_class}` : 'due-today'}
       status={text.status} basis={text.basis} hint={row.running ? t('project_ui.overview.running') : undefined} title={href ? <Link to={href} className="hover:underline">{title}</Link> : title}
-      actions={href && <Button asChild size="sm" className={rowTouch} variant={index === 0 && !goalLeads ? 'default' : 'outline'}><Link to={href} aria-label={`${text.action}: ${title}`}>{text.action}</Link></Button>} />
+      actions={href && <Button asChild size="sm" className={phoneCompact} variant={index === 0 && !goalLeads ? 'default' : 'outline'}><Link to={href} aria-label={`${text.action}: ${title}`}>{text.action}</Link></Button>} />
   }
 
   return <>
@@ -126,9 +127,9 @@ export default function ProjectPulse({ projectId, overview, canWrite = false, go
       <div><p className="text-sm font-medium">{t('project_ui.overview.empty_title')}</p>
         <p className="text-sm text-muted-foreground">{t(canWrite ? 'project_ui.overview.empty_write' : 'project_ui.overview.empty_read')}</p></div>
       <div className="flex flex-wrap gap-2">
-        <Button asChild size="sm" className={rowTouch} variant={canWrite && !goalLeads ? 'default' : 'outline'}><Link to={`/projects/${projectId}/board`}>{t(canWrite ? 'project_ui.overview.add_task' : 'project_ui.overview.open_board')}</Link></Button>
-        <Button asChild size="sm" className={rowTouch} variant="outline"><Link to={`/projects/${projectId}/notes`}>{t(canWrite ? 'project_ui.overview.write_note' : 'project_ui.overview.open_notes')}</Link></Button>
-        {calendar && <Button asChild size="sm" className={rowTouch} variant="ghost"><Link to="/calendar">{t('project_ui.overview.open_calendar')}</Link></Button>}
+        <Button asChild size="sm" className={phoneCompact} variant={canWrite && !goalLeads ? 'default' : 'outline'}><Link to={`/projects/${projectId}/board`}>{t(canWrite ? 'project_ui.overview.add_task' : 'project_ui.overview.open_board')}</Link></Button>
+        <Button asChild size="sm" className={phoneCompact} variant="outline"><Link to={`/projects/${projectId}/notes`}>{t(canWrite ? 'project_ui.overview.write_note' : 'project_ui.overview.open_notes')}</Link></Button>
+        {calendar && <Button asChild size="sm" className={phoneCompact} variant="ghost"><Link to="/calendar">{t('project_ui.overview.open_calendar')}</Link></Button>}
       </div>
     </div>}
 
@@ -136,19 +137,10 @@ export default function ProjectPulse({ projectId, overview, canWrite = false, go
       <WorkList>
         {conversation && <WorkRow quiet tone="neutral" icon={MessagesSquare} status={t('project_ui.overview.last_conversation', { time: moment(t, locale, localDay(conversation.last_message_at!), conversation.last_message_at, today) })}
           title={conversation.title ?? t('collab_ui.conversation.new')}
-          actions={<Button asChild size="sm" className={rowTouch} variant="outline"><Link to={`/projects/${projectId}/rooms?room=${conversation.room_id}&conversation=${conversation.id}`}>{t('project_ui.overview.continue_action')}</Link></Button>} />}
+          actions={<Button asChild size="sm" className={phoneCompact} variant="outline"><Link to={`/projects/${projectId}/rooms?room=${conversation.room_id}&conversation=${conversation.id}`}>{t('project_ui.overview.continue_action')}</Link></Button>} />}
         {mine.map(card => <WorkRow key={card.id} quiet tone="neutral" icon={CircleDot} status={t('project_ui.overview.your_task_in_progress')} title={card.title}
-          actions={<Button asChild size="sm" className={rowTouch} variant="outline"><Link to={projectTaskHref(projectId, card.id)} aria-label={`${t('project_ui.overview.open_task')}: ${card.title}`}>{t('project_ui.overview.open_task')}</Link></Button>} />)}
+          actions={<Button asChild size="sm" className={phoneCompact} variant="outline"><Link to={projectTaskHref(projectId, card.id)} aria-label={`${t('project_ui.overview.open_task')}: ${card.title}`}>{t('project_ui.overview.open_task')}</Link></Button>} />)}
       </WorkList>
-    </WorkSection>}
-
-    {/* Nothing dated still leaves the way to the Calendar, for whoever has one. */}
-    {!loading && !quiet && (upcoming.length > 0 || calendar) && <WorkSection headingId="overview-schedule" title={t('project_ui.overview.schedule')} testId="overview-schedule"
-      action={calendar && <Link to="/calendar" className={cn('inline-flex items-center gap-1 text-sm text-accent-foreground hover:underline', rowTouch)}>{t('project_ui.overview.open_calendar')}<ExternalLink className="size-3.5" aria-hidden /></Link>}>
-      {upcoming.length > 0 ? <WorkList limit={4}>
-        {upcoming.map(item => <ScheduleRow key={item.id} day={dayLabel(t, locale, item.day, today)} time={item.instant ? formatTime(item.instant) : t('project_ui.overview.all_day')}
-          title={item.title} detail={[item.basis, item.running && t('project_ui.overview.running')].filter(Boolean).join(' · ')} link={props => <Link to={projectTaskHref(projectId, item.id)} {...props} />} />)}
-      </WorkList> : cards && <p className="text-sm text-muted-foreground">{t('project_ui.overview.no_schedule')}</p>}
     </WorkSection>}
 
     {(running.length > 0 || active.length > 0) && <WorkSection headingId="overview-in-progress" title={t('project_ui.overview.in_progress')} testId="pulse-in-progress">
@@ -180,10 +172,20 @@ export default function ProjectPulse({ projectId, overview, canWrite = false, go
             {card.responsible.kind === 'agent' ? <Bot className="size-3" aria-hidden /> : <User className="size-3" aria-hidden />}
             {card.responsible.display_name ?? t('project_ui.overview.unassigned')}
             {card.active_run_count > 0 && <span className="inline-flex items-center gap-1 text-accent-foreground"><CircleDot className="size-3 animate-pulse motion-reduce:animate-none" aria-hidden />{t('project_ui.overview.running')}</span>}
-            {dated(card.id) && <span>{dated(card.id)}</span>}
+            {dated(card) && <span>{dated(card)}</span>}
           </p>
         </li>)}
       </WorkList>
+    </WorkSection>}
+
+    {/* Nothing dated still leaves the way to the Calendar, for whoever has one. */}
+    {!loading && !quiet && (upcoming.length > 0 || calendar) && <WorkSection headingId="overview-schedule" title={t('project_ui.overview.schedule')} testId="overview-schedule"
+      action={calendar && <Link to="/calendar" className={cn('inline-flex items-center gap-1 text-sm text-accent-foreground hover:underline', rowTouch)}>{t('project_ui.overview.open_calendar')}<ExternalLink className="size-3.5" aria-hidden /></Link>}>
+      {upcoming.length > 0 ? <WorkList limit={4}>
+        {upcoming.map(item => <ScheduleRow key={item.id} day={dayLabel(t, locale, item.day, today)} time={item.instant ? formatTime(item.instant) : t('project_ui.overview.all_day')}
+          title={item.title} detail={[item.basis, item.running && t('project_ui.overview.running')].filter(Boolean).join(' · ')} link={props => <Link to={projectTaskHref(projectId, item.id)} {...props} />} />)}
+      </WorkList> : cards && <p className="text-sm text-muted-foreground">{t('project_ui.overview.no_schedule')}</p>}
+      {ahead?.more_ahead && <p className="text-sm text-muted-foreground">{t('project_ui.overview.more_ahead')} <Link to={`/projects/${projectId}/board`} className="text-accent-foreground hover:underline">{t('project_ui.overview.open_board')}</Link></p>}
     </WorkSection>}
 
     {/* Always here, in one place: the weekly review also reads completed Tasks and Notes, so an

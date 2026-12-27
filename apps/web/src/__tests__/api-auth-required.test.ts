@@ -19,57 +19,40 @@ afterEach(() => {
 })
 
 describe('artifact downloads belong to the requesting session', () => {
+  /** The addresses the browser was told to download. */
   function captureDownloads() {
-    const createObjectURL = vi.fn(() => 'blob:artifact')
-    const revokeObjectURL = vi.fn()
-    vi.stubGlobal('URL', class extends URL {
-      static createObjectURL = createObjectURL
-      static revokeObjectURL = revokeObjectURL
-    })
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
-    return { createObjectURL, revokeObjectURL, click }
+    const started: string[] = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { started.push(this.getAttribute('href')!) })
+    return started
   }
 
-  it.each(['response', 'body'])('does not save a download whose %s arrives after cookie logout', async stage => {
+  it('does not start a download that is allowed only after cookie logout', async () => {
     clearSessionResidue()
-    const downloads = captureDownloads()
+    const started = captureDownloads()
     let release!: () => void
     const pending = new Promise<void>(resolve => { release = resolve })
-    const response = new Response('private artifact')
-    if (stage === 'body') vi.spyOn(response, 'blob').mockImplementation(async () => {
-      await pending
-      return new Blob(['private artifact'])
-    })
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      if (stage === 'response') await pending
-      return response
-    }))
+    vi.stubGlobal('fetch', vi.fn(async () => { await pending; return new Response(null) }))
     const outcome = artifactsApi.export('artifact-1').catch(error => error)
-    // Let the successful response enter blob reading in the body variant.
-    await Promise.resolve()
     clearSessionResidue()
     release()
     expect(await outcome).toMatchObject({ name: 'AbortError' })
-    expect(downloads.createObjectURL).not.toHaveBeenCalled()
-    expect(downloads.click).not.toHaveBeenCalled()
+    expect(started).toEqual([])
   })
 
-  it('saves an authorized file and releases its temporary URL', async () => {
-    const downloads = captureDownloads()
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('artifact', {
-      headers: { 'Content-Disposition': 'attachment; filename="result.txt"' },
-    })))
-    await artifactsApi.export('artifact-1')
-    expect(downloads.click).toHaveBeenCalledOnce()
-    expect(downloads.revokeObjectURL).toHaveBeenCalledWith('blob:artifact')
+  it('asks whether a file may be saved, and leaves its bytes to the browser', async () => {
+    const started = captureDownloads(), fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null))
+    vi.stubGlobal('fetch', fetch)
+    await artifactsApi.export('artifact-1', { project_id: 'p1', project_folder_id: undefined }, { spaceId: 's 1' })
+    expect(fetch.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([['/api/v1/artifacts/artifact-1/export?project_id=p1', 'HEAD']])
+    expect(started).toEqual(['/api/v1/artifacts/artifact-1/export?project_id=p1&space_id=s%201'])
+    expect(document.querySelector('a[download]')).toBeNull()
   })
 
-  it.each([403, 404])('preserves a download refusal status (%s) without saving its response', async status => {
-    const downloads = captureDownloads()
+  it.each([403, 404])('preserves a download refusal status (%s) without starting it', async status => {
+    const started = captureDownloads()
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ message: 'Not accessible' }, status)))
     await expect(artifactsApi.export('artifact-1')).rejects.toMatchObject({ name: 'ApiRequestError', status })
-    expect(downloads.createObjectURL).not.toHaveBeenCalled()
-    expect(downloads.click).not.toHaveBeenCalled()
+    expect(started).toEqual([])
   })
 })
 

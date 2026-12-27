@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
 import { fixtureServerGuard } from "./support/outboundGuard.js";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -14,6 +14,7 @@ import {
   recomputeProjectSourceBindingLinks,
 } from "../src/modules/projects/projectSourceRoutingService.js";
 import { upsertCanonicalEvidence } from "../src/modules/sources/evidenceIdentity.js";
+import { withTransaction } from "../src/db/tx.js";
 import { PgSourcesRepository } from "../src/modules/sources/repository.js";
 import { sourceRetrievalAdapter } from "../src/modules/sources/retrievalAdapter.js";
 import type { ServerConfig } from "../src/config.js";
@@ -24,7 +25,7 @@ import { PgActivityRepository } from "../src/modules/activity/repository.js";
 import { seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
 import { ProjectSourceBindingRepository } from "../src/modules/projects/projectSourceBindingRepository.js";
 import { PgAnnotationRepository, PgCommentRepository, PgReaderActionRepository } from "../src/modules/reader/repository.js";
-import { waitForLockWaiter } from "./support/lockWait.js";
+import { startRacing, waitForLockWaiter } from "./support/lockWait.js";
 
 // Real-PostgreSQL tests for evidence→project auto-linking on materialization:
 // bound sources produce active `context_candidate` project links, re-runs are
@@ -205,7 +206,7 @@ describe("Evidence→project auto-link (real Postgres)", () => {
     const repository = new PgSourcesRepository(db.pool, {} as ServerConfig);
     for (const q of ["rate_", "100%"]) {
       const result = await repository.listItems({ spaceId: SPACE, userId: OWNER }, {
-        libraryStatus: null, readStatus: null, contentState: null, connectionId: CONNECTION, itemType: null,
+        readStatus: null, contentState: null, connectionId: CONNECTION, itemType: null,
         libraryType: null, sourceDomain: null, createdAfter: null, occurredAfter: null, q, limit: 10, offset: 0,
       });
       expect(result.total).toBe(1);
@@ -227,7 +228,7 @@ describe("Evidence→project auto-link (real Postgres)", () => {
     const seen: string[] = [];
     for (const offset of [0, 2, 4]) {
       const page = await repository.listItems({ spaceId: SPACE, userId: OWNER }, {
-        libraryStatus: null, readStatus: null, contentState: null, connectionId: CONNECTION, itemType: null,
+        readStatus: null, contentState: null, connectionId: CONNECTION, itemType: null,
         libraryType: null, sourceDomain: null, createdAfter: null, occurredAfter: null, q: null, limit: 2, offset,
       });
       seen.push(...page.items.map(item => item.id));
@@ -560,7 +561,7 @@ describe("Evidence→project auto-link (real Postgres)", () => {
 
     const repository = new PgSourcesRepository(db.pool, {} as ServerConfig);
     const itemPage = await repository.listItems({ spaceId: SPACE, userId: OTHER_USER }, {
-      libraryStatus: null, readStatus: null, contentState: null, connectionId: null, itemType: null,
+      readStatus: null, contentState: null, connectionId: null, itemType: null,
       libraryType: null, sourceDomain: null, createdAfter: null, occurredAfter: null, q: null, limit: 50, offset: 0,
     });
     for (const id of [sharedItem, selectedItem, oversightItem]) {
@@ -825,19 +826,13 @@ describe("Project annotations over bound Sources (real Postgres)", () => {
       annotation_type: "excerpt", quote_text: "New", anchor_json: anchor,
       document_type: "source_item", document_id: itemId, visibility: "space_shared",
     });
-    const first = await db.pool.connect();
-    try {
-      await first.query("BEGIN");
+    const second = await withTransaction(db.pool, async (first) => {
       await new PgCommentRepository(first).createComment(owner, annotation.id, { body: "first" });
-      let settled = false;
-      const second = new PgCommentRepository(db.pool).createComment(owner, annotation.id, { body: "second" }).finally(() => { settled = true; });
-      await waitForLockWaiter(db.pool, { settled: () => settled });
-      await first.query("COMMIT");
-      await second;
-    } finally {
-      await first.query("ROLLBACK").catch(() => undefined);
-      first.release();
-    }
+      const racing = startRacing(new PgCommentRepository(db.pool).createComment(owner, annotation.id, { body: "second" }));
+      await waitForLockWaiter(db.pool, racing);
+      return racing;
+    });
+    await second.outcome;
     const threads = await db.pool.query<{ count: string }>(
       `SELECT count(*)::text AS count FROM reader_comment_threads WHERE annotation_id = $1 AND status = 'open'`,
       [annotation.id],

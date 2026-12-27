@@ -1,7 +1,8 @@
 import {projectReadingDay} from '../composition/day.js';
 import type {EditionDay} from '../composition/types.js';
 import {queueProjectComposition} from '../composition/service.js';
-import {nativeProfileFingerprint,bindingIncludedSql} from '../../sources/index.js';
+import { nativeProfileFingerprint } from "../../sources/goals/nativeRoute.js";
+import { bindingIncludedSql } from "../../sources/goals/sourcePreferences.js";
 import {topicScope} from './scope.js';
 import type {BriefingContextEntry} from '../briefing/contract.js';
 import {randomUUID} from 'node:crypto';
@@ -57,11 +58,4 @@ export async function retryThemeCollectionTarget(db:Queryable,roundId:string,bin
 export async function wakeThemeRoundsForItem(db:Queryable,spaceId:string,itemId:string){
  const goals=(await db.query<{goal_id:string}>(`SELECT DISTINCT gi.goal_id FROM source_goal_items gi JOIN project_reading_rounds r ON r.goal_id=gi.goal_id AND r.space_id=gi.space_id WHERE gi.space_id=$1 AND gi.source_item_id=$2 AND r.status='collecting'`,[spaceId,itemId])).rows;
  for(const g of goals)await wakeThemeRounds(db,spaceId,g.goal_id);
-}
-
-/** Collection workers recover the date from the owning admitted round, rather
- * than making completion time the publication day after restart. */
-export async function themeCollectionDay(db:Queryable,spaceId:string,goalId:string,roundId:string){
- const round=(await db.query<ThemeRound>('SELECT * FROM project_reading_rounds WHERE id=$1 AND space_id=$2 AND goal_id=$3',[roundId,spaceId,goalId])).rows[0];
- return round?round.execution_json.edition:undefined;
 }

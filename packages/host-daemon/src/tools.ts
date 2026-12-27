@@ -1,16 +1,19 @@
+import { ANTIGRAVITY_ACCOUNT_ENV, ANTIGRAVITY_RUNTIME, antigravityLoggedIn, isAntigravityLogin } from "./antigravityLogin.js";
 import { hasPathBoundLogin } from "./pathBoundLogin.js";
 import { isOwnCliUpdateRuntimeKey, type HostEgressTransport, type HostServerFrameOf, type RuntimeDistribution, type RuntimeLoginSpec, type RuntimeStateBoundary, type RuntimeAccount } from "@rainver/protocol";
 import { helperProcessEnv } from "./providerBinding.js";
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, rename, writeFile } from "node:fs/promises";
-import { arch, platform } from "node:os";
+import { mkdir, readdir, readFile, rm, rename, stat, writeFile } from "node:fs/promises";
+import { arch, homedir, platform } from "node:os";
 import { join, parse, resolve } from "node:path";
 import { configDir } from "./config.js";
 import { probeAcpHealth } from "./acpProbe.js";
 import { downloadRuntimeArtifact, type RuntimeArtifactDownloadDependencies } from "./toolDownload.js";
 import { extractZip } from "./zipExtract.js";
 import { prepareClaudeAcp } from "./acpAdapterCompatibility.js";
+import { baseInstallation, installationAccountId, isOwnInstallation } from "@rainver/protocol";
+import { nativeAccount, requireNativeAccount } from "./nativeAccounts.js";
 import { claudeLoginStatus, claudeLoginStorage } from "./claudeLogin.js";
 
 /**
@@ -72,8 +75,9 @@ export function managedToolHome(runtimeKey: string): string {
   return join(configDir(), "managed-state", runtimeKey, "home");
 }
 
-/** `managed:<version>` → the version, or null for `own` and anything malformed. */
+/** The version a managed id names, with or without an account; null for `own` and anything malformed. */
 export function managedVersion(installation: string): string | null {
+  installation = baseInstallation(installation);
   if (!installation.startsWith(MANAGED_PREFIX)) return null;
   const version = installation.slice(MANAGED_PREFIX.length);
   return SAFE_SEGMENT.test(version) ? version : null;
@@ -99,7 +103,13 @@ function manifestPath(runtimeKey: string, version: string): string {
   return join(toolDir(runtimeKey, version), "manifest.json");
 }
 
-/** Synchronous because launch resolution is; a manifest is one small file. */
+/**
+ * Synchronous because launch resolution is; a manifest is one small file.
+ *
+ * An added account's id answers with its copy's program and the account's own
+ * `home`, or null when this Host does not hold that account — never with the
+ * copy's own login home.
+ */
 export function readToolManifestSync(runtimeKey: string, installation: string): ToolManifest | null {
   const version = managedVersion(installation);
   if (!version || !SAFE_SEGMENT.test(runtimeKey)) return null;
@@ -116,10 +126,29 @@ export function readToolManifestSync(runtimeKey: string, installation: string): 
       || !Array.isArray(record.args)
       || typeof record.home !== "string"
     ) return null;
-    return record as unknown as ToolManifest;
+    const manifest = record as unknown as ToolManifest;
+    if (!installationAccountId(installation)) return manifest;
+    const account = nativeAccount(runtimeKey, installation);
+    return account ? { ...manifest, env: { ...manifest.env, ...accountProcessEnv(runtimeKey) }, home: account.home } : null;
   } catch {
     return null;
   }
+}
+
+/** What every process acting for an added account of this runtime gets beside its HOME, so the login stays in that HOME. */
+export function accountProcessEnv(runtimeKey: string): Readonly<Record<string, string>> {
+  return runtimeKey === ANTIGRAVITY_RUNTIME ? ANTIGRAVITY_ACCOUNT_ENV : {};
+}
+
+/** The HOME one installation signs in from: the machine's, a managed copy's, or an added account's. Throws when it is not here. */
+export function installationHome(runtimeKey: string, installation: string): string {
+  if (isOwnInstallation(installation)) {
+    return installationAccountId(installation) ? requireNativeAccount(runtimeKey, installation).home : homedir();
+  }
+  if (installationAccountId(installation)) requireNativeAccount(runtimeKey, installation);
+  const manifest = readToolManifestSync(runtimeKey, installation);
+  if (!manifest) throw new Error(`This daemon does not have ${runtimeKey} ${installation} installed.`);
+  return manifest.home;
 }
 
 /**
@@ -175,13 +204,25 @@ export function managedNativeCommand(manifest: ToolManifest, command: string[] |
   return executable && command?.length ? [executable, ...command.slice(1)] : null;
 }
 
+/** Where a login sits under its home: all of a state boundary, or a launch frame's `login_link`, that a status check needs. */
+type LoginLocation = Pick<ToolStateBoundary, "home_subdir" | "credential_file"> & { path_bound_login?: undefined }
+  | { path_bound_login: NonNullable<ToolStateBoundary["path_bound_login"]> };
+
 /** Passive login status for the selected runtime's credential store. */
-export async function loggedIn(runtimeKey: string, home: string, state: ToolStateBoundary | null | undefined): Promise<boolean | null> {
+export async function loggedIn(runtimeKey: string, home: string, state: ToolStateBoundary | LoginLocation | null | undefined): Promise<boolean | null> {
   if (!state) return null;
   if (state.path_bound_login) return hasPathBoundLogin(runtimeKey, home, state.path_bound_login);
+  if (isAntigravityLogin(state)) return antigravityLoggedIn(home);
   const claudeStorage = runtimeKey === "claude_code" ? claudeLoginStorage(home, state) : null;
   if (claudeStorage) return claudeLoginStatus(claudeStorage);
-  return existsSync(join(home, state.home_subdir, state.credential_file));
+  try {
+    await stat(join(home, state.home_subdir, state.credential_file));
+    return true;
+  } catch (error) {
+    // Only a file that is not there means signed out; one this daemon may not look at leaves it unconfirmed.
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? false : null;
+  }
 }
 
 /**

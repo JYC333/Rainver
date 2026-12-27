@@ -46,14 +46,25 @@ export const WorkspacePublicationPlanInputSchema=z.object({
  user_request_quote:SquashRequestQuoteSchema.optional(),
 }).strict();
 export type WorkspacePublicationPlanInput=z.infer<typeof WorkspacePublicationPlanInputSchema>;
+export const ConversationMergeModeSchema=z.enum(['quick','affected','full']);
+export type ConversationMergeMode=z.infer<typeof ConversationMergeModeSchema>;
+const mergeCommands=z.array(z.string().trim().min(1).max(4000).regex(/^[^\r\n\0]+$/)).max(50);
+/** Commands run on the selected Host with the same trust as a verification recipe. */
+export const ConversationMergeConfigSchema=z.object({
+ location_id:IdSchema,target_branch:WorkspaceBranchNameSchema,default_mode:ConversationMergeModeSchema,
+ affected_commands:mergeCommands,full_commands:mergeCommands,after_merge:z.boolean(),
+}).strict().refine(c=>(c.default_mode!=='affected'||c.affected_commands.length>0)
+ &&(!(c.default_mode==='full'||c.after_merge)||c.full_commands.length>0),'The selected checks need commands');
+export type ConversationMergeConfig=z.infer<typeof ConversationMergeConfigSchema>;
 export const WorkspaceChangeCompleteInputSchema = z.object({
   change_set_id: IdSchema, expected_revision: z.number().int().positive(), summary: z.string().trim().min(1).max(16000),
+  merge_mode:ConversationMergeModeSchema.optional(),
   background:z.literal(true).optional().describe('For a person using the Changes card: queue preparation and verified publication of the saved batch in the background.'),
   publication:WorkspacePublicationPlanInputSchema.optional().describe('Only with action=prepare, frozen for the rest of this integration (a failed fast_forward/merge with no recorded chain may still switch): rebase (default; your own commits after the batch base are replayed onto the target here, one at a time, then fast-forwarded), squash (one new commit; only when the person explicitly asked, with user_request_quote), fast_forward (publish your own linear commits unchanged; requires a clean committed worktree whose base is target history) or merge (ordinary merge commit keeping your commits). Optional explicit target_branch.'),
   commit:z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).optional().describe('Explicit existing single commit to publish instead of an empty workspace snapshot. Its parent must belong to target history. Resolve this ID from your own Git operations; never ask the person to copy a commit ID. Never submit a private snapshot or an entire branch.'),
   action:z.enum(['prepare','checkpoint','publish','reconcile']).optional().describe('During an active Agent turn: prepare integrates the target into this same worktree (rebase: a conflict stops at one commit; resolve its files here and prepare again to continue); checkpoint saves a private version without requesting publication when prepare has not been called; publish finishes after your checks. Read workspace.change.get for the actual result before replying.'),
   verification:WorkspaceAgentVerificationSchema.optional().describe('Your checks on the saved version in this same Agent environment; required for publish. Use an empty checks array with an honest note only when no applicable checks exist.'),
-}).strict().refine(v=>!v.publication||(v.action??'prepare')==='prepare','publication is frozen at prepare')
+}).strict().refine(v=>!v.merge_mode||v.background,'Only a background merge has a check mode').refine(v=>!v.publication||(v.action??'prepare')==='prepare','publication is frozen at prepare')
   .refine(v=>!v.background||!v.action&&!v.commit&&!v.verification&&!v.publication,'Background merging uses the saved batch and publication plan');
 export const WorkspaceChangeGetInputSchema=z.object({change_set_id:IdSchema}).strict();
 export const WorkspaceNativeProgressSchema=z.object({
@@ -61,6 +72,37 @@ export const WorkspaceNativeProgressSchema=z.object({
  status:z.enum(['pending','prepared','conflict','checkpointed','waiting_for_target','merged','no_changes','target_moved','failed']),
  commit:z.string().nullable(),onto_commit:z.string().nullable(),conflicted_files:z.array(z.string()),error:z.string().nullable(),
 }).strict();
+/**
+ * What replaying an open batch onto its target would do, computed by the Host
+ * from saved commits only (hosts.md, "Conflict check while developing").
+ * Advisory: the merge itself prepares and verifies again. `outdated` means the
+ * saved work, the batch's target or a publication to it is newer than the check.
+ */
+export const WorkspaceMergeCheckSchema=z.object({
+ state:z.enum(['checking','clean','conflict','already_in_target','unavailable','outdated']),
+ source_commit:z.string(),target_ref:z.string(),target_commit:z.string().nullable(),checked_at:z.string().nullable(),
+ /** Paths of the first commit that does not replay; later commits were not tried. */
+ conflicted_files:z.array(z.string()).max(50),more_files:z.boolean(),stopped_commit:z.string().nullable(),
+ reason:z.string().nullable(),
+}).strict();
+export type WorkspaceMergeCheck=z.infer<typeof WorkspaceMergeCheckSchema>;
+/**
+ * How the merge a person clicked is getting on. `as_of` is the server's clock at
+ * the read: elapsed time counts from it, never from the reader's own clock.
+ * Describes only; which checks count is decided by the merge itself.
+ */
+export const WorkspaceMergeProgressSchema=z.object({
+ as_of:z.string(),clicked_at:z.string(),ended_at:z.string().nullable(),
+ /** Steps of the present round, oldest first; a round begins again when the merge starts over. */
+ steps:z.array(z.object({step:z.enum(['queued','prepare','verify','publish','agent']),started_at:z.string(),ended_at:z.string().nullable()}).strict()).max(8),
+ checks:z.object({kinds:z.array(z.enum(['command','test','lint','typecheck'])),passed:z.number().int().nonnegative(),
+  /** Passed ones an earlier result answered; known once all passed. */
+  reused:z.number().int().nonnegative().nullable(),running_since:z.string().nullable()}).strict().nullable(),
+ waiting:z.object({reason:z.enum(['host','target','check_result','earlier_check']),since:z.string()}).strict().nullable(),
+ recovery:z.object({reason:z.enum(['interrupted','timed_out','target_moved','checks_changed','agent_resolved','agent_timed_out','agent_restarted']),times:z.number().int().positive(),at:z.string()}).strict().nullable(),
+ agent_reason:z.enum(['conflict','checks']).nullable(),
+}).strict();
+export type WorkspaceMergeProgress=z.infer<typeof WorkspaceMergeProgressSchema>;
 export const WorkspaceIntegrationRetryInputSchema = z.object({
   integration_id: IdSchema, expected_revision: z.number().int().positive().describe('Use integration_revision from workspace.change.get or the Changes card.'),
   resolution: z.string().trim().min(1).max(4000).optional().describe('Content-resolution instruction supplied by the original requesting human through the conflict dialog. Agent callers must omit this field.'),
@@ -110,6 +152,7 @@ export const WorkspaceChangeStatusSchema=WorkspaceChangeReceiptSchema.extend({
  diagnostics:z.array(WorkspaceRecoveryDiagnosticSchema).optional(),
  actions:z.array(WorkspaceActionApplicabilitySchema).optional(),
  can_retry:z.boolean(),integration_status:z.string().nullable(),conversation_id:IdSchema.nullable(),room_id:IdSchema.nullable(),agent_id:IdSchema.nullable(),folder_name:z.string(),source_commit:z.string().nullable(),
+ merge_check:WorkspaceMergeCheckSchema.nullable().optional(),
 });
 // Ignore undeclared report metadata without discarding validated workspace capabilities.
 // reclaim:6 additionally pins an exact adopting-parent checkpoint before child release.
@@ -131,9 +174,11 @@ export const WorkspaceRetentionSchema=z.object({
 export type WorkspaceRetention=z.infer<typeof WorkspaceRetentionSchema>;
 export const WorkspaceRetentionUpdateInputSchema=z.object({
  change_set_id:IdSchema,expected_revision:z.number().int().positive().optional(),
- action:z.enum(['reclaim_now','hold','release_hold','retry','recover','acknowledge_missing']).describe('reclaim_now skips only the short grace for a proven merged/unchanged source; hold postpones automatic reclamation; recover re-delivers existing cleanup and terminal unlaunched checkpoint obligations without new deletion or publication authority; retry re-delivers existing blocked cleanup with Host safety checks; Agents require the current expected_revision; acknowledge_missing closes unfinished records whose branch was removed outside Rainver without adoption proof (never marks them merged; audit kept).'),
+ quarantine_token:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+ action:z.enum(['reclaim_now','hold','release_hold','retry','recover','acknowledge_missing','restore_quarantine','cleanup_quarantine']).describe('reclaim_now skips only the short grace for a proven merged/unchanged source; hold postpones automatic reclamation; recover re-delivers existing cleanup and terminal unlaunched checkpoint obligations without new deletion or publication authority; retry re-delivers existing blocked cleanup with Host safety checks; Agents require the current expected_revision; restore_quarantine moves the reviewed directory into separate Host storage and cleanup_quarantine removes only a verified duplicate (both person-only with expected_revision and quarantine_token); acknowledge_missing closes unfinished records whose branch was removed outside Rainver without adoption proof (never marks them merged; audit kept).'),
  hold_days:z.number().int().min(1).max(90).optional(),
-}).strict().refine(v=>v.action==='hold'?v.hold_days!==undefined:v.hold_days===undefined,'hold_days is required for hold only').refine(v=>v.action!=='recover'||v.expected_revision!==undefined,'recover requires the current expected_revision');
+}).strict().refine(v=>v.action==='hold'?v.hold_days!==undefined:v.hold_days===undefined,'hold_days is required for hold only').refine(v=>v.action!=='recover'||v.expected_revision!==undefined,'recover requires the current expected_revision')
+ .refine(v=>v.action==='restore_quarantine'||v.action==='cleanup_quarantine'?!!v.quarantine_token&&!!v.expected_revision:v.quarantine_token===undefined,'Only reviewed quarantine commands require a token and revision');
 export const WorkspaceRetentionReceiptSchema=z.object({change_set_id:IdSchema.optional(),workspace_id:IdSchema,retention:WorkspaceRetentionSchema}).strict();
 
 /** Compact publication status for an authorized conversation list entry. */
@@ -156,10 +201,16 @@ export const WorkspaceChangeViewSchema=z.object({
   * workspace; a delegated child is `parent` only when an adopting parent batch
   * records it, otherwise `parent_unverified`. Null until integrated. */
  landing:z.enum(['target','parent','parent_unverified']).nullable().optional(),
+ /** Inherit is a display choice. Omit merge_mode to keep the Folder defaults. */
+ merge_options:z.object({default_mode:ConversationMergeModeSchema.or(z.literal('inherit')),affected:z.boolean(),full:z.boolean(),after_merge:z.boolean()}).nullable().optional(),
  /** Why a Run bound to this batch (any binding, not only the Run it is read
   * through) refuses a background merge now; null when none does. The merge
   * admission rechecks it. */
  merge_blocker:z.enum(['run_waiting_for_review','run_active','checkpoint_pending']).nullable().optional(),
+ /** Conflict check of an open batch's saved work; null when none applies. */
+ merge_check:WorkspaceMergeCheckSchema.nullable().optional(),
+ /** Steps of the last merge a person clicked; null when nobody did. */
+ merge_progress:WorkspaceMergeProgressSchema.nullable().optional(),
 });
 export type WorkspaceChangeView=z.infer<typeof WorkspaceChangeViewSchema>;
 

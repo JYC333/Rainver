@@ -1,4 +1,4 @@
-import type { OwnCopyCandidate, RuntimeProbe } from "@rainver/protocol";
+import { REMOTE_CWD_PLACEHOLDER, type OwnCopyCandidate, type RuntimeProbe } from "@rainver/protocol";
 import { basename } from "node:path";
 import {
   listRuntimeAdapterSpecs,
@@ -7,7 +7,6 @@ import {
 } from "../runtimeAdapters/index.js";
 import { SERVER_OPENCODE_RELEASE } from "../runtimeAdapters/opencodeRelease.js";
 import { renderCommandTemplate } from "../runs/cliCommandRendering.js";
-import { REMOTE_HOST_ACP_CWD_PLACEHOLDER } from "../runs/remoteHostCliAdapter.js";
 import { resolvedRegistryEntry } from "../acpAgents/registry.js";
 
 function acpSpecs(): RuntimeAdapterSpec[] {
@@ -86,7 +85,7 @@ export function acpRuntimeProbes(hostKind: ProbeHostKind = "remote"): RuntimePro
         ? [{ kind: "binary" as const, command: "agy", args: ["acp"] }] : ownCopyCandidates(resolved.distribution) } : {}),
       argv: renderCommandTemplate(spec.invocation!.headless_command_template, {
         executable: spec.executable!.command!,
-        sandbox_cwd: REMOTE_HOST_ACP_CWD_PLACEHOLDER,
+        sandbox_cwd: REMOTE_CWD_PLACEHOLDER,
       }),
       distribution: resolved.distribution,
       version: resolved.version,

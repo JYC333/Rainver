@@ -1,10 +1,11 @@
 import type { Queryable } from "../routeUtils/common.js";
-import { PROVENANCE_EDGE } from "../retrieval/objectSourceConnections.js";
+import { PROVENANCE_EDGE } from "../retrieval/objectLineageRead.js";
 import { provenanceAndRunsModelInputs } from "../runs/runModelClosure.js";
 import { postProcessingArtifactWriters } from "../runs/postProcessingWriters.js";
-import { provenanceEntriesFromPayload } from "./repository.js";
+import { provenanceEntriesFromPayload } from "./rowProjection.js";
 import type { RunModelInputs } from "../runs/runModelProjection.js";
 import { canonicalResourceType, pointerAt, type DeliveredSourceGate, type ReadPointer } from "../systemActions/personReadEntry.js";
+import { optionalObject, optionalString } from "../routeUtils/values.js";
 
 /**
  * Where the model channel keeps, on a browser Proposal row, what its title, summary, rationale and provenance were
@@ -26,14 +27,11 @@ const PROPOSAL_METADATA_FIELDS = [
   "egress_approval_status", "egress_approval_id", "operator_revision", "chosen_on_card", "code_patch_decision",
 ] as const;
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : null;
-
 /** The Proposal rows of a body: a page's items, or the one Proposal. */
 function proposalRows(body: unknown): Array<Record<string, unknown>> {
-  const items = record(body)?.items;
-  if (Array.isArray(items)) return items.flatMap(item => record(item) ? [item as Record<string, unknown>] : []);
-  const one = record(body);
+  const items = optionalObject(body)?.items;
+  if (Array.isArray(items)) return items.flatMap(item => optionalObject(item) ? [item as Record<string, unknown>] : []);
+  const one = optionalObject(body);
   return one ? [one] : [];
 }
 
@@ -58,7 +56,7 @@ function proposalOrigins(
   proposal: { proposal_type: string; payload_json: unknown; created_by_run_id: string | null },
   { proposalReportDependencies, legacyDefinitionCitations }: OriginReaders,
 ): { pointers: ReadPointer[]; direct: Array<{ resource_type: string; id: string }>; runs: string[] } | null {
-  const payload = record(proposal.payload_json) ?? {};
+  const payload = optionalObject(proposal.payload_json) ?? {};
   const pointers: ReadPointer[] = [];
   const direct: Array<{ resource_type: string; id: string }> = [];
   const runs: string[] = [];
@@ -72,13 +70,13 @@ function proposalOrigins(
   if (payload.provenance_entries !== undefined && payload.provenance_entries !== null) {
     if (!Array.isArray(payload.provenance_entries)) return null;
     for (const entry of payload.provenance_entries) {
-      const type = text(record(entry)?.source_type), id = text(record(entry)?.source_id);
+      const type = optionalString(optionalObject(entry)?.source_type), id = optionalString(optionalObject(entry)?.source_id);
       if (!type || !id || !Object.hasOwn(PROVENANCE_EDGE, type)) return null;
     }
   }
-  if (payload.source_run_id !== undefined && payload.source_run_id !== null && !text(payload.source_run_id)) return null;
+  if (payload.source_run_id !== undefined && payload.source_run_id !== null && !optionalString(payload.source_run_id)) return null;
   for (const entry of provenanceEntriesFromPayload(payload)) {
-    const type = text(entry.source_type), id = text(entry.source_id);
+    const type = optionalString(entry.source_type), id = optionalString(entry.source_id);
     if (!type || !id || !Object.hasOwn(PROVENANCE_EDGE, type)) return null;
     if (type === "run") runs.push(id);
     else if (DOMAIN_PROVENANCE.has(type)) direct.push({ resource_type: type, id });
@@ -121,7 +119,7 @@ async function annotateRows(db: Queryable, identity: { spaceId: string; userId: 
   const { legacyDefinitionCitations } = await import("../projects/legacyDefinitionRelease.js");
   // One after another: the read may run on one transaction's connection.
   for (const row of rows) {
-    const id = text(row.id);
+    const id = optionalString(row.id);
     const stored = id ? (await db.query<{ proposal_type: string; payload_json: unknown; created_by_run_id: string | null }>(
       "SELECT proposal_type, payload_json, created_by_run_id FROM proposals WHERE space_id=$1 AND id=$2", [identity.spaceId, id],
     )).rows[0] : undefined;
@@ -138,7 +136,7 @@ async function annotateRows(db: Queryable, identity: { spaceId: string; userId: 
 }
 
 function modelInputs(row: Record<string, unknown>): RunModelInputs | null {
-  const inputs = record(row[PROPOSAL_MODEL_INPUTS]);
+  const inputs = optionalObject(row[PROPOSAL_MODEL_INPUTS]);
   return inputs && Array.isArray(inputs.pointers) && Array.isArray(inputs.gates) ? inputs as unknown as RunModelInputs : null;
 }
 
@@ -149,7 +147,7 @@ function modelInputs(row: Record<string, unknown>): RunModelInputs | null {
  * Source content.
  */
 export function proposalModelPointers(row: unknown): Array<ReadPointer | null> {
-  const value = record(row);
+  const value = optionalObject(row);
   const self = pointerAt("proposal", value);
   if (!value || !self) return [null];
   return [self, ...modelInputs(value)?.pointers ?? []];
@@ -157,13 +155,13 @@ export function proposalModelPointers(row: unknown): Array<ReadPointer | null> {
 
 /** How the row delivers the Source items its text was derived from (a writing Run's own reads, in full). */
 export function proposalModelGates(row: unknown): DeliveredSourceGate[] {
-  const value = record(row);
+  const value = optionalObject(row);
   return value ? modelInputs(value)?.gates ?? [] : [];
 }
 
 /** The browser row when the release refuses what its text was derived from: its own record alone. */
 export function proposalWithoutBody(row: unknown): unknown {
-  const value = record(row);
+  const value = optionalObject(row);
   return value ? { ...value, [PROPOSAL_MODEL_INPUTS]: null } : row;
 }
 
@@ -173,7 +171,7 @@ export function proposalWithoutBody(row: unknown): unknown {
  * on the card.
  */
 export function proposalModelRow(row: unknown): unknown {
-  const value = record(row);
+  const value = optionalObject(row);
   if (!value) return row;
   if (modelInputs(value)) {
     const { [PROPOSAL_MODEL_INPUTS]: _inputs, ...out } = value;
@@ -196,8 +194,8 @@ export const proposalModel = {
 };
 
 /** The Proposal a Task's Proposal link carries (`tasks.proposals`: `{ proposal_id, proposal: { id, title, ... } }`). */
-const linkedProposal = (row: unknown) => record(record(row)?.proposal);
-const withLinkedProposal = (row: unknown, proposal: unknown) => ({ ...record(row), proposal });
+const linkedProposal = (row: unknown) => optionalObject(optionalObject(row)?.proposal);
+const withLinkedProposal = (row: unknown, proposal: unknown) => ({ ...optionalObject(row), proposal });
 
 /**
  * The same projection for a Task's Proposal links (`tasks.proposals`), whose rows carry the linked Proposal's title:
@@ -206,7 +204,7 @@ const withLinkedProposal = (row: unknown, proposal: unknown) => ({ ...record(row
  */
 export const linkedProposalModel = {
   modelBody: async (db: Queryable, identity: { spaceId: string; userId: string }, body: unknown) => {
-    const items = record(body)?.items;
+    const items = optionalObject(body)?.items;
     await annotateRows(db, identity, (Array.isArray(items) ? items as unknown[] : []).flatMap((item): Array<Record<string, unknown>> => { const proposal = linkedProposal(item); return proposal ? [proposal] : []; }));
     return body;
   },

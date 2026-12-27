@@ -28,6 +28,7 @@ import { insertProposalRow } from "../proposals/reviewPackets.js";
 import { proposalActivityAudience } from "../proposals/decisionActivity.js";
 
 import { withCodePatchTarget } from "./codePatchTarget.js";
+import { arrayValue, objectValue } from "../routeUtils/values.js";
 
 const MAX_PATCH_FILE_BYTES = 2 * 1024 * 1024;
 
@@ -444,12 +445,13 @@ export async function prepareCodePatchPlan(context:ProposalApplyContext,phase='a
   if (!folder) throw new HttpError(404, "Project Folder not found");
   const location = await resolveActiveServerHostLocation(context.db, proposal.space_id, proposal.project_folder_id);
   const root = locationAbsoluteRoot(location, context.config.workspaceRoot);
-  const payload = recordValue(proposal.payload_json);
-  const patch = recordValue(payload.patch);
+  const payload = objectValue(proposal.payload_json);
+  const patch = objectValue(payload.patch);
   const operations = arrayValue(patch.operations).map(parseOperation);
   if (operations.length === 0) throw new HttpError(422, "code_patch payload requires operations");
 
-  const policy = await enforce(codePatchEffectReceipt(proposal.id)?{...context.config,auditTransaction:context.db}:context.config, await loadActionRegistry(), {
+  const auditTransaction = codePatchEffectReceipt(proposal.id) ? context.db : context.auditTransaction;
+  const policy = await enforce({ databaseUrl: context.config.databaseUrl, auditTransaction }, await loadActionRegistry(), {
     action: "project_folder.write_patch",
     actor_type: "user",
     actor_id: context.userId,
@@ -689,7 +691,7 @@ async function linkTaskProposal(
 }
 
 function parseOperation(value: unknown): CodePatchOperation {
-  const op = recordValue(value);
+  const op = objectValue(value);
   const type = op.type === "replace_file" ? "replace_file" : null;
   const path = typeof op.path === "string" ? op.path : null;
   const content = typeof op.content === "string" ? op.content : null;
@@ -711,14 +713,4 @@ function parseOperation(value: unknown): CodePatchOperation {
 
 function sha256(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
 }

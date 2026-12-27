@@ -1,7 +1,8 @@
 import Fastify from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
+import { registerErrorEnvelopeHandler } from "../src/gateway/errorEnvelope.js";
 import { REQUEST_ID_HEADER } from "../src/gateway/requestContext.js";
-import { ProviderInvocationError } from "../src/modules/providers/invocation/invocation.js";
+import { ProviderInvocationError } from "../src/modules/providers/invocation/invocationError.js";
 import { HttpError, sendRouteError } from "../src/modules/routeUtils/common.js";
 
 // What a route answers when a dependency fails. A 5xx the server did not
@@ -51,6 +52,17 @@ describe("sendRouteError", () => {
     const authored = await appThrowing(new HttpError(503, "ignored", { detail: "Files cannot be read on this host", code: "unsupported_platform" }))
       .inject({ method: "GET", url: "/fail" });
     expect(authored.json()).toEqual({ detail: "Files cannot be read on this host", code: "unsupported_platform" });
+  });
+
+  it("answers a request that got no database connection with try again, and any other database failure with a plain 500", async () => {
+    const answer = async (error: unknown) => {
+      const app = appThrowing(error);
+      registerErrorEnvelopeHandler(app);
+      const response = await app.inject({ method: "GET", url: "/fail" });
+      return [response.statusCode, response.json().message];
+    };
+    expect(await answer(new Error("timeout exceeded when trying to connect"))).toEqual([503, "Internal server error"]);
+    expect(await answer(Object.assign(new Error("duplicate key"), { code: "23505" }))).toEqual([500, "Internal server error"]);
   });
 
   it("keeps a 4xx message, which the server wrote for the client", async () => {

@@ -1,32 +1,39 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { effectiveRunTrigger } from "../src/modules/systemActions/effectiveRunTrigger.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { SystemActionId } from "@rainver/protocol";
 import { loadConfig, type ServerConfig } from "../src/config.js";
-import { canConfigureAssistant } from "../src/modules/agents/agentAccess.js";
+import { canConfigureAgentResources, canConfigureAssistant } from "../src/modules/agents/agentAccess.js";
 import { PgAgentRepository } from "../src/modules/agents/repository.js";
 import { resolveContentCreationContext } from "../src/modules/access/creationContext.js";
 import { PgActivityRepository } from "../src/modules/activity/repository.js";
 import { PgSkillsRepository } from "../src/modules/skills/repository.js";
 import { registerSkillProposalAppliers } from "../src/modules/skills/proposalApplier.js";
+import { builtinSkillPackageId } from "../src/modules/skills/builtinSkillCatalog.js";
+import { seedBuiltinSkillPackages } from "../src/modules/skills/builtinPackages.js";
+import { applySkillPackageBinding } from "../src/modules/skills/skillBindings.js";
+import { loadSkillPackageContent } from "../src/modules/skills/skillPackageContent.js";
 import { ProposalApplierRegistry } from "../src/modules/proposals/applierRegistry.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { registerProposalDecisionExecutor } from "../src/modules/proposals/proposalDecisionExecutor.js";
 import { insertProposalRow } from "../src/modules/proposals/reviewPackets.js";
 import type { RunRecord } from "../src/modules/runs/repository.js";
 import type { SystemActionExecutor } from "../src/modules/systemActions/gateway.js";
+import { withTransaction } from "../src/db/tx.js";
+import { builtinSkillFixture } from "./support/builtinSkillFixture.js";
 import { seedAgentWithVersion, seedMainlineRoomsForAllProjects, seedRun } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
 import { useTestDatabase } from "./support/testDatabase.js";
-import { PgMemoryApplyRepository } from "../src/modules/memory/memoryApplyRepository.js";
-import { normalizeVersionScopeForWrite } from "../src/modules/evolution/assetAccess.js";
+import { PgMemoryApplyRepository, type ApplyProposal } from "../src/modules/memory/memoryApplyRepository.js";
+import { canViewScopedRef, normalizeVersionScopeForWrite } from "../src/modules/evolution/assetAccess.js";
 import { insertMemoryEntry } from "./support/memoryFixtures.js";
 
 // The P03 authority matrix, against real Postgres: who configures which
-// Assistant, who may create content in a Project, who turns a capture into
-// Memory, who sets which Skill overlay, which scope a capability approval may
-// land in, who decides an Agent's own Memory, and which proposals a
-// conversation may list or decide.
+// Assistant and which other Agent, who may create content in a Project, who
+// turns a capture into Memory, who sets which Skill overlay, which scope a
+// capability approval may land in, who decides an Agent's own Memory, and
+// which proposals a conversation may list or decide.
 //
 // The people: CREATOR made the shared Space and owns it; OTHER_ADMIN is
 // another admin of it; PROJECT_OWNER owns PROJECT; READER is a viewer of
@@ -53,6 +60,42 @@ let config: ServerConfig;
 
 function as(userId: string, spaceId = SPACE) {
   return { spaceId, userId };
+}
+
+/** Whether a path lets the person through; anything but an authorization refusal fails the test. */
+async function permits(answer: Promise<unknown>): Promise<boolean> {
+  try {
+    return (await answer) !== false;
+  } catch (error) {
+    if (![403, 404].includes((error as { statusCode?: number }).statusCode ?? 0)) throw error;
+    return false;
+  }
+}
+
+/**
+ * Files a Skill binding on an Agent as this person's proposal, whatever their
+ * authority, and applies it. The Skill is a reviewed one of the proposal's Space.
+ */
+async function applyProposedSkillBinding(proposer: { spaceId: string; userId: string | null }, agentId: string) {
+  return withTransaction(db.pool, async (tx) => {
+    await seedBuiltinSkillPackages(tx, proposer.spaceId, [builtinSkillFixture()]);
+    const skill = await loadSkillPackageContent(tx, proposer.spaceId, builtinSkillPackageId(proposer.spaceId, builtinSkillFixture()));
+    const { id } = await insertProposalRow(tx, {
+      spaceId: proposer.spaceId,
+      proposalType: "runtime_skill_binding_update",
+      title: "Enable a Skill for an Agent",
+      payload: {
+        operation: "skill_package_binding_update", skill_package_id: skill.skill_package_id, package_hash: skill.package_hash,
+        scope_type: "agent", scope_id: agentId, enabled: true,
+      },
+      rationale: "",
+      createdByUserId: proposer.userId,
+      visibility: "space_shared",
+      requiredApproverRole: "admin",
+    });
+    const proposal = (await tx.query<ApplyProposal>("SELECT * FROM proposals WHERE id = $1", [id])).rows[0]!;
+    return applySkillPackageBinding({ db: tx, proposal, userId: CREATOR, config });
+  });
 }
 
 beforeEach(async () => {
@@ -158,6 +201,95 @@ describe("P03 authority matrix (real Postgres)", () => {
     await expect(normalizeVersionScopeForWrite(db.pool, as(CREATOR), "agent", PROJECT_ASSISTANT)).rejects.toMatchObject({ statusCode: 403 });
   });
 
+  it("gives an Agent the same configurers on every path that configures it", async () => {
+    if (!db.available) return;
+    const systemAgent = randomUUID();
+    await db.pool.query(
+      `INSERT INTO agents (id, space_id, owner_user_id, name, status, agent_kind, visibility, created_at, updated_at)
+       VALUES ($1, $2, NULL, 'Source annotator', 'active', 'system_source_annotator', 'space_shared', now(), now())`,
+      [systemAgent, SPACE],
+    );
+    const agents = new PgAgentRepository(db.pool);
+    const skills = new PgSkillsRepository(db.pool);
+    const paths: Record<string, (userId: string, agentId: string) => Promise<unknown>> = {
+      "system resources": (userId, agentId) => canConfigureAgentResources(db.pool, as(userId), agentId),
+      "runtime profiles": (userId, agentId) => agents.canWriteRuntimeProfiles(SPACE, userId, agentId),
+      "asset versions": (userId, agentId) => normalizeVersionScopeForWrite(db.pool, as(userId), "agent", agentId),
+      "Skill overlays": (userId, agentId) => skills.assertOverlayScopeAuthority(as(userId), "agent", agentId, "write"),
+      "Skill bindings": (userId, agentId) => applyProposedSkillBinding(as(userId), agentId),
+    };
+    const people = Object.entries({ CREATOR, OTHER_ADMIN, PROJECT_OWNER, READER, OUTSIDER });
+    for (const [agent, agentId, configurers] of [
+      ["an owned Agent", AGENT, ["READER"]],
+      ["an unowned system Agent", systemAgent, ["CREATOR", "OTHER_ADMIN"]],
+      ["the Space's Assistant", SPACE_ASSISTANT, ["CREATOR"]],
+      ["a Project's Assistant", PROJECT_ASSISTANT, ["PROJECT_OWNER"]],
+    ] as const) {
+      for (const [path, ask] of Object.entries(paths)) {
+        const allowed: string[] = [];
+        for (const [person, userId] of people) if (await permits(ask(userId, agentId))) allowed.push(person);
+        expect(allowed, `${path} of ${agent}`).toEqual(configurers);
+      }
+    }
+  });
+
+  it("refuses another Space's Agent on every path that configures one, even to the creator of both Spaces", async () => {
+    if (!db.available) return;
+    const elsewhere = as(CREATOR, OTHER_SPACE);
+    const elsewhereAssistant = randomUUID();
+    await db.pool.query(
+      `INSERT INTO space_memberships (id, space_id, user_id, role, status, created_at, updated_at)
+       VALUES (gen_random_uuid()::varchar, $1, $2, 'owner', 'active', now(), now())`,
+      [OTHER_SPACE, CREATOR],
+    );
+    await db.pool.query(
+      `INSERT INTO agents (id, space_id, owner_user_id, name, status, agent_kind, visibility, created_at, updated_at)
+       VALUES ($1, $2, NULL, 'Elsewhere Assistant', 'active', 'system_assistant', 'space_shared', now(), now())`,
+      [elsewhereAssistant, OTHER_SPACE],
+    );
+    // They belong to that Space and configure its own Assistant, so only the Agent's Space is left to refuse them.
+    expect(await canConfigureAssistant(db.pool, elsewhere, { projectId: null })).toBe(true);
+    expect(await canConfigureAgentResources(db.pool, elsewhere, SPACE_ASSISTANT)).toBe(false);
+    expect(await new PgAgentRepository(db.pool).canWriteRuntimeProfiles(OTHER_SPACE, CREATOR, SPACE_ASSISTANT)).toBe(false);
+    expect(await canViewScopedRef(db.pool, elsewhere, "agent", SPACE_ASSISTANT)).toBe(false);
+    await expect(normalizeVersionScopeForWrite(db.pool, elsewhere, "agent", SPACE_ASSISTANT)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(new PgSkillsRepository(db.pool).assertOverlayScopeAuthority(elsewhere, "agent", SPACE_ASSISTANT, "write"))
+      .rejects.toMatchObject({ statusCode: 404 });
+    // The same proposal for that Space's own Assistant is applied, so only the target is left to refuse it.
+    // An unusable package answers 409 too, so the reason is checked beside the status.
+    await expect(applyProposedSkillBinding(elsewhere, elsewhereAssistant))
+      .resolves.toMatchObject({ result: { skill_binding: { space_id: OTHER_SPACE, agent_id: elsewhereAssistant, enabled: true } } });
+    await expect(applyProposedSkillBinding(elsewhere, SPACE_ASSISTANT))
+      .rejects.toMatchObject({ statusCode: 409, message: "The Agent for this Skill binding is no longer available" });
+  });
+
+  it("keeps each path's own conditions beside who configures the Agent", async () => {
+    if (!db.available) return;
+    const agents = new PgAgentRepository(db.pool);
+    const overlay = (userId: string, agentId: string, mode: "read" | "write") =>
+      new PgSkillsRepository(db.pool).assertOverlayScopeAuthority(as(userId), "agent", agentId, mode);
+    // An overlay is read by whoever reads the Agent, and set only by its configurer.
+    await expect(overlay(CREATOR, AGENT, "read")).resolves.toBeUndefined();
+    await expect(overlay(CREATOR, AGENT, "write")).rejects.toMatchObject({ statusCode: 403 });
+    await expect(overlay(CREATOR, PROJECT_ASSISTANT, "read")).rejects.toMatchObject({ statusCode: 404 });
+    // A Skill binding needs a person who proposed it.
+    await expect(applyProposedSkillBinding({ spaceId: SPACE, userId: null }, AGENT)).rejects.toMatchObject({ statusCode: 403 });
+
+    await db.pool.query("UPDATE agents SET status = 'disabled' WHERE id = ANY($1)", [[AGENT, SPACE_ASSISTANT]]);
+    // A disabled Agent's profiles change only where the caller allows it; a disabled Assistant's never do.
+    expect(await agents.canWriteRuntimeProfiles(SPACE, READER, AGENT)).toBe(false);
+    expect(await agents.canWriteRuntimeProfiles(SPACE, READER, AGENT, { allowDisabled: true })).toBe(true);
+    expect(await agents.canWriteRuntimeProfiles(SPACE, CREATOR, SPACE_ASSISTANT, { allowDisabled: true })).toBe(false);
+    // Asset versions are for an active Agent: writing one answers 404, and a listing leaves them out.
+    await expect(normalizeVersionScopeForWrite(db.pool, as(READER), "agent", AGENT)).rejects.toMatchObject({ statusCode: 404 });
+    expect(await canViewScopedRef(db.pool, as(READER), "agent", AGENT)).toBe(false);
+    // Skills are bound to it until it is archived.
+    await expect(applyProposedSkillBinding(as(READER), AGENT))
+      .resolves.toMatchObject({ result: { skill_binding: { agent_id: AGENT, enabled: true } } });
+    await db.pool.query("UPDATE agents SET status = 'archived' WHERE id = $1", [AGENT]);
+    await expect(applyProposedSkillBinding(as(READER), AGENT)).rejects.toMatchObject({ statusCode: 409 });
+  });
+
   it("refuses a default Project the configurer cannot read, from another Space, or other than a Project Assistant's own", async () => {
     if (!db.available) return;
     const repository = new PgAgentRepository(db.pool);
@@ -249,7 +381,7 @@ describe("P03 authority matrix (real Postgres)", () => {
 
   it("decides an Agent's own Memory by the Agent's owner, whatever the payload claims", async () => {
     if (!db.available) return;
-    const service = new PgProposalApplyService(config);
+    const service = new PgProposalApplyService(config, createDefaultProposalApplierRegistry());
     const agentMemoryProposal = async (payload: Record<string, unknown>) => (await insertProposalRow(db.pool, {
       spaceId: SPACE,
       proposalType: "memory_create",
@@ -275,7 +407,7 @@ describe("P03 authority matrix (real Postgres)", () => {
 
   it("decides a revision or archive of an Agent's memory by the stored entry, not by the payload's scope", async () => {
     if (!db.available) return;
-    const service = new PgProposalApplyService(config);
+    const service = new PgProposalApplyService(config, createDefaultProposalApplierRegistry());
     const personaId = randomUUID();
     await insertMemoryEntry(db.pool, SPACE, {
       id: personaId, scope_type: "agent", agent_id: AGENT, owner_user_id: READER,

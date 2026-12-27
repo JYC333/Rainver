@@ -5,7 +5,7 @@ import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import { HttpError, dateIso, numberValue, objectValue, optionalString, requiredString } from "../routeUtils/common.js";
 import { canAccessProject } from "../memory/projectAccess.js";
 import { assertProjectWriter, lockActiveProjectForMutation } from "./access.js";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { projectSourceBindingOut } from "../sources/sourceRepositoryMappers.js";
 import { PROJECT_SOURCE_BINDING_COLUMNS, type ProjectSourceBindingRow } from "../sources/sourceRepositoryRows.js";
 import { recomputeProjectSourceBindingLinks } from "./projectSourceRoutingService.js";
@@ -425,7 +425,7 @@ export class ProjectSourceBindingRepository {
   }
 
   private async canViewConnectionMetadata(identity: SpaceUserIdentity, connection: ConnectionRow): Promise<boolean> {
-    return (await contentDecisionFromDb(this.db, identity, "source_connection", connection.id)) !== "deny";
+    return (await contentRowDecision(this.db, identity, "source_connection", connection.id)) !== "deny";
   }
 
   private resolveProjectSourceDeliveryScope(identity: SpaceUserIdentity, connection: ConnectionRow, body: Record<string, unknown>): string {

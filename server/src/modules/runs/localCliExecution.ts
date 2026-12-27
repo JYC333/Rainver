@@ -145,6 +145,8 @@ export interface CliStdioController {
     failure?: AcpRuntimeFailure;
     resume_handshake_failed?: boolean;
     resume_unanswered?: boolean;
+    /** The live session does not offer, or did not apply, the requested model; nothing was prompted. */
+    model_selection_refused?: true;
     retained_model_handoff_required?: true;
     text: string;
     /** One prompt's complete assistant text, with no earlier message or other Agent work. */

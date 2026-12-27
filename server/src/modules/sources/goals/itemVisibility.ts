@@ -1,12 +1,13 @@
 import {contentAccessLevelSql,projectReadAccessSql} from '../../access/contentAccessSql.js';
 import {contentResourceDefinition} from '../../access/contentAccessRegistry.js';
-import {sourceConnectionReaderConsentClause,sourceItemDocumentReadableClause} from '../sourceItemAccess.js';
+import {sourceConnectionReaderConsentClause,sourceItemDocumentReadableClause,sourceItemReaderBodyReadClause} from '../sourceItemAccess.js';
 /** Material authority follows the actual SourceItem, not its collecting binding.
  * Cited change evidence/reasons require full access; summary readers get no body-derived signal. */
 export function goalItemReadableSql(item:string,user:string,full=false){
- const readable=`${item}.deleted_at IS NULL AND ${sourceItemDocumentReadableClause(item,user,{includeOversight:false})}`;
- return full?`${readable} AND ${contentAccessLevelSql({definition:contentResourceDefinition('source_item')!,alias:item,userExpr:user,includeOversight:false})}='full'`:readable;
+ return `${item}.deleted_at IS NULL AND ${full?sourceItemReaderBodyReadClause(item,user):sourceItemDocumentReadableClause(item,user,{includeOversight:false})}`;
 }
+/** The same for the item that a row names (`space_id`, `source_item_id`), where the statement needs nothing else of it. */
+export const goalItemReferenceReadableSql=(row:string,user:string,full=false)=>`EXISTS (SELECT 1 FROM access_source_document(${user}, ${row}.space_id, ${row}.source_item_id, ${full}, false))`;
 export function goalVisibleSql(goal:string,user:string){return `${goal}.status<>'deleted' AND ((${goal}.project_id IS NULL AND ${goal}.owner_user_id=${user}) OR (${goal}.project_id IS NOT NULL AND ${projectReadAccessSql(`${goal}.space_id`,`${goal}.project_id`,user)}))`;}
 
 /** Keep collecting provenance behind its own Source gate as well. This does

@@ -3,7 +3,7 @@ import { projectOwningCollection } from './noteProjectFolders.js';
 import { ProjectArchivedMutationError,assertProjectWriter, assertProjectWriterForMutation } from '../projects/access.js';
 import { assertWritableSpaceObject } from './knowledgeWriteAccess.js';
 import { OperationError, hidden } from '../systemActions/operations/errors.js';
-import { canonical } from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 // A bounded closure of the explicitly addressed folders/notes, never all Space rows.
 export async function discoverNoteMutation(db: Queryable, person: SpaceUserIdentity, id: string, input: Record<string, any>) {
   const changes = input.changes ?? input,
@@ -14,9 +14,16 @@ export async function discoverNoteMutation(db: Queryable, person: SpaceUserIdent
   // Cross-citations must take both roots in the same order. The linked
   // Note stays a read target, never a second writable endpoint.
   if (changes.paragraph?.cite_note_id) notes.add(changes.paragraph.cite_note_id);
+  if (input.home_note_id) notes.add(input.home_note_id);
+  // A new title also names the folder this Note is the home of.
+  if (id === 'knowledge.note.update' && changes.title) for (const row of (await db.query<{ id: string }>(
+    'SELECT id FROM note_collections WHERE space_id=$1 AND home_note_id=$2', [person.spaceId, input.note_id])).rows) folders.add(row.id);
   if (input.collection_id) folders.add(input.collection_id);
   if (changes.collection_id) folders.add(changes.collection_id);
   if (changes.parent_id) folders.add(changes.parent_id);
+  // The home of a Project without naming its folder: that folder is locked before the Note, as for every other.
+  if (input.folder_home && !input.collection_id && input.primary_project_id) for (const row of (await db.query<{ id: string }>(
+    'SELECT id FROM note_collections WHERE space_id=$1 AND project_id=$2', [person.spaceId, input.primary_project_id])).rows) folders.add(row.id);
   if (id === 'knowledge.collection.update' || id === 'knowledge.collection.delete') folders.add(input.collection_id);
   if (changes.primary_project_id) projects.add(changes.primary_project_id);
   if (input.project_id) projects.add(input.project_id);
@@ -94,7 +101,7 @@ export async function admitNoteMutation(db: Queryable, person: SpaceUserIdentity
   const before = await discoverNoteMutation(db, person, id, input);
   if (expected && canonical(before) !== canonical(expected)) throw new OperationError('operation_conflict', 409);
   // Metadata collection writes have no separate owner: existing Project writer rules apply.
-  const addressedNotes = input.note_id ? [input.note_id] : id === 'knowledge.note.tree.reorder' && input.kind === 'notes' ? [...new Set<string>(input.updates.map((row: {note_id: string}) => row.note_id))].sort() : [];
+  const addressedNotes = input.note_id ?? input.home_note_id ? [input.note_id ?? input.home_note_id] : id === 'knowledge.note.tree.reorder' && input.kind === 'notes' ? [...new Set<string>(input.updates.map((row: {note_id: string}) => row.note_id))].sort() : [];
   for (const note of addressedNotes) await assertWritableSpaceObject(db, person, note, 'Note not found');
 
   // Any append-order gate is taken before folder/Note rows, including the legacy writer's gate.

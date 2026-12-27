@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
-FROM node:24.18.0-bookworm-slim AS dependencies
+FROM node:26.15.1-bookworm-slim AS dependencies
 WORKDIR /build
-RUN npm install -g pnpm@11.21.0
+RUN npm install -g pnpm@12.30.1
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm fetch --frozen-lockfile --store-dir=/opt/rainver/store
 
@@ -15,7 +15,7 @@ COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=dependencies /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
 COPY --from=dependencies /opt/rainver/store /opt/rainver/store
 COPY --from=dependencies /build/pnpm-lock.yaml /opt/rainver/pnpm-lock.yaml
-RUN ln -s ../lib/node_modules/pnpm/bin/pnpm.mjs /usr/local/bin/pnpm
+RUN ln -s ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm
 COPY ops/development-verification/entrypoint /usr/local/bin/rainver-development-verification
 COPY ops/development-verification/browser.mjs /opt/rainver/browser.mjs
 RUN chmod 755 /usr/local/bin/rainver-development-verification

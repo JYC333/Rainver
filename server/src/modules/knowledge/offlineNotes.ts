@@ -1,3 +1,4 @@
+import { readNoteMetadataProjection } from "./noteMetadataProjection.js";
 import { inventory, organization, stateHash } from "./offlineInventory.js";
 import { randomUUID } from "node:crypto";
 import { OFFLINE_SCOPE_CHANGED, type OfflineAccessRefusal, type OfflineNote, type OfflineNoteRequest, type OfflineResponse } from "@rainver/protocol";
@@ -8,7 +9,7 @@ import {
   type SpaceUserIdentity,
   withQueryableTransaction,
 } from "../routeUtils/common.js";
-import { canonical } from "../systemActions/operations/repository.js";
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import { admitNoteMutation } from "./noteObjectAdmission.js";
 import { changeNoteOrganizer } from "./noteOrganizerOperation.js";
 import { noteOrganizerState } from "./noteOrganizerState.js";
@@ -71,6 +72,16 @@ export async function offlineSnapshot(db: Queryable, person: SpaceUserIdentity, 
   if (!root) return null;
   const detail = await new PgKnowledgeRepository(db).getNote(person, id, { editor: "personal" });
   if (!detail?.current_user_can_edit || !detail.can_read_content) return null;
+  if (typeof detail.focus_area_id === "string") {
+    const area = await db.query<{ name: string }>("SELECT name FROM focus_areas WHERE space_id=$1 AND id=$2", [spaceId, detail.focus_area_id]);
+    detail.focus_area_name = area.rows[0]?.name ?? null;
+  }
+  const propertySnapshot = await readNoteMetadataProjection(db, person, id);
+  if (propertySnapshot) {
+    detail.note_metadata = propertySnapshot;
+    detail.metadata_revision = propertySnapshot.revision;
+    detail.type_revision = propertySnapshot.type_revision;
+  }
   const body = offlineDocument(detail.content_json, detail.plain_text);
   if (!body) throw new HttpError(422, "Note body unavailable");
   const converted = body !== detail.content_json;
@@ -132,7 +143,7 @@ export function syncNotes(
     const repo = new PgKnowledgeRepository(db);
     if (input.action === "list") {
       const items = await inventory(db, person);
-      return { result: "list", items, collections: await repo.listNoteCollections(person) };
+      return { result: "list", items, collections: await repo.listNoteCollections(person, true) };
     }
     const id = input.note;
     const read = async () => {
@@ -182,6 +193,7 @@ export function syncNotes(
           visibility: "private",
           primaryProjectId: change.project,
           doc: validateBody(change.body),
+          contentSchemaVersion: change.schemaVersion ?? 1,
         }),
       );
     } else {
@@ -230,10 +242,11 @@ export function syncNotes(
           const saved = await repo.updateNote(person, id, {
             expect_version: note.base.version,
             content_json: merged.body,
+            content_schema_version: change.schemaVersion,
           });
           // The canonical writer may have assigned fresh block IDs.
-          if (!merged.structural && canonical(saved.content_json) === canonical(merged.body)) {
-            await persist(db, id, Number(saved.version), merged.state, base.generation);
+          if (!merged.structural && canonical(saved.stored?.content_json) === canonical(merged.body)) {
+            await persist(db, id, saved.version, merged.state, base.generation);
           }
           break;
         }
@@ -249,8 +262,12 @@ export function syncNotes(
             ...(change.kind === "rename" ? { title: change.title } : { status: change.status }),
             expect_version: note.base.version,
             content_json: note.detail.content_json,
+            content_schema_version: note.detail.content_schema_version,
             plain_text: note.detail.plain_text,
           });
+          break;
+        case "display":
+          await repo.updateNote(person, id, { display_mode: change.mode });
           break;
         case "favorite":
         case "place":

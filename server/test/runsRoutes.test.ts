@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildModuleServer } from "./support/moduleServer.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { loadConfig } from "../src/config.js";
 import { __setRunsCommandServicesFactoryForTests, __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import type { AgentRunRecord, VisibleRunRecord } from "../src/modules/runs/repository.js";
@@ -54,6 +54,9 @@ describe("runs command routes", () => {
     __setRunsCommandServicesFactoryForTests(() => ({
       repository: {
         async getVisibleRun() {
+          return run();
+        },
+        async getFollowedRun() {
           return run();
         },
       },

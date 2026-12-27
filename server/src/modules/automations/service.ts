@@ -53,6 +53,7 @@ import {
   AutomationNotActiveError,
   automationScheduleWasHandled,
 } from "./targetSupport.js";
+import { nonBlankString, objectValue } from '../routeUtils/values.js';
 
 const VALID_TRIGGER_TYPES = new Set(["manual", "schedule"]);
 const VALID_STATUSES = new Set(["active", "paused", "archived"]);
@@ -254,7 +255,6 @@ export class AutomationService {
       includeOpsView: true,
     });
     if (!existing) throw new HttpError(404, `Automation '${input.automationId}' not found`);
-    assertNotRetired(existing);
     const status = optionalString(input.body.status, "status");
     if (status && !VALID_STATUSES.has(status)) {
       throw new HttpError(422, `Invalid status ${JSON.stringify(status)}`);
@@ -531,9 +531,19 @@ export class AutomationService {
     // view is a way to stop one, not to run it.
     const auto = await this.repo.get(input.spaceId, input.automationId, { readableBy: input.actorUserId });
     if (!auto) throw new HttpError(404, `Automation '${input.automationId}' not found`);
-    assertNotRetired(auto);
     if (auto.status !== "active") {
       throw new AutomationNotActiveError(auto.status);
+    }
+    // The work decision's execute gate, as the work itself (ADR 0040), in the admission transaction that `fire` reruns
+    // before every effect (`check`): a Project deleted meanwhile stops what is still to come.
+    const gateDb = this.configurationTransaction;
+    if (gateDb) try {
+      const { assertWorkExecutes } = await import("../access/workSubjects.js");
+      await assertWorkExecutes(gateDb, "automation", input.spaceId, auto.id);
+    } catch (error) {
+      const { WorkAuthorityRefusal } = await import("../access/workAuthority.js");
+      if (error instanceof WorkAuthorityRefusal) throw new HttpError(409, `This Automation cannot run now (${error.decision.reason}).`, { code: `work_${error.decision.reason}` });
+      throw error;
     }
     const triggerType = input.triggerType ?? "manual";
     if (!VALID_TRIGGER_TYPES.has(triggerType)) {
@@ -652,28 +662,36 @@ export class AutomationService {
         if (error instanceof AutomationNotActiveError || error instanceof AutomationAuthorityChangedError) return 0;
         // Admission refusals consume the due slot. Infrastructure failures
         // leave it eligible for the next bounded sweep.
-        if (error instanceof HttpError && [403, 404, 422].includes(error.statusCode) &&
+        // Admission refusals consume the due slot: a permanent one (403/404/422, or the work decision's `work_*` refusal —
+        // its basis lost, its Project archived) would otherwise be refused again on every sweep. A concurrent change (a
+        // 409 without a `work_*` code: configuration changed, a lock lost) and infrastructure failures leave it eligible.
+        if (error instanceof HttpError && (([403, 404, 422].includes(error.statusCode)) || isWorkRefusal(error)) &&
             !automationScheduleWasHandled(error)) {
           const advanced = await this.repo.advanceSchedule(auto).catch(() => undefined);
           if (advanced === false) return 0; // Another sweep or edit now owns the slot.
+        } else if (error instanceof HttpError && error.statusCode === 409) {
+          return 0; // Transient: the next sweep decides it again against the change that won.
         }
-        await safelyEmitOperationalAlert(this.alerts, {
+        // A personal Automation's owner hears of it themselves; a Project's goes only through the work routing below
+        // (its managers, by the decision), never to its responsible person privately. No name or raw error is carried.
+        if (!isProjectSharedAutomation(auto)) await safelyEmitOperationalAlert(this.alerts, {
           kind: "automation_fire_failed",
-          title: `Automation failed: ${auto.name}`,
-          message: `Scheduled automation ${auto.id} failed to fire: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
+          title: "Automation failed to run",
+          message: "A scheduled Automation could not start. Open the automation center for its state.",
           dedupeKey: `automation_fire_failed:${auto.id}`,
           resurface: "changed",
           spaceId: auto.space_id,
           userId: auto.owner_user_id,
-          projectId: auto.project_id,
+          projectId: null,
           payload: {
             automation_id: auto.id,
-            automation_name: auto.name,
             trigger_type: auto.trigger_type,
+            code: automationFailureCode(error),
           },
         });
+        // The same fault to whoever can fix its cause (ADR 0040 stage 2): its managers, the credential holder or the
+        // environment's managers; a failure open for a day also reaches the Project's lead.
+        await routeAutomationFailure(pool, auto, error).catch(() => undefined);
         return 0;
       }
     };
@@ -1235,7 +1253,7 @@ function isUnattendedTrigger(triggerType: string): boolean {
 async function automationTargetType(
   configJson: Record<string, unknown> | null | undefined,
 ): Promise<AutomationTargetType> {
-  const raw = stringValue(recordValue(configJson).target_type) ?? AUTOMATION_TARGET_AGENT_RUN;
+  const raw = nonBlankString(objectValue(configJson).target_type) ?? AUTOMATION_TARGET_AGENT_RUN;
   if (!await loadAutomationTargetDefinition(raw)) {
     throw new HttpError(422, `Unsupported automation target_type ${JSON.stringify(raw)}`);
   }
@@ -1284,14 +1302,14 @@ async function normalizeWorkflowConfig(
 }
 
 function workflowTargetFromConfig(configJson: Record<string, unknown> | null | undefined): WorkflowAutomationTarget {
-  const config = recordValue(configJson);
-  const workflowAssetKey = stringValue(config.workflow_asset_key);
+  const config = objectValue(configJson);
+  const workflowAssetKey = nonBlankString(config.workflow_asset_key);
   if (!workflowAssetKey) throw new HttpError(422, "workflow automation requires config_json.workflow_asset_key");
   const resolution = config.workflow_resolution;
   if (resolution !== "pin" && resolution !== "follow") {
     throw new HttpError(422, "workflow automation requires workflow_resolution='pin' or 'follow'");
   }
-  const workflowVersionId = stringValue(config.workflow_version_id);
+  const workflowVersionId = nonBlankString(config.workflow_version_id);
   if (resolution === "pin" && config.workflow_version_id !== undefined && !workflowVersionId) {
     throw new HttpError(422, "workflow_version_id must be a non-empty string when provided");
   }
@@ -1337,7 +1355,7 @@ async function resolveWorkflowTarget(
 }
 
 function automationConfiguredPrompt(configJson: Record<string, unknown> | null | undefined): string | null {
-  return stringValue(recordValue(configJson).prompt);
+  return nonBlankString(objectValue(configJson).prompt);
 }
 
 function rejectExtraKeys(body: Record<string, unknown>, allowed: Set<string>): void {
@@ -1468,16 +1486,6 @@ function isForbiddenConfigKey(key: string): boolean {
   );
 }
 
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
 function normalizeRiskLevel(value: unknown): string {
   return typeof value === "string" && VALID_RISK_LEVELS.has(value) ? value : "medium";
 }
@@ -1517,12 +1525,24 @@ function policyCheck(action: string, decision: {
 
 export { automationToOut };
 
-/**
- * An Automation the one-time upgrade retired (migration 0049) keeps its history but has no configuration left;
- * it is never changed, resumed or run again. People create a new one.
- */
-function assertNotRetired(row: AutomationRow): void {
-  if (row.config_json?.retired_by_upgrade) {
-    throw new HttpError(409, "This Automation was retired by the upgrade; its history stays, create a new Automation instead");
-  }
+/** A fixed code for a fire refusal (never its message), routed and timed as the item's open failure. */
+function isWorkRefusal(error: HttpError): boolean {
+  const code = (error.responseBody as { code?: unknown } | undefined)?.code;
+  return error.statusCode === 409 && typeof code === "string" && code.startsWith("work_");
+}
+
+function automationFailureCode(error: unknown): string {
+  const status = error instanceof HttpError ? error.statusCode : 500;
+  if (error instanceof HttpError && isWorkRefusal(error)) return "automation_authority_changed";
+  const text = error instanceof Error ? error.message.toLowerCase() : "";
+  return /preflight|runtime|host|model|provider|budget|quota/.test(text) ? "automation_execution_unavailable"
+    : /credential|grant|token/.test(text) ? "automation_credential_unavailable"
+    : status === 403 || status === 404 ? "automation_authority_changed" : status === 422 ? "automation_config_invalid" : "automation_fire_failed";
+}
+
+async function routeAutomationFailure(db: Queryable, auto: AutomationRow, error: unknown): Promise<void> {
+  const code = automationFailureCode(error);
+  // Timed from the failure itself (`work_failure_states`), not from the owner's alert, which they may have closed.
+  const { recordWorkFailure } = await import("../access/workRuns.js");
+  await recordWorkFailure(db, { spaceId: auto.space_id, category: "automation", itemId: auto.id, code });
 }

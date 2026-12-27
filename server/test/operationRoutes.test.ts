@@ -1,13 +1,19 @@
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { assembleOperationExecutor } from '../src/composition/operationRegistrations.js';
+import { runtimeConfig } from './support/runtimeConfig.js';
+import { closeDbPool } from '../src/db/pool.js';
+import { bindOperationRuntime, operationRuntime } from '../src/modules/systemActions/operations/runtime.js';
+import { createLifecycleProbe } from './fixtures/pluginOperation/lifecycleRuntime.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {PluginHost} from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
 import { SYSTEM_ACTION_REGISTRY } from "@rainver/protocol";
 import { readFileSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServerApp, registerGatewayConventions } from '../src/gateway/appShell.js';
 import { SERVER_MODULES } from '../src/gateway/routeRegistry.js';
+import { CRITICAL_OPERATIONS } from '../src/gateway/workAdmission.js';
 import { createConfigSnapshot, loadConfig } from '../src/config.js';
 interface InventoryRow {
   method: string;
@@ -52,18 +58,13 @@ const SETTINGS_TRANSPORT_EXEMPTIONS: ReadonlyArray<{ method: string; path: strin
  * It issues a single-use, expiring authorization state bound to the session;
  * the state is hashed at rest and the PKCE verifier is derived from it, so a
  * replayable result would have to keep the plaintext state. The callback is a
- * GET authentication step, not a command; disconnect/forget, legacy selection
- * removal and monitor pause/resume/delete are core entries. The legacy thread
- * read is POST so cursors stay out of URLs; it writes only the owner-read
- * audit row and cannot be a core command without retaining mail in the result.
- * (Manual search and selection add were retired with Gmail V2.) The Pub/Sub
- * push intake has no person actor: a Google-signed OIDC token authenticates it
- * and it only marks the named mailbox's monitored connections for a sync.
+ * GET authentication step, not a command; disconnect/forget and monitor
+ * pause/resume/delete are core entries. The Pub/Sub push intake has no person
+ * actor: a Google-signed OIDC token authenticates it and it only marks the named mailbox's monitored connections for a sync.
  */
 const SOURCES_TRANSPORT_EXEMPTIONS: ReadonlyArray<{ method: string; path: string; reason: string }> = [
   { method: 'POST', path: '/api/v1/sources/gmail/oauth/start', reason: 'Owner-only Gmail OAuth start: single-use expiring authorization state (hashed at rest, PKCE verifier derived from it) shown once; a replayable result would have to keep the plaintext state' },
   { method: 'POST', path: '/api/v1/sources/gmail/push', reason: "Pub/Sub push intake: authenticated by a Google-signed OIDC token instead of a session, only marks the named mailbox's monitored connections for a background sync and must acknowledge every authenticated delivery; no person actor, body or replayable result" },
-  { method: 'POST', path: '/api/v1/sources/gmail/selections/:selectionId/read', reason: 'Owner-only synchronous Gmail thread page: external reads plus a mandatory owner-read audit row before release; a retained command result would store mail bodies' },
 ];
 // Baseline transport entries are enumerated by exact method/path. A new route
 // needs its own owner review; matching a namespace or containing media/upload
@@ -100,6 +101,10 @@ const BASELINE_TRANSPORT_EXEMPTIONS: ReadonlyArray<{ method: string; path: strin
   { method: "POST", path: "/api/v1/conversation-inputs/voice", reason: "Authenticated multipart transcription with transient audio and response; no durable command result" },
   { method: "POST", path: "/api/v1/conversation-inputs/media", reason: "Existing binary/multipart transport; owning authorization remains required" },
   { method: "DELETE", path: "/api/v1/conversation-inputs/media/:mediaId", reason: "Owner-only disposal of pending, unclaimed binary upload staging; claimed message media cannot be deleted here" },
+  { method: "PATCH", path: "/api/v1/files/uploads/:uploadId", reason: "tus byte transport; its rights and size come from the upload that file.upload.begin admitted" },
+  { method: "POST", path: "/api/v1/knowledge/notes/:noteId/attachments", reason: "Authenticated Note attachment byte upload through shared file storage" },
+  { method: "POST", path: "/api/v1/knowledge/notes/bookmark-preview", reason: "Authenticated transient bookmark metadata preview through the outbound guard" },
+  { method: "POST", path: "/api/v1/reader/questions/preview", reason: "A read whose question and place are too long for an address: shows what reader.question.ask would send; writes, sends and keeps nothing" },
   { method: "POST", path: "/internal/deployment/heartbeat", reason: "Existing authenticated internal service transport; exact path only" },
   { method: "POST", path: "/internal/deployment/jobs/:jobId/events", reason: "Existing authenticated internal service transport; exact path only" },
   { method: "POST", path: "/internal/policy/enforce-proposal-apply", reason: "Existing authenticated internal service transport; exact path only" },
@@ -168,8 +173,10 @@ describe('operation route migration contract', () => {
         } : classification(method, route.url));
       }
     });
+    // A class declared for an operation nobody registered would silently protect nothing.
+    for (const id of CRITICAL_OPERATIONS) expect(SYSTEM_ACTION_REGISTRY.find(definition => definition.id === id)?.execution?.kind, id).toBe("command");
     registerGatewayConventions(app, config);
-    const pluginHost=new PluginHost(BUILT_IN_PLUGINS);
+    const pluginHost=createPluginHost(BUILT_IN_PLUGINS);
     for (const module of SERVER_MODULES) module.registerRoutes(app, {
       config,
       snapshot: createConfigSnapshot(config),pluginHost
@@ -184,6 +191,81 @@ describe('operation route migration contract', () => {
       expect(actual.some(r => r.classification === 'core_entry' && r.path === '/api/v1/actions/:opId')).toBe(true);
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe('operation runtime composition', () => {
+  it('assembles every migrated operation once per configuration and tracks the installed package set', async () => {
+    const config = loadConfig({ SERVER_DATABASE_URL: 'postgresql://unused/operation_composition' });
+    const other = runtimeConfig({ ...config });
+    const app = createServerApp(config, { logger: false });
+    const plugin = createLifecycleProbe();
+    try {
+      const ready = operationRuntime(config);
+      expect(operationRuntime(config)).toBe(ready);
+      const core = await ready;
+      const expected = SYSTEM_ACTION_REGISTRY.filter(definition => definition.execution).map(definition => definition.id).sort();
+      expect([...core.registrations.keys()].sort()).toEqual(expected);
+      // Each list of ids in the assembly is what its function registers.
+      expect([...core.registrations.values()].map(item => item.definition.id).sort()).toEqual(expected);
+      const independent = await operationRuntime(other);
+      expect(independent).not.toBe(core);
+
+      createPluginHost([plugin]).activate(app, config);
+      const bound = operationRuntime(config);
+      expect(operationRuntime(config)).toBe(bound);
+      const pluginIds = plugin.operationManifest!.operations.map(definition => definition.id);
+      expect([...(await bound).registrations.keys()].sort()).toEqual([...expected, ...pluginIds].sort());
+      expect(await operationRuntime(other)).toBe(independent);
+
+      await app.close();
+      const released = await operationRuntime(config);
+      expect([...released.registrations.keys()].sort()).toEqual(expected);
+    } finally {
+      await app.close();
+      await closeDbPool(config.databaseUrl!);
+    }
+  });
+
+  it('resolves in-flight waiters against the updated plugin composition', async () => {
+    const config = loadConfig({ SERVER_DATABASE_URL: 'postgresql://unused/operation_composition_race' });
+    const firstAssembly = Promise.withResolvers<void>();
+    const firstAssemblyStarted = Promise.withResolvers<void>();
+    let assemblies = 0;
+    bindOperationRuntime(config, async () => {
+      const assembly = ++assemblies;
+      const executor = await assembleOperationExecutor(config);
+      if (assembly === 1) {
+        firstAssemblyStarted.resolve();
+        await firstAssembly.promise;
+      }
+      return executor;
+    });
+    const app = createServerApp(config, { logger: false });
+    const plugin = createLifecycleProbe();
+    try {
+      expect(assemblies).toBe(0);
+      const waiting = operationRuntime(config);
+      expect(operationRuntime(config)).toBe(waiting);
+      // The first executor has read the plugin set when the assembly completes.
+      await Promise.race([firstAssemblyStarted.promise, waiting]);
+
+      createPluginHost([plugin]).activate(app, config);
+      const refreshed = operationRuntime(config);
+      expect(refreshed).not.toBe(waiting);
+      const updated = await refreshed;
+      for (const definition of plugin.operationManifest!.operations) {
+        expect(updated.registrations.has(definition.id)).toBe(true);
+      }
+      firstAssembly.resolve();
+      expect(await waiting).toBe(updated);
+      expect(operationRuntime(config)).toBe(refreshed);
+      expect(assemblies).toBe(2);
+    } finally {
+      firstAssembly.resolve();
+      await app.close();
+      await closeDbPool(config.databaseUrl!);
     }
   });
 });

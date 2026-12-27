@@ -98,6 +98,23 @@ HTTP routes continue to call their owning application services and
 `PolicyGateway` enforcement points directly; they do not go through
 `SystemActionDispatcher`. Server jobs may use internal/system-job actions.
 
+Migrated operations share one lazy `OperationExecutor` for each server
+configuration and installed plugin set. The [server assembly](../../server/src/composition/operationRegistrations.ts)
+lists the domain contributions: the ids of each registration function, and the
+call that builds them. A contribution is built when one of its operations is
+first used, so a test or process runs only the registration functions it needs.
+Add a new operation's id to its contribution, or a new contribution with it.
+An id listed twice is refused at assembly; a list that differs from what the
+function registers, or a registration against the rules, is refused when built.
+The server builds all of them before it listens and does not start otherwise;
+`operationRoutes.test.ts` does the same. The [Operation Core runtime](../../server/src/modules/systemActions/operations/runtime.ts)
+resolves the bound executor for HTTP adapters, CLI, Agent dispatch and nested
+plugin ports. Plugin host activation and shutdown invalidate the assembled
+executor for that configuration. Database-backed plugin enablement and
+authorization remain live on each call. Standalone consumers bind the same
+ports through `composeServerRuntime(config)` before calling domain services.
+The app shell and standalone worker entry bind them automatically.
+
 ACP Agent Runs reach `SystemActionDispatcher` through the `rainver` command
 (`packages/agent-cli`) and the Host's authenticated WebSocket. The command
 lists, describes and calls server-defined actions. The Host binds the local
@@ -217,12 +234,12 @@ dispatch schema is `AgentWaitForResultsInputSchema`, and
 `agentWaitForResultsToolDefinition()` derives the model-facing JSON Schema
 from it before adding descriptions and dynamic room context.
 
-`agent.list_runs` and `agent.cancel_run` likewise derive their schemas from
-`AgentListRunsInputSchema` / `AgentCancelRunInputSchema`. They use the delegation
+`agent.list_runs`, `agent.cancel_run` and `agent.message_run` likewise derive their schemas from
+`AgentListRunsInputSchema` / `AgentCancelRunInputSchema` / `AgentMessageRunInputSchema`. They use the delegation
 surface and the declared-resource adapter with the calling Run as policy resource;
 the Room control executor additionally rechecks the caller and target's canonical
 Run access/command standing, same instructing person and Room conversation before
-using the canonical cancellation orchestrator. They are included in new Room
+using the canonical cancellation orchestrator or live-input path. They are included in new Room
 scenario grants, never retroactively added to existing Run snapshots.
 
 Dynamic tool presentation has two bounded exceptions:
@@ -354,6 +371,20 @@ For the original records of a whole imported conversation, pass
 `after_record_id`. The source must remain in the same Project and readable
 at full access by the instructor and every current conversation reader.
 Results are bounded and quoted as external transcript data.
+
+`project.work_docs.capture` / `project.work_docs.read` (agent tools of every
+conversation with a Project and every dispatched Task, `projectWorkDocs/agentTools.ts`): the current
+Agent of an attended turn or Task Run records that turn's substantive changes as pending
+work-document entries (audience decided from who reads both the conversation
+and the Run through its own read gate, and what it holds — never from the Run's
+visibility label; unattended roots are refused) and reads the Project's work
+documents back, `00` first. `project.work_docs.edit` writes, merges, splits,
+renames or retires the documents a person names in their own attended turn;
+`.settle` records their answer about one unplaced record; `.confidential` marks
+what they ask to keep out. All three refuse an unattended Run.
+The documents' background also reaches each such Run
+as a Runtime Context item without a call. See
+[project-work-docs.md](../modules/project-work-docs.md).
 
 Part of the allowance is proposal-gated (`project.propose_definition`,
 `inquiry.promote_knowledge`); `inquiry.create_thread`,
@@ -823,7 +854,7 @@ All four are `none`-side-effect reads scoped to the Run's own Project (and, for
 proposals, its own conversation filtered by `proposalReadSql` for the
 instructing person — the same predicate `proposal.decide` resolves its id
 with, so a proposal that person cannot read is neither listed, suggested in a
-404, nor decided; an owner-only Gmail card, `OWNER_ONLY_PROPOSAL_TYPES`, is
+404, nor decided; an owner-only card, `OWNER_ONLY_PROPOSAL_TYPES`, is
 excluded the same way, and the apply service refuses one carried by an Agent,
 `assertOwnerCardDecision`), carry
 low-risk allow policy actions (`inquiry.thread.list`, `task.list`,
@@ -887,6 +918,11 @@ person in the requested Space after the same active-membership check the
 browser session makes (403 "Not a member of this space"), returns the route's
 JSON body, and turns a 4xx into `{status, detail}`.
 
+`jobs.handlers` and Job-handler notice pointers read the sorted core types
+from the same configured registration function used by the worker. This
+member-visible catalog includes core types only. The worker also applies
+the activated host's plugin contributions with their existing scope checks.
+
 Account readers have two callers, both in `agents`: the Assistant conversation
 read, which re-resolves selectors a `personal.account.read` call recorded,
 and `POST /api/v1/me/assistant/reads`; the `personal.account.read` executor
@@ -909,7 +945,7 @@ the browser route then leaves out of its public DTO)
 and its route registered through `registerPersonReadRoute`; `server/test/personReadCoverage.test.ts`
 then moves its inventory row to `assistant_read`. The browser card needs a
 branch only when the result has a new shape. `server/test/moduleReadsDb.test.ts`
-covers both audiences and `server/test/personReadsDb.test.ts` compares every
+covers both audiences and `server/test/personReadsDb.suite.ts` compares every
 catalog read with its route on real PostgreSQL.
 
 Reuse / Dependency Check. Existing capability: the readers reuse
@@ -1357,8 +1393,9 @@ pairs, distinguishing unmigrated business routes from existing auth/internal/
 binary transport exemptions and the generic command adapter. `operationRoutes`
 captures onRoute registrations from real modules and activated bundled plugins and fails on additions or drift;
 an annotation or `/internal*` prefix cannot add an unlisted route.
-The inventory has **625 method/path pairs: 582 core adapters and 43 exact
-protocol-owner exemptions**, with no legacy business entries after P7.
+The inventory records the current classification of each method and path.
+The Project work document routes for releasing held documents and lifting
+confidentiality marks are core adapters. Both check ownership before writing.
 Exemptions retain their owning protocol authorization, audit and replay safety.
 See [P5 closeout](OPERATION_CORE_ACCEPTANCE.md#p5-closeout) and
 [P7 closeout](OPERATION_CORE_ACCEPTANCE.md#p7-closeout).
@@ -1710,15 +1747,11 @@ are not operations (see [Sources](../modules/sources.md)). Connectors uses
 account-scoped disconnect and forget with the same lifecycle writers and an
 observed connection timestamp for safe retries.
 
-`source.gmail.selection.remove` (DELETE `/api/v1/sources/gmail/selections/:selectionId`)
-is a user-only, ungrantable core command under `source.gmail.selection.manage`
-for the caller's own legacy Project thread references: it locks the mutex and
-the caller's own row. `source.gmail.selection.add` and the manual search were
-retired with Gmail V2 (no route, no operation); existing selections stay
-readable and removable by their owner. The thread page read is an exact
-transport exemption, not an operation: it performs external reads and must
-write the owner-read audit before release, which neither a read-only core query
-nor a retained command result can do (see [Sources](../modules/sources.md)).
+No person reads mail through a Gmail route: there is no thread search,
+selection or thread page. Mail is read only by the Agent-only consented read
+queries (`source.gmail.mail.read`, `source.gmail.digest.read`,
+`source.gmail.delegated.read`), which write the owner-read audit in their own
+release (see [Sources](../modules/sources.md)).
 
 `source.gmail.monitor.set_status` (POST `/api/v1/sources/gmail/monitors/:monitorId/status`)
 and `source.gmail.monitor.delete` (DELETE `/api/v1/sources/gmail/monitors/:monitorId`)
@@ -1784,11 +1817,15 @@ Both also accept `fallback_check` (`{mode:'daily', local_time, time_zone}`, `{mo
 on a private rule it still drafts a schedule-only owner card that changes when missed mail is
 looked for, atomically on acceptance and nothing else; a paused rule stays paused
 ([ADR 0034 §1a](../decisions/0034-gmail-application-updates.md#1a-daily-catch-up-instead-of-frequent-checks)).
-On an ended, unreplaced authorization-lost shared rule (`gmail_reauth_required`, within 30 days) whose
-mailbox is connected again, `schedule.update` recovers it with the requested `ScheduleSpec` directly under a
-live current-generation Project offer (linking `rebuilt_from_digest_id` without owner re-confirmation), sends
-a private `project_resource_request` for a non-owner writer outside or without a covering offer, or drafts the
-owner's rebuild card for the owner without a covering offer; reconnecting itself never restarts anything.
+An ended, unreplaced authorization-lost rule (`gmail_reauth_required`, within 30 days) whose mailbox is
+connected again stays its owner's ([ADR 0040](../decisions/0040-project-work-authority.md) §1):
+`schedule.update` in the owner's own turn in a conversation of its Project drafts their rebuild card
+(`rebuilds_digest_id`, `rebuilt_from_digest_id` on acceptance); any other member gets `schedule_not_manager` and
+nothing is requested, whatever the Project offers (a member's rule that stopped otherwise is refused as stopped for
+good). A Project rule that stopped (`gmail_project_rule_stopped`) is refused `schedule_not_permitted` to everyone, its
+mailbox owner included. Another member's ended rule that the Project's ended list does not show (stopped by hand,
+replaced) is `schedule_target_not_found`. Who may act is checked before the schedule asked for, so a refusal never
+depends on the input. Reconnecting itself never restarts anything.
 `.set_status` is never used to change a schedule: Agents use `schedule.update` (or draft the owner's card) instead of pausing first.
 `source.gmail.monitoring.status` (own policy action, side effect `none`) is an Agent-only
 conversation tool too. It answers whether monitoring works and is real-time, reads no mail and needs no Gmail
@@ -1798,13 +1835,15 @@ Its mailboxes carry the owner's last five [fault history](../modules/sources.md#
 entries where only they read; [`monitoring.status.list`](#monitoring-and-schedule-status) covers every other kind.
 `.project_list` also returns `ended`: shared rules a lost authorization or consent ended (30 days,
 not replaced by a newer *shared* rule of their owner on the same mailbox), with owner, reason and `owner_reconnect` /
-`owner_new_card` (reconnected but not auto-restarted: recoverable via `schedule.update` under a live current-generation
-Project offer, owner-approved request, or owner new card), or `stopped` when their owner stopped them, disconnected or turned Agent reads off,
+`owner_new_card` (reconnected but not auto-restarted: only the owner's own new card sets it up again), or `stopped` when their owner stopped them, disconnected or turned Agent reads off,
 or no longer reads the Project (nothing is owed). The status tool's rules carry the same
 `ended_cause` (`authorization_lost`, `stopped`, `replaced`); its capped sections are named in `truncated`.
-`.project_list` (query), `.project_set_status` and `.project_set_schedule` (commands), under
+`.project_list` (query), `.project_set_status`, `.project_set_schedule` and `.project_check_now` (commands), under
 `source.gmail.application_updates.project_manage`, are the same Project-level view,
-pause/resume and missed-mail schedule change ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md)) for people (`public_api` only, `gmailProjectApplicationUpdates.ts`); `.flag` exists only in the
+pause/resume/stop, missed-mail schedule change and manual check ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md), [ADR 0040](../decisions/0040-project-work-authority.md)) for people (`public_api` only, `gmailProjectApplicationUpdates.ts`).
+Each listed rule carries `ownership`, `waiting_on` and the caller's `authority` (`decideWorkAuthority`); Project rules
+(`ownership: project`) are managed by covered editors, personal ones by their owner only. `.project_check_now` runs one
+missed-mail check (or one mailbox check) without moving a scheduled slot and reports `push_configured`; `.flag` exists only in the
 automation's own Run (`APPLICATION_UPDATE_RUN_TOOLS`), as does
 `plugin.phd_application.mail_fact.apply`, which no allowance names
 ([ADR 0034](../decisions/0034-gmail-application-updates.md)).
@@ -1818,7 +1857,11 @@ follow-up working, real-time, stopped, and why?". It is in
 `CONVERSATION_TOOL_ALLOWANCE`, so private chats (in a Project or not), Project
 conversations and Rooms offer it, and the Room execution rules
 (`MONITORING_STATUS_POLICY`) tell Agents to call it before answering such a
-question. Its arguments and result are private tool-call payloads
+question. For Project Gmail, also read `project.resource_grant.list` for live permissions,
+pending requests and `project_gmail.push_configured`. When false, only scheduled checks
+can be promised. Even when true, verify delivery before claiming real-time monitoring.
+Refer to the personal panel only for personal monitoring questions.
+Its arguments and result are private tool-call payloads
 (`PRIVATE_TOOL_CALL_ACTIONS`).
 
 - **Who it answers.** Only the requesting person's own `manual` turn (also at its
@@ -1827,6 +1870,7 @@ question. Its arguments and result are private tool-call payloads
   same Project as its conversation (or none) that they still read, and its whole
   audience (`runAudience`) that person (`access/personAloneConversation.ts`).
   Decided from what the conversation is: a Room or the mainline is `project_shared`
+  (`access/sharedProjectConversation.ts`)
   even while the person is its only reader, since whoever joins later reads its
   history (ADR 0018 §6), so their own kinds are withheld and offered in the
   owner-only panel. `project_shared`: an active conversation of a Project the person
@@ -1872,6 +1916,10 @@ question. Its arguments and result are private tool-call payloads
   after a change made in it): an HTTP query (user principal only, same policy action,
   never an Agent tool) that answers the signed-in person's own items exactly as
   a conversation only they read of that Project would, to their browser only.
+  A `project_id` the person does not read (left, deleted, never theirs) is
+  refused as not found, never answered Space-wide; with `scope: "project"` (the
+  automation center's Project view) only that Project's work is read, bounded
+  and counted, decided on the server per item.
   From it they manage their Gmail monitors in place (the Connectors → Gmail
   owner surface) or open each kind's own page. `source.gmail.monitoring.status`
   marks its shared answers the same way, so neither tool asks the person to
@@ -1885,10 +1933,8 @@ question. Its arguments and result are private tool-call payloads
   narrower `detail_tool`. A null time is unknown or does not apply. No mail,
   Source item, prompt, configuration, output or log text is read or returned.
   A Gmail application update that a lost authorization ended stays `needs_owner`
-  while it is owed (reconnecting alone restarts nothing; a shared rule on a
-  reconnected mailbox can be recovered via `schedule.update` under a live
-  current-generation Project offer, requested privately from the owner when
-  outside or without one, or confirmed on a new owner card); one its owner stopped, disconnected or turned reads off for
+  while it is owed (reconnecting alone restarts nothing; only its owner sets it
+  up again, on their own new card); one its owner stopped, disconnected or turned reads off for
   (also after a refusal, and staying so after a later reconnect),
   one whose owner lost the Project and one replaced by a new card or replacement task are `ended`. A
   Gmail mailbox's id is its connection's (its address is the title); a mailbox
@@ -1917,6 +1963,10 @@ in `CONVERSATION_TOOL_ALLOWANCE` (private chats, Project conversations, Rooms an
 the mainline) and `PRIVATE_TOOL_CALL_ACTIONS`; the Room execution rules carry
 `SCHEDULE_CONTROL_POLICY`, which tells the Agent to act in the turn instead of
 declaring a schedule unchangeable.
+
+Schedule control, owner requests and Project resource operations share the
+direct-turn check in `monitoringStatus/monitoringAudience.ts`. It uses the
+same SQL-backed conversation audience reads as monitoring status.
 
 - `schedule.preview` (query): normalizes a `ScheduleSpec` and lists its next runs;
   writes and reads nothing stored.
@@ -2047,6 +2097,21 @@ is refused with its reason.
   current per-category support is listed in the
   [Automations guide](../modules/automations.md#schedule-control-coverage).
 
+### Automation center (`work.center.control`, ADR 0040)
+
+`work.center.control` (HTTP command, user principal only, idempotency key
+required, policy `schedule.manage`) is what `/automations` sends:
+`{category, id, operation, schedule?}` with `operation` one of `reschedule`
+(needs `schedule`), `pause`, `resume`, `check_now`. It runs as the signed-in
+person in a private turn (placed in the item's Project when it is Project work
+the person reads, as from that Project's page) through the same `scheduleTarget()` adapters as the
+tools above (`schedule.update`, `schedule.set_status`, `schedule.run_now`), so
+the domain's checks and then the work decision apply; it never moves a schedule
+to run now. Each `monitoring.status.mine` / `list` item carries `work`
+(`WorkItemAuthoritySchema`): ownership, trigger, `can_manage` and allowed
+`operations` with the refusal `reason` and `next_step`, whether it `executes`
+and why not, kind `limits`, and first-run `verification`.
+
 ## Monitor management and manual scan enqueue
 
 `source.channel.update` and `source.channel.scan` are user-only, ungrantable
@@ -2124,12 +2189,16 @@ require a live grant and matching Run/workspace binding. They save intents and
 Jobs in the core transaction. Git, verification and cleanup run after it.
 
 `workspace.retention.update` is the retention control (`reclaim_now`, `hold`,
-`release_hold`, `retry`, `recover`, `acknowledge_missing`) owned by
+`release_hold`, `retry`, `recover`, `acknowledge_missing`, `restore_quarantine` and
+`cleanup_quarantine`) owned by
 `projectFolders/workspaceRetentionOperations.ts`. Agents may call only `recover`
 and `retry`; the other actions are person-only (see
 [project-files.md](../modules/project-files.md#recovery-of-retained-lifecycle-obligations)). It takes a visible change-set
 id, applies the same visibility, Host-owner and Project-writer checks, and records
-retention intent plus a cleanup Job; it cannot release unmerged work.
+retention intent plus a cleanup Job. It cannot release unmerged work.
+Both quarantine actions require the latest change revision and an exact Host
+review token. Recovery moves one directory into separate Host storage. Deletion
+requires the Host to prove the same duplicate again under the workspace lease.
 `reclaim_now` schedules that Job immediately; a hold does not mask a retained
 reason; `retry` keeps an issued release's epoch and plan so the Host resumes it.
 `acknowledge_missing` closes the unfinished records of a branch removed outside
@@ -2818,6 +2887,35 @@ recorded as Session model context and Agent reads). Receipts and replay are
 released only to the same person's personal Assistant without oversight. See the
 [Library module](../modules/library.md#saving-links-from-a-conversation).
 
+### Files
+
+`file.list`, `file.get` (queries), `file.import`, `file.add` and `file.share.propose` (commands, gate class `exposure`
+for the last) are the file actions of a conversation Agent; the first four are also a person's. The conversation of a
+Project is offered all five, the Web personal Assistant the first three for the person's own Reading, a delegated Agent
+none (`PROJECT_FILE_TOOL_ALLOWANCE`). The executors recheck the turn and its place on every call and replay, so an
+allowance grants nothing by itself. Receipts of a turn lie under one authority (`agent-files:<run>`), from which its
+bound of five writes to a Project is counted; `lockBeforeActor` holds the turn meanwhile. `releaseGate` applies the
+Space's model egress and records the Agent read. `file_share` is a private, owner-only Proposal, decided on its card. See
+[Files](../modules/files.md#agents).
+
+### Annotations and the note of a document
+
+`reader.annotation.list`, `reader.note.read` (queries), `reader.annotation.add`, `reader.annotation.comment`,
+`reader.annotation.note` and `reader.note.organise` (commands) are for a conversation Agent only; a person has the
+Reader's own commands. They follow the file actions above: the same admission of the turn, offered with them in a
+Project's conversation and to the Web personal Assistant (`READER_TOOL_ALLOWANCE`), receipts under one authority
+(`agent-reader:<run>`), twenty writes a turn. A quote is shown only when the server found it in the PDF; when it was
+not looked for yet, the query asks for `prepare`, which reads the pages outside the transaction. See
+[Reader](READER.md#what-an-agent-can-do-with-annotations).
+
+### Questions about a PDF
+
+`reader.question.ask`, `reader.question.forget` and `reader.answer.save` are a person's commands and no Agent has
+them. `ask` reads the PDF before its transaction, then asks every gate again in it and queues one closed Run in the person's Personal Space; its receipt
+holds the id and not the question. `forget` empties that Run. `save` takes the answer's origin from a finished question of
+the same person about the same document, and writes through the Reader's annotation and note writers. See
+[Reader](READER.md#questions-about-a-pdf).
+
 ### Personal cross-Space retrieval commands
 
 The five retained `/me/retrieval` POSTs execute `personal.retrieval.search`,
@@ -2856,3 +2954,14 @@ and atomically commits Activity/audit/Job completion under current authority/
 claim. Generic Job views withhold private byte input and results. See
 [Activity](../modules/activity.md#file-and-voice-upload) for bounds, exact byte
 payload ownership, uncertain-start and cleanup limits. P4 is unchanged.
+
+### Note properties, tags and to-dos
+
+`conversation.notes.read` accepts `include_metadata: true` on an explicit
+`notes.get` request. It returns the active type definitions, field values and
+tags through the Note's regular conversation release path.
+`knowledge.note.update` accepts a single `changes.metadata` property, tag
+or to-do change after an explicit read of the destination. Use the field
+revision supplied with its value, or zero for a field without a value.
+For to-dos use the body item's stable block ID. Human-only type choices,
+templates, history restoration and private Note grants are not agent inputs.

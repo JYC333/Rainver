@@ -51,7 +51,7 @@ export function ConversationFilePreview({ runId, outputs, allowLegacyOutputs = f
     const signal = mergeAbortSignals(scope.signal, controller.signal)!
     const options = { ...scope, signal }
     void (outputRef ? runsApi.filePreview(runId, source, options, outputRef) : runsApi.filePreview(runId, source, options)).then(data => {
-      if (signal.aborted) return
+      signal.throwIfAborted()
       const value = RunFilePreviewSchema.parse(data)
       if (value.kind === 'workspace') {
         const query = new URLSearchParams({ folder: value.folder_id, path: value.path, ...(value.line ? { line: String(value.line) } : {}) })
@@ -59,7 +59,7 @@ export function ConversationFilePreview({ runId, outputs, allowLegacyOutputs = f
         setPath(null)
         navigate(scope.spaceId ? spacePath(scope.spaceId, target) : target)
       } else setPreview(value)
-    }).catch(() => { if (!signal.aborted) setError(true) })
+    }).catch(() => { if (!controller.signal.aborted) setError(true) }) // Also when the access it was asked with has ended.
   }, [runId, scope, navigate])
   const actions = useMemo<MarkdownFileActions>(() => ({ open, outputs, allowLegacyOutputs }), [open, outputs, allowLegacyOutputs])
   return <MarkdownFileContext.Provider value={actions}>

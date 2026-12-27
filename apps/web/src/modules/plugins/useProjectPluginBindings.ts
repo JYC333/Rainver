@@ -39,12 +39,13 @@ registerInMemoryResidue(() => {
 
 // Navigation, the settings card and a mounted plugin slot share only an in-flight
 // read. A change event starts a fresh read for all listeners handling that event.
+// The read it replaces still answers whoever waits for it: to them an abort would be
+// a failure, and a plugin slot would drop its view until its next poll.
 export function readProjectPluginBindings(projectId: string, spaceId: string, userId: string | null | undefined,
   signal: AbortSignal, event?: Event) {
   const key = JSON.stringify([sessionEpoch(), userId, spaceId, projectId])
   let read = pending.get(key)
   if (!read || (event && event !== read.event)) {
-    read?.controller.abort()
     const controller = new AbortController()
     const request = queryOperation('official_plugin.project_binding.list', { project_id: projectId }, { spaceId, signal: controller.signal })
     read = { request, controller, event, readers: new Set() }
@@ -55,10 +56,9 @@ export function readProjectPluginBindings(projectId: string, spaceId: string, us
   const release = () => {
     signal.removeEventListener('abort', release)
     shared.readers.delete(signal)
-    if (!shared.readers.size && pending.get(key) === shared) {
-      pending.delete(key)
-      if (signal.aborted) shared.controller.abort()
-    }
+    if (shared.readers.size) return
+    if (pending.get(key) === shared) pending.delete(key)
+    if (signal.aborted) shared.controller.abort()
   }
   signal.addEventListener('abort', release, { once: true })
   return shared.request.finally(release)

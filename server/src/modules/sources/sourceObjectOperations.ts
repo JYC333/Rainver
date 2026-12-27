@@ -4,7 +4,7 @@ import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration,ResolvedOperation} from '../systemActions/operations/types.js';
 import {OperationError,OperationRefusal,hidden} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
 import {PgSourcesRepository} from './repository.js';
@@ -69,7 +69,7 @@ export function sourceObjectRegistrations(config:ServerConfig,definitions:Readon
       const repo=repository(db),p=person(actor);
       if(id==='source.item.save_url'){const input=raw as In<'source.item.save_url'>;// Without a connection the access owner's placement decides visibility: shared in a Project, private in Personal.
         if(input.connection_id&&input.project_id){const own=(await db.query<{project_id:string|null}>('SELECT project_id FROM source_connections WHERE id=$1 AND space_id=$2',[input.connection_id,actor.space_id])).rows[0]?.project_id;if(own&&own!==input.project_id)throw new SourceObjectRefusal(422,'This Source belongs to a different Project');}
-        const item=await repo.createManualUrl(p,{url:input.url,title:input.title,project_id:input.project_id,connection_id:input.connection_id,queue_content:input.queue_content,...(input.connection_id?{}:{visibility:input.project_id?'space_shared':'private'})});return {id:item.id,space_id:actor.space_id};}
+        const item=await repo.createManualUrl(p,{url:input.url,title:input.title,project_id:input.project_id,connection_id:input.connection_id,queue_content:input.queue_content,...(input.connection_id?{}:{visibility:input.project_id?input.visibility??'space_shared':'private'})});return {id:item.id,space_id:actor.space_id};}
       if(id==='source.item.update'){const input=raw as In<'source.item.update'>;await repo.updateItem(p,input.source_item_id,{connection_id:input.connection_id});return {id:input.source_item_id,space_id:actor.space_id};}
       if(id==='source.item.queue'||id==='source.item.triage'){const input=raw as In<'source.item.queue'>;await repo.itemAction(p,input.source_item_id,{action:input.action});return {id:input.source_item_id,space_id:actor.space_id};}
       if(id==='source.evidence.create'){const input=raw as In<'source.evidence.create'>;

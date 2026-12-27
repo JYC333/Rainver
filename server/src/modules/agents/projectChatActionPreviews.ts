@@ -1,12 +1,9 @@
 import type { Queryable } from "../routeUtils/common.js";
 import { memoryProposalDecider } from "../memory/memoryProposalDecider.js";
 import { OWNER_ONLY_PROPOSAL_TYPES } from "../ontology/entities.js";
-import { digestCardSummary } from "../sources/gmail/gmailDigestProposal.js";
-import { applicationUpdatesCardSummary } from "../sources/gmail/gmailApplicationUpdates.js";
+import { applicationUpdatesCardSummary, digestCardSummary } from "../sources/gmail/gmailCardText.js";
 import { GmailDigestProposalPayloadSchema } from "@rainver/protocol";
-import { GMAIL_PRIVATE_READ_PROPOSAL, privateReadCardSummary } from "../sources/gmail/gmailPrivateReadHandoff.js";
-import { GMAIL_PRIVATE_CHECK_PROPOSAL, privateCheckCardSummary } from "../sources/gmail/gmailPrivateCheck.js";
-import { legacyDefinitionCitations } from "../projects/legacyDefinitionRelease.js";
+import { legacyDefinitionCitations } from "../projects/legacyDefinitionCitations.js";
 import { withheldProposalTitle } from "../retrieval/proposalReportDependencies.js";
 
 /** Cited Sources (or citations that cannot be read) a legacy definition Proposal carries. */
@@ -88,7 +85,7 @@ export async function loadChatActionPreviewsByRunIds(
   );
   if (uniqueRunIds.length === 0) return byRun;
   const columns = `p.id, p.proposal_type, p.title, p.status, p.risk_level, p.payload_json,
-              CASE WHEN p.proposal_type IN ('gmail_setup','gmail_read_delegation','gmail_monitor_create','schedule_request','information_follow','project_resource_grant','project_resource_grant_revoke') THEN p.summary END AS summary,
+              CASE WHEN p.proposal_type IN ('gmail_setup','gmail_read_delegation','gmail_monitor_create','schedule_request','information_follow','file_share','project_resource_grant','project_resource_grant_revoke') THEN p.summary END AS summary,
               p.action_idempotency_key, p.created_by_run_id, p.created_by_agent_id, p.owner_user_id,
               (p.status = 'pending' AND p.expires_at IS NOT NULL AND p.expires_at <= now()) AS expired`;
   const [proposalRows, placementRows, eventRows] = await Promise.all([
@@ -133,14 +130,11 @@ export async function loadChatActionPreviewsByRunIds(
     const callIds = proposalCallIds.get(runId) ?? new Set<string>();
     if (callId) callIds.add(callId);
     proposalCallIds.set(runId, callIds);
-    // Withdrawn Gmail cards (ADR 0033 §6: the hand-off and the in-place private check) are history only:
-    // never offered for a decision.
-    const withdrawn = row.proposal_type === GMAIL_PRIVATE_READ_PROPOSAL || row.proposal_type === GMAIL_PRIVATE_CHECK_PROPOSAL;
     byRun.get(runId)?.push({
       action_id: typeof row.payload_json?.action_id === "string" ? row.payload_json.action_id : row.proposal_type,
       tool_call_id: callId,
       // An expired Proposal stays `pending` but can no longer be decided: it is not offered.
-      status: row.status === "pending" && !row.expired && !withdrawn ? "proposed" : row.status === "accepted" ? "auto_applied" : row.status === "rejected" ? "rejected" : "failed",
+      status: row.status === "pending" && !row.expired ? "proposed" : row.status === "accepted" ? "auto_applied" : row.status === "rejected" ? "rejected" : "failed",
       proposal_id: row.id,
       proposal_type: row.proposal_type,
       // A card is shared by every reader of the Run. A legacy definition
@@ -150,10 +144,8 @@ export async function loadChatActionPreviewsByRunIds(
         ? withheldProposalTitle(row.proposal_type) : row.title,
       // A Gmail digest's one confirmation card says what accepting allows (owner-only card, never shared).
       summary: row.proposal_type === "gmail_digest_create" ? gmailDigestSummary(row.payload_json)
-        : row.proposal_type === GMAIL_PRIVATE_READ_PROPOSAL ? gmailPrivateReadSummary(row.payload_json)
-        : row.proposal_type === GMAIL_PRIVATE_CHECK_PROPOSAL ? gmailPrivateCheckSummary(row.payload_json)
         // ADR 0035: the combined card and a read delegation show the summary they were drafted with.
-        : row.proposal_type === "gmail_setup" || row.proposal_type === "gmail_read_delegation" || row.proposal_type === "schedule_request" || row.proposal_type === "information_follow" || row.proposal_type === "project_resource_grant" || row.proposal_type === "project_resource_grant_revoke" ? (typeof row.summary === "string" ? row.summary : null)
+        : row.proposal_type === "gmail_setup" || row.proposal_type === "gmail_read_delegation" || row.proposal_type === "schedule_request" || row.proposal_type === "information_follow" || row.proposal_type === "file_share" || row.proposal_type === "project_resource_grant" || row.proposal_type === "project_resource_grant_revoke" ? (typeof row.summary === "string" ? row.summary : null)
         // A monitor card drafted with its card text (mailbox, rule, reminder and timing) shows it; an earlier one its title.
         : row.proposal_type === "gmail_monitor_create" && typeof row.payload_json?.shared_conversation === "boolean" && typeof row.summary === "string" ? row.summary : null,
       risk_level: row.risk_level,
@@ -255,16 +247,4 @@ function gmailDigestSummary(payload: Record<string, unknown>): string | null {
     kind, mailbox_email: mailbox, local_time: localTime, time_zone: timeZone, delivery_schedule: rule, shared: payload?.shared_conversation === true,
     ...(binding ? { agent_name: binding.agent_name, model_label: binding.model_label } : {}), audience,
   }) : null;
-}
-
-function gmailPrivateReadSummary(payload: Record<string, unknown>): string | null {
-  const text = (key: string) => typeof payload?.[key] === "string" ? payload[key] as string : null;
-  const mailbox = text("mailbox_email"), project = text("project_name"), request = text("request_text");
-  return mailbox && project !== null && request ? privateReadCardSummary({ mailbox_email: mailbox, project_name: project, request_text: request }) : null;
-}
-
-function gmailPrivateCheckSummary(payload: Record<string, unknown>): string | null {
-  const text = (key: string) => typeof payload?.[key] === "string" ? payload[key] as string : null;
-  const mailbox = text("mailbox_email"), project = text("project_name");
-  return mailbox && project !== null ? privateCheckCardSummary({ mailbox_email: mailbox, project_name: project }) : null;
 }

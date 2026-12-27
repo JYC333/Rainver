@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {OperationToolResponse} from "../src/modules/systemActions/operations/agentResult.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { CliAgentToolTransport } from "../src/modules/runs/cliToolTransport.js";
 import type { AgentRunRecord } from "../src/modules/runs/repository.js";
 import type { RetrievalToolService } from "../src/modules/retrieval/tool/service.js";

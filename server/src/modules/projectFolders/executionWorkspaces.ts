@@ -1,32 +1,38 @@
+import { workspaceReference, type ExecutionWorkspaceRow } from "./workspaceContract.js";
+export { isolatedWorkspaceContract, workspaceReference, type ExecutionWorkspaceRow } from "./workspaceContract.js";
 import {WorkspaceSlotDeferred,clearSlotWait} from './delegatedWorkspaceSlots.js';
 import {checkpointRecoveryPayload} from './workspaceCheckpointState.js';
 import {reconcileCheckpointObligations} from './workspaceCheckpointRecovery.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import {randomUUID} from 'node:crypto';
-import type {ExecutionWorkspaceRef} from '@rainver/protocol';
+import type {ExecutionWorkspaceRef,HostWorkspaceLaunchReport} from '@rainver/protocol';
 import {HttpError,withQueryableTransaction,type Queryable} from '../routeUtils/common.js';
 import type {RunRecord} from '../runs/runRepositoryTypes.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import {refuseSourceFenceWithoutWaiting,retryOutsideSourceFence} from '../hosts/workspaceSourceFence.js';
+import {enqueueMergeCheck} from './workspaceMergeCheck.js';
 import {delegatedWorkspacePlacement} from './delegatedWorkspacePlacement.js';
 import {freezeReview,frozenReview,reviewReference} from './delegatedWorkspaceReview.js';
 
-export interface ExecutionWorkspaceRow {
- id:string;space_id:string;project_id:string;workspace_location_id:string;execution_host_id:string;
- baseline_mode?:'committed'|'snapshot'|null;
- retention_json?:Record<string,unknown>;
- owner_kind:'conversation'|'task'|'delegation';session_id:string|null;task_id:string|null;delegation_id:string|null;
- parent_workspace_id:string|null;generation:number;revision:number;state:string;base_commit:string|null;head_commit:string|null;target_ref:string|null;
-}
-export function isolatedWorkspaceContract(contract:unknown):boolean {
- return !!contract&&typeof contract==='object'&&(contract as {execution_workspace_version?:unknown}).execution_workspace_version===1;
-}
 export type ExecutionWorkspaceBinding={workspace:ExecutionWorkspaceRow;changeSetId:string;changeRevision:number;ref:ExecutionWorkspaceRef;retainedWorkspaceId?:string;sharedWithCoordinator?:true;review?:undefined};
 export type DelegatedReviewBinding={workspace:ExecutionWorkspaceRow;changeSetId:null;changeRevision:null;ref:ExecutionWorkspaceRef;review:{commit:string};retainedWorkspaceId?:undefined;sharedWithCoordinator?:undefined};
 /** Bind a Run to its workspace; attachments and other callers never use delegated placement. */
 export function ensureExecutionWorkspace(db:Queryable,run:RunRecord,hostId:string,locationId:string,accessMode?:"read"|"write"):Promise<ExecutionWorkspaceBinding>{
  return bindExecutionWorkspace(db,run,hostId,locationId,accessMode,false) as Promise<ExecutionWorkspaceBinding>;
+}
+/**
+ * Whether a review still owes the launch of a fork beside it. Its own Location
+ * is attached under the same grant by its other names and as directories of it,
+ * and all of these are the reviewed worktree (ADR 0029), so nothing binds them.
+ * An earlier dispatch did, once for the Location, as for any attachment. A fork
+ * the Host launched is saved by its own Job; one it did not could never be, and
+ * is launched with the review's next dispatch.
+ */
+export async function bindsUnlaunchedFork(db:Queryable,run:RunRecord,locationId:string):Promise<boolean>{
+ return Boolean((await db.query(`SELECT 1 FROM execution_workspace_runs b JOIN execution_workspaces w ON w.id=b.workspace_id AND w.space_id=b.space_id JOIN workspace_change_sets c ON c.id=b.change_set_id
+   WHERE b.run_id=$1 AND b.space_id=$2 AND w.workspace_location_id=$3 AND b.checkpoint_state='pending' AND b.start_commit IS NULL
+    AND w.state NOT IN ('blocked','retired') AND c.state NOT IN ('integrated','no_changes','abandoned') LIMIT 1`,[run.id,run.space_id,locationId])).rowCount);
 }
 /** The Run's primary Location: a delegated child may continue in, or review, its coordinator's workspace. */
 export function ensurePrimaryExecutionWorkspace(db:Queryable,run:RunRecord,hostId:string,locationId:string):Promise<ExecutionWorkspaceBinding|DelegatedReviewBinding>{
@@ -52,17 +58,15 @@ async function bindExecutionWorkspace(db:Queryable,run:RunRecord,hostId:string,l
   await assertProjectWriterForMutation(tx,run.space_id,run.project_id!,user);
   const kind=run.delegation_id?'delegation':'conversation',owner=run.delegation_id??run.session_id!;
   await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`execution-workspace:${kind}:${owner}:${locationId}`]);
-  const old=(await tx.query<ExecutionWorkspaceRow & {change_set_id:string;change_revision:number;launch_reference_json:ExecutionWorkspaceRef|null;change_state:string;retained_workspace_id:string|null}>(`SELECT w.*,b.change_set_id,b.launch_reference_json,c.revision AS change_revision,c.state AS change_state,c.verification_json->>'continuation_from_workspace_id' AS retained_workspace_id FROM execution_workspace_runs b JOIN execution_workspaces w ON w.id=b.workspace_id JOIN workspace_change_sets c ON c.id=b.change_set_id WHERE b.run_id=$1 AND b.space_id=$2 AND w.workspace_location_id=$3`,[run.id,run.space_id,locationId])).rows[0];
-  if(old?.state==='blocked')throw new HttpError(409,'workspace_permission_violation_needs_review');
-  if(old?.state==='retired')throw new HttpError(409,'execution_workspace_generation_retired');
-  if(old&&['integrated','no_changes','abandoned'].includes(old.change_state))throw new HttpError(409,'workspace_change_already_closed');
-  if(old)return {workspace:old,changeSetId:old.change_set_id,changeRevision:old.change_revision,ref:old.launch_reference_json??workspaceReference(old),...(old.retained_workspace_id?{retainedWorkspaceId:old.retained_workspace_id}:{}),...(run.delegation_id&&old.owner_kind==='conversation'?{sharedWithCoordinator:true as const}:{})};
   // A serial delegated writer continues in its coordinator's workspace; a
   // read-only child may read it at the saved checkpoint (delegatedWorkspacePlacement).
   // Attachments (an explicit accessMode) keep their own forks.
   const placing=placementEnabled&&kind==='delegation'&&accessMode===undefined;
   // A replay of a placed review reuses its frozen basis verbatim: never
-  // re-placed (no fork, no other version) even after the coordinator moved.
+  // re-placed (no fork, no other version) even after the coordinator moved. Nor
+  // is it any workspace this Run is bound to: a review is placed once and binds
+  // none, so a binding at its Location is one an earlier dispatch made for an
+  // attachment (bindsUnlaunchedFork), which answers for its own checkpoint.
   const frozen=placing?await frozenReview(tx,run.id,run.space_id):null;
   if(frozen){
    if(source.kind!=='remote'||source.capabilities_json?.execution_workspaces?.shared_review!==1||source.capabilities_json?.workspace_read_only?.supported!==true)throw new HttpError(409,'execution_workspace_review_unavailable');
@@ -70,6 +74,11 @@ async function bindExecutionWorkspace(db:Queryable,run:RunRecord,hostId:string,l
    if(!w||w.generation!==frozen.generation||w.workspace_location_id!==locationId||w.execution_host_id!==hostId)throw new HttpError(409,'execution_workspace_review_unavailable');
    return {workspace:w,changeSetId:null,changeRevision:null,ref:reviewReference(frozen,{target_ref:w.target_ref,baseline_mode:source.workspace_baseline??null}),review:{commit:frozen.expected_commit}};
   }
+  const old=(await tx.query<ExecutionWorkspaceRow & {change_set_id:string;change_revision:number;launch_reference_json:ExecutionWorkspaceRef|null;change_state:string;retained_workspace_id:string|null}>(`SELECT w.*,b.change_set_id,b.launch_reference_json,c.revision AS change_revision,c.state AS change_state,c.verification_json->>'continuation_from_workspace_id' AS retained_workspace_id FROM execution_workspace_runs b JOIN execution_workspaces w ON w.id=b.workspace_id JOIN workspace_change_sets c ON c.id=b.change_set_id WHERE b.run_id=$1 AND b.space_id=$2 AND w.workspace_location_id=$3`,[run.id,run.space_id,locationId])).rows[0];
+  if(old?.state==='blocked')throw new HttpError(409,'workspace_permission_violation_needs_review');
+  if(old?.state==='retired')throw new HttpError(409,'execution_workspace_generation_retired');
+  if(old&&['integrated','no_changes','abandoned'].includes(old.change_state))throw new HttpError(409,'workspace_change_already_closed');
+  if(old)return {workspace:old,changeSetId:old.change_set_id,changeRevision:old.change_revision,ref:old.launch_reference_json??workspaceReference(old),...(old.retained_workspace_id?{retainedWorkspaceId:old.retained_workspace_id}:{}),...(run.delegation_id&&old.owner_kind==='conversation'?{sharedWithCoordinator:true as const}:{})};
   let placement;
   try{placement=placing?await delegatedWorkspacePlacement(tx,run,{locationId,hostId,host:source}):null;}
   catch(error){if(error instanceof WorkspaceSlotDeferred)return error;throw error;}
@@ -94,31 +103,18 @@ async function bindExecutionWorkspace(db:Queryable,run:RunRecord,hostId:string,l
   }
   if(workspace.state==='blocked')throw new HttpError(409,'workspace_permission_violation_needs_review');
   const outstanding=Boolean((await tx.query("SELECT 1 FROM workspace_change_sets WHERE workspace_id=$1 AND state IN ('open','ready','integrating','blocked') LIMIT 1",[workspace.id])).rowCount);
-  let rebuilding=false;
   // A shared child continues exactly where its coordinator saved: never synced to the target.
   const ref:ExecutionWorkspaceRef={...workspaceReference(workspace),...(source.workspace_baseline?{baseline_mode:source.workspace_baseline}:{}),...(!shared&&!outstanding&&!workspace.parent_workspace_id&&workspace.head_commit?{sync_to_target:true}:{})};
-  if((source.capabilities_json?.execution_workspaces?.reclaim??0)>=1){
-   // Same identity after a cold reclaim: the native session and cwd survive.
-   // The epoch fences older cleanup; the floor keeps launch sequences monotonic.
-   // Released and not yet rebuilt: no batch of this workspace was launched or
-   // saved since (a release requires every earlier batch closed, so an open
-   // one was created after it, e.g. by a Run that failed before its launch).
-   const identity=(await tx.query<{epoch:number;floor:number;released:boolean}>(`SELECT w.materialization_epoch AS epoch,GREATEST(w.head_sequence,COALESCE((SELECT MAX(b.launch_sequence) FROM execution_workspace_runs b WHERE b.workspace_id=w.id),0)) AS floor,
-     COALESCE(w.retention_json->>'state','') IN ('reclaimed','reclaiming') AND NOT EXISTS(SELECT 1 FROM workspace_change_sets c WHERE c.workspace_id=w.id AND c.state IN ('open','ready','integrating','blocked')
-      AND (c.source_commit IS NOT NULL OR EXISTS(SELECT 1 FROM execution_workspace_runs b WHERE b.change_set_id=c.id AND b.start_commit IS NOT NULL))) AS released FROM execution_workspaces w WHERE w.id=$1`,[workspace.id])).rows[0]!;
-   ref.materialization_epoch=identity.epoch;ref.launch_sequence_floor=Math.min(identity.floor,2147483646);
-   // Its proven content is target history; rebuild from the target, not from a
-   // released tip that Git maintenance may already have pruned. While a release
-   // is in flight (its reply not back yet) the branch may already be gone, so
-   // `reclaiming` is treated the same: the Host serializes this launch against
-   // that release under the Task lease and either rebuilds from the target or,
-   // if the release had not run, syncs the still-present branch to the target
-   // (the idle-sync path that keeps the old tip as a recovery ref) and fences
-   // the older release by this launch's newer epoch.
-   // An open batch nobody launched (the previous Run failed first) does not
-   // make the released tip a valid base: it is rebuilt from the target too.
-   if(identity.released&&!workspace.parent_workspace_id){delete ref.base_commit;ref.sync_to_target=true;rebuilding=true;}
-  }
+  const identity=(await tx.query<{epoch:number;floor:number;released:boolean}>(`SELECT w.materialization_epoch AS epoch,GREATEST(w.head_sequence,COALESCE((SELECT MAX(b.launch_sequence) FROM execution_workspace_runs b WHERE b.workspace_id=w.id),0)) AS floor,
+    COALESCE(w.retention_json->>'state','') IN ('reclaimed','reclaiming') AND NOT EXISTS(SELECT 1 FROM workspace_change_sets c WHERE c.workspace_id=w.id AND c.state IN ('open','ready','integrating','blocked')
+     AND (c.source_commit IS NOT NULL OR EXISTS(SELECT 1 FROM execution_workspace_runs b WHERE b.change_set_id=c.id AND b.start_commit IS NOT NULL))) AS released FROM execution_workspaces w WHERE w.id=$1`,[workspace.id])).rows[0]!;
+  const supportsReclaim=(source.capabilities_json?.execution_workspaces?.reclaim??0)>=1;
+  if(identity.floor||supportsReclaim)ref.launch_sequence_floor=Math.min(identity.floor,2147483646);
+  if(supportsReclaim)ref.materialization_epoch=identity.epoch;
+  // A release in flight may already have removed the branch. Rebuild from the
+  // target (or sync a still-present branch), fencing the earlier release.
+  const rebuilding=supportsReclaim&&identity.released&&!workspace.parent_workspace_id;
+  if(rebuilding){delete ref.base_commit;ref.sync_to_target=true;}
   let change=(await tx.query<{id:string;revision:number;retained_workspace_id:string|null}>(`SELECT id,revision,verification_json->>'continuation_from_workspace_id' AS retained_workspace_id FROM workspace_change_sets WHERE workspace_id=$1 AND state='open' FOR UPDATE`,[workspace.id])).rows[0];
   if(!change)change=(await tx.query<{id:string;revision:number;retained_workspace_id:string|null}>(`INSERT INTO workspace_change_sets(id,workspace_id,space_id,generation,sequence,originating_run_id,root_run_id,base_commit,verification_json) SELECT $1::varchar,$2::varchar,$3::varchar,$4::integer,COALESCE(max(sequence),0)+1,$5::varchar,$6::varchar,$7::varchar,$8::jsonb FROM workspace_change_sets WHERE workspace_id=$2 RETURNING id,revision,verification_json->>'continuation_from_workspace_id' AS retained_workspace_id`,[randomUUID(),workspace.id,run.space_id,workspace.generation,run.id,run.root_run_id??run.id,
    // A rebuild never registers the released tip as a base (it is no dependent
@@ -145,20 +141,37 @@ async function reviewPlacement(tx:Queryable,run:RunRecord,workspace:ExecutionWor
  const frozen=await freezeReview(tx,{runId:run.id,spaceId:run.space_id,workspaceId:workspace.id,generation:workspace.generation,locationId:workspace.workspace_location_id,commit});
  return {workspace,changeSetId:null,changeRevision:null,ref:reviewReference(frozen,{target_ref:workspace.target_ref,baseline_mode:baseline}),review:{commit:frozen.expected_commit}};
 }
-export function workspaceReference(w:ExecutionWorkspaceRow):ExecutionWorkspaceRef {
- return {id:w.id,generation:w.generation,...(w.head_commit??w.base_commit?{base_commit:(w.head_commit??w.base_commit)!}:{}),...(w.target_ref?{target_ref:w.target_ref}:{})};
-}
-export async function recordWorkspaceLaunch(db:Queryable,run:RunRecord,info:{id:string;generation:number;start_commit:string;target_ref:string|null;baseline_kind?:"committed"|"snapshot";snapshot_head?:string|null;baseline_tree?:string|null;launch_sequence?:number}){
+export async function recordWorkspaceLaunch(db:Queryable,run:RunRecord,info:Omit<HostWorkspaceLaunchReport,'branch'>){
  await withQueryableTransaction(db,async tx=>{
   const w=(await tx.query<ExecutionWorkspaceRow>('SELECT * FROM execution_workspaces WHERE id=$1 AND space_id=$2 AND generation=$3 FOR UPDATE',[info.id,run.space_id,info.generation])).rows[0];
   if(!w)throw new HttpError(409,'execution_workspace_generation_mismatch');
   if(w.state==='blocked')throw new HttpError(409,'workspace_permission_violation_needs_review');
   if(w.state==='retired')throw new HttpError(409,'execution_workspace_generation_retired');
-  const updated=await tx.query(`UPDATE execution_workspace_runs SET start_commit=$4,checkpoint_state='pending',checkpoint_commit=NULL,checkpoint_recovery_json='{}'::jsonb,launch_sequence=$5 WHERE run_id=$1 AND space_id=$2 AND workspace_id=$3 AND launch_sequence<$5`,[run.id,run.space_id,w.id,info.start_commit,info.launch_sequence??1]);
-  if(!updated.rowCount){
-   if(!(await tx.query('SELECT 1 FROM execution_workspace_runs WHERE run_id=$1 AND space_id=$2 AND workspace_id=$3',[run.id,run.space_id,w.id])).rowCount)throw new HttpError(409,'execution_workspace_run_mismatch');
-   return; // Replayed or older launch evidence cannot reopen a saved checkpoint.
+  const sequence=info.launch_sequence??1;
+  const binding=(await tx.query<{launch_sequence:number;floor:number|null;change_set_id:string;state:string;base_commit:string|null;source_commit:string|null;launched:boolean}>(`
+   SELECT b.launch_sequence,(b.launch_reference_json->>'launch_sequence_floor')::int AS floor,c.id AS change_set_id,c.state,c.base_commit,c.source_commit,
+     EXISTS(SELECT 1 FROM execution_workspace_runs prior WHERE prior.change_set_id=c.id AND prior.start_commit IS NOT NULL) AS launched
+   FROM execution_workspace_runs b JOIN workspace_change_sets c ON c.id=b.change_set_id
+   WHERE b.run_id=$1 AND b.space_id=$2 AND b.workspace_id=$3 FOR UPDATE OF b,c`,[run.id,run.space_id,w.id])).rows[0];
+  if(!binding||info.workspace_location_id!==undefined&&info.workspace_location_id!==w.workspace_location_id)throw new HttpError(409,'execution_workspace_run_mismatch');
+  if(sequence<=binding.launch_sequence)return; // Older evidence cannot reopen a saved checkpoint.
+
+  // The per-launch start is for checkpointing that launch. Takeover can put
+  // earlier edits behind it, so it is never itself proof of the batch base.
+  const first=info.first_launch;
+  const floor=binding.floor??0;
+  let batchStart=binding.base_commit;
+  if(['open','integrating','blocked'].includes(binding.state)&&binding.source_commit===null&&!binding.launched){
+   if(first&&info.workspace_location_id===w.workspace_location_id&&first.sequence>floor&&first.sequence<=sequence
+    &&(first.sequence<sequence||first.start_commit===info.start_commit)){
+    batchStart=first.start_commit;
+   }else if(first===undefined&&sequence===floor+1){
+    // An older Host can still prove the first possible launch after binding.
+    batchStart=info.start_commit;
+   }else throw new HttpError(409,'workspace_first_launch_identity_missing');
   }
+  if(!batchStart)throw new HttpError(409,'workspace_first_launch_identity_missing');
+  await tx.query(`UPDATE execution_workspace_runs SET start_commit=$4,checkpoint_state='pending',checkpoint_commit=NULL,checkpoint_recovery_json='{}'::jsonb,launch_sequence=$5 WHERE run_id=$1 AND space_id=$2 AND workspace_id=$3`,[run.id,run.space_id,w.id,info.start_commit,sequence]);
   // A rebuilt materialization is active again; its earlier reclaim stays as
   // history. Its start is the new base and tip: a released tip must not stay
   // recorded as head/base, or a later cleanup would expect (and a rebuild
@@ -166,21 +179,24 @@ export async function recordWorkspaceLaunch(db:Queryable,run:RunRecord,info:{id:
   // older release sees `active` and leaves this state alone.
   const rebuilt=(await tx.query<{released:boolean}>(`SELECT COALESCE(retention_json->>'state','') IN ('reclaimed','reclaiming') AS released FROM execution_workspaces WHERE id=$1`,[w.id])).rows[0]?.released;
   if(rebuilt){
-   await tx.query('UPDATE execution_workspaces SET base_commit=$2,head_commit=$2 WHERE id=$1',[w.id,info.start_commit]);
+   await tx.query('UPDATE execution_workspaces SET base_commit=$2,head_commit=$2 WHERE id=$1',[w.id,batchStart]);
    // Every unlaunched batch opened since the release (however many Runs joined
    // it before one launched) now starts at the rebuilt base, not the released tip.
-   await tx.query("UPDATE workspace_change_sets SET base_commit=$2 WHERE workspace_id=$1 AND state='open' AND source_commit IS NULL",[w.id,info.start_commit]);
+   await tx.query("UPDATE workspace_change_sets SET base_commit=$2 WHERE workspace_id=$1 AND state='open' AND source_commit IS NULL",[w.id,batchStart]);
   }
   await tx.query(`UPDATE execution_workspaces SET retention_json=retention_json||jsonb_build_object('state','active','reason','run_active','assessed_at',now()) WHERE id=$1 AND retention_json->>'state' IS DISTINCT FROM 'active'`,[w.id]);
   // This launch report is the Host's own, newer observation that the branch and
   // worktree exist: an earlier inventory that found neither is stale and must not
   // turn this generation's new work back into "missing" when its Run ends.
   await tx.query(`UPDATE execution_workspaces SET inventory_json=inventory_json||jsonb_build_object('branch',true,'worktree',true,'observed_by_launch_at',now()) WHERE id=$1 AND (inventory_json->>'branch'='false' OR inventory_json->>'worktree'='false')`,[w.id]);
-  await tx.query(`UPDATE execution_workspaces SET state='ready',base_commit=COALESCE(base_commit,$3),target_ref=COALESCE(target_ref,$4),baseline_mode=COALESCE($5,baseline_mode),snapshot_head=COALESCE($6,snapshot_head),base_tree=COALESCE($7,base_tree),updated_at=now() WHERE id=$1 AND space_id=$2`,[w.id,run.space_id,info.start_commit,info.target_ref,info.baseline_kind??null,info.snapshot_head??null,info.baseline_tree??null]);
-  await tx.query(`UPDATE workspace_change_sets SET base_commit=CASE WHEN source_commit IS NULL AND (SELECT count(*) FROM execution_workspace_runs WHERE change_set_id=workspace_change_sets.id)=1 THEN $3 ELSE COALESCE(base_commit,$3) END WHERE id=(SELECT change_set_id FROM execution_workspace_runs WHERE run_id=$1 AND workspace_id=$2)`,[run.id,w.id,info.start_commit]);
+  await tx.query(`UPDATE execution_workspaces SET state='ready',base_commit=COALESCE(base_commit,$3),target_ref=COALESCE(target_ref,$4),baseline_mode=COALESCE($5,baseline_mode),snapshot_head=COALESCE($6,snapshot_head),base_tree=COALESCE($7,base_tree),updated_at=now() WHERE id=$1 AND space_id=$2`,[w.id,run.space_id,batchStart,info.target_ref,info.baseline_kind??null,info.snapshot_head??null,info.baseline_tree??null]);
+  if(batchStart!==binding.base_commit)await tx.query('UPDATE workspace_change_sets SET base_commit=$2 WHERE id=$1',[binding.change_set_id,batchStart]);
+  // The target may have moved since the batch was saved, also outside Rainver: a developing turn learns of it early.
+  const developing=(await tx.query<{change_set_id:string}>("SELECT change_set_id FROM execution_workspace_runs WHERE run_id=$1 AND workspace_id=$2 AND access_mode='write'",[run.id,w.id])).rows[0];
+  if(developing)await enqueueMergeCheck(tx,developing.change_set_id,run.id);
   const jobs=new PgJobQueueRepository(tx);
-  const queued=(await tx.query("SELECT 1 FROM jobs WHERE job_type='execution_workspace_checkpoint' AND status IN ('pending','claimed','running') AND payload_json->>'run_id'=$1 AND payload_json->>'workspace_id'=$2 AND (payload_json->>'launch_sequence')::int=$3 LIMIT 1",[run.id,w.id,info.launch_sequence??1])).rowCount;
-  if(!queued)await jobs.enqueue({job_type:'execution_workspace_checkpoint',space_id:run.space_id,user_id:run.instructed_by_user_id??run.owner_user_id??null,payload:checkpointRecoveryPayload(run.id,w.id,info.launch_sequence??1)});
+  const queued=(await tx.query("SELECT 1 FROM jobs WHERE job_type='execution_workspace_checkpoint' AND status IN ('pending','claimed','running') AND payload_json->>'run_id'=$1 AND payload_json->>'workspace_id'=$2 AND (payload_json->>'launch_sequence')::int=$3 LIMIT 1",[run.id,w.id,sequence])).rowCount;
+  if(!queued)await jobs.enqueue({job_type:'execution_workspace_checkpoint',space_id:run.space_id,user_id:run.instructed_by_user_id??run.owner_user_id??null,payload:checkpointRecoveryPayload(run.id,w.id,sequence)});
  });
 }
 
@@ -201,9 +217,9 @@ export async function integrationWorkspaceForRun(db:Queryable,run:RunRecord,host
 }
 
 
-export async function completedWorkspaceRun(db:Queryable,changeId:string,spaceId:string){
+export async function completedWorkspaceRun(db:Queryable,changeId:string,spaceId:string,/** The Run a click would complete the open batch with. */ beforeClick=false){
  const binding=(await db.query<{run_id:string}>(`SELECT b.run_id FROM execution_workspace_runs b JOIN workspace_change_sets c ON c.id=b.change_set_id
-  WHERE c.id=$1 AND c.space_id=$2 AND (c.completion_basis LIKE 'user:%' OR b.run_id=c.completion_basis)
-  ORDER BY b.created_at DESC,b.run_id DESC LIMIT 1`,[changeId,spaceId])).rows[0];
+  WHERE c.id=$1 AND c.space_id=$2 AND ($3::boolean OR c.completion_basis LIKE 'user:%' OR b.run_id=c.completion_basis)
+  ORDER BY b.created_at DESC,b.run_id DESC LIMIT 1`,[changeId,spaceId,beforeClick])).rows[0];
  return binding?new (await import('../runs/repository.js')).PgRunRepository(db).getRun(spaceId,binding.run_id):null;
 }

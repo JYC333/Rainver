@@ -1,19 +1,11 @@
 import { lazy, Suspense } from 'react'
 import { Routes, Route } from 'react-router-dom'
-import { Skeleton } from '../../components/ui/skeleton'
+import { PageFallback } from '../../components/shell/PageFallback'
+import { lazyPage } from '../../core/lazyPage'
 
 const AccessPage=lazy(()=>import('./SourceAccessPage'))
-const SourcesPage = lazy(() => import('./SourceChannelsPage'))
+const SourcesPage = lazyPage('sources/SourceChannelsPage.tsx', () => import('./SourceChannelsPage'))
 const SourceDetailPage = lazy(() => import('./SourceChannelDetailPage'))
-
-function PageFallback() {
-  return (
-    <div className="p-6 space-y-4">
-      <Skeleton className="h-8 w-48" />
-      <Skeleton className="h-64 w-full" />
-    </div>
-  )
-}
 
 export default function SourcesModule() {
   return (

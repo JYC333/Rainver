@@ -37,21 +37,24 @@ export function ReaderProgressBar({ shellRef, furthest }: { shellRef: RefObject<
 }
 
 /** What happened to the saved place when the document opened; offers the way back or a retry where it applies. */
-export function ReaderRestoreNotice({ position, onDone }: { position: ReaderPositionState; onDone: () => void }) {
+export function ReaderRestoreNotice({ position, onDone }: {
+  position: Pick<ReaderPositionState, 'returnToOpened' | 'retryLoad'> & Partial<Pick<ReaderPositionState, 'jumpApproximately'>> & { restore: ReaderPositionState['restore'] | 'earlier'; earlierPage?: number | null }; onDone: () => void
+}) {
   const { t } = useAppTranslation()
-  const { restore } = position
-  if (!['relocated', 'approximate', 'skipped', 'lost', 'error'].includes(restore)) return null
-  return <div role={restore === 'error' ? 'alert' : 'status'} className="mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-md border border-border bg-card px-3 py-1.5 text-xs">
-    <span className="min-w-0 flex-1">{t(`reading.restore_${restore}`)}</span>
+  const { restore, earlierPage: page } = position
+  if (!['relocated', 'approximate', 'skipped', 'lost', 'error', 'earlier'].includes(restore)) return null
+  return <div role={restore === 'error' ? 'alert' : 'status'} className="reading-touch mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-md border border-border bg-card px-3 py-1.5 text-xs">
+    <span className="min-w-0 flex-1">{t(`reading.restore_${restore}`, { page })}</span>
+    {restore === 'earlier' && <Button size="sm" variant="outline" onClick={() => { position.returnToOpened(); onDone() }}>{t('reading.goToEarlierPage', { page })}</Button>}
     {restore === 'skipped' && <Button size="sm" variant="outline" onClick={() => { position.returnToOpened(); onDone() }}>{t('reading.returnToPosition')}</Button>}
-    {restore === 'lost' && <Button size="sm" variant="outline" onClick={() => { position.jumpApproximately(); onDone() }}>{t('reading.jumpApproximately')}</Button>}
+    {restore === 'lost' && <Button size="sm" variant="outline" onClick={() => { position.jumpApproximately?.(); onDone() }}>{t('reading.jumpApproximately')}</Button>}
     {restore === 'error' && <Button size="sm" variant="outline" onClick={position.retryLoad}>{t('reading.retry')}</Button>}
     <Button size="sm" variant="ghost" onClick={onDone}>{t(restore === 'lost' ? 'reading.readFromStart' : 'reading.dismissNotice')}</Button>
   </div>
 }
 
 /** Whether the reading position reached the server; a failed save can be retried. */
-export function ReaderSyncStatus({ position }: { position: ReaderPositionState }) {
+export function ReaderSyncStatus({ position }: { position: Pick<ReaderPositionState, 'sync' | 'retrySync'> }) {
   const { t } = useAppTranslation()
   if (position.sync !== 'error' && position.sync !== 'stale') return null
   return <span role="status" className="flex items-center gap-1 text-xs text-muted-foreground">

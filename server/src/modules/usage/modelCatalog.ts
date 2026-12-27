@@ -72,6 +72,22 @@ export function resolveModelWindow(model: string | null, override?: ModelWindowO
 }
 
 /**
+ * Share of the post-reserve window a planner fills. The token estimate is a
+ * character-class approximation, not the model's tokenizer.
+ */
+const ESTIMATE_PLANNING_SHARE = 0.9;
+/** A product-side cap on optional context for a runtime that owns its window, not a claim about any ACP model. */
+export const RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET = 16_384;
+
+/** What a request may hold in a window of known size, after its output reserve and overhead. Negative when they alone exceed it. */
+export function plannableInputTokens(
+  spec: { contextWindowTokens: number; providerOverheadTokens: number },
+  outputReserveTokens: number,
+): number {
+  return Math.floor((spec.contextWindowTokens - outputReserveTokens - spec.providerOverheadTokens) * ESTIMATE_PLANNING_SHARE);
+}
+
+/**
  * Shared deterministic estimate used by Runtime Context, Room replay and Usage.
  *
  * A character-class estimate, not a tokenizer. Runs of ASCII letters (words,

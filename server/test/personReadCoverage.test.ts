@@ -5,8 +5,9 @@ import { createConfigSnapshot, loadConfig } from "../src/config.js";
 import { createServerApp, registerGatewayConventions } from "../src/gateway/appShell.js";
 import { SERVER_MODULES } from "../src/gateway/routeRegistry.js";
 import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
-import { PluginHost } from "../src/modules/plugins/host/index.js";
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { personReads } from "../src/modules/systemActions/personReads.js";
+import { conversationToolGrantInput } from "../src/modules/systemActions/scenarioToolAllowance.js";
 
 /**
  * The Web personal Assistant's coverage of the person's own read entries.
@@ -20,6 +21,7 @@ import { personReads } from "../src/modules/systemActions/personReads.js";
 type Classification =
   | "assistant_read" // served by a personReads() entry: same function, fields and refusals as the route
   | "assistant_account" // summarized by an account selector of personal.account.read, not field-identical
+  | "assistant_action" // the Assistant calls this same query as a tool, within the limits of its turn
   | "technical" // not a content read: transport, stream, binary, auth/session protocol, health
   | "side_effect" // the read writes, logs, marks, enqueues, calls out or lazily creates on each call
   | "plugin_consent_gate" // a plugin query an Agent reaches only through its ADR 0030 consent grant
@@ -39,6 +41,7 @@ const ACCOUNT: Record<string, string> = {
 
 const STREAM = "Live stream or long-poll transport, not a single JSON read";
 const BINARY = "Returns file bytes, not a JSON read; the content's own read entry decides access";
+const PICTURE = "Returns a picture of the file's first page, not a JSON read; the content's own read entry decides access";
 const AUTH = "Authentication/session protocol owned by auth, not account content";
 const INTERNAL = "Internal service or Host transport authenticated without a person session";
 const HEALTH = "Instance health/status/capability probe, not person content";
@@ -69,7 +72,7 @@ const TECHNICAL: Record<string, string> = {
   "/api/v1/sources/gmail/oauth/callback": AUTH,
   "/api/v1/me/assistant/latest-reply": "Unread-reply badge poll of the Assistant conversation",
   "/api/v1/me/agent-attention/stream": STREAM,
-  "/api/v1/projects/:projectId/updates/stream": STREAM,
+  "/api/v1/me/project-updates/stream": STREAM,
   "/api/v1/runs/:runId/turn/stream": STREAM,
   "/api/v1/runs/:runId/live-input": STREAM,
   "/api/v1/server/web-release/stream": STREAM,
@@ -78,15 +81,27 @@ const TECHNICAL: Record<string, string> = {
   "/api/v1/hosts/:hostId/ordinary-tools/:toolId/account/session/stream": STREAM,
   "/api/v1/conversation-inputs/media/:mediaId": BINARY,
   "/api/v1/artifacts/:artifactId/export": BINARY,
+  "/api/v1/artifacts/:artifactId/content": BINARY,
+  "/api/v1/artifacts/:artifactId/cover": PICTURE,
+  "/api/v1/files/uploads/:uploadId/content": BINARY,
+  "/api/v1/files/uploads/:uploadId": "Progress of the person's own upload in flight, polled by the uploading client",
+  "/api/v1/reader/source-items/:itemId/original/:snapshotId/content": BINARY,
+  "/api/v1/reader/source-items/:itemId/original/:snapshotId/cover": PICTURE,
+  "/api/v1/knowledge/notes/:noteId/attachments/:attachmentId": BINARY,
   "/api/v1/knowledge/object-schema/export": BINARY,
   "/api/v1/sources/goals/:goalId/theme-rounds/:roundId/export": BINARY,
   "/api/v1/spaces/:spaceId/projects/:projectId/reading-compositions/:compositionId/export": BINARY,
   "/api/v1/queries/:opId": "Generic query transport; each operation is classified separately",
+  "/api/v1/runs/details": "Several `runs.get` answers in one response for a page of Runs; the Assistant reads each Run as `runs.get`",
 };
 
 const TECHNICAL_QUERIES: Record<string, string> = {
   "system.actions.list": "Enabled public operation metadata only: action ID, version, title and kind",
+  "file.upload.matches": "Tells the uploading client what is already there before the person places the file",
 };
+
+const OWN_FILES = "The Assistant's own tool for the person's own Reading files (files/agents.ts); a Project's files only in a conversation of the Project";
+const ASSISTANT_QUERIES: Record<string, string> = { "file.list": OWN_FILES, "file.get": OWN_FILES };
 
 /** Reads with an effect beyond answering; sharing them needs their own release review. */
 const WRITE = "Writes state while reading (projection refresh, stale-intent settlement or grant expiry)";
@@ -119,6 +134,7 @@ const SIDE_EFFECT: Record<string, string> = {
   "/api/v1/hosts/:hostId/ordinary-tools/:toolId/account": EXTERNAL,
   "/api/v1/workspace-locations/:locationId/ambient-sessions/candidates": EXTERNAL,
   "/api/v1/projects/:projectId/folders/:folderId/tree": EXTERNAL,
+  "/api/v1/projects/:projectId/folders/:folderId/search": EXTERNAL,
   "/api/v1/projects/:projectId/folders/:folderId/file": EXTERNAL,
   "/api/v1/projects/:projectId/folders/:folderId/git/status": EXTERNAL,
   "/api/v1/projects/:projectId/folders/:folderId/git/diff": EXTERNAL,
@@ -129,6 +145,14 @@ const SIDE_EFFECT: Record<string, string> = {
 /** Person-only reads deliberately withheld from Agents (not merely not yet shared). */
 const PERSON_ONLY = "Information Library copies are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)";
 const WITHHELD: Record<string, string> = {
+  "/api/v1/knowledge/note-types": "Space type and template administration is person-only",
+  "/api/v1/knowledge/notes/:noteId/metadata": "Person editor metadata includes owner-only per-Agent settings. Agents use the scoped explicit Note read",
+  "/api/v1/knowledge/notes/:noteId/metadata/history": "Person-only revision recovery controls",
+  "/api/v1/me/note-views": "Personal saved Note view settings",
+  "/api/v1/me/note-views/rows": "Person-only Note browsing and inline editing surface",
+  "/api/v1/me/note-tags": "Person-only tag browse and suggestions",
+  "/api/v1/me/note-todos": "Person-only Note to-do summary",
+
   "/api/v1/me/information-library": PERSON_ONLY,
   "/api/v1/me/information-library/entries/:entryId": PERSON_ONLY,
   "/api/v1/me/information-library/backfill": PERSON_ONLY,
@@ -138,6 +162,9 @@ const WITHHELD: Record<string, string> = {
   "/api/v1/me/information-center/recommendations/preferences": "The person's own recommendation preferences are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)",
   // One person's own alert rules, settings and alerted results: owner-only; their Assistant sees rules and counts only.
   "/api/v1/me/information-center/alerts": "The person's own alert rules and alerted results are never released to an Agent or model; their Assistant's information.alert.manage sees rules, settings and counts only (SECURITY_AND_ACCESS_BOUNDARIES §8b)",
+  "/api/v1/reader/search": "Finds quotes of PDFs, which reach a model only through reader.annotation.list",
+  "/api/v1/reader/questions/:questionId": "An answer of the reader's panel is kept for the person alone and only until it is read",
+  "/api/v1/reader/searchable-texts": "How far the text extraction of one's own PDFs is; the Reader page shows it",
 };
 
 function classify(path: string, personRead: string | undefined): Row {
@@ -153,6 +180,8 @@ function queryRows(): Row[] {
     .filter(definition => definition.execution?.kind === "query" && definition.allowed_actor_types.includes("user"))
     .map((definition): Row => TECHNICAL_QUERIES[definition.id] ? {
       entry: "query", path: definition.id, classification: "technical", reason: TECHNICAL_QUERIES[definition.id]!,
+    } : ASSISTANT_QUERIES[definition.id] ? {
+      entry: "query", path: definition.id, classification: "assistant_action", reason: ASSISTANT_QUERIES[definition.id]!,
     } : ({
       entry: "query", path: definition.id, classification: "uncovered",
       reason: "Person query operation not yet shared with the Assistant",
@@ -181,7 +210,7 @@ describe("personal Assistant read coverage", () => {
       }
     });
     registerGatewayConventions(app, config);
-    const pluginHost = new PluginHost(BUILT_IN_PLUGINS);
+    const pluginHost = createPluginHost(BUILT_IN_PLUGINS);
     for (const module of SERVER_MODULES) module.registerRoutes(app, { config, snapshot: createConfigSnapshot(config), pluginHost });
     pluginHost.activate(app, config);
     try {
@@ -205,9 +234,11 @@ describe("personal Assistant read coverage", () => {
       for (const path of [...Object.keys(ACCOUNT), ...Object.keys(TECHNICAL), ...Object.keys(SIDE_EFFECT)]) {
         expect(rows.some(row => row.path === path), path).toBe(true);
       }
-      for (const id of Object.keys(TECHNICAL_QUERIES)) {
+      for (const id of [...Object.keys(TECHNICAL_QUERIES), ...Object.keys(ASSISTANT_QUERIES)]) {
         expect(actual.some(row => row.entry === "query" && row.path === id), id).toBe(true);
       }
+      const offered: readonly string[] = conversationToolGrantInput({ personalAssistant: true, direct_chat: true }).scenario_tool_allowance;
+      for (const id of Object.keys(ASSISTANT_QUERIES)) expect(offered, id).toContain(id);
     } finally {
       await app.close();
     }

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { runAsWork } from "../../db/admission.js";
 /**
  * In-process scheduled-task registry.
  *
@@ -269,7 +270,7 @@ export class SchedulerRegistry implements SchedulerHandle {
       this.passStopWakers.add(wakeOnStop);
     });
 
-    const invoke = async () => task.run();
+    const invoke = async () => runAsWork("job", () => task.run());
     void invoke().then(execution.resolve, execution.reject);
 
     try {

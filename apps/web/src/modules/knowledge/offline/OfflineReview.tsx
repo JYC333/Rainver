@@ -117,7 +117,7 @@ export function OfflineReview({ row, engine, recoveries, online, changed, close,
           <Button disabled={busy} onClick={() => void perform(() => engine.retryTransient(id, snapshot.revision))}>{t('knowledge_ui.offline.retry')}</Button>
         </DialogFooter>
       </> : <>
-        {rejection && <p>{t('knowledge_ui.offline.rejected')}</p>}
+        {rejection && <p>{t(snapshot.value.attachmentUnavailable ? 'knowledge_ui.notes_edit.attachmentUnavailable' : 'knowledge_ui.offline.rejected')}</p>}
         {draft && <p className="text-sm text-muted-foreground">
           {t(body ? 'knowledge_ui.offline.replaceBodyHelp' : 'knowledge_ui.offline.replaceTitleHelp')}
         </p>}
@@ -172,6 +172,7 @@ export function OfflineReview({ row, engine, recoveries, online, changed, close,
 function describeIntent(intent: Intent) {
   switch (intent.kind) {
     case 'edit': return 'operationEdit'
+    case 'display': return 'operationDisplay'
     case 'rename': return 'operationRename'
     case 'create': return 'operationCreate'
     case 'status':

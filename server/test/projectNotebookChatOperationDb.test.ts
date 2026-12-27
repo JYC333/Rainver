@@ -1,3 +1,4 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
 import {randomUUID} from 'node:crypto';
 import {beforeEach,afterEach,it,expect} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
@@ -117,7 +118,7 @@ it('holds the Project owning a context Note\'s Folder: member removal there wait
  let checked!:()=>void,commit!:()=>void;const afterCheck=new Promise<void>(r=>{checked=r;}),mayCommit=new Promise<void>(r=>{commit=r;});
  const attempting=withTransaction(db.pool,async client=>{await authorize(client);checked();await mayCommit;});
  await afterCheck;
- const removing=new PgProjectRepository(db.pool).removeMember({spaceId:space,userId:peer},third,user);
+ const removing=new PgProjectRepository(db.pool).removeMember({spaceId:space,userId:peer},third,user, endProjectDataConsents);
  try{
   for(let i=0;;i++){if(Number((await db.pool.query("SELECT count(*) AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")).rows[0].n)>=1)break;if(i>300)throw new Error('the member removal never waited');await new Promise(r=>setTimeout(r,10));}
  }finally{commit();}

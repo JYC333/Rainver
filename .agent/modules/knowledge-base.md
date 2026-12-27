@@ -19,16 +19,23 @@ no automatic generation, assessment, or card-generation path.
 ### Frontend information architecture
 - **Knowledge** is first-level; **Notes** are working knowledge; **Wiki** is powered by
   `KnowledgeItem`; **Sources**, **Cards** and **Domains** are Knowledge sub-areas.
+- Without a Space prefix, the overview, Wiki, Sources and Domains cover every Space
+  the person belongs to. The overview adds up each Space's own summary; Wiki search
+  asks each Space and merges by score. Proposing knowledge, a context brief and a new
+  domain first ask for the Space.
 - Cross-section navigation is the breadcrumb switcher in `KnowledgeSectionHeader`
   (last-used section persisted via `rememberKnowledgeSection`, excluding `home` and
   `domains`).
 - **Notes** is the person-scoped workbench inside Knowledge. `/my-notes`
-  redirects to it. Global Notes hides the shell Space switcher. The Space
-  dimension is a search filter, and each result shows its source. The left
+  redirects to it. The shell Space switcher and the list's source filter are one
+  choice: `/knowledge/notes` lists every Space and `/spaces/:spaceId/knowledge/notes`
+  that Space, and each result shows its source. Only *Reading notes* of the
+  Personal Space lists the documents of every Space, because the notes about them
+  are [there](../architecture/READER.md#reading-notes). A note opened from all Spaces
+  keeps that list beside it, and changing scope keeps mounted drafts. The left
   pane keeps its selected directory when the open document changes. On a phone,
   Browse reopens the left pane and selecting a note returns to the editor.
-- All Notes lists readable active Notes, and Recently edited covers the previous
-  30 days. Favorites follow the signed-in account. Existing browser-local stars
+- All Notes lists readable active Notes, last edited first. Favorites follow the signed-in account. Existing browser-local stars
   are imported through the same read gates, and a later import respects explicit
   unstars. Search covers titles and permitted text and filters by source Space,
   Project, directory, or a hashtag in readable note text. If the organizer
@@ -90,9 +97,10 @@ no automatic generation, assessment, or card-generation path.
   while access is uncertain and offers a retry if verification fails.
   Other foreground read errors clear the Note and show **Unable to load
   this note.** with an error toast. Reopen the Note to retry.
-- When the editor is available, select **History** in its bottom status bar
-  to inspect revisions. Each opening
-  requests up to 20 revisions, newest first. The panel shows
+- When the editor is available, select **History** to inspect revisions. In the
+  Notes workbench it is in the note's **…** menu and in the side panel; in
+  Project Notes it is in the bottom status bar. Each opening, and each save while
+  it is open, requests up to 20 revisions, newest first. The panel shows
   **Loading…** on the first read and **No history yet.** for a successful
   empty result. If the read fails, an error toast appears and the panel keeps
   its last result, or continues to show **Loading…** if no list has loaded.
@@ -109,8 +117,8 @@ no automatic generation, assessment, or card-generation path.
   which version's content was restored. Other revisions without recorded
   operations show the manual-edit message, which mentions opening the version
   below. Select **Hide** to collapse the preview.
-  Select **History** again, use the panel's close button, click outside the
-  panel and status bar, or press Escape to return to the open Note.
+  Use the panel's close button or press Escape to return to the open Note. In
+  Project Notes, selecting **History** again or clicking outside also closes it.
 - **Restore** appears on each loaded revision other than the displayed current
   version. Read-only access, a save or a restore disables the buttons.
   With an unsaved edit, a browser confirmation asks whether to discard it.
@@ -227,7 +235,11 @@ no automatic generation, assessment, or card-generation path.
 - The editor retains the submitted snapshot and its idempotency key until it
   can reconcile the action receipt with the current note. This lets a reload
   or retry recognize its own committed revision after a lost response or
-  failed read-back. Edits made during the save can advance only to the
+  failed read-back. A definitive 422 rejection drops the pending request and
+  keeps the editable draft on its original base version. The editor explains
+  that the draft is unsaved, including after reload. Editing the draft uses a
+  fresh request key. An unsupported schema still enters conflict review.
+  Edits made during an acknowledged save can advance only to the
   version from that receipt. A later server revision still requires conflict
   review when there is a newer local edit. When reopening a note overlaps a
   save, either read may finish last. A response older than the latest known
@@ -286,6 +298,93 @@ The Project tree lists active titles and visible placements via `GET /api/v1/kno
 
 Local recovery checkpoints the document synchronously on the first edit. Further edits keep a bounded journal of changed top-level blocks and title changes in the same tab's session storage. The next checkpoint includes the outstanding save and preserves conflict recovery.
 
+#### Workbench layout
+
+From 1100px of its own width the page is three columns: scopes (all notes,
+favorites, to-dos, tags, reading notes, personal folders, Projects), the list
+of the chosen scope, and the open Note. Narrower it is two, with scopes and list
+sharing the first. On a phone it is one level at a time with a way back.
+The scopes and list can be folded away; the browser remembers that
+(`rainver:notes-folded`).
+
+A button over the scopes chooses between two layouts, remembered in the browser
+(`rainver:notes-layout`); a phone has only one:
+
+- **List** (the default) is the three columns above.
+- **Tree** puts the Notes in the scopes column, by title, under each open folder
+  (`NoteTreeNotes.tsx`), and leaves the list out. A folder reads its Notes when it
+  is opened, 20 first. A Project's go by title, a personal folder's in the
+  person's own order; the open Note has its row also past the ones shown. A save
+  of one Note's text reads only the folders holding it again. The list comes back beside the tree for a search and for
+  what is no folder (all notes, favorites, Inbox, archive, trash).
+
+What the list shows:
+
+- The list shows the first words of each Note, its place and time, and can be
+  ordered by title. Titles compare as Chinese pinyin with numbers by value;
+  that order goes by offset only.
+- Lists read on by themselves as their end comes near (`NotesMore.tsx`,
+  `useNotePages.ts`): the list, to-dos, reading notes, table and board. There
+  are no pages to turn. A refresh reads all that is loaded again in one request
+  (`offset`, `limit`), so the list keeps its place. A failed read says so and
+  waits for **Retry**.
+- A folder or Project is shown one level at a time: its home, then the Notes
+  placed directly in it. The folders in it are in the scopes column. Where that
+  is not beside the list, one line stands for them and opens on a click; a phone
+  lists the first five, with the number of Notes each holds at any depth. A Project's own Notes in none of its folders
+  count as directly in it. **Include notes in subfolders** in the **…** menu
+  lists the whole subtree, each Note with its folder. The folders above stand
+  over the list as a path. **Note views** (board, table, calendar) apply to the
+  chosen scope, with the same members as its list.
+- In the navigation the arrow before a name opens and closes a folder that has
+  folders of its own; the name enters it. Only the path to the chosen folder is
+  open until the person opens another (`rainver:notes-tree:<user>`). On a phone
+  the navigation holds the top level only and every folder is entered.
+- Ctrl/⌘ or middle click opens a folder or Note in another browser tab, and
+  right click or a long press opens its menu.
+- **New** creates in the chosen scope: a personal folder, a Project or a
+  Project folder. A Note created here in a Project belongs to that Project and
+  is visible to its creator only until they share it. The access control is in
+  the Note's bar.
+- One bar above the Note holds its place, save state, favorite, side panel and
+  **…** menu. The side panel has the outline, links and history. The formatting
+  bar is hidden by default; `/` inserts, and a selection shows its own tools.
+- The tab strip appears once two Notes are open. With none open the page shows
+  the Notes last edited.
+- Trust in this device and syncing are in the page's menu.
+
+A folder may have one **home**: an ordinary Note filed in it and bound through
+`note_collections.home_note_id` (`noteFolderHomes.ts`). The binding counts while
+the Note is active and still filed in that folder. The home is left out of the
+folder's list and counts, and found by search, tags and favorites. Entering a
+folder on a wide screen opens its home, in one tab that the next folder's home
+takes over. **Write something about this folder…** creates the Note at that
+moment. In a Project it is visible to the Project's members, and the page asks
+first. Elsewhere it is visible to its creator only. Another person's private
+home is not disclosed; a second one is refused with `folder_home_exists`.
+The folder and its home share one name and follow each other's renames. A
+Project's own folder keeps the Project's name. Deleting a folder keeps its home
+as an ordinary Note.
+
+**New note under this one** turns a Note into a folder: the folder takes its
+title and the Note, unchanged in id, body and links, becomes the home. The
+message offers undo, which removes the folder, and the new Note if nothing was
+written in it or set on it. There is no Note inside a Note in the data. In a shared Space
+the page asks first when the Note is not visible to others, because folder
+names are. Agents cannot create, bind or dissolve homes.
+
+**Focus on this folder** narrows the navigation, the search, tags, to-dos and
+new Notes to one folder or Project and what is below it. It lasts for the
+browser tab (`rainver:notes-focus:<user>`). A Note opened from outside it by a
+link is shown with a notice. The graph is not narrowed.
+
+`GET /api/v1/me/notes` with `folder`, `personal_folder` or `project` lists the
+direct level and with `subfolders=true` the subtree, and saved views follow the
+same rule. `GET /api/v1/me/notes/folder-counts` takes one of the three and counts
+each child folder. `GET /api/v1/me/note-tags` and `note-todos` take one as their
+scope and always read the subtree. Trusted devices apply the same rules to
+their own copy (`offline/localNotesView.ts`), without writing a home.
+
 **Reuse / Dependency Check.** The workbench uses `/me/notes`, the canonical
 Note list, folder and source authorization predicates, existing Note operations,
 the person operation executor, and the shared editor, tabs, menus and dialogs.
@@ -317,7 +416,7 @@ Rich copy and cut serialize a canonical absolute source URL in a
 exact same-origin URL, Space, Note, version and optional block before
 inserting the atom. The source Space travels with the pointer.
 
-The header **Notes graph** opens the global view. **Relations** in a workbench
+**Notes graph** in the page menu opens the global view. **Relations** in a workbench
 tab opens a local view with one to three hops in either direction. Filter by
 Space, owning Project, source folder or personal placement. Filters apply
 before traversal, so a filtered-out root yields an empty local graph. Select
@@ -335,15 +434,27 @@ do not truncate the editor's citation lists.
 `outgoing`. Global diagrams use active Notes. Local diagrams and the editor
 include authorized archived Notes and exclude trash. The editor sends
 `citations=only&root=…` to read just incoming and outgoing body references.
-The GIN expression index in migration 0027 selects incoming candidates from
+The GIN expression index in migration 0025 selects incoming candidates from
 pointer IDs and URL tokens, including a fallback for percent-encoded links.
-Both the index and `citationCandidates` split the complete attribute input
+The personal graph and every block backlink read (Note, Wiki item, Inquiry
+thread, Task, Artifact, conversation, Source item, Project file by its folder)
+take their candidates from it through `noteCitationCandidates`; the index and
+that query share one expression, `NOTE_CITATION_TOKENS_SQL`. The query runs with
+sequential scans off (`withScanSettings`), because the planner takes the cost of
+opening every Note body for nothing and would skip the index for up to thousands
+of Notes. An ID the index cannot hold leaves every Note to be checked.
+Reading what the Notes of a graph cite opens only bodies that hold a reference: the
+partial index `ix_notes_with_references` (migration 0042) names those, and their bodies
+are then read by ID. Index and query share the function `rainver_note_has_references`
+(`NOTE_HAS_REFERENCES_SQL`), whose stated cost keeps the planner on the index.
+The expression splits the complete attribute input
 on separators and on whole runs of 37 or more ID characters. This bounds
 each GIN key to the 36-character ID limit without shortening the stored
 link or missing later references. Consecutive percent signs need only one
 `encoded_url` marker.
 The reader checks both ends in a single snapshot and parses the actual
-pointers. It never treats an index match as proof. Explicit links keep
+pointers; a block backlink read still asks each candidate for access, Source
+lineage and the exact link. It never treats an index match as proof. Explicit links keep
 their own endpoints. A failed read suppresses totals and offers Retry.
 Only the open graph dialog requests a diagram. `GET /api/v1/me/notes/preview` takes `host`, `hostSpace`, `spaceId`,
 `noteId` and optional `sourceBlockId` and `version`. It returns title, Space
@@ -353,7 +464,16 @@ the same unavailable response. Both routes are session-only and no-store.
 Restored tabs and background editors use `lookup=all_states` with `starred`
 IDs on the personal list. Archive and Trash retain the readable handle.
 The workbench requests `editor=true` for ordinary full reads. Project Notes
-requests `editor=project` under the Space's existing detail policy.
+requests `editor=project` under the Space's existing detail policy. Both add
+`plain_text=fallback`, so `Note.plain_text` is absent from an editor read whose
+document holds the body: open it through `normalizeNoteDocument`, and take a
+stored version's words from the editor handle's `getPlainText(document)`, as the
+save-conflict preview does.
+After a save whose own receipt says `stored_as_submitted: true`, the editor
+reads the Note with `body=omit` and keeps the body it sent. That read is still
+the access check. Any doubt reads the whole Note: no such flag, another version
+or format, no edit access, a conflict, or a draft recovered with a receipt from
+before the tab closed.
 After a 403/404 both editors hide the document,
 stop queued saves and check the source-specific all-state list. An incomplete
 check, network failure or HTTP error preserves the draft and offers Retry.
@@ -381,8 +501,8 @@ read snapshot. No dependency or additional content writer is needed.
 In Global and Project Notes the title wraps. A blank or whitespace-only title
 keeps the saved title. After a successful save the editor restores that title
 and explains the fallback in the active tab, unless a newer edit is pending.
-Expand **Properties** to inspect
-the saved revision, update time and direct link counts. The scroll pane keeps
+The property card below the title shows type, fields, tags and Focus Area.
+History shows revisions, and the link panels show link counts. The scroll pane keeps
 up to 50 positions in memory while the editor stays mounted. Returning from
 a link or switching back to a tab restores the scroll position and, where
 possible, the caret within the same block. Explicit block destinations take
@@ -396,14 +516,30 @@ keeps its history.
 
 Use the gutter beside an outline item to fold its children or focus that branch.
 **Show outline** returns to the full document. These views use editor decorations
-and leave the saved document intact. A copied link addresses the containing
-top-level block. **Format** exposes text tools. Insertion and reference menus
+and leave the saved document intact. A list or task item has its own address
+inside its containing block. Its gutter moves or removes the item with its
+children and copies the item link. **Display mode** is a Note setting. **Follow
+default** uses the Note type's setting, with **Document** as a fallback. **Outline** puts a marker in the
+gutter for top-level blocks and uses native list markers for list items.
+Content that can fold, including tables, has a gutter action. Standalone
+formulas, bookmarks and attachments have no fold action. Changing the display mode
+does not create a content revision. **Format** exposes text tools. Insertion and reference menus
 follow the caret and can open above it when space below is limited.
+
+A quote from a document, a block of another Note and a saved query are handled
+as a whole, since their words are not the Note's. A click selects and frames one,
+for Delete or cut and paste. The gutter handle beside it drags it to another place;
+its menu, the way with a finger, moves it by one block or removes it from the Note.
+The original stays as it is, and undo brings the block back. A person who may
+only read gets the block's link. `BranchTools` (`components/editor/NoteBranches.tsx`)
+starts ProseMirror's own dragging, which draws the drop line and moves the block.
+It reads positions only when the person acts: a node view can render while the
+editor's document is already ahead of the page.
 
 In the open note, type `/`, `／`, or `、` in an empty top-level paragraph
 to open the insertion menu, then type to filter block and template choices.
-The single-column menu puts block commands first and separates templates
-with a divider. The first slash result is the default. Up and Down wrap
+The single-column menu groups basic blocks, lists and to-dos, media,
+and other content. It shows the typing shortcuts next to their actions. The first slash result is the default. Up and Down wrap
 through the list and Enter inserts the selected item. **Insert** opens
 the same list for touch or pointer use.
 While an input method is composing, Enter and Escape remain available to
@@ -413,8 +549,56 @@ Concept (2W2H), Research, and Meeting insert editable headings and fields into
 the current note. They are optional and use the same undo and autosave as
 direct edits.
 
+The menu also inserts nested to-dos, tables, callouts, collapsible sections,
+inline and display formulas, dates, emoji, web bookmarks, images and
+attachments. Use `- [ ]` followed by a space for a to-do, `$…$` and `$$…$$`
+for formulas, and `@YYYY-MM-DD` followed by a space for a date. Table actions
+appear when the caret is in a table. Select cells to merge them, and drag
+column dividers to resize. Wide tables scroll within the Note.
+
+A to-do can keep its own date. **Convert to Rainver task** previews the
+destination. A Project task's title and description are visible to its Project
+audience. A project-free to-do creates the task in the person's Personal Space.
+Conversion freezes the creation request until a receipt arrives. The editor
+keeps the attempt in the current tab, including across reload, while completion
+or linking remains pending. Retry
+continues on the existing task even after editing the to-do. Creation and
+completion have separate keys. A successful link ends the conversion, so
+undoing it lets the person start a new conversion. Switching the to-do or
+destination clears audience confirmation. Formula,
+date and link text travels with the to-do. If the title exceeds 512 characters,
+the complete text goes in the task description, subject to its 20,000-character
+limit. The Note keeps the Task pointer and nested items after conversion.
+The checkbox reads live Task status and uses the Task completion command.
+Task authorization stays independent of the Note. Removing the pointer leaves
+the Task in place.
+
+Paste or drop files into the Note or select them in **Insert**. Spreadsheet
+clipboard data with both an HTML table and an image inserts the table only.
+Images and attachments use [shared file storage](files.md#note-attachments).
+Uploads are up to 6 MiB per file. An interrupted upload or a file that uploaded
+but could not be inserted gets a retry in the editor. The offline editor shows
+the image label and **Available when connected**. Image bytes are not cached
+for offline use. Click an inline or display formula to edit it. Formula
+rendering disables KaTeX trust. On the desktop, table controls open outside
+the table, above it when there is space and below it otherwise. On phones,
+contextual controls use the horizontally scrollable toolbar. Text selections
+inside to-dos and cells show formatting tools. Drag selection and input
+method composition hide the floating controls.
+
+A bookmark URL is written immediately. The server parses preview metadata
+through the Source outbound guard, stops at the end of the head or 32 KiB
+and enforces a 3.5-second deadline. Preview admission allows one active
+request per person, eight active requests and 60 attempts per minute per
+server process, and ten attempts per person per minute. Global admission
+reserves a slot before checking the person’s quota. An oversized first chunk
+still supplies its bounded prefix to the parser. A preview failure leaves the
+URL usable.
+
 Regular paste recognizes Markdown syntax in a plain-text clipboard and turns
-it into Notes blocks and marks. Rich HTML keeps supported formatting.
+it into Notes blocks and marks. Rich HTML keeps supported formatting. Paste
+normalizes link attributes, spans and column widths to the saved body limits.
+Formulas over 4,000 characters are kept as source text with an explanation.
 Ctrl/Cmd+Shift+V pastes literal text. An HTML excerpt gets a linked source
 beneath it when the clipboard's CF_HTML header carries a valid HTTP(S)
 `SourceURL`. Standalone links keep their original destination without
@@ -438,7 +622,10 @@ standalone manuscript from a fresh full-content read of the saved Note.
 The file contains the saved title, authored rich text and source links;
 open it offline or use the browser's Print / Save as PDF. Embedded block
 previews and live query results have their own access rules and appear
-as labelled placeholders. Unsaved changes remain in the editor.
+as labelled placeholders. Uploaded files are linked back to their access-checked
+Note URLs, and formulas are portable MathML. The history panel can display a
+complete saved version, including its rich blocks, before restoring it.
+Unsaved changes remain in the editor.
 With two or more open notes, **Read → Compile notes** lets the reader name
 a manuscript and pick notes in chapter order. The exported HTML includes
 a linked contents list and print page breaks between chapters. Each selected
@@ -511,7 +698,8 @@ Choose the source Note, then a saved paragraph to insert a live block reference.
 The active-note list exposes `can_read_content` from the existing full-access
 and Source-lineage projection. Only eligible titles appear in this picker.
 Selecting one fetches its current detail in the same Space. The picker uses
-text from nonempty top-level blocks with unique persisted IDs and excludes
+text from nonempty top-level blocks and list items with unique persisted IDs.
+The **Blocks** action in `[[` also opens the block picker. Both exclude
 blocks containing references. The excerpt is transient. For all three shortcuts, arrow keys focus a result
 and Enter activates the focused button. Enter in the editor starts a new
 paragraph. Tapping a result selects it. Editing the query in the paragraph
@@ -519,7 +707,7 @@ picker searches Notes again. Escape preserves the typed text. A standalone
 paragraph query is replaced by the reference. In a paragraph with other
 content, only the query is removed and the reference follows the top-level block. Composition defers the picker until commit.
 
-Put the caret in a saved top-level block and use **Copy block link** for a
+Put the caret in a saved block or list item and use **Copy block link** for a
 live reference or **Copy block version link** for the saved revision. In the
 destination Note, use **Embed note block** and paste that link. The optional
 version field pins a link to a specific historical revision. The same
@@ -547,7 +735,14 @@ pointer. Pasting into Notes in the same Space validates the link and gives the
 new embed its own block ID. Pasting into a different Space drops the embed
 and keeps ordinary selected text. Existing Notes without
 block IDs gain them as they are saved. Historical revisions keep their
-original IDs, if any. Fixed references reuse retained Note revisions and
+original IDs, if any. Item ids never expand the top-level sequence used by
+capture relocation, work document organization or indexed Agent block ops.
+The Agent stable-paragraph action can also edit the first paragraph of a
+numbered list item and preserves that item’s nested content. An exact paragraph
+match within a callout, disclosure body or table can be replaced in place. An
+ambiguous match requires a more specific edit. An exact match can also update
+formula LaTeX, a date, an image caption, an attachment label or bookmark
+metadata. Task, file and bookmark destinations keep their own authority. Fixed references reuse retained Note revisions and
 remain available after the source block changes or is removed from the live
 body, subject to the current source Note's access and lifecycle.
 
@@ -569,6 +764,25 @@ same-Space and single-hop. Open previews revalidate on focus, visibility
 changes and every 15 seconds while visible. They keep the current block
 during visible background revalidation, replace it on a changed response,
 and clear it on refusal, failure, a hidden tab or a change of scope.
+
+#### References to annotations
+
+`readingExcerpt` is an atom that stands for a quote from a document
+(`packages/protocol/src/readingNotes.ts`). Its one attribute is `excerptId`;
+`stripNoteAtomPayloads` drops everything else on every write, and
+`containsReference` makes the server derive the plain text, so neither a body,
+a revision, a search row, a snippet, a digest, an export nor a model context
+holds the quote, its page or the document's title. The quote is in the Reader's
+`reader_note_excerpts` and is read per person by
+`GET /reader/notes/:noteId/excerpts`, which asks this module's Note gate first.
+An answer added from the reader's panel is such a reference too, marked *AI-generated*.
+`reader.note.organise` orders the blocks of a document's note through this module's Note writer: every
+top-level block is named once, so none can be lost, and the earlier version stays.
+A reference writes no provenance link, so it never withholds the Note around it
+(B72). Consequences: Note search does not find such a quote, an Agent gets it
+only from `reader.note.read` (B73), a block that holds one cannot be the source of a block reference, and a
+copy of the atom in another Note stands for nothing. The rules of who sees and
+shares one are in [the Reader's guide](../architecture/READER.md#reading-notes).
 
 #### Conversation edits
 
@@ -621,6 +835,31 @@ then mounts the shared `NotesPage` pinned and hoisted to that collection. The
 list waits for the visible folder scope before querying. If setup fails, the
 page shows **Project notes unavailable** with the error. The shared list's
 **Try again** applies to list request failures after the workspace mounts.
+
+The desktop tree has a divider (`NotesTreePane.tsx`): 280px by default,
+200–480px by drag or arrow keys, less where the open note would keep under
+480px. Double-click or Enter restores the default. The width is one browser
+preference (`rainver:notes-tree-width`) for every Project; a narrow window
+shrinks the column without forgetting it. Below the tree's breakpoints the
+compact folder strip replaces both. The personal workbench has its own columns.
+Folder, group and note names take one line; a name that is cut off is shown whole
+on hover or keyboard focus (`OverflowTooltip`).
+
+**Project docs** (项目文档) appears in the Project tree and compact folder strip.
+Selecting its name shows where the work stands, what a person has to decide and the list in the
+main pane. Its rows show the number the system keeps in a column before the name, under stage headings that are
+no folders. Before creation, the pane says how the documents come, or what to set up first.
+The folder's **…** menu offers changes to confirm, the AI organising log,
+organisation, backfill, export and settings, and a work document's row menu
+offers deprecation ([project-work-docs.md](project-work-docs.md)).
+In Global Notes the same visible folder carries the optional `work_docs: true`
+marker in the authorized organizer response. The marker matches both the folder
+id and its owning Project within that Space. Other folders with the same name
+are ordinary folders. The background organiser writes these Notes as
+`ai_work_docs` revisions that append, or update only paragraphs it
+wrote from entries that nobody changed since. The folder files them in reading
+order (`00` first) when they are created or deprecated; a person's own
+arrangement is kept and no other folder is reordered.
 
 The editor toolbar can copy a link to a saved top-level
 block at the cursor. The link retains the current Notes route.
@@ -783,13 +1022,15 @@ with visited-node tracking so corrupt historical cycles cannot loop forever.
 
 #### Hoisting
 
-Hoisting makes a chosen folder the temporary tree root:
+This is the Project notes surface; the workbench has its own
+[focus](#workbench-layout). Hoisting makes a chosen folder the temporary tree root:
 its subtree is the whole surface, and — the part that matters — the **note query
 is narrowed with it**, not only what is drawn.
 
 - Choose **Focus on this folder** from the folder menu. To clear a temporary
-  focus, choose **Exit focus** from the focused folder's menu or use the close
-  button in the focus bar.
+  focus, choose **Exit focus** from the focused folder's menu or above the
+  tree. A pinned Project root has no such control. The root row alone names the
+  folder, and its own folders and notes start at its edge, not a step further in.
 - The hoisted subtree is computed client-side (`hoistedCollectionIds`) and sent
   as `collection_ids` on `GET /knowledge/notes`. `collection_id` (singular)
   still means "one folder's contents in the user's manual order";
@@ -1198,9 +1439,9 @@ does not silently block canonical writes.
 
 Full-space retrieval reindex is a maintenance operation exposed at
 `POST /api/v1/knowledge/retrieval/reindex`. It rebuilds derived projection rows
-for the caller's space and requires space owner/admin authority. The rebuild
-runs in one transaction, serialized per space: a failure part-way leaves the
-previous index and its embeddings intact.
+for the caller's space and requires space owner/admin authority. It runs as a
+background Job beside the people who write in the Space; see
+[Rebuilding a Space's index](../architecture/CONTEXT_AND_RETRIEVAL_LAYER.md#rebuilding-a-spaces-index).
 
 ## Activity-First Input Boundary
 
@@ -2039,8 +2280,8 @@ proposals only; applying them stays with the object-profile appliers.
 `knowledge.retrieval.feedback` and `knowledge.retrieval.reindex` share
 `retrieval/feedbackReindexOperations.ts` with their Memory equivalents: feedback
 is the person's private signal on a result they can currently read; reindex is
-owner/admin, and the projection rebuild and embedding backfill Job intent commit
-together.
+owner/admin and queues a background rebuild. See
+[Rebuilding a Space's index](../architecture/CONTEXT_AND_RETRIEVAL_LAYER.md#rebuilding-a-spaces-index).
 
 ### Asynchronous Knowledge retrieval requests (P5 continuation)
 
@@ -2099,7 +2340,7 @@ review/apply gates remain canonical. Reader migration remains unfinished.
 ## Personal offline Notes
 
 [Sync and conflicts](sync-and-conflicts.md) covers the device store, inventory,
-conflict review and workbench integration. The Notes header offers device trust.
+conflict review and workbench integration. The Notes page menu offers device trust.
 The workbench uses native placements alongside personal folder overlays and
 keeps the pre-trash lifecycle in downloaded Note details. The offline editor
 reuses the existing Tiptap controls and checks the revision
@@ -2116,3 +2357,190 @@ when applicable. The personal directory is an
 organizer overlay. A placement never admits a team Note to sync.
 A Note with a persisted offline baseline requires an expected version for
 whole-document user saves and restores, including from online clients.
+
+## Note types, properties, tags and views
+
+The Note workbench's **Note views** opens the list, table, board, calendar,
+tag directory and to-do summary. Filters live in the URL. Saved views belong
+to the signed-in person. A view queries the database against the selected
+Space or the viewer's memberships, then filters by the canonical Source lineage before it pages, groups tags, or deduplicates converted Tasks.
+It runs title, type, property and tag filters before lineage checks. The tags
+and to-do summary restrict these checks to matching candidates with provenance
+records. When an open view refreshes, it requests the loaded range in batches
+of up to 2000 rows. The Space
+name accompanies types and rows in the all-Spaces view.
+
+### Reuse / Dependency Check
+
+Note metadata uses the existing Knowledge Note read and write gates,
+Space owner/admin role checks, Note writer and version locks, Tiptap document
+and task anchors, Task read ACLs, local-day clock, DatePicker, Select,
+editor popovers, Note change notices and scheduler registry. No dependency
+was added. The derived indexes and typed values are Note domain data.
+
+### Storage and editing
+
+- Migration `0054_note_types_views_and_todos` adds `note_types`, which
+  holds shared definitions and independent copies per Space, and fields on
+  `notes` for the selected type, value map, metadata revision and indexed body
+  version. The composite Space/type key prevents cross-Space assignment.
+  New Space creation and a resumable sweep seed the seven bilingual defaults
+  with a unique Space/builtin key. An owner or admin can revise or deactivate
+  a shared type. Notes already using a retired type retain it and its values.
+- The title's property card owns type selection, the existing Focus Area,
+  properties and tags. Collapse is a local account/Note preference. A Note's
+  own display setting overrides the type's default. A template is a stored
+  document and initial values. The writer applies it during creation or
+  under the root lock of an existing empty Note.
+- Stored values carry the definition and option labels used at write time.
+  Removing a definition, switching types or changing a kind preserves old
+  values. The card displays old values beneath the current fields and marks
+  incompatible values. Clear when ready or write a value in the current kind.
+  Each patch checks its field revision under the canonical root lock. Two
+  patches to different fields compose. `note_metadata_history` contains
+  attributed snapshots of properties and manual tags. Restoration uses a
+  metadata revision precondition and rechecks related Notes. A restore can change the type and asks for the same privacy confirmation as a type change.
+- Link properties go through the ordinary Note target read gate. Incoming
+  property links appear in Note backlinks under the same source and target
+  ACL and lineage checks as other links.
+- `note_tags` records the union of body and manual origins. The writer
+  recognizes Unicode tags and slash-separated names in editable text, and
+  excludes code, marked links, bare web URLs and hex colors. Body tags remain
+  present until removed from the body. Rename and merge pages through
+  currently readable candidates, locks each target, checks edit authority,
+  and uses the ordinary body revision writer when a body tag changes. Renaming a manual-only tag leaves the body revision alone.
+- `note_todos` records item anchors, due days, checked values and linked
+  Task identifiers. It updates with ordinary saves, offline sync and
+  rollback. The scheduler backfills up to five batches of 20 Notes per
+  tick and can resume after a restart. Failed rows keep a retry count in the negative indexed-version range, behind fresh rows and rows with fewer failures. Lifecycle filters exclude archived
+  and deleted Notes. The Task pointer follows the Task's live state and ACL.
+  A summary write checks the latest body under the Note root, refuses a
+  missing or converted item, and changes only the addressed checkbox.
+- `saved_note_views` has an account/name key and a validated view definition. Each person can save up to 100 views.
+  Metadata editing requires a connection. Offline body edits still sync and
+  rebuild their tag and to-do projections on the server.
+
+### Agent boundaries
+
+The type-level privacy fence is in `access/noteAgentPrivacy.ts`. Agent tool
+dispatch uses the normal `space_object` ACL with this additional predicate.
+The only exception is the explicitly addressed Note in a live, manual,
+owner-only direct conversation with that Agent, backed by a row in
+`private_note_agent_grants`. Writes additionally require the write bit.
+Human Note reads retain their original ACL. Turning off a private type
+requires its attached Notes to be moved by their owners with confirmation, including Notes in Trash after restoration. A private transition removes retrieval objects, chunks and connected edges and dismisses and clears unreadied extraction candidates in the same transaction. Existing excerpts in conversations, work documents, and published knowledge stay where they were saved. WeChat-routable conversations and externally triggered replies are ineligible for the direct grant, even when their Run has a manual origin.
+
+| Read or delivery | Enforcement |
+| --- | --- |
+| Conversation Note list and search, automatic recall | Model list SQL filters private types before selecting candidates. Automatic recall also rechecks each candidate under the Note audience gate. |
+| Detail, passages, history, block references, links, backlinks and graph | Agent dispatch uses the content gate. Source-lineage readers apply the same policy to derived Note inputs. Scoped delivery rechecks the addressed Note and all citation roots. |
+| Explicit property and tag reads | `conversation.notes.read` with `notes.get` and `include_metadata` uses the full Note gate. Related Note titles and references require their own read. |
+| Tag directory, saved views, to-do summary and property settings | Person-only browser routes. They have no Agent read registration. |
+| Retrieval projections | Canonical projection and revalidation exclude private Notes. |
+| Project notebook and research | Chat admission, baseline admission, integrity monitoring and model provider egress reject private Note inputs. |
+| Project work documents | Agent reads, handoff context, consolidation and write placement use the common fence. Agent projections drop linked titles and embedded references into private Notes. |
+| Plugin Note references | Agent reference release rechecks Note Source lineage and its privacy fence. |
+| Model drafting, discovery and extraction | Plugin draft generation, relation discovery, Knowledge candidate creation and revalidation use the common Note privacy fence. |
+| HTML export | Manuscript export is a person-only editor control with the existing Note and chapter read gates. |
+| Retained sources | Model delivery and retained source validation recheck Note roots. |
+
+Agent updates use `knowledge.note.update` with one metadata change to a Note
+explicitly read this turn. The existing Agent Note operation admission
+checks conversation audience, Project and grant before executing and
+preserves the operation receipt and Note provenance. Type administration,
+templates, metadata restore and per-Agent grants are person actions.
+
+### Markdown import and export
+
+The Notes workbench offers Markdown import in the page's **…** menu. Its note
+menu exports one Note. A folder and a selection of Notes can be exported from
+the workbench. The saved-view menu exports the current view's filtered results.
+Each entry uses the browser person's session and has no Agent tool registration.
+A single Note without readable attachments downloads as Markdown. A selection
+or a Note with attachments downloads as ZIP. Folder exports retain the hierarchy
+and include readable references in personal folders. They include one copy of a
+Note with several placements.
+
+The import dialog takes up to 2000 UTF-8 Markdown files or one ZIP. Multipart
+uploads stream to private temporary files under the instance directory. The
+frontend proxy allows these uploads at the preview route. The upload limit is
+224 MiB. Each Markdown file is limited to 512 KiB and each attachment to 6 MiB.
+Disconnects, truncated multipart files and uploads that stop making progress
+for one minute release the transfer slot and remove the temporary files.
+A ZIP can have up to 5000 entries, 256 directory levels, paths of 4096
+characters and 512 MiB uncompressed.
+The archive reader checks traversal, Unix entry types, encryption and expansion
+limits before inflating anything. It reads members on demand. Case-insensitive
+name collisions, unsupported paths and oversized members are listed as skips.
+
+Preview leaves the destination unchanged. It reads the selected destination,
+indexes the batch's paths and reports file usage, including the additional
+storage needed for distinct attachments that the person does not already pay
+for. New folder names may be visible to members of a shared Space. The person
+confirms with their upload reference. The server holds up to six pending
+uploads, with one upload or import per person and up to three active transfers
+or imports in the process. Preview references remain valid for one hour.
+Confirming an import keeps its progress available until completion, then
+retains the result for one hour. A request with a different content type leaves
+the previous preview available. The import dialog can be reopened to see
+progress and results. After a server restart, re-upload the files to resume.
+Expired files are removed and the server sweeps abandoned temporary directories.
+
+Each Note, placement, file use, metadata record and import receipt commits in
+one transaction. New Notes have private visibility in the selected Space.
+Project folders require Project writer access. A receipt identifies the
+importer, destination, path and digest of the Markdown and its local assets.
+Replaying a batch skips live receipts and allows a replacement from Trash.
+Changed files can be imported as copies. Preview skips a Note that references
+more than 100 distinct attachment contents. Same-content attachments share a
+temporary ingest. A storage failure fails that Note, releases its temporary
+reservations and leaves it eligible for retry. Other successful entries
+survive a failure. Import never requests
+remote URLs. Raw HTML stays as text. Local file uses go through the ordinary
+file inspector, storage quota and Note attachment authority. Only verified
+raster images render inline.
+
+Export writes a YAML header with type, tags and properties. Import matches
+existing type and property names and option labels. Unmatched properties
+become local fields and unmatched types are kept as a local field. Nested
+lists, checkbox state, dated to-dos, basic tables, code, math and callouts use
+Markdown conventions. Disclosure blocks and tables with multiline cells or
+merged cells use fenced `rainver-details` and `rainver-table` blocks so Rainver
+can read them back. Table cells accept `<br>` as a line break. Footnote
+markers and definitions are preserved as literal text. Relative Markdown links
+and unique wiki-style titles resolve within the batch. Obsidian aliases keep their display label. Its file
+embeds resolve from a relative path or a unique archive filename. Embeds
+in headings become following blocks and embeds in disclosure summaries move
+into the disclosure body. Relative attachments become file uses. A standalone
+attachment link keeps its description when it differs from the file name.
+Linked images keep the enclosing URL as a text link. Remote image URLs remain links.
+The importer does not fetch originals, create type definitions or retain room,
+Project, Task, revision or sharing history. A forward reference to an entry that
+failed can resolve after that entry is retried. A target outside the current batch
+keeps its source link.
+
+For export, full Note and file-use read checks apply to the person. An
+unavailable related Note is represented without its title. Unsupported
+rich content retains available text where possible, with a browser notice for
+one Markdown file or `rainver-export-report.txt` in ZIP downloads. The server
+streams ZIP entries with backpressure. Export refuses selections over 2000
+Notes. A folder's home is written inside it under the folder's own name, and
+import binds a file so named as the home of the folder. In a shared Space it does
+so only for a folder the import creates, because an imported Note is private. Folders may
+be nested to any depth. Paths too long for common file systems continue in a
+shorter path under the top folder, listed in the ZIP report. ZIP export observes the 224 MiB and 5000-entry archive ceilings. Entries
+omitted for archive size or Markdown size are listed in the ZIP report. A
+single Note with more than 24 MiB of attachments is refused explicitly. Offline
+Notes with pending edits prompt before exporting the last server version.
+Persisted summaries and arbitrary embedded HTML are outside Markdown round-trip
+fidelity.
+
+**Reuse / Dependency Check.** The importer reuses the shared markdown-it
+Reader conversion with a Note-specific tokenizer, existing YAML parsing, the
+Note writer, folder and file-use services, and the existing Fastify multipart
+plugin. ZIP intake uses the same yauzl release already used by Host package
+extraction. Its central-directory metadata supplies Unix entry types and
+declared sizes before inflation. The Host extractor permits some symlinks
+and materializes directories on disk, so the Note intake uses the shared
+library's lazy member reader with stricter admission. Export reuses fflate's
+streaming ZIP writer.

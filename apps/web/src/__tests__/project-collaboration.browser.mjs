@@ -3,8 +3,11 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
+import { serveBytes } from './file-serving.fixture.mjs'
 import { phdPluginId, phdDescriptor } from './phd-plugin-fixture.mjs'
-import { work as attentionWork, page as attentionPage } from '../modules/agent_work/fixtures.test-support.ts'
+import { work as attentionWork, page as attentionPage, statusPage } from '../modules/agent_work/fixtures.test-support.ts'
+import { conversationUiEn } from '../i18n/conversationUi.en.ts'
+import { conversationUiZhCN } from '../i18n/conversationUi.zh-CN.ts'
 
 // The built app's Project Agents and Rooms entries, with synthetic APIs only.
 // Each surface is opened from the Project navigation, in both themes and both
@@ -26,8 +29,10 @@ const runningConversation = { ...conversation, id: 'session-running', title: 'Ru
   created_at: '2026-11-09T09:00:00.000Z', last_message_at: '2026-11-11T09:00:00.000Z', is_running: true }
 const unreadWork = attentionWork({ identity: { kind: 'session', source_id: runningConversation.id },
   space_id: space.id, project_id: project.id, unread_session_ids: [runningConversation.id] })
-const attentionFrame = { type: 'attention.snapshot', seq: 1, version: 'fixture', unread_count: 1,
-  notices: [], page: attentionPage([unreadWork]) }
+/** Its unread reply is real throughout; the other Agent is what ends. */
+const workFor = activity => activity.finished ? unreadWork : { ...unreadWork, group: 'working', activity: 'executing' }
+const frameFor = activity => ({ type: 'attention.snapshot', seq: 1, version: `fixture-${activity.finished}`, unread_count: activity.finished ? 1 : 0,
+  notices: [], page: attentionPage([workFor(activity)]) })
 const pageOf = items => ({ items, total: items.length, limit: 50, offset: 0 })
 const members = [
   { id: 'm-1', space_id: space.id, room_id: mainline.id, user_id: 'user-collab', role: 'owner', status: 'active', created_at: now, updated_at: now },
@@ -58,11 +63,12 @@ async function mockApi(page) {
     const path = url.pathname.replace('/api/v1', '')
     let data
     if (path === '/me') data = { id: 'user-collab', name: 'Avery', email: 'avery@example.test', default_space_id: space.id, instance_role: 'member' }
-    else if (path === '/me/agent-attention') data = attentionPage([unreadWork])
-    else if (path === '/me/agent-attention/snapshot') data = attentionFrame
-    else if (path === '/me/agent-attention/stream') return route.fulfill({ contentType: 'text/event-stream', body: `data: ${JSON.stringify(attentionFrame)}\n\n` })
+    else if (path === '/me/agent-attention/conversation-status') data = statusPage(url.searchParams.getAll('conversation'), [workFor(activity)])
+    else if (path === '/me/agent-attention') data = attentionPage([workFor(activity)])
+    else if (path === '/me/agent-attention/snapshot') data = frameFor(activity)
+    else if (path === '/me/agent-attention/stream') return route.fulfill({ contentType: 'text/event-stream', body: `data: ${JSON.stringify(frameFor(activity))}\n\n` })
     else if (path === '/me/spaces') data = [space]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === `/knowledge/block-backlinks/conversation/${conversation.id}`) data = [
       { note_id: 'citing-note', block_id: 'conversation-paragraph', title: 'Discussion notes', excerpt: 'Citing the conversation' },
     ]
@@ -83,7 +89,7 @@ async function mockApi(page) {
     ])
     else if (path === `/projects/${project.id}/rooms`) data = roomsIndex
     else if (path === `/projects/${project.id}/conversations` && url.searchParams.get('limit') === '3') data = pageOf([
-      { ...runningConversation, room_title: mainline.title, is_running: !activity.finished },
+      { ...runningConversation, room_title: mainline.title },
     ])
     else if (path === `/projects/${project.id}/conversations`) data = { items: [{ id: conversation.id, room_id: mainline.id, room_title: mainline.title, room_is_mainline: true,
       room_other_member_names: ['Dana Li'], room_agent_count: 2, title: conversation.title, created_at: now, last_message_at: now, last_message_role: 'user',
@@ -124,9 +130,17 @@ async function mockApi(page) {
 
 let server, browser
 let baseUrl = process.env.LAYOUT_BASE_URL
+// The browser fetches a download itself, past any interception, so the server that has the app answers it.
+const downloads = new Map()
+const downloadServer = { name: 'downloads', configurePreviewServer: ({ middlewares }) => { middlewares.use('/api/v1', (request, response, next) => {
+  const { pathname, searchParams } = new URL(request.url, 'http://fixture')
+  const file = searchParams.get('project_id') === project.id && downloads.get(pathname)
+  if (!file) return next()
+  response.writeHead(200, file.headers); response.end(file.body)
+}) } }
 before(async () => {
   if (!baseUrl) {
-    server = await preview({ configFile: false, preview: { host: '127.0.0.1', port: 0 } })
+    server = await preview({ configFile: false, plugins: [downloadServer], preview: { host: '127.0.0.1', port: 0 } })
     baseUrl = `http://127.0.0.1:${server.httpServer.address().port}`
   }
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE })
@@ -158,30 +172,33 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       })
       const listPath = `/spaces/${personal.id}/projects`
       await page.goto(baseUrl + listPath)
-      const current = page.getByRole('tab', { name: locale === 'en' ? 'Current space' : '当前空间' })
-      await current.waitFor()
-      assert.equal(await current.getAttribute('aria-selected'), 'true')
+      // The header's Space switcher decides whose Projects the list shows.
+      const allSpaces = locale === 'en' ? 'All spaces' : '所有空间'
+      const switcher = page.getByRole('button', { name: locale === 'en' ? 'Switch space' : '切换空间' })
+      await switcher.waitFor()
+      assert.equal(await switcher.innerText(), personal.name)
       const currentCard = page.getByRole('link', { name: project.name, exact: true })
       await currentCard.waitFor()
       const currentCardText = await currentCard.innerText()
       assert.match(currentCardText, /Compare the survey results/)
       assert.match(currentCardText, /Check source quality/)
       await page.screenshot({ path: `${shots}/projects-current-space-${locale}.png`, animations: 'disabled' })
-      const all = page.getByRole('tab', { name: locale === 'en' ? 'All spaces' : '所有空间' })
-      await all.click()
+      await switcher.click()
+      await page.getByRole('menuitem', { name: allSpaces }).click()
+      await page.waitForURL(`${baseUrl}/projects`)
       const team = page.getByRole('region', { name: space.name, exact: true })
       const destination = team.getByRole('link', { name: project.name, exact: true })
       await destination.waitFor()
       assert.equal(await destination.innerText(), currentCardText)
       await page.getByRole('region', { name: personal.name, exact: true }).getByRole('link', { name: project.name }).waitFor()
       assert.equal(await team.getByText('Listed only').count(), 0)
-      assert.equal(new URL(page.url()).pathname, listPath)
+      assert.equal(await switcher.innerText(), allSpaces)
       await page.screenshot({ path: `${shots}/projects-all-spaces-${locale}.png`, animations: 'disabled' })
       await destination.click()
       await page.waitForURL(baseUrl + base)
-      const navigation = page.locator('[data-project-navigation]')
-      await navigation.getByText(space.name, { exact: true }).waitFor()
-      await navigation.getByText(project.name, { exact: true }).waitFor()
+      const header = page.locator('header').filter({ has: page.locator('[data-project-header-slot]') })
+      await header.getByText(space.name, { exact: true }).locator('visible=true').first().waitFor()
+      await header.getByText(project.name, { exact: true }).waitFor()
       await page.screenshot({ path: `${shots}/projects-owning-space-${locale}.png`, animations: 'disabled' })
     } finally {
       await page.close()
@@ -360,7 +377,8 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
         contentType: 'image/png', body: png,
       }))
       const editLabel = locale === 'en' ? 'Edit message draft' : '编辑消息草稿'
-      const text = Array.from({ length: 15 }, (_, index) => `Pasted line ${index + 1}: notes to review before sending.`).join('\n')
+      // 16 lines: the length at which a paste becomes a separate draft instead of editor text.
+      const text = Array.from({ length: 16 }, (_, index) => `Pasted line ${index + 1}: notes to review before sending.`).join('\n')
       for (const surface of surfaces.filter(({ name }) => name === 'conversation' || name === 'agent-chat')) {
         await page.goto(baseUrl + surface.path)
         const fieldSelector = surface.name === 'conversation' ? '[contenteditable="true"]' : 'textarea:enabled'
@@ -446,11 +464,6 @@ for (const locale of ['en', 'zh-CN']) {
             await page.goto(baseUrl + surface.path)
             await page.locator(surface.ready).first().waitFor({ timeout: 15_000 })
             await page.evaluate(() => document.fonts.ready)
-            if (width < 1024 && surface.name === 'agents') {
-              // The Project navigation is a disclosure on a phone: open it so the
-              // entry is inspected beside its neighbours.
-              await page.locator('[aria-controls="project-navigation-items"]').click()
-            }
             const overflow = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, document: document.documentElement.scrollWidth }))
             assert.ok(overflow.document <= overflow.viewport + 1, JSON.stringify({ surface: surface.name, width, locale, theme, ...overflow }))
             if (surface.name === 'rooms') {
@@ -508,7 +521,6 @@ for (const locale of ['en', 'zh-CN']) {
             // An Agent on the Project's list (answered by its single-entry read) gets no "not on the list" notice.
             if (surface.noWarning) assert.equal(await page.getByTestId('not-in-project').count(), 0, `${surface.name} ${locale} ${theme} ${width}`)
             if (surface.dialog) {
-              if (width < 1024 && surface.name === 'agents') await page.locator('[aria-controls="project-navigation-items"]').click()
               await page.locator(surface.dialog).first().click()
               await page.getByRole('dialog').waitFor()
               await page.waitForTimeout(300)
@@ -548,27 +560,13 @@ for (const locale of ['en', 'zh-CN']) {
           await emptyRoomEntry.getByRole('link').first().click()
           await page.getByText('Paper review with a deliberately long Room name', {exact:true}).waitFor()
           activity.emptyRooms = false
-          // The two entries sit side by side in the Project navigation.
+          // Two views of one conversation tab: a Project Agent is not a Room member.
           await page.goto(baseUrl + `${base}/agents`)
           await page.locator(surfaces[0].ready).first().waitFor({ timeout: 15_000 })
-          const nav = page.locator('#project-navigation-items nav')
+          const nav = page.locator('[data-project-area-content]').getByRole('navigation', { name: locale === 'en' ? 'Conversation views' : '对话视图' })
           assert.equal(await nav.locator(`a[href$="${base}/agents"]`).count(), 1)
           assert.equal(await nav.locator(`a[href$="${base}/rooms"]`).count(), 1)
-          // Agents comes immediately before Rooms.
-          const order = await nav.locator('a').evaluateAll(links => links.map(link => link.getAttribute('href')))
-          assert.equal(order.indexOf(`${base}/rooms`) - order.indexOf(`${base}/agents`), 1, JSON.stringify(order))
-          if (width === 1280) {
-            await page.getByRole('button', { name: 'Conversation', exact: true }).click()
-            const options = page.getByRole('option')
-            assert.match(await options.first().innerText(), /Running review/)
-            await options.first().getByRole('status', { name: locale === 'en' ? 'Conversation running' : '对话运行中' }).waitFor()
-            assert.equal(await options.first().getByRole('status').count(), 1)
-            assert.equal(await options.first().getByRole('status', { name: locale === 'en' ? 'Unread conversation' : '对话有未读内容' }).count(), 0)
-            await page.screenshot({ path: `${shots}/conversation-picker-${locale}-${theme}.png`, fullPage: false })
-            activity.finished = true
-            await options.first().getByRole('status', { name: locale === 'en' ? 'Unread conversation' : '对话有未读内容' }).waitFor({ timeout: 10_000 })
-            assert.equal(await options.first().getByRole('status').count(), 1)
-          }
+          assert.equal(await nav.locator('[aria-current="page"]').getAttribute('href'), `${base}/agents`)
         } finally {
           await page.close()
         }
@@ -670,7 +668,7 @@ for (const locale of ['en', 'zh-CN']) {
           await toggle.click()
           assert.equal(await activity.getByRole('checkbox', { name: pickLabel }).first().isChecked(), true)
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'no horizontal overflow')
-          await page.getByRole('link', { name: 'Conversations', exact: true }).click()
+          await page.locator('[data-project-area-content]').getByRole('link', { name: 'Conversations', exact: true }).click()
           await entry.waitFor()
           assert.equal(await importedTab.getAttribute('aria-selected'), 'true')
         } finally { await page.close() }
@@ -969,9 +967,7 @@ for (const [locale, theme] of [['en', 'dark'], ['zh-CN', 'light']]) {
         await page.keyboard.press('ArrowLeft')
         await page.keyboard.press('ArrowLeft')
         const resized = await box(sidecar)
-        // Where the row is narrow the chat already has all the page beside it can spare.
-        if (width === 1024) assert.ok(Math.abs(resized.width - panel.width) <= 1, JSON.stringify({ panel, resized }))
-        else assert.ok(resized.width > panel.width + 30, JSON.stringify({ panel, resized }))
+        assert.ok(resized.width > panel.width + 30, JSON.stringify({ panel, resized }))
         await placed(resized.left, 'resized')
         // The open capture box sits at the same corner, still outside the chat, and closes again.
         await fab.click()
@@ -992,7 +988,7 @@ for (const [locale, theme] of [['en', 'dark'], ['zh-CN', 'light']]) {
           await page.mouse.move(x - 300, y, { steps: 8 })
           await page.mouse.up()
           const widest = await box(sidecar)
-          assert.ok(Math.abs(widest.width - resized.width) <= 1 && widest.left - area.left >= 419, JSON.stringify({ widest, resized, area }))
+          assert.ok(widest.width > resized.width && widest.left - area.left >= 419 && widest.left - area.left <= 421, JSON.stringify({ widest, resized, area }))
           await placed(widest.left, 'max-width')
           await fab.click()
           const fallback = await box(dialog)
@@ -1041,7 +1037,7 @@ for (const [locale, theme] of [['en', 'dark'], ['zh-CN', 'light']]) {
       const fab = page.getByRole('button', { name: capture, exact: true })
       const gap = await page.evaluate(() => 1.25 * parseFloat(getComputedStyle(document.documentElement).fontSize))
       const button = await box(fab)
-      assert.ok(Math.abs(390 - button.right - gap) <= 2 && Math.abs(844 - button.bottom - 4 * gap) <= 2, JSON.stringify(button))
+      assert.ok(Math.abs(390 - button.right - gap) <= 2 && Math.abs(844 - button.bottom - 1.2 * gap) <= 2, JSON.stringify(button))
       await page.screenshot({ path: `${shots}/capture-phone-${locale}-${theme}.png` })
       await page.getByRole('button', { name: locale === 'en' ? 'Open Project chat' : '打开项目对话' }).click()
       await page.getByTestId('project-chat-sidecar').waitFor()
@@ -1119,17 +1115,17 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       assert.equal(new Set(labels).size, 2)
       assert.equal(sends[0].live_target, 'auto')
       assert.match(await field.innerText(), /2025 preprints/)
-      const choice = page.getByRole('group', { name: locale === 'en' ? /more than one active run/ : /多个正在进行的运行/ })
+      const choice = page.getByRole('group', { name: (locale === 'en' ? conversationUiEn : conversationUiZhCN).conversation_ui.surface.live_choice.title, exact: true })
       assert.ok(await choice.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'choice fits its row')
       await page.screenshot({ path: `${shots}/live-input-choice-${locale}-${theme}-${width}.png`, animations: 'disabled' })
       await parked.click()
-      const status = page.getByTestId('live-input-message-live')
+      const status = page.getByTestId('delivery-message-live')
       await status.waitFor()
       assert.deepEqual(sends[1].live_target, { run_id: 'run-parked' })
       assert.equal(sends.length, 2)
       assert.equal(await choice.count(), 0)
       assert.ok(await status.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'status fits its row')
-      assert.match(await status.innerText(), /2025 preprints/)
+      assert.match(await status.innerText(), locale === 'en' ? /^Delivering/ : /^正在送达/)
       assert.equal(await page.getByText('Run turn stream failed', { exact: false }).count(), 0)
       await page.screenshot({ path: `${shots}/live-input-status-${locale}-${theme}-${width}.png`, animations: 'disabled' })
     } finally { await page.close() }
@@ -1146,7 +1142,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 1
         if (nextTheme === 'light') localStorage.setItem('rainver:theme', 'light')
         localStorage.setItem(`project.sidecar.${projectId}.open`, 'true')
       }, [locale, theme, project.id])
-      await mockApi(page)
+      const activity = await mockApi(page)
       // The frozen conversation names its narrower audience.
       await page.route(`**/api/v1/rooms/${mainline.id}/conversations?*`, route => route.fulfill({ json: pageOf([
         { ...conversation, audience: { restricted: true, other_member_names: [] } },
@@ -1165,6 +1161,14 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 1
         await switcher.click()
         await page.getByTestId('sidecar-navigator').waitFor()
         await page.screenshot({ path: `${shots}/sidecar-conversations-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+        // Its reply is unread throughout: activity hides that until the last Agent ends.
+        const shared = page.getByTestId('sidecar-navigator').getByRole('button', { name: /Shared conversation/ })
+        await shared.getByRole('status', { name: locale === 'en' ? 'Conversation running' : '对话运行中' }).waitFor()
+        assert.equal(await shared.getByRole('status').count(), 1)
+        activity.finished = true
+        await shared.getByRole('status', { name: locale === 'en' ? 'Unread conversation' : '对话有未读内容' }).waitFor({ timeout: 10_000 })
+        assert.equal(await shared.getByRole('status').count(), 1)
+        await page.screenshot({ path: `${shots}/sidecar-conversations-ended-${locale}-${theme}-${width}.png`, animations: 'disabled' })
         await page.getByRole('tab', { name: locale === 'en' ? 'Rooms' : '房间' }).click()
         await page.getByText(limited.title).first().waitFor()
         const aside = page.getByTestId('project-chat-sidecar')
@@ -1214,7 +1218,7 @@ for (const theme of ['light', 'dark']) {
         switch (path) {
           case '/projects': return ok(pageOf([phd]))
           case `/projects/${project.id}`: return ok(phd)
-          case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled: true, visible: true } } })
+          case '/me/plugins/effective': return ok({ spaces: [{ space_id: space.id, plugins: { [phdPluginId]: { enabled: true, visible: true } } }] })
           case '/plugins': return ok({ items: [{ descriptor: phdDescriptor, effective: { enabled: true } }] })
           case '/queries/official_plugin.project_binding.list': return result({ project_id: project.id, can_manage: true, items: [
             { plugin_id: phdPluginId, status: 'bound', effective: true, plugin_enabled: true },
@@ -1244,7 +1248,7 @@ for (const theme of ['light', 'dark']) {
       const selection = []
       for (const standalone of [true, false]) {
         await page.getByText('No applications yet.', { exact: true }).waitFor()
-        const nav = page.locator(standalone ? '[data-plugin-standalone] nav' : '[data-project-navigation]')
+        const nav = page.locator(standalone ? '[data-plugin-standalone] nav' : 'aside[data-project-navigation]')
         const selected = nav.locator('a[aria-current="page"]')
         assert.equal(await selected.innerText(), 'Applications')
         const sibling = nav.getByRole('link', { name: 'Supervisors' })
@@ -1262,9 +1266,9 @@ for (const theme of ['light', 'dark']) {
         if (standalone) await page.getByRole('link', { name: 'Open in Rainver' }).click()
       }
       assert.equal(new URL(page.url()).pathname, `${base}/plugins/${phdPluginId}/board`)
-      const rooms = page.locator('[data-project-navigation] a[href$="/rooms"]')
+      const rooms = page.locator('aside[data-project-navigation] a[href$="/rooms"]')
       await rooms.click()
-      await page.locator('[data-project-navigation] a[href$="/rooms"][aria-current="page"]').waitFor()
+      await page.locator('aside[data-project-navigation] a[href$="/rooms"][aria-current="page"]').waitFor()
       const builtIn = await background(rooms)
       assert.deepEqual(selection, [builtIn, builtIn])
     } finally { await page.close() }
@@ -1301,7 +1305,7 @@ for (const [locale, theme, width] of [['en', 'light', 390], ['zh-CN', 'light', 3
         switch (path) {
           case '/projects': return ok(pageOf([phd]))
           case `/projects/${project.id}`: return ok(phd)
-          case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled: true, visible: true } } })
+          case '/me/plugins/effective': return ok({ spaces: [{ space_id: space.id, plugins: { [phdPluginId]: { enabled: true, visible: true } } }] })
           case '/plugins': return ok({ items: [{ descriptor: phdDescriptor, effective: { enabled: true } }] })
           case '/queries/official_plugin.project_binding.list': return result({ project_id: project.id, can_manage: true, items: [
             { plugin_id: phdPluginId, status: 'bound', effective: true, plugin_enabled: true },
@@ -1449,9 +1453,15 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       const draftId = 'fixture-draft'
       const intentId = 'fixture-save'
       let uploaded = false
-      const originalBytes = Buffer.from('%PDF-1.4\n%%EOF\n')
-      const existingOriginal = { id: 'original-docx', title: 'Existing reference.docx', exportable: true }
-      const newOriginal = { id: 'original-pdf', title: '申请简历.pdf', exportable: true }
+      const originalBytes = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n'
+        + '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n')
+      const existingOriginal = { id: 'original-docx', title: 'Existing reference.docx', exportable: true, storage_path: 'documents/b.docx', has_file: true,
+        mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
+      const newOriginal = { id: 'original-pdf', title: '申请简历.pdf', exportable: true, mime_type: 'application/pdf', storage_path: 'documents/a.pdf', has_file: true, project_id: phd.id }
+      downloads.set('/artifacts/original-docx/export', { body: 'fixture-original', headers: { 'content-disposition': `attachment; filename="${existingOriginal.title}"` } })
+      downloads.set('/artifacts/original-pdf/export', { body: originalBytes, headers: { 'content-type': 'application/pdf',
+        'content-disposition': `attachment; filename="original.pdf"; filename*=UTF-8''${encodeURIComponent(newOriginal.title)}` } })
+      let originalSent = false
       let originalUploaded = false
       const draftBody = 'Uploaded through Materials\n'
       const fileBody = path => ({ path, content: path === 'uploaded.txt' ? draftBody : 'Existing application file\n', size: 29, line_count: 1, encoding: 'utf8', writable: true })
@@ -1467,7 +1477,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
         const ok = json => route.fulfill({ json })
         const result = data => ok({ status: 'succeeded', data })
         switch (path) {
-          case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled, visible: enabled } } })
+          case '/me/plugins/effective': return ok({ spaces: [{ space_id: space.id, plugins: { [phdPluginId]: { enabled, visible: enabled } } }] })
           case '/plugins': return catalogFails ? route.fulfill({ status: 503, json: {} }) : ok({ items: [{
             descriptor: phdDescriptor,
             effective: { enabled },
@@ -1489,20 +1499,47 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
             assert.equal(query.get('documents_only'), 'true')
             return ok(pageOf(originalUploaded ? [newOriginal, existingOriginal] : [existingOriginal]))
           }
-          case `/projects/${phd.id}/artifacts/documents`:
-            assert.equal(route.request().method(), 'POST')
+          case '/actions/file.upload.begin': {
             assert.ok(route.request().headers()['idempotency-key'])
-            assert.ok(route.request().postDataBuffer().includes(originalBytes))
-            originalUploaded = true
-            return result({ artifact_id: newOriginal.id })
-          case '/artifacts/original-pdf/export':
-            assert.equal(new URL(route.request().url()).searchParams.get('project_id'), phd.id)
-            return route.fulfill({ contentType: 'application/pdf', body: originalBytes, headers: {
-              'content-disposition': `attachment; filename="original.pdf"; filename*=UTF-8''${encodeURIComponent(newOriginal.title)}`,
+            const input = route.request().postDataJSON()
+            assert.deepEqual(input, { file_name: newOriginal.title, byte_size: originalBytes.length, target: { kind: 'project_document', project_id: phd.id } })
+            return result({ upload_id: 'fixture-upload', chunk_bytes: 8 * 1024 * 1024, expires_at: '2099-12-31T00:00:00Z' })
+          }
+          case '/files/uploads/fixture-upload':
+            if (route.request().method() === 'PATCH') {
+              assert.equal(route.request().headers()['upload-offset'], '0')
+              // Browsers give a Blob body to the network without showing it to the page's interception.
+              const body = route.request().postDataBuffer()
+              if (body) assert.ok(body.equals(originalBytes))
+              originalSent = true
+              return route.fulfill({ status: 204, headers: { 'Upload-Offset': String(originalBytes.length) } })
+            }
+            if (route.request().method() === 'HEAD') return route.fulfill({ headers: {
+              'Upload-Offset': String(originalSent ? originalBytes.length : 0), 'Upload-Length': String(originalBytes.length),
             } })
-          case '/artifacts/original-docx/export':
+            return ok({
+              upload_id: 'fixture-upload', state: originalSent ? 'received' : 'receiving', file_name: newOriginal.title,
+              byte_size: originalBytes.length, received_bytes: originalSent ? originalBytes.length : 0,
+              media_type: originalSent ? 'application/pdf' : null, failure_code: null, expires_at: '2099-12-31T00:00:00Z', receipt: null,
+            })
+          case '/actions/file.upload.commit': {
+            const input = route.request().postDataJSON()
+            assert.equal(input.upload_id, 'fixture-upload')
+            assert.deepEqual(input.resolution, { kind: 'new_file' })
+            originalUploaded = true
+            return result({ file_id: 'fixture-file', version_id: 'fixture-version', ordinal: 1,
+              use: { kind: 'project_document', id: newOriginal.id }, open_path: `/artifacts/${newOriginal.id}` })
+          }
+          case '/artifacts/original-pdf': return ok(newOriginal)
+          case '/artifacts/original-pdf/content':
             assert.equal(new URL(route.request().url()).searchParams.get('project_id'), phd.id)
-            return route.fulfill({ body: 'fixture-original', headers: { 'content-disposition': 'attachment; filename="Existing reference.docx"' } })
+            return serveBytes(route, originalBytes)
+          case '/artifacts/original-pdf/export':
+          case '/artifacts/original-docx/export':
+            // The page asks whether the file may be had; the browser then fetches it from `downloads`.
+            assert.equal(route.request().method(), 'HEAD')
+            assert.equal(new URL(route.request().url()).searchParams.get('project_id'), phd.id)
+            return route.fulfill({ headers: downloads.get(path).headers })
           case '/notes/collections': return ok([])
           case '/knowledge/notes': return ok(pageOf([{ id: 'existing-note', title: 'Unlinked note', version: 3 }]))
           case `/projects/${phd.id}/folders/${folder.id}/tree`: return ok({
@@ -1541,7 +1578,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
             result: { kind: 'save_draft', path: 'uploaded.txt', workspace_location_id: 'fixture-location', revision, draft_deleted: true },
           })
           case `/projects/${phd.id}/updates`: return ok(pageOf([]))
-          case `/projects/${phd.id}/updates/stream`: return route.fulfill({ contentType: 'text/event-stream', body: '' })
+          case '/me/project-updates/stream': return route.fulfill({ contentType: 'text/event-stream', body: '' })
           case `/projects/${phd.id}/public-summary/editor`: return ok({ project_id: phd.id, draft: null, published: null, can_publish: true })
           case '/focus-areas': return ok([])
           case '/sources/gmail/digests': return ok({ digests: [{
@@ -1598,9 +1635,8 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
         }
       })
       await page.goto(baseUrl + base)
-      const navigation = page.locator('[data-project-navigation]')
-      const toggle = navigation.getByRole('button', { name: en ? /Project navigation/ : /项目导航/ })
-      const nav = navigation.locator('nav')
+      // The package's own groups beside the page, or the same entries as one row on a phone.
+      const nav = page.locator(mobile ? '[data-project-tabs]' : 'aside[data-project-navigation] nav')
       const content = page.locator('[data-project-area-content]')
       const overview = en ? 'Overview' : '工作台'
       const applications = en ? 'Applications' : '申请总表'
@@ -1631,7 +1667,6 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       await page.screenshot({ path: `${shots}/phd-history-${locale}-${theme}-${width}.png`, animations: 'disabled' })
       await page.goBack()
       await shortcut.waitFor()
-      if (mobile) await toggle.click()
       assert.deepEqual(await nav.getByRole('link').allTextContents(), en
         ? [overview, applications, 'Opportunities', 'Supervisors', 'Materials', 'Tasks', 'Notes', 'Files & Code', 'Agents', 'Rooms', 'Updates']
         : [overview, applications, '申请机会', '导师联系', '申请材料', '任务看板', '项目笔记', '文件与代码', '项目助手', '讨论室', '项目动态'])
@@ -1814,10 +1849,8 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
         await page.goto(baseUrl + opportunitiesPath)
         await content.getByText(/^Active · .*08:30.*20:00/).first().waitFor()
       }
-      if (mobile) await toggle.click()
       await nav.getByRole('link', { name: en ? 'Updates' : '项目动态', exact: true }).click()
       await content.getByRole('heading', { name: en ? 'Updates' : '项目动态', exact: true }).waitFor()
-      if (mobile) await toggle.click()
       const applicationsLink = nav.getByRole('link', { name: applications, exact: true })
       if (mobile) await applicationsLink.tap()
       else await applicationsLink.press('Enter')
@@ -1825,7 +1858,6 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       await content.locator('#gmail-application-updates').waitFor()
       assert.match(page.url(), /\/plugins\/phd_application\/board$/)
       await page.screenshot({ path: `${shots}/phd-applications-${locale}-${theme}-${width}.png`, animations: 'disabled' })
-      if (mobile) await toggle.click()
       const materialsLink = nav.getByRole('link', { name: en ? 'Materials' : '申请材料', exact: true })
       if (mobile) await materialsLink.tap()
       else await materialsLink.press('Enter')
@@ -1852,6 +1884,14 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       assert.deepEqual(readFileSync(await pdf.path()), originalBytes)
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'no overflow in the original file list')
       await page.screenshot({ path: `${shots}/phd-material-originals-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      // A PDF's name reads it in Rainver; a Word file is only downloaded.
+      assert.equal(await content.getByRole('button', { name: new RegExp(`(Read|阅读).*${existingOriginal.title}`) }).count(), 0)
+      await content.getByRole('button', { name: en ? `Read ${newOriginal.title}` : `阅读 ${newOriginal.title}`, exact: true }).click()
+      await page.waitForURL(url => url.pathname.endsWith('/artifacts/original-pdf') && url.searchParams.get('project_id') === phd.id)
+      await page.locator('.pdfViewer .page canvas').first().waitFor()
+      await page.screenshot({ path: `${shots}/phd-material-pdf-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      await page.getByRole('link', { name: en ? 'Open Project' : '打开项目' }).first().click()
+      await content.getByText('Unlinked note', { exact: false }).or(newDownload).or(content.getByText('existing.txt', { exact: true })).first().waitFor()
       await filesTab.click()
       await content.getByText('existing.txt', { exact: true }).waitFor()
       const manage = content.getByRole('link', { name: en ? 'Manage workspace folders' : '管理工作区文件夹' })
@@ -1872,10 +1912,10 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       await page.waitForURL(url => url.pathname === base + '/files' && url.searchParams.get('path') === 'uploaded.txt')
       await content.getByText(draftBody.trim(), { exact: true }).first().waitFor()
       await content.getByRole('button', { name: /^(History|历史|版本历史)$/ }).click()
-      const history = content.getByRole('dialog', { name: 'File history' })
-      await history.getByRole('button', { name: /file creation/ }).click()
-      await history.getByText('(file did not exist before this revision)', { exact: true }).waitFor()
-      await history.getByRole('button', { name: 'Close', exact: true }).click()
+      const history = content.getByRole('dialog', { name: en ? 'File history' : '文件历史' })
+      await history.getByRole('button', { name: en ? /file creation/ : /创建文件/ }).click()
+      await history.getByText(en ? '(file did not exist before this revision)' : '（这个版本之前没有该文件）', { exact: true }).waitFor()
+      await history.getByRole('button', { name: en ? 'Close' : '关闭', exact: true }).click()
 
       await page.screenshot({ path: `${shots}/phd-material-file-destination-${locale}-${theme}-${width}.png`, animations: 'disabled' })
       phd.current_user_can_write = false
@@ -1887,7 +1927,6 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       assert.equal(await originalUpload.count(), 0)
       phd.current_user_can_write = true
 
-      if (mobile) await toggle.click()
       await nav.getByRole('link', { name: overview, exact: true }).click()
       await shortcut.click()
       const sidecar = page.getByTestId('project-chat-sidecar')
@@ -1910,14 +1949,13 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       await reload.click()
       await shortcut.waitFor()
       await pulse.waitFor({ state: 'detached' })
-      if (mobile) await toggle.click()
       for (const change of ['disable', 'unbind']) {
         if (change === 'disable') enabled = false
         else bound = false
         await page.evaluate(([kind, projectId]) => window.dispatchEvent(kind === 'disable'
           ? new CustomEvent('rainver:plugin-state-changed')
           : new CustomEvent('rainver:project-plugin-bindings-changed', { detail: { projectId } })), [change, phd.id])
-        await nav.getByRole('link', { name: en ? 'Board' : '任务看板', exact: true }).waitFor()
+        await page.locator('[data-project-tabs]').getByRole('link', { name: en ? 'Automations' : '自动化', exact: true }).waitFor()
         await shortcut.waitFor({ state: 'detached' })
         await pulse.waitFor()
         await page.screenshot({ path: `${shots}/phd-${change}-${locale}-${theme}-${width}.png`, animations: 'disabled' })
@@ -2147,7 +2185,7 @@ for (const [locale, width] of [['en', 1280], ['zh-CN', 390]]) {
         const ok = json => route.fulfill({ json })
         const result = data => ok({ status: 'succeeded', data })
         switch (path) {
-          case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled: true, visible: true } } })
+          case '/me/plugins/effective': return ok({ spaces: [{ space_id: space.id, plugins: { [phdPluginId]: { enabled: true, visible: true } } }] })
           case '/plugins': return ok({ items: [{descriptor: phdDescriptor, effective: {enabled: true}}] })
           case '/queries/official_plugin.project_binding.list': return result({project_id: project.id, can_manage: true, items: [{
             plugin_id: phdPluginId, status: 'bound', effective: true, plugin_enabled: true,

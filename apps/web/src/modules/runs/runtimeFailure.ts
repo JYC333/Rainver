@@ -2,7 +2,7 @@ import { RuntimeFailureEvidenceSchema, RuntimeFailureTargetSchema } from '@rainv
 import type { Run } from '../../types/api'
 
 const CODE_CAUSES = {
-  runtime_auth_required: 'auth', subscription_quota_exhausted: 'quota',
+  runtime_auth_required: 'auth', runtime_account_verification_required: 'account_verification', subscription_quota_exhausted: 'quota',
   provider_rate_limit: 'rate_limit', adapter_runtime_error: 'transient',
   sandbox_runner_unavailable: 'host_unavailable', runtime_timeout: 'timeout',
   runtime_stall_timeout: 'timeout', run_timed_out: 'timeout',

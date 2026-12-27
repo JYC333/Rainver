@@ -1,7 +1,7 @@
 import {pgTable,varchar,integer,jsonb,timestamp,unique,foreignKey,check,index} from 'drizzle-orm/pg-core';
 import {sql} from 'drizzle-orm';
 import {spaces} from './spaces.js';
-import {projects} from './projects.js';
+import { projects } from "./coreSchemaTables.js";
 import {sourceGoals,sourceGoalVersions} from './sourceGoals.js';
 import {informationBriefings} from './informationBriefings.js';
 /** Persistent completion barrier for exactly the targets admitted by one

@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {randomUUID} from 'node:crypto';
 import {beforeEach,afterEach,it,expect} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
@@ -8,6 +9,7 @@ import {buildModuleServer} from './support/moduleServer.js';
 import {projectsModule} from '../src/modules/projects/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {loadConfig} from '../src/config.js';
+import {loadRuntimeConfig} from './support/runtimeConfig.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {insertProposalRow} from '../src/modules/proposals/reviewPackets.js';
 import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
@@ -25,7 +27,7 @@ afterEach(async()=>{__setAuthIdentityForTests(null);await app.close();});
 async function workflow(){
  const run=randomUUID(),agent=randomUUID(),asset=randomUUID(),version=randomUUID(),automation=randomUUID(),execution=randomUUID();await seedRun(db.pool,{id:run,agent,version:randomUUID(),space,owner:user});await db.pool.query("UPDATE runs SET status='running',started_at=now(),project_id=$2 WHERE id=$1",[run,project]);
  await db.pool.query("INSERT INTO evolvable_assets(id,space_id,asset_type,asset_key,display_name,owner_scope_type,owner_scope_id,status,metadata_json,created_at,updated_at) VALUES($1,$2,'workflow_template',$1,'PRIVATE workflow','space',$2,'active','{}',now(),now())",[asset,space]);await db.pool.query("INSERT INTO evolvable_asset_versions(id,asset_id,space_id,scope_type,scope_id,version,status,source,content_json,created_at,updated_at) VALUES($1,$2,$3,'space',$3,1,'approved','user_authored','{}',now(),now())",[version,asset,space]);await db.pool.query("INSERT INTO automations(id,space_id,owner_user_id,agent_id,name,trigger_type,status,config_json,project_id,created_at,updated_at) VALUES($1,$2,$3,$4,'PRIVATE automation','manual','active','{}',$5,now(),now())",[automation,space,user,agent,project]);await db.pool.query("INSERT INTO workflow_executions(id,space_id,automation_id,workflow_version_id,status,root_run_id,trigger_type,input_json,definition_json,resolution_trace_json,budget_snapshot_json,responsible_user_id,created_at,updated_at) VALUES($1,$2,$3,$4,'running',$5,'manual','{}','{}','[]','{}',$6,now(),now())",[execution,space,automation,version,run,user]);
- const proposal=await insertProposalRow(db.pool,{spaceId:space,createdByRunId:run,proposalType:'memory_create',title:'PRIVATE staged output',payload:{proposed_content:'PRIVATE content'},rationale:'Fixture',createdByUserId:user,visibility:'private'});const request=await linkProposalOperation(db.pool,{spaceId:space,userId:user},proposal.id);await db.pool.query("UPDATE proposals SET status='staged' WHERE id=$1",[proposal.id]);const job=await new PgJobQueueRepository(db.pool).enqueue({job_type:'agent_run',space_id:space,user_id:user,payload:{run_id:run}});return {run,proposal:proposal.id,request,job:job.id,automation,execution};
+ const proposal=await insertProposalRow(db.pool,{spaceId:space,createdByRunId:run,proposalType:'memory_create',title:'PRIVATE staged output',payload:{proposed_content:'PRIVATE content'},rationale:'Fixture',createdByUserId:user,visibility:'private'});const request=await linkProposalOperation(db.pool,{spaceId:space,userId:user},proposal.id);await db.pool.query("UPDATE proposals SET status='staged' WHERE id=$1",[proposal.id]);const job=await new PgJobQueueRepository(db.pool, settleRunBehindJob).enqueue({job_type:'agent_run',space_id:space,user_id:user,payload:{run_id:run}});return {run,proposal:proposal.id,request,job:job.id,automation,execution};
 }
 async function state(f:Awaited<ReturnType<typeof workflow>>){return (await db.pool.query('SELECT p.status AS project,r.status AS run,a.status AS automation,w.status AS execution,pr.status AS proposal,i.state AS request,j.status AS job FROM projects p JOIN runs r ON r.id=$2 JOIN automations a ON a.id=$3 JOIN workflow_executions w ON w.id=$4 JOIN proposals pr ON pr.id=$5 JOIN operation_idempotency i ON i.id=$6 JOIN jobs j ON j.id=$7 WHERE p.id=$1',[project,f.run,f.automation,f.execution,f.proposal,f.request,f.job])).rows[0];}
 it('edits normal fields via formal and generic entries and preserves archived Project editing/reactivation semantics',async()=>{
@@ -36,7 +38,7 @@ it.each(['project.archive','project.update'])('atomically retires linked Workflo
  const f=await workflow(),body={project_id:project,...(id==='project.update'?{status:'archived'}:{})},r=await call(id,body);expect(r.statusCode,r.body).toBe(200);expect(r.body).not.toContain('PRIVATE');expect(await state(f)).toEqual({project:'archived',run:'cancelled',automation:'paused',execution:'cancelled',proposal:'rejected',request:'rejected',job:'cancelled'});
 });
 it('preserves a live Workflow dispatch until its Host confirms exit',async()=>{
- const f=await workflow(), runs=new PgRunRepository(db.pool), jobs=new PgJobQueueRepository(db.pool);
+ const f=await workflow(), runs=new PgRunRepository(db.pool), jobs=new PgJobQueueRepository(db.pool, settleRunBehindJob);
  const host=randomUUID();
  await seedServerHost(db.pool,{id:host});
  await db.pool.query(`UPDATE runs SET runtime_profile_snapshot_json=jsonb_build_object('execution_host_id',$2::text) WHERE id=$1`,[f.run,host]);
@@ -57,7 +59,7 @@ it('preserves a live Workflow dispatch until its Host confirms exit',async()=>{
  const sent=new Promise<Parameters<HostFrameSink['send']>[0]>(resolve=>{markSent=resolve;});
  const connection:HostFrameSink={send:markSent,close(){}};
  const registry=new JobHandlerRegistry();
- registerAgentRunHandler(registry,loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
+ registerAgentRunHandler(registry,loadRuntimeConfig({SERVER_DATABASE_URL:db.connectionUri}), settleRunBehindJob);
  const worker=new JobWorker(jobs,registry,'stop-worker',[RUN_CANCELLATION_RECONCILE_JOB]);
  sharedHostConnectionRegistry.registerConnection(host,connection);
  try {

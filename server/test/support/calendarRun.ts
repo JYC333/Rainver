@@ -5,6 +5,12 @@ import { buildRunToolGrants } from "../../src/modules/systemActions/runToolGrant
 import { conversationToolGrantInput } from "../../src/modules/systemActions/scenarioToolAllowance.js";
 import { seedConversationMessages, seedRoomManager, seedRun } from "./domainSeeds.js";
 
+/** The Agent as one of the Project's (as the product links it when it joins a Project conversation). */
+export async function linkProjectAgent(pool: Pool, input: { space: string; project: string; agent: string; user: string }): Promise<void> {
+  const { PgProjectAgentRepository } = await import("../../src/modules/projects/projectAgents.js");
+  await new PgProjectAgentRepository(pool).upsertActive({ spaceId: input.space, projectId: input.project, agentId: input.agent, userId: input.user });
+}
+
 export async function seedCalendarRun(
   pool: Pool,
   { space, instructingUser, agentOwner = instructingUser, existingRun, room }:
@@ -24,7 +30,11 @@ export async function seedCalendarRun(
     id, space, owner: agentOwner, agent, version: existingRun?.agent_version_id ?? randomUUID(),
     existingAgent: !!existingRun,
   });
-  if (room) await seedRoomManager(pool, { space, room: room.id, agent });
+  if (room) {
+    await seedRoomManager(pool, { space, room: room.id, agent });
+    // Seating an Agent in a Project's Room makes it one of the Project's Agents (`rooms/rosterService.ts`).
+    await linkProjectAgent(pool, { space, project: room.project, agent, user: instructingUser });
+  }
   await pool.query(
     `INSERT INTO sessions (id, space_id, user_id, agent_id, room_id, project_id, status, created_at, updated_at)
      VALUES ($1,$2,$3,$4,$5,$6,'active',now(),now())`,

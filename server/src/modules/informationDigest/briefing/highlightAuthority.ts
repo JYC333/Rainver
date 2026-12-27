@@ -3,7 +3,7 @@ import {lockReadingMutations} from '../../sources/readingMutationAccess.js';
 import {ReadingPreferences} from '../readingPreferences.js';
 import {PgBriefingRepository} from './repository.js';
 import {comparisonClosure,inputDeps,type ComparisonEntry} from './authorization.js';
-import {canonical} from '../../systemActions/operations/repository.js';
+import { canonical } from "../../systemActions/operations/requestIdentity.js";
 import {scopedBriefing,authorizedHighlight} from './highlight.js';
 import type {BriefingScopeAdapter} from './contract.js';
 

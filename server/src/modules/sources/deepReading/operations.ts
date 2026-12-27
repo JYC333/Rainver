@@ -1,16 +1,17 @@
 import {lockReadingMutation} from '../readingMutationAccess.js';
 import {readingProjectContext} from '../readingMethods/context.js';
-import {requireProcessingItem,assertItemProcessingDispatch,materialItemContext} from '../materialProcessing/items.js';
-import {PgRunRepository} from '../../runs/repository.js';
+import { assertItemProcessingDispatch } from "../materialProcessing/itemDispatchAuthority.js";
+import {requireProcessingItem,materialItemContext} from '../materialProcessing/itemAuthority.js';
+import {readRunRecord} from '../../runs/runRecordRead.js';
 import {assertDeepReadingAccess,deepReadOf} from './contract.js';
 import {SourceObjectRefusal} from '../sourceObjectErrors.js';
 import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../../config.js';
 import {dbPool,HttpError,type Queryable} from '../../routeUtils/common.js';
-import {lockSpaceRole} from '../../spaces/writers.js';
+import {lockSpaceRole} from '../../spaces/roleLock.js';
 import {hidden,markedRefusal} from '../../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../../systemActions/operations/types.js';
-import {ownedDeepReading,requestDeepReadingCancel,finishDeepReadingCancel,startDeepReadingIn} from './service.js';
+import {ownedDeepReading,requestDeepReadingCancel,finishDeepReadingCancel,startDeepReadingIn,prepareDeepReading} from './service.js';
 
 import {assertCurrentActor,assertOperationGrant} from '../../systemActions/operations/actor.js';
 import {registeredPolicyRequest,resolveRegisteredInput} from '../../systemActions/operations/registrationSteps.js';
@@ -70,13 +71,15 @@ export function deepReadingStartRegistration(config:ServerConfig,defs:ReadonlyMa
    if(output.user_id!==a.on_behalf_of_user_id)throw hidden();
    await checkStart(db,output,a);
    if(output.run_id){
-    const run=await new PgRunRepository(db).getRun(a.space_id,output.run_id);
+    const run=await readRunRecord(db, a.space_id,output.run_id);
     if(!run||run.instructed_by_user_id!==a.on_behalf_of_user_id||deepReadOf(run)?.project_id!==output.project_id||materialItemContext(run)?.item_id!==output.item_id)throw hidden();
     await assertDeepReadingAccess(db,run);
     if(!['succeeded','degraded','failed','cancelled','orphaned'].includes(run.status))await assertItemProcessingDispatch(db,config,run);
    }
   },
-  async execute(db,raw,a){const {space_id,project_id,item_id,...input}=raw as Start;return {space_id,project_id,item_id,user_id:a.on_behalf_of_user_id!,...await startDeepReadingIn(db,person(a),project_id,item_id,input)};},
+  // Only for a start `execute` admitted in full and that lacks nothing but the saved PDF's text.
+  async prepare(raw,a){await prepareDeepReading(dbPool(config),config,person(a),(raw as Start).item_id);},
+  async execute(db,raw,a,invocation){const {space_id,project_id,item_id,...input}=raw as Start;return {space_id,project_id,item_id,user_id:a.on_behalf_of_user_id!,...await startDeepReadingIn(db,person(a),project_id,item_id,input,invocation?.mayPrepare===true)};},
   classifyError:error=>error instanceof HttpError?markedRefusal(error,'reading'):error instanceof SourceObjectRefusal?markedRefusal(error,'sources'):undefined,
  };
 }

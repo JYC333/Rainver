@@ -1,7 +1,8 @@
+import { holdPublicAgentNote, publicToAgentsNoteSql } from "../access/noteAgentPrivacy.js";
 import {recordDetailRead} from '../contentAccess/audit.js';
 import {OperationError} from '../systemActions/operations/errors.js';
 import {CandidateMutationError} from './candidateErrors.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {canWriteProject} from '../projects/access.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import { randomUUID } from "node:crypto";
@@ -35,7 +36,7 @@ export class KnowledgeExtractionService {
     const sourceId = requiredString(body.source_id, "source_id");
     const agentId = requiredString(body.agent_id, "agent_id");
     const runtimeProfileId = optionalString(body.runtime_profile_id);
-    if(await contentDecisionFromDb(this.db,identity,'agent',agentId,{includeOversight:false})!=='full')throw new HttpError(404,'Agent not found');
+    if(await contentRowDecision(this.db,identity,'agent',agentId,{includeOversight:false})!=='full')throw new HttpError(404,'Agent not found');
     if(sourceKind!=='experiment_interpretation'&&!await this.currentSourceAccess(this.db,identity,sourceKind,sourceId,projectId))throw new HttpError(404,'Source not found');
     const source = await this.resolveSource(identity, projectId, sourceKind, sourceId);
     if(sourceKind!=='experiment_interpretation'){
@@ -148,7 +149,10 @@ export class KnowledgeExtractionService {
       const active=(await db.query("SELECT 1 FROM users u JOIN space_memberships m ON m.user_id=u.id WHERE u.id=$1 AND u.status='active' AND m.space_id=$2 AND m.status='active'",[who,spaceId])).rows.length>0;
       const project=(await db.query("SELECT status FROM projects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL",[run.project_id,spaceId])).rows[0];
       if(!active||project?.status!=='active'||!await canWriteProject(db,spaceId,run.project_id,who??''))return receipt(0,'authority_revoked');
-      if(!initial.agent_id||!(await db.query("SELECT id FROM agents WHERE id=$1 AND space_id=$2 AND status='active'",[initial.agent_id,spaceId])).rows.length||await contentDecisionFromDb(db,identity,'agent',initial.agent_id,{includeOversight:false})!=='full')return receipt(0,'agent_unavailable');
+      if(!initial.agent_id||!(await db.query("SELECT id FROM agents WHERE id=$1 AND space_id=$2 AND status='active'",[initial.agent_id,spaceId])).rows.length||await contentRowDecision(db,identity,'agent',initial.agent_id,{includeOversight:false})!=='full')return receipt(0,'agent_unavailable');
+      if (workflowInput.source_kind === "note" && !await holdPublicAgentNote(db, spaceId, String(workflowInput.source_id))) {
+        return receipt(0, "source_unavailable");
+      }
       const current=await this.currentSourceAccess(db,identity,String(workflowInput.source_kind),String(workflowInput.source_id),run.project_id);
       if(!current)return receipt(0,'source_unavailable');
       const candidates = Array.isArray(runOutputResult(run.output_json).knowledge_candidates)
@@ -200,13 +204,13 @@ export class KnowledgeExtractionService {
     const active=(await this.db.query("SELECT 1 FROM users u JOIN space_memberships m ON m.user_id=u.id WHERE u.id=$1 AND u.status='active' AND m.space_id=$2 AND m.status='active'",[who,run.space_id])).rows.length>0;
     const project=(await this.db.query('SELECT status FROM projects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL',[run.project_id,run.space_id])).rows[0];
     const agent=(await this.db.query("SELECT id FROM agents WHERE id=$1 AND space_id=$2 AND status='active'",[run.agent_id,run.space_id])).rows[0];
-    if(!active||!source||project?.status!=='active'||!run.project_id||!await canWriteProject(this.db,run.space_id,run.project_id,identity.userId)||!agent||await contentDecisionFromDb(this.db,identity,'agent',String(run.agent_id),{includeOversight:false})!=='full'||source.visibility!=='space_shared'&&run.visibility!=='private')throw new HttpError(403,'Knowledge extraction authorization changed; start a new extraction');
+    if(!active||!source||project?.status!=='active'||!run.project_id||!await canWriteProject(this.db,run.space_id,run.project_id,identity.userId)||!agent||await contentRowDecision(this.db,identity,'agent',String(run.agent_id),{includeOversight:false})!=='full'||source.visibility!=='space_shared'&&run.visibility!=='private')throw new HttpError(403,'Knowledge extraction authorization changed; start a new extraction');
   }
 
   private async currentSourceAccess(db:Queryable,identity:SpaceUserIdentity,kind:string,id:string,projectId:string):Promise<{visibility:string;owner_user_id:string|null}|null>{
     if(kind==='experiment_interpretation')return (await db.query<{visibility:string;owner_user_id:null}>("SELECT 'space_shared' AS visibility,NULL::varchar AS owner_user_id FROM experiment_interpretations WHERE id=$1 AND space_id=$2 AND project_id=$3 AND status='converted'",[id,identity.spaceId,projectId])).rows[0]??null;
-    const row=(await db.query<{visibility:string;owner_user_id:string|null}>("SELECT visibility,owner_user_id FROM space_objects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL",[id,identity.spaceId])).rows[0];
-    if(!row||await contentDecisionFromDb(db,identity,'space_object',id,{includeOversight:false})!=='full')return null;return row;
+    const row=(await db.query<{visibility:string;owner_user_id:string|null}>(`SELECT visibility,owner_user_id FROM space_objects o WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL AND ${publicToAgentsNoteSql("o.space_id","o.id")}`,[id,identity.spaceId])).rows[0];
+    if(!row||await contentRowDecision(db,identity,'space_object',id,{includeOversight:false})!=='full')return null;return row;
   }
 
   private async resolveSource(
@@ -222,7 +226,8 @@ export class KnowledgeExtractionService {
       }>(
         `SELECT nr.id AS revision_id,nr.version,nr.content_hash,nr.normalized_text,so.visibility,so.owner_user_id
            FROM note_revisions nr JOIN space_objects so ON so.id=nr.note_id AND so.space_id=nr.space_id
-          WHERE nr.note_id=$1 AND nr.space_id=$2 AND ${contentReadSql("space_object", "so", "$3")}
+          WHERE nr.note_id=$1 AND nr.space_id=$2 AND ${publicToAgentsNoteSql("nr.space_id","nr.note_id")}
+            AND ${contentReadSql("space_object", "so", "$3")}
           ORDER BY nr.version DESC LIMIT 1`,
         [sourceId, identity.spaceId, identity.userId],
       );

@@ -1,13 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  applyResearchStatePatch,
-  deriveStepStates,
-  researchStage,
-  researchStageIndex,
-  researchState,
-  type ResearchOperationState,
-  type ResearchStage,
-} from "../src/modules/projectResearch/operationProjection.js";
+import { applyResearchStatePatch, deriveStepStates, researchStageIndex, type ResearchOperationState, type ResearchStage } from "../src/modules/projectResearch/operationProjection.js";
+import { researchStage, researchState } from "../src/modules/projectResearch/operationState.js";
 
 function state(current_stage: ResearchStage, stage_state: ResearchOperationState["stage_state"] = "running"): ResearchOperationState {
   return {

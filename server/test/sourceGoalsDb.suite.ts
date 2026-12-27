@@ -1,3 +1,4 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import {adminSession} from './support/adminSession.js';
 import {withDbTransaction} from '../src/modules/routeUtils/common.js';
 import {previewNow} from './support/sourceGoalPreview.js';
@@ -30,7 +31,8 @@ import {seedCustomSourceWorld,upsertCustomSourceSpacePolicy} from './support/cus
 import {queueSourceGoalAgent} from '../src/modules/sources/goals/agent.js';
 import {seedServerHost,seedProjectMainlineRoom,seedRun} from './support/domainSeeds.js';
 import {sourcePolicyEnvelope} from './support/customSourceFixtures.js';
-import {loadConfig,type ServerConfig} from '../src/config.js';
+import { type ServerConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import {SourceRecipeCreateService} from '../src/modules/sources/sourceRecipes/recipeCreateService.js';
 import {SourceRecipeDryRunService} from '../src/modules/sources/sourceRecipes/recipeDryRunService.js';
 import {SourceGoalService,type GoalExecutionPort} from '../src/modules/sources/goals/service.js';
@@ -82,7 +84,7 @@ beforeEach(async()=>{vi.restoreAllMocks();
  if(!db.available)return;
  await resetTables(db.pool,['source_request_quota_state','spaces','users','source_provider_connectors','source_providers','source_connectors'],{cascade:true});await seedCustomSourceWorld(db.pool,identity);await db.pool.query(`UPDATE spaces SET type='personal' WHERE id=$1`,[identity.spaceId]);
  await syncBuiltinPrompts(db.pool,loadConfig({}).catalogRoot,['reading.project_investigation']);
- root=await mkdtemp(join(tmpdir(),'source-goals-test-'));config={...loadConfig({}),databaseUrl:db.connectionUri,rainverHome:root,artifactStorageRoot:join(root,'artifacts')};
+ root=await mkdtemp(join(tmpdir(),'source-goals-test-'));config=runtimeConfig({...loadConfig({}),databaseUrl:db.connectionUri,rainverHome:root,artifactStorageRoot:join(root,'artifacts')});
  await upsertCustomSourceSpacePolicy(db.pool,identity.spaceId,{default_capture_policy:'reference_only',default_retention_policy:'metadata_only',same_envelope_repair_auto_apply:true});
  runId=randomUUID();await seedRun(db.pool,{id:runId,space:identity.spaceId,owner:identity.userId,agent:'goal-agent',version:'goal-agent-version'});
  profile=(await db.pool.query<{id:string}>(`SELECT id FROM agent_runtime_profiles WHERE agent_id='goal-agent'`)).rows[0].id;
@@ -637,6 +639,75 @@ it('leaves the successor native materialization intact when the first claim expi
  expect(result.rows[0]).toEqual({status:'succeeded',binding_status:'active',error:null});
  expect((await db.pool.query('SELECT count(*)::int n FROM source_items')).rows[0].n).toBe(1);
 });
+it.for(['none','paused','reclaimed','revised'] as const)('drops a native result whose Project was archived before it landed: the run fails with the work code, nothing is written, paused, revoked or announced; its binding is schedulable again unless it changed meanwhile (%s), and collects after the unarchive',async (interference,ctx)=>{
+ if(!db.available)return ctx.skip();
+ const {real,v}=await nativePlan();
+ await real.follow(identity,goalId,{version_id:v.id,idempotency_key:'archived-native'});
+ await runSourceGoalTick(db.pool,config,goalId,identity.spaceId,new SourceGoalExecutor(db.pool,config));
+ const run=(await real.read(identity,goalId)).native_runs[0].id;
+ await finishNative(run);
+ const project=randomUUID();
+ await db.pool.query("INSERT INTO projects(id,space_id,owner_user_id,name,status,created_at,updated_at) VALUES($1,$2,$3,'Archived Reading','active',now(),now())",[project,identity.spaceId,identity.userId]);
+ const notices=async()=>Number((await db.pool.query("SELECT count(*) FROM activity_records WHERE space_id=$1 AND activity_type='operational_alert'",[identity.spaceId])).rows[0].count);
+ const before=await notices();
+ const {reconcileNativeSearch}=await import('../src/modules/sources/goals/nativeSearchResults.js');
+ const binding=async()=>(await db.pool.query('SELECT id,status,revision,lease_token FROM source_goal_bindings WHERE goal_id=$1',[goalId])).rows[0];
+ const claimed=await binding();
+ expect(claimed.status).toBe('collecting');
+ const otherClaim=randomUUID();
+ // The result was accepted and claimed for landing; then — before it lands — its topic's Project is archived (and, per
+ // case, its binding is stopped, claimed by another round or changed meanwhile).
+ let archived=false;
+ const pool=new Proxy(db.pool,{get(target,key){
+  if(key==='query')return async(sql:string,args?:unknown[])=>{
+   if(!archived&&sql.startsWith('SELECT owner_user_id,project_id,status FROM source_goals')){
+    archived=true;
+    // A Project topic on its owner's Source in that Project (the authority fingerprint follows the Source's Project).
+    await target.query('UPDATE source_goals SET project_id=$2 WHERE id=$1',[goalId,project]);
+    const spec=(await target.query('SELECT spec_json FROM source_goal_bindings WHERE id=$1',[claimed.id])).rows[0].spec_json;
+    await target.query('UPDATE source_connections SET project_id=$2 WHERE id=$1',[spec.source_connection_id,project]);
+    const {goalSourceRow,goalSourceFingerprint}=await import('../src/modules/sources/goals/access.js');
+    await target.query("UPDATE source_goal_bindings SET fixture_json=jsonb_set(fixture_json,'{authority_sha256}',to_jsonb($2::text)) WHERE id=$1",[claimed.id,goalSourceFingerprint((await goalSourceRow(target,identity.spaceId,spec))!)]);
+    await target.query("UPDATE projects SET status='archived' WHERE id=$1",[project]);
+    if(interference==='paused')await target.query("UPDATE source_goal_bindings SET status='paused' WHERE id=$1",[claimed.id]);
+    if(interference==='reclaimed')await target.query("UPDATE source_goal_bindings SET lease_token=$2,lease_until=now()+interval '5 minutes' WHERE id=$1",[claimed.id,otherClaim]);
+    if(interference==='revised')await target.query('UPDATE source_goal_bindings SET revision=revision+1 WHERE id=$1',[claimed.id]);
+   }
+   return target.query(sql,args);
+  };
+  const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;
+ }});
+ await reconcileNativeSearch(pool,config,goalId);
+ expect(archived).toBe(true);
+ const result=await db.pool.query(`SELECT r.id,r.status,r.result_json->>'error' AS error
+  FROM source_goal_runs r WHERE r.result_json->>'native_run_id'=$1`,[run]);
+ expect(result.rows[0]).toMatchObject({status:'failed',error:'work_project_not_active'});
+ // Only this claim's own collection ends: a stop, another claim or a new revision meanwhile is left as it is.
+ const after=await binding();
+ if(interference==='none')expect(after).toMatchObject({status:'active',revision:claimed.revision,lease_token:null});
+ if(interference==='paused')expect(after).toMatchObject({status:'paused',lease_token:null});
+ if(interference==='reclaimed')expect(after).toMatchObject({status:'collecting',lease_token:otherClaim});
+ if(interference==='revised')expect(after).toMatchObject({status:'collecting',revision:claimed.revision+1,lease_token:null});
+ expect((await db.pool.query('SELECT count(*)::int n FROM source_items')).rows[0].n).toBe(0);
+ expect(await notices()).toBe(before);
+ expect((await db.pool.query("SELECT outcome,failure_code FROM work_run_records WHERE item_id=$1 AND run_key=$2",[goalId,`source_goal_run:${result.rows[0].id}`])).rows)
+  .toEqual([{outcome:'unverified',failure_code:null}]);
+ // Settled once: a later reconcile finds nothing left to land.
+ await reconcileNativeSearch(db.pool,config,goalId);
+ expect((await db.pool.query('SELECT count(*)::int n FROM source_items')).rows[0].n).toBe(0);
+ if(interference!=='none')return;
+ // While archived, a due round starts nothing; once the Project is active again the same binding collects and lands.
+ expect(await runSourceGoalTick(db.pool,config,goalId,identity.spaceId,new SourceGoalExecutor(db.pool,config))).toEqual({status:'refused',error:'work_project_not_active'});
+ expect((await real.read(identity,goalId)).native_runs.filter(r=>r.id!==run)).toEqual([]);
+ await db.pool.query("UPDATE projects SET status='active' WHERE id=$1",[project]);
+ await runSourceGoalTick(db.pool,config,goalId,identity.spaceId,new SourceGoalExecutor(db.pool,config));
+ const next=(await real.read(identity,goalId)).native_runs.find(r=>r.id!==run)!;
+ expect(next).toMatchObject({status:'queued'});
+ await finishNative(next.id);
+ await reconcileNativeSearch(db.pool,config,goalId);
+ expect((await db.pool.query('SELECT count(*)::int n FROM source_items')).rows[0].n).toBe(1);
+ expect(await binding()).toMatchObject({status:'active',lease_token:null});
+});
 it('native search fails closed without the bound action submission; chat text cannot satisfy the preview',async ctx=>{
  if(!db.available)return ctx.skip();const {real,v}=await nativePlan();await previewNow(real,identity,goalId,v.id,AbortSignal.timeout(10000));let read=await recoverNativeThenRead(real,identity,goalId);await finishNative(read.native_runs[0].id,false);read=await recoverNativeThenRead(real,identity,goalId);expect(read.previews[0].status).toBe('partial');expect(read.previews[0].result_json.contributions[0].error).toBe('source_material_submission_missing');expect((await db.pool.query('SELECT count(*)::int n FROM source_items')).rows[0].n).toBe(0);
 });
@@ -914,7 +985,7 @@ it('cancelling a queued material operation preserves the original item and preve
 });
 it.for(['html','pdf_text','pdf_snapshot'] as const)('ordinary %s extraction uses the shared real document writer',async(kind,ctx)=>{
  if(!db.available)return ctx.skip();const item=await savedMaterialForProcessing();const {simplePdfBytes}=await import('./fixtures/simplePdf.js');const upstream=await startMockUpstream((_request,response)=>{response.writeHead(200,{'content-type':kind==='html'?'text/html':kind==='pdf_text'?'text/plain':'application/pdf'});response.end(kind==='html'?'<html><body><article><h1>Robotics extracted article</h1><p>Article text.</p><img src="/image.png"></article></body></html>':simplePdfBytes('Robotics PDF body'));});
- try{const url=upstream.baseUrl+'/article';await db.pool.query('UPDATE source_items SET source_uri=$2,canonical_uri=$2 WHERE id=$1',[item.id,url]);if(kind==='pdf_snapshot')await db.pool.query("UPDATE source_connections SET capture_policy='archive_original',policy_json=jsonb_set(policy_json,'{retention_policy}','\"full_snapshot\"') WHERE id=$1",[item.connection_id]);const jobId=randomUUID();await db.pool.query("INSERT INTO extraction_jobs(id,space_id,connection_id,source_item_id,job_type,status,metadata_json,created_at) VALUES($1,$2,$3,$4,$5,'pending','{}'::jsonb,now())",[jobId,identity.spaceId,item.connection_id,item.id,kind==='pdf_snapshot'?'snapshot':'extract_text']);const {SourceExtractionWorker}=await import('../src/modules/sources/extractionWorker.js');const result=await new SourceExtractionWorker(db.pool,config,fixtureServerGuard).runPendingJob(jobId,identity.spaceId);expect(result.status).toBe('succeeded');const {PgReaderRepository}=await import('../src/modules/reader/repository.js');const doc=await new PgReaderRepository(db.pool,config).getDocument(identity,'source_item',item.id);expect(doc?.plain_text).toContain(kind==='html'?'Article text.':'Robotics PDF body');const artifacts=(await db.pool.query("SELECT content,storage_path,mime_type FROM artifacts WHERE id=(SELECT extracted_artifact_id FROM source_items WHERE id=$1)",[item.id])).rows;expect(artifacts).toHaveLength(1);expect(JSON.parse(artifacts[0].content).extraction_method).toBe(kind==='html'?'structured_html_v1':'pdf_text_v1');if(kind!=='html')expect((await db.pool.query("SELECT count(*)::int n FROM source_snapshots WHERE source_item_id=$1 AND snapshot_type='raw'",[item.id])).rows[0].n).toBe(1);
+ try{const url=upstream.baseUrl+'/article';await db.pool.query('UPDATE source_items SET source_uri=$2,canonical_uri=$2 WHERE id=$1',[item.id,url]);if(kind==='pdf_snapshot')await db.pool.query("UPDATE source_connections SET capture_policy='archive_original',policy_json=jsonb_set(policy_json,'{retention_policy}','\"full_snapshot\"') WHERE id=$1",[item.connection_id]);const jobId=randomUUID();await db.pool.query("INSERT INTO extraction_jobs(id,space_id,connection_id,source_item_id,job_type,status,metadata_json,created_at) VALUES($1,$2,$3,$4,$5,'pending',$6::jsonb,now())",[jobId,identity.spaceId,item.connection_id,item.id,kind==='pdf_snapshot'?'snapshot':'extract_text',JSON.stringify(kind==='html'?{}:{text_requested:true,text_requesters:[identity.userId]})]);const {SourceExtractionWorker}=await import('../src/modules/sources/extractionWorker.js');const result=await new SourceExtractionWorker(db.pool,config,fixtureServerGuard).runPendingJob(jobId,identity.spaceId);expect(result.status).toBe('succeeded');const {PgReaderRepository}=await import('../src/modules/reader/repository.js');const doc=await new PgReaderRepository(db.pool,config).getDocument(identity,'source_item',item.id);expect(doc?.plain_text).toContain(kind==='html'?'Article text.':'Robotics PDF body');const artifacts=(await db.pool.query("SELECT content,storage_path,mime_type FROM artifacts WHERE id=(SELECT extracted_artifact_id FROM source_items WHERE id=$1)",[item.id])).rows;expect(artifacts).toHaveLength(1);expect(JSON.parse(artifacts[0].content).extraction_method).toBe(kind==='html'?'structured_html_v1':'pdf_text_v1');if(kind!=='html')expect((await db.pool.query("SELECT count(*)::int n FROM source_snapshots WHERE source_item_id=$1 AND snapshot_type='raw'",[item.id])).rows[0].n).toBe(1);
  }finally{await upstream.close();}
 });
 
@@ -1987,7 +2058,8 @@ it('Following rereading keeps its admitted purpose, refuses changed context, and
  const draft=randomUUID();
  await db.pool.query(`INSERT INTO source_goal_versions(id,space_id,goal_id,revision,plan_json,created_by_run_id) SELECT $1,space_id,goal_id,revision+1,jsonb_set(plan_json,'{analysis_brief}','"UNAPPROVED_DRAFT_BRIEF"'),created_by_run_id FROM source_goal_versions WHERE id=$2`,[draft,active]);
  await db.pool.query('UPDATE source_goals SET current_version_id=$2 WHERE id=$1',[goalId,draft]);
- const {MaterialItemProcessingService,assertItemProcessingDispatch}=await import('../src/modules/sources/materialProcessing/items.js');
+ const {MaterialItemProcessingService}=await import('../src/modules/sources/materialProcessing/items.js');
+ const {assertItemProcessingDispatch}=await import('../src/modules/sources/materialProcessing/itemDispatchAuthority.js');
  const service=new MaterialItemProcessingService(db.pool,config),queued=await service.start(identity,item.id,{investigation:true});
  const run=await runningMaterial(queued.run_id!);
  const prompt=(await db.pool.query('SELECT prompt FROM runs WHERE id=$1',[run.id])).rows[0].prompt;
@@ -2159,10 +2231,9 @@ for(const kind of ['scope','scheduler','source-paused','lease','repair'] as cons
  const view=await readBindingReconfirmation(db.pool,config,identity,goalId,b.id);
  if(kind==='scope')await db.pool.query("UPDATE source_channels SET endpoint_url=endpoint_url||'?changed' WHERE id=$1",[s.source_channel_id]);
  if(kind==='scheduler'){
-  // The Channel's scan state row appears with its first scan; a row appearing or becoming due is drift either way.
+  // The Channel's scan state row appears with its first scan: drift since the view was read.
   const {recordChannelScanState}=await import('../src/modules/sources/sourceConnectionScheduler.js');
   await recordChannelScanState(db.pool,{channel:{id:s.source_channel_id!,space_id:identity.spaceId,owner_user_id:identity.userId}});
-  await db.pool.query("UPDATE scheduler_tasks SET status='active',next_run_at=now() WHERE task_key=$1 AND task_type='source_channel_scan'",[s.source_channel_id]);
  }
  if(kind==='source-paused')await db.pool.query("UPDATE source_connections SET status='paused' WHERE id=$1",[s.source_connection_id]);
  if(kind==='lease')await db.pool.query("UPDATE source_goal_bindings SET lease_token='in-flight' WHERE id=$1",[b.id]);
@@ -2364,6 +2435,26 @@ it('a binding lease that expires while materialization waits for the Goal lock c
   expect((await db.pool.query('SELECT id FROM source_goal_items WHERE goal_id=$1',[goalId])).rows).toEqual([]);
   expect((await db.pool.query('SELECT cursor_json FROM source_goal_bindings WHERE id=$1',[b.id])).rows[0].cursor_json).toEqual(b.cursor_json);
  }finally{await holder.query('ROLLBACK').catch(()=>undefined);holder.release();await collecting;await run.cleanup();}
+});
+
+it('stores the PDF that enriches a known item of a personal Agent search, beside links and items it leaves alone',async ctx=>{
+ if(!db.available)return ctx.skip();await readyNative();
+ const {materializeGoalBatch}=await import('../src/modules/sources/goals/materialization.js');const {pdf}=await import('./support/fileWorld.js');const {writeFile}=await import('node:fs/promises');
+ const g=await requireGoal(db.pool,identity,goalId,true);
+ const b=(await db.pool.query<import('../src/modules/sources/goals/worker.js').GoalBindingRow>('SELECT * FROM source_goal_bindings WHERE goal_id=$1',[goalId])).rows[0];
+ const known=async(id:string,state:string)=>db.pool.query(`INSERT INTO source_items(id,space_id,connection_id,owner_user_id,visibility,item_type,title,source_uri,source_external_id,first_seen_at,last_seen_at,content_state,retention_policy,created_at,updated_at)
+   VALUES($1::text,$2,$3,$4,'private','external_url','Known','https://fixture.test/'||$1::text,$1::text,now(),now(),$5,'metadata_only',now(),now())`,[id,identity.spaceId,b.spec_json.source_connection_id,identity.userId,state]);
+ await known('saved-link','metadata_only');await known('saved-body','content_saved');
+ for(const id of ['saved-link','saved-body'])await writeFile(join(root,id+'.pdf'),pdf(id));
+ const withPdf=(id:string)=>({...item(id),snapshots:[{snapshot_type:'raw',file_path:id+'.pdf',mime_type:'application/pdf'}]});
+ const token=randomUUID(),audit=randomUUID();
+ await db.pool.query("UPDATE source_goal_bindings SET lease_token=$2,lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1",[b.id,token]);
+ await db.pool.query("INSERT INTO source_goal_runs(id,space_id,goal_id,version_id,binding_id,status) VALUES($1,$2,$3,$4,$5,'running')",[audit,identity.spaceId,goalId,g.active_version_id,b.id]);
+ await materializeGoalBatch(db.pool,config,g,b,token,audit,{output:{contract_version:'custom_source.handler_output.v1',items:[withPdf('saved-link'),withPdf('saved-body'),{...item('elsewhere'),source_uri:'https://elsewhere.test/robotics'}]},
+  fixture:null,source_kind:'search',cursor:{},filesRoot:root,cleanup:async()=>{},envelope:sourcePolicyEnvelope({allowed_network_origins:['https://fixture.test'],retention_policy:'full_snapshot',capture_policy:'archive_original'})} as never);
+ expect((await db.pool.query('SELECT s.source_item_id,v.ordinal FROM source_snapshots s JOIN artifacts a ON a.id=s.artifact_id JOIN file_versions v ON v.id=a.file_version_id')).rows).toEqual([{source_item_id:'saved-link',ordinal:1}]);
+ expect((await db.pool.query("SELECT state FROM file_ingests")).rows).toEqual([{state:'committed'}]);
+ expect((await db.pool.query("SELECT count(*)::int n FROM source_items WHERE source_external_id='elsewhere'")).rows[0].n).toBe(1);
 });
 
 it('lets the planning Agent add an owner-authorized public Source to a running follow at once and leaves any other change for the owner',async ctx=>{

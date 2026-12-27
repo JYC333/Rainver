@@ -1,12 +1,13 @@
 import { toast } from 'sonner'
 import { clearTabResidue } from '../../../lib/sessionResidue'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectBoardPage from '../board/ProjectBoardPage'
 import { ApiRequestError, projectsApi, tasksApi } from '../../../api/client'
 import { blockedCompletion, completionReasonLabel, moveCardStatus } from '../board/completionOverride'
 import type { ProjectBoard, ProjectBoardCard } from '../../../types/api'
+import { fakeProjectStream } from '../../../test/projectStream'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
 vi.mock('../../../contexts/SpaceContext', () => ({
@@ -101,6 +102,7 @@ const board: ProjectBoard = {
 function renderBoard() {
   return render(
     <MemoryRouter initialEntries={['/projects/project-1/board']}>
+      <Link to="/projects/project-2/board">Other Project</Link>
       <Routes>
         <Route path="/projects/:projectId/board" element={<ProjectBoardPage />} />
       </Routes>
@@ -110,6 +112,7 @@ function renderBoard() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  fakeProjectStream(projectsApi.streamUpdates)
   vi.mocked(projectsApi.getBoard).mockResolvedValue(board)
   vi.mocked(tasksApi.delete).mockResolvedValue({status:'succeeded',data:{}} as never)
   vi.mocked(tasksApi.moveToColumn).mockResolvedValue({status:'succeeded',data:{}} as never)
@@ -204,12 +207,11 @@ it('keeps a newer live Board read when the initial response arrives last', async
 
 describe('Project Board', () => {
   it('re-reads the Board on a Project event and foreground return without a skeleton',async()=>{
-    let changed:(frame:{type:'changed'})=>void=()=>{}
-    vi.mocked(projectsApi.streamUpdates).mockImplementation(async(_project,emit)=>{changed=emit;await new Promise<void>(()=>{})})
+    const stream=fakeProjectStream(projectsApi.streamUpdates,{ready:true})
     renderBoard()
     await waitFor(()=>expect(screen.getByText('Run the depth repair')).toBeInTheDocument())
     expect(projectsApi.getBoard).toHaveBeenCalledTimes(1)
-    changed({type:'changed'})
+    stream.say('changed')
     await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
     expect(screen.getByText('Run the depth repair')).toBeInTheDocument()
     document.dispatchEvent(new Event('visibilitychange'))
@@ -527,6 +529,284 @@ describe('Project Board', () => {
     expect(vi.mocked(projectsApi.configureBoardCommand).mock.calls[1]![1]).toMatchObject({moves:{in_progress:'ready'}})
   })
 
+  const changeMeaning=(column:string,to:string)=>{
+    fireEvent.click(screen.getByRole('button',{name:`Status meaning for ${column}`}))
+    fireEvent.click(screen.getByRole('option',{name:to}))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'Save'}))
+  }
+  const deferredRead=()=>{
+    let settle!:{resolve:(value:ProjectBoard)=>void;reject:(error:unknown)=>void}
+    vi.mocked(projectsApi.getBoard).mockImplementationOnce(()=>new Promise((resolve,reject)=>{settle={resolve,reject}}))
+    return ()=>settle
+  }
+
+  it('sends nothing against the old columns between a saved column change and the read of the new ones', async () => {
+    renderBoard()
+    await screen.findByText('Draft the protocol')
+    const read=deferredRead()
+    changeMeaning('In Progress','Blocked')
+    await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(projectsApi.getBoard).toHaveBeenCalledTimes(2)
+    // Saved, but the Board still draws the revision that save replaced.
+    for(const name of ['Status meaning for Ready','Column actions for Ready','Rename column Ready','Move column Ready','New Task in Ready','New Task'])expect(screen.getByRole('button',{name})).toBeDisabled()
+    act(()=>dnd.onDragEnd?.({active:{id:'column:ready',data:{current:{type:'column',key:'ready'}}},over:{id:'done'}}))
+    drop('task-ready','in_progress')
+    expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1)
+    expect(tasksApi.moveToColumn).not.toHaveBeenCalled()
+    await act(async()=>read().resolve({...board,columns_revision:'second'}))
+    changeMeaning('Ready','Inbox')
+    await waitFor(()=>expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(projectsApi.configureBoardCommand).mock.calls.map(call=>(call[1] as {revision:string}).revision)).toEqual(['fixture','second'])
+  })
+
+  it('does not take a read sent before a refused creation for the new columns', async () => {
+    renderBoard()
+    await screen.findByText('Draft the protocol')
+    fireEvent.click(screen.getByRole('button',{name:'New Task in Ready'}))
+    fireEvent.change(screen.getByLabelText('What needs to be done?'),{target:{value:'Synthetic task'}})
+    const earlier=deferredRead()
+    fireEvent.focus(window)
+    await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
+    const later=deferredRead()
+    vi.mocked(tasksApi.create).mockRejectedValueOnce(new ApiRequestError('Board columns changed',409))
+    fireEvent.click(screen.getByRole('button',{name:'Create Task'}))
+    await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenCalledTimes(3))
+    const meaning=()=>screen.getByRole('button',{name:'Status meaning for Ready',hidden:true})
+    await act(async()=>earlier().resolve(board))
+    expect(meaning()).toBeDisabled()
+    await act(async()=>later().resolve({...board,columns_revision:'second'}))
+    expect(meaning()).toBeEnabled()
+  })
+
+  it('offers a retry when the new columns cannot be read, and is usable again after it', async () => {
+    renderBoard()
+    await screen.findByText('Draft the protocol')
+    vi.mocked(projectsApi.getBoard).mockRejectedValueOnce(new Error('offline'))
+    changeMeaning('Ready','Inbox')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Changes saved.')
+    expect(screen.getByRole('button',{name:'Status meaning for Ready'})).toBeDisabled()
+    vi.mocked(projectsApi.getBoard).mockResolvedValueOnce({...board,columns_revision:'second'})
+    fireEvent.click(screen.getByRole('button',{name:'Retry refresh'}))
+    await waitFor(()=>expect(screen.getByRole('button',{name:'Status meaning for Ready'})).toBeEnabled())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('reads the Board again after a refused revision, and its dialog can be left while that read fails', async () => {
+    renderBoard()
+    await screen.findByText('Draft the protocol')
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(new ApiRequestError('The Board changed',409))
+    const read=deferredRead()
+    changeMeaning('Ready','Inbox')
+    const dialog=screen.getByRole('dialog')
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('The Board changed')
+    expect(within(dialog).getByRole('button',{name:'Save'})).toBeDisabled()
+    await act(async()=>read().reject(new Error('offline')))
+    fireEvent.click(within(dialog).getByRole('button',{name:'Cancel'}))
+    await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(screen.getByRole('alert')).toHaveTextContent('The Board changed elsewhere.')
+    expect(screen.getByRole('button',{name:'Status meaning for Ready'})).toBeDisabled()
+    // The Board may have become read-only since: the read decides, and nothing stays locked behind it.
+    vi.mocked(projectsApi.getBoard).mockResolvedValueOnce({...board,columns_revision:'second',viewer_can_write:false})
+    fireEvent.click(screen.getByRole('button',{name:'Retry refresh'}))
+    await waitFor(()=>expect(screen.queryByRole('button',{name:'Status meaning for Ready'})).not.toBeInTheDocument())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1)
+  })
+
+  const conflict=()=>new ApiRequestError('Board columns changed',409)
+  const submitTask=()=>fireEvent.submit(screen.getByLabelText('What needs to be done?').closest('form')!)
+  const pick=(label:string,option:string)=>{
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:label}))
+    fireEvent.click(screen.getByRole('option',{name:option}))
+  }
+  /** Leaves the create dialog open on a creation the server refused, with the read that follows it still held. */
+  const refusedCreation=async()=>{
+    renderBoard()
+    fireEvent.click(await screen.findByRole('button',{name:'New Task in In Progress'}))
+    fireEvent.change(screen.getByLabelText('What needs to be done?'),{target:{value:'Synthetic task'}})
+    const read=deferredRead()
+    vi.mocked(tasksApi.create).mockRejectedValueOnce(conflict())
+    submitTask()
+    await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
+    await waitFor(()=>expect(screen.getByRole('button',{name:'Create Task'})).toBeEnabled())
+    return read
+  }
+  const settle=()=>act(async()=>{await Promise.resolve()})
+  const expectDraft=()=>expect(screen.getByLabelText('What needs to be done?')).toHaveValue('Synthetic task')
+
+  it('sends a refused creation again only to a column chosen from the ones read since', async () => {
+    vi.mocked(tasksApi.create).mockResolvedValue({id:'task-new'} as never)
+    const read=await refusedCreation()
+    // Not while the new columns are on their way.
+    submitTask()
+    await settle()
+    expect(toast.error).toHaveBeenLastCalledWith('The columns are being updated. Try again in a moment.')
+    expect(tasksApi.create).toHaveBeenCalledTimes(1)
+    await act(async()=>read().resolve({...board,columns_revision:'second'}))
+    // Nor to the old choice once they are here, though a column of that name is still among them.
+    submitTask()
+    await settle()
+    expect(toast.error).toHaveBeenLastCalledWith('The columns have changed. Choose again to continue.')
+    expect(tasksApi.create).toHaveBeenCalledTimes(1)
+    expectDraft()
+    pick('Column','Waiting')
+    // Two submits before the first is answered are one creation.
+    submitTask()
+    submitTask()
+    await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(tasksApi.create).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(tasksApi.create).mock.calls[1]![0]).toMatchObject({title:'Synthetic task',board_column:{column_key:'waiting_for_review',columns_revision:'second'}})
+  })
+
+  it('does not move a refused creation to another column when its own was deleted', async () => {
+    const read=await refusedCreation()
+    await act(async()=>read().resolve({...board,columns_revision:'second',columns:board.columns.filter(c=>c.key!=='in_progress')}))
+    submitTask()
+    await settle()
+    expect(tasksApi.create).toHaveBeenCalledTimes(1)
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'Column'}))
+    expect(screen.getAllByRole('option').map(option=>option.textContent)).toEqual(['Choose a column','Ready','Waiting'])
+    // A choice is only good for the columns it was made from.
+    fireEvent.click(screen.getByRole('option',{name:'Ready'}))
+    vi.mocked(projectsApi.getBoard).mockResolvedValueOnce({...board,columns_revision:'third'})
+    fireEvent.focus(window)
+    await waitFor(()=>expect(within(screen.getByRole('dialog')).getByRole('button',{name:'Column'})).toHaveTextContent('Choose a column'))
+    submitTask()
+    await settle()
+    expect(tasksApi.create).toHaveBeenCalledTimes(1)
+    expectDraft()
+  })
+
+  it('keeps the refused draft through a failed read, and can read again from its dialog', async () => {
+    vi.mocked(tasksApi.create).mockResolvedValue({id:'task-new'} as never)
+    const read=await refusedCreation()
+    await act(async()=>read().reject(new Error('offline')))
+    submitTask()
+    await settle()
+    expect(tasksApi.create).toHaveBeenCalledTimes(1)
+    vi.mocked(projectsApi.getBoard).mockResolvedValue({...board,columns_revision:'second'})
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'Retry refresh'}))
+    await waitFor(()=>expect(within(screen.getByRole('dialog')).getByRole('button',{name:'Column'})).toBeEnabled())
+    expectDraft()
+    pick('Column','Ready')
+    submitTask()
+    await waitFor(()=>expect(tasksApi.create).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(tasksApi.create).mock.calls[1]![0]).toMatchObject({board_column:{column_key:'ready',columns_revision:'second'}})
+  })
+
+  it('sends no creation once the Board has become read-only', async () => {
+    const read=await refusedCreation()
+    await act(async()=>read().resolve({...board,columns_revision:'second',viewer_can_write:false}))
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('You can no longer change this Board.')
+    submitTask()
+    await settle()
+    expect(toast.error).toHaveBeenLastCalledWith('You can no longer change this Board.')
+    expect(tasksApi.create).toHaveBeenCalledTimes(1)
+    expectDraft()
+  })
+
+  it('has a refused status meaning chosen again from the new columns instead of sending the old one', async () => {
+    renderBoard()
+    await screen.findByText('Draft the protocol')
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(conflict())
+    const read=deferredRead()
+    changeMeaning('Ready','Inbox')
+    const save=()=>within(screen.getByRole('dialog')).getByRole('button',{name:'Save'})
+    await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
+    await act(async()=>read().resolve({...board,columns_revision:'second',columns:board.columns.map(c=>c.key==='ready'?{...c,label:'Backlog',status_key:'blocked'}:c)}))
+    expect(save()).toBeDisabled()
+    fireEvent.click(save())
+    expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1)
+    pick('Status meaning','Inbox')
+    expect(screen.getByRole('dialog')).toHaveTextContent('Blocked → Inbox')
+    fireEvent.click(save())
+    await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(vi.mocked(projectsApi.configureBoardCommand).mock.calls[1]![1]).toMatchObject({revision:'second',columns:expect.arrayContaining([expect.objectContaining({key:'ready',label:'Backlog',status_key:'inbox'})])})
+  })
+
+  it('asks again where a deleted column\'s Tasks go after the columns changed', async () => {
+    renderBoard()
+    fireEvent.keyDown(await screen.findByRole('button',{name:'Column actions for In Progress'}),{key:'Enter'})
+    fireEvent.click(await screen.findByRole('menuitem',{name:'Delete column'}))
+    pick('Move tasks to','Ready')
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(conflict())
+    vi.mocked(projectsApi.getBoard).mockResolvedValue({...board,columns_revision:'second',columns:board.columns.filter(c=>c.key!=='ready')})
+    const remove=()=>within(screen.getByRole('dialog')).getByRole('button',{name:'Delete column'})
+    fireEvent.click(remove())
+    expect(await screen.findByText('The columns have changed. Choose again to continue.')).toBeVisible()
+    expect(remove()).toBeDisabled()
+    pick('Move tasks to','Waiting')
+    fireEvent.click(remove())
+    await waitFor(()=>expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(projectsApi.configureBoardCommand).mock.calls[1]![1]).toMatchObject({revision:'second',moves:{in_progress:'waiting_for_review'}})
+  })
+
+  it('keeps a refused new column and saves it where it stands among the new columns', async () => {
+    renderBoard()
+    fireEvent.keyDown(await screen.findByRole('button',{name:'Column actions for Ready'}),{key:'Enter'})
+    fireEvent.click(await screen.findByRole('menuitem',{name:'Add column to the right'}))
+    fireEvent.change(within(screen.getByRole('form',{name:'Add column'})).getByLabelText('Column name'),{target:{value:'Design'}})
+    const add=()=>within(screen.getByRole('form',{name:'Add column'})).getByRole('button',{name:'Add column'})
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(conflict())
+    const [ready,...rest]=board.columns
+    vi.mocked(projectsApi.getBoard).mockResolvedValue({...board,columns_revision:'second',columns:[rest[0]!,ready!,...rest.slice(1)]})
+    fireEvent.click(add())
+    await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
+    await waitFor(()=>expect(add()).toBeEnabled())
+    fireEvent.click(add())
+    await waitFor(()=>expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(2))
+    const body=vi.mocked(projectsApi.configureBoardCommand).mock.calls[1]![1] as {revision:string;columns:{label:string}[]}
+    expect(body.revision).toBe('second')
+    expect(body.columns.map(c=>c.label)).toEqual(['In Progress','Ready','Design','Waiting','Done'])
+  })
+
+  /** Leaves a filled draft refused after Ready, whose deletion elsewhere the read since has shown. */
+  const refusedBesideDeletedColumn=async()=>{
+    const view=renderBoard()
+    fireEvent.keyDown(await screen.findByRole('button',{name:'Column actions for Ready'}),{key:'Enter'})
+    fireEvent.click(await screen.findByRole('menuitem',{name:'Add column to the right'}))
+    const form=()=>screen.getByRole('form',{name:'Add column'})
+    fireEvent.change(within(form()).getByLabelText('Column name'),{target:{value:'Design'}})
+    fireEvent.click(within(form()).getByRole('button',{name:'Status meaning'}))
+    fireEvent.click(screen.getByRole('option',{name:'Blocked'}))
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(conflict())
+    vi.mocked(projectsApi.getBoard).mockResolvedValue({...board,columns_revision:'second',columns:board.columns.slice(1),cards:board.cards.slice(1)})
+    fireEvent.click(within(form()).getByRole('button',{name:'Add column'}))
+    await waitFor(()=>expect(screen.queryByTestId('board-column-ready')).not.toBeInTheDocument())
+    await waitFor(()=>expect(within(form()).getByRole('button',{name:'Add column'})).toBeEnabled())
+    return {view,form}
+  }
+
+  it('keeps both fields of a refused new column when the column it stood beside was deleted, and saves it at the end', async () => {
+    const {form}=await refusedBesideDeletedColumn()
+    expect(within(form()).getByLabelText('Column name')).toHaveValue('Design')
+    expect(within(form()).getByRole('button',{name:'Status meaning'})).toHaveTextContent('Blocked')
+    expect(within(form()).getByRole('alert')).toHaveTextContent('Board columns changed')
+    // Nothing is sent again until the person asks.
+    expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1)
+    fireEvent.click(within(form()).getByRole('button',{name:'Add column'}))
+    await waitFor(()=>expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(2))
+    const body=vi.mocked(projectsApi.configureBoardCommand).mock.calls[1]![1] as {revision:string;columns:{label:string;status_key:string}[]}
+    expect(body.revision).toBe('second')
+    expect(body.columns.map(c=>[c.label,c.status_key])).toEqual([['In Progress','in_progress'],['Waiting','waiting_for_review'],['Done','done'],['Design','blocked']])
+    await waitFor(()=>expect(screen.queryByRole('form',{name:'Add column'})).not.toBeInTheDocument())
+  })
+
+  it.each(['cancelled','another Project'])('starts a new column empty after a refused one was left: %s', async left => {
+    const {view,form}=await refusedBesideDeletedColumn()
+    if(left==='cancelled')fireEvent.click(within(form()).getByRole('button',{name:'Cancel'}))
+    else {
+      fireEvent.click(screen.getByRole('link',{name:'Other Project'}))
+      await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenLastCalledWith('project-2'))
+    }
+    expect(screen.queryByRole('form',{name:'Add column'})).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button',{name:'+ Add column'}))
+    expect(within(form()).getByLabelText('Column name')).toHaveValue('')
+    expect(within(form()).getByRole('button',{name:'Status meaning'})).toHaveTextContent('Ready')
+    expect(within(form()).queryByRole('alert')).not.toBeInTheDocument()
+    view.unmount()
+  })
+
   it('reorders columns by dragging and restores their order after a refused save', async () => {
     vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(new Error('Board changed'))
     renderBoard()
@@ -575,7 +855,7 @@ it('retries only the Board read after a committed reorder', async () => {
 
 it.each(['rename','create'])('retains the selected column and revision across refresh during %s', async mode => {
   const initial = {...board, columns: board.columns.map((c,i) => i === 0 ? {...c,key:'custom-ready',board_id:'custom-board'} : c)}
-  const newer = {...initial, columns_revision:'later', project:{...board.project,name:'Refreshed Project'}}
+  const newer = {...initial, columns_revision:'later', filters:{...board.filters,all:77}}
   vi.mocked(projectsApi.getBoard).mockResolvedValueOnce(initial).mockResolvedValue(newer)
   const conflict = new ApiRequestError('Board columns changed',409)
   renderBoard()
@@ -587,7 +867,7 @@ it.each(['rename','create'])('retains the selected column and revision across re
     fireEvent.change(screen.getByLabelText('What needs to be done?'),{target:{value:'Synthetic task'}})
   }
   fireEvent.focus(window)
-  await screen.findByText('Refreshed Project')
+  await screen.findByText('77')
   if (mode === 'rename') {
     vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(conflict)
     fireEvent.blur(screen.getByLabelText('Column name'))

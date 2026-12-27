@@ -18,6 +18,8 @@ export const highlightActionOwner = (scope: BriefingActionScope, briefingId: str
   `${scope.type === 'project' ? `project:${scope.projectId}` : 'personal'}:${briefingId}:${index}`
 
 export interface HighlightActionApi {
+  /** The briefing's Space, when it is not simply the page's: what is done with a highlight stays there. */
+  spaceId?: string
   followUp: (briefingId: string, index: number) => Promise<BriefingFollowUpPreview>
   previewAdoption: (briefingId: string, index: number) => Promise<BriefingAdoptionPreview>
   adopt: (briefingId: string, index: number, previewHash: string) => Promise<BriefingAdoptionResult>
@@ -42,7 +44,7 @@ export function HighlightActions({ briefingId, index, scope, api, canAdopt }: {
   canAdopt: boolean
 }) {
   const { t } = useAppTranslation()
-  const navigate = useSpaceNavigate()
+  const navigate = useSpaceNavigate(api.spaceId)
   // The business owner of everything below: one highlight (its stable index)
   // of one briefing in one scope. Previews, results and pending requests
   // belong to it and never carry over to another.
@@ -90,7 +92,7 @@ export function HighlightActions({ briefingId, index, scope, api, canAdopt }: {
     if (!live() || !ownsPreview(preview)) return
     setFollowUp(preview)
     if (scope.type === 'personal') {
-      const page = await projectsApi.list({ status: 'active', limit: 100 })
+      const page = await projectsApi.list({ status: 'active', limit: 100 }, { spaceId: api.spaceId })
       if (!live()) return
       const items = page.items.map(project => ({ id: project.id, name: project.name }))
       setProjects(items)
@@ -104,8 +106,8 @@ export function HighlightActions({ briefingId, index, scope, api, canAdopt }: {
     const projectId = scope.type === 'project' ? scope.projectId : target
     if (!projectId) return
     const roomId = scope.type === 'project'
-      ? (await projectsApi.mainlineRoom(projectId)).room.id
-      : (await roomsApi.create({ project_id: projectId, title: t('briefing.actions.private_room'), personal: true })).room.id
+      ? (await projectsApi.mainlineRoom(projectId, { spaceId: api.spaceId })).room.id
+      : (await roomsApi.create({ project_id: projectId, title: t('briefing.actions.private_room'), personal: true }, undefined, { spaceId: api.spaceId })).room.id
     if (!live()) return
     holdReferences(roomId, [{ kind: 'briefing_highlight', id: briefingId, highlight: index }])
     setFollowUp(null)

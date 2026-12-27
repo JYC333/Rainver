@@ -7,6 +7,7 @@ import type { SystemActionExecutor } from '../systemActions/gateway.js';
 import { assertProjectReadable } from '../projects/access.js';
 import { runReadSql } from '../access/contentAccessSql.js';
 import { contentDecisionFromDb } from '../access/contentAccessQuery.js';
+import { sourceItemContentReadableInFull } from "../access/contentRowAccess.js";
 import { ReadingService } from '../informationDigest/readingService.js';
 import { ReadingRepository } from '../informationDigest/readingRepository.js';
 import { ReadingPreferences } from '../informationDigest/readingPreferences.js';
@@ -18,7 +19,7 @@ import { assertReadingRunEgress } from './readingMethods/context.js';
 import { readPublicOriginal } from './publicOriginalRead.js';
 import { currentWebOriginal, evidenceAttempt, originalReadReceipt } from './webOriginal.js';
 import { sourceConnectionIdsFromMetadata } from '../retrieval/sourcePolicy.js';
-import { lineageConnectionIds } from '../retrieval/objectSourceConnections.js';
+import { lineageConnectionIds } from "../retrieval/objectLineageRead.js";
 import { liveProjectSupplyGrantIds } from '../informationCenter/repository.js';
 import type { ReadingItem } from '@rainver/protocol';
 import { projectCopyReasons, type ProjectNoteReason } from './projectNoteMaterials.js';
@@ -68,7 +69,7 @@ export class ProjectReadingTools {
     let result: Awaited<ReturnType<typeof reader.getDocument>> = null;
     for (const member of audience) {
       const identity = { spaceId: this.run.space_id, userId: member.user_id };
-      if (await contentDecisionFromDb(this.db, identity, 'source_item', itemId, { includeOversight: false }) !== 'full') throw new HttpError(404, 'Reading material unavailable to this conversation');
+      if (!await sourceItemContentReadableInFull(this.db, identity, itemId, false)) throw new HttpError(404, 'Reading material unavailable to this conversation');
       if (await contentDecisionFromDb(this.db, identity, type, id, { includeOversight: false }) !== 'full') throw new HttpError(404, 'Reading content unavailable to this conversation');
       const doc = await reader.getDocument(identity, type, id, { recordOpen: false });
       if (!doc?.artifact_id) throw new HttpError(404, 'Retained Reading body unavailable');

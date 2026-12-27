@@ -1,4 +1,4 @@
-import { HttpError, type Queryable } from "../routeUtils/common.js";
+import { HttpError, type Queryable, intQuery } from "../routeUtils/common.js";
 import type { ServerConfig } from "../../config.js";
 import { pointerAt, personReadEntry, type PersonReadInput } from "../systemActions/personReadEntry.js";
 import { artifactModel } from "./artifactModelProjection.js";
@@ -9,12 +9,6 @@ type Reader = Pick<PgArtifactRepository, "listVisible" | "getVisible">;
 function deps(db: Queryable, config?: ServerConfig): Reader {
   if (!config) throw new Error("Artifact reads require the server configuration");
   return new PgArtifactRepository(db, config);
-}
-
-function intQuery(value: string | undefined, fallback: number): number | null {
-  if (value === undefined || value === "") return fallback;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) ? parsed : null;
 }
 
 /** The list route's filters, refused exactly as the route refuses them. */
@@ -54,7 +48,7 @@ export const artifactPersonReads = {
     id: "artifacts.get", resource: "artifact", url: "/api/v1/artifacts/:artifactId", deps, recordsReads: true, ...model,
     read: async (repository, identity, { params, query, redisplay }) => {
       const artifact = await repository.getVisible(
-        identity.spaceId, identity.userId, params.artifactId ?? "", true, query.project_folder_id ?? null, !redisplay,
+        identity.spaceId, identity.userId, params.artifactId ?? "", true, query.project_folder_id ?? null, !redisplay, query.project_id ?? null,
       );
       if (!artifact) throw new HttpError(404, "Artifact not found");
       return artifact;

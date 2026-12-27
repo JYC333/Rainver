@@ -1,3 +1,5 @@
+import { changeNoteMetadata } from "../src/modules/knowledge/noteMetadata.js";
+import { saveNoteType } from "../src/modules/knowledge/noteTypes.js";
 import { releaseScopedPrompt, scopedNoteInputs, scopedNoteRelease, SCOPED_NOTE_WITHHELD, stageScopedPrompt } from '../src/modules/agents/scopedNoteContext.js'
 import { PgRoomRepository } from '../src/modules/rooms/repository.js'
 import { PgAgentGroupRepository } from '../src/modules/agentGroups/repository.js'
@@ -13,6 +15,7 @@ import { updateSpaceRetrievalSettings } from '../src/modules/retrieval/settings.
 import { PgRunToolIdentityRepository } from '../src/modules/runs/runToolIdentityRepository.js'
 import { buildRunToolGrants } from '../src/modules/systemActions/runToolGrants.js'
 import { conversationToolGrantInput } from '../src/modules/systemActions/scenarioToolAllowance.js'
+import { runtimeConfig } from './support/runtimeConfig.js'
 import { loadConfig } from '../src/config.js'
 import { runTool } from './support/runTool.js'
 import { randomUUID } from 'node:crypto'
@@ -66,7 +69,7 @@ it('upgrades 0024 in place, fences owner grants and merges only unchanged paragr
   await expect(requirePrivateNote(db.pool,space,owner,id,{...grant!,folder_id:randomUUID()})).rejects.toThrow()
   const home=mkdtempSync(join(tmpdir(),'note-tools-'))
   onTestFinished(()=>rmSync(home,{recursive:true,force:true}))
-  const config={...loadConfig({SERVER_DATABASE_URL:db.connectionUri}),rainverHome:home}
+  const config=runtimeConfig({...loadConfig({SERVER_DATABASE_URL:db.connectionUri}),rainverHome:home})
   const launch=randomUUID()
   const allowed=conversationToolGrantInput({direct_chat:true,privateParticipant:true,noteAccess:'write'}).capabilities_json
   expect(allowed).not.toContain('personal.account.read')
@@ -105,6 +108,53 @@ it('upgrades 0024 in place, fences owner grants and merges only unchanged paragr
   expect(response.body).toContain('Example')
   const search=await runTool(config,run,token,'conversation.notes.read',{read:'notes.list',q:'Example'})
   expect(search.body,search.body).toContain(id)
+  const secretRun = randomUUID(), secretLaunch = randomUUID()
+  const secretSession = await new PgSessionRepository(db.pool).createSession(space,owner,{title:"Diary direct chat"})
+  const agentVersion = (await db.pool.query<{ agent_version_id: string }>("SELECT agent_version_id FROM runs WHERE id=$1",[run])).rows[0]!.agent_version_id
+  await seedRun(db.pool,{space,owner,agent,id:secretRun,version:agentVersion,existingAgent:true})
+  await db.pool.query(`UPDATE runs SET status='running',visibility='private',session_id=$1,instructed_by_user_id=$2,
+    model_override_json='{"note_grant_revision":0}',permission_snapshot_json=(SELECT permission_snapshot_json FROM runs WHERE id=$4)
+    WHERE id=$3`,[secretSession!.id,owner,secretRun,run])
+  await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,attempt_number,status,launch_id,created_at,updated_at)
+    VALUES ($1,$2,$3,1,'running',$4,now(),now())`,[randomUUID(),space,secretRun,secretLaunch])
+  const secretToken=await new PgRunToolIdentityRepository(db.pool).issue({id:secretRun,space_id:space},60000,null,secretLaunch)
+  const privateType = await saveNoteType(db.pool, person, null, {
+    name: "Diary", agent_private: true, display_mode: "document", active: true, properties: [], templates: [],
+  })
+  const secret = String((await repo.createNote(person, {title:"DiaryOnly",visibility:"private",note_type_id:privateType.id,
+    content_json:{type:"doc",content:[{type:"paragraph",content:[{type:"text",text:"DiaryOnly"}]}]}})).id)
+  const readSecret = () => runTool(config,secretRun,secretToken,"conversation.notes.read",{read:"notes.get",note_id:secret,include_metadata:true})
+  expect((await readSecret()).body).not.toContain("DiaryOnly")
+  await expect(changeNoteMetadata(db.pool,person,secret,{action:"grant",agent_id:agent,mode:"write"})).rejects.toMatchObject({statusCode:409})
+  await changeNoteMetadata(db.pool,person,secret,{action:"grant",agent_id:agent,mode:"read"})
+  const optedIn = await readSecret()
+  expect(optedIn.body,optedIn.body).toContain("DiaryOnly")
+  expect(optedIn.body).toContain("metadata")
+  // The external channel creates manual Runs, so test both persisted markers.
+  await db.pool.query(`UPDATE sessions SET metadata_json='{"wechat_personal":true}' WHERE id=$1`, [secretSession!.id])
+  expect((await readSecret()).body).not.toContain("DiaryOnly")
+  await db.pool.query("UPDATE sessions SET metadata_json='{}' WHERE id=$1", [secretSession!.id])
+  await db.pool.query(`UPDATE runs SET trigger_origin='manual',model_override_json=model_override_json ||
+    '{"wechat_reply":true}'::jsonb WHERE id=$1`, [secretRun])
+  expect((await readSecret()).body).not.toContain("DiaryOnly")
+  await db.pool.query("UPDATE runs SET model_override_json=model_override_json-'wechat_reply' WHERE id=$1", [secretRun])
+
+  expect(await recall(secretRun,secretLaunch,"DiaryOnly")).toBeNull()
+  const editMetadata = () => runTool(config,secretRun,secretToken,"knowledge.note.update",{
+    note_id:secret,changes:{metadata:{action:"tag",tag:"agent-edited",present:true}},
+  })
+  expect((await editMetadata()).body).toContain('"ok":false')
+  await changeNoteMetadata(db.pool,person,secret,{action:"grant",agent_id:agent,mode:"write"})
+  const metadataWrite = await editMetadata()
+  expect(metadataWrite.body,metadataWrite.body).not.toContain('"ok":false')
+  const copyAttempt = await runTool(config,secretRun,secretToken,"knowledge.note.create",{title:"Must not copy the diary",note_type_id:privateType.id});
+  expect(copyAttempt.body).toContain('"ok":false');
+  await db.pool.query("UPDATE runs SET session_id=$1 WHERE id=$2",[secretSession!.id,guestRun]);
+  expect((await readSecret()).body).not.toContain("DiaryOnly");
+  await db.pool.query("UPDATE runs SET session_id=NULL WHERE id=$1",[guestRun]);
+  await changeNoteMetadata(db.pool,person,secret,{action:"grant",agent_id:agent,mode:"off"})
+  expect((await readSecret()).body).not.toContain("DiaryOnly")
+
   const {personalHistoryWithheld,personalResumeStale}=await import('../src/modules/agents/personalModelSources.js')
   expect((await personalHistoryWithheld(db.pool,{spaceId:space,sessionId:session!.id}))?.runs.has(run)).toBe(true)
   expect(await personalResumeStale(db.pool,{id:run,space_id:space,session_id:session!.id,instructed_by_user_id:owner},{lock:false})).toBe(true)
@@ -180,6 +230,31 @@ it('upgrades 0024 in place, fences owner grants and merges only unchanged paragr
   await fill(3,{block_id:'empty',before:'Now written',after:'Updated'})
   await fill(4,{block_id:'empty',before:'Updated',position:'before',after:'Opening'})
   expect((await repo.readNoteBlockBacklinks(person,target)).map(row=>row.note_id)).toContain(blank.id)
+  const rich = await repo.createNote(person, { title: 'Rich paragraph', visibility: 'private',
+    content_json: { type: 'doc', content: [{
+      type: 'noteCallout', attrs: { blockId: 'callout', tone: 'warning' },
+      content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Check the numbers' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: 'Keep this note' }] }],
+    }, { type: 'blockMath', attrs: { blockId: 'formula', latex: 'x^2' } }] },
+  })
+  const richRead = await runTool(config, run, token, 'conversation.notes.read', { read: 'notes.get', note_id: rich.id })
+  expect(richRead.body).toContain('Check the numbers')
+  const editedRich = await runTool(config, run, token, 'knowledge.note.update', {
+    note_id: rich.id, changes: { expect_version: 1, paragraph: { block_id: 'callout', before: 'Check the numbers', after: 'Check final figures' } },
+  })
+  expect(editedRich.statusCode, editedRich.body).toBeLessThan(300)
+  expect((await repo.getNote(person, String(rich.id)))?.content_json).toMatchObject({
+    content: [{ type: 'noteCallout', attrs: { blockId: 'callout', tone: 'warning' }, content: [
+      { content: [{ text: 'Check final figures' }] }, { content: [{ text: 'Keep this note' }] },
+    ] }, { type: 'blockMath', attrs: { blockId: 'formula', latex: 'x^2' } }],
+  })
+  const mathRead = await runTool(config, run, token, 'conversation.notes.read', { read: 'notes.get', note_id: rich.id })
+  expect(mathRead.body).toContain('x^2')
+  const editedMath = await runTool(config, run, token, 'knowledge.note.update', {
+    note_id: rich.id, changes: { expect_version: 2, paragraph: { block_id: 'formula', before: 'x^2', after: 'x^3' } },
+  })
+  expect(editedMath.statusCode, editedMath.body).toBeLessThan(300)
+  expect((await repo.getNote(person, String(rich.id)))?.plain_text).toContain('x^3')
   const pinned=await runTool(config,run,token,'conversation.notes.read',{read:'notes.revisions',note_id:id,text_version:1})
   expect(pinned.body,pinned.body).toContain('"version":1')
   expect(pinned.body).not.toContain('Second result')

@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import type { ConversationInputPart } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
-import { HttpError, type Queryable, withQueryableTransaction } from "../routeUtils/common.js";
+import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { JobDeferredError, type JobHandlerRegistry } from "../jobs/handlerRegistry.js";
 import { conversationTurnTaken } from "../sessions/conversationRuntimeSessionRepository.js";
-import { isTransientDatabaseError } from "../rooms/messageQueue.js";
+import { isTransientDatabaseError } from "../../db/postgresErrors.js";
+import { PersonalSendBusy, withPersonalSendTransaction } from "./personalSendTransaction.js";
 import { queuePrivateParticipant } from "./chatOperations.js";
 import { createPersonalAssistantSession, personalAssistantSpace, lockPersonalAssistant, personalAssistantSession, queuePersonalAssistantText } from "./personalAssistant.js";
 import { editRoster, eligibleParticipant, readRoster, recipients, type Scope, type Roster } from "./privateParticipants.js";
@@ -206,7 +207,7 @@ async function releasePersonal(db:Queryable,config:ServerConfig,scope:Scope,requ
     await dispatch(db,config,scope,roster,send,[]);
     await db.query("RELEASE SAVEPOINT personal_release");
   } catch (error) {
-    if (isTransientDatabaseError(error)) throw error;
+    if (error instanceof PersonalSendBusy || isTransientDatabaseError(error)) throw error;
     await db.query("ROLLBACK TO SAVEPOINT personal_release");
     await db.query(`UPDATE personal_conversation_sends SET status='failed'
       WHERE session_id=$1 AND request_id=$2 AND position=$3`,[scope.sessionId,requestId,position]);
@@ -221,7 +222,11 @@ export function registerPersonalRelease(registry:JobHandlerRegistry,config:Serve
     if (!job.user_id || typeof session_id!=="string" || typeof request_id!=="string" || typeof position!=="number")
       throw new Error("Invalid private conversation job");
     const scope = {spaceId:job.space_id,userId:job.user_id,sessionId:session_id};
-    await withQueryableTransaction(pool,tx=>releasePersonal(tx,config,scope,request_id,position,job.job_id));
+    await withPersonalSendTransaction(pool,tx=>releasePersonal(tx,config,scope,request_id,position,job.job_id)).catch((error:unknown)=>{
+      // Contention says nothing about the message: it stays queued and no attempt is spent.
+      if (error instanceof PersonalSendBusy) throw new JobDeferredError("Conversation busy",3000);
+      throw error;
+    });
     return null;
   });
 }

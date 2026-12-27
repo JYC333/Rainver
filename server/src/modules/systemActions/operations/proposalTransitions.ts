@@ -7,7 +7,8 @@ import {withPolicyAuditRecovery} from '../../policy/auditWriter.js';
 import {withQueryableTransaction} from '../../routeUtils/common.js';
 import {operationTransaction,isOperationTransaction,operationTransactionHost} from '../../../db/operationTransaction.js';
 import type {Queryable} from '../../routeUtils/common.js';
-import {canonical,lockRequestKey,type RequestRow} from './repository.js';
+import { type RequestRow } from "./repository.js";
+import { canonical, lockRequestKey } from "./requestIdentity.js";
 import {OperationError} from './errors.js';
 
 interface Linked extends RequestRow {

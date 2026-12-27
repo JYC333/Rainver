@@ -13,7 +13,7 @@ import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {loadConfig} from '../src/config.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {waitForLockWaiter} from './support/lockWait.js';
-import {fingerprint} from '../src/modules/systemActions/operations/repository.js';
+import { fingerprint } from "../src/modules/systemActions/operations/requestIdentity.js";
 const db=useTestDatabase(import.meta.filename,{max:6});
 let space:string,user:string,project:string,app:ReturnType<typeof buildModuleServer>;
 const call=(id:string,input:object,key:string=randomUUID())=>app.inject({method:'POST',url:'/api/v1/actions/'+id,payload:input,headers:{'idempotency-key':key}});

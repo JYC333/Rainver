@@ -2,7 +2,7 @@ import { MyAgentsPageSchema, type MyAgent, type MyAgentPluginState, type MyAgent
 import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { contentOwnerFilterSql, contentReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
-import { roomAgentUseSql } from "../rooms/agentUsageSql.js";
+import { roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { operationPluginEnabled } from "../plugins/operationEnablement.js";
 import { isPluginProjectBound, projectBoundManifest } from "../plugins/projectBindings.js";
 import { pluginOfAgentRole } from "../plugins/agentRoleAdmission.js";

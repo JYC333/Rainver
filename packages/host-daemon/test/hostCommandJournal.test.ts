@@ -57,6 +57,35 @@ afterEach(async () => {
 });
 
 describe("journaled Host commands", () => {
+  it("runs a verification command once: a repeat joins it while it runs, replays its result, and learns nothing from a dead daemon", async () => {
+    const command = (requestId: string) => ({ type: "command_run", request_id: requestId, command: ["pnpm", "test"], timeout_seconds: 60 }) as HostCommandInnerFrame;
+    const first = await daemon();
+    let finish!: () => void;
+    const execute = vi.fn((inner: HostCommandInnerFrame, sink: { send(frame: HostDaemonFrame): void }) => {
+      finish = () => sink.send({ type: "command_result", request_id: inner.request_id, exit_code: 1, stdout: "", stderr: "failed", timed_out: false, error: null });
+    });
+    const asked = first.journal.runJournaledHostCommand(frame(command("send-1")), execute, { send() {} });
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+    expect(await receipts()).toMatchObject([{ type: "command_run", status: "in_progress" }]);
+    const again = first.journal.runJournaledHostCommand(frame(command("send-2")), execute, { send() {} });
+    // The daemon stops here in one world: another process can only say that it had started.
+    const dead = await daemon();
+    expect(await dead.journal.runJournaledHostCommand(frame(command("send-3"), { command_id: "other" }), vi.fn((inner, sink) => sink.send({ type: "command_result", request_id: inner.request_id, exit_code: 0, stdout: "", stderr: "", timed_out: false, error: null })), { send() {} })).toMatchObject({ outcome: "completed", replayed: false });
+    finish();
+    expect(await asked).toMatchObject({ outcome: "completed", replayed: false, result: { exit_code: 1, stderr: "failed" } });
+    expect(await again).toMatchObject({ request_id: "send-2", outcome: "completed", replayed: true, result: { exit_code: 1 } });
+    const next = await daemon(), untouched = vi.fn();
+    expect(await next.journal.runJournaledHostCommand(frame(command("send-4")), untouched, { send() {} })).toMatchObject({ outcome: "completed", replayed: true, result: { exit_code: 1 } });
+    expect(await next.journal.runJournaledHostCommand(frame(command("send-5"), { fingerprint: "b".repeat(64) }), untouched, { send() {} })).toMatchObject({ outcome: "mismatch", result: null });
+    // Its output is not kept as long as other receipts.
+    expect(await next.journal.pruneSettledReceipts(Date.now() + 25 * 60 * 60 * 1000)).toBe(2);
+    void next.journal.runJournaledHostCommand(frame(command("send-6")), vi.fn(), { send() {} });
+    await vi.waitFor(async () => expect(await receipts()).toHaveLength(1));
+    const last = await daemon();
+    expect(await last.journal.runJournaledHostCommand(frame(command("send-7")), untouched, { send() {} })).toMatchObject({ outcome: "interrupted", result: null });
+    expect(untouched).not.toHaveBeenCalled();
+  });
+
   it("records the start durably before the effect and the outcome before the answer, then replays it without a second effect", async () => {
     const { journal, durable } = await daemon();
     const synced: string[] = [];

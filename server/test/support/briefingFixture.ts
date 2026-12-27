@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import type { BriefingModelOutput } from "@rainver/protocol";
-import { loadConfig } from "../../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./runtimeConfig.js";
 import { resetTables } from "./resetTables.js";
 import { seedMainlineRoomsForAllProjects, seedServerHost } from "./domainSeeds.js";
 import { InformationBriefingService } from "../../src/modules/informationDigest/briefing/service.js";

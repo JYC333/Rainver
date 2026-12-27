@@ -9,7 +9,7 @@ import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedAgentWithVersion,seedRun,seedSpaceOwnerProject} from './support/domainSeeds.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {PgRunRepository} from '../src/modules/runs/repository.js';
 
 /**
@@ -56,7 +56,7 @@ async function frozenIntegration(strategy:'fast_forward'|'merge',targetMoves:'cl
  if(targetMoves==='clean')await commit('m.txt','m\n','target moved');
  if(targetMoves==='conflict')await commit('a.txt','a target\n','target moved on a.txt');
  const {ensureExecutionWorkspace}=await import('../src/modules/projectFolders/executionWorkspaces.js');
- const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+ const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrationQueue.js');
  const id=randomUUID();await seedRun(db.pool,{id,space:SPACE,owner:OWNER,agent:AGENT,version:VERSION,existingAgent:true});
  await db.pool.query(`UPDATE runs SET status='succeeded',ended_at=now(),project_id=$2,session_id=$3,workspace_location_id=$4,instructed_by_user_id=$5,contract_snapshot_json='{"execution_workspace_version":1}' WHERE id=$1`,[id,PROJECT,CONVERSATION,LOCATION,OWNER]);
  const run=(await new PgRunRepository(db.pool).getRun(SPACE,id))!,w=await ensureExecutionWorkspace(db.pool,run,HOST,LOCATION);

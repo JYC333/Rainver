@@ -5,9 +5,10 @@ import type {OperationInput,OperationOutput,RegisteredSystemActionDefinition} fr
 import type {ServerConfig} from '../../config.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,hidden,markedRefusal} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
-import {PgProposalApplyService,ProposalApplyHttpError} from '../proposals/applyService.js';
+import {PgProposalApplyService} from "../proposals/applyService.js";
+import { ProposalApplyHttpError } from "../proposals/applyErrors.js";
 import {EvolutionBundleRepository,type EvolutionBundleDecision} from './bundleRepository.js';
 import {EvolutionAssetRefusal} from './assetRefusal.js';
 type Input=OperationInput<'evolution.bundle.decide'>;

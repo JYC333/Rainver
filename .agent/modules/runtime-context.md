@@ -230,6 +230,14 @@ replaced only by the person (a reset, or a restart from a summary), a runtime th
 to resume it (`runtime_session_invalid`), or a changed host or working
 directory.
 
+The Project's work documents (`project_work_docs`, a direct, ranked, `derived`
+reference item) are no standing item: they are built for each Run by
+`projectWorkDocs/handoffContext.ts`, from its task and its readers. A resumed session gets
+only what changed since its last accepted Delivery, read from
+`delivery_metadata_json.project_work_docs`. Delivery and preview both ask
+`authorizeWorkDocsHandoff`; `assertResumedWorkDocsAuthorized` asks about what a resumed
+session was given. See [Project work docs](project-work-docs.md).
+
 ### Joined acceptance
 
 `server/test/promptProvenanceAcceptanceDb.test.ts` drives each conversation
@@ -807,3 +815,10 @@ Isolated retrieval evaluates a batch of candidate IDs together before ranking an
 returned items again at delivery. Each item keeps its own Project set, including active shares,
 its Folder and an evidence item's source item, snapshot and source object. A candidate with
 no Project or with any Project outside the selected scope is excluded.
+
+
+Delivery and settlement use the same Source and content locks in
+`runtimeContext/deliveryReadLocks.ts`. Reading settlement takes its additional
+annotation, Project and retained-input locks through
+`composition/readingReadLocks.ts`. Briefing delivery and publication share
+the version-closure fence in `informationDigest/briefing/referenceDelivery.ts`.

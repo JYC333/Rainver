@@ -1,7 +1,7 @@
 import {formatOperationForAgent} from '../src/modules/systemActions/operations/agentResult.js';
 import { describe, expect, it } from 'vitest';
 import { immediateOperationOrigin } from '../src/modules/systemActions/operations/actor.js';
-import { fingerprint } from '../src/modules/systemActions/operations/repository.js';
+import { fingerprint } from "../src/modules/systemActions/operations/requestIdentity.js";
 describe('operation identity contracts', () => {
   it.each([['manual', 'manual'], ['automation', 'scheduled'], ['autonomous', 'system_event'], ['job', 'system_event'], ['system', 'system_event'], ['delegation', 'delegated'], ['continuation', 'continuation']])('translates %s immediate provenance to %s without interpreting effective root', (stored, origin) => {
     expect(immediateOperationOrigin(stored)).toBe(origin);

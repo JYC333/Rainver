@@ -1,3 +1,4 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
 import { ProjectOverviewService } from "../src/modules/projects/overviewService.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -79,7 +80,7 @@ describe("Project membership management (real Postgres)", () => {
     expect(await repo().get(identity, PROJECT)).toMatchObject({ current_user_can_read: true, current_user_can_write: false, current_user_grantable_member_role: null });
     expect((await repo().list(identity, { limit: 20, offset: 0 })).items).toEqual([expect.objectContaining({ current_user_can_read: true })]);
     await expect(overview.getOverview(identity, PROJECT, "personal")).resolves.toMatchObject({ project: { id: PROJECT } });
-    await repo().removeMember({ spaceId: SPACE, userId: OWNER }, PROJECT, MEMBER);
+    await repo().removeMember({ spaceId: SPACE, userId: OWNER }, PROJECT, MEMBER, endProjectDataConsents);
     expect(await repo().get(identity, PROJECT)).toMatchObject({ current_user_can_read: false });
     expect(await repo().list(identity, { limit: 20, offset: 0 })).toMatchObject({ items: [], total: 0 });
     await expect(overview.getOverview(identity, PROJECT, "personal")).rejects.toMatchObject({ statusCode: 404 });
@@ -106,7 +107,7 @@ describe("Project membership management (real Postgres)", () => {
     if (!db.available) return;
     await expect(repo().addMember({ spaceId: SPACE, userId: ADMIN }, PROJECT, { user_id: MEMBER, role: "owner" })).rejects.toMatchObject({ statusCode: 403 });
     await repo().addMember({ spaceId: SPACE, userId: OWNER }, PROJECT, { user_id: MEMBER, role: "owner" });
-    await expect(repo().removeMember({ spaceId: SPACE, userId: ADMIN }, PROJECT, MEMBER)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(repo().removeMember({ spaceId: SPACE, userId: ADMIN }, PROJECT, MEMBER, endProjectDataConsents)).rejects.toMatchObject({ statusCode: 403 });
     await expect(repo().addMember({ spaceId: SPACE, userId: ADMIN }, PROJECT, { user_id: MEMBER, role: "viewer" })).rejects.toMatchObject({ statusCode: 403 });
   });
 
@@ -154,7 +155,7 @@ describe("Project membership management (real Postgres)", () => {
   it("removeMember drops the row", async () => {
     if (!db.available) return;
     await repo().addMember({ spaceId: SPACE, userId: OWNER }, PROJECT, { user_id: MEMBER });
-    await repo().removeMember({ spaceId: SPACE, userId: OWNER }, PROJECT, MEMBER);
+    await repo().removeMember({ spaceId: SPACE, userId: OWNER }, PROJECT, MEMBER, endProjectDataConsents);
     expect(await repo().listMembers({ spaceId: SPACE, userId: OWNER }, PROJECT)).toHaveLength(0);
   });
 

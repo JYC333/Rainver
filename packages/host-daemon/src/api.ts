@@ -2,6 +2,7 @@ import { developmentVerificationConfig } from "./developmentVerification.js";
 import {randomUUID} from 'node:crypto';
 import {
   DAEMON_WORKSPACE_OPERATION_SCHEMAS,
+  HOST_RUN_DIFF_MAX_CHARS,
   HOST_RUN_TOOL_IMAGE_FILES,
   HOST_RUN_TOOL_CAPTURE_POINT,
   HostRunDiffReceiptSchema,
@@ -14,7 +15,7 @@ import type { HostHelloInfo, HostRunDiffReceipt, HostRunDiffUpload, HostRunOutpu
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { BWRAP_PATH } from "./strictNamespace.js";
-import { arch, homedir, platform, tmpdir } from "node:os";
+import { arch, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { detectCapabilities, type AskRuntimeOptions } from "./capabilities.js";
 import { ambientSessionCounts } from "./ambientCounts.js";
@@ -26,7 +27,10 @@ import { collectWorkspaceStatus } from "./workspaceStatus.js";
 import { listManagedWorkspaces } from "./managedWorkspaces.js";
 import { daemonVersion } from "./version.js";
 import { ensurePackagedAdapter } from "./adapterInstallation.js";
-import { loggedIn, OWN_INSTALLATION, readToolManifestSync } from "./tools.js";
+import { installationAccountId } from "@rainver/protocol";
+import { AccountNotProbed, withAccountProbe } from "./accountProbe.js";
+import { nativeAccountsCapability } from "./nativeAccounts.js";
+import { installationHome, loggedIn } from "./tools.js";
 import { claudeLoginStorage, claudeProbeReadiness } from "./claudeLogin.js";
 import { ordinaryToolsReport } from "./ordinaryTools.js";
 import { ordinaryToolAccountsCapability } from "./ordinaryToolAccounts.js";
@@ -62,7 +66,13 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
     throw new Error(`Could not reach the control plane at ${url}: ${cause}`);
   }
   const text = await response.text();
-  const body = text ? (JSON.parse(text) as unknown) : undefined;
+  let body: unknown;
+  try {
+    body = text ? JSON.parse(text) : undefined;
+  } catch (error) {
+    // A proxy in front of the control plane answers in HTML (413, 502). Its status still says what happened.
+    if (response.ok) throw error;
+  }
   if (!response.ok) {
     const detail = body && typeof body === "object" && "detail" in body ? String((body as { detail: unknown }).detail) : response.statusText;
     const failure=body&&typeof body==='object'&&'error' in body?(body as {error:{message?:string;code?:string;retryable?:boolean}}).error:undefined;
@@ -89,6 +99,18 @@ export type { RuntimeProbe } from "@rainver/protocol";
 const reportedProbeFailures = new Map<string, string>();
 
 export function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) => void): AskRuntimeOptions {
+  const ask = askCopyOptions(probes, log);
+  return async (lookup, installation) => {
+    try {
+      return await withAccountProbe(lookup.runtime_key, installation, lookup.state, { signedOut: true }, () => ask(lookup, installation));
+    } catch (error) {
+      // An unusable login lists nothing; one being signed in or out is asked again later.
+      return error instanceof AccountNotProbed ? null : undefined;
+    }
+  };
+}
+
+function askCopyOptions(probes: RuntimeProbe[], log?: (line: string) => void): AskRuntimeOptions {
   return async (lookup, installation) => {
     const probe = probes.find((candidate) => candidate.runtime_key === lookup.runtime_key);
     if (!probe) return null;
@@ -102,7 +124,8 @@ export function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) =
       log?.(`${key}: could not read its login methods and options — ${reason}`);
     };
     let cwd: string;
-    const home = installation === OWN_INSTALLATION ? homedir() : readToolManifestSync(probe.runtime_key, installation)?.home ?? null;
+    let home: string | null;
+    try { home = installationHome(probe.runtime_key, installation); } catch { home = null; }
     const claudeStorage = process.platform === "linux" && probe.runtime_key === "claude_code" && home
       ? claudeLoginStorage(home, probe.state) : null;
     if (claudeStorage) {
@@ -120,6 +143,8 @@ export function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) =
     try {
       const [rawCommand, ...args] = probe.argv.map((arg) => substituteCwd(arg, cwd));
       const launch = resolveAcpLaunch(rawCommand!, args, installation, probe.runtime_key);
+      // The same login a Run of this account gets: the machine's XDG roots must not answer for it.
+      if (home && installationAccountId(installation)) Object.assign(launch.env, xdgRoots(home));
       const loginEmbedded = await copyLoginEmbedded(probe.state, probe.runtime_key, installation, rawCommand!);
       if (loginEmbedded && probe.state) {
         // What an Agent's Run gets: its own state roots and the machine's HOME.
@@ -153,6 +178,11 @@ export function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) =
     }
   };
 }
+
+const xdgRoots = (home: string) => ({
+  XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"),
+  XDG_STATE_HOME: join(home, ".local", "state"), XDG_CACHE_HOME: join(home, ".cache"),
+});
 
 /**
  * OpenCode's own prices for the models it offers without an account. Always in
@@ -227,7 +257,12 @@ async function helloInfo(
       legacy_archive_drain: 1,
       // Journaled Host commands with durable receipts (hostCommandJournal.ts).
       host_command_receipts: 1,
+      // The same receipts for one verification command (`command_run`).
+      verification_command_receipts: 1,
       guided_login: 1,
+      antigravity_guided_login: 1,
+      // Several vendor accounts per CLI copy (nativeAccounts.ts).
+      native_accounts: nativeAccountsCapability(),
       // Captured browser images become private Run files on hosts with the file tool bridge (runToolImages.ts).
       ...(currentPlatform === "linux" || currentPlatform === "darwin"
         ? { [HOST_RUN_TOOL_IMAGE_FILES]: 1 as const, [HOST_RUN_TOOL_CAPTURE_POINT]: 1 as const } : {}),
@@ -315,10 +350,12 @@ export async function uploadRunDiff(
   runId: string,
   input: HostRunDiffUpload,
 ): Promise<HostRunDiffReceipt | null> {
+  const sent = input.diff !== null && input.diff.length > HOST_RUN_DIFF_MAX_CHARS
+    ? { ...input, diff: input.diff.slice(0, HOST_RUN_DIFF_MAX_CHARS), truncated: true } : input;
   const body = await request<unknown>(`${serverUrl}/api/v1/hosts/me/runs/${encodeURIComponent(runId)}/diff`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
-    body: JSON.stringify(input),
+    body: JSON.stringify(sent),
   });
   const receipt = HostRunDiffReceiptSchema.safeParse(body);
   return receipt.success ? receipt.data : null;

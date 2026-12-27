@@ -1,3 +1,4 @@
+import type { SourceScanCompletedInput } from "../../sources/scanCompletion.js";
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../../config.js";
 import type { Queryable } from "../../routeUtils/common.js";
@@ -16,19 +17,14 @@ import {
   parseMonitorComparisons,
   type MonitorComparison,
 } from "../monitorComparisonService.js";
-import {
-  deriveSkippedAfterScreeningSteps,
-  researchState,
-  advanceOperation,
-  refreshOperation,
-  type ResearchOperationState,
-  type ResearchMutationResult,
-} from "../operationProjection.js";
+import { deriveSkippedAfterScreeningSteps, advanceOperation, refreshOperation, type ResearchOperationState, type ResearchMutationResult } from "../operationProjection.js";
+import { researchState } from "../operationState.js";
 import {
   filterItemsForPublicationWindow,
   laterPublicationWatermark,
   latestPublicationWatermarkForItems,
 } from "../monitoringWindow.js";
+import { nonBlankStrings } from "../../routeUtils/values.js";
 
 interface MonitoringOperation {
   id: string;
@@ -110,16 +106,6 @@ interface MonitoringOperationRow extends MonitoringOperation {
   progress_json: unknown;
   created_at?: string;
   current_execution_id?: string | null;
-}
-
-interface SourceScanCompletedInput {
-  spaceId: string;
-  sourceChannelId: string | null;
-  scanJobId: string;
-  scannedAt: string;
-  scanWindowStart: string | null;
-  scanWindowEnd: string | null;
-  newItemCount: number;
 }
 
 /** Owns durable incremental-scan observations and adaptive query feedback. */
@@ -278,7 +264,7 @@ export class ProjectResearchMonitoringCoordinator {
     const run = result.rows[0];
     if (!run || run.status !== "succeeded" || !run.project_id || run.research_reconciled_at) return;
     if (run.project_id !== scopedRun.project_id) throw new HttpError(409, "Post-processing Project changed during reconciliation");
-    const processedSourceItemIds = stringArray(run.input_item_ids_json);
+    const processedSourceItemIds = nonBlankStrings(run.input_item_ids_json);
     if (processedSourceItemIds.length === 0) {
       await this.markPostProcessingReconciled(spaceId, runId);
       return;
@@ -901,12 +887,6 @@ export class ProjectResearchMonitoringCoordinator {
     );
     return existing.rows[0]?.id ?? null;
   }
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
 }
 
 function unique(values: string[]): string[] {

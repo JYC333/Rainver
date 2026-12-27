@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { FEED_START_MS } from '../../../lib/tabFeed'
+import { FakeBroadcastChannel } from '../../../test/broadcastChannel'
 import { watchAppBuild } from '../watchAppBuild'
 
 const manifest = (id: string) => new Response(JSON.stringify({ id, builtAt: '' }))
@@ -20,6 +22,8 @@ beforeEach(() => {
   vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true)
   fetchMock.mockReset()
   vi.stubGlobal('fetch', fetchMock)
+  // One tab alone, unless a test says otherwise.
+  vi.stubGlobal('BroadcastChannel', undefined)
 })
 
 afterEach(() => {
@@ -155,4 +159,32 @@ it('backs off capacity refusals and upstream failures without manifest polling',
   ])
   expect(received.mock.calls.map(([build]) => build.id)).toEqual(['a', 'b'])
   connected.writer.close()
+})
+
+it('shares one stream between visible tabs, and lets every tab read the manifest when a frontend accepts it', async () => {
+  vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+  const streams: ReturnType<typeof stream>[] = []
+  let served = 'a'
+  fetchMock.mockImplementation(async url => {
+    if (String(url).startsWith('/version.json')) return manifest(served)
+    streams.push(stream())
+    return streams.at(-1)!.response
+  })
+  const settle = () => vi.advanceTimersByTimeAsync(2 * FEED_START_MS)
+  const first = vi.fn(), second = vi.fn(), seen = () => [first, second].map(received => received.mock.calls.map(([build]) => build.id))
+  const stopFirst = watchAppBuild(first); await settle()
+  stop = watchAppBuild(second); await settle()
+  expect(streams).toHaveLength(1)
+  expect(seen()).toEqual([['a'], ['a']])
+
+  // The container is replaced: the holder reconnects, and both tabs learn of it.
+  served = 'b'; streams[0]!.writer.close(); await vi.advanceTimersByTimeAsync(1000); await settle()
+  expect(streams).toHaveLength(2)
+  expect(seen()).toEqual([['a', 'b'], ['a', 'b']])
+
+  // The other tab goes on when the holder is closed.
+  stopFirst(); await settle()
+  expect(streams).toHaveLength(3)
+  expect(seen()).toEqual([['a', 'b'], ['a', 'b', 'b']])
+  stop(); FakeBroadcastChannel.reset()
 })

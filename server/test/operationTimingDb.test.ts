@@ -12,8 +12,8 @@ import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { roomsModule } from "../src/modules/rooms/index.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { ConversationExecutionContextService } from "../src/modules/sessions/executionContextService.js";
@@ -166,7 +166,7 @@ it("reuses bounded Room send statements with current parameters and the original
     for (let i = 0; i < 100; i++) {
       expect((await port.db.query(sql + ` /* ${i} */`, [String(i)])).rows[0]?.value).toBe(String(i));
     }
-    const count = await client.query("SELECT count(*)::int AS n FROM pg_prepared_statements WHERE strpos(statement, $1)>0", [marker]);
+    const count = await client.query("SELECT count(*)::int AS n FROM pg_prepared_statements WHERE strpos(statement, $1)>0 AND name LIKE 'room_send_%'", [marker]);
     expect(count.rows[0].n).toBeLessThanOrEqual(96);
   } finally {
     port.close();
@@ -319,7 +319,9 @@ describe("Phased structured timing on normal room.message.send and run.stop entr
       const stopTimings = timingEntries.filter((entry) => entry.operation === "run.stop");
 
       // Throttling keeps the second fast send from spamming info logs; untimed ops emit nothing.
-      expect(sendTimings).toHaveLength(1);
+      // A first send over the slow limit is a warning, which throttles nothing.
+      expect(sendTimings.length).toBeGreaterThan(0);
+      expect(sendTimings.filter((entry) => entry.level === 30).length).toBeLessThanOrEqual(1);
       expect(stopTimings).toHaveLength(2);
       expect(timingEntries.some((entry) => entry.operation === "room.conversation.create")).toBe(false);
 
@@ -735,6 +737,51 @@ describe("Phased structured timing on normal room.message.send and run.stop entr
     }
   });
 
+  it("bounds a blocked stop, commits nothing of it, and runs it once under the same key", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [roomsModule, runsModule]);
+    __setAuthIdentityForTests({ spaceId: space, userId: user });
+    try {
+      const sent = await app.inject({
+        method: "POST", url: `/api/v1/rooms/${roomId}/conversations/${sessionId}/messages`,
+        headers: { "idempotency-key": randomUUID() },
+        payload: { content: "Stop under contention", backends: [{ agent_id: agent, runtime_profile_id: profileId }] },
+      });
+      const runId = (sent.json().data as { run_ids: string[] }).run_ids[0]!;
+      const key = randomUUID();
+      const stop = () => app.inject({ method: "PATCH", url: `/api/v1/runs/${runId}/stop`, headers: { "idempotency-key": key }, payload: {} });
+      const receipts = async () => (await db.pool.query(
+        "SELECT state FROM operation_idempotency WHERE operation_id='run.stop' AND idempotency_key=$1", [key])).rows;
+      const cancellations = async () => (await db.pool.query(
+        "SELECT id FROM jobs WHERE job_type='run_cancellation_reconcile' AND payload_json->>'run_id'=$1", [runId])).rows.length;
+      const status = async () => (await db.pool.query("SELECT status FROM runs WHERE id=$1", [runId])).rows[0].status;
+      const before = await status();
+      const holder = await db.pool.connect();
+      try {
+        await holder.query("BEGIN");
+        await holder.query("SELECT id FROM runs WHERE id=$1 FOR UPDATE", [runId]);
+        const blocked = await stop();
+        expect(blocked.statusCode, blocked.body).toBe(503);
+        expect(blocked.json().error).toMatchObject({ code: "operation_temporarily_unavailable", retryable: true });
+        expect(await receipts()).toEqual([]);
+        expect(await cancellations()).toBe(0);
+        expect(await status()).toBe(before);
+      } finally {
+        await rollBackAndRelease(holder);
+      }
+      const stopped = await stop();
+      expect(stopped.statusCode, stopped.body).toBe(200);
+      const replay = await stop();
+      expect(replay.statusCode, replay.body).toBe(200);
+      expect(await receipts()).toEqual([{ state: "succeeded" }]);
+      // The durable intent committed with the receipt, whatever the after-commit stop reached.
+      expect(await cancellations()).toBe(1);
+      expect(["cancelling", "cancelled"]).toContain(await status());
+    } finally {
+      await app.close();
+    }
+  });
+
   it("attributes real PostgreSQL row-lock waits to lock.runs in authorize phase on run.stop", async (ctx) => {
     if (!db.available) return ctx.skip();
 
@@ -770,7 +817,10 @@ describe("Phased structured timing on normal room.message.send and run.stop entr
         }),
       );
       await waitForBlockedBy(db.pool, holderPid, { settled: racing.settled });
-      // Release lock once the waiter is proven blocked on holderPid.
+      // The waiter is proven blocked on holderPid. Hold on for longer than any
+      // statement of the stop takes, so that the wait is the slowest whatever they cost.
+      const heldMs = 250;
+      await holder.query("SELECT pg_sleep($1)", [heldMs / 1000]);
       await holder.query("ROLLBACK");
       const stopRes = await racing.outcome;
       expect(stopRes.statusCode, stopRes.body).toBe(200);
@@ -781,8 +831,8 @@ describe("Phased structured timing on normal room.message.send and run.stop entr
         class: "lock.runs",
         phase: "authorize",
       });
-      expect(stopLog!.sql_lock_ms as number).toBeGreaterThan(0);
-      expect(stopLog!.authorize_ms as number).toBeGreaterThan(0);
+      expect(stopLog!.sql_lock_ms as number).toBeGreaterThanOrEqual(heldMs);
+      expect(stopLog!.authorize_ms as number).toBeGreaterThanOrEqual(heldMs);
     } finally {
       await rollBackAndRelease(holder);
       await app.close();

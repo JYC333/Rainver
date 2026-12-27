@@ -1,7 +1,8 @@
 /**
  * Schedule control for Gmail (ADR 0033, ADR 0034): every path is the Gmail module's own, under its owner-only rules.
  *
- * - **Application updates** (`gmail_application_update`). New mail keeps triggering them (push, mailbox checks). How
+ * - **Application updates** (`gmail_application_update`). New mail keeps triggering them (mailbox checks, and Gmail push
+ *   where it is configured — replies never claim push otherwise). How
  *   they look for missed mail changes only by the owner's card (ADR 0034 §1a), so `schedule.update` drafts that
  *   schedule-only card with any time rule, also one check at a later time (`source.gmail.application_updates.propose`,
  *   `fallback_check` mode `schedule`), and reports it as waiting: nothing changes until the owner accepts, the rule is
@@ -22,20 +23,21 @@
  * Lock order as every Gmail writer: person → owner mutex → connection → digest.
  */
 import type { GmailApplicationFallbackCheck, ScheduleControlResult, ScheduleSpec } from "@rainver/protocol";
-import { canReadProject, canWriteProject } from "../projects/access.js";
+import { canReadProject } from "../projects/access.js";
 import { OperationError } from "../systemActions/operations/errors.js";
 import { describeScheduleSpec, InvalidScheduleError, upcomingScheduleSlots } from "../scheduler/scheduleSpec.js";
 import { gmailSummaryRule, gmailSummarySpec } from "../sources/gmail/gmailDigestSchedule.js";
-import { applicationDailyCheck, dailyCheckText, type DailyCheck } from "../sources/gmail/gmailApplicationCatchUp.js";
+import { applicationDailyCheck, type DailyCheck } from "../sources/gmail/gmailApplicationCatchUp.js";
+import { dailyCheckText } from "../sources/gmail/gmailCardText.js";
 import {
   APPLICATION_DIGEST_CONSENT_LIVE_SQL, authorizeGmailDigestCommand, requestGmailSummaryNowIn, resumeApplicationDigestIn, setGmailDigestStatusIn, setGmailSummaryScheduleIn, type DigestRow,
 } from "../sources/gmail/gmailDigests.js";
 import { GMAIL_ENDED_VISIBLE_DAYS, gmailDigestReplacedSql } from "../sources/gmail/gmailMonitoringHealth.js";
+import { PROJECT_RULE_MAILBOX_FORGOTTEN, PROJECT_RULE_STOPPED } from "../sources/gmail/gmailProjectRules.js";
 import {
-  ProjectAutomationInvalid, ProjectAutomationNotFound, ProjectAutomationRefusal, setProjectApplicationAutomationSchedule, setProjectApplicationAutomationStatus,
+  ProjectAutomationInvalid, ProjectAutomationNotFound, ProjectAutomationRefusal, checkProjectApplicationAutomationNow, setProjectApplicationAutomationSchedule, setProjectApplicationAutomationStatus,
 } from "../sources/gmail/gmailProjectApplicationUpdates.js";
-import { ProjectResourceNotFound, ProjectResourceRefusal } from "../projectResources/grants.js";
-import { recoverEndedSharedApplicationUpdate } from "../projectResources/gmailApplicationUse.js";
+import { ProjectResourceNotFound, ProjectResourceRefusal } from "../projectResources/grantAuthority.js";
 import {
   ScheduleTargetRefusal, type ScheduleTargetAdapter, type ScheduleTargetContext, type ScheduleTargetInput, type ScheduleTargetOperation,
 } from "./scheduleTargetTypes.js";
@@ -48,6 +50,10 @@ type Row = DigestRow & {
 const notFound = (what: string) => new ScheduleTargetRefusal(409, "schedule_target_not_found", `No such ${what} this conversation can address. Copy category and id from monitoring.status.list; never compose an id.`);
 const iso = (value: string | Date | null | undefined) => value ? new Date(value).toISOString() : null;
 const person = (ctx: ScheduleTargetContext) => ({ spaceId: ctx.turn.spaceId, userId: ctx.turn.person });
+/** How new mail reaches a rule on this server, said only as it is: push only where Gmail push is configured. */
+const newMailText = (ctx: ScheduleTargetContext) => ctx.config.gmailPush
+  ? "New mail still reaches it as before (Gmail push and mailbox checks)"
+  : "New mail still reaches it through scheduled mailbox checks (Gmail push is not configured on this server)";
 
 /** The person's own live digest of `kind`; where others read, only one of this conversation's Project. */
 async function ownDigest(ctx: ScheduleTargetContext, id: string, kind: "application" | "summary"): Promise<Row> {
@@ -78,7 +84,7 @@ function applicationResult(ctx: ScheduleTargetContext, row: Row, explanation: st
   const spec: ScheduleSpec | null = check ? check.schedule ?? { kind: "calendar", times: [check.local_time], timezone: check.time_zone } : null;
   return {
     ok: true, category: "gmail_application_update", id: row.id, title: (row.mailbox_email && ownerOnly ? `Automatic application updates from Gmail (${row.mailbox_email})` : "Automatic application updates from Gmail").slice(0, 300), status: row.status,
-    schedule_description: `New mail triggers it; missed mail is looked for ${dailyCheckText(check)}`.slice(0, 400),
+    schedule_description: `${ctx.config.gmailPush ? "New mail triggers it" : "Scheduled mailbox checks find new mail (no Gmail push here)"}; missed mail is looked for ${dailyCheckText(check)}`.slice(0, 400),
     next_run_at: ownerOnly && active ? iso(row.catch_up_next_at) : null,
     upcoming: ownerOnly && active && spec ? upcomingScheduleSlots(spec, new Date(), 5).map((d) => d.toISOString()) : [],
     run_request: null, ...extra, explanation: explanation.slice(0, 1200),
@@ -104,20 +110,22 @@ async function lockDigest(ctx: ScheduleTargetContext, id: string) {
 
 /**
  * The application rule this turn addresses:
- * - the person's own live rule (or ended within 30 days), confined in `project_shared` to shared rules of this Project
- *   (a private rule is never exposed or changed in a shared conversation);
- * - in a conversation of its Project, a shared rule (`notice_session_id`) whose owner's consent is still live, or an
- *   ended shared rule within 30 days (so `schedule.update` can recover an authorization-lost unreplaced rule under a live
- *   Project offer or request its owner's approval, while refusing stopped/retired/replaced rules accurately).
+ * - the person's own live rule (or ended within 30 days), confined in `project_shared` to rules of this Project that post
+ *   here or that the Project owns (a private rule is never exposed or changed in a shared conversation);
+ * - in a conversation of its Project, a Project rule, or another member's rule posting to it whose owner's consent is
+ *   still live (its state only: managing it stays its owner's, ADR 0040 §1); an ended rule of someone else only as the
+ *   Project's ended-rules list shows it (`listProjectEndedApplicationAutomations`: a Project rule stopped or detached
+ *   from a forgotten mailbox; a member's rule whose Gmail permission ended, not replaced). Any other is not found, so an
+ *   id reveals nothing more.
  */
-async function addressApplication(ctx: ScheduleTargetContext, id: string, options: { forReplay?: boolean } = {}): Promise<{ row: Row; owned: boolean }> {
+async function addressApplication(ctx: ScheduleTargetContext, id: string): Promise<{ row: Row; owned: boolean }> {
   const own = (await ctx.db.query<Row>(
     `SELECT d.*,c.mailbox_email,(d.status='ended' AND ${gmailDigestReplacedSql(ctx.turn.audience === "project_shared" ? "shared" : "owner")}) AS replaced
        FROM gmail_digests d JOIN gmail_connections c ON c.id=d.gmail_connection_id
       WHERE d.id=$1 AND d.space_id=$2 AND d.owner_user_id=$3 AND d.kind='application'
         AND (d.status<>'ended' OR d.ended_at>clock_timestamp()-make_interval(days=>$4))`,
     [id, ctx.turn.spaceId, ctx.turn.person, GMAIL_ENDED_VISIBLE_DAYS])).rows[0];
-  if (own && (ctx.turn.audience !== "project_shared" || (own.project_id === ctx.turn.projectId && own.notice_session_id !== null))) {
+  if (own && (ctx.turn.audience !== "project_shared" || (own.project_id === ctx.turn.projectId && (own.notice_session_id !== null || own.ownership === "project")))) {
     return { row: own, owned: true };
   }
   if (!ctx.turn.projectId || !await canReadProject(ctx.db, ctx.turn.spaceId, ctx.turn.projectId, ctx.turn.person))
@@ -126,11 +134,12 @@ async function addressApplication(ctx: ScheduleTargetContext, id: string, option
   const shared = (await ctx.db.query<Row>(
     `SELECT d.*,NULL::text AS mailbox_email,(d.status='ended' AND ${gmailDigestReplacedSql("shared")}) AS replaced
        FROM gmail_digests d
-      WHERE d.id=$1 AND d.space_id=$2 AND d.project_id=$3 AND d.kind='application' AND d.notice_session_id IS NOT NULL
-        AND ((d.status<>'ended' AND ${APPLICATION_DIGEST_CONSENT_LIVE_SQL})
+      WHERE d.id=$1 AND d.space_id=$2 AND d.project_id=$3 AND d.kind='application' AND (d.notice_session_id IS NOT NULL OR d.ownership='project')
+        AND ((d.status<>'ended' AND (d.ownership='project' OR ${APPLICATION_DIGEST_CONSENT_LIVE_SQL}))
           OR (d.status='ended' AND d.ended_at>clock_timestamp()-make_interval(days=>$4)
-            AND ($5::boolean OR d.last_error_code IN ('gmail_reauth_required','gmail_digest_consent_ended'))))`,
-    [id, ctx.turn.spaceId, ctx.turn.projectId, GMAIL_ENDED_VISIBLE_DAYS, options.forReplay === true])).rows[0];
+            AND ((d.ownership='project' AND d.last_error_code IN ($5,$6))
+              OR (d.ownership='personal' AND d.last_error_code IN ('gmail_reauth_required','gmail_digest_consent_ended') AND NOT ${gmailDigestReplacedSql("shared")}))))`,
+    [id, ctx.turn.spaceId, ctx.turn.projectId, GMAIL_ENDED_VISIBLE_DAYS, PROJECT_RULE_STOPPED, PROJECT_RULE_MAILBOX_FORGOTTEN])).rows[0];
   if (!shared) throw notFound("application-update automation of yours or shared with this Project");
   return { row: shared, owned: shared.owner_user_id === ctx.turn.person };
 }
@@ -141,7 +150,7 @@ async function projectStep<T>(work: () => Promise<T>): Promise<T> {
     return await work();
   } catch (error) {
     if (error instanceof ProjectAutomationNotFound || error instanceof ProjectResourceNotFound) throw notFound("application-update automation shared with this Project");
-    if (error instanceof ProjectAutomationRefusal) throw new ScheduleTargetRefusal(409, error.code === "gmail_digest_project_edit_required" ? "schedule_not_manager" : error.code, error.detail);
+    if (error instanceof ProjectAutomationRefusal) throw new ScheduleTargetRefusal(409, error.code === "gmail_digest_project_edit_required" || error.code === "gmail_digest_owner_only" || error.code.startsWith("work_") ? "schedule_not_manager" : error.code, error.detail);
     if (error instanceof ProjectAutomationInvalid) throw new ScheduleTargetRefusal(422, error.code === "gmail_catch_up_schedule_invalid" ? "schedule_invalid" : error.code, error.detail);
     if (error instanceof ProjectResourceRefusal) {
       const code = error.code === "gmail_digest_project_edit_required" ? "schedule_not_manager"
@@ -152,45 +161,44 @@ async function projectStep<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-async function assertProjectEditor(ctx: ScheduleTargetContext, row: Row): Promise<void> {
-  if (!await canWriteProject(ctx.db, ctx.turn.spaceId, row.project_id, ctx.turn.person))
-    throw new ScheduleTargetRefusal(409, "schedule_not_manager", "Only people who can edit this Project can change its shared Gmail application updates; a read-only member sees their status.");
-}
-
 export const gmailApplicationScheduleTarget: ScheduleTargetAdapter = {
   // A shared rule is addressed by every reader of its Project and changed by its editors (ADR 0039 §2); a private one is the owner's alone.
   shared: true,
-  async address(ctx, id) { await addressApplication(ctx, id, { forReplay: true }); },
+  async address(ctx, id) { await addressApplication(ctx, id); },
   async prepare(ctx, id, op, input) {
     const { row, owned } = await addressApplication(ctx, id);
-    const sharedRule = row.notice_session_id !== null && row.project_id === ctx.turn.projectId;
+    // Ownership is explicit (ADR 0040 §1): a Project rule is the Project's; where a personal rule posts never makes it shared,
+    // so nobody but its owner pauses, resumes, retimes or runs it.
+    // A Project rule is decided by the work authority for its own Project, from whichever conversation asks (a private one
+    // outside it included): the person must manage it there and their Agent be one of that Project's.
+    const projectRule = row.ownership === "project";
+    // Who may act comes first (the rule is visible here), then what is asked: a refusal never depends on the input.
     if (row.status === "ended") {
-      if (op !== "schedule.update") {
-        throw new ScheduleTargetRefusal(409, "schedule_not_permitted",
-          "This automation has ended and cannot be paused, resumed or run directly. If its earlier Gmail authorization was lost and the mailbox is connected again, use schedule.update with its id to recover it with a schedule.");
-      }
+      // Only a member's own rule whose Gmail authorization was lost is set up again, by them alone; a Project rule
+      // that stopped stays stopped for everyone.
+      if (projectRule) throw new ScheduleTargetRefusal(409, "schedule_not_permitted",
+        "This Project rule has stopped for good and is not restarted. Set up a new Project rule instead.");
+      if (!owned) throw new ScheduleTargetRefusal(409, "schedule_not_manager", row.last_error_code === "gmail_reauth_required"
+        ? "This ended rule is another member's own: only they can set it up again, once their mailbox is connected again."
+        : "This ended rule was another member's own and stopped for good; nobody restarts it.");
+      if (op !== "schedule.update") throw new ScheduleTargetRefusal(409, "schedule_not_permitted",
+        "This automation has ended and cannot be paused, resumed or run. If its Gmail authorization was lost and the mailbox is connected again, use schedule.update with its id to set it up again with a schedule.");
+      if (row.project_id !== ctx.turn.projectId) throw new ScheduleTargetRefusal(409, "schedule_other_project",
+        "Its schedule is changed on your card for its own Project: ask in that Project's conversation (mainline, a Room of it, or a private conversation of it).");
+      if (row.replaced) throw new ScheduleTargetRefusal(409, "gmail_digest_already_replaced", "This ended automation has already been replaced by a newer automation. Check monitoring.status.list for the current one.");
+      if (row.last_error_code !== "gmail_reauth_required") throw new ScheduleTargetRefusal(409, "gmail_digest_consent_ended", "This automation was stopped on purpose or its permission ended, so it cannot be set up again. Set up a new automation instead.");
       const { grantedFallbackCheck } = await import("../sources/gmail/gmailGrantedApplicationUpdates.js");
       await projectStep(async () => { grantedFallbackCheck(fallbackOf(input), new Date()); });
-      if (sharedRule) {
-        await assertProjectEditor(ctx, row);
-        if (row.replaced) throw new ScheduleTargetRefusal(409, "gmail_digest_already_replaced", "This ended automation has already been replaced by a newer automation. Check monitoring.status.list for the current one.");
-        if (row.last_error_code !== "gmail_reauth_required") throw new ScheduleTargetRefusal(409, "gmail_digest_consent_ended", "This automation was deliberately stopped, retired or expired and cannot be recovered. Set up a new automation instead.");
-        return;
-      }
-      if (!owned) throw notFound("application-update automation of yours");
-      if (row.project_id !== ctx.turn.projectId) throw new ScheduleTargetRefusal(409, "schedule_other_project",
-        "Its schedule is changed on the owner's card for its own Project: ask in that Project's conversation (mainline, a Room of it, or a private conversation of it).");
-      if (row.replaced) throw new ScheduleTargetRefusal(409, "gmail_digest_already_replaced", "This ended automation has already been replaced by a newer automation. Check monitoring.status.list for the current one.");
-      if (row.last_error_code !== "gmail_reauth_required") throw new ScheduleTargetRefusal(409, "gmail_digest_consent_ended", "This automation was deliberately stopped, retired or expired and cannot be recovered. Set up a new automation instead.");
       return;
     }
-    if (sharedRule) {
-      // Within the owner's Project consent: an editor changes its time, pauses, resumes or runs it at once (no card).
-      await assertProjectEditor(ctx, row);
+    if (projectRule) {
+      // The work authority (the person and their Agent, the offer's member limits) first; execute decides it again.
+      const { assertManage } = await import("../sources/gmail/gmailProjectApplicationUpdates.js");
+      await projectStep(() => assertManage(ctx.db, { spaceId: ctx.turn.spaceId, userId: ctx.turn.person, agentId: ctx.actor.agent_id ?? null }, row, false));
       if (op === "schedule.update") fallbackOf(input);
       return;
     }
-    if (!owned) throw notFound("application-update automation of yours");
+    if (!owned) throw new ScheduleTargetRefusal(409, "schedule_not_manager", "This is another member's own rule: only they change it, wherever its results are posted.");
     if (op === "schedule.update") {
       if (row.project_id !== ctx.turn.projectId) throw new ScheduleTargetRefusal(409, "schedule_other_project",
         "Its schedule is changed on the owner's card for its own Project: ask in that Project's conversation (mainline, a Room of it, or a private conversation of it).");
@@ -202,10 +210,11 @@ export const gmailApplicationScheduleTarget: ScheduleTargetAdapter = {
   async execute(ctx, id, op, input) {
     const { row, owned } = await addressApplication(ctx, id);
     if (row.status === "ended") {
-      if (row.notice_session_id !== null && row.project_id === ctx.turn.projectId) return executeEndedShared(ctx, row, owned, input);
+      if (!owned) throw new ScheduleTargetRefusal(409, "schedule_not_manager", "This is another member's own rule: only they change it.");
       return draftScheduleCard(ctx, row, input, { rebuild: true });
     }
-    if (row.notice_session_id !== null && row.project_id === ctx.turn.projectId) return executeShared(ctx, row, owned, op, input);
+    if (row.ownership === "project") return executeShared(ctx, row, owned, op, input);
+    if (!owned) throw new ScheduleTargetRefusal(409, "schedule_not_manager", "This is another member's own rule: only they change it, wherever its results are posted.");
     if (op === "schedule.update") return draftScheduleCard(ctx, row, input);
     if (op === "schedule.set_status") {
       if (input.status === row.status) return applicationResult(ctx, row, `Already ${row.status}; nothing changed.`);
@@ -229,39 +238,18 @@ function fallbackOf(input: ScheduleTargetInput): GmailApplicationFallbackCheck {
 }
 
 /**
- * Recovers an ended, unreplaced shared rule whose earlier Gmail authorization was lost (`gmail_reauth_required`) on a
- * reconnected mailbox: within a live current-generation Project offer, creates the replacement automation at once with
- * the requested schedule (`rebuilt_from_digest_id` linked, old history kept); outside or without a covering offer, sends
- * a private owner request (non-owner) or drafts the owner's own rebuild card (owner).
- */
-async function executeEndedShared(ctx: ScheduleTargetContext, row: Row, owned: boolean, input: ScheduleTargetInput): Promise<ScheduleControlResult> {
-  const outcome = await projectStep(() => recoverEndedSharedApplicationUpdate(ctx.db, ctx.config, {
-    spaceId: ctx.turn.spaceId, userId: ctx.turn.person, runId: ctx.actor.run_id ?? null, agentId: ctx.actor.agent_id ?? null, sessionId: null,
-  }, { projectId: row.project_id, digestId: row.id, fallbackCheck: fallbackOf(input) }, { lockAuthority: false }));
-  if (outcome.state === "created") {
-    const created = (await addressApplication(ctx, outcome.digestId)).row;
-    const by = owned ? "" : " The mailbox stays its owner's: nothing of it was read, and the recovery is recorded as yours.";
-    return applicationResult(ctx, created,
-      `Recovered as a new replacement automation (preserving the ended rule's history): missed mail is now looked for ${dailyCheckText(applicationDailyCheck(created))}. New mail still triggers it as before (push), and the Project's other rules are unchanged.${by}`);
-  }
-  if (outcome.state === "requested") {
-    return applicationResult(ctx, row, outcome.explanation, { owner_request: { request_id: outcome.requestId, status: "pending" } });
-  }
-  return draftScheduleCard(ctx, row, input, { rebuild: true });
-}
-
-/**
  * A rule shared with this Project, changed by one of its editors (the owner too) within the owner's live Project consent:
  * applied at once as that person, under the owner's locks, never reading mail. Push and every other rule stay.
  */
 async function executeShared(ctx: ScheduleTargetContext, row: Row, owned: boolean, op: ScheduleTargetOperation, input: ScheduleTargetInput): Promise<ScheduleControlResult> {
-  const scope = { spaceId: ctx.turn.spaceId, userId: ctx.turn.person };
+  // The person, and the Agent acting for them: the work authority decides on both (ADR 0040).
+  const scope = { spaceId: ctx.turn.spaceId, userId: ctx.turn.person, agentId: ctx.actor.agent_id ?? null };
   const reread = async () => (await addressApplication(ctx, row.id)).row;
   const by = owned ? "" : " The mailbox stays its owner's: nothing of it was read, and the change is recorded as yours.";
   if (op === "schedule.update") {
     const done = await projectStep(() => setProjectApplicationAutomationSchedule(ctx.db, scope, { projectId: row.project_id, digestId: row.id, fallbackCheck: fallbackOf(input) }, { lockAuthority: false }));
     return applicationResult(ctx, await reread(), done.changed
-      ? `Changed in place: missed mail is now looked for ${done.description}. New mail still triggers it as before (push), it stays ${done.status}, and the Project's other rules are unchanged.${by}`
+      ? `Changed in place: missed mail is now looked for ${done.description}. ${newMailText(ctx)}, it stays ${done.status}, and the Project's other rules are unchanged.${by}`
       : `That is already its schedule (${done.description}); nothing changed.`);
   }
   if (op === "schedule.set_status") {
@@ -271,17 +259,13 @@ async function executeShared(ctx: ScheduleTargetContext, row: Row, owned: boolea
       ? "Paused for the whole Project: no mail is processed and no missed-mail check runs until an editor resumes it."
       : "Resumed under the owner's live permission: mail from now on is processed; its missed-mail checks start from now.") + by);
   }
-  // Run now takes the owner's locks as their own commands do; the check itself runs as the rule always does.
-  await projectStep(async () => {
-    try { await authorizeGmailDigestCommand(ctx.db, { spaceId: ctx.turn.spaceId, userId: row.owner_user_id }, row.id); } catch (error) {
-      if (error instanceof OperationError && error.httpStatus === 404) throw new ProjectAutomationNotFound();
-      throw error;
-    }
-  });
-  return runApplicationNow(ctx, await reread());
+  // One check now that leaves the rule's schedule where it is (ADR 0040 §3).
+  const done = await projectStep(() => checkProjectApplicationAutomationNow(ctx.db, ctx.config, scope, { projectId: row.project_id, digestId: row.id }, { lockAuthority: false }));
+  return applicationResult(ctx, await reread(), done.explanation, { run_request: { job_id: null, status: done.state === "requested" ? "requested" : done.state === "running" ? "due" : "waiting" } });
 }
 
 async function draftScheduleCard(ctx: ScheduleTargetContext, row: Row, input: ScheduleTargetInput, options: { rebuild?: boolean } = {}): Promise<ScheduleControlResult> {
+  if (!ctx.actor.run_id) throw new ScheduleTargetRefusal(409, "schedule_owner_card_in_conversation", "This change needs an approval card, which is drafted in a conversation of the Project. Ask for it there; nothing changed.");
   const { proposeGmailApplicationUpdates } = await import("../sources/gmail/gmailApplicationUpdates.js");
   const drafted = (await proposeGmailApplicationUpdates(ctx.db, ctx.config, ctx.actor.run_id!, ctx.turn.spaceId,
     // Exactly the rule addressed (ADR 0039 §3): never another automation of the same mailbox and Project.

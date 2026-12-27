@@ -5,7 +5,7 @@ import { executeRemoteHostCliAdapter, RemoteWsCliCommandExecutor, skillWorkSurfa
 import { AcpController } from "../src/modules/runs/cliConversationProtocol.js";
 import { invokeWithinTimeLimit } from "../src/modules/runs/runTimeLimit.js";
 import { stallTimeoutSeconds } from "../src/modules/runs/stallTimeout.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { __setProvidersDbPortForTests } from "../src/modules/providers/dbReader.js";
 import {
   ProviderProxyLeaseRegistry,
@@ -176,9 +176,9 @@ describe("executeRemoteHostCliAdapter", () => {
     const { canApplyConversationModel } = await import("../src/modules/runs/retainedModelSwitch.js");
     const query = vi.fn().mockResolvedValue({ rows: [] });
     const turn = run({ session_id: "conversation-1", host_task_thread_id: "thread-1" });
-    await expect(canApplyConversationModel({ query }, turn, "vendor-session")).resolves.toBe(true);
+    await expect(canApplyConversationModel({ query }, turn, "vendor-session", "opus")).resolves.toBe(true);
     expect(query).not.toHaveBeenCalled();
-    await expect(canApplyConversationModel({ query }, { ...turn, trigger_origin: "automation" }, "vendor-session")).resolves.toBe(false);
+    await expect(canApplyConversationModel({ query }, { ...turn, trigger_origin: "automation" }, "vendor-session", null)).resolves.toBe(false);
     expect(query).toHaveBeenCalledOnce();
   });
 

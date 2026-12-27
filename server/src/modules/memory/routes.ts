@@ -131,8 +131,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  // Rebuild the derived memory retrieval projection for the caller's space.
-  // Derived, idempotent, space-scoped maintenance; requires space owner/admin.
+  // Queue a rebuild of the derived memory retrieval projection for the caller's
+  // space (`retrieval/reindexJob.ts`); requires space owner/admin.
 
   // The revision a maintenance finding asked for, written into its pending
   // update by the person who decides what the entry says. Accepting is

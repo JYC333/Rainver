@@ -6,7 +6,7 @@
  * them a copy each: a tightened gate then applies to only one of them.
  */
 
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { PgImportedSessionRepository, type ImportedSessionRecordRow, type ImportedSessionRow } from "./repository.js";
 
@@ -32,7 +32,7 @@ export async function readImportedSessionForViewer(
   // page — oversight is audit — and wrong for a caller that compiles the
   // transcript into something other people read, which passes
   // `includeOversight: false`.
-  const decision = await contentDecisionFromDb(
+  const decision = await contentRowDecision(
     db,
     identity,
     "imported_session",

@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
-import { loadConfig, type ServerConfig } from "../../src/config.js";
+import type { ServerConfig } from "../../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./runtimeConfig.js";
 import { getDbPool } from "../../src/db/pool.js";
-import { buildJobHandlerRegistry } from "../../src/modules/jobs/workerRuntime.js";
+import { buildJobHandlerRegistry } from "../../src/composition/jobsWorker.js";
 import { JobWorker } from "../../src/modules/jobs/worker.js";
 import { PgJobQueueRepository } from "../../src/modules/jobs/repository.js";
+import { settleRunBehindJob } from "../../src/modules/runs/jobSettlement.js";
 import { __setProviderCommandStoreForTests, resolveProviderCommandStore, type ProviderCommandStore } from "../../src/modules/providers/commands/store.js";
 import { __setProviderHttpClientForTests } from "../../src/modules/providers/invocation/invocation.js";
 import { PROVIDER_TASK_RUN_JOB_TYPE } from "../../src/modules/runs/providerTaskRunHandler.js";
@@ -60,6 +62,20 @@ export function replyWithStructuredOutput(output: unknown): void {
       model: "test-model",
       usage: {},
     }),
+  });
+}
+
+/**
+ * Every provider call answers with this structured object, after `during` ran:
+ * a change made while the provider works, past every pre-send gate, so only the
+ * finalizer can still see it.
+ */
+export function replyWithStructuredOutputAfter(output: unknown, during: () => Promise<unknown>): void {
+  __setProviderHttpClientForTests({
+    fetch: async () => {
+      await during();
+      return openAiChatResponse({ choices: [{ message: { content: JSON.stringify(output) } }], model: "test-model", usage: {} });
+    },
   });
 }
 
@@ -120,7 +136,7 @@ export async function performQueuedProviderTaskJob(
     [PROVIDER_TASK_RUN_JOB_TYPE, runId],
   )).rows[0];
   if (!job) throw new Error(`No provider_task_run job for Run ${runId}`);
-  const worker = new JobWorker(new PgJobQueueRepository(pool), buildJobHandlerRegistry(config), workerId, [PROVIDER_TASK_RUN_JOB_TYPE]);
+  const worker = new JobWorker(new PgJobQueueRepository(pool, settleRunBehindJob), buildJobHandlerRegistry(config), workerId, [PROVIDER_TASK_RUN_JOB_TYPE]);
   for (let i = 0; i < 50; i += 1) {
     const result = await worker.processOne();
     if (result.status === "idle") break;

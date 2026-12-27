@@ -14,8 +14,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
-import { projects } from "./projects.js";
-import { sourceItems } from "./sources.js";
+import { projects, sourceItems } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
 import { informationDigests } from "./informationDigests.js";
 

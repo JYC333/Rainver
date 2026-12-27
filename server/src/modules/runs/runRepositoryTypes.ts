@@ -111,6 +111,9 @@ export type RunExecutionClaim<Started extends AgentRunRecord = AgentRunRecord & 
  */
 export type VisibleRunRecord = RunRecord & { effective_access_level: ContentAccessLevel };
 
+/** One Run's part of a visible read of several: the Run, or why it alone could not be judged. */
+export type VisibleRunRead = { run: VisibleRunRecord } | { error: unknown };
+
 export type RuntimeProfileSelectionSource = "explicit" | "default";
 
 export interface RunListFilters {

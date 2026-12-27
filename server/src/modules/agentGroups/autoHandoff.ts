@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { objectValue, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { PgRunRepository, type RunRecord } from "../runs/repository.js";
 import { PgHostThreadRepository, type HostThread } from "../hosts/threadRepository.js";
@@ -7,10 +8,13 @@ import { modelSpec } from "../providers/modelSpecs.js";
 import { estimateModelTokens } from "../usage/modelCatalog.js";
 import { roomAudience } from "../rooms/threadReferences.js";
 import { runReadSql } from "../access/contentAccessSql.js";
+import { instructionInRunRequest } from "../runtimeContext/runRequest.js";
+import { hasScopedPrompt, stagedPromptReserve } from "../agents/scopedNoteContext.js";
+import { replacementInputs } from "./replacementInputs.js";
 import { renderRoomStandingContext } from "./roomStandingContext.js";
 import {
   HANDOFF_TOOL_ALLOWANCE, handoffArtifactIdForRun, handoffPromptBlock, loadHandoffText,
-  renderHandoffPrompt,
+  renderHandoffPrompt, replacementFitsWindow,
 } from "./sessionHandoff.js";
 
 export const AUTOMATIC_HANDOFF_WAIT_SCOPE = "automatic_model_handoff";
@@ -60,6 +64,78 @@ export async function prepareAutomaticHandoff(
   return { source_model: model, source_run_id: thread.last_run_id, budget_tokens: budget, context_tokens: thread.context_tokens };
 }
 
+/** The longest summary its writer may leave, in place of one that is not written yet or is still a staged reference. */
+const longestSummary = (budgetTokens: number) => "一".repeat(budgetTokens);
+
+/**
+ * A prompt's standing context, when this turn had to carry it (the rules or the role changed, or it is a review or a
+ * writer's turn), and the request behind it. Known by its recorded digest, never by a heading.
+ */
+function splitStanding(run: RunRecord, standingChars: number): { standing: string; request: string } {
+  const host = objectValue(objectValue(run.model_override_json).host_thread);
+  const prompt = run.prompt ?? "";
+  const length = typeof host.identity_prefix_chars === "number" ? host.identity_prefix_chars : standingChars;
+  const standing = prompt.slice(0, length);
+  return host.identity_sent === true && length > 0
+    && createHash("sha256").update(standing).digest("hex") === host.identity_digest
+    ? { standing, request: prompt.slice(length).trimStart() } : { standing: "", request: prompt };
+}
+
+interface TurnSize {
+  /** The turn's own request: its part of the prompt, the person's message with its attachments, and staged references in full. */
+  request: number;
+  /** The part of `request` that is not text of the prompt. */
+  outsidePrompt: number;
+  /** What the launch adds for any turn: Agent, Project and Data Pack text, briefing references and framing. */
+  standing: number;
+}
+
+/**
+ * What this turn puts into a replacement session, as its launch will deliver it. An ordinary turn's message is delivered
+ * apart from the prompt; a delegation's prompt is its whole request, although its record names the parent's message.
+ * Null when that cannot be bounded, and then the source session is kept.
+ */
+async function measureTurn(db: Queryable, run: RunRecord, userId: string, request: string): Promise<TurnSize | null> {
+  if (!run.session_id || !run.agent_id) return null;
+  const messageId = objectValue(objectValue(run.model_override_json).chat_turn).user_message_id;
+  const inputs = await replacementInputs(db, {
+    spaceId: run.space_id, sessionId: run.session_id, userId, agentId: run.agent_id, projectId: run.project_id ?? null,
+    messageId: !run.delegation_id && typeof messageId === "string" ? messageId : null,
+    runId: run.id, agentVersionId: run.agent_version_id,
+  });
+  if (!inputs) return null;
+  const outsidePrompt = inputs.message + await stagedPromptReserve(db, run, request)
+    + (instructionInRunRequest(run) ? 0 : estimateModelTokens(run.instruction ?? ""));
+  return { request: estimateModelTokens(request) + outsidePrompt, outsidePrompt, standing: inputs.standing };
+}
+
+/**
+ * The summary and the request have a budget of their own. The Room standing context is not counted: every fresh session
+ * receives it, handoff or not, so counting it would turn the handoff off for all Rooms as soon as Rainver's own rules
+ * grow to the budget. `openingFits` counts it.
+ */
+function carriedTokens(summary: string, turn: TurnSize): number {
+  return estimateModelTokens(handoffPromptBlock(summary)) + turn.request;
+}
+
+/** Whether the new session can take the whole `prompt` and everything delivered beside it. */
+function openingFits(targetModel: string, prompt: string, turn: TurnSize): boolean {
+  return replacementFitsWindow(targetModel, estimateModelTokens(prompt) + turn.outsidePrompt + turn.standing);
+}
+
+/** A review's or a writer's own rules stay in its request; the Room's are rendered again for the new session. */
+function replacementPrompt(run: RunRecord, room: string, summary: string, own: { standing: string; request: string }): string {
+  const override = objectValue(run.model_override_json);
+  return [room, handoffPromptBlock(summary), override.delegated_review || override.delegated_write ? own.standing : null, own.request]
+    .filter(Boolean).join("\n\n");
+}
+
+function selectedModel(override: Record<string, unknown>): string | null {
+  const options = Array.isArray(override.acp_session_config) ? override.acp_session_config.map(objectValue) : [];
+  const value = options.find(option => option.category === "model")?.value;
+  return typeof value === "string" ? value : null;
+}
+
 /** Atomically replace the first dispatch with a tool-limited summary Run. */
 export async function enqueueAutomaticHandoff(
   db: Queryable,
@@ -74,13 +150,17 @@ export async function enqueueAutomaticHandoff(
   const plan = objectValue(host.automatic_handoff);
   if (!original.agent_id || typeof host.thread_id !== "string" || !original.session_id || !runtimeProfileId
     || typeof host.runtime_session_id !== "string" || typeof plan.source_model !== "string"
-    || typeof plan.budget_tokens !== "number" || typeof plan.context_tokens !== "number"
-    || estimateModelTokens(original.prompt ?? "") > plan.budget_tokens) return false;
+    || typeof plan.budget_tokens !== "number" || typeof plan.context_tokens !== "number") return false;
+  const target = selectedModel(override);
   const roomId = objectValue(override.chat_turn).room_id;
-  if (typeof roomId !== "string") return false;
-  const standing = await renderRoomStandingContext(db, { spaceId: original.space_id, roomId, sessionId: original.session_id, agentId: original.agent_id });
-  const seedOverhead = estimateModelTokens([standing.text, handoffPromptBlock(""), original.prompt].join("\n\n"));
-  if (seedOverhead > plan.budget_tokens) return false;
+  if (!target || typeof roomId !== "string") return false;
+  const room = await renderRoomStandingContext(db, {
+    spaceId: original.space_id, roomId, sessionId: original.session_id, agentId: original.agent_id,
+  });
+  const own = splitStanding(original, room.text.length);
+  const turn = await measureTurn(db, original, userId, own.request);
+  if (!turn || carriedTokens("", turn) > plan.budget_tokens
+    || !openingFits(target, replacementPrompt(original, room.text, longestSummary(plan.budget_tokens), own), turn)) return false;
   const summaryPrompt = await renderHandoffPrompt(db, {
     spaceId: original.space_id, userId, agentId: original.agent_id, budgetTokens: plan.budget_tokens,
   });
@@ -114,12 +194,16 @@ export async function enqueueAutomaticHandoff(
   );
   if (moved.rowCount !== 1) throw new Error("Automatic summary lost its source session claim");
   const parked = await db.query(
+    // The standing context's length is kept with the waiting request, so settlement finds the request behind it even
+    // when the Room's rules or the role change meanwhile.
     `UPDATE runs SET status = 'waiting_for_dependency',
+        model_override_json = CASE WHEN $4::int > 0
+          THEN jsonb_set(model_override_json, '{host_thread,identity_prefix_chars}', to_jsonb($4::int)) ELSE model_override_json END,
         output_json = jsonb_build_object('waiting_for_results', $3::jsonb), updated_at = now()
       WHERE space_id = $1 AND id = $2 AND status = 'queued'`,
     [original.space_id, original.id, JSON.stringify({
       status: "waiting", scope: AUTOMATIC_HANDOFF_WAIT_SCOPE, depends_on_run_ids: [summary.id], job: jobPayload,
-    })],
+    }), own.standing.length],
   );
   if (parked.rowCount !== 1) throw new Error("Cannot park the original Room request");
   await new PgJobQueueRepository(db).enqueue({
@@ -146,17 +230,9 @@ export async function enqueueDelegatedAutomaticHandoff(
   const host = objectValue(override.host_thread);
   const plan = objectValue(host.automatic_handoff);
   const backend = objectValue(override.conversation_backend);
-  let target: unknown;
-  if (Array.isArray(override.acp_session_config)) {
-    for (const entry of override.acp_session_config) {
-      const option = objectValue(entry);
-      if (option.category !== "model") continue;
-      target = option.value;
-      break;
-    }
-  }
+  const target = selectedModel(override);
   const actor = original.instructed_by_user_id ?? original.owner_user_id;
-  if (!actor || typeof target !== "string" || typeof plan.source_run_id !== "string"
+  if (!actor || !target || typeof plan.source_run_id !== "string"
     || typeof backend.runtime_profile_id !== "string") return false;
   const thread = await new PgHostThreadRepository(db).getById(original.host_task_thread_id);
   if (thread?.dispatch_lock_id !== runId || thread.last_run_id !== runId
@@ -234,11 +310,17 @@ export async function settleAutomaticHandoff(db: Queryable, summary: RunRecord):
     const standing = text && room && original.agent_id ? await renderRoomStandingContext(tx, {
       spaceId: original.space_id, roomId: room.id, sessionId: summary.session_id ?? null, agentId: original.agent_id,
     }) : null;
-    const prompt = text ? [standing?.text, handoffPromptBlock(text), original.prompt].filter(Boolean).join("\n\n") : null;
+    const own = splitStanding(original, 0);
+    const target = selectedModel(originalOverride);
+    const prompt = text && standing ? replacementPrompt(original, standing.text, text, own) : null;
+    const turn = prompt && actor ? await measureTurn(tx, original, actor, own.request) : null;
+    // A staged summary shows only its reference until the launch; its writer was held to this budget.
+    const sized = text && typeof plan.budget_tokens === "number" && hasScopedPrompt(text) ? longestSummary(plan.budget_tokens) : text;
     const runs = new PgRunRepository(tx);
     const now = new Date().toISOString();
-    if (!artifact || !prompt || typeof plan.budget_tokens !== "number"
-      || estimateModelTokens(prompt) > 2 * plan.budget_tokens
+    if (!artifact || !prompt || !turn || !sized || typeof plan.budget_tokens !== "number"
+      || carriedTokens(sized, turn) > 2 * plan.budget_tokens
+      || !target || !openingFits(target, replacementPrompt(original, standing!.text, sized, own), turn)
       || thread?.last_run_id !== summary.id || thread?.vendor_session_id !== host.runtime_session_id
       || !thread?.vendor_session_id
       || !await threads.stageHandoff(thread.id, artifact, thread.vendor_session_id, null, original.id)) {
@@ -258,7 +340,7 @@ export async function settleAutomaticHandoff(db: Queryable, summary: RunRecord):
         ...originalOverride,
         host_thread: {
           ...host, automatic_handoff: null, runtime_session_id: null, fresh: true, handoff_candidate: artifact,
-          identity_digest: standing?.digest ?? null, identity_sent: Boolean(standing),
+          identity_digest: standing?.digest ?? null, identity_sent: Boolean(standing), identity_prefix_chars: null,
         },
       },
     });

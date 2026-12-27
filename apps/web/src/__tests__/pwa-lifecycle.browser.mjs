@@ -17,12 +17,13 @@ const user = { id: 'user-pwa', name: 'PWA tester', email: 'test@example.test', d
 const file = { path: 'README.md', content: 'Installed PWA editor fixture\n', size: 29, line_count: 2, sha256: 'a'.repeat(64), encoding: 'utf8', writable: true }
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const list = items => ({ items, total: items.length, limit: 50, offset: 0 })
+const heldStream = '/api/v1/test/held/stream'
 const retainScript = resolve(dirname(fileURLToPath(import.meta.url)), '../../docker/retain-previous-assets.sh')
 
 function api(path, signedIn) {
   if (path === '/api/v1/me') return signedIn ? user : undefined
   if (path === '/api/v1/me/spaces') return signedIn ? [space] : undefined
-  if (path === '/api/v1/plugins/effective') return { plugins: {} }
+  if (path === '/api/v1/me/plugins/effective') return { spaces: [] }
   if (path === '/api/v1/projects') return list([project])
   if (path === `/api/v1/projects/${project.id}`) return project
   if (path.endsWith('/overview')) return { project, brief: null, attention: [] }
@@ -45,6 +46,7 @@ async function fixture(initialDir, signedIn = false, store = null, releaseStream
   let apiOnline = true
   let releaseOverride
   let workerResponse = null
+  let workerRevision = ''
   const releaseConnections = new Set()
   const start = dir => { if (store) execFileSync('sh', [retainScript], { env: { ...process.env, RAINVER_WEB_ROOT: dir, RAINVER_WEB_ASSET_STORE: store, RAINVER_WEB_PREVIOUS_LINK: `${store}.link/previous` }, stdio: 'ignore' }) }
   start(directory)
@@ -79,6 +81,11 @@ async function fixture(initialDir, signedIn = false, store = null, releaseStream
       response.end()
       return
     }
+    if (path === heldStream) {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
+      response.write(': open\n\n')
+      return
+    }
     if (path.startsWith('/api/')) {
       // Playwright's offline emulation also needs an unreachable upstream
       // for any fetch the service worker makes from its own target.
@@ -107,7 +114,7 @@ async function fixture(initialDir, signedIn = false, store = null, releaseStream
         // Observe each generated worker's lifecycle even while there are no tabs.
         const report = `/__pwa-test-activated?build=${encodeURIComponent(selectedBuild)}`
         response.write(body)
-        response.end(`\nself.addEventListener('activate', event => event.waitUntil(fetch(${JSON.stringify(report)})));\n`)
+        response.end(`\nself.addEventListener('activate', event => event.waitUntil(fetch(${JSON.stringify(report)})));\n${workerRevision}`)
       } else response.end(body)
     } catch {
       responses.push({ path, status: 404 })
@@ -120,6 +127,8 @@ async function fixture(initialDir, signedIn = false, store = null, releaseStream
     signIn() { signedIn = true },
     setApiOnline(online) { apiOnline = online },
     setWorkerResponse(value) { workerResponse = value },
+    // A worker script that differs in one comment installs as an update.
+    reviseWorker() { workerRevision = '// revised\n' },
     update(newDir) { start(newDir); directory = newDir },
     publishRelease(build) {
       releaseOverride = build
@@ -379,6 +388,37 @@ test('the release button applies an installed worker despite a transient script 
   }
 })
 
+test('an update applies while this tab and another hold API streams open', async () => {
+  const app = await fixture(current, true, null, true)
+  const context = await browser.newContext()
+  const holdStream = page => page.evaluate(async path => {
+    const response = await fetch(path)
+    window.pwaHeldStream = response.body.getReader()
+    await window.pwaHeldStream.read()
+  }, heldStream)
+  try {
+    const page = await context.newPage()
+    await loadControlled(page, `${app.url}/settings`)
+    const other = await context.newPage()
+    await other.goto(`${app.url}/settings`)
+    await holdStream(other)
+    await page.bringToFront()
+    await holdStream(page)
+    app.reviseWorker()
+    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).update())
+    await page.waitForFunction(async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state === 'installed')
+    app.publishRelease({ id: 'next-build', builtAt: '' })
+    // The tab reloads only after the new worker activated.
+    await page.locator('[data-web-release]').getByRole('button', { name: 'Update and reload' }).click()
+    await page.waitForFunction(() => window.pwaHeldStream === undefined)
+    assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null)
+    assert.ok(await other.evaluate(() => Boolean(window.pwaHeldStream)), 'the other tab must keep its document')
+  } finally {
+    await context.close()
+    await app.close()
+  }
+})
+
 test('the release button can fetch the versioned worker when no update has installed', { skip: !previous }, async () => {
   // The open tab must already contain the recovery code. Serve the
   // alternate build as a rollback so the current build performs recovery.
@@ -443,7 +483,7 @@ async function openPreviousBuildEditorAfterSwitch(retained) {
     const [oldEditor, newEditor] = changed.map(name => `/assets/${name}`)
     const page = await context.newPage()
     await loadControlled(page, `${app.url}/spaces/${space.id}/projects/${project.id}`)
-    await page.getByRole('heading', { name: project.name, exact: true }).waitFor()
+    await page.locator('header').getByText(project.name, { exact: true }).waitFor()
     await page.evaluate(() => { window.pwaDraftFixture = 'still editing' })
     assert.ok(!app.requests.includes(oldEditor), 'the editor must still be unloaded when the release switches')
     app.update(current)
@@ -606,7 +646,7 @@ for (const name of (process.env.PWA_ENGINES ?? 'chromium,webkit').split(',')) {
       let leave = false
       page.on('dialog', dialog => { dialogs.push(dialog.type()); void (leave ? dialog.accept() : dialog.dismiss()) })
       await loadControlled(page, `${app.url}/spaces/${space.id}/projects/${project.id}`)
-      await page.getByRole('heading', { name: project.name, exact: true }).waitFor()
+      await page.locator('header').getByText(project.name, { exact: true }).waitFor()
       const notFound = page.getByText('Project not found', { exact: true })
       assert.equal(await notFound.count(), 0, 'the fixture must serve the Project')
       assert.ok(app.responses.some(r => r.path === `/api/v1/projects/${project.id}` && r.status === 200))

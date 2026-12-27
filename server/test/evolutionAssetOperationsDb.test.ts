@@ -1,3 +1,4 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
@@ -5,10 +6,10 @@ import {useTestDatabase} from './support/testDatabase.js';
 import {seedSpaceMember} from './support/domainSeeds.js';
 import {waitForBlockedBy} from './support/lockWait.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {evolutionModule} from '../src/modules/evolution/index.js';
-import {promptsModule} from '../src/modules/prompts/index.js';
+import {createEvolutionModule} from '../src/modules/evolution/index.js';
+import { promptsModule } from "../src/modules/prompts/routeModule.js";
 import {policyModule} from '../src/modules/policy/index.js';
-import {runtimeContextModule} from '../src/modules/runtimeContext/index.js';
+import { runtimeContextModule } from "../src/modules/runtimeContext/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {lockEvolutionAssets} from '../src/modules/evolution/assetLocks.js';
 import {EvolutionRepository} from '../src/modules/evolution/repository.js';
@@ -33,7 +34,7 @@ beforeEach(async()=>{
  await seedSpaceMember(db.pool,{space:team,user:owner,role:'owner'});
  await seedSpaceMember(db.pool,{space:team,user:member,role:'member'});
  await seedSpaceMember(db.pool,{space:other,user:outsider,role:'owner'});
- app=buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:`/tmp/rainver-evolution-asset-ops-${process.pid}`}),[evolutionModule,promptsModule,policyModule,runtimeContextModule,systemActionsModule]);
+ app=buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:`/tmp/rainver-evolution-asset-ops-${process.pid}`}),[createEvolutionModule(readingGeneratedVersionReadable),promptsModule,policyModule,runtimeContextModule,systemActionsModule]);
  as(team,owner);
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});

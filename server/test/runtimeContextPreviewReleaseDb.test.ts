@@ -6,7 +6,7 @@ import {seedMainlineRoomsForAllProjects,seedConversationMessages,seedServerHost,
 import {claimJobForHandler} from './support/jobClaim.js';
 import {resetTables} from './support/resetTables.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {runtimeContextModule} from '../src/modules/runtimeContext/index.js';
+import { runtimeContextModule } from "../src/modules/runtimeContext/routeModule.js";
 import {policyModule} from '../src/modules/policy/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {registerRuntimeContextPreviewJob} from '../src/modules/runtimeContext/previewRequests.js';
@@ -35,7 +35,7 @@ import {waitForBlockedBy,waitForLockWaiter} from './support/lockWait.js';
 import {seedRun} from './support/domainSeeds.js';
 import {resolveAgentActorId} from '../src/db/actorResolver.js';
 import {declareRunArtifact,applyRunArtifactDeclarations} from '../src/modules/projectWork/artifactDeclarations.js';
-import {roomsModule} from '../src/modules/rooms/index.js';
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import {projectsModule} from '../src/modules/projects/index.js';
 import {PgRunRepository} from '../src/modules/runs/repository.js';
 import {PgRunSupervisor} from '../src/modules/runs/supervisor.js';

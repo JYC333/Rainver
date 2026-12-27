@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { beforeEach, afterEach, it, expect, vi } from 'vitest';
+import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import { useTestDatabase } from './support/testDatabase.js';
 import { resetTables } from './support/resetTables.js';
 import { seedSpaceOwnerProject, seedSpaceMember, seedRun, seedProjectMainlineRoom } from './support/domainSeeds.js';
@@ -9,7 +9,7 @@ import { knowledgeModule } from '../src/modules/knowledge/index.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { PgKnowledgeRepository } from '../src/modules/knowledge/repository.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { loadConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 const db = useTestDatabase(import.meta.filename);
 let space: string, personal: string, owner: string, project: string, note: string, folder: string, app: ReturnType<typeof buildModuleServer>, repo: PgKnowledgeRepository;
 const doc = (text: string) => ({
@@ -318,6 +318,15 @@ it('keeps private/summary/oversight and cross-Space Notes hidden, including repl
   await db.pool.query('UPDATE space_objects SET owner_user_id=$2 WHERE id=$1', [note, peer]);
   expect((await call('knowledge.note.update', input, key)).statusCode).toBe(404);
 });
+it("keeps a person's Note in a Project to them when they ask, and shares it otherwise", async () => {
+  const placed = await repo.ensureProjectNotesCollection({spaceId: space, userId: owner}, project);
+  for (const place of [{primary_project_id: project}, {collection_id: String(placed.id)}]) for (const visibility of ['private', undefined]) {
+    const r = await call('knowledge.note.create', {title: 'Mine first', ...place, visibility}, randomUUID());
+    expect(r.statusCode, r.body).toBe(201);
+    expect((await db.pool.query('SELECT visibility,primary_project_id FROM space_objects WHERE id=$1', [r.json().data.id])).rows[0])
+      .toEqual({visibility: visibility ?? 'space_shared', primary_project_id: project});
+  }
+});
 it('lets a granted Agent write only in its current Project', async () => {
   const {
     runActor,
@@ -355,15 +364,19 @@ it('lets a granted Agent write only in its current Project', async () => {
   expect(await counts()).toEqual(before);
   await db.pool.query('UPDATE runs SET project_id=$2 WHERE id=$1', [run, project]);
   const invoke = (id: string, input: object) => runtime.execute(id, input, actor, randomUUID(), randomUUID());
-  const created = await invoke('knowledge.note.create', {title: 'Project working note', plain_text: 'first'});
+  const created = await invoke('knowledge.note.create', {title: 'Project working note', plain_text: 'first', visibility: 'private'});
   expect(created.http_status).toBe(201);
   if (!('data' in created.body)) throw new Error('missing Note receipt');
   const noteId = (created.body.data as {id: string}).id;
+  expect((await db.pool.query('SELECT visibility FROM space_objects WHERE id=$1', [noteId])).rows[0].visibility).toBe('space_shared');
   expect((await invoke('knowledge.note.update', {note_id: noteId, changes: {title: 'Updated'}})).http_status).toBe(200);
   expect((await invoke('knowledge.note.update', {note_id: note, changes: {title: 'Denied'}})).http_status).toBe(404);
   expect((await invoke('knowledge.note.create', {title: 'Denied', collection_id: folder})).http_status).toBe(404);
   const projectFolder = await repo.ensureProjectNotesCollection({spaceId: space, userId: owner}, project);
   expect((await invoke('knowledge.collection.create', {name: 'Working', parent_id: projectFolder.id})).http_status).toBe(201);
+  // Homes of folders, and turning a Note into one, are the person's to decide.
+  expect((await invoke('knowledge.note.create', {title: 'Home', folder_home: true})).http_status).toBe(404);
+  expect((await invoke('knowledge.collection.create', {name: 'Around it', parent_id: projectFolder.id, home_note_id: noteId})).http_status).toBe(404);
   expect((await invoke('knowledge.note.update', {note_id: noteId, changes: {primary_project_id: null}})).http_status).toBe(404);
   expect((await repo.getNote({spaceId: space, userId: owner}, noteId))?.title).toBe('Updated');
 
@@ -725,4 +738,86 @@ it('fences offline folder writes with the displayed timestamp and replays the or
   expect((await repo.listNoteCollections({ spaceId: personal, userId: owner })).find(row => row.id === first.id)?.name)
     .toBe('Another device');
   expect((await call('knowledge.collection.delete', { collection_id: first.id, expect_updated_at: newer.updated_at })).statusCode).toBe(200);
+});
+
+describe('a saved body the sender need not read back', () => {
+  const paragraph = (text: string, blockId?: string) => ({ type: 'paragraph', ...(blockId ? { attrs: { blockId } } : {}), content: [{ type: 'text', text }] });
+  const body = (...content: object[]) => ({ type: 'doc', content });
+  const update = async (changes: Record<string, unknown>, key = randomUUID()) => {
+    const response = await call('knowledge.note.update', { note_id: note, changes: { content_format: 'prosemirror_json', content_schema_version: 1, ...changes } }, key);
+    expect(response.statusCode, response.body).toBe(200);
+    return response.json().data as { version: number; stored_as_submitted?: boolean };
+  };
+  const read = async (query: string) => {
+    const response = await app.inject({ method: 'GET', url: `/api/v1/knowledge/notes/${note}?${query}` });
+    return { status: response.statusCode, body: response.json() };
+  };
+  const held = async () => (await db.pool.query('SELECT content_json, plain_text FROM notes WHERE object_id=$1', [note])).rows[0];
+
+  it('says so only when the Note holds exactly what was sent', async () => {
+    const sent = body(paragraph('One', 'a'), { attrs: { level: 2, blockId: 'b' }, content: [{ text: 'Two', type: 'text' }], type: 'heading' });
+    expect(await update({ content_json: sent })).toMatchObject({ version: 2, stored_as_submitted: true });
+    expect((await held()).content_json).toEqual(sent);
+    // A block without an id gets one.
+    expect(await update({ content_json: body(paragraph('One', 'a'), paragraph('New')) })).toMatchObject({ version: 3, stored_as_submitted: false });
+    // What a reference shows is never stored: only its address is.
+    const reference = { type: 'noteBlockReference', attrs: { blockId: 'r', noteId: randomUUID(), sourceBlockId: 'x', version: null } };
+    expect(await update({ content_json: body({ ...reference, attrs: { ...reference.attrs, preview: 'copied text' } }) })).toMatchObject({ stored_as_submitted: false });
+    expect(JSON.stringify((await held()).content_json)).not.toContain('copied text');
+    // Text sent beside the body that the server works out for itself.
+    const settled = (await held()).content_json;
+    expect(await update({ content_json: settled })).toMatchObject({ stored_as_submitted: true });
+    expect(await update({ content_json: settled, plain_text: 'something else' })).toMatchObject({ stored_as_submitted: false });
+    // Nothing was sent, so nothing is said.
+    expect(await update({ title: 'Only a name' })).not.toHaveProperty('stored_as_submitted');
+  });
+
+  it('answers a replay as it did at first, so the version tells that the Note has moved on', async () => {
+    const key = randomUUID(), changes = { content_json: body(paragraph('Mine', 'a')), expect_version: 1 };
+    const first = await update(changes, key);
+    expect(first).toMatchObject({ version: 2, stored_as_submitted: true });
+    await update({ content_json: body(paragraph('Theirs', 'a')) });
+    expect(await update(changes, key)).toEqual(first);
+    expect((await read('editor=project&body=omit')).body.version).toBe(3);
+    const conflict = await call('knowledge.note.update', { note_id: note, changes });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.body).not.toContain('stored_as_submitted');
+  });
+
+  it('reads the rest of the Note without its body, under the same access as the whole', async () => {
+    await update({ content_json: body(paragraph('Private words', 'a')) });
+    for (const editor of ['true', 'project']) {
+      const { content_json, plain_text, ...rest } = (await read(`editor=${editor}`)).body;
+      expect(content_json).toBeTruthy();
+      expect(plain_text).toBe('Private words');
+      const head = await read(`editor=${editor}&plain_text=fallback&body=omit`);
+      expect(head.body).toEqual(rest);
+    }
+    // Only an editor asks for less; any other reader gets the Note.
+    expect((await read('body=omit')).body.plain_text).toBe('Private words');
+    // Edit access ends between the save and this read: said here too. Then the Note itself.
+    const reader = randomUUID();
+    await seedSpaceMember(db.pool, { space, user: reader, now: new Date().toISOString() } as never);
+    __setAuthIdentityForTests({ spaceId: space, userId: reader });
+    expect((await read('editor=project&body=omit')).status).toBe(404);
+    __setAuthIdentityForTests({ spaceId: space, userId: owner });
+    await db.pool.query("UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2", [space, owner]);
+    expect((await read('editor=project&body=omit')).status).toBe(404);
+  });
+
+  it('never reads the whole text back while saving', async () => {
+    const statements: string[] = [];
+    const client = await db.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const query = client.query.bind(client);
+      const watched = new Proxy(client, { get: (target, key) => key === 'query'
+        ? (sql: string, params?: unknown[]) => { statements.push(String(sql)); return query(sql, params as never); } : Reflect.get(target, key) });
+      await new PgKnowledgeRepository(watched as never).updateNote({ spaceId: space, userId: owner }, note, { content_json: body(paragraph('Again', 'a')) });
+      await client.query('ROLLBACK');
+    } finally { client.release(); }
+    // The write itself compares with the text it replaces, once; nothing else selects the body for a check or an answer.
+    const bodies = statements.filter(sql => /SELECT[\s\S]*n\.content_json[\s\S]*space_objects so/.test(sql) && /access_grants\(/.test(sql));
+    expect(bodies).toEqual([]);
+  });
 });

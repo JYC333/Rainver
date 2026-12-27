@@ -11,7 +11,7 @@ import {
   type ResearchArtifactClosure,
 } from "../projectResearch/researchArtifactClosure.js";
 import { lockSourceLineageRows } from "../retrieval/sourcePolicy.js";
-import { summaryVersionTable } from "../retrieval/objectSourceConnections.js";
+import { summaryVersionTable } from "../retrieval/objectLineageRead.js";
 import type { PublicSummaryDraftLineage } from "./publicSummaryDraftLineage.js";
 import { sourceKey, type PublicSummarySourceRef } from "./publicSummaryPrompt.js";
 

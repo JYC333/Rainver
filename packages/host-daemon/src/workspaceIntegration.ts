@@ -1,11 +1,15 @@
 import {executeNativeWorkspaceIntegration} from './workspaceNativeIntegration.js';
 import type {HostServerFrameOf} from '@rainver/protocol';
 import {workspaceWorktreeKey} from './worktreeIdentity.js';
-import {prepareTaskMerge,continueTaskMerge,finishTaskMerge,abortTaskMerge,sealMergeCandidate,preserveMergeCandidate,canAutomaticallyRepairMerge,prepareVerificationRepair,prepareConflictResolution} from './taskMerge.js';
+import {prepareTaskMerge,continueTaskMerge,finishTaskMerge,abortTaskMerge,sealMergeCandidate,preserveMergeCandidate,canAutomaticallyRepairMerge,prepareVerificationRepair,prepareConflictResolution,previewTaskMerge} from './taskMerge.js';
 
 /** Wire/owner adapter to the canonical merge machinery, never a Task wire frame. */
 export async function executeWorkspaceIntegration(locationRoot:string|null,frame:HostServerFrameOf<'workspace_integration'>){
  if(frame.action.startsWith('native_'))return executeNativeWorkspaceIntegration(locationRoot,frame);
+ if(frame.action==='preview'){
+  const {task_commit:_,...answer}=await previewTaskMerge({locationRoot,sourceCommit:frame.source_commit,baseCommit:frame.base_commit,targetRef:frame.target_ref,author:frame.author});
+  return {...answer,candidate_commit:null};
+ }
  const ref=frame.workspace.execution_workspace;
  const target={materializationRef:ref,locationRoot,locationId:frame.workspace.workspace_location_id,taskId:workspaceWorktreeKey(ref),mergeId:ref.integration_id,
   sourceCommit:frame.source_commit,baseCommit:frame.base_commit,targetRef:frame.target_ref};
@@ -34,6 +38,6 @@ export async function executeWorkspaceIntegration(locationRoot:string|null,frame
   const result=await finishTaskMerge({...target,mainBranch:frame.target_ref.replace(/^refs\/heads\//,''),ontoCommit:frame.onto_commit,taskCommit:frame.candidate_commit,publication});
   return {...empty,...result,candidate_commit:result.merged_commit,conflicted_files:result.overlapping_files};
  }
- const step=frame.action==='prepare'?await prepareTaskMerge({...target,author:frame.author,message:frame.message}):await continueTaskMerge(target);
+ const step=frame.action==='prepare'?await prepareTaskMerge({...target,author:frame.author,message:frame.message,rebase:frame.publication_strategy==='rebase'}):await continueTaskMerge(target);
  return {...step,candidate_commit:step.task_commit,automatic_repair_allowed:step.outcome==='conflict'?await canAutomaticallyRepairMerge(target):false};
 }

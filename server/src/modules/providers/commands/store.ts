@@ -56,7 +56,6 @@ import {
   modelList,
   normalizeBaseUrl,
   storedBaseUrl,
-  optionalTrimmedString,
   orderPoolMembers,
   providerInfoFromRow,
   rotationStrategyFromRow,
@@ -73,6 +72,7 @@ import {
   ProviderCommandValidationError,
   ProviderSendBindingChangedError,
   type InvocationTarget,
+  type ManagedSubscriptionAdmission,
   type ModelProviderCreateInput,
   type ModelProviderUpdateInput,
   type PoolKeyCandidate,
@@ -87,6 +87,7 @@ import {
   type ProviderTaskAttemptRefs,
   type ProviderTaskAttemptStart,
 } from "./types.js";
+import { optionalString } from "../../routeUtils/values.js";
 
 export {
   ProviderCommandForbiddenError,
@@ -392,7 +393,7 @@ class PgProviderCommandStore implements ProviderCommandStore {
     spaceId: string,
     value: string | null | undefined,
   ): Promise<string | null> {
-    const networkProfileId = optionalTrimmedString(value);
+    const networkProfileId = optionalString(value);
     if (!networkProfileId) return null;
     const profile = await (this.bound() ? networkProfileRepositoryIn(this.db) : resolveNetworkProfileRepository(this.config)).resolve(
       spaceId,
@@ -550,11 +551,11 @@ class PgProviderCommandStore implements ProviderCommandStore {
           json({ models }),
           json({
             ...(deployment === "trusted_local" ? { deployment } : {}),
-            ...(optionalTrimmedString(input.claude_compatible_base_url)
-              ? { claude_compatible_base_url: optionalTrimmedString(input.claude_compatible_base_url) }
+            ...(optionalString(input.claude_compatible_base_url)
+              ? { claude_compatible_base_url: optionalString(input.claude_compatible_base_url) }
               : {}),
-            ...(optionalTrimmedString(input.openai_compatible_base_url)
-              ? { openai_compatible_base_url: optionalTrimmedString(input.openai_compatible_base_url) }
+            ...(optionalString(input.openai_compatible_base_url)
+              ? { openai_compatible_base_url: optionalString(input.openai_compatible_base_url) }
               : {}),
           }),
           now,
@@ -677,9 +678,9 @@ class PgProviderCommandStore implements ProviderCommandStore {
       // reaches is local, on the Space's behalf.
       const endpointChanged = baseUrl !== normalizeBaseUrl(current.provider_type, previousBase)
         || (input.claude_compatible_base_url !== undefined
-          && (optionalTrimmedString(input.claude_compatible_base_url) ?? null) !== (stringConfig(currentConfig.claude_compatible_base_url) ?? null))
+          && (optionalString(input.claude_compatible_base_url) ?? null) !== (optionalString(currentConfig.claude_compatible_base_url) ?? null))
         || (input.openai_compatible_base_url !== undefined
-          && (optionalTrimmedString(input.openai_compatible_base_url) ?? null) !== (stringConfig(currentConfig.openai_compatible_base_url) ?? null));
+          && (optionalString(input.openai_compatible_base_url) ?? null) !== (optionalString(currentConfig.openai_compatible_base_url) ?? null));
       if (input.deployment !== undefined || providerType !== current.provider_type || endpointChanged) {
         await this.requireSpaceOwnerOrAdmin(current.space_id, userId);
       }
@@ -688,12 +689,12 @@ class PgProviderCommandStore implements ProviderCommandStore {
       delete configJson.deployment;
     }
     if (input.claude_compatible_base_url !== undefined) {
-      const claudeUrl = optionalTrimmedString(input.claude_compatible_base_url);
+      const claudeUrl = optionalString(input.claude_compatible_base_url);
       if (claudeUrl) configJson.claude_compatible_base_url = claudeUrl;
       else delete configJson.claude_compatible_base_url;
     }
     if (input.openai_compatible_base_url !== undefined) {
-      const openAiUrl = optionalTrimmedString(input.openai_compatible_base_url);
+      const openAiUrl = optionalString(input.openai_compatible_base_url);
       if (openAiUrl) configJson.openai_compatible_base_url = openAiUrl;
       else delete configJson.openai_compatible_base_url;
     }
@@ -910,6 +911,7 @@ class PgProviderCommandStore implements ProviderCommandStore {
     spaceId: string,
     providerId?: string | null,
     subjectUserId?: string | null,
+    admitSubscription?: ManagedSubscriptionAdmission,
   ): Promise<InvocationTarget> {
     const row = providerId
       ? await this.providerById(spaceId, providerId)
@@ -933,6 +935,7 @@ class PgProviderCommandStore implements ProviderCommandStore {
             "Managed subscription credentials can only be used by their owner",
           );
         }
+        admitSubscription?.({ provider_id: row.id, provider_type: row.provider_type });
         const resolved = await resolveManagedSubscriptionCredential(
           this.config,
           this.pool,
@@ -1457,10 +1460,6 @@ export function resolveProviderCommandStore(config: ServerConfig): ProviderComma
     pgStoreKey = key;
   }
   return pgStore;
-}
-
-function stringConfig(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 /**

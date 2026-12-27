@@ -19,7 +19,7 @@ cutover matches core archives and discovers merged plugin migrations in the sele
 --archive overrides core archive discovery.
 cutover executes conversion, not a preview.
 Convert previews by default. To apply, add --apply --offline --backup FILE.
-Prepare runs locally with Node 24 and the built server libraries (pnpm --dir server run build).
+Prepare runs locally with Node 26 and the built server libraries (pnpm --dir server run build).
 Convert uses a one-shot server container and the database-owner channel in the selected mode.
 --host uses SERVER_DATABASE_URL (or DATABASE_URL) for any reachable PostgreSQL database.
 prepare/convert do not bootstrap services, generate environment files, back up or stop applications.
@@ -68,11 +68,11 @@ fi
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 if [[ "${ARGS[0]}" == "prepare" || "$HOST_MODE" == true ]]; then
   # Host-side commands run the built server libraries on the host's Node; the
-  # repository supports only the engines range in package.json (>=24 <25).
+  # repository supports only the engines range in package.json (>=26 <27).
   node_version="$(node -p 'process.versions.node' 2>/dev/null || true)"
-  if [[ "${node_version%%.*}" != 24 ]]; then
-    echo "ERROR: host-side '${ARGS[0]}' requires Node 24 (found: ${node_version:-no node on PATH})." >&2
-    echo "       Switch to Node 24 (for example 'nvm install 24 && nvm use 24')." >&2
+  if [[ "${node_version%%.*}" != 26 ]]; then
+    echo "ERROR: host-side '${ARGS[0]}' requires Node 26 (found: ${node_version:-no node on PATH})." >&2
+    echo "       Switch to Node 26 (for example 'nvm install 26 && nvm use 26')." >&2
     [[ "${ARGS[0]}" != convert ]] || echo "       Without --host, convert runs in the server container and needs no host Node." >&2
     exit 1
   fi

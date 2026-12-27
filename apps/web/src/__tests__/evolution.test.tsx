@@ -75,8 +75,8 @@ vi.mock('../contexts/SpaceContext', () => ({
   useSpace: () => ({
     spaces: [{ id: 'personal-1', name: 'My Personal', type: 'personal', role: 'owner', created_at: '', updated_at: '' }],
     personalSpaceId: 'personal-1',
-    activeSpaceId: null,
-    activeSpaceName: null,
+    activeSpaceId: 'personal-1',
+    activeSpaceName: 'My Personal',
     preferredSpaceId: 'personal-1',
   }),
 }))
@@ -262,7 +262,7 @@ describe('Evolution module', () => {
   it('registers the /evolution route module', () => {
     const module = moduleForPath('/evolution')
     expect(module?.id).toBe('evolution')
-    expect(module?.perspectiveType).toBe('neutral')
+    expect(module?.perspectiveType).toBe('space-scoped')
   })
 
   it('renders the /evolution page and empty states from empty backend arrays', async () => {

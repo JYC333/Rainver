@@ -1,3 +1,4 @@
+import { projectRuleWorkSubject } from "../sources/gmail/gmailProjectRuleAuthority.js";
 /**
  * `monitoring.status.list` (`.agent/architecture/SYSTEM_ACTIONS.md`, "Monitoring and schedule status"): one read-only,
  * content-free answer to "is my monitoring / schedule / automatic follow-up working?", across every kind a person can
@@ -92,8 +93,16 @@ export async function listMonitoringStatus(db: Pool, config: ServerConfig, runId
 export async function listOwnMonitoringStatus(db: Pool, config: ServerConfig, identity: { spaceId: string; userId: string }, rawInput: unknown): Promise<MonitoringStatusListResult> {
   const input = MonitoringStatusMineInputSchema.parse(rawInput ?? {});
   try { await lockActivePerson(db, identity.spaceId, identity.userId); } catch { throw hidden(); }
-  const projectId = input.project_id && await canReadProject(db, identity.spaceId, input.project_id, identity.userId) ? input.project_id : null;
-  const turn: MonitoringTurn = { person: identity.userId, spaceId: identity.spaceId, projectId, audience: "private" };
+  if (input.scope === "project" && input.project_id === undefined) {
+    throw new OperationRefusal(422, "monitoring", "A one-Project read names its Project.", { code: "monitoring_project_required" });
+  }
+  // A Project the person does not read (left, deleted, never theirs) is refused as unknown — never answered with their
+  // Space-wide work, counts or another Project's rules in its place. With `scope: project` (the automation center's
+  // Project view) only that Project's work is listed; without it, the Project is the conversation the owner-only panel
+  // belongs to, which lists the person's own work as a private conversation of it would.
+  if (input.project_id !== undefined && !await canReadProject(db, identity.spaceId, input.project_id, identity.userId)) throw hidden();
+  const turn: MonitoringTurn = { person: identity.userId, spaceId: identity.spaceId, projectId: input.project_id ?? null, audience: "private",
+    ...(input.scope === "project" ? { scope: "project" as const } : {}) };
   const read = await readMonitoringStatus(db, config, null, turn, { categories: input.categories, limit: input.limit, cursor: input.cursor });
   if (!read.ok) throw new OperationRefusal(409, "monitoring", "That cursor does not belong to this read. Start again without it.", { code: "monitoring_cursor_invalid" });
   return read.result;
@@ -113,6 +122,7 @@ async function readMonitoringStatus(db: Pool, config: ServerConfig, runId: strin
   const counts: Record<string, number> = {};
   const byCategory = new Map<MonitoringCategory, MonitoringStatusItem[]>();
   const ctx: CollectorContext = { db, config, runId, turn };
+  const scope = turn.scope === "project" ? turn.projectId : null;
   for (const group of GROUPS) {
     const wanted = group.categories.filter((category) => requested.includes(category));
     if (!wanted.length) continue;
@@ -128,7 +138,7 @@ async function readMonitoringStatus(db: Pool, config: ServerConfig, runId: strin
       const collected = found?.[category];
       // A collector that answered for none of its kinds was refused by that kind's own turn rule: withheld, not empty.
       if (!collected) { withheld.add(category); continue; }
-      const items = [...collected.items].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+      const items = (scope ? await withinProject(db, turn, category, collected.items) : [...collected.items]).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
       byCategory.set(category, items);
       counts[category] = items.length;
       if (collected.truncated) truncated.add(category);
@@ -140,21 +150,44 @@ async function readMonitoringStatus(db: Pool, config: ServerConfig, runId: strin
   const page = after.slice(0, limit);
   const last = page.at(-1);
   const nextCursor = after.length > limit && last ? encodeCursor({ k: last.k, i: last.value.id, s: selection }) : null;
+  // The viewer's one work decision per listed item (ADR 0040): what they — with this turn's Agent — may do, whether it runs
+  // on its own basis, and what its runs proved. Undecidable here (a fault): left out, never guessed.
+  const agentId = runId ? (await db.query<{ agent_id: string | null }>(`SELECT agent_id FROM runs WHERE id=$1`, [runId])).rows[0]?.agent_id ?? null : null;
+  const { workItemAuthority } = await import("./workItemAuthority.js");
+  const items = await Promise.all(page.map(async ({ value }) => {
+    const work = await workItemAuthority(db, { category: value.category, spaceId: turn.spaceId, id: value.id, personUserId: turn.person, agentId, item: value, gmailPush: config.gmailPush !== null }).catch(() => null);
+    return work ? { ...value, work } : value;
+  }));
   return { ok: true, result: {
     ok: true, checked_at: new Date().toISOString(), audience: turn.audience,
-    items: page.map(({ value }) => value), next_cursor: nextCursor, counts,
+    items, next_cursor: nextCursor, counts,
     withheld: [...withheld], truncated: [...truncated], unavailable: [...unavailable],
     next_step: nextStep(turn, { gmail: requested.some((kind) => kind.startsWith("gmail_")), total: ordered.length, nextCursor: nextCursor !== null, withheld: withheld.size > 0, truncated: truncated.size > 0, unavailable: unavailable.size > 0 }),
   } };
 }
 
+/**
+ * A one-Project read keeps only items whose work belongs to that Project (`loadWorkSubject`'s Project: a Project item, or
+ * the person's own rule posting into it), decided on the server for every kind — collectors that already read within the
+ * Project lose nothing, and a kind without a Project (a mailbox) or one undecidable here is left out, never guessed in.
+ */
+async function withinProject(db: Pool, turn: MonitoringTurn, category: MonitoringCategory, items: readonly MonitoringStatusItem[]): Promise<MonitoringStatusItem[]> {
+  const { loadWorkSubject } = await import("../access/workSubjects.js");
+  const kept: MonitoringStatusItem[] = [];
+  for (const item of items) {
+    const subject = await loadWorkSubject(db, category, turn.spaceId, item.id, turn.person, projectRuleWorkSubject).catch(() => null);
+    if (subject?.projectId === turn.projectId) kept.push(item);
+  }
+  return kept;
+}
+
 function nextStep(turn: MonitoringTurn, found: { gmail: boolean; total: number; nextCursor: boolean; withheld: boolean; truncated: boolean; unavailable: boolean }): string {
   const parts = [
     "Report each item from its state, delivery and times. Call something real-time only where delivery is realtime; scheduled, delayed and unknown are not. A null time is unknown or does not apply — never say it ran just now, and never invent a next time.",
-    "failing retries by itself; needs_owner waits for its owner (reconnect, new card, repair, resume; for a shared Gmail application update whose mailbox is reconnected, a Project writer can call schedule.update with its id to recover it under a live Project offer or send a private approval request to the owner); needs_operator waits for the instance's operator; ended stays stopped unless can_recover is true, in which case use schedule.update with the rule id and requested schedule without asking the owner. Give each item's next_step; this read changes nothing and starts nothing.",
+    "failing retries by itself; needs_owner waits for its owner (reconnect, new card, repair, resume); needs_operator waits for the instance's operator; ended stays stopped. Give each item's next_step; this read changes nothing and starts nothing.",
   ];
   if (found.gmail && turn.projectId) parts.push("For Project Gmail check project.resource_grant.list with {} for current shared access and pending requests. New mail and daily checks use one shared application rule. Never infer a missing connection from withheld or empty lists.");
-  if (turn.audience === "project_shared") parts.push("Others read this conversation, so only this Project's Automations, Project monitoring, Following topics, processing rules on its own Sources and Gmail application updates shared with it are listed. withheld kinds are the person's own: this conversation shows them to that person alone, in an owner-only status panel under your reply where they can also pause, resume or delete their Gmail monitors; you do not see it. Tell them to look there, never to move to a private conversation, and do not call those kinds empty or guess what they hold.");
+  if (turn.audience === "project_shared") parts.push("Others read this conversation, so only this Project's Automations, Project monitoring, Following topics, processing rules on its own Sources and Gmail application updates shared with it are listed. withheld kinds are the person's own: this conversation shows them to that person alone, in an owner-only status panel under your reply where they can also pause, resume or delete their Gmail monitors; you do not see it. Mention that panel only for personal monitoring questions. Never guess what it holds.");
   if (found.withheld && turn.audience === "private") parts.push("withheld kinds were refused by their own read rule for this turn: unknown here, not empty.");
   if (found.unavailable) parts.push("unavailable kinds could not be read now: say their status is unknown, not that there are none.");
   if (found.truncated) parts.push("truncated kinds have more items than were read: say so and narrow with categories.");

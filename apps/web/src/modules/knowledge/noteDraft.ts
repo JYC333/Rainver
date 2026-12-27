@@ -4,12 +4,14 @@ import type { RichTextDocument } from '../../components/editor'
 export interface NoteEdit {
   editId: string
   baseVersion: number
+  schemaVersion?: 1 | 2
   title: string
   document: RichTextDocument
 }
 
 export interface NoteDraft extends NoteEdit {
   conflicted?: boolean
+  rejected?: 'rejected' | 'attachmentUnavailable'
   // Keep the exact request for an in-flight save while the user keeps typing.
   pending?: NoteEdit & { committedVersion?: number }
 }
@@ -60,7 +62,7 @@ function applyChanges(key: string, draft: NoteDraft): NoteDraft {
 // A small synchronous journal survives an immediate reload. Repeated typing in
 // the same paragraph replaces the last patch; a large change checkpoints normally.
 function writeChanges(key: string, previous: NoteDraft, draft: NoteDraft): boolean {
-  if (previous.pending !== draft.pending || previous.baseVersion !== draft.baseVersion
+  if (previous.pending !== draft.pending || previous.baseVersion !== draft.baseVersion || previous.schemaVersion !== draft.schemaVersion || previous.rejected !== draft.rejected
     || !!previous.conflicted !== !!draft.conflicted || previous.editId === draft.editId) return false
   const stored = readChanges(key)
   if (stored?.editId !== previous.editId) return false
@@ -93,8 +95,9 @@ export function readNoteDraft(key: string | null): NoteDraft | null {
     if (isNoteEdit(value)) {
       const draft = value as NoteDraft
       if (draft.pending?.editId === draft.editId && draft.pending.baseVersion === draft.baseVersion) {
-        draft.pending = { ...draft.pending, title: draft.title, document: draft.document }
+        draft.pending = { ...draft.pending, title: draft.title, document: draft.document, schemaVersion: draft.pending.schemaVersion ?? draft.schemaVersion }
       }
+      if (draft.rejected !== 'rejected' && draft.rejected !== 'attachmentUnavailable') delete draft.rejected
       if (!isNoteEdit(draft.pending)) delete draft.pending
       else if (draft.pending.committedVersion !== draft.pending.baseVersion + 1) delete draft.pending.committedVersion
       return applyChanges(key, draft)
@@ -111,7 +114,7 @@ export function writeNoteDraft(key: string | null, draft: NoteDraft | null, prev
       const pending = draft.pending
       // The top-level draft already holds the body until a newer edit arrives.
       const stored = pending?.editId === draft.editId
-        ? { ...draft, pending: { editId: pending.editId, baseVersion: pending.baseVersion, committedVersion: pending.committedVersion } }
+        ? { ...draft, pending: { editId: pending.editId, baseVersion: pending.baseVersion, schemaVersion: pending.schemaVersion, committedVersion: pending.committedVersion } }
         : draft
       sessionStorage.setItem(key, JSON.stringify(stored))
       sessionStorage.setItem(key + ':changes', JSON.stringify({

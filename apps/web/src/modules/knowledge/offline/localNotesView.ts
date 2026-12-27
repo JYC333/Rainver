@@ -1,3 +1,4 @@
+import { noteAnchorId, noteAnchors, noteAtomText } from '@rainver/reader-document'
 import {
   MY_NOTES_PAGE_SIZE, NOTE_POINTER_NODE, NotePointerSchema,
   type MyNoteGraph, type MyNotePreview, type MyNoteRow, type MyNotesFolder,
@@ -13,6 +14,8 @@ export function plainText(body: unknown): string {
   if (!body || typeof body !== 'object') return ''
   const node = body as { text?: unknown; content?: unknown }
   if (typeof node.text === 'string') return node.text
+  const label = noteAtomText(body as Record<string, unknown>)
+  if (label !== undefined) return label
   return Array.isArray(node.content) ? node.content.map(plainText).join(node.content.some(child => child?.type === 'text') ? '' : '\n') : ''
 }
 
@@ -29,6 +32,8 @@ export function projectNote(id: string, space: string, row: LocalNote) {
     restoreKnown: detail?.status !== 'deleted' || detail.restore_status === 'active' || detail.restore_status === 'archived',
     restore_status: detail?.restore_status === 'archived' ? 'archived' as const : 'active' as const,
     project_id: typeof detail?.primary_project_id === 'string' ? detail.primary_project_id : null,
+    display_mode: (detail?.display_mode === 'outline' || detail?.display_mode === 'document'
+      ? detail.display_mode : null) as 'document' | 'outline' | null,
     favorite: row.server?.favorite ?? false,
     updated_at: row.editedAt ?? String(detail?.updated_at ?? ''),
     version: row.server?.base.version,
@@ -52,6 +57,7 @@ export function projectNote(id: string, space: string, row: LocalNote) {
         }
         view.status = intent.status
         break
+      case 'display': view.display_mode = intent.mode; break
       case 'favorite': view.favorite = intent.enabled; break
       case 'place': view.folders[intent.folder] = { removed: false, position: intent.position ?? 0 }; break
       case 'remove': view.folders[intent.folder] = { removed: true, position: 0 }; break
@@ -60,7 +66,7 @@ export function projectNote(id: string, space: string, row: LocalNote) {
   return view
 }
 
-export type LocalView = NonNullable<ReturnType<typeof projectNote>>
+export type LocalView = NonNullable<ReturnType<typeof projectNote>> & { folder_id?: string }
 export type LocalEntry = Entry<LocalNote> & { note: LocalView }
 export interface LocalCatalog { catalog: MyNotesOrganizer; rows: Map<string, LocalEntry>; hidden: Set<string> }
 
@@ -84,12 +90,18 @@ export async function loadLocalCatalog(engine: OfflineNotes, space: string, labe
     children.set(row.parent_id ?? null, siblings)
     if (item.system_role === 'inbox' && !row.project_id) inbox = { ...row, parent_id: null }
   }
+  // A binding counts while the note is active and filed in the folder, as on the server.
+  const isHome = (row: MyNotesFolder) => {
+    const home = row.home_note_id ? rows.get(row.home_note_id)?.note : undefined
+    return home?.status === 'active' && home.placements.some(item => item.collection_id === row.id)
+  }
   const folders: MyNotesFolder[] = []
   const walk = (parent: string | null, visibleParent: string | null, project: string | null) => {
     for (const row of children.get(parent) ?? []) {
       const owner = project ?? row.project_id
       const visible = owner || !(row as MyNotesFolder & { is_system?: boolean }).is_system
-      if (visible) folders.push({ ...row, parent_id: visibleParent, project_id: owner })
+      if (visible) folders.push({ ...row, parent_id: visibleParent, project_id: owner,
+        home_note_id: isHome(row) ? row.home_note_id : undefined })
       walk(row.id, visible ? row.id : visibleParent, owner)
     }
   }
@@ -100,7 +112,32 @@ export async function loadLocalCatalog(engine: OfflineNotes, space: string, labe
   return { rows, hidden, catalog: { personal_space_id: space, spaces: [{ id: space, name: label }], folders, projects, inbox } }
 }
 
-export function filterLocalNotes(rows: Map<string, LocalEntry>, filters: URLSearchParams) {
+/** These folders and every one beneath them. */
+function subtree(folders: readonly MyNotesFolder[], roots: string[]) {
+  const found = new Set(roots)
+  for (const id of found) for (const row of folders) if (row.parent_id === id) found.add(row.id)
+  return found
+}
+
+/** Whether a folder holds a note, by its own placement and by what the person placed there or took out. */
+const held = (note: LocalView, folder: string) => note.folders[folder] ? !note.folders[folder]!.removed
+  : note.placements.some(item => item.collection_id === folder)
+
+/** How many notes each folder directly below holds, its own subfolders included and homes left out, as the server counts them. */
+export function localFolderCounts(rows: Map<string, LocalEntry>, folders: readonly MyNotesFolder[], folder: MyNotesFolder) {
+  const counts: Record<string, number> = {}
+  for (const child of folders) if (child.parent_id === folder.id) {
+    const params = new URLSearchParams({ [child.project_id ? 'folder' : 'personal_folder']: child.id, subfolders: 'true' })
+    counts[child.id] = filterLocalNotes(rows, params, folders).length
+  }
+  return counts
+}
+
+/** With the same members as the server's list (`readMyNotes`). `homes` keeps the homes of the folders shown. */
+export function filterLocalNotes(rows: Map<string, LocalEntry>, filters: URLSearchParams, folders: readonly MyNotesFolder[] = [], homes = false) {
+  const within = filters.has('subfolders')
+  const starred = filters.get('starred')?.split(',')
+  const anyStatus = filters.has('lookup')
   const status = filters.get('status') ?? 'active'
   const project = filters.get('project')
   const collection = filters.get('folder')
@@ -111,44 +148,64 @@ export function filterLocalNotes(rows: Map<string, LocalEntry>, filters: URLSear
   const view = filters.get('view')
   const recentSince = Date.now() - 30 * 24 * 60 * 60 * 1000
   const result: LocalView[] = []
+  const projectFolders = project ? folders.filter(row => row.project_id === project) : []
+  const roots = projectFolders.filter(row => !projectFolders.some(parent => parent.id === row.parent_id)).map(row => row.id)
+  const inProject = (note: LocalView) => {
+    if (collection) return note.project_id === project
+    if (within) return note.project_id === project || projectFolders.some(row => held(note, row.id))
+    return roots.some(id => held(note, id)) || note.project_id === project && !projectFolders.some(row => held(note, row.id))
+  }
+  const chosen = folder ?? collection
+  const shown = chosen ? within ? subtree(folders, [chosen]) : new Set([chosen]) : new Set(within ? projectFolders.map(row => row.id) : roots)
+  const own = new Set(homes || search || tag || starred ? [] : folders.flatMap(row => shown.has(row.id) && row.home_note_id ? [row.home_note_id] : []))
   for (const { note } of rows.values()) {
-    if (note.status !== status || (source && note.space_id !== source) || (project && note.project_id !== project)) continue
-    const entry = folder ? note.folders[folder] : undefined
-    const sourcePlacement = collection ? note.placements.find(item => item.collection_id === collection) : undefined
-    if (collection && !sourcePlacement) continue
-    const native = folder ? note.placements.find(item => item.collection_id === folder) : sourcePlacement
+    if (!anyStatus && note.status !== status || starred && !starred.includes(note.id) || own.has(note.id) ||
+      (source && note.space_id !== source) || (project && !inProject(note))) continue
+    if (within && chosen) {
+      if (![...shown].some(id => held(note, id))) continue
+    }
+    const entry = folder && !within ? note.folders[folder] : undefined
+    const sourcePlacement = collection && !within ? note.placements.find(item => item.collection_id === collection) : undefined
+    if (collection && !within && !sourcePlacement) continue
+    const native = folder && !within ? note.placements.find(item => item.collection_id === folder) : sourcePlacement
     const rank = entry?.removed ? null : entry?.position ?? native?.sort_order ?? null
-    if (folder && rank === null) continue
+    if (folder && !within && rank === null) continue
     if (view === 'favorites' && !note.favorite) continue
     if (view === 'recent' && !(Date.parse(note.updated_at) >= recentSince)) continue
     const text = search || tag ? plainText(note.body).toLocaleLowerCase() : ''
     if (search && !note.title.toLocaleLowerCase().includes(search) && !text.includes(search)) continue
     if (tag && ![...text.matchAll(/(?:^|[^\p{L}\p{N}_#-])#([\p{L}\p{N}_-]+)/gu)].some(match => match[1] === tag)) continue
-    result.push({ ...note, position: rank, updated_at: note.updated_at || '1970-01-01T00:00:00.000000Z' })
+    const at = within ? [...shown].find(id => held(note, id)) : undefined
+    result.push({ ...note, ...(at && { folder_id: at }), position: rank, updated_at: note.updated_at || '1970-01-01T00:00:00.000000Z' })
   }
   return result.sort((a, b) => Number(a.position ?? 0) - Number(b.position ?? 0)
     || (Date.parse(b.updated_at) - Date.parse(a.updated_at)) || b.id.localeCompare(a.id))
 }
 
-export function localNotesPage(rows: Map<string, LocalEntry>, params: URLSearchParams): MyNotesPage {
-  const matches = filterLocalNotes(rows, params)
-  const start = params.has('after_id') ? matches.findIndex(row => row.id === params.get('after_id')) + 1 : 0
-  return { items: matches.slice(start, start + MY_NOTES_PAGE_SIZE), has_more: matches.length > start + MY_NOTES_PAGE_SIZE }
+export function localNotesPage(rows: Map<string, LocalEntry>, params: URLSearchParams, folders?: readonly MyNotesFolder[]): MyNotesPage {
+  const matches = filterLocalNotes(rows, params, folders)
+  if (params.has('sort')) matches.sort((a, b) => a.title.localeCompare(b.title, 'zh-Hans-u-co-pinyin', { numeric: true }))
+  const start = params.has('after_id') ? matches.findIndex(row => row.id === params.get('after_id')) + 1 : Number(params.get('offset') ?? 0)
+  const end = start + Number(params.get('limit') ?? MY_NOTES_PAGE_SIZE)
+  return { items: matches.slice(start, end).map(row => ({ ...row, excerpt: plainText(row.body).replace(/\s+/g, ' ').trim().slice(0, 160) })), has_more: matches.length > end }
 }
 
 export function localPreview(rows: Map<string, LocalEntry>, hostSpace: string, pointer: NotePointer): MyNotePreview | undefined {
   if (pointer.spaceId !== hostSpace || pointer.version !== null) return
   const target = rows.get(pointer.noteId)?.note
   if (!target || target.status === 'deleted') return
-  const block = pointer.sourceBlockId
-    ? target.body.content.find(node => (node.attrs as { blockId?: string } | undefined)?.blockId === pointer.sourceBlockId)
-    : target.body
+  const matching = pointer.sourceBlockId
+    ? [...noteAnchors(target.body)].filter(node => noteAnchorId(node) === pointer.sourceBlockId) : [target.body]
+  const block = matching.length === 1 ? matching[0] : undefined
   if (!block) return
   return { title: target.title, text: plainText(block), space: target.space_name }
 }
 
-export function localGraph(rows: Map<string, LocalEntry>, params: URLSearchParams): MyNoteGraph {
-  const notes = new Map(filterLocalNotes(rows, params).map(note => [note.id, note]))
+export function localGraph(rows: Map<string, LocalEntry>, params: URLSearchParams, folders?: readonly MyNotesFolder[]): MyNoteGraph {
+  // The graph of a Project is of all its notes.
+  const scope = new URLSearchParams(params)
+  if (scope.has('project') && !scope.has('folder')) scope.set('subfolders', 'true')
+  const notes = new Map(filterLocalNotes(rows, scope, folders, true).map(note => [note.id, note]))
   const edges: MyNoteGraph['graph']['edges'] = []
   for (const note of notes.values()) {
     const targets = new Set<string>()

@@ -21,6 +21,10 @@ export interface OperationInvocation {
   readonly requestId: string;
   readonly idempotencyKey: string | null;
   readonly signal?: AbortSignal;
+  /** The registration's `prepare` is on offer: `execute` may throw `OperationPreparationNeeded` this once. */
+  readonly mayPrepare?: true;
+  /** What this very request's `prepare` returned, in the pass after it. */
+  readonly prepared?: unknown;
 }
 export interface OperationRegistration {
   definition: SystemActionDefinition;
@@ -49,6 +53,14 @@ export interface OperationRegistration {
   /** Canonical Proposal rejection joins this core transaction's audit recovery.
    * No separate transaction or alternate decision dispatcher. */
   policyAuditRecovery?: true;
+  /**
+   * Slow or file-bound work the transaction of a command, or the read-only one of a query, must not hold. It runs only when `execute` asked for it by throwing
+   * `OperationPreparationNeeded` (offered as `invocation.mayPrepare`): a replay, a refused or a conflicting request has
+   * been answered before that, with no effect. The attempt is rolled back, this runs, and the whole command runs again
+   * without the offer. It must be safe to repeat and swallows expected refusals: the second pass decides and names them.
+   * What it returns is handed to that pass alone, as `invocation.prepared`; nothing of it is kept.
+   */
+  prepare?(input:unknown,actor:OperationActor):Promise<unknown>;
   /** Canonical Proposal owner discovers its full cascade and checkpoint Run set. */
   proposalDecisionOwner?: { roots(db:Queryable,input:unknown,actor:OperationActor):Promise<readonly string[]>; bundle?:boolean; prepare?(db:Queryable,roots:readonly string[],actor:OperationActor,input:unknown):Promise<void> };
   successStatus?: 200 | 201 | 202 | ((output:unknown)=>200|201|202);

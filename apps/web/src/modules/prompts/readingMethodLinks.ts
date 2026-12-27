@@ -10,10 +10,11 @@ export function readingMethodReturn(itemId:string|null|undefined,raw:string|null
  const daily=/^\/library\/digests\/[\w-]{1,64}\/\d{4}-\d{2}-\d{2}\/items\/([\w-]{1,64})$/.exec(path)
  if(path!==expected&&daily?.[1]!==itemId)return fallback
  const q=new URLSearchParams(query),keys=[...q.keys()]
- if(new Set(keys).size!==keys.length||keys.some(k=>!['from','returnTo','projectId','change'].includes(k)))return fallback
+ if(new Set(keys).size!==keys.length||keys.some(k=>!['from','returnTo','projectId','change','all'].includes(k)))return fallback
  if(q.has('from')&&!['project','serendipity','library'].includes(q.get('from')!))return fallback
  if(q.has('projectId')&&!/^[\w-]{1,64}$/.test(q.get('projectId')!))return fallback
  if(q.has('change')&&!/^[\w-]{1,64}$/.test(q.get('change')!))return fallback
+ if(q.has('all')&&q.get('all')!=='1')return fallback
  if(q.has('returnTo')&&!readingReturnTo(q.get('returnTo'),q.get('projectId')))return fallback
  return path+(q.size?`?${q.toString()}`:'')
 }

@@ -34,6 +34,11 @@ vi.mock('../../../../api/client', () => {
   return {
     ApiRequestError: class ApiRequestError extends Error { status = 0 },
     focusAreasApi: { list: vi.fn().mockResolvedValue([]), setForObject: vi.fn() },
+    workDocsApi: {
+      agents: vi.fn().mockResolvedValue({ items: [] }),
+      state: vi.fn(),
+      ensureStructure: vi.fn(),
+    },
     notesCollectionsApi: {
       list: vi.fn().mockResolvedValue(collections),
       ensureForProject: vi.fn().mockResolvedValue(collections[1]),
@@ -81,8 +86,10 @@ vi.mock('../../../../components/editor', async () => {
   }
 })
 
+import type { WorkDocAgentProblem, WorkDocsStateDto } from '@rainver/protocol'
+import { makeState } from './workDocsFixture'
 import ProjectNotesPage from '../ProjectNotesPage'
-import { notesApi, notesCollectionsApi, notesTreeApi } from '../../../../api/client'
+import { notesApi, notesCollectionsApi, notesTreeApi, workDocsApi } from '../../../../api/client'
 import type { NoteSummary } from '../../../../types/api'
 
 function LocationProbe() {
@@ -104,6 +111,9 @@ function renderAt(path: string) {
 beforeEach(() => {
   sessionStorage.clear()
   vi.clearAllMocks()
+  vi.mocked(workDocsApi.state).mockResolvedValue(makeState({
+    settings: { ...makeState().settings, folder_id: null, initialized: false }, documents: [],
+  }))
   // jsdom does not implement Element.scrollTo, which the chat panel's thread
   // calls on mount.
   Element.prototype.scrollTo = vi.fn() as unknown as typeof Element.prototype.scrollTo
@@ -126,6 +136,82 @@ describe('Project notes surface', () => {
     expect(within(tree).getByRole('button', { name: 'Experiments' })).toBeInTheDocument()
     expect(within(tree).queryByText('Inbox')).not.toBeInTheDocument()
     expect(within(tree).queryByText('Other project')).not.toBeInTheDocument()
+  })
+
+  it('selects the empty project folder in the notes pane without opening management or creating notes', async () => {
+    renderAt('/spaces/personal-1/projects/project-1/notes')
+    const tree = within(await screen.findByLabelText('Notes organization'))
+    expect(await tree.findByRole('button', { name: 'Folder actions for Project docs' })).toBeVisible()
+    const docs = tree.getByRole('button', { name: 'Project docs AI' })
+    fireEvent.click(docs)
+    expect(docs).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByText(/AI organises it and sets up the documents the first time\. You don’t need to create them/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Create documents now' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'New note' })).toBeDisabled()
+    expect(workDocsApi.ensureStructure).not.toHaveBeenCalled()
+    expect(notesCollectionsApi.create).not.toHaveBeenCalled()
+    fireEvent.click(tree.getByRole('button', { name: 'Experiments' }))
+    expect(await screen.findByText('Experiments is empty')).toBeVisible()
+    expect(screen.queryByText('No Project documents yet')).toBeNull()
+  })
+
+  const agentProblem = (problem: WorkDocAgentProblem) => ({ executor: { kind: 'agent' as const, agent_id: 'a1', runtime_profile_id: 'p1', model: null }, executor_problem: problem })
+  it.each<[string, Partial<WorkDocsStateDto['settings']>, boolean, RegExp, string[]]>([
+    ['on, for a reader', {}, false, /AI organises it and sets up the documents the first time/, []],
+    ['on, for a writer', {}, true, /AI organises it and sets up the documents the first time/, ['Start from earlier conversations', 'Create documents now']],
+    ['off, for a writer', { enabled: false }, true, /organisation is off\. When it is on, AI records what matters/, ['Turn on automatic organisation']],
+    ['off, for a reader', { enabled: false }, false, /is off.*Project editors can turn it on/, []],
+    ['on without a model', { executor_problem: 'model_required' }, true, /No model is chosen for organising yet/, ['Choose what organises', 'Create documents now']],
+    ['on with a withdrawn provider', { executor_problem: 'provider_unavailable' }, true, /chosen model is no longer available/, ['Choose what organises', 'Create documents now']],
+    ['on with an offline Agent', agentProblem('agent_offline'), true, /computer is offline\. Once it is back.*organise another way/, ['Choose what organises', 'Create documents now']],
+    ['on with a model gone', agentProblem('agent_model_unavailable'), true, /cannot organise for you now \(Chosen model unavailable\)/, ['Choose what organises', 'Create documents now']],
+    ['on with another person’s computer', agentProblem('agent_host_owner_only'), true, /the first time that computer’s owner triggers it/, ['Start from earlier conversations', 'Create documents now']],
+    ['on with an Agent out of reach, for a reader', agentProblem('agent_unavailable'), false, /cannot organise for you now \(Unavailable\)/, []],
+  ])('says how the documents come and leads to what is missing: %s', async (_what, settings, can_write, message, offered) => {
+    vi.mocked(workDocsApi.state).mockResolvedValue(makeState({
+      settings: { ...makeState().settings, folder_id: null, initialized: false, ...settings }, documents: [], can_write,
+    }))
+    renderAt('/spaces/personal-1/projects/project-1/notes')
+    const tree = within(await screen.findByLabelText('Notes organization'))
+    fireEvent.click(await tree.findByRole('button', { name: /^Project docs AI/ }))
+    const pane = within(screen.getByText('No Project documents yet').parentElement!)
+    expect(pane.getByText(message)).toBeVisible()
+    expect(pane.queryAllByRole('button').map(button => button.textContent)).toEqual(offered)
+    const settle = pane.queryByRole('button', { name: /^(Choose what organises|Turn on automatic organisation)$/ })
+    if (!settle) return
+    fireEvent.click(settle)
+    expect(await screen.findByRole('dialog', { name: 'Automatic organisation settings' })).toBeVisible()
+  })
+
+  it('recognises a renamed folder by its registered id and leaves namesakes alone', async () => {
+    const base = { space_id: 'personal-1', parent_id: 'col-project', sort_order: 0, is_hidden: false, created_at: '', updated_at: '' }
+    vi.mocked(notesCollectionsApi.list).mockResolvedValueOnce([
+      { ...base, id: 'col-project', name: 'Study', parent_id: null, system_role: 'project', project_id: 'project-1', is_system: true },
+      { ...base, id: 'mine', name: '项目文档', system_role: 'normal', is_system: false },
+      { ...base, id: 'managed', name: 'Decisions', system_role: 'normal', is_system: false },
+    ])
+    vi.mocked(workDocsApi.state).mockResolvedValueOnce(makeState({
+      settings: { ...makeState().settings, folder_id: 'managed' },
+    }))
+    renderAt('/spaces/personal-1/projects/project-1/notes')
+    const tree = within(await screen.findByLabelText('Notes organization'))
+    expect(await tree.findByRole('button', { name: 'Decisions AI' })).toBeVisible()
+    expect(tree.getByRole('button', { name: '项目文档' })).toBeVisible()
+    expect(tree.getAllByText('AI')).toHaveLength(1)
+  })
+
+  it('keeps the folder menu and status reachable while the folder is hidden, without a duplicate', async () => {
+    vi.mocked(workDocsApi.state).mockResolvedValueOnce(makeState({ missing_required: ['90'] }))
+    renderAt('/spaces/personal-1/projects/project-1/notes')
+    const tree = within(await screen.findByLabelText('Notes organization'))
+    const actions = await tree.findByRole('button', { name: 'Folder actions for Study' })
+    fireEvent.keyDown(actions, { key: 'Enter' })
+    const docs = await screen.findByRole('menuitem', { name: 'Project docs' })
+    fireEvent.keyDown(docs, { key: 'ArrowRight' })
+    expect(await screen.findByRole('menuitem', { name: 'AI organising log' })).toBeVisible()
+    expect(screen.getByText(/Missing documents: 90 Retrospective\./)).toBeInTheDocument()
+    expect(tree.queryByText('AI')).toBeNull()
   })
 
   it('narrows every note query to the Project subtree', async () => {

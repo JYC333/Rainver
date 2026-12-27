@@ -2,6 +2,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { ToolCallDetails } from "@rainver/protocol";
 import { redactSecretPatterns } from "../runs/evidenceRedaction.js";
 import { normalizeToolName } from "../runtimeAdapters/toolName.js";
+import { objectValue } from "../routeUtils/values.js";
 
 const OUTPUT_LIMIT = 16_000;
 const DIFF_LIMIT = 8_000;
@@ -17,10 +18,6 @@ interface ToolPresentation {
   streamText: string;
   pendingLine: string;
   skippingLine: boolean;
-}
-
-export function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 export function safeToolText(value: string, limit = OUTPUT_LIMIT, shape: "head" | "middle" = "middle"): string {
@@ -66,10 +63,10 @@ export function createAcpToolPresentation() {
     if (details.name && call.title) details.title = call.title;
     if (update.status === "cancelled" || update.status === "canceled") details.cancelled = true;
     const raw = update.rawOutput ?? update.raw_output;
-    const result = recordValue(raw);
+    const result = objectValue(raw);
     if (result.cancelled === true || result.canceled === true) details.cancelled = true;
-    const meta = recordValue(update._meta);
-    const terminalExit = recordValue(meta.terminal_exit);
+    const meta = objectValue(update._meta);
+    const terminalExit = objectValue(meta.terminal_exit);
     const exit = Object.hasOwn(terminalExit, "exit_code") ? terminalExit.exit_code
       : Object.hasOwn(result, "exit_code") ? result.exit_code : result.exitCode;
     if (exit === null || (typeof exit === "number" && Number.isSafeInteger(exit))) details.exit_code = exit;
@@ -79,17 +76,17 @@ export function createAcpToolPresentation() {
 
     const error = update.error ?? result.error ?? result.error_message ?? result.errorMessage ?? meta.error
       ?? (update.status === "failed" ? result.message : undefined);
-    const errorText = typeof error === "string" ? error : recordValue(error).message;
+    const errorText = typeof error === "string" ? error : objectValue(error).message;
     if (typeof errorText === "string") details.error = safeToolText(errorText, 2_000);
     if (Array.isArray(update.locations)) {
       details.locations = update.locations.slice(0, 32).flatMap(value => {
-        const location = recordValue(value);
+        const location = objectValue(value);
         if (typeof location.path !== "string") return [];
         return [{ path: safeToolText(location.path, 2_000), ...(typeof location.line === "number" && Number.isSafeInteger(location.line) && location.line >= 0 ? { line: location.line } : {}) }];
       });
     }
 
-    const content = Array.isArray(update.content) ? update.content.map(recordValue) : null;
+    const content = Array.isArray(update.content) ? update.content.map(objectValue) : null;
     if (content) {
       const diffs = content.filter(block => block.type === "diff");
       if (diffs.length || details.diffs?.length) details.diffs = diffs.slice(0, 8).flatMap(diff => typeof diff.path !== "string" || typeof diff.newText !== "string" ? [] : [{
@@ -102,7 +99,7 @@ export function createAcpToolPresentation() {
       if (terminals.length || details.terminal_ids?.length) details.terminal_ids = terminals.slice(0, 8);
     }
 
-    const chunk = recordValue(meta.terminal_output_delta ?? meta.terminal_output);
+    const chunk = objectValue(meta.terminal_output_delta ?? meta.terminal_output);
     if (typeof chunk.data === "string" && typeof result.formatted_output !== "string") {
       if (!call.terminalOutput) {
         call.text = null;
@@ -114,7 +111,7 @@ export function createAcpToolPresentation() {
       appendTerminalOutput(call, chunk.data);
     } else if (!call.terminalOutput || typeof result.formatted_output === "string") {
       const textBlocks = content?.flatMap(block => {
-        const inner = recordValue(block.content);
+        const inner = objectValue(block.content);
         const text = block.type === "content" ? inner.text : block.type === "text" ? block.text : undefined;
         return typeof text === "string" ? [text] : [];
       });

@@ -656,6 +656,38 @@ describe("RunOrchestrationService", () => {
     expect(repo.executionLocked).toBe(false);
   });
 
+  it.each([
+    ["a usage limit", { codexErrorInfo: "usageLimitExceeded", message: "You've hit your usage limit." }, true],
+    ["another refusal", { codexErrorInfo: "unauthorized", message: "Please sign in again." }, false],
+  ])("records the session of an attempt that %s ended, before the Run goes terminal", async (_case, data, recorded) => {
+    const repo = new FakeRepo();
+    repo.run = run({ host_task_thread_id: "thread-1" });
+    const parked: unknown[] = [];
+    Object.assign(repo, { async recordParkedHostThreadSession(input: unknown) {
+      expect(repo.run?.status).toBe("running");
+      expect(repo.terminalUpdates).toHaveLength(0);
+      parked.push(input);
+      throw new Error("a lost record must not fail the Run differently");
+    } });
+    const service = orchestration(repo, daemonCli({
+      async runCommand(input) {
+        const sent: Record<string, unknown>[] = [];
+        const send = (message: Record<string, unknown>) => { sent.push(message); };
+        const receive = (message: Record<string, unknown>) => input.stdio_controller!.receive({ jsonrpc: "2.0", ...message }, send, () => {});
+        input.stdio_controller!.start(send);
+        await receive({ id: sent.at(-1)!.id, result: { protocolVersion: 1 } });
+        await receive({ id: sent.at(-1)!.id, result: { sessionId: "interrupted-session", configOptions: [] } });
+        await receive({ method: "session/update", params: { sessionId: "interrupted-session", update: { sessionUpdate: "usage_update", used: 108_000, size: 1_000_000 } } });
+        await receive({ id: sent.at(-1)!.id, error: { code: -32603, message: "Internal error", data } });
+        return { returncode: 1, stdout: "", stderr: "", timed_out: false };
+      },
+    }));
+    await service.executeRun({ run_id: "run-1", space_id: "space-1", worker_id: "worker-1", command_source: "job" });
+    expect(repo.terminalUpdates.at(-1)).toMatchObject({ status: "failed" });
+    expect(parked).toEqual(recorded ? [{ run_id: "run-1", space_id: "space-1", vendor_session_id: "interrupted-session",
+      launch_id: expect.any(String), interrupted: { reason: "subscription_quota_exhausted", context_window: { used: 108_000, size: 1_000_000 } } }] : []);
+  });
+
   it("dispatches an ACP Run after scope binding and snapshots policy before execution", async () => {
     const repo = new FakeRepo();
     repo.run = run({

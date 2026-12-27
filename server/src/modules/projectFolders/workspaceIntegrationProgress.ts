@@ -27,3 +27,18 @@ export const workspaceMergeBlockerSql=`(
  FROM execution_workspace_runs bound JOIN runs bound_run ON bound_run.id=bound.run_id AND bound_run.space_id=bound.space_id
  WHERE bound.change_set_id=c.id AND bound.space_id=c.space_id
 )`;
+
+/** The background Run can save into the next turn. A check-only attempt
+ * keeps its native request on the batch but no longer owns that Run. */
+export const preparedResolutionSql=`(
+ m.detail_json->'publication'->>'strategy'='rebase'
+ AND m.detail_json->'publication'->>'chain_tip'=m.source_commit
+ AND c.base_commit=m.base_commit AND c.source_commit=m.source_commit
+ AND EXISTS (SELECT 1 FROM execution_workspace_runs saved JOIN runs preparer ON preparer.id=saved.run_id AND preparer.space_id=saved.space_id
+  WHERE saved.workspace_id=c.workspace_id AND saved.space_id=c.space_id
+    AND saved.run_id=COALESCE(m.detail_json->>'background_merge_run_id',
+     CASE WHEN m.detail_json->>'reconcile_only'='true' AND preparer.contract_snapshot_json->>'workspace_merge_change_set_id'=c.id
+       THEN c.verification_json->'native_request'->>'run_id' END)
+    AND saved.checkpoint_state='saved' AND saved.checkpoint_commit=c.source_commit
+    AND preparer.status IN (${HARD_TERMINAL_RUN_STATUSES.map(status=>`'${status}'`).join(',')}))
+)`;

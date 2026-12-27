@@ -3,7 +3,7 @@ import {SystemCommandStatusSchema,type PolicyActionId,type SystemCommandKind,typ
 import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 
 /**
  * Durable system commands (`system_command_intents`): the settings / tool

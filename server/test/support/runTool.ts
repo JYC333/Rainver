@@ -1,3 +1,4 @@
+import { composeServerRuntime } from "../../src/composition/runtime.js";
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../src/config.js";
 import type { RunToolDelivery } from "../../src/modules/runs/runToolRequest.js";
@@ -8,6 +9,7 @@ export async function runTool(
   config: ServerConfig, runId: string, token: string, actionId?: string, args?: object, key: string = randomUUID(),
   delivery: RunToolDelivery = {},
 ): Promise<{ statusCode: number; body: string; json(): any }> {
+  composeServerRuntime(config);
   const scope = await resolveRunToolScope(config, runId, token);
   const result = !("run" in scope) ? scope : !actionId
     ? await dispatchRunTool(scope, { kind: "list" })

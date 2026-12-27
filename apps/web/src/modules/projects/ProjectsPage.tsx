@@ -1,5 +1,6 @@
 import { useAppTranslation } from '../../i18n'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
+import { Navigate, useSearchParams } from 'react-router-dom'
 import { useSpaceNavigate as useNavigate } from '../../core/spaceNav'
 import { FolderKanban, Plus } from 'lucide-react'
 import { toast } from 'sonner'
@@ -9,13 +10,14 @@ import { sessionEpoch } from '../../lib/sessionResidue'
 import { useEffectivePlugins } from '../plugins/useEffectivePlugins'
 import { bundledPlugin } from '../plugins/manifestCatalog'
 import { useSpace } from '../../contexts/SpaceContext'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
+import { CreateInSpace } from '../../components/AllSpaces'
 import { errMsg } from '../../lib/utils'
 import type { Project } from '../../types/api'
 import { Card } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
 import { Label } from '../../components/ui/label'
 import { Input } from '../../components/ui/input'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
 import { AllSpaceProjects } from './AllSpaceProjects'
 import { ProjectListCard } from './ProjectListCard'
 import { Pagination } from '../../components/ui/pagination'
@@ -36,49 +38,68 @@ const PAGE_SIZE = 100
 const PROJECT_TYPES = [{ id: 'phd', plugin: 'phd_application', label: 'plugin_phd_application.phd_project_type' }] as const
 
 export default function ProjectsPage() {
+  const { activeSpaceId, userId } = useSpace()
+  const [params] = useSearchParams()
+  // `?scope=all` was how one Space's page once showed every Space.
+  if (params.has('scope')) {
+    const next = new URLSearchParams(params)
+    next.delete('scope')
+    const path = activeSpaceId && params.get('scope') !== 'all' ? `/spaces/${activeSpaceId}/projects` : '/projects'
+    return <Navigate replace to={next.size ? `${path}?${next}` : path} />
+  }
+  return <SpaceProjectsPage key={JSON.stringify([userId, activeSpaceId])} />
+}
+
+function SpaceProjectsPage() {
   const { t } = useAppTranslation()
-  const navigate = useNavigate()
   const { activeSpaceId, activeSpaceName, userId, spaces } = useSpace()
+  const spaceLabel = useSpaceLabel()
+  // Over all Spaces a Project is created in the Space chosen for it, never in one nobody named.
+  const [chosenSpaceId, setChosenSpaceId] = useState<string | null>(null)
+  const targetSpaceId = activeSpaceId ?? chosenSpaceId
+  const navigate = useNavigate(targetSpaceId)
   const [projects, setProjects] = useState<Project[]>([])
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState<string | null>(null)
   const [listRetry, setListRetry] = useState(0)
-  const [allSpaceScope, setAllSpaceScope] = useState<string | null>(null)
-  const browseScope = JSON.stringify([userId, activeSpaceId])
-  const showSpaceTabs = spaces.length > 1
-  const allSpaces = showSpaceTabs && allSpaceScope === browseScope
-  const [statusFilter, setStatusFilter] = useState('active')
+  const [params, setParams] = useSearchParams()
+  const allSpaces = !activeSpaceId
+  const statusFilter = params.get('status') === 'archived' ? 'archived' : 'active'
+  const setStatusFilter = (status: string) => setParams(previous => {
+    const next = new URLSearchParams(previous)
+    if (status === 'archived') next.set('status', status)
+    else next.delete('status')
+    return next
+  }, { replace: true })
   const listScope = JSON.stringify([activeSpaceId, userId, statusFilter])
   const [position, setPosition] = useState({ scope: listScope, offset: 0 })
   const [total, setTotal] = useState(0)
   const offset = position.scope === listScope ? position.offset : 0
   if (position.scope !== listScope) setPosition({ scope: listScope, offset: 0 })
   const [createMode, setCreateMode] = useState<'project' | 'phd' | null>(null)
-  const { isEnabled } = useEffectivePlugins(createMode !== null)
-  const availableTypes = PROJECT_TYPES.filter(type => activeSpaceId && bundledPlugin(type.plugin) && isEnabled(type.plugin))
+  const { isEnabled } = useEffectivePlugins(createMode !== null, targetSpaceId)
+  const availableTypes = PROJECT_TYPES.filter(type => targetSpaceId && bundledPlugin(type.plugin) && isEnabled(type.plugin))
   const phdAvailable = availableTypes.some(type => type.id === 'phd')
   const phd = createMode === 'phd'
   const creationKey = useRef<{ scope: string; key: string } | null>(null)
   const inFlight = useRef(false)
-  const scope = useRef(activeSpaceId)
-  scope.current = activeSpaceId
+  const scope = useRef(targetSpaceId)
+  useLayoutEffect(() => {
+    scope.current = targetSpaceId
+    return () => { scope.current = null }
+  }, [targetSpaceId])
   const [createError, setCreateError] = useState('')
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
 
   useEffect(() => {
-    if (!activeSpaceId) {
-      setProjects([])
-      setTotal(0)
-      setLoading(false)
-      return
-    }
+    if (!activeSpaceId) return
     let active = true
     const epoch = sessionEpoch()
     const isCurrent = () => active && epoch === sessionEpoch()
     setLoading(true)
     setListError(null)
-    projectsApi.list({ status: statusFilter, limit: PAGE_SIZE, offset })
+    projectsApi.list({ status: statusFilter, limit: PAGE_SIZE, offset }, { spaceId: activeSpaceId })
       .then(page => {
         if (!isCurrent()) return
         setProjects(page.items)
@@ -98,9 +119,9 @@ export default function ProjectsPage() {
       toast.error(phd ? t('plugin_phd_application.name_required') : t('project_list.name_required'))
       return
     }
-    if (inFlight.current || !activeSpaceId || (createMode === 'phd' && !phdAvailable)) return
+    if (inFlight.current || !targetSpaceId || (createMode === 'phd' && !phdAvailable)) return
     const epoch = sessionEpoch()
-    const spaceId = activeSpaceId
+    const spaceId = targetSpaceId
     const stillHere = () => scope.current === spaceId && epoch === sessionEpoch()
     const name = newName.trim()
     const attemptScope = JSON.stringify([epoch, spaceId, createMode, name])
@@ -120,7 +141,7 @@ export default function ProjectsPage() {
           goal: null,
           scope_included: null,
           success_definition: null,
-        })
+        }, key, { spaceId })
       if (!stillHere()) return
       creationKey.current = null
       toast.success(phd ? t('plugin_phd_application.created') : t('project_list.created'))
@@ -161,26 +182,21 @@ export default function ProjectsPage() {
             <h1 className="text-xl font-semibold tracking-tight">{t('project_list.title')}</h1>
             <p className="text-sm text-muted-foreground">{t('project_list.intro')}</p>
             <p className="text-xs text-muted-foreground">
-              {activeSpaceId ? t('project_list.space', {space: activeSpaceName ?? t('project_list.current_space')}) : t('project_list.no_space')}
+              {allSpaces ? t('project_list.all_spaces') : t('project_list.space', {space: activeSpaceName ?? t('project_list.current_space')})}
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap gap-2">
+        {allSpaces ? <CreateInSpace className="max-md:min-h-[44px] gap-1.5" onChoose={space => { setChosenSpaceId(space.id); setCreateMode('project') }}>
+          <Plus className="size-4" />
+          {t('project_list.new_project')}
+        </CreateInSpace> : <div className="flex flex-wrap gap-2">
           <Button onClick={() => setCreateMode('project')} className="max-md:min-h-[44px] gap-1.5">
             <Plus className="size-4" />
             {t('project_list.new_project')}
           </Button>
 
-        </div>
+        </div>}
       </div>
-
-      <Tabs value={allSpaces ? 'all' : 'current'} onValueChange={value => setAllSpaceScope(value === 'all' ? browseScope : null)}>
-        {showSpaceTabs && (
-          <TabsList className="mb-4 max-md:h-auto" aria-label={t('project_list.scope')}>
-            <TabsTrigger value="current" className="max-md:min-h-11">{t('project_list.current_space')}</TabsTrigger>
-            <TabsTrigger value="all" className="max-md:min-h-11">{t('project_list.all_spaces')}</TabsTrigger>
-          </TabsList>
-        )}
 
         {/* Status filter */}
         <div className="flex items-end gap-3">
@@ -194,21 +210,13 @@ export default function ProjectsPage() {
           </div>
         </div>
 
-        <TabsContent value="all" className="mt-4">
-          <AllSpaceProjects key={JSON.stringify([userId, spaces.map(space => space.id)])} archived={statusFilter === 'archived'} />
-        </TabsContent>
-        <TabsContent value="current" className="mt-4 space-y-4">
+        {allSpaces ? <AllSpaceProjects key={JSON.stringify([userId, spaces.map(space => space.id)])} archived={statusFilter === 'archived'} /> : <div className="space-y-4">
           {/* List */}
           {loading ? (
             <Card className="p-6 space-y-3">
               <Skeleton className="h-24 w-full" />
               <Skeleton className="h-24 w-full" />
             </Card>
-          ) : !activeSpaceId ? (
-            <EmptyState
-              title={t('project_list.no_space')}
-              description={t('project_list.select_space')}
-            />
           ) : listError !== null ? (
             <div role="alert" className="space-y-2 text-sm text-destructive">
               <p>{listError}</p>
@@ -231,19 +239,19 @@ export default function ProjectsPage() {
             </div>
           )}
 
-          {!loading && listError === null && activeSpaceId && (
+          {!loading && listError === null && (
             <Pagination total={total} limit={PAGE_SIZE} offset={offset}
               onChange={next => setPosition({ scope: listScope, offset: next })} />
           )}
 
-        </TabsContent>
-      </Tabs>
+        </div>}
 
       {/* Create dialog */}
       <Dialog open={createMode !== null} onOpenChange={v => { if (!v && !creating) { setCreateMode(null); resetForm() } }}>
         <DialogContent className="max-h-[calc(100dvh-2rem)] max-w-2xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t('project_list.new_project')}</DialogTitle>
+            {allSpaces && <p className="break-words text-sm text-muted-foreground">{t('project_list.space', { space: spaceLabel(chosenSpaceId) ?? t('space.unknown') })}</p>}
             <DialogDescription className="sr-only">
               {phd ? t('plugin_phd_application.create_hint') : t('project_list.create_hint')}
             </DialogDescription>

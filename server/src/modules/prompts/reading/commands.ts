@@ -1,3 +1,4 @@
+import { readingGeneratedVersionReadable } from "./generationAuthority.js";
 import { EvolutionAssetRefusal } from "../../evolution/assetRefusal.js";
 import { readingMethodContext } from './methodContext.js';
 import {HttpError,withQueryableTransaction,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
@@ -16,7 +17,7 @@ export async function proposeReadingMethod(db:Queryable,identity:SpaceUserIdenti
   await assertReadingPromotion(tx,identity,versionId,[evaluationId],target);
   const prior=(await tx.query<{id:string}>(`SELECT id FROM proposals WHERE space_id=$1 AND proposal_type='evolvable_asset_version_promote' AND status='pending' AND created_by_user_id=$2 AND payload_json->>'asset_id'=$3 AND payload_json->>'candidate_version_id'=$4 AND payload_json->>'target_scope_type'=$5 AND payload_json->>'target_scope_id'=$6 AND payload_json->'evaluation_run_ids'=$7::jsonb ORDER BY created_at DESC LIMIT 1`,[identity.spaceId,identity.userId,asset.id,versionId,target.type,target.id,JSON.stringify([evaluationId])])).rows[0];
   if(prior)return {proposal_id:prior.id};
-  return new PromptRepository(tx).createPromotionProposal(identity,String(key),{version_id:versionId,evaluation_run_ids:[evaluationId],scope_type:target.type,scope_id:target.id,reason:'Human-reviewed reading method comparison',label:'production'});
+  return new PromptRepository(tx, readingGeneratedVersionReadable).createPromotionProposal(identity,String(key),{version_id:versionId,evaluation_run_ids:[evaluationId],scope_type:target.type,scope_id:target.id,reason:'Human-reviewed reading method comparison',label:'production'},assertReadingPromotion);
  });
 }
 /** Resolving the expected effective version and rollback write share the canonical asset lock. */
@@ -25,6 +26,6 @@ export async function rollbackReadingMethod(db:Queryable,identity:SpaceUserIdent
   const ctx=await readingMethodContext(tx,identity,itemId,projectId);const asset=await readingAsset(tx,identity,true,targetKey);await lockEvolutionAssets(tx,[asset.id]);
   const effective=await resolvePrompt(tx,{...identity,assetKey:targetKey,projectId:ctx.projectId});
   if(effective.version_id!==expectedVersionId)throw new EvolutionAssetRefusal(409,'Effective method changed; refresh before rollback');
-  return new PromptRepository(tx).rollbackDeployment(identity,targetKey,{scope_type:ctx.projectId?'project':'space',scope_id:ctx.projectId??identity.spaceId,label:'production'});
+  return new PromptRepository(tx, readingGeneratedVersionReadable).rollbackDeployment(identity,targetKey,{scope_type:ctx.projectId?'project':'space',scope_id:ctx.projectId??identity.spaceId,label:'production'});
  });
 }

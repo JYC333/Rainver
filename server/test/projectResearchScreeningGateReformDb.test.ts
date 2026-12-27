@@ -7,7 +7,7 @@ import {
   type ProjectResearchScreeningPorts,
   type ScreeningOperationRow,
 } from "../src/modules/projectResearch/pipeline/screeningCoordinator.js";
-import { researchState } from "../src/modules/projectResearch/operationProjection.js";
+import { researchState } from "../src/modules/projectResearch/operationState.js";
 import { SCREENING_AUTO_CONTINUE_CORPUS_LIMIT } from "../src/modules/projectResearch/researchCheckpointPolicy.js";
 import { upsertPendingResearchCheckpoint } from "../src/modules/projectResearch/checkpointWriter.js";
 import { insertResearchWorkflowFixture } from "./support/researchWorkflow.js";

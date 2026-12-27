@@ -2,7 +2,7 @@ import { registerOperationAdapters } from "../systemActions/operations/routeAdap
 import { pluginTransitionAround } from "./settingsOperations.js";
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import { resolveIdentity, dbPool, sendRouteError } from "../routeUtils/common.js";
+import { resolveIdentity, resolvePerson, dbPool, sendRouteError } from "../routeUtils/common.js";
 import { pluginServiceFor } from "./service.js";
 import { getOfficialPlugin } from "./registry.js";
 import { pluginCleanupStatuses } from "./lifecycle.js";
@@ -47,6 +47,21 @@ export function registerRoutes(app: FastifyInstance, { config }: ModuleContext):
       if (!identity) return;
       const map = await pluginServiceFor(config).getEffectiveMap(db(), identity.spaceId, identity.userId);
       reply.send({ plugins: map });
+    } catch (err) {
+      sendRouteError(reply, err);
+    }
+  });
+
+  /**
+   * GET /api/v1/me/plugins/effective
+   * The same map for every Space the person belongs to, so navigation over several Spaces is one read.
+   * Only the signed-in person matters: the browsed Space changes nothing.
+   */
+  app.get("/api/v1/me/plugins/effective", async (request, reply) => {
+    try {
+      const person = await resolvePerson(config, request, reply);
+      if (!person) return;
+      reply.send(await pluginServiceFor(config).getEffectiveMaps(db(), person.userId));
     } catch (err) {
       sendRouteError(reply, err);
     }

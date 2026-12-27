@@ -1,5 +1,9 @@
+import { goalOfKey } from "../topics/scopeKey.js";
+import { adapterForRow } from "./scopeAdapter.js";
+export { adapterForRow } from "./scopeAdapter.js";
+import { briefingRunContext } from "../../runs/briefingRunContract.js";
+export { briefingRunContext } from "../../runs/briefingRunContract.js";
 import {finishThemeRounds} from '../topics/rounds.js';
-import {topicScope,goalOfKey} from '../topics/scope.js';
 import { BRIEFING_PROTOCOL_VERSION } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
 import { getDbPool } from "../../../db/pool.js";
@@ -12,28 +16,10 @@ import { authorizeVersion, visibleResult } from "./authorization.js";
 import type { BriefingEgress } from "./execution.js";
 import { runDestination } from "../../runtimeContext/runDestination.js";
 import { requestHash, type BriefingScopeAdapter } from "./contract.js";
-import { projectBriefingScope } from "./projectScope.js";
-import { personalBriefingScope } from "./personalScope.js";
-import { PgBriefingRepository, type BriefingRow } from "./repository.js";
+import { PgBriefingRepository } from "./repository.js";
 import { BriefingOutputError, parseBriefingOutput, validateBriefing, type ManifestRef } from "./result.js";
 import { resumeHeldDays } from "./service.js";
 import { isMeaningfulChange, notifyMeaningfulChange } from "./notifications.js";
-
-/** The version and attempt a Run executes, from its immutable contract. */
-export function briefingRunContext(run: { contract_snapshot_json?: unknown }): { id: string; attempt: number; scope_key: string } | null {
-  const value = (run.contract_snapshot_json as { workflow_input_json?: { information_briefing?: unknown } } | null)?.workflow_input_json?.information_briefing;
-  if (!value || typeof value !== "object") return null;
-  const { id, attempt, scope_key: scopeKey } = value as Record<string, unknown>;
-  return typeof id === "string" && typeof attempt === "number" && typeof scopeKey === "string" ? { id, attempt, scope_key: scopeKey } : null;
-}
-
-export function adapterForRow(row: Pick<BriefingRow, "space_id" | "scope_type" | "project_id" | "owner_user_id"> & Partial<Pick<BriefingRow,"scope_key"|"context_json">>): BriefingScopeAdapter {
-  const goalId=goalOfKey(row.scope_key??'');
-  if(goalId&&row.project_id)return topicScope(row.space_id,row.project_id,goalId,row.context_json?.find(c=>c.source.type==='goal_version')?.source.id);
-  return row.scope_type === "project"
-    ? projectBriefingScope(row.space_id, row.project_id!)
-    : personalBriefingScope(row.space_id, row.owner_user_id!);
-}
 
 /**
  * A refused dispatch. It is a preparation failure with the briefing's own
@@ -195,7 +181,7 @@ async function settleVersion(db: Queryable, run: RunRecord, context: NonNullable
     }));
     let validated:ReturnType<typeof validateBriefing>;
     try {
-      if(goalOfKey(row.scope_key)){await (await import('../../runtimeContext/index.js')).lockBriefingGenerationAuthority(tx,run);await assertBriefingVersionDispatchable(tx,run,{destination:await boundDestination(tx,run)});}
+      if(goalOfKey(row.scope_key)){await (await import('./referenceDelivery.js')).lockBriefingGenerationAuthority(tx,run);await assertBriefingVersionDispatchable(tx,run,{destination:await boundDestination(tx,run)});}
       const text = briefingReplyText(current.output_json);
       validated = validateBriefing(parseBriefingOutput(text), refs, row.comparison);
       if(goalOfKey(row.scope_key)&&(!validated.topic||!refs.every(ref=>validated.overview.refs.includes(ref.key))))throw new BriefingOutputError(['Theme output needs quick line, summary, stop reason and complete overview dependencies']);

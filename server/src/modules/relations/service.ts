@@ -15,6 +15,7 @@ import {
   withQueryableTransaction,
   type Queryable,
   type SpaceUserIdentity,
+  requiredDateIso,
 } from "../routeUtils/common.js";
 import {
   RelationsRepository,
@@ -79,10 +80,6 @@ export interface RecordedRead { record?: boolean; recorded?: ReadonlySet<string>
 
 /** The objects of a list read to record now: those served in full that the card has not recorded. */
 const toRecord = (ids: readonly string[], read: RecordedRead) => ids.filter((id) => !read.recorded?.has(id));
-
-function requiredDateIso(value: unknown): string {
-  return dateIso(value) ?? new Date(0).toISOString();
-}
 
 /**
  * A summary-level reader learns that the person or organization exists — its

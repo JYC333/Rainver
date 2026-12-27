@@ -8,6 +8,7 @@ import {
   type ProviderInfo,
   type RotationStrategy,
 } from "./types.js";
+import { optionalString } from "../../routeUtils/values.js";
 
 /**
  * Vendor identity, credentialing, and published endpoints all come from the
@@ -149,7 +150,7 @@ export function storedBaseUrl(providerType: string, value: string | null | undef
 }
 
 export function normalizeBaseUrl(providerType: string, baseUrl: string | null | undefined): string {
-  const trimmed = optionalTrimmedString(baseUrl);
+  const trimmed = optionalString(baseUrl);
   if (trimmed) return trimmed;
   const fallback = defaultBaseUrlFor(providerType);
   if (fallback) return fallback;
@@ -187,10 +188,6 @@ export function modelList(defaultModel: string | null | undefined, availableMode
 
 export function json(value: unknown): string {
   return JSON.stringify(value);
-}
-
-export function optionalTrimmedString(value: string | null | undefined): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 export function mapPoolMember(row: PoolMemberRow): Record<string, unknown> {

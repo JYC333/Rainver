@@ -11,7 +11,6 @@ export class SourceItemUserStateStore {
     identity: SpaceUserIdentity,
     itemId: string,
     input: {
-      libraryStatus: string | null;
       readStatus: string | null;
       firstOpenedAt: string | null;
       lastOpenedAt: string | null;
@@ -23,31 +22,29 @@ export class SourceItemUserStateStore {
     const now = new Date().toISOString();
     await this.db.query(
       `INSERT INTO source_item_user_states (
-         id, space_id, source_item_id, user_id, library_status, read_status,
+         id, space_id, source_item_id, user_id, read_status,
          first_opened_at, last_opened_at, read_origin, progress_json, created_at, updated_at, read_body_revision
        ) VALUES (
-         $1, $2, $3, $4, COALESCE($5::varchar(32), 'new'), COALESCE($6::varchar(32), 'unread'),
-         $7::timestamptz, $8::timestamptz, $11::varchar(32), COALESCE($9::jsonb, '{}'::jsonb), $10, $10,
+         $1, $2, $3, $4, COALESCE($5::varchar(32), 'unread'),
+         $6::timestamptz, $7::timestamptz, $10::varchar(32), COALESCE($8::jsonb, '{}'::jsonb), $9, $9,
          (SELECT reading_body_revision FROM source_items WHERE space_id=$2::varchar(36) AND id=$3::varchar(36))
        )
        ON CONFLICT (space_id, source_item_id, user_id) DO UPDATE SET
-         library_status = COALESCE($5::varchar(32), source_item_user_states.library_status),
-         read_status = CASE WHEN $6::varchar(32) IS NOT NULL THEN $6::varchar(32)
+         read_status = CASE WHEN $5::varchar(32) IS NOT NULL THEN $5::varchar(32)
            WHEN NOT (SELECT ${readingVersionCurrentSql('version_item', 'source_item_user_states')} FROM source_items version_item WHERE version_item.space_id=$2 AND version_item.id=$3) THEN 'unread'
            ELSE source_item_user_states.read_status END,
          read_body_revision = EXCLUDED.read_body_revision,
-         first_opened_at = COALESCE(source_item_user_states.first_opened_at, $7::timestamptz),
-         last_opened_at = COALESCE($8::timestamptz, source_item_user_states.last_opened_at),
-         read_origin = CASE WHEN $12::boolean THEN source_item_user_states.read_origin
-           WHEN $11='library' THEN 'library' ELSE COALESCE(source_item_user_states.read_origin,$11::varchar(32)) END,
-         progress_json = source_item_user_states.progress_json || COALESCE($9::jsonb, '{}'::jsonb),
-         updated_at = $10`,
+         first_opened_at = COALESCE(source_item_user_states.first_opened_at, $6::timestamptz),
+         last_opened_at = COALESCE($7::timestamptz, source_item_user_states.last_opened_at),
+         read_origin = CASE WHEN $11::boolean THEN source_item_user_states.read_origin
+           WHEN $10='library' THEN 'library' ELSE COALESCE(source_item_user_states.read_origin,$10::varchar(32)) END,
+         progress_json = source_item_user_states.progress_json || COALESCE($8::jsonb, '{}'::jsonb),
+         updated_at = $9`,
       [
         randomUUID(),
         identity.spaceId,
         itemId,
         identity.userId,
-        input.libraryStatus,
         input.readStatus,
         input.firstOpenedAt,
         input.lastOpenedAt,
@@ -107,7 +104,7 @@ export class SourceReadingStateService {
       if (!members.some(row => row.id === itemId)) throw new HttpError(409, "Source content changed; reload before updating reading state");
       for (const member of members) {
         await store.upsert(identity, member.id, {
-          libraryStatus: null, readStatus: change.read_status ?? null,
+          readStatus: change.read_status ?? null,
           firstOpenedAt: null, lastOpenedAt: null,
           readOrigin: change.read_status === undefined ? null : member.id === itemId ? anchorOrigin : "project",
           preserveOrigin: member.id !== itemId,

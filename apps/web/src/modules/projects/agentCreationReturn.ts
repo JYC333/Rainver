@@ -1,9 +1,11 @@
 /**
  * Creating an Agent from a Project's Agents page or a Room's members returns
- * to that page with the new Agent named, so the person completes the add with
- * one explicit confirmation there. Only a Project Agents or Rooms path in the
- * current Space is accepted; anything else is ignored and the form falls back
- * to the Agent's own page.
+ * to that page with the new Agent named (`created_agent`). Creation already
+ * linked a standard Agent to the Project, so the Agents page offers writers an
+ * add only when its loaded list lacks it; a Room still adds it to its roster
+ * only on its own explicit confirmation. Only a Project Agents or Rooms path
+ * in the current Space is accepted; anything else is ignored and the form
+ * falls back to the Agent's own page.
  */
 const RETURN_PATH = /^\/projects\/[A-Za-z0-9_-]{1,64}\/(agents|rooms)(\?[A-Za-z0-9=&_%.-]*)?$/
 

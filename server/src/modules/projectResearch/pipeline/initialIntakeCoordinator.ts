@@ -191,7 +191,7 @@ export class ProjectResearchInitialIntakeCoordinator {
       );
       return refreshed.rows[0] ?? existing.rows[0];
     }
-    return asRecord(await new SourcePostProcessingService(this.db, requiredConfig(this.config)).createRule(identity, channelId, {
+    return objectValue(await new SourcePostProcessingService(this.db, requiredConfig(this.config)).createRule(identity, channelId, {
       project_id: projectId,
       agent_id: input.agentId,
       name: ruleName,
@@ -258,10 +258,6 @@ export class ProjectResearchInitialIntakeCoordinator {
 function requiredConfig(config: ServerConfig | undefined): ServerConfig {
   if (!config) throw new HttpError(500, "Project Research source processing is not configured");
   return config;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function contentProfileForProvider(providerKey: string): "generic" | "arxiv_new_papers" {

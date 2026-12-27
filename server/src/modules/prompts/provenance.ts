@@ -1,4 +1,5 @@
 import type { PromptResolveResult } from "@rainver/protocol";
+import { isRecord } from "../routeUtils/values.js";
 
 /**
  * The provenance shape runtime records (e.g. run_steps.metadata_json) should
@@ -43,8 +44,4 @@ export function withPromptProvenance(
     ...metadata,
     prompts: { ...existingPrompts, [key]: promptProvenanceOf(result) },
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

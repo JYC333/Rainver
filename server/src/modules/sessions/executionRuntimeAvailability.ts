@@ -1,10 +1,13 @@
-import {normalizeHostCapabilities} from '../hosts/capabilities.js';
+import type {CliAccountChoice} from '@rainver/protocol';
+import {chosenInstallation} from './accountChoice.js';
+import {nativeAccountProblem,normalizeHostCapabilities} from '../hosts/capabilities.js';
 import {hostIsOnline,type ExecutionContextRow,type ExecutionHostRow,type ExecutionLocationRow,type RuntimeProfileRow} from './executionContextRepository.js';
 
-/** A bound Profile may change its CLI on the same Host. The thread supplies its workspace. */
+/** A bound Profile may change its CLI on the same Host. The thread supplies its workspace and the conversation its account. */
 export function profileForConversationWorkspace(
   profile: RuntimeProfileRow,
-  thread: Pick<RuntimeProfileRow, "execution_host_id" | "workspace_mode" | "workspace_location_id">,
+  thread: Pick<RuntimeProfileRow, "execution_host_id" | "workspace_mode" | "workspace_location_id" | "runtime_key" | "runtime_installation">
+    & { account_choice?: CliAccountChoice | null },
   context: ExecutionContextRow,
 ): RuntimeProfileRow | null {
   if (
@@ -15,7 +18,8 @@ export function profileForConversationWorkspace(
   ) {
     return null;
   }
-  return { ...profile, workspace_mode: thread.workspace_mode, workspace_location_id: thread.workspace_location_id };
+  return { ...profile, workspace_mode: thread.workspace_mode, workspace_location_id: thread.workspace_location_id,
+    runtime_installation: chosenInstallation(profile, thread, thread.account_choice ?? null) };
 }
 
 export function locationIsOnline(location: Pick<ExecutionLocationRow, "host_kind" | "host_status" | "last_heartbeat_at">): boolean {
@@ -57,7 +61,7 @@ export function runtimeAvailability(
 }
 
 export function hostInstallationAvailability(
-  host: ExecutionHostRow,
+  host: Pick<ExecutionHostRow, "capabilities_json">,
   runtimeKey: string,
   installationId: string | null,
   /** Omitted for an installation with no Profile yet, which would use its own account. */
@@ -69,7 +73,9 @@ export function hostInstallationAvailability(
   const installation = normalizeHostCapabilities(host.capabilities_json).installations[runtimeKey]
     ?.find((candidate) => candidate.id === installationId);
   if (!installation) return { usable: false, reason: "The CLI installation is unavailable on the Host" };
-  if (backendMode === "runtime_native" && installation.logged_in === false && installation.options?.session_available !== true) {
+  const accountProblem = backendMode === "runtime_native" ? nativeAccountProblem(installation.native_account) : null;
+  if (accountProblem) return { usable: false, reason: accountProblem };
+  if (backendMode === "runtime_native" && installation.logged_in === false && (installation.native_account || installation.options?.session_available !== true)) {
     return { usable: false, reason: "The CLI installation has no signed-in account or available ACP session" };
   }
   return { usable: true, reason: null };

@@ -226,6 +226,8 @@ export function noteOut(row: WithAccessLevel<NoteRow>, viewerUserId: string): Re
   const summaryOnly = isSummaryOnly(row);
   return {
     ...noteSummaryOut(row),
+    display_mode: row.display_mode ?? null,
+    type_display_mode: row.type_display_mode ?? null,
     content_json: summaryOnly ? null : optionalObject(row.content_json),
     content_schema_version: numberValue(row.content_schema_version) ?? 1,
     plain_text: summaryOnly ? null : row.plain_text,

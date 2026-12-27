@@ -1,6 +1,8 @@
 import type { Queryable } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 
+import { coreDataToolActionIds } from "../plugins/coreDataToolDescriptors.js";
+
 /**
  * Ends a person's pending core data tool consent requests (ADR 0033) when what they would allow goes away,
  * inside that writer's own transaction: opt-out, disconnect, reconnect, re-authorization and forget (by
@@ -12,9 +14,6 @@ import { PgJobQueueRepository } from "../jobs/repository.js";
 export async function endPendingCoreConsentRequests(db: Queryable, input: {
   ownerUserId: string; spaceId?: string; projectId?: string; connectionId?: string;
 }): Promise<string[]> {
-  // Imported late: the core tools module imports the Gmail consent module that calls this.
-  const { coreDataTools } = await import("../plugins/coreDataTools.js");
-  const actions = coreDataTools().map((tool) => tool.pin.action_id);
   const ended = (await db.query<{ id: string; space_id: string; run_id: string; agent_id: string }>(
     `UPDATE authorization_requests ar SET status='expired', decided_at=now()
       WHERE ar.status='pending' AND ar.request_kind='plugin_data' AND ar.action_id=ANY($1::varchar[])
@@ -23,7 +22,7 @@ export async function endPendingCoreConsentRequests(db: Queryable, input: {
         AND ($4::varchar IS NULL OR COALESCE(ar.consent_project_id, ar.project_id)=$4)
         AND ($5::varchar IS NULL OR COALESCE(ar.consent_connection_id, ar.resource_id)=$5)
       RETURNING ar.id, ar.space_id, ar.run_id, ar.agent_id`,
-    [actions, input.ownerUserId, input.spaceId ?? null, input.projectId ?? null, input.connectionId ?? null],
+    [coreDataToolActionIds(), input.ownerUserId, input.spaceId ?? null, input.projectId ?? null, input.connectionId ?? null],
   )).rows;
   const queue = new PgJobQueueRepository(db);
   for (const request of ended) {

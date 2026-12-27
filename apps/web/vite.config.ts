@@ -7,6 +7,7 @@ import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import { BUILD_INPUTS_FILE, collectBuildInputs } from './buildInputs.ts'
 import { bundledPluginAliases } from './bundledPluginDeps.ts'
+import { pdfjsAssets } from './pdfjsAssets.ts'
 import { sqliteWorkerAddress, sqliteWorkerPolicy } from './sqliteWorkerAddress.ts'
 import { isQuotaError } from './src/modules/knowledge/offline/storageFailure.ts'
 import { sqliteWorkerBlocked } from './src/modules/knowledge/offline/workerPolicy.ts'
@@ -145,15 +146,13 @@ function pwaPlugins(): PluginOption[] {
         }],
         runtimeCaching: [
           { urlPattern: /\/version\.json(?:\?|$)/, handler: 'NetworkOnly' },
-          // Workbox routes default to GET. Writes pass straight to the network.
-          // Authenticated GET bodies must never land in Cache Storage: the
-          // cache key is not per-user, and a later visitor (or an offline
-          // reopen after logout) would otherwise read the previous session.
-          {
-            urlPattern: /^.*\/api\/v1\/.*/i,
-            handler: 'NetworkOnly',
-            options: { cacheName: 'api-cache' },
-          },
+          // No route for /api/: the browser sends those requests itself. A
+          // worker that answers one, even from the network, has work in hand
+          // until it ends, and a new worker cannot activate before that. The
+          // open notification streams of any tab made every update time out.
+          // Nor may an authenticated GET body land in Cache Storage: the cache
+          // key is not per-user, and a later visitor (or an offline reopen
+          // after logout) would otherwise read the previous session.
           // Cache immutable Vite assets on first use, including lazy feature
           // JavaScript, CSS and fonts. Only same-origin hashed files qualify.
           {
@@ -181,7 +180,10 @@ function pwaPlugins(): PluginOption[] {
               }],
               cacheableResponse: { statuses: [200] },
               expiration: {
-                maxEntries: 120,
+                // One whole build is about 220 hashed files. Under 120, opening a
+                // few areas evicted files the current build still uses; the rest
+                // leaves room for the previous build until its entries age out.
+                maxEntries: 400,
                 maxAgeSeconds: 30 * 24 * 60 * 60,
               },
             },
@@ -196,6 +198,17 @@ export default defineConfig(({ mode }) => ({
   build: {
     rollupOptions: {
       input: { app: resolve(projectRoot, 'index.html'), viewportTest: resolve(projectRoot, 'viewport-test/index.html') },
+      output: {
+        // One file per icon and per shared helper made a Project conversation
+        // about 160 requests, most under 3 KB. Icons change together with the
+        // lucide version, so they share one file; Rollup folds other small
+        // side-effect-free chunks into a neighbour. A larger limit saves few
+        // more requests and gives each page more code it does not run.
+        manualChunks: id => id.includes('/lucide-react/dist/esm/') ? 'icons' : undefined,
+        experimentalMinChunkSize: 6_000,
+        // Folding names a chunk after any module in it; keep the signed-in app's recognizable.
+        chunkFileNames: chunk => `assets/${chunk.moduleIds.some(id => id.endsWith('/src/AuthenticatedApp.tsx')) ? 'AuthenticatedApp' : '[name]'}-[hash].js`,
+      },
     },
   },
   worker: { plugins: () => [sqliteWorkerAddress(sqliteWorkerPolicy(projectRoot))] },
@@ -231,6 +244,13 @@ export default defineConfig(({ mode }) => ({
           return { moduleSideEffects: false }
         }
       },
+    },
+    // The update tests need a release whose page scripts have other names.
+    // `--mode pwa-previous` builds one from the same source.
+    mode === 'pwa-previous' && {
+      name: 'rainver-pwa-previous-release',
+      apply: 'build',
+      augmentChunkHash: () => mode,
     },
     {
       name: 'rainver-plugin-fixture-boundary',
@@ -288,6 +308,7 @@ export default defineConfig(({ mode }) => ({
         this.emitFile({ type: 'asset', fileName: BUILD_INPUTS_FILE, source })
       } },
     },
+    pdfjsAssets(projectRoot),
     react(),
     tailwindcss(),
     ...pwaPlugins(),

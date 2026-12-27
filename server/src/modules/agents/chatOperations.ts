@@ -2,8 +2,7 @@ import {AGENT_CHAT_OPERATION_SCHEMAS,type MessageOut,type ConversationInputPart,
 import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {OperationError,hidden,markedRefusal} from '../systemActions/operations/errors.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
+import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import {PgSessionRepository} from '../sessions/repository.js';
 import {ConversationBackendError,PgConversationBackendRepository,type ResolvedConversationBackend} from '../sessions/conversationBackendRepository.js';
 import {ConversationTurnInProgressError,PgConversationRuntimeSessionRepository} from '../sessions/conversationRuntimeSessionRepository.js';
@@ -21,7 +20,7 @@ import {PgHostThreadRepository} from '../hosts/threadRepository.js';
 import {directRestoreIdentity,newDirectRestoreIdentity,type DirectRestoreIdentity} from '../hosts/managedWorkspaceOperations.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import {isLocalCliRuntimeAdapter} from '../runtimeAdapters/index.js';
-import {prepareHostConversationDispatch,recordHostDispatch} from '../agentGroups/service.js';
+import {prepareHostConversationDispatch,recordHostDispatch} from '../agentGroups/hostDispatch.js';
 import {AgentGroupRefusal,HostDispatchRefusal} from '../agentGroups/hostDispatchErrors.js';
 import {noteGrantForTurn} from './noteGrant.js';
 import {conversationToolGrantInput} from '../systemActions/scenarioToolAllowance.js';
@@ -29,6 +28,8 @@ import {PgAgentChatRepository} from './repository.js';
 import {PgProjectAgentRepository} from '../projects/projectAgents.js';
 import {directChatMayReadSensitive} from '../runs/sensitiveRuntimeProfile.js';
 import {COMPLETED_TURN_NOT_RETRIED} from '../runs/turnReadModel.js';
+import { optionalObject } from '../routeUtils/values.js';
+import { lockProjectPlacement } from '../projects/operationPlacement.js';
 
 type Id=keyof typeof AGENT_CHAT_OPERATION_SCHEMAS;
 type PreparedHostConversationDispatch=NonNullable<Awaited<ReturnType<typeof prepareHostConversationDispatch>>>;
@@ -220,12 +221,6 @@ function capabilityRefusal(error:unknown,prefix:string):never{
  if(error instanceof ConversationInputCapabilityError)throw new ChatTurnError(error.statusCode===409?409:422,`${prefix}${error.message}`);
  throw error;
 }
-async function lockPlacement(db:Queryable,a:OperationActor,projectId:string|null|undefined){
- if(!projectId)return;
- await assertProjectWriter(db,a.space_id,projectId,a.on_behalf_of_user_id!,{allowArchived:true});
- try{await lockActiveProjectForMutation(db,a.space_id,projectId);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'agents');throw e;}
- await assertProjectWriterForMutation(db,a.space_id,projectId,a.on_behalf_of_user_id!);
-}
 /**
  * The Host container of a direct conversation. Outside a Project it is the
  * person's own (Agent × person, shared by their direct chats with that Agent,
@@ -403,7 +398,7 @@ async function retryTurn(db:Queryable,config:ServerConfig,a:OperationActor,req:R
  // the turn reads `failed` (`chat_completed` failed). The person sends a new message instead.
  if(original.status==='succeeded'||original.status==='degraded')throw new ChatTurnError(409,COMPLETED_TURN_NOT_RETRIED);
  if(original.status!=='failed')throw new ChatTurnError(409,'Only a failed conversation turn can be retried');
- const originalModel=record(original.model_override_json),originalTurn=record(originalModel?.chat_turn);
+ const originalModel=optionalObject(original.model_override_json),originalTurn=optionalObject(originalModel?.chat_turn);
  // One retry per failed Run, decided under the conversation lock `authorize` holds: a Run a retry already
  // replaced is settled history, whether that retry is still running, succeeded, or failed in turn (the
  // newest failure is then the one to retry). The same key still replays its receipt in the operation core.
@@ -415,7 +410,7 @@ async function retryTurn(db:Queryable,config:ServerConfig,a:OperationActor,req:R
  if(!message||message.role!=='user')throw new ChatTurnError(409,'The persisted input for this Run is no longer available');
  const session=await sessions.getSession(a.space_id,p.userId,original.session_id);
  if(!session||session.notebook_chat||(session.project_id??null)!==(original.project_id??null))throw new ChatTurnError(409,'Retry context needs review before this turn can run again');
- const runtimeProfileId=typeof record(originalModel?.conversation_backend)?.runtime_profile_id==='string'?String(record(originalModel?.conversation_backend)!.runtime_profile_id):null;
+ const runtimeProfileId=typeof optionalObject(originalModel?.conversation_backend)?.runtime_profile_id==='string'?String(optionalObject(originalModel?.conversation_backend)!.runtime_profile_id):null;
  if(!runtimeProfileId)throw new ChatTurnError(409,'Retry context needs review: the original backend is missing');
  let backend:ResolvedConversationBackend;
  const backends=new PgConversationBackendRepository(db, config);
@@ -446,7 +441,7 @@ async function retryTurn(db:Queryable,config:ServerConfig,a:OperationActor,req:R
   ||(original.project_folder_id??null)!==(hostDispatch?.project_folder_id??null))
   throw new ChatTurnError(409,'Retry context needs review: the original Host workspace is no longer pinned');
  await new PgConversationRuntimeSessionRepository(db as never).claimTurn({space_id:a.space_id,session_id:session.id,user_id:p.userId});
- const restore=record(originalTurn?.restore_managed_workspace);
+ const restore=optionalObject(originalTurn?.restore_managed_workspace);
  const runId=await prepareChatRun(db,config,{agentId:agent.id,agentVersionId:original.agent_version_id,spaceId:a.space_id,userId:p.userId,sessionId:session.id,message:message.content,currentMessage:message,
   hasInputResources:message.input_parts?.some(part=>part.kind==='input_resource')===true,projectId:session.project_id,visibility:'private',backend,sessionConfig,hostDispatch,retryOfRunId:original.id,
   // A failed turn that asked for its workspace back keeps asking, as the same Host operation.
@@ -457,7 +452,6 @@ async function retryTurn(db:Queryable,config:ServerConfig,a:OperationActor,req:R
  return {schema_version:'conversation_retry.v1' as const,space_id:a.space_id,session_id:session.id,run_id:runId,run_ids:[runId],retry_of_run_id:original.id,user_message_id:message.id,status:'queued' as const,
   event_stream_url:`/api/v1/runs/${encodeURIComponent(runId)}/turn/stream`};
 }
-function record(value:unknown):Record<string,unknown>|null{return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:null;}
 
 /** Direct-conversation turn and retry commands. Host and provider work stay in the Run's Job. */
 export function agentChatRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,config:ServerConfig):OperationRegistration[]{
@@ -476,7 +470,7 @@ export function agentChatRegistrations(definitions:ReadonlyMap<string,Registered
   },
   async authorize(db,raw,a,scope){
    await chatAgent(db,a,(raw as {agent_id:string}).agent_id);
-   if(id==='agent.chat.send')await lockPlacement(db,a,(raw as SendInput).project_id);
+   if(id==='agent.chat.send')await lockProjectPlacement(db,a,(raw as SendInput).project_id,'agents');
    const session=(scope.targets as {session_id:string|null}).session_id;
    if(session){
     // Serialize with this conversation's other turns, resets and deletion before checking it is still the person's.

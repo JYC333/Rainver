@@ -1,13 +1,14 @@
+import { coreDataToolConsentDescriptor } from "./coreDataToolDescriptors.js";
+import { endPendingCoreConsentRequests } from "../policy/consentRequestLifecycle.js";
 import {randomUUID} from 'node:crypto';
 import {diffPluginToolset,type PluginDataConsentOption,type PluginDataGrant,type PluginOperationManifest,type PluginToolPin} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
 import {admitGrantTarget} from '../personalMemoryGrants/admission.js';
-import {operationPackageFacts, operationPackages} from './operationRegistry.js';
+import {operationPackageFacts, operationPackages} from './registry.js';
 import {operationPluginEnabled} from './operationEnablement.js';
 import {currentExpansion} from './dataAccess.js';
 import {coreDataToolByConsentId, coreDataToolIdentity, coreDataToolManifest} from './coreDataTools.js';
-import {endPendingCoreConsentRequests} from '../policy/consentRequestLifecycle.js';
 
 interface Row {
   id: string; space_id: string; plugin_id: string; toolset: 'read' | 'write'; data_class: 'personal' | 'sensitive'; scope: 'space' | 'run' | 'background' | 'project';
@@ -39,27 +40,20 @@ export interface GrantCreate {
 type Identity = {spaceId: string; userId: string};
 export interface FrozenConsentBinding {owner_user_id: string; project_id: string; binding_id: string; generation: number; purpose: string}
 
-/**
- * Ends a person's standing Project consents (ADR 0033) when they lose what the consent rests on: in a
- * Project membership writer, after its `lockProjectAudienceForChange`, for that Project; at account
- * disable for every Project. Status `revoked`, kept as history; pending requests for one end (`expired`). A
- * later re-admission restores neither, so regaining access needs a new confirmation. A read in flight
- * holds the Project `FOR SHARE` at release and rechecks the consent there, so it either commits first or
- * sees this.
- */
-export async function endProjectDataConsents(db: Queryable, input: {spaceId?: string; projectId?: string; userId: string; endedByUserId: string}): Promise<void> {
+/** Revoke this person's standing plugin grants and pending core requests in the caller's transaction. */
+export async function endProjectPluginDataConsents(
+  db: Queryable, input: { spaceId?: string; projectId?: string; userId: string; endedByUserId: string },
+): Promise<void> {
   await db.query(`UPDATE plugin_data_grants SET status='revoked',revoked_at=now(),revoked_by_user_id=$4,updated_at=now()
     WHERE data_owner_user_id=$3 AND scope='project' AND status='active' AND ($1::varchar IS NULL OR space_id=$1) AND ($2::varchar IS NULL OR project_id=$2)`,
     [input.spaceId ?? null, input.projectId ?? null, input.userId, input.endedByUserId]);
   // A pending card asking for such a consent ends with it, so being re-admitted never lets it be approved.
   await endPendingCoreConsentRequests(db, {ownerUserId: input.userId, spaceId: input.spaceId, projectId: input.projectId});
-  // The Project resource grants they gave there end, and so do the tasks they were responsible for under others' (ADR 0039 §2).
-  const {endProjectResourceGrantsOf} = await import('../projectResources/grants.js');
-  await endProjectResourceGrantsOf(db, input);
-  // Gmail read delegations this person gave or received there end too (ADR 0035 §4).
-  const {endPersonGmailDelegations} = await import('../sources/gmail/gmailDelegations.js');
-  await endPersonGmailDelegations(db, input);
 }
+
+/** The other active consents of the same owner, tool, Project and binding as those `of` names. */
+const BESIDE_SQL = (of: string) => `SELECT beside.id FROM plugin_data_grants beside JOIN (SELECT space_id,plugin_id,data_owner_user_id,project_id,connection_id FROM plugin_data_grants WHERE ${of}) named
+  ON named.space_id=beside.space_id AND named.plugin_id=beside.plugin_id AND named.data_owner_user_id=beside.data_owner_user_id AND named.project_id=beside.project_id AND named.connection_id=beside.connection_id WHERE beside.status='active'`;
 
 /**
  * Canonical writer of `plugin_data_grants` (ADR 0030). A sensitive grant is
@@ -72,7 +66,7 @@ export class PluginDataGrantRepository {
   constructor(private readonly db: Queryable, private readonly config: ServerConfig) {}
 
   private manifest(pluginId: string): {manifest: PluginOperationManifest; hash: string} {
-    const core = coreDataToolByConsentId(pluginId);
+    const core = coreDataToolConsentDescriptor(pluginId);
     if (core) return {manifest: coreDataToolManifest(core), hash: coreDataToolIdentity(core)};
     const facts = operationPackageFacts(this.config, pluginId);
     if (!facts) throw new HttpError(404, 'Plugin not found');
@@ -95,7 +89,7 @@ export class PluginDataGrantRepository {
     if (input.scope === 'background' && input.toolset !== 'read') throw new HttpError(422, 'Background consent is read-only');
     if (input.data_class === 'personal' && !await this.spaceOwner(identity)) throw new HttpError(403, 'Only a Space owner gives personal-data consent');
     if (input.scope === 'run') await admitGrantTarget(this.db, identity.userId, identity.spaceId, input.target_run_id!);
-    const core = coreDataToolByConsentId(input.plugin_id);
+    const core = coreDataToolByConsentId(this.db, input.plugin_id);
     let binding: Awaited<ReturnType<NonNullable<typeof core>['consentTarget']>> | null = null;
     if (core) {
       // A core sensitive tool's one consent is the owner's standing Project consent (ADR 0033 §6), given from a
@@ -122,7 +116,9 @@ export class PluginDataGrantRepository {
     const expiresAt = seconds === undefined ? null : new Date(Date.now() + seconds * 1000).toISOString();
     const owner = input.data_class === 'sensitive' ? identity.userId : null;
     const storedRun = input.scope === 'run' ? input.target_run_id! : null;
-    const key = [identity.spaceId, input.plugin_id, input.toolset, input.data_class, input.scope, storedRun ?? '', owner ?? '', binding?.projectId ?? '', binding?.bindingId ?? '', binding?.purpose ?? ''];
+    const purpose = binding ? core?.readPurpose ?? binding.purpose : null;
+    await core?.endOrphans?.(this.db, {spaceId: identity.spaceId, ownerUserId: identity.userId});
+    const key = [identity.spaceId, input.plugin_id, input.toolset, input.data_class, input.scope, storedRun ?? '', owner ?? '', binding?.projectId ?? '', binding?.bindingId ?? '', purpose ?? ''];
     const previous = (await this.db.query<{id: string}>(`SELECT id FROM plugin_data_grants WHERE space_id=$1 AND plugin_id=$2 AND toolset=$3 AND data_class=$4 AND scope=$5 AND COALESCE(target_run_id,'')=$6 AND COALESCE(data_owner_user_id,'')=$7
       AND COALESCE(project_id,'')=$8 AND COALESCE(connection_id,'')=$9 AND COALESCE(purpose,'')=$10 AND status='active' ORDER BY id FOR UPDATE`, key)).rows;
     if (previous.length) await this.db.query(`UPDATE plugin_data_grants SET status=CASE WHEN expires_at IS NOT NULL AND expires_at<=now() THEN 'expired' ELSE 'revoked' END,
@@ -131,12 +127,17 @@ export class PluginDataGrantRepository {
         project_id,connection_id,connection_generation,purpose,created_at,updated_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'active',$13,$14,$15,$16,$17,now(),now()) RETURNING ${COLUMNS}`,
       [randomUUID(), identity.spaceId, input.plugin_id, input.toolset, input.data_class, input.scope, owner, identity.userId, storedRun, manifest.version, hash, JSON.stringify(expanded), expiresAt,
-        binding?.projectId ?? null, binding?.bindingId ?? null, binding?.generation ?? null, binding?.purpose ?? null])
+        binding?.projectId ?? null, binding?.bindingId ?? null, binding?.generation ?? null, purpose])
       .catch((error: {code?: string}) => {
         // A concurrent consent for the same key won the partial unique index.
         if (error?.code === '23505') throw new HttpError(409, 'A consent for this scope was just written; read it and retry');
         throw error;
       });
+    if (core?.afterConsent && binding) {
+      const {projectId, bindingId, generation} = binding;
+      await core.afterConsent(this.db, {spaceId: identity.spaceId, ownerUserId: identity.userId, projectId, bindingId, purpose: binding.purpose},
+        extra => this.createCoreProjectConsent(identity, {consentId: input.plugin_id, projectId, connectionId: bindingId, generation, purpose: extra}));
+    }
     return this.out(row.rows[0]!);
   }
 
@@ -151,9 +152,10 @@ export class PluginDataGrantRepository {
    * omitted for the reusable on-demand read scope.
    */
   async createCoreProjectConsent(identity: Identity, input: {consentId: string; projectId: string; connectionId: string; generation: number; purpose: string; subjectId?: string}): Promise<string> {
-    const core = coreDataToolByConsentId(input.consentId);
+    const core = coreDataToolConsentDescriptor(input.consentId);
     if (!core) throw new HttpError(404, 'Plugin not found');
     const {manifest, hash} = this.manifest(input.consentId);
+    await coreDataToolByConsentId(this.db, input.consentId)?.endOrphans?.(this.db, {spaceId: identity.spaceId, ownerUserId: identity.userId});
     const expanded = currentExpansion({manifest}, 'read', 'sensitive');
     const id = randomUUID();
     await this.db.query(`INSERT INTO plugin_data_grants (id,space_id,plugin_id,toolset,data_class,scope,data_owner_user_id,granted_by_user_id,target_run_id,plugin_version,authority_hash,expanded_json,status,expires_at,
@@ -167,12 +169,16 @@ export class PluginDataGrantRepository {
     return id;
   }
 
-  /** Locks the grant FOR UPDATE: the revocation side of the read finalization lock order. */
+  /**
+   * Locks the grant FOR UPDATE: the revocation side of the read finalization lock order. A core tool's consents of one
+   * binding and Project are taken together, by id, as whoever writes on the strength of them takes them.
+   */
   async revoke(identity: Identity, grantId: string): Promise<PluginDataGrant> {
-    const row = (await this.db.query<Row>(`SELECT ${COLUMNS} FROM plugin_data_grants WHERE id=$1 AND space_id=$2 FOR UPDATE`, [grantId, identity.spaceId])).rows[0];
+    const row = (await this.db.query<Row>(`SELECT ${COLUMNS} FROM plugin_data_grants WHERE space_id=$2 AND (id=$1 OR id IN (${BESIDE_SQL('id=$1 AND space_id=$2')})) ORDER BY id FOR UPDATE`, [grantId, identity.spaceId])).rows.find(row => row.id === grantId);
     if (!row || !await this.mayManage(identity, row)) throw new HttpError(404, 'Grant not found');
     if (row.status !== 'active') return this.out(row);
     const updated = (await this.db.query<Row>(`UPDATE plugin_data_grants SET status='revoked',revoked_at=now(),revoked_by_user_id=$2,updated_at=now() WHERE id=$1 AND status='active' RETURNING ${COLUMNS}`, [grantId, identity.userId])).rows[0]!;
+    await coreDataToolByConsentId(this.db, row.plugin_id)?.endOrphans?.(this.db, {spaceId: identity.spaceId, ownerUserId: identity.userId});
     return this.out(updated);
   }
 
@@ -184,10 +190,12 @@ export class PluginDataGrantRepository {
    * person's consent, a Space-wide personal opt-in, or a consent this Run never used.
    */
   async revokeRun(identity: Identity, runId: string): Promise<{run_id: string; revoked_grant_ids: string[]}> {
-    const rows = (await this.db.query<{id: string}>(`SELECT id FROM plugin_data_grants WHERE space_id=$1 AND data_owner_user_id=$3 AND status='active'
-      AND (target_run_id=$2 OR (scope IN ('background','project') AND id IN (SELECT grant_id FROM agent_data_read_logs WHERE space_id=$1 AND run_id=$2 AND owner_user_id=$3 AND grant_id IS NOT NULL)))
-      ORDER BY id FOR UPDATE`, [identity.spaceId, runId, identity.userId])).rows;
+    const reaching = `space_id=$1 AND data_owner_user_id=$3 AND status='active'
+      AND (target_run_id=$2 OR (scope IN ('background','project') AND id IN (SELECT grant_id FROM agent_data_read_logs WHERE space_id=$1 AND run_id=$2 AND owner_user_id=$3 AND grant_id IS NOT NULL)))`;
+    const rows = (await this.db.query<{id: string; plugin_id: string; reaches: boolean}>(`SELECT id,plugin_id,id IN (SELECT id FROM plugin_data_grants WHERE ${reaching}) AS reaches FROM plugin_data_grants
+      WHERE id IN (SELECT id FROM plugin_data_grants WHERE ${reaching}) OR id IN (${BESIDE_SQL(reaching)}) ORDER BY id FOR UPDATE`, [identity.spaceId, runId, identity.userId])).rows.filter(row => row.reaches);
     if (rows.length) await this.db.query(`UPDATE plugin_data_grants SET status='revoked',revoked_at=now(),revoked_by_user_id=$2,updated_at=now() WHERE id=ANY($1::varchar[]) AND status='active'`, [rows.map(r => r.id), identity.userId]);
+    for (const plugin of new Set(rows.map(row => row.plugin_id))) await coreDataToolByConsentId(this.db, plugin)?.endOrphans?.(this.db, {spaceId: identity.spaceId, ownerUserId: identity.userId});
     return {run_id: runId, revoked_grant_ids: rows.map(r => r.id)};
   }
 

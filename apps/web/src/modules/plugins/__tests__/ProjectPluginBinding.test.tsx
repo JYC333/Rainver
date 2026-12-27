@@ -8,6 +8,7 @@ import { ProjectPluginBindingsCard } from '../ProjectPluginBindingsCard';
 import { announceProjectPluginBindingsChanged, onProjectPluginBindingsChanged } from '../useProjectPluginBindings';
 import { announcePluginStateChanged } from '../pluginStateEvents';
 import { callOperation, pluginsApi, projectsApi, queryOperation } from '../../../api/client';
+import { fakeProjectStream } from '../../../test/projectStream';
 
 const bound = vi.hoisted(() => ({
   manifest: null as unknown as PluginOperationManifest,
@@ -90,6 +91,22 @@ it('keeps a Project-level slot closed until the binding is effective', async () 
   state = { status: 'bound', effective: true, can_manage: true };
   at(<PluginSlot pluginId="bind_probe" entryId="records" />);
   await screen.findByText('Bound records view');
+});
+
+it('keeps the mounted view when the window comes back and both the navigation and the slot read again', async () => {
+  state = { status: 'bound', effective: true, can_manage: true };
+  at(<><PluginSlot pluginId="bind_probe" entryId="records" /><ProjectPluginNavigation onNavigate={() => {}} /></>);
+  const draft = await screen.findByLabelText('Draft');
+  const reads = vi.mocked(queryOperation).mock.calls.length;
+  // As the browser's request does: an abort rejects whoever waits for the answer.
+  vi.mocked(queryOperation).mockImplementation((_id, _input, options) => new Promise((resolve, reject) => {
+    options!.signal!.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    setTimeout(() => resolve(listing() as never), 10);
+  }));
+  fireEvent.focus(window);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+  expect(vi.mocked(queryOperation).mock.calls.length).toBeGreaterThan(reads);
+  expect(screen.getByLabelText('Draft')).toBe(draft);
 });
 
 it('lets an owner-level person bind with one keyed command and shows state only to others', async () => {
@@ -177,12 +194,12 @@ it('lets a Space admin outside the Project manage a binding while saying they ca
 
 it('forwards Project live updates to the mounted plugin without clearing the draft', async () => {
   state = { status: 'bound', effective: true, can_manage: true };
-  vi.mocked(projectsApi.streamUpdates).mockResolvedValue(undefined);
+  const stream = fakeProjectStream(projectsApi.streamUpdates);
   at(<PluginSlot pluginId="bind_probe" entryId="records" />);
   const draft = await screen.findByRole('textbox', { name: 'Draft' });
   fireEvent.change(draft, { target: { value: 'Keep my notes' } });
-  await waitFor(() => expect(projectsApi.streamUpdates).toHaveBeenCalledWith('project', expect.any(Function), expect.objectContaining({ spaceId: 'space' })));
-  act(() => vi.mocked(projectsApi.streamUpdates).mock.calls[0]![1]({ type: 'changed' }));
+  await waitFor(() => expect(projectsApi.streamUpdates).toHaveBeenCalledWith(['space:project'], expect.any(Function), expect.anything()));
+  act(() => stream.say('changed'));
   await screen.findByText('1');
   expect(screen.getByRole('textbox', { name: 'Draft' })).toBe(draft);
   expect((draft as HTMLInputElement).value).toBe('Keep my notes');

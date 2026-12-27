@@ -487,6 +487,35 @@ describe('followTurn — a dropped connection is not the turn ending', () => {
     }
   })
 
+  it('opens the stream again when text goes on from what it does not have, instead of putting it together wrong', async () => {
+    vi.useFakeTimers()
+    try {
+      const frame = (data: TurnStreamFrame) => ({ event: data.type, data })
+      const index = Number.MAX_SAFE_INTEGER, at = { run_id: 'run-1', cursor: 1 }
+      const opening = frame({ type: 'turn.snapshot', turn: turn('working') })
+      const live = (text: string) => frame({ type: 'turn.part_updated', ...at, part: { type: 'text', index, text, streamed: true } })
+      const goesOn = (from: number, text: string) => frame({ type: 'turn.text_appended', ...at, index, streamed: true, from, text })
+      const fetchMock = vi.fn()
+        // ' three' never arrived.
+        .mockResolvedValueOnce(sse([opening, live('One'), goesOn(3, ' two'), goesOn(13, ' four'), goesOn(18, ' five')]))
+        .mockResolvedValueOnce(sse([opening, live('One two three four'), goesOn(18, ' five'),
+          frame({ type: 'turn.state_changed', run_id: 'run-1', state: 'done', blocked_on: null })]))
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+      const shown: string[] = []
+      const result = followTurn('run-1', { onTurn: next => {
+        const text = next.parts.map(part => part.type === 'text' ? part.text : '').join('')
+        if (text !== shown[shown.length - 1]) shown.push(text)
+      } })
+      await vi.advanceTimersByTimeAsync(5_000)
+      await expect(result).resolves.toMatchObject({ state: 'done' })
+      expect(shown).toEqual(['', 'One', 'One two', '', 'One two three four', 'One two three four five'])
+      expect(fetchMock.mock.calls.map(([url, init]) => [url, new Headers(init.headers).get('x-rainver-turn-text-appended')]))
+        .toEqual([['/api/v1/runs/run-1/turn/stream', '1'], ['/api/v1/runs/run-1/turn/stream', '1']])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each(['done', 'failed'] as const)('ends on a %s frame even when the connection breaks after it', async state => {
     // The settled frame is the server's last word. A reconnect after it could
     // only be refused (the reader lost the Run) or repeat it, and a refusal

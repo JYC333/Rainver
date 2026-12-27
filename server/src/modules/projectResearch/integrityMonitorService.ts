@@ -1,3 +1,4 @@
+import { publicToAgentsNoteSql } from "../access/noteAgentPrivacy.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
 import { objectValue, optionalString, withQueryableTransaction } from "../routeUtils/common.js";
@@ -104,6 +105,7 @@ export class ProjectResearchIntegrityMonitorService {
          JOIN space_objects so ON so.id=n.object_id AND so.space_id=n.space_id
         WHERE so.space_id=$1 AND so.primary_project_id=$2 AND n.status='active'
           AND so.deleted_at IS NULL
+        AND ${publicToAgentsNoteSql("n.space_id", "n.object_id")}
         ORDER BY nr.note_id, nr.version DESC`,
       [spaceId, projectId],
     );

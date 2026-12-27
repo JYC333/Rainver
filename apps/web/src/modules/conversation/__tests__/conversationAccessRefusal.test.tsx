@@ -1,18 +1,21 @@
+import type { ReactNode } from 'react'
 import { toast } from 'sonner'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiRequestError, roomsApi, runsApi } from '../../../api/client'
 import type { RoomDetail, RoomMessage, Run, RunTurn } from '../../../types/api'
+import { ConversationRunControls } from '../ConversationRunControls'
 import { ConversationSurface } from '../ConversationSurface'
 import { conversationPageCacheStats } from '../../../lib/conversationPageCache'
 import { deferred } from '../../agent_work/fixtures.test-support'
 
-vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: 'space-a', spaces: [{ id: 'space-a', name: 'A', role: 'member' }] }) }))
+const access = vi.hoisted(() => ({ role: 'member' }))
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: 'space-a', spaces: [{ id: 'space-a', name: 'A', role: access.role }] }) }))
 vi.mock('../../../api/client', async original => ({
   ...await original<typeof import('../../../api/client')>(),
   roomsApi: { messages: vi.fn(), conversationQuota: vi.fn(async () => null), summary: vi.fn(async () => null), discussions: vi.fn(async () => ({ items: [] })) },
-  runsApi: { get: vi.fn(), turn: vi.fn(), streamTurn: vi.fn() },
+  runsApi: { get: vi.fn(), turn: vi.fn(), streamTurn: vi.fn(), authorizationRequests: vi.fn(async () => []) },
 }))
 
 type Page = Awaited<ReturnType<typeof roomsApi.messages>>
@@ -41,8 +44,8 @@ function serve() {
 }
 
 const onReadError = vi.fn()
-function Surface() {
-  return <MemoryRouter><ConversationSurface roomId="room-a" conversationId="c1" spaceId="space-a" variant="panel" detail={detail} readOnly onReadError={onReadError} /></MemoryRouter>
+function Surface({ pendingControls }: { pendingControls?: ReactNode } = {}) {
+  return <MemoryRouter><ConversationSurface roomId="room-a" conversationId="c1" spaceId="space-a" variant="panel" detail={detail} readOnly onReadError={onReadError} pendingControls={pendingControls} /></MemoryRouter>
 }
 
 /** One foreground refresh, far enough after the last for the surface's minimum interval. */
@@ -57,6 +60,7 @@ async function poll() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  access.role = 'member'
   now = 0
   clock.mockReturnValue(0)
   vi.spyOn(toast, 'error').mockImplementation(() => 'test-toast')
@@ -242,6 +246,64 @@ describe('one Run this viewer can no longer read', () => {
     expect(runsApi.get).toHaveBeenCalledTimes(2)
     expect(runsApi.streamTurn).toHaveBeenCalledTimes(1)
     expect(onReadError).not.toHaveBeenCalled()
+  })
+
+  describe('with a decision card for it on the page', () => {
+    beforeEach(() => { vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] }) })
+    afterEach(() => { vi.useRealTimers() })
+    const withheld = 'The details of this work are not shared with you.'
+    const cards = ['run-live', 'run-other'].map(id => <div key={id} data-testid={`card-${id}`}><ConversationRunControls runId={id} reviewOnly /></div>)
+    const card = (id: string) => screen.getByTestId(`card-${id}`)
+    const readsOf = (id: string) => vi.mocked(runsApi.get).mock.calls.filter(([read]) => read === id).length
+    const loaded = page([ask('Shared instruction', ['run-live'])])
+    let refuseStream!: (error: unknown) => void
+    const openBeside = async () => {
+      const next = serve()
+      next(loaded)
+      vi.mocked(runsApi.get).mockImplementation(async id => run(id, 'running'))
+      vi.mocked(runsApi.streamTurn).mockImplementation((_id, options) => new Promise((_resolve, reject) => {
+        options.onTurn(turn('run-live', 'working', 'Protected step'))
+        refuseStream = reject
+      }))
+      const view = render(<Surface pendingControls={cards} />)
+      expect(await screen.findByText('Protected step')).toBeVisible()
+      for (const id of ['run-live', 'run-other']) await waitFor(() => expect(card(id)).toHaveTextContent('Working…'))
+      return { view, next }
+    }
+    /** Longer than any reader on the page waits, with page reads in between. */
+    const wait = async (next: (value: Page) => void) => {
+      for (let index = 0; index < 2; index++) { next(loaded); await poll(); await act(() => vi.advanceTimersByTimeAsync(1_100)) }
+    }
+
+    it.each(['the stream of its turn', 'the card’s own read', 'a page read'])('is gone everywhere, and asked for by nobody, once %s is refused', async what => {
+      const { view, next } = await openBeside()
+      // Only its turn is refused in the first case: the Run itself could still be read.
+      if (what === 'the stream of its turn') await act(async () => refuseStream(refusal(403)))
+      else {
+        vi.mocked(runsApi.get).mockImplementation(async id => { if (id === 'run-live') throw refusal(403); return run(id, 'running') })
+        if (what === 'a page read') { next(loaded); await poll() }
+      }
+      await waitFor(() => expect(card('run-live').textContent).toBe(withheld), { timeout: 3_000 })
+      expect(screen.queryByText('Protected step')).not.toBeInTheDocument()
+      expect(screen.queryByRole('status', { name: 'Current activity' })).not.toBeInTheDocument()
+      const reads = readsOf('run-live'), others = readsOf('run-other'), streams = vi.mocked(runsApi.streamTurn).mock.calls.length
+      await wait(next)
+      expect(readsOf('run-live')).toBe(reads)
+      expect(runsApi.streamTurn).toHaveBeenCalledTimes(streams)
+      // The other Run is still followed, and the conversation still read.
+      expect(readsOf('run-other')).toBeGreaterThan(others)
+      expect(card('run-other')).toHaveTextContent('Working…')
+      expect(screen.getByText('Shared instruction')).toBeVisible()
+      expect(onReadError).not.toHaveBeenCalled()
+
+      // Another access reads for itself.
+      vi.mocked(runsApi.get).mockImplementation(async id => run(id, 'running'))
+      next(loaded)
+      access.role = 'owner'
+      view.rerender(<Surface pendingControls={cards} />)
+      await waitFor(() => expect(card('run-live')).toHaveTextContent('Working…'))
+      expect(await screen.findByText('Protected step')).toBeVisible()
+    }, 15_000)
   })
 
   it('says a summary-only Run withholds its work rather than waiting for it', async () => {

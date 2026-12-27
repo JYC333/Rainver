@@ -1,12 +1,14 @@
 import { integrationSessionKey, type ConversationIntegrationSummary } from "../projectFolders/workspaceIntegrationSummary.js";
 import { HttpError } from "../routeUtils/common.js";
 import { isDeepStrictEqual } from "node:util";
-import type { AgentAttentionReadState, AgentAttentionRevision, AgentAttentionReason, AgentWorkItem, AgentAttentionRun } from "@rainver/protocol";
+import { conversationActivities, conversationStatuses, runFactActivity } from "./conversationStatus.js";
+import type { ConversationActivity, ConversationStatus, AgentAttentionReadState, AgentAttentionRevision, AgentAttentionReason, AgentWorkItem, AgentAttentionRun } from "@rainver/protocol";
 import { responsibleActorOf, PERSON_ONLY_STATUSES } from "../projectWork/index.js";
-import { AgentAttentionReasonSchema, AgentAttentionRunSchema } from "@rainver/protocol";
+import { AgentAttentionReasonSchema, AgentAttentionRunSchema, attentionGroup, namedConversations, strongestActivity, workPromptsUnread } from "@rainver/protocol";
 import { runTurnState, attentionWorkspaceWait, attentionResourceWait } from "../runs/index.js";
-import { attentionGroup, initiallyUnread, isMine, createAgentWorkResolver, reasonNeedsUser, runResultRevision, supersededAgentRuns } from "./semantics.js";
-import { subjectId, type RunFact, type TaskFact, type StoredRead, type ExtraSubject, type OwnActivity } from "./repository.js";
+import { initiallyUnread, isMine, currentRunRules, reasonNeedsUser, runResultRevision } from "./semantics.js";
+import { type RunFact, type TaskFact, type StoredRead, type ExtraSubject, type OwnActivity, type ActiveSession } from "./repository.js";
+import { subjectId } from "./subjectIdentity.js";
 export function readState(subject: AgentAttentionRevision, stored: StoredRead | undefined, defaults: boolean): AgentAttentionReadState {
   return {
     subject,
@@ -36,6 +38,12 @@ const terminal = new Set(["succeeded", "degraded", "failed", "cancelled", "orpha
 /** The Session a Run speaks in, directly or through its group. */
 const sessionOf = (run: RunFact) => run.session_id ?? run.group?.session_id ?? null;
 /**
+ * The conversation that reads this Run's reply or result: the one whose
+ * transcript shows it. Opening a conversation can clear nothing else, so
+ * nothing else marks one unread, whichever Run it comes from.
+ */
+const readIn = (run: RunFact) => run.session_readable && run.in_transcript ? sessionOf(run) : null;
+/**
  * A Session-bound Run whose Session the viewer can no longer read (archived,
  * left Room): its reply was a `message` subject while the Session was readable,
  * and its fallback `run_result` is that same, already-delivered reply under
@@ -60,6 +68,34 @@ function runHumanReasons(run: RunFact): AgentAttentionReason[] {
   return reasons;
 }
 
+/** Each work's last projection with everything it was projected from, by work key; `item` is null for a work the list leaves out. */
+export type WorkProjections = Map<string, { inputs: readonly unknown[]; item: AgentWorkItem | null }>;
+const sameInputs = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length
+  && a.every((value, i) => value === b[i] || typeof value === "object" && isDeepStrictEqual(value, b[i]));
+
+/** The current-work rules over one viewer's authorized facts; see `currentRunRules`. */
+export function workRules(input: { userId: string; runs: readonly RunFact[]; tasks: readonly TaskFact[]; extras: readonly ExtraSubject[] }) {
+  const tasks = new Map(input.tasks.map(task => [task.id, task]));
+  const readableSessions = new Set(input.runs.flatMap(run => {
+    const id = run.group?.session_id ?? run.session_id;
+    return id && run.session_readable ? [`${run.space_id}:${id}`] : [];
+  }));
+  const extrasByRun = new Map<string, ExtraSubject[]>();
+  for (const extra of input.extras) {
+    if (!extra.run_id) continue;
+    const key = `${extra.space_id}:${extra.run_id}`;
+    const batch = extrasByRun.get(key) ?? [];
+    batch.push(extra);
+    extrasByRun.set(key, batch);
+  }
+  return { extrasByRun, ...currentRunRules(input.runs, {
+    hasWork: (run, identity) => identity.kind === "session" ? readableSessions.has(`${run.space_id}:${identity.source_id}`)
+      : identity.kind !== "task" || tasks.get(identity.source_id)?.space_id === run.space_id,
+    needsViewer: run => runHumanReasons(run).some(reason => reasonNeedsUser(reason, input.userId))
+      || Boolean(extrasByRun.get(`${run.space_id}:${run.id}`)?.some(extra => reasonNeedsUser(extra.reason, input.userId))),
+  }) };
+}
+
 /** Complete authorized facts only. Never loads Turn bodies or guesses meaning from prose. */
 export function projectWorks(input: {
   userId: string;
@@ -70,20 +106,20 @@ export function projectWorks(input: {
   extras: ExtraSubject[];
   activity?: OwnActivity[];
   integrations?: ReadonlyMap<string, ConversationIntegrationSummary>;
+  unreadable?: ActiveSession[];
+  /** Both computed from the same facts when a caller also projects conversation statuses. */
+  rules?: ReturnType<typeof workRules>;
+  activities?: ReadonlyMap<string, ConversationActivity>;
   currentList?: boolean;
-  /** Supplied only for proven Run progress with otherwise identical inputs. */
-  progress?: { previous: ReadonlyMap<string, AgentWorkItem>; changed: ReadonlySet<string> };
+  /** Projections of the same viewer, baseline and `currentList`. A work whose
+   * inputs all equal its previous ones keeps its object; `next` receives every work's. */
+  memo?: { previous?: WorkProjections; next: WorkProjections };
 }): AgentWorkItem[] {
-  const runsById = new Map(input.runs.map(run => [run.id, run]));
-  const uniqueRuns = [...runsById.values()];
-  const resolve = createAgentWorkResolver(uniqueRuns);
-  const replaced = supersededAgentRuns(uniqueRuns, resolve);
+  const rules = input.rules ?? workRules(input);
+  const { runs: uniqueRuns, replaced, extrasByRun } = rules;
   const visibleRunIds = new Set(uniqueRuns.map(r => r.id));
   const visibleRunId = (id: string | null | undefined) => id && visibleRunIds.has(id) ? id : null;
-  const readableSessions = new Set(uniqueRuns.flatMap(run => {
-    const id = run.group?.session_id ?? run.session_id;
-    return id && run.session_readable ? [`${run.space_id}:${id}`] : [];
-  }));
+  const activities = input.activities ?? conversationActivities({ ...input, rules });
   const tasks = new Map(input.tasks.map(t => [t.id, t]));
   const groups = new Map<string, {
     identity: AgentWorkItem["identity"];
@@ -91,14 +127,8 @@ export function projectWorks(input: {
   }>();
   for (const run of uniqueRuns) {
     if (run.execution_kind !== "agent" || !run.agent_id) continue;
-    let identity = resolve(run.id);
+    const identity = rules.identity(run);
     if (!identity) continue;
-    if (identity.kind === "session" && !readableSessions.has(`${run.space_id}:${identity.source_id}`) || identity.kind === "task" && (!tasks.has(identity.source_id) || tasks.get(identity.source_id)!.space_id !== run.space_id)) {
-      identity = {
-        kind: "run",
-        source_id: run.id
-      };
-    }
     const key = workKey(run.space_id, identity);
     const group = groups.get(key) ?? {
       identity,
@@ -108,43 +138,50 @@ export function projectWorks(input: {
     groups.set(key, group);
   }
   const states = new Map(input.reads.map(s => [`${s.space_id}:${s.work_kind}:${s.work_source_id}:${s.read_subject_kind}:${s.read_subject_id}`, s]));
+  const statesByWork = new Map<string, StoredRead[]>();
+  if (input.memo) for (const state of input.reads) {
+    const key = `${state.space_id}:${state.work_kind}:${state.work_source_id}`;
+    const batch = statesByWork.get(key);
+    if (batch) batch.push(state); else statesByWork.set(key, [state]);
+  }
   const ownActivity = new Map((input.activity ?? []).map(entry => [`${entry.space_id}:${entry.session_id}`, Date.parse(entry.at)]));
   const delegated = (run: RunFact) => Boolean(run.delegation_id && run.parent_run_id);
-  const extrasByRun = new Map<string, ExtraSubject[]>();
   const extrasByTask = new Map<string, ExtraSubject[]>();
   for (const extra of input.extras) {
-    const index = extra.run_id ? extrasByRun : extrasByTask;
-    const id = extra.run_id ?? extra.task_id;
-    if (id) {
-      const key = `${extra.space_id}:${id}`;
-      const batch = index.get(key) ?? [];
-      batch.push(extra);
-      index.set(key, batch);
-    }
+    if (extra.run_id || !extra.task_id) continue;
+    const key = `${extra.space_id}:${extra.task_id}`;
+    const batch = extrasByTask.get(key) ?? [];
+    batch.push(extra);
+    extrasByTask.set(key, batch);
   }
-  const hasHumanReason = (run: RunFact) => !replaced.has(run.id) && (
-    runHumanReasons(run).some(reason => reasonNeedsUser(reason, input.userId)) ||
-    extrasByRun.get(`${run.space_id}:${run.id}`)?.some(extra => reasonNeedsUser(extra.reason, input.userId))
-  );
-  const routine = (run: RunFact) => {
-    if (run.routine_background) return true;
-    if (run.is_workspace_merge || !["job", "delegation", "continuation"].includes(run.trigger_origin ?? "")) return false;
-    return [run.root_run_id, run.parent_run_id, run.cause_run_id].some(id => {
-      const ancestor = id ? runsById.get(id) : undefined;
-      return ancestor?.space_id === run.space_id && ancestor.routine_background;
-    });
+  /**
+   * All that `project` reads for one work, besides the viewer and baseline.
+   * Whatever it newly reads must be listed here, or a kept work goes stale.
+   * Every member counts, including quiet children that can become actionable.
+   */
+  const inputsOf = (key: string, identity: AgentWorkItem["identity"], members: readonly RunFact[]): unknown[] => {
+    const inputs: unknown[] = [statesByWork.get(key)];
+    if (identity.kind === "task") {
+      const task = tasks.get(identity.source_id)!;
+      inputs.push(task, extrasByTask.get(`${task.space_id}:${task.id}`), visibleRunIds.has(task.source_run_id ?? ""));
+    } else if (identity.kind === "session") {
+      const sessionKey = integrationSessionKey(members[0]!.space_id, identity.source_id);
+      inputs.push(input.integrations?.get(sessionKey), activities.get(sessionKey));
+    }
+    for (const run of members) {
+      inputs.push(run, replaced.has(run.id), rules.quiet(run), rules.background(run), extrasByRun.get(`${run.space_id}:${run.id}`),
+        run.status === "running" && attentionWorkspaceWait(run.id), ownActivity.get(`${run.space_id}:${sessionOf(run)}`),
+        activities.has(`${run.space_id}:${sessionOf(run)}`),
+        visibleRunId(run.parent_run_id), visibleRunId(run.root_run_id), visibleRunId(run.cause_run_id), visibleRunId(run.retry_of_run_id),
+        run.contract_source?.kind === "task" && tasks.has(run.contract_source.id ?? ""));
+    }
+    return inputs;
   };
-  return [...groups.entries()].flatMap(([key, {
-    identity,
-    runs: members
-  }]) => {
-    // Check every member, including quiet children that can become actionable.
-    const previous = input.progress?.previous.get(key);
-    if (previous && !members.some(run => input.progress!.changed.has(run.id))) return [previous];
-    const runs = input.currentList && identity.kind !== "task"
-      ? members.filter(run => !routine(run) || hasHumanReason(run))
-      : members;
-    if (!runs.length) return [];
+  const project = (key: string, identity: AgentWorkItem["identity"], members: RunFact[]): AgentWorkItem | null => {
+    // A conversation's own work also carries what other works' Runs do in it.
+    const conversation = identity.kind === "session" ? activities.get(integrationSessionKey(members[0]!.space_id, identity.source_id)) ?? null : undefined;
+    const runs = input.currentList ? members.filter(run => !rules.quiet(run)) : members;
+    if (!runs.length) return null;
     const current = runs.filter(run => !replaced.has(run.id));
     const first = runs.find(run => identity.kind === "session" && run.session_id === identity.source_id && run.session_readable) ?? runs[0]!;
     const task = identity.kind === "task" ? tasks.get(identity.source_id) : undefined;
@@ -166,6 +203,7 @@ export function projectWorks(input: {
     /** Chat-ordered subjects and the Session (`space:session`) whose transcript orders them. */
     const chat = new Map<AgentAttentionReadState, string>();
     const confirmedAt = new Map<string, number>();
+    const background = new Set<AgentAttentionReadState>();
     const reason = (value: AgentAttentionReason, runId: string | null) => { reasons.push(value); owners.reasons.set(value, runId); };
     const add = (subject: AgentAttentionRevision, at: string, active: boolean, open: boolean, run: RunFact | null, unreadByDefault = true) => {
       const stored = states.get(`${key}:${subject.kind}:${subjectId(subject)}`);
@@ -175,16 +213,18 @@ export function projectWorks(input: {
         active,
         open_reason: open
       }));
+      // Background work prompts nothing by itself; in history only the person's own mark keeps it unread.
+      if (run && rules.quiet(run) && !state.manual_unread) state.unread = false;
+      if (run && rules.background(run)) background.add(state);
       reads.push(state);
       owners.reads.set(state, run?.id ?? null);
       const timestamp = Date.parse(at);
       readAt.set(state, timestamp);
       if (stored) decidedAt.set(state, Date.parse(stored.updated_at));
       recordActivity(timestamp);
-      // A delegated child's own result is not a reply in its parent's transcript.
-      const session = run && run.session_readable ? sessionOf(run) : null;
-      if (session && (subject.kind === "message" || subject.kind === "run_result" && !delegated(run!))) {
-        if (run!.access_level === "full") state.conversation_session_id = session;
+      const session = run && (subject.kind === "message" || subject.kind === "run_result") ? readIn(run) : null;
+      if (session) {
+        state.conversation_session_id = session;
         chat.set(state, `${run!.space_id}:${session}`);
       }
     };
@@ -255,6 +295,9 @@ export function projectWorks(input: {
       const awaitingCompletion = delegated(run) || run.pending_delegations || run.superseded_by_delegation_continuation
         || turn === 'working' || turn === 'blocked';
       if (quietResult || (!run.question_open && awaitingCompletion)) continue;
+      // A conversation's own work is read in conversations only. What none of them shows stays in
+      // its history: a summary written for the next session, a repair, a step without a conversation.
+      if (identity.kind === "session" && !readIn(run)) continue;
       const result = terminal.has(run.status) && run.attempt_id && run.result_at
         ? runResultRevision({run_id: run.id, attempt_id: run.attempt_id, revision: `${run.status}:${iso(run.result_at)}`}) : null;
       if (full && run.message_id && run.message_revision && run.message_at) {
@@ -288,9 +331,11 @@ export function projectWorks(input: {
     // own results keep their own state. A manual unread holds until the next
     // view or an own reply in its Session made after that decision; the other
     // subject kinds (task, merge, proposal, authorization, decision) are closed
-    // by their own actions.
+    // by their own actions. A background reply is read by the cursor but never
+    // moves it: every reader then resolves one cursor, whether or not it lists
+    // background work, and having seen such a reply never hides an unseen one.
     for (const [state, session] of chat) {
-      if (!state.unread && state.read_at) confirmedAt.set(session, Math.max(confirmedAt.get(session) ?? -Infinity, readAt.get(state)!));
+      if (!state.unread && state.read_at && !background.has(state)) confirmedAt.set(session, Math.max(confirmedAt.get(session) ?? -Infinity, readAt.get(state)!));
     }
     for (const [state, session] of chat) {
       const ownAt = ownActivity.get(session) ?? -Infinity;
@@ -306,8 +351,6 @@ export function projectWorks(input: {
         .sort((a, b) => a.key.localeCompare(b.key)).map(({ value }) => value)
       : reasons;
     const unread = reads.some(s => s.unread);
-    const active = Boolean(integration?.active) || current.some(r => runTurnState(r.status, r.chat_completed, r.is_chat_turn) === 'working' && r.status !== 'queued' && r.status !== 'waiting_for_dependency' && !waits.get(r.id));
-    const queued = current.some(r => r.status === "queued" || r.status === "waiting_for_dependency");
     const mine = isMine({
       viewer_user_id: input.userId,
       owner_user_ids: runs.flatMap(r => r.owner_user_id ? [r.owner_user_id] : []),
@@ -358,7 +401,7 @@ export function projectWorks(input: {
         retry_superseded: replaced.has(r.id)
       };
     });
-    const item = {
+    const item: AgentWorkItem = {
       identity,
       work_key: key,
       ...(integration ? { workspace_integration_status: integration.status } : {}),
@@ -368,16 +411,9 @@ export function projectWorks(input: {
       title: task?.title ?? first.session_title ?? first.group_title ?? "Agent work",
       source_run_id: visibleRunId(task?.source_run_id),
       access_level: runs.every(r => r.access_level === 'full') ? 'full' : 'summary',
-      group: attentionGroup({
-        viewer_user_id: input.userId,
-        reasons,
-        active,
-        queued,
-        resource_wait: [...waits.values()].some(Boolean),
-        blocked: current.some(r => r.status === 'waiting_for_review'),
-        terminal: !active && !queued,
-        unread
-      }),
+      // Settled below: the unread prompt reads the rest of the item.
+      group: "idle",
+      activity: conversation === undefined ? strongestActivity(current.map(runFactActivity)) : conversation,
       mine,
       responsible,
       task_status: task?.status ?? null,
@@ -389,6 +425,8 @@ export function projectWorks(input: {
       unread_session_ids: [...new Set([
         ...[...chat].filter(([state]) => state.unread).map(([, session]) => session.slice(first.space_id.length + 1)),
       ])].sort(),
+      active_session_ids: [...new Set(chat.values())].filter(session => activities.has(session))
+        .map(session => session.slice(first.space_id.length + 1)).sort(),
       last_activity_at: new Date(lastActivity).toISOString(),
       visible_run_count: runs.length,
       runs_next_cursor: null,
@@ -403,10 +441,38 @@ export function projectWorks(input: {
         room_id: first.room_id,
         agent_id: first.agent_id
       }] : []
-    } satisfies AgentWorkItem;
+    };
+    item.group = attentionGroup({
+      activity: item.activity ?? null,
+      needs_you: reasons.some(value => reasonNeedsUser(value, input.userId)),
+      awaits_other: reasons.some(value => value.kind !== "resource"),
+      unread_prompt: workPromptsUnread(item),
+    });
     membership.set(item, owners);
-    return [item];
-  });
+    return item;
+  };
+  const items: AgentWorkItem[] = [];
+  for (const [key, { identity, runs }] of groups) {
+    let item: AgentWorkItem | null;
+    if (input.memo) {
+      const inputs = inputsOf(key, identity, runs), previous = input.memo.previous?.get(key);
+      item = previous && sameInputs(inputs, previous.inputs) ? previous.item : project(key, identity, runs);
+      input.memo.next.set(key, { inputs, item });
+    } else item = project(key, identity, runs);
+    if (item) items.push(item);
+  }
+  return items;
+}
+
+/** Every readable conversation's status, from the same facts and works; see `conversationStatus.ts`. */
+export function projectConversations(input: {
+  userId: string;
+  works: readonly AgentWorkItem[];
+  runs: readonly RunFact[];
+  activities: ReadonlyMap<string, ConversationActivity>;
+  integrations: ReadonlyMap<string, ConversationIntegrationSummary>;
+}): ConversationStatus[] {
+  return conversationStatuses({ ...input, owner: (item, reason) => membership.get(item)?.reasons.get(reason) ?? null });
 }
 
 /** Wire caps of one work's child arrays (`AgentWorkItemSchema`). */
@@ -465,6 +531,35 @@ export function boundWork(item: AgentWorkItem, cursor?: string): AgentWorkItem {
       offset: next,
       key: item.work_key
     })).toString("base64url") : null
+  };
+}
+
+/** An ended Run stays in an outline this long: the tab that started or stopped it waits to see it listed. */
+const OUTLINE_ENDED_MS = 10 * 60_000;
+/**
+ * The work for a reader of whole windows (`ATTENTION_OUTLINE_HEADER`): what it
+ * is, owes and does now, without its history. Only a Run says where another
+ * conversation that the work names is listed (a Room of its Project or a direct
+ * chat), so one of each stays, before any other when a work has more Runs than
+ * it can list: its row and the level above it are then marked together.
+ */
+export function outlineWork(item: AgentWorkItem, now: string): AgentWorkItem {
+  const since = Date.parse(now) - OUTLINE_ENDED_MS;
+  const reasons = item.reasons.slice(0, CHILD_PAGE_LIMIT);
+  const elsewhere = new Set(namedConversations([item]).map(entry => entry.session_id));
+  if (item.identity.kind === "session") elsewhere.delete(item.identity.source_id);
+  const needed = new Set([
+    ...item.runs.filter(run => run.session_id && elsewhere.delete(run.session_id)).map(run => run.run_id),
+    ...reasons.flatMap(reason => "run_id" in reason ? [reason.run_id] : []),
+    ...item.runs.filter(run => !run.ended_at || Date.parse(run.ended_at) >= since).map(run => run.run_id),
+  ]);
+  const kept = new Set([...needed].slice(0, CHILD_PAGE_LIMIT));
+  return {
+    ...item,
+    runs: item.runs.filter(run => kept.has(run.run_id)),
+    reasons,
+    // The unread versions of a conversation come with that conversation's status.
+    read_states: item.read_states.filter(state => state.unread && !state.conversation_session_id).slice(0, CHILD_PAGE_LIMIT),
   };
 }
 

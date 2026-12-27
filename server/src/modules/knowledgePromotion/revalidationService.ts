@@ -1,3 +1,4 @@
+import { holdPublicAgentNote } from "../access/noteAgentPrivacy.js";
 import { randomUUID } from "node:crypto";
 import { objectValue, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { pmBlocksText } from "../knowledge/noteDocument.js";
@@ -160,6 +161,7 @@ function fairBatch<T extends { eligible_at: Date }>(fresh: readonly T[], retries
 }
 
 async function processEvent(db: Queryable, event: OutboxEventRow): Promise<Record<string, number>> {
+  if (event.source_kind === "note" && !await holdPublicAgentNote(db, event.space_id, event.source_id)) return {};
   const pinned = await db.query<PinnedKnowledgeItemRow>(
     `SELECT ki.object_id, so.title, ki.content, ki.pinned_source_ref_json, so.visibility, so.owner_user_id
        FROM knowledge_items ki

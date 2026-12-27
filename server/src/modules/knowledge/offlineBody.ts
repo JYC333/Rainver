@@ -1,135 +1,13 @@
+import { mergeNoteListSlot } from "./noteListMerge.js";
+import { noteBodyUsesNewSchema, NOTE_BODY_SCHEMA_VERSION, withLegacyNoteItemIds } from "@rainver/reader-document";
 import * as Y from "yjs";
-import { z } from "zod";
 import { isDeepStrictEqual as equal } from "node:util";
-import {
-  type OfflineChange,
-  NOTE_BLOCK_REFERENCE_NODE,
-  NOTE_QUERY_NODE,
-  NOTE_POINTER_NODE,
-  NoteBlockReferenceSchema,
-  NoteQueryDefinitionSchema,
-} from "@rainver/protocol";
-import { HttpError } from "../routeUtils/common.js";
+import type { OfflineChange } from "@rainver/protocol";
 import { blockIds } from "./noteBlockIds.js";
-import { stripNoteAtomPayloads } from "./noteBlockReferences.js";
+import { validateBody, invalid, NoteBodyError } from "./noteBodyValidation.js";
+export { validateBody, checkPayload } from "./noteBodyValidation.js";
 
 type Json = Record<string, unknown>;
-function invalid(): never {
-  throw new HttpError(422, "Invalid note document");
-}
-
-const nodes = new Set([
-  "paragraph",
-  "heading",
-  "blockquote",
-  "codeBlock",
-  "bulletList",
-  "orderedList",
-  "listItem",
-  "horizontalRule",
-  "hardBreak",
-  "text",
-]);
-const atoms = new Map<string, { safeParse(value: unknown): { success: boolean } }>([
-  [NOTE_BLOCK_REFERENCE_NODE, NoteBlockReferenceSchema],
-  [NOTE_QUERY_NODE, NoteQueryDefinitionSchema],
-]);
-
-// Limit recursion before calling any recursive normalizer or digest.
-export function checkPayload(value: unknown, depth = 0) {
-  if (depth > 80) invalid();
-  if (typeof value === "string" && value.includes("\0")) invalid();
-  if (value && typeof value === "object") {
-    for (const [key, child] of Object.entries(value)) {
-      if (["__proto__", "constructor", "prototype"].includes(key) || key.includes("\0")) invalid();
-      checkPayload(child, depth + 1);
-    }
-  }
-}
-const blockAttributes = z
-  .object({
-    blockId: z.string().min(1).max(256).nullish(),
-    id: z.string().max(256).nullish(),
-    level: z.number().int().min(1).max(6).optional(),
-    start: z.number().int().nullish(),
-    type: z.string().max(32).nullish(),
-    language: z.string().max(128).nullish(),
-  })
-  .strict();
-// Tiptap's default link protocols. Relative URLs and fragments have no scheme.
-// Inspect the scheme after removing whitespace as the editor does, while
-// refusing control characters outright and preserving the authored URL.
-const linkProtocols = /^(?:https?|ftps?|mailto|tel|callto|sms|cid|xmpp)$/i;
-const href = z.string().refine((value) => {
-  if (/[\x00-\x1f\x7f-\x9f]/.test(value)) return false;
-  const normalized = value.replace(/[\s\u1680\u180e\u2000-\u2029\u205f\u3000]/g, "");
-  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(normalized)?.[1];
-  return normalized.length > 0 && (!scheme || linkProtocols.test(scheme));
-});
-const markSchema = z
-  .union([
-    z.object({ type: z.enum(["bold", "italic", "underline", "strike", "code"]) }).strict(),
-    z
-      .object({
-        type: z.literal("link"),
-        attrs: z
-          .object({
-            href,
-            target: z.string().max(64).nullish(),
-            rel: z.string().max(256).nullish(),
-            class: z.string().max(256).nullish(),
-            title: z.string().max(1024).nullish(),
-          })
-          .strict(),
-      })
-      .strict(),
-  ])
-  .array()
-  .max(12);
-
-function validate(node: unknown, parent: string) {
-  if (!node || typeof node !== "object" || Array.isArray(node)) invalid();
-  const { type, attrs, content, marks, text } = node as Json;
-  if (typeof type !== "string" || (attrs != null && (typeof attrs !== "object" || Array.isArray(attrs))))
-    invalid();
-  const inline = ["text", "hardBreak", NOTE_POINTER_NODE].includes(type);
-  if (inline !== ["paragraph", "heading", "codeBlock"].includes(parent)) invalid();
-  if ((type === "listItem") !== ["orderedList", "bulletList"].includes(parent)) invalid();
-  const definition = atoms.get(type);
-  const atom = definition || type === NOTE_POINTER_NODE;
-  if (definition ? !definition.safeParse(attrs).success : !atom && !nodes.has(type)) invalid();
-  if (type === "text" ? typeof text !== "string" || !text : text !== undefined) invalid();
-  if (Object.keys(node).some((k) => !["type", "content", "attrs", "marks", "text"].includes(k))) invalid();
-  if (attrs != null && !atom && !blockAttributes.safeParse(attrs).success) invalid();
-  if (atom && attrs && !blockAttributes.shape.blockId.safeParse((attrs as Json).blockId).success) invalid();
-  if (marks !== undefined && (!inline || !markSchema.safeParse(marks).success)) invalid();
-  if (parent === "codeBlock" && (type !== "text" || marks !== undefined)) invalid();
-  if (
-    ["blockquote", "listItem", "orderedList", "bulletList"].includes(type) &&
-    (!Array.isArray(content) || !content.length || (type === "listItem" && content[0]?.type !== "paragraph"))
-  )
-    invalid();
-  if (content !== undefined) {
-    if (!Array.isArray(content) || atom || inline || type === "horizontalRule") invalid();
-    for (const child of content) validate(child, type);
-  }
-}
-
-export function validateBody(body: Json, previous: Json[] = []) {
-  if (!Array.isArray(body.content) || JSON.stringify(body).length > 2_000_000) invalid();
-  for (const node of body.content) validate(node, "doc");
-  const old = blockIds({ content: previous });
-  const ids = blockIds(body);
-  const seen = new Map<string, number>();
-  ids.forEach((id, i) => {
-    if (!id) return;
-    const first = seen.get(id);
-    if (first !== undefined && (old[first] !== id || old[i] !== id)) invalid();
-    if (first === undefined) seen.set(id, i);
-  });
-  return stripNoteAtomPayloads(body);
-}
-
 function load(state: Uint8Array) {
   const doc = new Y.Doc();
   Y.applyUpdate(doc, state);
@@ -152,7 +30,7 @@ export function offlineDocument(content: unknown, plainText: unknown): Json | un
   if (!content || typeof content !== "object" || Array.isArray(content)) return;
   const doc = content as Json;
   if (doc.type === "doc" && Array.isArray(doc.content) && doc.content.length) return doc;
-  const emptyDocument = doc.type === "doc" && Array.isArray(doc.content);
+  const emptyDocument = doc.type === "doc" && (doc.content === undefined || Array.isArray(doc.content));
   if (!emptyDocument && Object.keys(doc).length !== 0) return;
   const text = !emptyDocument && typeof plainText === "string" ? plainText : "";
   // Blank paragraphs represent separators. Preserve the stored text, including
@@ -190,6 +68,10 @@ export function advanceState(state: Buffer, revisions: Json[]) {
   return Buffer.from(Y.encodeStateAsUpdate(doc));
 }
 
+function normalizedIds(content: Json[]): Json[] {
+  return (withLegacyNoteItemIds({ content }).content) as Json[];
+}
+
 // A slot is one whole Tiptap subtree. Never run the Yjs decoder on untrusted
 // updates. Construct the delta on an isolated copy of the persisted ancestor.
 export function mergeBody(
@@ -200,8 +82,11 @@ export function mergeBody(
 ) {
   const local = load(base),
     current = load(head);
-  const before = blocks(local),
-    remote = blocks(current);
+  const original = blocks(local), remoteOriginal = blocks(current);
+  if ((edit.schemaVersion ?? 1) < NOTE_BODY_SCHEMA_VERSION && noteBodyUsesNewSchema({ content: remoteOriginal })) {
+    throw new NoteBodyError("note_body_schema_unsupported", "Reload Rainver to edit this Note's content");
+  }
+  const before = normalizedIds(original), remote = normalizedIds(remoteOriginal);
   const next = before.slice(0, edit.length);
   for (const [key, value] of Object.entries(edit.slots)) {
     if (+key >= edit.length) invalid();
@@ -218,9 +103,24 @@ export function mergeBody(
   if (stale && (structural || !equal(ids, blockIds({ content: remote })))) return null;
   const expected = remote.slice(0, edit.length);
   const vector = Y.encodeStateVector(local);
+  const settled = new Map<number, Json>();
   for (let i = 0; i < Math.max(before.length, clean.length); i++) {
     if (equal(before[i], clean[i])) continue;
-    if (stale && !equal(before[i], remote[i]) && !equal(clean[i], remote[i])) return null;
+    if (stale && !equal(before[i], remote[i])) {
+      if (equal(clean[i], remote[i])) continue;
+      const combined = before[i] && clean[i] && remote[i] && mergeNoteListSlot(before[i]!, clean[i]!, remote[i]!);
+      if (!combined) return null;
+      settled.set(i, combined);
+      expected[i] = combined;
+      continue;
+    }
+    if (stale && clean[i] && !equal(original[i], remoteOriginal[i])) {
+      // A previous writer may have populated only the legacy item IDs in this
+      // slot. Its Yjs value changed, even though the normalized content did not.
+      settled.set(i, clean[i]!);
+      expected[i] = clean[i]!;
+      continue;
+    }
     if (i >= clean.length) slots(local).delete(String(i));
     else {
       slots(local).set(String(i), clean[i]!);
@@ -228,8 +128,15 @@ export function mergeBody(
     }
   }
   Y.applyUpdate(current, Y.encodeStateAsUpdate(local, vector));
-  const merged = blocks(current);
+  for (const [index, block] of settled) slots(current).set(String(index), block);
+  const actual = blocks(current);
+  // Normalise only unchanged legacy slots. A newly authored unnumbered
+  // item is assigned a random UUID by the writer, never a position-derived ID.
+  const merged = actual.map((node, i) => equal(node, remoteOriginal[i]) ? remote[i]! : node);
   if (!equal(expected, merged)) return null;
+  for (const [index, block] of merged.entries()) {
+    if (!equal(block, actual[index])) slots(current).set(String(index), block);
+  }
   return {
     body: validateBody({ type: "doc", content: merged }, remote),
     structural,

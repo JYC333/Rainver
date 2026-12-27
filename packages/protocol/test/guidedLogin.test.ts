@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { HostDaemonFrameSchema, HostServerFrameSchema, isOfficialLoginPrompt, isOfficialLoginUrl, loopbackLoginOf, loopbackReturnPath, normalizeLoginCode, supportsGuidedLogin } from "../src/index.js";
+import { HostDaemonFrameSchema, HostServerFrameSchema, isOfficialLoginPrompt, isOfficialLoginUrl, looksLikeLoginAddress, loopbackLoginOf, loopbackReturnPath, normalizeLoginCode, supportsGuidedLogin } from "../src/index.js";
 
 describe("guided login contract", () => {
   it("offers only the vendors' own https pages", () => {
@@ -45,6 +45,13 @@ describe("guided login contract", () => {
   it("accepts one printable line as a login code", () => {
     expect(normalizeLoginCode(" abc#def \n")).toBe("abc#def");
     for (const code of ["", "ab", "abcd\nefgh", "abcd\u001b[A", "a b c d"]) expect(normalizeLoginCode(code)).toBeNull();
+  });
+
+  it("tells an address from a code", () => {
+    for (const address of [" http://localhost:1/cb?code=c", "https://platform.claude.com/oauth/code/callback?code=c", "localhost:4100/callback?code=c", "127.0.0.1/cb", "[::1]:1/cb", "javascript://x"]) {
+      expect(looksLikeLoginAddress(address), address).toBe(true);
+    }
+    for (const code of ["abc#def", "localhostcode#state", "a:b#c", "127.0.0.10", ""]) expect(looksLikeLoginAddress(code), code).toBe(false);
   });
 
   it("keeps the terminal login's frames valid in both directions", () => {

@@ -46,6 +46,8 @@ export const projectResourcesUiZhCN = { project_resources: {
   offer: '提供资源', offer_title: '提供你的一项资源', change_title: '修改你的授权',
   no_options: '你没有已连接的 Gmail 邮箱，也没有本项目中以完整权限共享给空间的来源可以提供。',
   form: {
+    agent: '处理邮件的 Agent', agent_keep: '保持当前的 Agent 和模型',
+    agent_hint: '在此授权上的项目规则中，只有这个 Agent（使用所示模型）会读取你的原始邮件。之后更换后，使用其他 Agent 创建的规则将不再读取你的邮件；编辑者需用新的 Agent 重新创建。',
     resource: '资源', who: '谁可以使用',
     who_current: '当前可编辑的人', who_future: '所有可编辑的人（含之后加入的）', who_selected: '仅我选择的人',
     people: '人员', no_writers: '目前还没有其他人可编辑本项目。',

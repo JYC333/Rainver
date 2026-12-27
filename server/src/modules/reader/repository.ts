@@ -1,8 +1,6 @@
 import { JobEffectLeaseLost, performJobEffect } from '../jobs/effectAuthority.js';
-import { lockReaderWriteTarget } from './writeAuthority.js';
-import {assertResearchArtifactReadable,assertResearchReportCallReadable} from '../projectResearch/reportAccess.js';
-import {researchArtifactOriginSql} from "../projectResearch/researchArtifactAccess.js";
-import {releaseGatedArtifactType,retrievalArtifactWithheld} from '../retrieval/artifactRelease.js';
+import { bookmarkCommentRefused, lockReaderWriteTarget, registerAnnotationPolicyGuard } from './writeAuthority.js';
+import { assertResearchReportCallReadable } from "../projectResearch/reportAccess.js";
 import { sourceLineageReadable } from "../retrieval/sourcePolicy.js";
 import {SourceMaterialContentUnavailableReasonSchema,type SourceMaterialContentUnavailableReason,SourceMaterialReadingInfoSchema,type SourceMaterialReadingInfo} from '@rainver/protocol';
 import { readingVersionCurrentSql } from '../sources/readingIdentity.js';
@@ -13,23 +11,27 @@ import { readHandleBounded } from "@rainver/folder-read";
 import { resolve } from "node:path";
 import type { ServerConfig } from "../../config.js";
 import { isOperationTransaction } from "../../db/operationTransaction.js";
-import { HttpError, dateIso, objectValue, optionalString, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
-import { normalizeSourceConnectionReadGovernance, enforceSourceDerivedImportTarget } from "../sources/sourceConsent.js";
-import type { SourceConnectionRow, SourceItemRow } from "../sources/sourceRepositoryRows.js";
+import { HttpError, dateIso, isUniqueViolation, objectValue, optionalString, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
+import { enforceSourceDerivedImportTarget } from "../sources/sourceConsent.js";
+import type { SourceItemRow } from "../sources/sourceRepositoryRows.js";
 import { ITEM_COLUMNS } from "../sources/sourceRepositoryRows.js";
-import { isSpaceOwnerOrAdmin } from "../access/roles.js";
-import { sourceConnectionDeliveredToReaderClause, sourceConnectionLiveSubscriberClause, sourceConnectionReaderConsentClause, sourceDerivedArtifactReadableClause } from "../sources/sourceItemAccess.js";
-import { contentAccessLevelSql, contentReadSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
+import { sourceConnectionReaderConsentClause } from "../sources/sourceItemAccess.js";
+import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { bodyWithheld, type WithAccessLevel } from "../access/contentAccessTypes.js";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
+import { sourceItemContentReadableInFull } from "../access/contentRowAccess.js";
 import { inheritContentAccessGrants } from "../access/contentAccessInheritance.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import { canAccessProject } from "../memory/projectAccess.js";
 import { parseStructuredReaderContent, readerNodeText, type ReaderPmDoc, type ReaderPmNode } from "../sources/contentParsing.js";
 import { upsertCanonicalEvidence } from "../sources/evidenceIdentity.js";
-import { annotationBodyProof } from "../retrieval/objectSourceConnections.js";
+import { annotationBodyProof } from "../retrieval/objectLineageRead.js";
+import { OperationRefusal } from "../systemActions/operations/errors.js";
+import { READER_FILE_COLORS, type ReaderOrigin } from "@rainver/protocol";
+import { originOf, type AgentMark } from "./origin.js";
 import { normalizeReaderText, quoteAtRange } from "./annotationQuote.js";
+import { loadVisibleArtifactForReader, isoTimestamp, enforceConnectionReadConsent, enforceSourceItemReadConsent, assertDocumentReadable, assertTextDocumentReadable } from "./documentAccess.js";
 export { normalizeReaderText, quoteAtRange } from "./annotationQuote.js";
 
 /** Match the Reader selection's textBetween(from, to, "\n") projection.
@@ -95,90 +97,6 @@ function sourceReadingInfo(item:SourceItemRow):SourceMaterialReadingInfo|null{
  if(!m)return null;
  const info=SourceMaterialReadingInfoSchema.safeParse({kind:m.reading_content_kind,format:m.reading_content_format,...(m.reading_content_syntax==='plain'||m.reading_content_syntax==='markdown'?{syntax:m.reading_content_syntax}:{}),sources:m.reading_sources,method:m.reading_method});
  return info.success?info.data:null;
-}
-
-// ── Safe artifact text reader ─────────────────────────────────────────────────
-
-interface ArtifactTextRow {
-  id: string;
-  space_id: string;
-  artifact_type: string;
-  title: string;
-  content: string | null;
-  storage_path: string | null;
-  mime_type: string | null;
-  visibility: string;
-  owner_user_id: string | null;
-  metadata_json: Record<string, unknown> | null;
-}
-
-const fullContentSql = (type: string, alias: string, userExpr: string) =>
-  `${contentReadSql(type, alias, userExpr)}
-    AND ${contentAccessLevelSql({ definition: contentResourceDefinition(type)!, alias, userExpr })} = 'full'`;
-
-function artifactReaderAccessSql(alias: string, user: string) {
-  return `${fullContentSql("artifact", alias, user)}
-    AND ${roomRunReadAccessSql(`${alias}.run_id`, `${alias}.space_id`, user)}
-    AND ${sourceDerivedArtifactReadableClause(alias, user, true)}`;
-}
-
-/** Batch ordinary Artifact admission. Run dynamic dependency gates only for
- * candidates that have a research origin or a release-gated Artifact type. */
-export async function readableArtifactCitationTitles(db: Queryable, identity: SpaceUserIdentity, ids: string[]) {
-  const titles = new Map<string, () => Promise<string | undefined>>();
-  if (!ids.length) return titles;
-  const { rows } = await db.query<Pick<ArtifactTextRow, "id" | "title" | "artifact_type" | "metadata_json"> & { research_bound: boolean }>(
-    `SELECT a.id, a.title, a.artifact_type, a.metadata_json,
-            EXISTS (SELECT 1 FROM project_operations op WHERE op.research_call_json IS NOT NULL
-              AND ${researchArtifactOriginSql("a", "op")}) AS research_bound
-       FROM artifacts a
-      WHERE a.space_id=$1 AND a.id=ANY($2::varchar[]) AND ${artifactReaderAccessSql("a", "$3")}`,
-    [identity.spaceId, ids, identity.userId],
-  );
-  for (const row of rows) {
-    let result: Promise<string | undefined> | undefined;
-    titles.set(row.id, () => result ??= (async () => {
-      try {
-        if (row.research_bound) await assertResearchArtifactReadable(db, identity, row.id);
-        if (releaseGatedArtifactType(row.artifact_type) && await retrievalArtifactWithheld(db, identity, row, null)) return undefined;
-        return row.title;
-      } catch (error) {
-        if (error instanceof HttpError && error.statusCode === 404) return undefined;
-        throw error;
-      }
-    })());
-  }
-  return titles;
-}
-
-async function loadVisibleArtifactForReader(
-  db: Queryable,
-  spaceId: string,
-  userId: string,
-  artifactId: string,
-  auditReason: string | null = "reader artifact read",
-): Promise<ArtifactTextRow | null> {
-  const result = await db.query<ArtifactTextRow>(
-    `SELECT a.id, a.space_id, a.artifact_type, a.title, a.content, a.storage_path, a.mime_type, a.visibility, a.owner_user_id, a.metadata_json
-       FROM artifacts a
-      WHERE a.id = $1 AND a.space_id = $2
-        AND ${artifactReaderAccessSql("a", "$3")}`,
-    [artifactId, spaceId, userId],
-  );
-  if(result.rows[0])await assertResearchArtifactReadable(db,{spaceId,userId},artifactId);
-  if(result.rows[0]&&await retrievalArtifactWithheld(db,{spaceId,userId},result.rows[0],auditReason))return null;
-  return result.rows[0] ?? null;
-}
-
-export async function assertArtifactReadable(
-  db: Queryable,
-  identity: SpaceUserIdentity,
-  artifactId: string,
-  notFoundMessage: string,
-  auditReason?: string | null,
-): Promise<void> {
-  const artifact = await loadVisibleArtifactForReader(db, identity.spaceId, identity.userId, artifactId, auditReason);
-  if (!artifact) throw new HttpError(404, notFoundMessage);
 }
 
 interface ArtifactReaderContent {
@@ -400,142 +318,6 @@ export interface ReaderDocumentOut {
   can_annotate: true;
 }
 
-// ── Source consent check ──────────────────────────────────────────────────────
-
-function isoTimestamp(value: unknown): string {
-  const date = value instanceof Date ? value : new Date(String(value));
-  if (Number.isNaN(date.getTime())) throw new HttpError(404, "Not found");
-  return date.toISOString();
-}
-
-interface ConsentCheckInput {
-  db: Queryable;
-  identity: SpaceUserIdentity;
-  item: SourceItemRow;
-}
-
-type ReaderConnectionConsentRow = Pick<SourceConnectionRow, "id" | "project_id" | "consent_json" | "policy_json" | "owner_user_id">;
-
-function readerConnectionConsent(spaceId: string, connection: ReaderConnectionConsentRow) {
-  return normalizeSourceConnectionReadGovernance({
-    ...connection,
-    space_id: spaceId,
-    provider_connector_id: undefined,
-    connector_key: null,
-    name: "",
-    status: "active",
-    visibility: "private",
-    access_level: "full",
-    capture_policy: "reference_only",
-    trust_level: "normal",
-    topic_hints_json: null,
-    config_json: null,
-    credential_id: null,
-    handler_kind: "built_in",
-    active_handler_version_id: null,
-    active_recipe_version_id: null,
-    repair_status: "ok",
-    last_handler_run_id: null,
-    created_at: null,
-    updated_at: null,
-  }).consent;
-}
-
-/** Shared full-content Source item admission for Reader document checks and Note links. */
-export async function readableSourceItemsForDocument(db: Queryable, identity: SpaceUserIdentity, ids: string[]) {
-  if (!ids.length) return [];
-  const { rows } = await db.query<{
-    id: string; title: string; project_id: string | null; connection_id: string | null; visibility: string; access_level: string;
-    connection: ReaderConnectionConsentRow | null; subscribed: boolean; space_admin: boolean;
-  }>(
-    `SELECT i.id, i.title, i.project_id, i.connection_id, i.visibility, i.access_level,
-            CASE WHEN c.id IS NOT NULL THEN jsonb_build_object('id', c.id, 'project_id', c.project_id,
-              'consent_json', c.consent_json, 'policy_json', c.policy_json, 'owner_user_id', c.owner_user_id) END AS connection,
-            (${sourceConnectionLiveSubscriberClause("c", "$3")}
-             OR ${sourceConnectionDeliveredToReaderClause("c", "$3", "date_trunc('milliseconds', i.first_seen_at)")}) AS subscribed,
-            EXISTS (SELECT 1 FROM space_memberships sm WHERE sm.space_id=$1 AND sm.user_id=$3
-              AND sm.status='active' AND sm.role IN ('owner','admin')) AS space_admin
-       FROM source_items i
-       LEFT JOIN source_connections c ON c.space_id=i.space_id AND c.id=i.connection_id
-         AND c.status<>'archived' AND c.deleted_at IS NULL
-      WHERE i.space_id=$1 AND i.id=ANY($2::varchar[]) AND i.deleted_at IS NULL AND ${fullContentSql("source_item", "i", "$3")}`,
-    [identity.spaceId, ids, identity.userId],
-  );
-  return rows.filter(row => {
-    if (!row.connection_id) return true;
-    if (!row.connection) return false;
-    const consent = readerConnectionConsent(identity.spaceId, row.connection);
-    return consent.owner_user_id === identity.userId || row.subscribed ||
-      consent.allowed_reader_user_ids.includes(identity.userId) || (consent.allow_space_admins && row.space_admin);
-  });
-}
-
-/**
- * The Reader's connection gate for content the connection delivered at
- * `deliveredAt` (an item's first sighting, or a connection-only snapshot's
- * capture): its owner or a named reader, a live subscriber of a live channel,
- * someone it was delivered to inside a subscription window (historical
- * eligibility), or a Space owner/admin when the consent allows them. The
- * subscriber branches hold only while the connection itself still admits
- * the reader.
- */
-async function enforceConnectionReadConsent(
-  db: Queryable,
-  identity: SpaceUserIdentity,
-  connectionId: string,
-  deliveredAt: string,
-): Promise<void> {
-  const conn = await db.query<{
-    project_id: string | null; consent_json: unknown; policy_json: unknown; owner_user_id: string;
-    status: string; deleted_at: unknown;
-  }>(
-    `SELECT project_id, consent_json, policy_json, owner_user_id, status, deleted_at
-       FROM source_connections WHERE space_id = $1 AND id = $2`,
-    [identity.spaceId, connectionId],
-  );
-  // A missing row (hard-deleted or wrong space) is fail-closed, and so is a
-  // withdrawn one: an archived or soft-deleted connection admits nobody — not
-  // its subscribers, its consent-listed readers or Space admins, nor its owner
-  // — exactly as the shared Source item gate decides.
-  if (!conn.rows[0] || conn.rows[0].status === "archived" || conn.rows[0].deleted_at) {
-    throw new HttpError(404, "Not found");
-  }
-  const consent = readerConnectionConsent(identity.spaceId, { ...conn.rows[0], id: connectionId });
-  // The owner reads directly while the connection is live, as the shared
-  // Source item gate decides (`sourceItemConnectionGateClause`).
-  if (identity.userId === consent.owner_user_id) return;
-  const subscriber = await db.query(
-    `SELECT 1
-       FROM source_connections reader_connection
-      WHERE reader_connection.space_id = $1 AND reader_connection.id = $2
-        AND (
-          ${sourceConnectionLiveSubscriberClause("reader_connection", "$3")}
-          OR ${sourceConnectionDeliveredToReaderClause("reader_connection", "$3", "$4::timestamptz")}
-        )`,
-    [identity.spaceId, connectionId, identity.userId, deliveredAt],
-  );
-  if (subscriber.rows[0]) return;
-  if (consent.allowed_reader_user_ids.includes(identity.userId)) return;
-  if (consent.allow_space_admins) {
-    const roleRow = await db.query<{ role: string }>(
-      `SELECT role FROM space_memberships WHERE user_id = $1 AND space_id = $2 AND status = 'active' LIMIT 1`,
-      [identity.userId, identity.spaceId],
-    );
-    if (isSpaceOwnerOrAdmin(roleRow.rows[0]?.role)) return;
-  }
-  throw new HttpError(404, "Not found");
-}
-
-async function enforceSourceItemReadConsent({ db, identity, item }: ConsentCheckInput): Promise<void> {
-  if (item.space_id !== identity.spaceId) throw new HttpError(404, "Not found");
-  if (item.connection_id) {
-    await enforceConnectionReadConsent(db, identity, item.connection_id, isoTimestamp(item.first_seen_at));
-    return;
-  }
-  // Unconnected saves already passed the canonical item/Project content gate.
-  // Creation provenance is not an additional reader ACL.
-}
-
 /** Where a reader reached an item from; decides whether the read is interest evidence (B54). */
 export type ReadOrigin = "library" | "serendipity" | "project";
 
@@ -548,10 +330,10 @@ async function markSourceItemOpened(
   const now = new Date().toISOString();
   await db.query(
     `INSERT INTO source_item_user_states (
-       id, space_id, source_item_id, user_id, library_status, read_status,
+       id, space_id, source_item_id, user_id, read_status,
        first_opened_at, last_opened_at, read_origin, progress_json, created_at, updated_at, read_body_revision
      ) VALUES (
-       $1, $2, $3, $4, 'new', 'skimmed',
+       $1, $2, $3, $4, 'skimmed',
        $5, $5, $6, '{}'::jsonb, $5, $5,
        (SELECT reading_body_revision FROM source_items WHERE space_id=$2::varchar(36) AND id=$3::varchar(36))
      )
@@ -642,7 +424,7 @@ export class PgReaderRepository {
    * Null when no extracted version is shown (excerpt or nothing).
    */
   async shownSourceItemVersion(identity: SpaceUserIdentity, itemId: string): Promise<{ artifactId: string; snapshotId: string | null; content: ArtifactReaderContent } | null> {
-    if ((await contentDecisionFromDb(this.db, identity, "source_item", itemId)) !== "full") return null;
+    if (!await sourceItemContentReadableInFull(this.db, identity, itemId)) return null;
     const item = (await this.db.query<SourceItemRow>(
       `SELECT ${ITEM_COLUMNS} FROM source_items WHERE space_id = $1 AND id = $2 AND deleted_at IS NULL`,
       [identity.spaceId, itemId],
@@ -658,7 +440,7 @@ export class PgReaderRepository {
     origin: ReadOrigin,
     recordOpen = true,
   ): Promise<ReaderDocumentOut | null> {
-    if ((await contentDecisionFromDb(this.db, identity, "source_item", itemId)) !== "full") return null;
+    if (!await sourceItemContentReadableInFull(this.db, identity, itemId)) return null;
     const result = await this.db.query<SourceItemRow>(
       `SELECT ${ITEM_COLUMNS} FROM source_items WHERE space_id = $1 AND id = $2 AND deleted_at IS NULL`,
       [identity.spaceId, itemId],
@@ -717,7 +499,9 @@ export class PgReaderRepository {
       });
     }
 
-    if(item.source_uri&&item.content_state==='metadata_only')return this.buildDocOut({documentType:'source_item',documentId:itemId,spaceId:identity.spaceId,projectId:item.project_id,title:item.title,plainText:'',sourceItemId:itemId,artifactId:null,sourceSnapshotId:null,rawArtifactId:null,extractedArtifactId:null,sourceUri:item.source_uri,contentState:item.content_state,retentionPolicy:item.retention_policy,agentReading:sourceReadingInfo(item),contentUnavailableReason:sourceAgentUnavailableReason(item),resultProvenance:(item.metadata_json as Record<string,unknown>|null)?.result_provenance==='agent_provided_unverified'?'agent_provided_unverified':null});
+    // A readable item without text (a link, a saved or uploaded PDF whose text nobody asked for, a pending or failed fetch) has an
+    // empty body; its state and any PDF original say the rest.
+    if(item.source_uri||item.raw_artifact_id)return this.buildDocOut({documentType:'source_item',documentId:itemId,spaceId:identity.spaceId,projectId:item.project_id,title:item.title,plainText:'',sourceItemId:itemId,artifactId:null,sourceSnapshotId:null,rawArtifactId:item.raw_artifact_id,extractedArtifactId:null,sourceUri:item.source_uri,contentState:item.content_state,retentionPolicy:item.retention_policy,agentReading:sourceReadingInfo(item),contentUnavailableReason:sourceAgentUnavailableReason(item),resultProvenance:(item.metadata_json as Record<string,unknown>|null)?.result_provenance==='agent_provided_unverified'?'agent_provided_unverified':null});
     return null;
   }
 
@@ -727,7 +511,7 @@ export class PgReaderRepository {
     identity: SpaceUserIdentity,
     snapshotId: string,
   ): Promise<ReaderDocumentOut | null> {
-    if ((await contentDecisionFromDb(this.db, identity, "source_snapshot", snapshotId)) !== "full") return null;
+    if ((await contentRowDecision(this.db, identity, "source_snapshot", snapshotId)) !== "full") return null;
     const result = await this.db.query<SourceSnapshotRow>(
       `SELECT id, space_id, project_id, source_item_id, connection_id, snapshot_type, artifact_id, content_hash, source_uri, captured_at
          FROM source_snapshots WHERE space_id = $1 AND id = $2`,
@@ -835,7 +619,7 @@ export class PgReaderRepository {
   private async resolveResearchNotebookSection(identity: SpaceUserIdentity, noteId: string): Promise<ReaderDocumentOut | null> {
     // Same gate as `getNoteRow`: project membership is not a note-read grant.
     // Reader returns the body, so summary-level access is not enough.
-    if ((await contentDecisionFromDb(this.db, identity, "space_object", noteId)) !== "full") return null;
+    if ((await contentRowDecision(this.db, identity, "space_object", noteId)) !== "full") return null;
     const result = await this.db.query<{ project_id: string | null; title: string; content_json: ReaderPmDoc; plain_text: string | null; content_hash: string | null }>(
       `SELECT so.primary_project_id AS project_id, so.title, n.content_json, n.plain_text, n.content_hash
          FROM notes n JOIN space_objects so ON so.id=n.object_id AND so.space_id=n.space_id
@@ -921,10 +705,6 @@ export class PgReaderRepository {
 // ── Annotation repository ─────────────────────────────────────────────────────
 
 const ANNOTATION_TYPES = new Set(["highlight", "comment", "excerpt", "bookmark"]);
-function persistedVisibility(value: string): "private" | "space_shared" | "selected_users" {
-  if (value === "private" || value === "space_shared" || value === "selected_users") return value;
-  throw new Error(`Invalid persisted Reader visibility: ${value}`);
-}
 
 interface ReaderAnnotationRow {
   id: string;
@@ -943,13 +723,14 @@ interface ReaderAnnotationRow {
   status: string;
   anchor_state: string;
   created_by_user_id: string;
+  revision: number;
   created_at: unknown;
   updated_at: unknown;
 }
 
 const ANNOTATION_COLUMNS = `id, space_id, project_id, document_type, document_id,
   annotation_type, quote_text, anchor_json, color, label, visibility, access_level, status, anchor_state,
-  created_by_user_id, owner_user_id, created_at, updated_at`;
+  created_by_user_id, owner_user_id, revision, created_at, updated_at`;
 
 /**
  * An annotation's comments are its body, and acting on it — commenting,
@@ -964,7 +745,8 @@ async function assertAnnotationReadable(
   annotation: ReaderAnnotationRow,
   purpose: "read" | "write",
 ): Promise<void> {
-  const decision = await contentDecisionFromDb(db, identity, "reader_annotation", annotation.id, {
+  registerAnnotationPolicyGuard();
+  const decision = await contentRowDecision(db, identity, "reader_annotation", annotation.id, {
     includeOversight: purpose === "read",
   });
   if (decision !== "full") throw new HttpError(404, "Not found");
@@ -1034,19 +816,6 @@ function annotationDocumentTarget(
   return { documentType: ann.document_type, documentId: ann.document_id };
 }
 
-// ── Document read gate (lightweight, no file I/O) ────────────────────────────
-
-interface DocumentAccessContext {
-  projectId: string | null;
-  visibility: "private" | "space_shared" | "selected_users";
-  accessLevel: "full" | "summary";
-}
-
-function persistedAccessLevel(value: string): "full" | "summary" {
-  if (value === "full" || value === "summary") return value;
-  throw new Error(`Invalid persisted Reader access level: ${value}`);
-}
-
 const ANNOTATION_VISIBILITY_RANK: Record<"private" | "space_shared" | "selected_users", number> = {
   private: 0,
   selected_users: 1,
@@ -1065,91 +834,6 @@ function annotationVisibility(
     throw new HttpError(422, "An annotation cannot be more widely visible than its document");
   }
   return requested;
-}
-
-export async function assertDocumentReadable(
-  db: Queryable,
-  identity: SpaceUserIdentity,
-  documentType: string,
-  documentId: string,
-): Promise<DocumentAccessContext> {
-  if (documentType === "source_item") {
-    const [item] = await readableSourceItemsForDocument(db, identity, [documentId]);
-    if (!item) throw new HttpError(404, "Document not found");
-    return {
-      projectId: item.project_id,
-      visibility: persistedVisibility(item.visibility),
-      accessLevel: persistedAccessLevel(item.access_level),
-    };
-  }
-  if (documentType === "source_snapshot") {
-    if ((await contentDecisionFromDb(db, identity, "source_snapshot", documentId)) !== "full") {
-      throw new HttpError(404, "Document not found");
-    }
-    const r = await db.query<{ project_id: string | null; visibility: string; access_level: string; source_item_id: string | null; connection_id: string | null; artifact_id: string | null; captured_at: unknown }>(
-      `SELECT project_id, visibility, access_level, source_item_id, connection_id, artifact_id, captured_at FROM source_snapshots WHERE space_id = $1 AND id = $2`,
-      [identity.spaceId, documentId],
-    );
-    if (!r.rows[0]) throw new HttpError(404, "Document not found");
-    if (r.rows[0].source_item_id) {
-      const itemR = await db.query<SourceItemRow>(
-        `SELECT ${ITEM_COLUMNS} FROM source_items WHERE space_id = $1 AND id = $2 AND deleted_at IS NULL`,
-        [identity.spaceId, r.rows[0].source_item_id],
-      );
-      if (itemR.rows[0]) {
-        await enforceSourceItemReadConsent({ db, identity, item: itemR.rows[0] });
-      } else if (r.rows[0].connection_id) {
-        // Item soft-deleted: fall back to connection gate so access is not silently opened.
-        await enforceConnectionReadConsent(db, identity, r.rows[0].connection_id, isoTimestamp(r.rows[0].captured_at));
-      } else {
-        // Source item referenced but no longer exists and no connection fallback: fail closed.
-        throw new HttpError(404, "Not found");
-      }
-    } else if (r.rows[0].connection_id) {
-      // Connection-only snapshot: enforce the connection's own consent gate.
-      await enforceConnectionReadConsent(db, identity, r.rows[0].connection_id, isoTimestamp(r.rows[0].captured_at));
-    }
-    // Snapshot content comes from its artifact; verify the caller can read it.
-    // This mirrors resolveSourceSnapshot so annotation gate matches document gate.
-    if (r.rows[0].artifact_id) {
-      await assertArtifactReadable(db, identity, r.rows[0].artifact_id, "Not found");
-    }
-    return {
-      projectId: r.rows[0].project_id,
-      visibility: persistedVisibility(r.rows[0].visibility),
-      accessLevel: persistedAccessLevel(r.rows[0].access_level),
-    };
-  }
-  if (documentType === "research_report") {
-    const r = await db.query<{ project_id: string;operation_id:string }>(
-      `SELECT project_id,operation_id FROM project_research_reports WHERE space_id = $1 AND id = $2`,
-      [identity.spaceId, documentId],
-    );
-    if (!r.rows[0] || !(await canAccessProject(db, identity.spaceId, r.rows[0].project_id, identity.userId))) {
-      throw new HttpError(404, "Document not found");
-    }
-    await assertResearchReportCallReadable(db,identity,r.rows[0].project_id,r.rows[0].operation_id);
-    return { projectId: r.rows[0].project_id, visibility: "space_shared", accessLevel: "full" };
-  }
-  if (documentType === "research_notebook") {
-    if ((await contentDecisionFromDb(db, identity, "space_object", documentId)) !== "full") {
-      throw new HttpError(404, "Document not found");
-    }
-    const r = await db.query<{ project_id: string | null; visibility: string; access_level: string }>(
-      `SELECT so.primary_project_id AS project_id, so.visibility, so.access_level FROM notes n JOIN space_objects so ON so.id=n.object_id AND so.space_id=n.space_id WHERE n.space_id=$1 AND n.object_id=$2`,
-      [identity.spaceId, documentId],
-    );
-    if (!r.rows[0]?.project_id || !(await canAccessProject(db, identity.spaceId, r.rows[0].project_id, identity.userId))) throw new HttpError(404, "Document not found");
-    // The document resolver's Source-lineage gate: annotations (quote, anchor),
-    // comments and positions quote and point into the same Note body.
-    if (!(await sourceLineageReadable(db, identity.spaceId, "note", [documentId], { viewerUserId: identity.userId }))) throw new HttpError(404, "Document not found");
-    return {
-      projectId: r.rows[0].project_id,
-      visibility: persistedVisibility(r.rows[0].visibility),
-      accessLevel: persistedAccessLevel(r.rows[0].access_level),
-    };
-  }
-  throw new HttpError(400, `Unsupported document type: ${documentType}`);
 }
 
 /** A body the Reader would read from a file: an annotation is written inside a transaction that never reads one. */
@@ -1312,7 +996,7 @@ async function tryVerifyAnchorRange(
       );
       inlineText = r.rows[0]?.normalized_text ?? null;
     } else if (documentType === "research_notebook") {
-      if ((await contentDecisionFromDb(db, identity, "space_object", documentId)) !== "full") return "unverified";
+      if ((await contentRowDecision(db, identity, "space_object", documentId)) !== "full") return "unverified";
       const r = await db.query<{ plain_text: string | null }>(`SELECT plain_text FROM notes WHERE space_id=$1 AND object_id=$2`, [identity.spaceId, documentId]);
       inlineText = r.rows[0]?.plain_text ?? null;
     }
@@ -1349,7 +1033,7 @@ export class PgAnnotationRepository {
     documentId: string,
   ): Promise<ReaderAnnotationOut[]> {
     // Verify caller can read the underlying document before returning any annotations.
-    await assertDocumentReadable(this.db, identity, documentType, documentId);
+    await assertTextDocumentReadable(this.db, identity, documentType, documentId);
 
     const result = await this.db.query<WithAccessLevel<ReaderAnnotationRow>>(
       `SELECT ${ANNOTATION_COLUMNS}, ${annotationAccessLevelSql("ra", "$4")} AS effective_access_level
@@ -1416,7 +1100,7 @@ export class PgAnnotationRepository {
       throw new HttpError(422, "Annotation Project scope is inherited from its document");
     }
     await lockReaderWriteTarget(this.db, identity, { document_type: documentType, document_id: documentId });
-    const documentAccess = await assertDocumentReadable(this.db, identity, documentType, documentId);
+    const documentAccess = await assertTextDocumentReadable(this.db, identity, documentType, documentId);
 
     // Attempt lightweight text verification using inline artifact content only (no file I/O).
     // Falls through to 'unverified' if content is not stored inline or doesn't match.
@@ -1501,7 +1185,18 @@ export class PgAnnotationRepository {
       throw new HttpError(422, "Use the content-access API to update annotation permissions");
     }
 
+    const isFile = row.document_type === "file_version", expected = body.expected_revision;
+    if (isFile && expected === undefined) {
+      throw new OperationRefusal(422, "reader", "Name the revision that was changed", { code: "expected_revision_required" });
+    }
+
     const color = optionalString(body.color);
+    if (isFile && body.color !== undefined && !READER_FILE_COLORS.some((name) => name === color)) {
+      throw new OperationRefusal(422, "reader", "Unknown colour", { field: "color" });
+    }
+    if (expected !== undefined && expected !== row.revision) {
+      throw new OperationRefusal(409, "reader", "The annotation was changed meanwhile; look at it again", { code: "annotation_changed" });
+    }
     if (body.color !== undefined) { params.push(color); sets.push(`color = $${params.length}`); }
 
     const label = optionalString(body.label);
@@ -1521,6 +1216,10 @@ export class PgAnnotationRepository {
 
     if (sets.length === 0) throw new HttpError(422, "No fields to update");
 
+    const changes = body.color !== undefined && color !== row.color || body.label !== undefined && label !== row.label
+      || status !== null && status !== row.status;
+    if (!changes) return annotationOut({ ...row, effective_access_level: "full" });
+    sets.push("revision = revision + 1");
     params.push(new Date().toISOString());
     sets.push(`updated_at = $${params.length}`);
 
@@ -1528,12 +1227,16 @@ export class PgAnnotationRepository {
       `UPDATE reader_annotations SET ${sets.join(", ")}
         WHERE space_id = $1 AND id = $2 RETURNING ${ANNOTATION_COLUMNS}`,
       params,
-    );
+    ).catch((error: unknown) => {
+      if (!isUniqueViolation(error, "uq_reader_annotations_file_bookmark")) throw error;
+      throw new OperationRefusal(409, "reader", "This page has another bookmark by now", { code: "bookmark_exists" });
+    });
     // Only the annotation's creator reaches this point.
     return annotationOut({ ...result.rows[0]!, effective_access_level: "full" });
   }
 
-  async archiveAnnotation(identity: SpaceUserIdentity, annotationId: string) {
+  /** Tells the revision that it has afterwards, for whoever wants to bring it back. */
+  async archiveAnnotation(identity: SpaceUserIdentity, annotationId: string): Promise<number> {
     return withQueryableTransaction(this.db, async tx => {
       await lockReaderWriteTarget(tx, identity, { annotation_id: annotationId });
       return new PgAnnotationRepository(tx).archiveAnnotationInTransaction(identity, annotationId);
@@ -1543,14 +1246,17 @@ export class PgAnnotationRepository {
   private async archiveAnnotationInTransaction(
     identity: SpaceUserIdentity,
     annotationId: string,
-  ): Promise<void> {
+  ): Promise<number> {
     const row = await this.getAnnotationRow(identity.spaceId, annotationId);
     if (!row) throw new HttpError(404, "Annotation not found");
     if (row.created_by_user_id !== identity.userId) throw new HttpError(404, "Not found");
-    await this.db.query(
-      `UPDATE reader_annotations SET status = 'archived', updated_at = $3 WHERE space_id = $1 AND id = $2`,
+    const removed = await this.db.query<{ revision: number }>(
+      `UPDATE reader_annotations SET status = 'archived', revision = revision + 1, updated_at = $3
+        WHERE space_id = $1 AND id = $2 AND status <> 'archived' RETURNING revision`,
       [identity.spaceId, annotationId, new Date().toISOString()],
     );
+    // Locked above, so one that was removed before still has the revision that was read.
+    return removed.rows[0]?.revision ?? row.revision;
   }
 
   private async getAnnotationRow(spaceId: string, annotationId: string): Promise<ReaderAnnotationRow | null> {
@@ -1580,6 +1286,7 @@ interface ReaderCommentRow {
   thread_id: string;
   body: string;
   status: string;
+  origin: ReaderOrigin;
   created_by_user_id: string;
   created_at: unknown;
   updated_at: unknown;
@@ -1602,13 +1309,14 @@ interface ReaderCommentOut {
   thread_id: string;
   body: string;
   status: string;
+  origin: ReaderOrigin;
   created_by_user_id: string;
   created_at: string;
   updated_at: string;
 }
 
 const THREAD_COLUMNS = `id, space_id, annotation_id, status, created_by_user_id, created_at, updated_at`;
-const COMMENT_COLUMNS = `id, space_id, thread_id, body, status, created_by_user_id, created_at, updated_at`;
+const COMMENT_COLUMNS = `id, space_id, thread_id, body, status, origin, created_by_user_id, created_at, updated_at`;
 const THREAD_STATUSES = new Set(["open", "resolved", "archived"]);
 
 function threadOut(row: ReaderCommentThreadRow, comments: ReaderCommentOut[]): ReaderCommentThreadOut {
@@ -1631,6 +1339,7 @@ function commentOut(row: ReaderCommentRow): ReaderCommentOut {
     thread_id: row.thread_id,
     body: row.body,
     status: row.status,
+    origin: row.origin,
     created_by_user_id: row.created_by_user_id,
     created_at: dateIso(row.created_at) ?? new Date(0).toISOString(),
     updated_at: dateIso(row.updated_at) ?? new Date(0).toISOString(),
@@ -1689,10 +1398,10 @@ export class PgCommentRepository {
     return threads.map((t) => threadOut(t, byThread.get(t.id) ?? []));
   }
 
-  async createComment(identity: SpaceUserIdentity, annotationId: string, body: Record<string, unknown>) {
+  async createComment(identity: SpaceUserIdentity, annotationId: string, body: Record<string, unknown>, agent?: AgentMark) {
     return withQueryableTransaction(this.db, async tx => {
       await lockReaderWriteTarget(tx, identity, { annotation_id: annotationId });
-      return new PgCommentRepository(tx).createCommentInTransaction(identity, annotationId, body);
+      return new PgCommentRepository(tx).createCommentInTransaction(identity, annotationId, body, agent);
     });
   }
 
@@ -1700,6 +1409,7 @@ export class PgCommentRepository {
     identity: SpaceUserIdentity,
     annotationId: string,
     body: Record<string, unknown>,
+    agent?: AgentMark,
   ): Promise<{ thread: ReaderCommentThreadOut }> {
     const annotation = await this.db.query<ReaderAnnotationRow>(
       `SELECT ${ANNOTATION_COLUMNS} FROM reader_annotations WHERE space_id = $1 AND id = $2 AND status = 'active'`,
@@ -1714,6 +1424,7 @@ export class PgCommentRepository {
       await assertDocumentReadable(this.db, identity, annDoc.documentType, annDoc.documentId);
     }
 
+    if (ann.document_type === "file_version" && ann.annotation_type === "bookmark") throw bookmarkCommentRefused();
     const commentBody = optionalString(body.body);
     if (!commentBody) throw new HttpError(422, "body is required");
 
@@ -1740,9 +1451,9 @@ export class PgCommentRepository {
         thread = threadResult.rows[0]!;
       }
       await tx.query(
-        `INSERT INTO reader_comments (id, space_id, thread_id, body, status, created_by_user_id, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)`,
-        [randomUUID(), identity.spaceId, thread.id, commentBody, identity.userId, now],
+        `INSERT INTO reader_comments (id, space_id, thread_id, body, status, created_by_user_id, created_at, updated_at, origin, origin_run_id)
+           VALUES ($1, $2, $3, $4, 'active', $5, $6, $6, $7, $8)`,
+        [randomUUID(), identity.spaceId, thread.id, commentBody, identity.userId, now, ...originOf(agent)],
       );
       await tx.query(
         `UPDATE reader_comment_threads SET updated_at = $3 WHERE space_id = $1 AND id = $2`,

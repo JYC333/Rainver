@@ -24,17 +24,19 @@ import {
 import type { ServerConfig } from "../../../config.js";
 import { getDbPool } from "../../../db/pool.js";
 import { lockActivePeople, lockActivePerson } from "../../access/activePerson.js";
-import { assertProjectReadableLocked, canReadProject, canWriteProject, projectReaderIds } from "../../projects/access.js";
+import { assertProjectReadableLocked, canReadProject, projectReaderIds } from "../../projects/access.js";
 import type { ProposalApplierRegistry } from "../../proposals/applierRegistry.js";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import type { RunRecord } from "../../runs/repository.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
 import { hidden, OperationError } from "../../systemActions/operations/errors.js";
-import { liveGrantOf, projectWriterIds, saveGrant } from "../../projectResources/grants.js";
-import { lockGmailOwner } from "./gmailConnections.js";
+import { saveGrant } from "../../projectResources/grants.js";
+import { liveGrantOf, projectWriterIds } from "../../projectResources/grantAuthority.js";
+import { lockGmailOwner } from "./gmailOwnerLock.js";
 import { ownerOnlyConversation, ownerTurn } from "./gmailApplicationUpdates.js";
-import { gmailCardAudience, gmailCardAudienceText } from "./gmailApplicationSharedConversation.js";
+import { gmailCardAudience } from "./gmailApplicationSharedConversation.js";
+import { gmailCardAudienceText } from "./gmailCardText.js";
 
 const PROPOSE = "source.gmail.delegation.propose" as const;
 const LIST = "source.gmail.delegation.list" as const;
@@ -115,8 +117,7 @@ export async function proposeGmailDelegation(db: Queryable, runId: string, space
         === JSON.stringify((await projectReaderIds(tx, spaceId, projectId)).filter((id) => id !== owner).sort()));
     const automation = "project_wide" in input && input.include_application_updates === true;
     if (automation) {
-      if (!await canWriteProject(tx, spaceId, projectId, owner))
-        return refusal(PROPOSE, "gmail_digest_project_edit_required", "Offering Gmail for application updates requires Project edit access.");
+      // A read-only member may offer their own mailbox (ADR 0040 §2); editors set up the rules on it.
       if (await liveGrantOf(tx, { spaceId, projectId, kind: "gmail_mailbox", resourceId: connection.id }))
         return refusal(PROPOSE, "project_resource_grant_exists", "This mailbox already has a Project offer. Check project.resource_grant.list and use project.resource_grant.propose to renew or change it. For reading alone omit include_application_updates.");
     }
@@ -128,7 +129,7 @@ export async function proposeGmailDelegation(db: Queryable, runId: string, space
           ? `Lets current members of this Project, and anyone who joins it later, read and search ${connection.mailbox_email} without a required search filter. Project editors can save application facts in that Project. Joining needs nothing from you, so new members can read it at once.`
           : `Lets the people who read this Project now read and search ${connection.mailbox_email} without a required search filter. Project editors can save application facts in that Project. Someone who joins later cannot read it unless you grant them or allow future members.`
         : `Lets ${granteeName} read and search ${connection.mailbox_email} in this Project, only mail matching “${scope}”.`,
-      ...(automation ? [`Also lets ${future ? "current and future" : "current"} Project editors create and recover any number of automatic application updates without further approval. Your default Agent and model run privately on incoming and sent mail and post standard application facts to shared Project conversations. This separate authorization has no time or run limit. Revoke it under Project → Shared resources. Revoking just the read delegation leaves it in place. Turning off Gmail for the Project ends both.`] : []),
+      ...(automation ? [`Also lets ${future ? "current and future" : "current"} Project editors create and manage any number of automatic application updates without further approval. Your default Agent and model run privately on incoming and sent mail and post standard application facts to shared Project conversations. This separate authorization has no time or run limit. Revoke it under Project → Shared resources. Revoking just the read delegation leaves it in place. Turning off Gmail for the Project ends both.`] : []),
       "Read-only: nothing is sent, labelled, archived or deleted.",
       `Their answers are visible to whoever reads the conversation they ask in (everyone in it works in this Project), including people who join later and can read its history.`,
       `You see how often and when they read under Connectors → Gmail and can end it at once; ${granteeId === null ? "members lose access when they leave the Project, and this grant ends when you leave the Project" : "it ends by itself when either of you leaves the Project"}, or this mailbox is disconnected, reconnected or Agent reads are turned off.`,
@@ -167,7 +168,8 @@ export function registerGmailDelegationProposalApplier(registry: ProposalApplier
     if ((payload.grantee_user_id === null) !== (payload.query_scope === null) || payload.grantee_user_id === userId || (payload.query_scope !== null && !gmailDelegationScopeValid(payload.query_scope))) throw new OperationError("operation_conflict", 409);
     const spaceId = proposal.space_id;
     try { await assertProjectReadableLocked(db, spaceId, payload.project_id, userId); } catch { throw new OperationError("operation_conflict", 409); }
-    if (payload.include_application_updates && (payload.grantee_user_id !== null || !await canWriteProject(db, spaceId, payload.project_id, userId)))
+    // Offering application updates is the reader's own offer (ADR 0040 §2): reading the Project is enough.
+    if (payload.include_application_updates && payload.grantee_user_id !== null)
       throw new OperationError("operation_conflict", 409);
     if (payload.grantee_user_id === null && payload.project_audience_hash !== await projectAudienceHash(db, spaceId, payload.project_id, payload.include_application_updates ? userId : undefined))
       throw new OperationError("operation_conflict", 409);
@@ -180,17 +182,8 @@ export function registerGmailDelegationProposalApplier(registry: ProposalApplier
     if (!connection) throw hidden();
     if (connection.status !== "active" || !connection.agent_read_enabled || connection.generation !== payload.connection_generation) throw new OperationError("operation_conflict", 409);
     if (payload.include_application_updates) {
-      const { grantExecutionFor } = await import("../../projectResources/operations.js");
-      const { asOperationRefusal } = await import("../../projectResources/requests.js");
-      const scope = { spaceId, ownerUserId: userId, projectId: payload.project_id, kind: "gmail_mailbox" as const };
-      try {
-        await saveGrant(db, {
-          spaceId, ownerUserId: userId, proposalId: proposal.id, expectedGeneration: payload.connection_generation,
-          draft: { projectId: scope.projectId, kind: scope.kind, resourceId: payload.connection_id, purposes: ["application_update"],
-            member_scope: payload.include_future_members ? "future" : "current", read_scope: {} },
-          execution: (state) => grantExecutionFor(db, scope, state),
-        });
-      } catch (error) { throw asOperationRefusal(error); }
+      await offerGmailApplicationUpdates(db, { spaceId, userId, projectId: payload.project_id, connectionId: payload.connection_id,
+        generation: payload.connection_generation, proposalId: proposal.id, future: payload.include_future_members === true });
     }
     const id = await grantGmailReadDelegation(db, { spaceId, userId, connectionId: payload.connection_id,
       generation: payload.connection_generation, projectId: payload.project_id,
@@ -200,6 +193,25 @@ export function registerGmailDelegationProposalApplier(registry: ProposalApplier
           ? (await projectReaderIds(db, spaceId, payload.project_id)).filter((id) => id !== userId) : null } });
     return { result_type: "gmail_read_delegation" as const, result: { delegation_id: id, connection_id: payload.connection_id } };
   });
+}
+
+/** Both explicit owner entry points create the same offer. The settings shortcut must never
+ * replace a narrower offer created in Shared resources, including during a concurrent save. */
+export async function offerGmailApplicationUpdates(db: Queryable, input: {
+  spaceId: string; userId: string; projectId: string; connectionId: string; generation: number; proposalId: string | null; future: boolean;
+}) {
+  const { spaceId, projectId, userId, connectionId, generation, proposalId, future } = input;
+  const { grantExecutionFor } = await import("../../projectResources/operations.js");
+  const { asOperationRefusal } = await import("../../projectResources/requests.js");
+  const scope = { spaceId, ownerUserId: userId, projectId, kind: "gmail_mailbox" as const };
+  try {
+    await saveGrant(db, {
+      spaceId, ownerUserId: userId, proposalId, expectedGeneration: generation, createOnly: true,
+      draft: { projectId, kind: scope.kind, resourceId: connectionId, purposes: ["application_update"],
+        member_scope: future ? "future" : "current", read_scope: {} },
+      execution: (state) => grantExecutionFor(db, scope, state),
+    });
+  } catch (error) { throw asOperationRefusal(error); }
 }
 
 /** Caller has verified the owner's direct consent and holds the Project and connection locks. */
@@ -247,6 +259,13 @@ export async function endGmailConnectionDelegations(db: Queryable, input: { spac
   await db.query(`UPDATE gmail_read_delegations SET status='revoked',revoked_at=now(),revoked_by_user_id=$2,end_reason='gmail_delegation_connection_ended'
     WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3 AND status='active' AND ($4::varchar IS NULL OR project_id=$4)`,
     [input.spaceId, input.ownerUserId, input.connectionId, input.projectId ?? null]);
+}
+
+/** The owner withdraws the members' reading of the mail itself in one Project; a named member's own grant and everything else stay. */
+export async function endProjectWideGmailReading(db: Queryable, input: { spaceId: string; ownerUserId: string; connectionId: string; projectId: string }): Promise<void> {
+  await db.query(`UPDATE gmail_read_delegations SET status='revoked',revoked_at=now(),revoked_by_user_id=$2,end_reason='gmail_delegation_revoked'
+    WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3 AND project_id=$4 AND grantee_user_id IS NULL AND status='active'`,
+    [input.spaceId, input.ownerUserId, input.connectionId, input.projectId]);
 }
 
 /** Ends the delegations a person gave or received in a Project (or everywhere), when they leave it or are disabled. */

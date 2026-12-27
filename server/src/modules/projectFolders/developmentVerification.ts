@@ -16,7 +16,7 @@ import { PgRunRepository } from "../runs/repository.js";
 import { assertCurrentActor, assertDirectInstructionActor, assertOperationGrant, runActor } from "../systemActions/operations/actor.js";
 import { hidden, OperationRefusal } from "../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../systemActions/operations/types.js";
-import { authorizedWorkspaceChange } from "./workspaceOperations.js";
+import { authorizedWorkspaceChange } from "./workspaceChangeAuthority.js";
 import { workspacePublicationNeedsReview } from "./workspacePublication.js";
 
 const JOB = DEVELOPMENT_VERIFICATION_JOB;

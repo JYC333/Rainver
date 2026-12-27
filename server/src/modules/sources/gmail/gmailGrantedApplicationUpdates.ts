@@ -19,17 +19,18 @@ import {
   GMAIL_APPLICATION_UPDATE_EFFECTS, gmailDigestPurpose, type GmailApplicationFallbackCheck, type GmailApplicationUpdateEffect, type GmailDigestRuntimeBinding,
 } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
-import { assertProjectReadableLocked, canWriteProject } from "../../projects/access.js";
+import { assertProjectReadableLocked, canReadProject } from "../../projects/access.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { InvalidScheduleError } from "../../scheduler/scheduleSpec.js";
-import { ProjectResourceRefusal, type UseRow } from "../../projectResources/grants.js";
-import {
-  GMAIL_DIGEST_CONSENT_ID, endDigest, gmailDigestConversationAdmits, lockOwner, stopDigestDelivery, type DigestRow,
-} from "./gmailDigests.js";
+import { ProjectResourceRefusal, type UseRow } from "../../projectResources/grantAuthority.js";
+import type { DigestRow } from "./gmailDigests.js";
+import { GMAIL_DIGEST_CONSENT_ID, gmailDigestConversationAdmits } from "./gmailDigestRunAdmission.js";
+import { lockOwner } from "./gmailDigestOwnerAuthority.js";
+import { endDigest } from "./gmailDigestLifecycle.js";
+import { stopDigestDelivery } from "./gmailDigestRunContract.js";
 import { catchUpColumns, fallbackCheckSetting, type DailyCheck } from "./gmailApplicationCatchUp.js";
-import { gmailLockedNow } from "./gmailConnections.js";
+import { gmailLockedNow } from "./gmailOwnerLock.js";
 import { validGmailDigestTimeZone } from "./gmailDigestSchedule.js";
-import { GMAIL_ENDED_VISIBLE_DAYS } from "./gmailMonitoringHealth.js";
 
 export const DEFAULT_GRANTED_EFFECTS: GmailApplicationUpdateEffect[] = GMAIL_APPLICATION_UPDATE_EFFECTS.filter((effect) => effect !== "item_progress");
 
@@ -86,12 +87,14 @@ export function grantedFallbackCheck(check: GmailApplicationFallbackCheck | null
 export async function createGrantedApplicationUpdate(db: Queryable, config: ServerConfig, input: {
   spaceId: string; projectId: string; ownerUserId: string; requesterUserId: string; connectionId: string; generation: number;
   execution: GrantedExecution | null; effects: GmailApplicationUpdateEffect[]; includeSent: boolean; check: DailyCheck | null;
-  noticeSessionId: string; ruleVersion: string; rebuiltFromDigestId?: string | null;
+  noticeSessionId: string | null; ruleVersion: string;
 }): Promise<string> {
   const owner = { spaceId: input.spaceId, userId: input.ownerUserId };
   try { await assertProjectReadableLocked(db, input.spaceId, input.projectId, input.ownerUserId); } catch { refuse("gmail_resource_owner_unavailable", "The mailbox owner no longer reads this Project, so their mailbox cannot be used here."); }
-  if (!await canWriteProject(db, input.spaceId, input.projectId, input.ownerUserId))
-    refuse("gmail_digest_applications_unavailable", "The mailbox owner can no longer edit this Project's applications, so nothing can be set up on their mailbox.");
+  // Offering a mailbox needs only reading the Project (ADR 0040 §2): the Project's editors set its rules up and the rule
+  // writes the Project's results on the offer, never on the owner's own edit right.
+  if (!await canReadProject(db, input.spaceId, input.projectId, input.ownerUserId))
+    refuse("gmail_resource_owner_unavailable", "The mailbox owner no longer reads this Project, so their mailbox cannot be used here.");
   // As the owner's own card's acceptance: PhD Application bound to the Project (its fact writer checks the owner's
   // enablement again at every fact).
   const { isPluginProjectBound } = await import("../../plugins/projectBindings.js");
@@ -103,36 +106,15 @@ export async function createGrantedApplicationUpdate(db: Queryable, config: Serv
     [input.connectionId, input.spaceId, input.ownerUserId])).rows[0];
   if (!connection || connection.status !== "active" || !connection.agent_read_enabled || connection.generation !== input.generation)
     refuse("gmail_digest_connection_changed", "The mailbox offered to this Project is no longer connected as it was offered. Its owner reconnects it and offers it again.");
-  await db.query("SELECT pg_advisory_xact_lock(hashtextextended('application-connection:' || $1 || ':' || $2,0))", [input.spaceId, input.connectionId]);
-  await db.query("SELECT pg_advisory_xact_lock(hashtextextended('application-mailbox:' || $1 || ':' || $2,0))", [input.spaceId, input.projectId]);
-  if ((await db.query(`SELECT 1 FROM gmail_digests WHERE space_id=$1 AND kind='application' AND status<>'ended'
-    AND ((project_id=$2 AND gmail_connection_id<>$3) OR (project_id<>$2 AND gmail_connection_id=$3)) LIMIT 1`,
-  [input.spaceId, input.projectId, input.connectionId])).rows.length)
-    refuse("gmail_application_mailbox_conflict", "This Project or mailbox already has application updates on another mailbox or Project; one Project reads one mailbox.");
-  if (input.rebuiltFromDigestId) {
-    const ended = (await db.query<{ id: string; status: string; last_error_code: string | null; notice_session_id: string | null; recent: boolean }>(
-      `SELECT id,status,last_error_code,notice_session_id,(ended_at IS NOT NULL AND ended_at>clock_timestamp()-make_interval(days=>$6)) AS recent
-         FROM gmail_digests WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 AND gmail_connection_id=$4 AND project_id=$5
-           AND kind='application' AND notice_session_id IS NOT NULL FOR UPDATE`,
-      [input.rebuiltFromDigestId, input.spaceId, input.ownerUserId, input.connectionId, input.projectId, GMAIL_ENDED_VISIBLE_DAYS])).rows[0];
-    if (!ended)
-      refuse("gmail_digest_changed", "The ended automation this replacement targets is no longer available on this mailbox and Project.");
-    const replaced = (await db.query(
-      `SELECT 1 FROM gmail_digests later WHERE later.rebuilt_from_digest_id=$1 AND later.space_id=$2 AND later.owner_user_id=$3 AND later.notice_session_id IS NOT NULL LIMIT 1`,
-      [ended.id, input.spaceId, input.ownerUserId])).rows.length > 0;
-    if (replaced)
-      refuse("gmail_digest_already_replaced", "This ended automation has already been replaced by a newer automation. Check monitoring.status.list for the current one.");
-    if (ended.status !== "ended" || ended.last_error_code !== "gmail_reauth_required" || !ended.recent)
-      refuse("gmail_digest_consent_ended", "This automation was deliberately stopped, retired or expired and cannot be recovered. Set up a new automation instead.");
-    if (ended.notice_session_id !== input.noticeSessionId)
-      refuse("gmail_digest_audience_outside_project", "Replacing an ended shared automation must keep its original shared results conversation.");
+  // Where results are posted decides only the posting (ADR 0040 §1), never whether the rule may be set up or run: none
+  // named, nothing is posted. One named is a Room or the mainline of the Project the owner and the requester read, every
+  // reader of which reads the Project — so naming it never widens who learns the results.
+  if (input.noticeSessionId) {
+    const notice = await gmailDigestConversationAdmits(db, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, projectId: input.projectId, sessionId: input.noticeSessionId });
+    const requesterReads = await gmailDigestConversationAdmits(db, { spaceId: input.spaceId, ownerUserId: input.requesterUserId, projectId: input.projectId, sessionId: input.noticeSessionId });
+    if (!notice?.roomId || !requesterReads)
+      refuse("gmail_digest_audience_outside_project", "Results can only be posted to a Room or the mainline of this Project that you and the mailbox owner read and whose every reader reads the Project.");
   }
-  // Results go to a Room or the mainline of the Project: the owner reads it (as for their own shared card) and so does the
-  // requester, and every reader reads the Project.
-  const notice = await gmailDigestConversationAdmits(db, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, projectId: input.projectId, sessionId: input.noticeSessionId });
-  const requesterReads = await gmailDigestConversationAdmits(db, { spaceId: input.spaceId, ownerUserId: input.requesterUserId, projectId: input.projectId, sessionId: input.noticeSessionId });
-  if (!notice?.roomId || !requesterReads)
-    refuse("gmail_digest_audience_outside_project", "Results can only be posted to a Room or the mainline of this Project that you and the mailbox owner read and whose every reader reads the Project.");
   if (!input.execution) refuse("gmail_digest_execution_unselected", "The mailbox owner's offer names no Agent and model that can run it. They offer it again once one is available.");
   const { applicationExecutionCheck, savedExecutionChoice, applicationExecutionReasonText } = await import("./gmailApplicationExecution.js");
   const checked = await applicationExecutionCheck(db, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, projectId: input.projectId, draftingSessionId: null },
@@ -158,11 +140,13 @@ export async function createGrantedApplicationUpdate(db: Queryable, config: Serv
   const catchUp = catchUpColumns({ check: input.check, previous: null, status: "active", nowMs: now.getTime(), coverageStartMs: now.getTime(), checkedUntil: null, coverageRestarted: true });
   await db.query(
     `INSERT INTO gmail_digests (id,space_id,owner_user_id,gmail_connection_id,project_id,session_id,agent_id,grant_id,proposal_id,kind,local_time,time_zone,
-       status,covered_until,next_run_at,failure_count,effects,runtime_binding,notice_session_id,catch_up_next_at,catch_up_checked_until,catch_up_schedule,rebuilt_from_digest_id,created_at,updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'application',$10,$11,'active',$12,NULL,0,$13::jsonb,$14::jsonb,$15,$16,$17,$18::jsonb,$19,$12,$12)`,
+       status,covered_until,next_run_at,failure_count,effects,runtime_binding,notice_session_id,catch_up_next_at,catch_up_checked_until,catch_up_schedule,
+       ownership,created_by_user_id,updated_by_user_id,created_at,updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'application',$10,$11,'active',$12,NULL,0,$13::jsonb,$14::jsonb,$15,$16,$17,$18::jsonb,'project',$19,$19,$12,$12)`,
     [id, input.spaceId, input.ownerUserId, input.connectionId, input.projectId, sessionId, input.execution!.agent_id, consentId, input.ruleVersion,
       input.check?.local_time ?? null, input.check?.time_zone ?? null, now.toISOString(), JSON.stringify(input.effects), JSON.stringify(stored), input.noticeSessionId,
-      catchUp.catch_up_next_at, catchUp.catch_up_checked_until, input.check?.schedule ? JSON.stringify(input.check.schedule) : null, input.rebuiltFromDigestId ?? null]);
+      catchUp.catch_up_next_at, catchUp.catch_up_checked_until, input.check?.schedule ? JSON.stringify(input.check.schedule) : null,
+      input.requesterUserId]);
   await ensureApplicationUpdateSync(db, { connectionId: input.connectionId, spaceId: input.spaceId, ownerUserId: input.ownerUserId, digestId: id, now: now.toISOString(),
     preserveCursor: false, monitored: false });
   return id;
@@ -184,9 +168,29 @@ export async function endGrantedApplicationDigest(db: Queryable, use: Pick<UseRo
  * or a busy conversation starts nothing and takes none of the grant's daily runs.
  */
 export async function admitGrantedApplicationRun(db: Queryable, digest: DigestRow): Promise<{ state: "admitted"; use: UseRow | null } | { state: "ended" }> {
-  const { checkGrantedRun } = await import("../../projectResources/grants.js");
-  const admitted = await checkGrantedRun(db, "gmail_digest", digest.id);
-  if (admitted.ok) return { state: "admitted", use: admitted.use };
+  const { checkGrantedRun } = await import("../../projectResources/grantAuthority.js");
+  const projectOwned = digest.ownership === "project";
+  const admitted = await checkGrantedRun(db, "gmail_digest", digest.id, undefined, { projectOwned });
+  if (admitted.ok) {
+    // A Project rule without a live use stands on nothing (its offer ended): it waits for an editor (ADR 0040 §4).
+    if (projectOwned && !admitted.use) {
+      const { suspendProjectRule } = await import("./gmailProjectRules.js");
+  const { WAIT_AUTHORIZATION } = await import("./gmailProjectRuleAuthority.js");
+      await suspendProjectRule(db, digest.id, WAIT_AUTHORIZATION);
+      return { state: "ended" };
+    }
+    // And the rest of its basis, by the one check every step uses (outputs, read scope, Task, Agent and model, expiry).
+    if (projectOwned) {
+      const { admitProjectRuleStep } = await import("./gmailProjectRules.js");
+      if (!await admitProjectRuleStep(db, digest)) return { state: "ended" };
+    }
+    return { state: "admitted", use: admitted.use };
+  }
+  if (projectOwned && !admitted.permanent) {
+    const { suspendProjectRule } = await import("./gmailProjectRules.js");
+    await suspendProjectRule(db, digest.id, admitted.code);
+    return { state: "ended" };
+  }
   await endGrantedApplicationDigest(db, { subject_id: digest.id });
   return { state: "ended" };
 }
@@ -197,7 +201,7 @@ export async function admitGrantedApplicationRun(db: Queryable, digest: DigestRo
  * and without counting towards the automation's failure pause.
  */
 export async function reserveGrantedApplicationRun(db: Queryable, digest: DigestRow, use: UseRow, now: Date): Promise<boolean> {
-  const { reserveGrantedRun } = await import("../../projectResources/grants.js");
+  const { reserveGrantedRun } = await import("../../projectResources/grantAuthority.js");
   const reserved = await reserveGrantedRun(db, use);
   if (reserved.ok) {
     if (digest.last_error_code === GRANT_DAILY_LIMIT_CODE)

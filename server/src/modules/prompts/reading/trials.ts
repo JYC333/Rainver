@@ -1,10 +1,14 @@
+import { PAIR_EVALUATOR, trialContext, type PairRow, type PairRef } from "./trialContract.js";
+import { authorizedPair, assertReadingTrialReadableWith } from "./trialRead.js";
+export { PAIR_EVALUATOR, trialContext, type PairRef } from "./trialContract.js";
+export { authorizedPair } from "./trialRead.js";
+import { assertGenerationReadable, readingGeneratedVersionReadable } from "./generationAuthority.js";
+import { cancelComposedRun } from "../../runs/executionPolicyRuntime.js";
 import type {ReadingSampleRow,ReadingVersionRow} from './rows.js';
 import { EvolutionAssetRefusal } from "../../evolution/assetRefusal.js";
 import {comparisonPrompt,assertRevisionSample,revisionComparisonText} from './comparisonPrompt.js';
-import {startProviderTrial} from './providerTrial.js';
-import {assertRevisionProvider,type RevisionProvider} from './revisionProvider.js';
+import {assertRevisionProvider} from './revisionProvider.js';
 import {isDeepStrictEqual} from 'node:util';
-import type {RuntimeSessionConfigSelection} from '@rainver/protocol';
 import {resolveSessionConfig,sessionConfigRunOverride} from '../../sessions/sessionConfig.js';
 import type {ReadingMethodTrialView,ReadingMethodTrialOutput} from '@rainver/protocol';
 import {HttpError,withQueryableTransaction,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
@@ -13,10 +17,11 @@ import {PgRunRepository,type RunRecord} from '../../runs/repository.js';
 import {bodyWithheld} from '../../access/contentAccessTypes.js';
 import {PgJobQueueRepository} from '../../jobs/repository.js';
 import {PgConversationBackendRepository} from '../../sessions/conversationBackendRepository.js';
-import {closeReadingContext,assertClosedReadingContext} from './closedContext.js';
+import {closeReadingContext} from './closedContext.js';
+import {assertClosedReadingContext} from './closedContextAccess.js';
 import {nativeProfileFingerprint} from '../../sources/goals/nativeRoute.js';
 import {runFinalizationReconcilerRegistry} from '../../runs/finalizationReconcilerRegistry.js';
-import {readingItemContext,assertReadingRunEgress} from '../../sources/index.js';
+import { readingItemContext, assertReadingRunEgress } from "../../sources/readingMethods/context.js";
 import {EvolvableAssetRepository} from '../../evolution/assetRepository.js';
 import {EvolvableAssetEvaluationRepository} from '../../evolution/assetEvaluationRepository.js';
 import {lockEvolutionAssets} from '../../evolution/assetLocks.js';
@@ -29,11 +34,16 @@ import {normalizeVersionScopeForWrite} from '../../evolution/assetAccess.js';
 import {lockProjectAudience} from '../../projects/access.js';
 import {readingAsset,readingCandidate} from './access.js';
 import {ReadingMethodTrialSchema,ReadingMethodJudgeSchema} from '@rainver/protocol';
+import type { ReadGeneratedVersion } from "../../evolution/assetAccess.js";
+import type { ReadingCountRow } from "./rows.js";
+import type { z } from "zod";
+import { revisionProvider } from "./revisionProvider.js";
+import { enqueueProviderTaskRunJob } from "../../runs/providerTaskRunHandler.js";
 
-export const PAIR_EVALUATOR='reading_method_pair.v1';
-interface PairRow extends Record<string,unknown> {id:string;status:string;candidate_version_id:string;baseline_version_id:string;metrics_json:{judgment?:string;reason?:string};eval_suite_ref_json:PairRef;}
-export interface PairRef {target_key?:string;provider?:RevisionProvider;kind:typeof PAIR_EVALUATOR;item_id:string;project_id:string|null;authority:string;context_hash:string;case_id:string;case_hash:string;case_name:string;baseline_run_id:string;candidate_run_id:string;baseline_hash:string;candidate_hash:string;request_key:string;profile_hash:string;execution_name?:string;session_config?:RuntimeSessionConfigSelection[];}
-export function trialContext(run:Pick<RunRecord,'contract_snapshot_json'>){return (run.contract_snapshot_json as {workflow_input_json?:{reading_method_trial?:{evaluation_id:string;side:'baseline'|'candidate';prompt_hash?:string}}})?.workflow_input_json?.reading_method_trial;}
+export const assertReadingTrialReadable = assertReadingTrialReadableWith.bind(null, {
+  readingItemContext, assertReadingRunEgress, assertGenerationReadable, assertSampleAuthority,
+});
+
 const terminal=new Set(['succeeded','degraded','failed','cancelled','orphaned']);
 /** Read the canonical reply channel, never a fabricated fixture or an evaluation's handwritten output. */
 function readingTrialText(run:Pick<RunRecord,'output_json'>):string|null{
@@ -51,7 +61,7 @@ function trialOutputText(run:Pick<RunRecord,'output_json'>,target?:string){
 /** Same prepared evidence, context and profile, two ordinary Runs; no material-submit/write capability. */
 export async function startReadingTrial(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,raw:unknown){
  const parsed=ReadingMethodTrialSchema.safeParse(raw);if(!parsed.success)throw new EvolutionAssetRefusal(422,parsed.error.message);const input=parsed.data;
- if(!input.agent_id&&!input.runtime_profile_id!)return startProviderTrial(db,config,identity,input);
+ if(!input.agent_id&&!input.runtime_profile_id!)return startProviderTrial(db,config,identity,input,readingGeneratedVersionReadable);
  if(!input.agent_id||!input.runtime_profile_id!)throw new EvolutionAssetRefusal(422,'Legacy comparison requires both Agent and Profile');
  return withQueryableTransaction(db,async tx=>{
   await tx.query(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,[`prompt-comparison:${identity.spaceId}:${identity.userId}`]);
@@ -59,7 +69,7 @@ export async function startReadingTrial(db:Queryable,config:ServerConfig,identit
   const asset=await readingAsset(tx,identity,true,input.target_key);await lockEvolutionAssets(tx,[asset.id]);
   let ctx=await readingItemContext(tx,identity,input.item_id,input.project_id);
   if(ctx.projectId){await lockProjectAudience(tx,identity.spaceId,ctx.projectId);ctx=await readingItemContext(tx,identity,input.item_id,input.project_id);}
-  const {version}=await readingCandidate(tx,identity,input.candidate_version_id,ctx.projectId,input.target_key);
+  const {version}=await readingCandidate(tx,identity,input.candidate_version_id,ctx.projectId,readingGeneratedVersionReadable,input.target_key);
   // Serialize the candidate content/transition with edits and concurrent starts.
   const candidate=(await tx.query<ReadingVersionRow>(`SELECT * FROM evolvable_asset_versions WHERE id=$1 AND asset_id=$2 FOR UPDATE`,[version.id,asset.id])).rows[0];
   if(candidate.content_hash!==input.candidate_content_hash)throw new EvolutionAssetRefusal(409,'Candidate changed; reload before starting a paid comparison');
@@ -82,7 +92,7 @@ export async function startReadingTrial(db:Queryable,config:ServerConfig,identit
   const inflight=(await tx.query<{n:number}>(`SELECT count(*)::int n FROM evolvable_asset_evaluation_runs WHERE space_id=$1 AND created_by_user_id=$2 AND evaluator_version=$3 AND status IN ('queued','running')`,[identity.spaceId,identity.userId,PAIR_EVALUATOR])).rows[0].n;
   if(inflight>=1)throw new EvolutionAssetRefusal(409,'A reading comparison is already running');
   if((await tx.query<{n:number}>(`SELECT count(*)::int n FROM evolvable_asset_evaluation_runs WHERE space_id=$1 AND created_by_user_id=$2 AND evaluator_version=$3 AND created_at>now()-interval '1 day'`,[identity.spaceId,identity.userId,PAIR_EVALUATOR])).rows[0].n>=3)throw new EvolutionAssetRefusal(429,'At most three reading comparisons per day');
-  if(candidate.status==='draft')await new EvolvableAssetRepository(tx).transitionVersionStatus(identity,asset.id,candidate.id,{status:'candidate'});
+  if(candidate.status==='draft')await new EvolvableAssetRepository(tx, readingGeneratedVersionReadable).transitionVersionStatus(identity,asset.id,candidate.id,{status:'candidate'});
   const evaluation=await new EvolvableAssetEvaluationRepository(tx).recordEvaluationRun(identity,asset.id,candidate.id,{baseline_version_id:baseline.frozen.version_id,eval_suite_ref:{kind:PAIR_EVALUATOR},evaluator_version:PAIR_EVALUATOR,status:'queued'},{trustedExecutor:true});
   const jobs=new PgJobQueueRepository(tx);const runs:RunRecord[]=[];
   for(const side of ['baseline','candidate'] as const){
@@ -100,10 +110,6 @@ export async function startReadingTrial(db:Queryable,config:ServerConfig,identit
  });
 }
 
-export async function authorizedPair(db:Queryable,identity:SpaceUserIdentity,id:string){
- const info=(await db.query(`SELECT a.asset_key FROM evolvable_asset_evaluation_runs e JOIN evolvable_assets a ON a.id=e.asset_id WHERE e.id=$1 AND e.space_id=$2 AND e.created_by_user_id=$3`,[id,identity.spaceId,identity.userId])).rows[0];if(!info||!['reading.project_investigation','prompt.revision.method'].includes(String(info.asset_key)))throw new HttpError(404,'Comparison not found');const asset=await readingAsset(db,identity,true,String(info.asset_key));const row=(await db.query<PairRow>(`SELECT * FROM evolvable_asset_evaluation_runs WHERE id=$1 AND asset_id=$2 AND space_id=$3 AND created_by_user_id=$4 AND evaluator_version=$5`,[id,asset.id,identity.spaceId,identity.userId,PAIR_EVALUATOR])).rows[0];if(!row)throw new HttpError(404,'Comparison not found');
- return {row,ref:row.eval_suite_ref_json as PairRef};
-}
 export async function assertReadingTrialRun(db:Queryable,run:RunRecord){
  const trial=trialContext(run);if(!trial)return;
  const identity={spaceId:run.space_id,userId:run.instructed_by_user_id!};const {row,ref}=await authorizedPair(db,identity,trial.evaluation_id);
@@ -119,18 +125,6 @@ export async function assertReadingTrialRun(db:Queryable,run:RunRecord){
  const option=(await new PgConversationBackendRepository(db).listOptions(run.space_id,identity.userId,run.agent_id!)).find(p=>p.runtime_profile_id===run.requested_runtime_profile_id&&p.usable!==false);if(!option)throw new EvolutionAssetRefusal(409,'Trial runtime unavailable');
  const selections=(await resolveSessionConfig(ref.session_config??[],async()=>[],option.session_config_options??[])).selections;
  if(!isDeepStrictEqual(selections,ref.session_config??[])||!isDeepStrictEqual((run.model_override_json as {acp_session_config?:unknown}|null)?.acp_session_config??[],ref.session_config??[]))throw new EvolutionAssetRefusal(409,'Trial model/mode configuration changed');
-}
-export async function assertReadingTrialReadable(db:Queryable,run:RunRecord){
- const trial=trialContext(run);if(!trial)return;
- const identity={spaceId:run.space_id,userId:run.instructed_by_user_id!};const {row,ref}=await authorizedPair(db,identity,trial.evaluation_id);
- const versions=(await db.query<{id:string;content_hash:string}>(`SELECT id,content_hash,version FROM evolvable_asset_versions WHERE id=ANY($1::varchar[])`,[[row.baseline_version_id,row.candidate_version_id]])).rows;
- if(versions.find(v=>v.id===row.baseline_version_id)?.content_hash!==ref.baseline_hash||versions.find(v=>v.id===row.candidate_version_id)?.content_hash!==ref.candidate_hash)throw new EvolutionAssetRefusal(409,'Comparison versions changed');
- const ctx=await readingItemContext(db,identity,ref.item_id,ref.project_id);
- for(const parent of (await (await import('./dispatch.js')).readingDependencyRuns(db,run)).slice(1)){const root=await (await import('./generationAuthority.js')).assertGenerationReadable(db,identity,parent);await assertReadingRunEgress(db,run,root.source?.id??null);}
-
- const sample=(await db.query(`SELECT input_json FROM evaluation_cases WHERE id=$1 AND space_id=$2 AND status='active'`,[ref.case_id,identity.spaceId])).rows[0];if(!sample||sha256Json(sample.input_json)!==ref.case_hash)throw new EvolutionAssetRefusal(409,'Sample changed');
- await assertSampleAuthority(db,identity,ctx,sample.input_json,false);
- await assertReadingRunEgress(db,run,ctx.source?.id??null,ctx.projectId);
 }
 export async function readReadingTrial(db:Queryable,identity:SpaceUserIdentity,id:string):Promise<ReadingMethodTrialView>{
  const {row,ref}=await authorizedPair(db,identity,id);
@@ -168,8 +162,7 @@ export async function requestReadingTrialCancel(db:Queryable,identity:SpaceUserI
 export async function finishReadingTrialCancel(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,out:{settle:readonly string[];stop:readonly string[]}){
  registerReadingTrialSettlement();
  for(const runId of out.settle){const current=await new PgRunRepository(db).getRun(identity.spaceId,runId);if(current)await runFinalizationReconcilerRegistry.entries().find(r=>r.key==='reading_method_pair')!.reconcile(db,current);}
- const {buildRunOrchestration}=await import('../../runs/orchestrationFactory.js');
- for(const runId of out.stop)await buildRunOrchestration(config).orchestration.cancelRun({space_id:identity.spaceId,run_id:runId,requested_by_user_id:identity.userId});
+ for(const runId of out.stop)await cancelComposedRun(config, {space_id:identity.spaceId,run_id:runId,requested_by_user_id:identity.userId});
 }
 export async function cancelReadingTrial(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,id:string){
  const out=await withQueryableTransaction(db,tx=>requestReadingTrialCancel(tx,identity,id));
@@ -190,3 +183,120 @@ export function registerReadingTrialSettlement(){runFinalizationReconcilerRegist
  try {await assertReadingTrialRun(db,run);}catch(error){if(!(error instanceof HttpError))throw error;if(status!=='cancelled')status='blocked';}
  await db.query(`UPDATE evolvable_asset_evaluation_runs SET status=$2,metrics_json=metrics_json||'{"structure_only":true}'::jsonb,updated_at=now() WHERE id=$1 AND status IN ('queued','running')`,[row.id,status]);
  });}},'prompts');}
+
+export async function startProviderTrial(db: Queryable, _config: ServerConfig, identity: SpaceUserIdentity, input: z.infer<typeof ReadingMethodTrialSchema>, readGeneratedVersion: ReadGeneratedVersion) {
+  return withQueryableTransaction(db, async tx => {
+    await tx.query(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, [`prompt-comparison:${identity.spaceId}:${identity.userId}`]);
+    const asset = await readingAsset(tx, identity, true, input.target_key);
+    await lockEvolutionAssets(tx, [asset.id]);
+    const ctx = await readingItemContext(tx, identity, input.item_id, input.project_id);
+    const {
+      version
+    } = await readingCandidate(tx, identity, input.candidate_version_id, ctx.projectId, readGeneratedVersion, input.target_key);
+    const candidate = (await tx.query<ReadingVersionRow>(`SELECT * FROM evolvable_asset_versions WHERE id=$1 FOR UPDATE`, [version.id])).rows[0]!;
+    if (candidate.content_hash !== input.candidate_content_hash) throw new EvolutionAssetRefusal(409, 'Candidate changed');
+    const sample = (await tx.query<ReadingSampleRow>(`SELECT * FROM evaluation_cases WHERE id=$1 AND space_id=$2 AND asset_id=$3 AND created_by_user_id=$4 AND status='active'`, [input.case_id, identity.spaceId, asset.id, identity.userId])).rows[0];
+    if (!sample || sample.input_json?.reading_item_id !== ctx.item.id || sample.input_json?.project_id !== ctx.projectId) throw new HttpError(404, 'Comparison sample unavailable');
+    if (sample.input_json.authority !== ctx.authority || sample.input_json.context_hash !== sha256Json(ctx.context)) throw new EvolutionAssetRefusal(409, 'Comparison sample stale');
+    await assertSampleAuthority(tx, identity, ctx, sample.input_json);
+    assertRevisionSample(input.target_key,sample.input_json.pages);
+    const baseline = await freezeReadingMethod(tx, {
+      ...identity,
+      projectId: ctx.projectId
+    }, ctx.context, input.target_key);
+    const provider = await revisionProvider(tx, identity, input.provider_id, input.model, true);
+    await assertRevisionProvider(tx, identity, provider, ctx.source?.id ?? null, true);
+    if (input.retry_of) {
+      const prior = await authorizedPair(tx, identity, input.retry_of);
+      if (prior.ref.item_id !== ctx.item.id || prior.row.candidate_version_id !== candidate.id || !['failed', 'blocked', 'cancelled'].includes(prior.row.status)) throw new EvolutionAssetRefusal(409, 'Only this unsuccessful terminal comparison may be retried');
+    }
+    const key = sha256Json([identity.userId, input, ctx.authority, baseline.frozen, provider, sample.input_json]);
+    const prior = (await tx.query(`SELECT id FROM evolvable_asset_evaluation_runs WHERE space_id=$1 AND asset_id=$2 AND evaluator_version=$3 AND eval_suite_ref_json->>'request_key'=$4`, [identity.spaceId, asset.id, PAIR_EVALUATOR, key])).rows[0];
+    if (prior) return readReadingTrial(tx, identity, String(prior.id));
+    const counts = (await tx.query<ReadingCountRow>(`SELECT count(*) FILTER(WHERE status IN ('queued','running'))::int active,count(*) FILTER(WHERE created_at>now()-interval '1 day')::int daily FROM evolvable_asset_evaluation_runs WHERE space_id=$1 AND created_by_user_id=$2 AND evaluator_version=$3`, [identity.spaceId, identity.userId, PAIR_EVALUATOR])).rows[0];
+    if (counts.active) throw new EvolutionAssetRefusal(409, 'A comparison is running');
+    if (counts.daily >= 3) throw new EvolutionAssetRefusal(429, 'At most three comparisons per day');
+    if (candidate.status === 'draft') await new EvolvableAssetRepository(tx, readGeneratedVersion).transitionVersionStatus(identity, asset.id, String(candidate.id), {
+      status: 'candidate'
+    });
+    const evaluation = await new EvolvableAssetEvaluationRepository(tx).recordEvaluationRun(identity, asset.id, String(candidate.id), {
+      baseline_version_id: baseline.frozen.version_id,
+      eval_suite_ref: {
+        kind: PAIR_EVALUATOR
+      },
+      evaluator_version: PAIR_EVALUATOR,
+      status: 'queued'
+    }, {
+      trustedExecutor: true
+    });
+    const ids: string[] = [];
+    for (const side of ['baseline', 'candidate'] as const) {
+      const strategy = side === 'baseline' ? baseline.text : readingStrategy(candidate.content_json);
+      const prompt = comparisonPrompt(input.target_key,strategy,ctx.context,sample.input_json.pages);
+      if (prompt.length > 48000) throw new EvolutionAssetRefusal(422, 'Comparison exceeds 48000 characters');
+      const run = await new PgRunRepository(tx).createQueuedProviderTaskRun({
+        visibility: "private",
+        space_id: identity.spaceId,
+        user_id: identity.userId,
+        task: CAPABILITY,
+        capability_id: CAPABILITY,
+        run_type: 'agent',
+        trigger_origin: 'manual',
+        project_id: null,
+        prompt,
+        instruction: prompt,
+        contract_snapshot: {
+          source: {
+            kind: 'direct',
+            id: ctx.item.id
+          },
+          workflow_input_json: {
+            reading_method_trial: {
+              evaluation_id: evaluation.id,
+              side,
+              target_key: input.target_key,
+              prompt_hash: sha256Json(prompt),
+              provider
+            }
+          },
+          route_hints_json: {
+            provider_id: provider.id,
+            model: provider.model
+          },
+          max_attempts: 1,
+          max_duration_seconds: 180
+        }
+      });
+      ids.push(run.id);
+      await enqueueProviderTaskRunJob(tx, {
+        run_id: run.id,
+        space_id: identity.spaceId,
+        user_id: identity.userId,
+        max_attempts: 1
+      });
+      }
+    const ref: PairRef = {
+      target_key: input.target_key,
+      provider,
+      kind: PAIR_EVALUATOR,
+      item_id: ctx.item.id,
+      project_id: ctx.projectId,
+      authority: ctx.authority,
+      context_hash: sha256Json(ctx.context),
+      case_id: String(sample.id),
+      case_hash: sha256Json(sample.input_json),
+      case_name: String(sample.name),
+      baseline_run_id: ids[0]!,
+      candidate_run_id: ids[1]!,
+      baseline_hash: baseline.frozen.content_hash!,
+      candidate_hash: String(candidate.content_hash),
+      request_key: key,
+      profile_hash: '',
+      execution_name: provider.name
+    };
+    await tx.query(`UPDATE evolvable_asset_evaluation_runs SET eval_suite_ref_json=$2::jsonb,run_id=$3 WHERE id=$1`, [evaluation.id, JSON.stringify(ref), ids[1]]);
+    return readReadingTrial(tx, identity, String(evaluation.id));
+  });
+}
+
+export const CAPABILITY = 'prompt_method_comparison';

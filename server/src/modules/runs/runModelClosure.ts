@@ -1,18 +1,18 @@
 import type { Queryable } from "../routeUtils/common.js";
-import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
-import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { contentFullReadSql } from "../access/contentAccessSql.js";
 import { artifactReadLevel } from "../artifacts/repository.js";
 import {
   sourceDerivedArtifactReadableClause, sourceItemFullContentReadClause, sourceSnapshotFullReadClause,
 } from "../sources/sourceItemAccess.js";
 import { canonicalResourceType, type DeliveredSourceGate, type ReadPointer } from "../systemActions/personReadEntry.js";
 import { PgRunRepository } from "./repository.js";
-import { objectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import { objectSourceLineage } from "../retrieval/objectLineageRead.js";
 import {
   DIRECT_CONTENT_ROOT_TABLES, directContentRootGrants, isDirectContentRootType, type DirectContentRootType,
 } from "../agents/directContentRoots.js";
 import { postProcessingArtifactWriters } from "./postProcessingWriters.js";
 import { hasRunBody, RUN_MODEL_INPUTS, runDirectInputs, type RunDirectInputs, type RunModelInputs } from "./runModelProjection.js";
+import { nonEmptyString, optionalObject } from "../routeUtils/values.js";
 
 /**
  * Bounds of one Run's closure: the Runs it walks (the Run itself and every upstream Run its text was derived
@@ -25,9 +25,6 @@ const MAX_RUNS = 16;
 const MAX_DEPTH = 8;
 const MAX_HISTORY = 17;
 
-const ARTIFACT_ACCESS = contentResourceDefinition("artifact")!;
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 const sortedUnique = (values: Iterable<string>) => [...new Set(values)].sort();
 
 interface Identity { spaceId: string; userId: string }
@@ -44,17 +41,17 @@ interface PostProcessingInputs {
 
 /** The frozen inputs of a post-processing Run's contract, or null when they are absent or not that writer's shape. */
 function postProcessingFrozen(value: unknown): PostProcessingInputs | null {
-  const frozen = record(value);
+  const frozen = optionalObject(value);
   if (!frozen || frozen.version !== 1) return null;
-  const run = text(frozen.post_processing_run_id), connection = text(frozen.connection_id);
-  const strings = (list: unknown) => Array.isArray(list) && list.every(entry => text(entry) !== null) ? list as string[] : null;
+  const run = nonEmptyString(frozen.post_processing_run_id), connection = nonEmptyString(frozen.connection_id);
+  const strings = (list: unknown) => Array.isArray(list) && list.every(entry => nonEmptyString(entry) !== null) ? list as string[] : null;
   const items = strings(frozen.items), evidence = strings(frozen.evidence);
   const extracted = Array.isArray(frozen.extracted_text) ? frozen.extracted_text.map(entry => {
-    const value = record(entry), item = text(value?.item), artifact = text(value?.artifact), sha256 = text(value?.sha256);
+    const value = optionalObject(entry), item = nonEmptyString(value?.item), artifact = nonEmptyString(value?.artifact), sha256 = nonEmptyString(value?.sha256);
     return item && artifact && sha256 ? { item, artifact, sha256 } : null;
   }) : null;
   const retrieval = Array.isArray(frozen.retrieval) ? frozen.retrieval.map(entry => {
-    const value = record(entry), type = text(value?.resource_type), id = text(value?.id);
+    const value = optionalObject(entry), type = nonEmptyString(value?.resource_type), id = nonEmptyString(value?.id);
     return type && id ? { resource_type: type, id } : null;
   }) : null;
   if (!run || !connection || !items || !evidence || !extracted || !retrieval
@@ -104,8 +101,7 @@ class ClosureReader {
     if (!wanted.length) return true;
     const { rows } = await this.db.query<{ id: string }>(
       `SELECT a.id FROM artifacts a WHERE a.space_id=$1 AND a.id=ANY($2::varchar[])
-          AND ${contentReadSql("artifact", "a", "$3", { includeOversight: false })}
-          AND ${contentAccessLevelSql({ definition: ARTIFACT_ACCESS, alias: "a", userExpr: "$3", includeOversight: false })}='full'
+          AND ${contentFullReadSql("artifact", "a", "$3", { includeOversight: false })}
           AND ${sourceDerivedArtifactReadableClause("a", "$3", true)}`, [this.identity.spaceId, wanted, this.identity.userId]);
     if (rows.length !== wanted.length) return false;
     for (const id of wanted) if (await artifactReadLevel(this.db, this.identity, id) !== "full") return false;
@@ -154,7 +150,7 @@ class ClosureReader {
         if (!named || JSON.stringify(sortedUnique(named)) !== JSON.stringify(sortedUnique(version.connections))) return false;
       }
       if (row.sha256 === version.sha256) return true;
-      const appended = record(row.appended);
+      const appended = optionalObject(row.appended);
       return !!version.appendedBy && appended?.run_id === version.appendedBy
         && appended.from_sha256 === version.sha256 && appended.to_sha256 === row.sha256;
     });
@@ -191,8 +187,8 @@ class ClosureReader {
     if (!Array.isArray(refs) || refs.length > MAX_HISTORY) return null;
     const history: Array<{ item: string; artifact: string; snapshot: string | null }> = [];
     for (const ref of refs) {
-      const value = record(ref), item = text(value?.item_id), artifact = text(value?.artifact_id);
-      const snapshot = value?.snapshot_id === undefined ? null : text(value.snapshot_id);
+      const value = optionalObject(ref), item = nonEmptyString(value?.item_id), artifact = nonEmptyString(value?.artifact_id);
+      const snapshot = value?.snapshot_id === undefined ? null : nonEmptyString(value.snapshot_id);
       if (!item || !artifact || (value?.snapshot_id !== undefined && !snapshot)) return null;
       history.push({ item, artifact, snapshot });
     }
@@ -209,10 +205,10 @@ class ClosureReader {
    * its writer froze them, a frozen list that is malformed or not the record's, or a record missing or not one.
    */
   async postProcessingInputs(run: Record<string, unknown>): Promise<PostProcessingInputs | "none" | null> {
-    const contract = record(run.contract_snapshot_json) ?? {};
-    const declared = record(contract.policy_context_json)?.managed_execution === "source_post_processing";
+    const contract = optionalObject(run.contract_snapshot_json) ?? {};
+    const declared = optionalObject(contract.policy_context_json)?.managed_execution === "source_post_processing";
     const frozen = contract.source_post_processing_inputs_json;
-    const id = text(run.id);
+    const id = nonEmptyString(run.id);
     if (!id) return null;
     const { rows } = await this.db.query<{ id: string; items: unknown; evidence: unknown; connection: string | null }>(
       `SELECT p.id, p.input_item_ids_json AS items, p.input_evidence_ids_json AS evidence, c.source_connection_id AS connection
@@ -239,7 +235,7 @@ class ClosureReader {
   async suppliedByWriter(run: Record<string, unknown>, supplied: NonNullable<RunDirectInputs["supplied"]>) {
     const input = JSON.stringify(supplied.input);
     if (supplied.kind === "plan") {
-      const root = text(run.root_run_id) ?? text(run.id);
+      const root = nonEmptyString(run.root_run_id) ?? nonEmptyString(run.id);
       const { rows } = await this.db.query(
         `SELECT 1 FROM plans p JOIN runs root ON root.space_id=p.space_id AND root.id=$3
           WHERE p.space_id=$1 AND p.id=$2 AND root.parent_run_id IS NULL
@@ -305,7 +301,7 @@ function longestPath(root: string, edges: ReadonlyMap<string, readonly string[]>
 async function runClosure(reader: ClosureReader, roots: ReadonlyArray<Record<string, unknown>>): Promise<RunModelInputs | null> {
   const nodes = new Map<string, Record<string, unknown>>();
   for (const root of roots) {
-    const id = text(root.id);
+    const id = nonEmptyString(root.id);
     if (!id) return null;
     nodes.set(id, root);
   }
@@ -427,7 +423,7 @@ export async function annotateRunModelInputs(db: Queryable, identity: Identity, 
   const reader = new ClosureReader(db, identity);
   // One after another: the read may run on one transaction's connection.
   for (const value of runs) {
-    const run = record(value);
+    const run = optionalObject(value);
     if (!run || !hasRunBody(run)) continue;
     run[RUN_MODEL_INPUTS] = await runClosure(reader, [run]);
   }

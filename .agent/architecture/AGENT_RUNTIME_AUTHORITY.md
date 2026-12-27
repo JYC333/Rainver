@@ -127,7 +127,9 @@ The trial is no Run. It writes no `runs`, session, message, Memory or Artifact
 row and carries no Project, Agent instruction, work surface, account or tool.
 It uses a one-off CLI profile in a launch directory the Host deletes (B68), in
 a read-only namespace on the Server Runtime. The first permission request or
-tool call ends it as a failure.
+tool call ends it as a failure (`runs/toolFreeController.ts`, shared with the
+[work-document Agent Run](../modules/project-work-docs.md), which is an ordinary
+Run on the chosen Profile).
 
 It passes only on a finished, non-empty generation with evidence of who wrote
 it (`proxy/generationEvidence.ts`, `runs/trialModelEvidence.ts`):

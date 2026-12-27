@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { agentsApi } from '../../api/client'
 import { readProviderModels } from '../providers/providerModels'
-import type { AgentRuntimeProfileOut } from '../../types/api'
+import type { AgentRuntimeProfileOut, Host } from '../../types/api'
+import { installationAccountId } from '@rainver/protocol'
+import { installationText } from '../../lib/installationText'
 import { useAppTranslation } from '../../i18n'
 import { Button } from '../../components/ui/button'
 import RetryReadButton from './RetryReadButton'
@@ -35,9 +37,11 @@ type Catalog = { providerId: string; models: string[]; failed: boolean }
  * a committed write whose following read fails is reported as saved with a
  * stale view, never as a failed write.
  */
-export default function AgentDefaultModelCard({ agentId, profiles, profilesFailed = false, editable, canCreate = true, pending = null, saveProfile, onRetry, onOpenRuntime }: {
+export default function AgentDefaultModelCard({ agentId, profiles, hosts = [], profilesFailed = false, editable, canCreate = true, pending = null, saveProfile, onRetry, onOpenRuntime }: {
   agentId: string
   profiles: AgentRuntimeProfileOut[]
+  /** The Hosts this viewer can read, for the name of a chosen CLI account. */
+  hosts?: Host[]
   /** The latest Profile read failed; `profiles` is the last confirmed list. */
   profilesFailed?: boolean
   editable: boolean
@@ -58,6 +62,9 @@ export default function AgentDefaultModelCard({ agentId, profiles, profilesFaile
 }) {
   const { t } = useAppTranslation()
   const profile = profiles.find(candidate => candidate.is_default) ?? null
+  const accountName = installationAccountId(profile?.runtime_installation)
+    ? installationText(profile!.runtime_installation, hosts.find(host => host.id === profile!.execution_host_id)?.capabilities_json?.installations?.[profile!.runtime_key]?.find(copy => copy.id === profile!.runtime_installation)?.native_account?.label)
+    : null
   const binding = profile?.provider_binding
   const providerMode = profile?.backend_mode === 'model_provider'
   const providerId = providerMode && binding?.state === 'bound' ? binding.provider_id : null
@@ -148,7 +155,7 @@ export default function AgentDefaultModelCard({ agentId, profiles, profilesFaile
             {providerId && profile.model?.provider_name ? ` · ${t('my_agents_ui.detail.model_provider', { name: profile.model.provider_name })}` : ''}
           </p>
           {!providerMode ? (
-            <p className="text-sm text-muted-foreground">{t('my_agents_ui.detail.model_native')}</p>
+            <p className="text-sm text-muted-foreground">{accountName ? t('my_agents_ui.detail.model_native_account', { account: accountName }) : t('my_agents_ui.detail.model_native')}</p>
           ) : !providerId ? (
             editable ? (
               <div className="space-y-2">

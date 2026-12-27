@@ -8,8 +8,7 @@ import {
   type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { users } from "./auth.js";
-import { rooms } from "./rooms.js";
-import { sessions } from "./sessions.js";
+import { rooms, sessions } from "./coreSchemaTables.js";
 
 /**
  * A Room conversation whose audience was frozen when someone joined the Room

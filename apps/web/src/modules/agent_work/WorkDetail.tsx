@@ -5,13 +5,13 @@ import { agentAttentionApi } from '../../api/client'
 import { Button } from '../../components/ui/button'
 import { cn } from '../../lib/utils'
 import { useSpace } from '../../contexts/SpaceContext'
-import { ConversationLink, ConversationScope, useConversationScope } from '../conversation/ConversationScope'
+import { ConversationLink, ConversationScope } from '../conversation/ConversationScope'
 import { useAppTranslation } from '../../i18n'
 import { useWorkReading } from './useWorkReading'
 import { AttentionViewingGroup } from './AgentAttentionProvider'
-import { failureKind } from './useAgentWorkList'
+import { useWorkPages } from './useWorkPages'
 import { WorkReasons } from './WorkReasons'
-import { WorkConversation, conversationTarget, type LocateRequest, type LocateResult } from './WorkConversation'
+import { conversationTarget, type LocateRequest, type LocateResult } from './conversationTarget'
 import { WorkReasonActions } from './WorkReasonActions'
 import { RESULTS_PAGE, ResultsDrawer, type ResultsSource } from './ResultsDrawer'
 import { WorkOutcome } from './WorkOutcome'
@@ -21,6 +21,9 @@ import { Card } from '../../components/ui/card'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../components/ui/dropdown-menu'
 import { MobileConversationBack } from '../conversation/mobile/MobileConversationNavigation'
 import { focusFirst, useFocusHandoff } from './useFocusHandoff'
+import { LazyPart } from '../../core/SuspensePage'
+import { WorkConversation, preloadParts } from './lazyParts'
+import { preloadNow } from '../../core/preload'
 
 type DetailProps = {
   source: AgentWorkItem; revision: number
@@ -34,7 +37,6 @@ type DetailProps = {
   listError: string | null
   loading: boolean
   onDenied: () => void
-  onReadPreviewCancelled: () => void
   onRefresh: () => void; onClose: () => void; onUnread: () => void; onChanged: () => void; onReadState: (state: AgentAttentionReadState) => void
 }
 
@@ -159,10 +161,6 @@ export function DetailHeader({ title, compact, loading, onClose, onRefresh, unre
   </header>
 }
 
-function appendChildren(previous: AgentWorkItem | null, next: AgentWorkItem): AgentWorkItem {
-  return { ...next, runs: [...(previous?.runs ?? []), ...next.runs], reasons: [...(previous?.reasons ?? []), ...next.reasons], read_states: [...(previous?.read_states ?? []), ...next.read_states] }
-}
-
 /**
  * Reasons of every loaded child page. The server sends the work's own reasons
  * on the first page and each Run's reasons on that Run's page, so later pages
@@ -178,104 +176,23 @@ function loadedReasons(item: AgentWorkItem, childPage: AgentWorkItem | null): Ag
   })
 }
 
-function DetailLoader({ source, revision, restored, refreshToken, compact, listError, loading: listLoading, onRefresh, onClose, onUnread, onChanged, onReadState, onReadPreviewCancelled, onDenied }: DetailProps) {
+function DetailLoader({ source, revision, restored, refreshToken, compact, listError, loading: listLoading, onRefresh, onClose, onUnread, onChanged, onReadState, onDenied }: DetailProps) {
   const { t } = useAppTranslation()
-  const [item, setItem] = useState<AgentWorkItem | null>(restored ? source : null)
-  const [error, setError] = useState<string | null>(null)
-  const [retry, setRetry] = useState(0)
-  const loadedRetry = useRef(0)
-  const [loading, setLoading] = useState(false)
-  const scope = useConversationScope()
-  const cursorBusy = useRef(false)
-  const childRequest = useRef<AbortController | null>(null)
-  const itemRequest = useRef<AbortController | null>(null)
-  const [childPage, setChildPage] = useState<AgentWorkItem | null>(null)
-  const childPages = useRef(1)
   /**
    * Failed reauthorization removes everything read under the old access: the
    * item and loaded child pages. The header then
    * shows a generic title, never the list snapshot's title of denied work,
    * until an authorized read succeeds: a later offline or server failure
-   * does not prove access and keeps the title generic.
+   * does not prove access and keeps the title generic. Repeated refusals
+   * must not restart an unrelated Recent scan.
    */
-  const [denied, setDenied] = useState(false)
-  const deniedRef = useRef(false)
-  const removeProtected = useCallback(() => {
-    // Repeated refusals must not restart an unrelated Recent scan.
-    if (!deniedRef.current) onDenied()
-    deniedRef.current = true
-    setDenied(true)
-    setItem(null)
-    setChildPage(null)
-    childPages.current = 1
-  }, [onDenied])
-  useEffect(() => {
-    if (restored && retry === 0) return () => childRequest.current?.abort()
-    const controller = new AbortController()
-    itemRequest.current = controller
-    childRequest.current?.abort()
-    cursorBusy.current = true
-    setLoading(true)
-    void (async () => {
-      const target = { ...source.identity, space_id: source.space_id }
-      const next = await agentAttentionApi.item(target, { signal: controller.signal })
-      if (!controller.signal.aborted && (next.access_level !== 'full' || next.runs_next_cursor
-        || !next.operations.some(operation => operation.kind === 'open_session'))) onReadPreviewCancelled()
-      let children: AgentWorkItem | null = null
-      let cursor = next.runs_next_cursor, pages = 1
-      while (!controller.signal.aborted && pages < childPages.current && cursor) {
-        const page = await agentAttentionApi.item({ ...target, runs_cursor: cursor }, { signal: controller.signal })
-        children = appendChildren(children, page)
-        cursor = page.runs_next_cursor; pages++
-      }
-      if (controller.signal.aborted) return
-      childPages.current = pages
-      // Unrelated invalidations preserve content references; an explicit retry
-      // must also retry failed nested reads even if the summary did not change.
-      const attempt = retry + refreshToken
-      const retried = loadedRetry.current !== attempt
-      loadedRetry.current = attempt
-      setItem(current => !retried && JSON.stringify(current) === JSON.stringify(next) ? current : next)
-      setChildPage(current => JSON.stringify(current) === JSON.stringify(children) ? current : children)
-      setError(null)
-      deniedRef.current = false
-      setDenied(false)
-    })().catch(cause => {
-      if (!controller.signal.aborted) {
-        onReadPreviewCancelled()
-        const kind = failureKind(cause)
-        setError(kind)
-        if (kind === 'denied') removeProtected()
-      }
-    }).finally(() => { if (!controller.signal.aborted) { cursorBusy.current = false; setLoading(false) } })
-    return () => { controller.abort(); childRequest.current?.abort() }
-  }, [source.identity, source.space_id, revision, restored, retry, refreshToken, removeProtected, onReadPreviewCancelled])
-  const conflict = useCallback(() => setRetry(value => value + 1), [])
-  const readError = useCallback((cause: unknown) => {
-    onReadPreviewCancelled()
-    const kind = failureKind(cause)
-    setError(kind)
-    if (kind === 'denied') {
-      itemRequest.current?.abort()
-      childRequest.current?.abort()
-      setLoading(false)
-      removeProtected()
-    }
-  }, [removeProtected, onReadPreviewCancelled])
-  const moreChildren = async () => {
-    const cursor = childPage ? childPage.runs_next_cursor : item?.runs_next_cursor
-    if (!cursor || cursorBusy.current) return
-    cursorBusy.current = true
-    const controller = new AbortController()
-    childRequest.current = controller
-    try {
-      const next = await agentAttentionApi.item({ ...source.identity, space_id: source.space_id, runs_cursor: cursor }, { signal: controller.signal })
-      if (scope.signal?.aborted || controller.signal.aborted) return
-      childPages.current++
-      setChildPage(previous => appendChildren(previous, next))
-    } catch (cause) { if (!controller.signal.aborted && !scope.signal?.aborted) readError(cause) }
-    finally { if (childRequest.current === controller && !controller.signal.aborted) cursorBusy.current = false }
-  }
+  const { item, childPage, shown, error, denied, loading, more, reread, fail } = useWorkPages(source, {
+    opened: restored ? source : null, revision, attempt: refreshToken, onDenied,
+  })
+  // Opened before the page had idle time to fetch it, or by its own address: the code comes while the item is read.
+  // A work of which only a summary may be read shows none of it.
+  const talks = conversationTarget(source) !== null, readable = source.access_level === 'full'
+  useEffect(() => { if (readable) preloadNow(() => preloadParts(talks)) }, [readable, talks])
   // One header for the whole open, so Back keeps focus while the item loads or refreshes.
   const [unreadAction, setUnreadAction] = useState<UnreadAction | null>(null)
   const [resultsOpen, setResultsOpen] = useState(false)
@@ -297,28 +214,25 @@ function DetailLoader({ source, revision, restored, refreshToken, compact, listE
     {!item ? <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 md:p-4">
       {alerts}
       {!error && <p role="status" className="text-sm text-muted-foreground">{t('agent_work.loading')}</p>}
-    </div> : <ConversationScope spaceId={item.space_id}><DetailContent item={item} childPage={childPage} compact={compact} alerts={alerts} onUnreadAction={setUnreadAction}
-      onConflict={conflict} onUnread={onUnread} onChanged={onChanged} onReadState={onReadState} onReadError={readError} onReadPreviewCancelled={onReadPreviewCancelled}
-      onMoreChildren={() => void moreChildren()} /></ConversationScope>}
+    </div> : <ConversationScope spaceId={item.space_id} onPage><DetailContent item={item} shown={shown} childPage={childPage} compact={compact} alerts={alerts} onUnreadAction={setUnreadAction}
+      onConflict={reread} onUnread={onUnread} onChanged={onChanged} onReadState={onReadState} onReadError={fail}
+      onMoreChildren={() => void more()} /></ConversationScope>}
   </div>
 }
 
-function DetailContent({ item, childPage, compact, alerts, onUnreadAction, onConflict, onUnread, onChanged, onReadState, onReadError, onReadPreviewCancelled, onMoreChildren }: {
-  item: AgentWorkItem; childPage: AgentWorkItem | null; compact: boolean; alerts: ReactNode; onUnreadAction: (action: UnreadAction | null) => void; onConflict: () => void; onUnread: () => void; onChanged: () => void;
-  onReadState: (state: AgentAttentionReadState) => void; onReadError: (cause: unknown) => void; onReadPreviewCancelled: () => void; onMoreChildren: () => void
+function DetailContent({ item, shown, childPage, compact, alerts, onUnreadAction, onConflict, onUnread, onChanged, onReadState, onReadError, onMoreChildren }: {
+  item: AgentWorkItem; /** The item was read under the present access. */ shown: boolean; childPage: AgentWorkItem | null; compact: boolean; alerts: ReactNode; onUnreadAction: (action: UnreadAction | null) => void; onConflict: () => void; onUnread: () => void; onChanged: () => void;
+  onReadState: (state: AgentAttentionReadState) => void; onReadError: (cause: unknown) => void; onMoreChildren: () => void
 }) {
   const { t } = useAppTranslation()
-  const reading = useWorkReading(item, onConflict, onUnread, onReadState, onReadError, onReadPreviewCancelled, childPage?.read_states)
-  const messagesDisplayed = useCallback((ids: string[]) => {
-    reading.messagesDisplayed(ids)
-    if (item.runs_next_cursor || item.read_states.some(state => state.unread &&
-      (state.subject.kind !== 'message' || !ids.includes(state.subject.message_id)))) onReadPreviewCancelled()
-  }, [reading.messagesDisplayed, item.read_states, item.runs_next_cursor, onReadPreviewCancelled])
+  const reading = useWorkReading(item, shown, onConflict, onUnread, onReadState, onReadError, childPage?.read_states)
   const reasons = useMemo(() => loadedReasons(item, childPage), [item, childPage])
+  // Listing a decision shows it: that ends its unread, never the decision. A proposal the viewer has to decide is Needs action, not unread.
   useEffect(() => {
-    reading.confirm(state => (state.subject.kind === 'task' && item.identity.kind === 'task' && state.subject.task_id === item.identity.source_id)
-      || (state.subject.kind === 'task_merge' && reasons.some(reason => reason.kind === 'task_merge' && state.subject.kind === 'task_merge' && reason.merge_id === state.subject.merge_id)))
-  }, [reading.confirm, item.identity, reasons])
+    reading.confirm(({ subject }) => subject.kind === 'task' && item.identity.kind === 'task' && subject.task_id === item.identity.source_id
+      || subject.kind === 'task_merge' && reasons.some(reason => reason.kind === 'task_merge' && reason.merge_id === subject.merge_id)
+      || subject.kind === 'proposal' && item.group !== 'needs_you' && reasons.some(reason => reason.kind === 'proposal' && reason.proposal_id === subject.proposal_id))
+  }, [reading.confirm, item.identity, item.group, reasons])
   const conversation = item.operations.some(operation => operation.kind === 'open_session') && item.access_level === 'full'
   const sessionId = conversation ? conversationTarget(item)?.session_id : undefined
   // An authorized open question is shown in its original message as the detail opens.
@@ -334,7 +248,7 @@ function DetailContent({ item, childPage, compact, alerts, onUnreadAction, onCon
   const runRevision = useMemo(() => ({ item, childPage }), [item, childPage])
   const pendingControls = decisionRuns.size > 0 ? [...decisionRuns].map(runId => <Card key={runId} className="p-3" data-decision-run={runId}>
     <p className="text-sm font-medium">{t('conversation_ui.run.pending_action')}</p>
-    <ConversationRunControls runId={runId} reviewOnly onChanged={onChanged} onAuthorizationDisplayed={ids => reading.runDisplayed(runId, ids)} />
+    <ConversationRunControls runId={runId} reviewOnly onChanged={onChanged} onDecisionDisplayed={reading.decisionDisplayed} />
   </Card>) : undefined
   // A decision is shown at its existing controls: the conversation's decision card or the work's own.
   const locateDecision = useCallback((runId: string) => {
@@ -364,13 +278,13 @@ function DetailContent({ item, childPage, compact, alerts, onUnreadAction, onCon
       {located === 'located' && <p role="status" className="sr-only">{t('agent_work.question_located')}</p>}
       {reading.error && <p role="alert" className="text-xs text-destructive">{t(`agent_work.${reading.error}`)}</p>}
     </div>
-    {conversation && <AttentionViewingGroup value={reading.viewingGroup}><WorkConversation item={item} onMessagesDisplayed={messagesDisplayed} onReadError={onReadError} onChanged={onChanged} pendingControls={pendingControls}
-      locate={locate} onLocate={setLocated} /></AttentionViewingGroup>}
+    {conversation && <AttentionViewingGroup value={reading.viewingGroup}><LazyPart fallback={<p role="status" className="px-2 text-sm text-muted-foreground">{t('agent_work.loading')}</p>}><WorkConversation item={item} onMessagesDisplayed={reading.messagesDisplayed} onReadError={onReadError} onChanged={onChanged} pendingControls={pendingControls}
+      locate={locate} onLocate={setLocated} /></LazyPart></AttentionViewingGroup>}
     {/* A reply conversation already owns its turns and execution controls. */}
     {!conversation && <div className={cn('contents', (compact || conversation) && '*:mx-2')}>
     {item.access_level !== 'full' && <p className="text-xs text-muted-foreground">{t('agent_work.summary_only')}</p>}
     <section aria-label={t('agent_work.result')} className="min-h-0 flex-1 overflow-auto">
-      <WorkOutcome item={item} childPage={childPage} reasons={reasons} revision={runRevision} onDisplayed={reading.runDisplayed} onConfirm={reading.confirm} onChanged={onChanged} onMoreChildren={onMoreChildren} />
+      <WorkOutcome item={item} childPage={childPage} reasons={reasons} revision={runRevision} reading={reading} onChanged={onChanged} onMoreChildren={onMoreChildren} />
     </section>
     </div>}
     </div>

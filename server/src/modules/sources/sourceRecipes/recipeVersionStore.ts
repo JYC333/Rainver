@@ -259,7 +259,7 @@ export async function activateSourceRecipeVersionTx(
       `UPDATE source_channels SET status='active', fetch_frequency=$3, schedule_rule_json=$4::jsonb, updated_at=$5 WHERE id=$1 AND space_id=$2`,
       [channelId, input.spaceId, current?.fetch_frequency ?? "daily", JSON.stringify(schedule.scheduleRule ?? null), now],
     );
-    await syncChannelCollectionSchedule(db, channelId, { nextRunAt: schedule.nextRunAt, resume: true });
+    await syncChannelCollectionSchedule(db, channelId, { nextRunAt: schedule.nextRunAt });
   }
   return now;
 }

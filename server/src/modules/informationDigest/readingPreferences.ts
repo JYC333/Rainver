@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { lockSpaceRole } from '../spaces/writers.js';
+import { lockSpaceRole } from '../spaces/roleLock.js';
 import { ScopedSettingsStore, defineScopedSetting, spaceUserSettingsScopeId } from '../settings/scopedSettings.js';
 import { accessibleProjectIds, assertProjectReadable, assertProjectReadableLocked, lockProjectAudience } from '../projects/access.js';
 import { withQueryableTransaction, type Queryable, type SpaceUserIdentity } from '../routeUtils/common.js';

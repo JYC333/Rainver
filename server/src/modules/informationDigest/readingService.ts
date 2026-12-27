@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { lockReadingMutation } from '../sources/readingMutationAccess.js';
 import { withQueryableTransaction } from '../routeUtils/common.js';
 import {assertReadingChange,changeReadingState} from '../sources/goals/changeDelivery.js';
@@ -6,7 +7,9 @@ import { HttpError, type Queryable, type SpaceUserIdentity } from '../routeUtils
 import { assertProjectReadable } from '../projects/access.js';
 import { SourceReadingStateService } from '../sources/readingState.js';
 import { ReadingPreferences } from './readingPreferences.js';
-import { ReadingRepository } from './readingRepository.js';
+import { ReadingRepository, type ReadingRow } from './readingRepository.js';
+import { coverSnapshots } from '../sources/pdfOriginals.js';
+import { deletableItems } from '../sources/itemManagement.js';
 import { ReaderPositionStore } from '../reader/positions.js';
 import { liveProjectSupplyGrantIds } from '../informationCenter/repository.js';
 
@@ -15,38 +18,58 @@ export class ReadingService {
   constructor(private readonly db: Queryable) {}
   /** `privateLinks`: include the reader's own private Project links — only for a page shown to that person alone. */
   async list(identity: SpaceUserIdentity, input: ReadingQuery, projectId?: string, options: { privateLinks?: boolean } = {}): Promise<ReadingPage> {
-    if (projectId) await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
-    const enabled = await new ReadingPreferences(this.db).enabled(identity);
-    if (input.topic) await assertReadingTopicVisible(this.db, identity, input.topic, projectId, enabled);
     const scope = { space: identity.spaceId, user: identity.userId, view: input.view ?? 'pending', q: input.q ?? '', project: projectId ?? '', topic: input.topic ?? '', selection: input.topic_selection ?? 'all', sort: input.sort ?? 'newest', favorite: input.favorite ?? '', origin: projectId ? input.origin ?? '' : '' };
     const cursor = input.cursor ? decodeCursor(input.cursor) : null;
     if (cursor && Object.entries(scope).some(([key, value]) => cursor[key as keyof Cursor] !== value)) {
       throw new HttpError(422, 'Cursor belongs to another reading query');
     }
     const asOf = cursor?.asOf ?? new Date().toISOString();
+    const { items, total, more, fingerprint } = await this.page(identity, input, projectId, options, asOf, cursor ?? undefined, value => value === cursor?.fingerprint);
+    const last = items.at(-1);
+    return { items, total, next_cursor: more && last ? encodeCursor({ ...scope, fingerprint, asOf, at: last.opened_at ?? last.available_at, key: last.key }) : null };
+  }
+  /**
+   * The same page, continued from a place its caller keeps, in the list as of one
+   * time. `after` may be any point of the list's order, not only one of its rows:
+   * a page merged from several Spaces ends at one place for all of them. `check`
+   * is the page's fingerprint in short; given back as `after.check`, a changed
+   * one is 409 as for a cursor. As rows may lie between the last one shown and
+   * `after`, it also covers what could bring a row in there (`bindEntries`).
+   */
+  async listFrom(identity: SpaceUserIdentity, input: Omit<ReadingQuery, 'cursor'>, from: { asOf: string; after?: { at: string; key: string; check: string } }, options: { privateLinks?: boolean } = {}): Promise<Pick<ReadingPage, 'items' | 'total'> & { more: boolean; check: string }> {
+    const { items, total, more, fingerprint } = await this.page(identity, input, undefined, { ...options, bindEntries: true }, from.asOf, from.after, value => shortCheck(value) === from.after?.check);
+    return { items, total, more, check: shortCheck(fingerprint) };
+  }
+  private async page(identity: SpaceUserIdentity, input: Omit<ReadingQuery, 'cursor'>, projectId: string | undefined, options: { privateLinks?: boolean; bindEntries?: boolean },
+    asOf: string, after: { at: string; key: string } | undefined, unchanged: (fingerprint: string) => boolean) {
+    if (projectId) await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
+    const enabled = await new ReadingPreferences(this.db).enabled(identity);
+    if (input.topic) await assertReadingTopicVisible(this.db, identity, input.topic, projectId, enabled);
     const result = await new ReadingRepository(this.db).rows(identity, enabled, {
-      view: input.view ?? 'pending', q: input.q, projectId, asOf, before: cursor ? { at: cursor.at, key: cursor.key } : undefined, limit: (input.limit ?? 30) + 1,
+      view: input.view ?? 'pending', q: input.q, projectId, asOf, before: after && { at: after.at, key: after.key }, limit: (input.limit ?? 30) + 1,
       favorite: input.favorite, topic: input.topic, topicSelection: input.topic_selection ?? 'all', sort: input.sort ?? 'newest',
-      privateLinks: options.privateLinks,
+      privateLinks: options.privateLinks, bindEntries: options.bindEntries,
       supplyGrantIds: projectId ? await liveProjectSupplyGrantIds(this.db, identity.spaceId, projectId) : undefined,
       origin: projectId ? input.origin : undefined,
     });
-    if (cursor && cursor.fingerprint !== result.fingerprint) throw new HttpError(409, 'Reading access or membership changed; reload from the first page');
+    if (after && !unchanged(result.fingerprint)) throw new HttpError(409, 'Reading access or membership changed; reload from the first page');
     const limit = input.limit ?? 30;
     const page = result.rows.slice(0, limit);
     // The viewer's own Reader progress; private, read-only here.
     const progress = await new ReaderPositionStore(this.db).progressForSourceItems(identity, page.map(row => row.source_item_id));
+    const covers = await coverSnapshots(this.db, identity, page.filter(row => row.access_level === 'full').map(row => row.source_item_id));
+    // Only what belongs to the list: a personal item in the person's own reading, the Project's in a Project's. A row
+    // merged from several copies would still be there without one of them, and a topic change is not the item.
+    const own = (row: ReadingRow) => row.source_item_ids.length === 1 && !row.topic_change && (row.material_project_id ?? null) === (projectId ?? null);
+    const deletions = await deletableItems(this.db, identity, page.filter(own).map(row => row.source_item_id));
     const items = page.map(row => ({
       ...row,
+      cover_snapshot_id: covers.get(row.source_item_id) ?? null,
+      deletion: (own(row) && deletions.get(row.source_item_id)) || null,
       reading_progress: progress.get(row.source_item_id) ?? null,
       reader_origin: projectId ? 'project' as const : readingOrigin(row),
     }));
-    const last = items.at(-1);
-    return {
-      items, total: result.total,
-      next_cursor: result.rows.length > limit && last
-        ? Buffer.from(JSON.stringify({ ...scope, fingerprint: result.fingerprint, asOf, at: last.available_at, key: last.key })).toString('base64url') : null,
-    };
+    return { items, total: result.total, more: result.rows.length > limit && items.length > 0, fingerprint: result.fingerprint };
   }
   async requireState(identity: SpaceUserIdentity, itemId: string, change: ReadingStateRequest, projectId?: string, options: { privateLinks?: boolean } = {}) {
     if (projectId) await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
@@ -72,6 +95,9 @@ export class ReadingService {
     });
   }
 }
+/** 128 bits, as each of the three digests a fingerprint is made of. */
+const shortCheck = (fingerprint: string) => createHash('sha256').update(fingerprint).digest().subarray(0, 16).toString('base64url');
+const encodeCursor = (cursor: Cursor) => Buffer.from(JSON.stringify(cursor)).toString('base64url');
 function decodeCursor(value: string): Cursor {
   try {
     const c = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as Cursor;

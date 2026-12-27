@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mergeMessages } from '../ConversationSurface'
+import { mergeMessages } from '../conversationWindow'
 import { delegatedRunIds, messageRunIds, roomLiveRunAnchors } from '../roomTimeline'
 import { decidableByViewer } from '../ActionPreviewCard'
 import type { RoomMessage } from '../../../types/api'

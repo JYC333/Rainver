@@ -1,31 +1,30 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import {
-  chmod,
-  cp,
-  link,
-  lstat,
-  mkdir,
-  mkdtemp,
-  open,
-  readFile,
-  readdir,
-  stat,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { pruneMigrationArtifacts } from "../../db/migrationArtifacts.js";
+import { requestCheck, SCRUB_LIMITS, StorageAlerts, storedObjects, type StoredObject, type StoredObjects } from "../files/index.js";
 import type { InstanceOperationsPolicy } from "../settings/index.js";
-import { type BackupManifest, serializeManifest } from "./manifest.js";
+import { BackupArchives, tar } from "./archives.js";
+import { acquireBackupLock, BackupError, BackupInProgressError, prepareBackupRoot, type BackupLock } from "./lock.js";
+import { BACKUP_MANIFEST, INCREMENTAL_FORMAT, SELF_CONTAINED_FORMAT, STORAGE_MANIFEST, type BackupManifest, serializeManifest } from "./manifest.js";
+import { pgDump, readPgDumpVersion } from "./pgDump.js";
+import { openSnapshot, type DatabaseSnapshot } from "./snapshot.js";
+import { captureCopies, captureObjects, hashFile, listStorage, syncPath, type StorageEntry, type StorageFile } from "./storage.js";
+
+export { BackupError, BackupInProgressError } from "./lock.js";
 
 const execFileAsync = promisify(execFile);
 
 export const BACKUP_DATA_DIRS = ["storage", "artifacts", "config", "workspaces"] as const;
+/** Copied into every archive. The files under `storage/` are captured one by one. */
+const COPIED_DIRS = BACKUP_DATA_DIRS.filter((name) => name !== "storage");
+/** How long a backup waits for a removal of stored files, which holds the lock for half a minute at most. */
+const BACKUP_WAIT_MS = 60_000;
 const ALWAYS_EXCLUDED: Record<string, string> = {
   backups: "recursion prevention",
   cache: "ephemeral",
@@ -33,21 +32,6 @@ const ALWAYS_EXCLUDED: Record<string, string> = {
   "db/postgres": "live PostgreSQL data",
   secrets: "credential material; use ops/scripts/system/backup-credentials.sh",
 };
-const LOCK_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
-
-export class BackupError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "BackupError";
-  }
-}
-
-export class BackupInProgressError extends BackupError {
-  constructor(message = "backup already in progress") {
-    super(message);
-    this.name = "BackupInProgressError";
-  }
-}
 
 interface BackupEntry {
   name: string;
@@ -55,6 +39,26 @@ interface BackupEntry {
   created_at: string;
   size_bytes: number;
 }
+
+export interface BackupOptions {
+  /** Puts the bytes of `storage/` into the archive instead of beside it. */
+  selfContained?: boolean;
+  /** Another directory for the archive, which is then self-contained: its objects would not be there. */
+  output?: string;
+  /** What the archive's name begins with; its kind when absent. */
+  name?: string;
+}
+
+/** Files the database names were not there, or not as it names them. */
+class LostFilesError extends BackupError {
+  constructor(readonly lost: readonly StoredObject[]) {
+    super(`${lost.length} stored file(s) that the database names are missing or damaged; backup aborted`);
+  }
+}
+
+const FILES_LOST = "backup_files_lost";
+const FILES_OUTSIDE = "backup_files_outside";
+const ARCHIVES_UNREAD = "backup_archives_unread";
 
 export class BackupService {
   constructor(
@@ -67,56 +71,140 @@ export class BackupService {
       backup_retention_count: config.backupRetentionCount,
       backup_include_logs: config.backupIncludeLogs,
     },
+    private readonly log?: { warn(message: string): void },
   ) {}
 
-  async createBackup(kind: "auto" | "manual"): Promise<string> {
+  async createBackup(kind: "auto" | "manual", options: BackupOptions = {}): Promise<string> {
     if (!this.config.backupDatabaseUrl) {
       throw new BackupError(
         "BACKUP_DATABASE_URL is required; refusing to create an archive without a database snapshot",
       );
     }
     const backupRoot = resolve(this.config.backupRoot);
-    const dataRoot = resolve(this.config.rainverHome);
     await prepareBackupRoot(backupRoot);
 
-    const releaseLock = await acquireLock(join(backupRoot, ".backup.lock"));
+    const lock = await acquireBackupLock(backupRoot, "backup", { waitMs: BACKUP_WAIT_MS });
+    let written: { path: string; lostCovers: StoredObject[]; outside: number };
     try {
-      const archiveStem = join(backupRoot, `${kind}-${formatTimestamp(new Date())}`);
-
-      const staging = await mkdtemp(join(tmpdir(), "rainver-backup-staging-"));
-      const temporaryArchivePath = `${archiveStem}.tmp-${randomUUID()}`;
-      try {
-        const { included, excluded, warnings } = await this.stage(dataRoot, staging);
-        const versionMetadata = await this.versionMetadata();
-        const manifest: BackupManifest = {
-          backup_format: "rainver-backup.v1",
-          kind,
-          created_at: new Date().toISOString(),
-          source_root: dataRoot,
-          included_paths: included,
-          excluded_paths: excluded,
-          db_snapshot_method: "pg_dump_custom",
-          backup_interval_hours: this.policy.backup_interval_hours,
-          backup_retention_count: this.policy.backup_retention_count,
-          warnings,
-          ...versionMetadata,
-        };
-        await writeFile(join(staging, "backup_manifest.json"), serializeManifest(manifest), {
-          mode: 0o600,
-        });
-        await execFileAsync("tar", ["-czf", temporaryArchivePath, "-C", staging, "."], {
-          timeout: 600_000,
-        });
-        await execFileAsync("tar", ["-tzf", temporaryArchivePath], { timeout: 600_000 });
-        await chmodFile(temporaryArchivePath, 0o600);
-        return await publishArchive(temporaryArchivePath, archiveStem);
-      } finally {
-        await unlink(temporaryArchivePath).catch(() => undefined);
-        await rmDirSafe(staging);
-      }
+      written = await this.write(kind, options, backupRoot, lock);
+    } catch (error) {
+      await lock.release();
+      if (error instanceof LostFilesError) await this.reportLost(error.lost);
+      throw error;
     } finally {
-      await releaseLock();
+      await lock.release();
     }
+    await this.reportWritten(written.lostCovers, written.outside);
+    return written.path;
+  }
+
+  /** Writes and publishes one archive while the caller holds the lock. */
+  private async write(kind: "auto" | "manual", options: BackupOptions, backupRoot: string, lock: BackupLock): Promise<{ path: string; lostCovers: StoredObject[]; outside: number }> {
+    const dataRoot = resolve(this.config.rainverHome), directory = options.output ? resolve(options.output) : backupRoot;
+    const incremental = !options.selfContained && directory === backupRoot;
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const archiveStem = join(directory, `${options.name ?? kind}-${formatTimestamp(new Date())}`);
+    const temporaryArchivePath = `${archiveStem}.tmp-${randomUUID()}`;
+    const staging = await mkdtemp(join(tmpdir(), "rainver-backup-staging-"));
+    try {
+      const { stored, metadata } = await this.stageDatabase(staging);
+      const { included, excluded } = await this.stageDirectories(dataRoot, staging);
+
+      const files = await listStorage(dataRoot, stored.belongs);
+      const covered = this.covered(dataRoot, staging, stored);
+      // Before anything is copied, since a backup that fails is soon tried again.
+      const absent = lostFrom(covered.copies, files);
+      if (absent.length) throw new LostFilesError(absent);
+      const archives = new BackupArchives(backupRoot);
+      const capture = incremental ? captureObjects(archives.objects, await archives.newestEntries()) : captureCopies(staging);
+      const entries = await capture(files);
+      const lost = [...lostFrom(covered.copies, entries), ...await lostFromDirectories(covered.elsewhere)];
+      if (lost.length) throw new LostFilesError(lost);
+      const lostCovers = lostFrom(covered.covers, entries);
+
+      if (await pathExists(join(dataRoot, "storage"))) included.push(incremental ? `storage/ (${STORAGE_MANIFEST})` : "storage/");
+      else excluded.push("storage/ (not found)");
+      const warnings: string[] = [];
+      if (lostCovers.length) warnings.push(`${lostCovers.length} cover picture(s) were missing and will be drawn again`);
+      if (covered.outside) warnings.push(`${covered.outside} stored file(s) are not in this backup: ARTIFACT_STORAGE_ROOT is outside the directories that are backed up`);
+      const manifest: BackupManifest = {
+        backup_format: incremental ? INCREMENTAL_FORMAT : SELF_CONTAINED_FORMAT,
+        kind,
+        created_at: new Date().toISOString(),
+        source_root: dataRoot,
+        included_paths: included,
+        excluded_paths: excluded,
+        db_snapshot_method: "pg_dump_custom",
+        backup_interval_hours: this.policy.backup_interval_hours,
+        backup_retention_count: this.policy.backup_retention_count,
+        warnings,
+        ...metadata,
+      };
+      if (incremental) {
+        const lines = entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+        await writeFile(join(staging, STORAGE_MANIFEST), lines, { mode: 0o600 });
+        manifest.storage = {
+          files: entries.length, bytes: entries.reduce((sum, entry) => sum + entry.size, 0), manifest_sha256: createHash("sha256").update(lines).digest("hex"),
+        };
+      }
+      await writeFile(join(staging, BACKUP_MANIFEST), serializeManifest(manifest), { mode: 0o600 });
+
+      // Both manifests come first, so that they can be read without unpacking the rest.
+      const first = [BACKUP_MANIFEST, STORAGE_MANIFEST], names = await readdir(staging);
+      const members = [...first.filter((name) => names.includes(name)), ...names.filter((name) => !first.includes(name)).sort()];
+      await tar(["-czf", temporaryArchivePath, "-C", staging, ...members.map((name) => `./${name}`)]);
+      await tar(["-tzf", temporaryArchivePath]);
+      await chmod(temporaryArchivePath, 0o600);
+      await syncPath(temporaryArchivePath);
+      // Without the lock, an object of this archive may be gone already.
+      await lock.require();
+      const path = await publishArchive(temporaryArchivePath, archiveStem);
+      await syncPath(directory);
+      return { path, lostCovers, outside: covered.outside };
+    } finally {
+      await unlink(temporaryArchivePath).catch(() => undefined);
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
+
+  /** Which stored files this backup answers for: those below `storage/`, and those in a directory that is staged as a whole. */
+  private covered(dataRoot: string, staging: string, stored: StoredObjects): { copies: Expected[]; covers: Expected[]; elsewhere: Expected[]; outside: number } {
+    const copies: Expected[] = [], elsewhere: Expected[] = [];
+    const place = (object: StoredObject): Expected => ({ object, path: relative(dataRoot, object.path).split(sep).join("/") });
+    for (const expected of stored.copies.map(place)) {
+      const [top] = expected.path.split("/");
+      if (top === "storage") copies.push(expected);
+      else if ((COPIED_DIRS as readonly string[]).includes(top!)) elsewhere.push({ ...expected, path: join(staging, expected.path) });
+    }
+    return { copies, covers: stored.covers.map(place), elsewhere, outside: stored.copies.length - copies.length - elsewhere.length };
+  }
+
+  /** What only the instance admin can put right. It must not decide whether there is a backup. */
+  private async tell(say: (alerts: StorageAlerts, pool: ReturnType<typeof getDbPool>) => Promise<void>): Promise<void> {
+    if (!this.config.databaseUrl) return;
+    try {
+      const pool = getDbPool(this.config.databaseUrl);
+      await say(new StorageAlerts(this.config, pool, this.log), pool);
+    } catch (error) {
+      this.log?.warn(`[backups] could not report the state of the stored files: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** The lost files are looked at first by the next integrity check, which records those that are gone; the next backup goes on without them. */
+  private async reportLost(lost: readonly StoredObject[]): Promise<void> {
+    await this.tell((_alerts, pool) => requestCheck(pool, lost));
+    await this.tell((alerts) => alerts.raise(FILES_LOST, "The backup failed because stored files are lost",
+      `${lost.length} stored file(s) are missing or damaged, so no backup was written. They are checked within the hour, and backups then go on without those that are really gone. When more than ${SCRUB_LIMITS.losses} are lost, that check stops and records none, and no backup is written until an administrator has looked at the disk behind the storage and brought the files back.`));
+  }
+
+  private async reportWritten(lostCovers: readonly StoredObject[], outside: number): Promise<void> {
+    if (lostCovers.length) await this.tell((_alerts, pool) => requestCheck(pool, [], lostCovers));
+    await this.tell(async (alerts) => {
+      await alerts.clear(FILES_LOST);
+      if (!outside) return alerts.clear(FILES_OUTSIDE);
+      await alerts.raise(FILES_OUTSIDE, "Stored files are not in the backup",
+        `${outside} stored file(s) lie outside the directories a backup covers, because ARTIFACT_STORAGE_ROOT points elsewhere. Back that directory up separately.`);
+    });
   }
 
   async listBackups(): Promise<BackupEntry[]> {
@@ -142,17 +230,19 @@ export class BackupService {
     return entries;
   }
 
+  /** Deletes the automatic archives above the retention count, and then the stored objects that no archive names any more. */
   async pruneOldBackups(): Promise<string[]> {
     const backupRoot = resolve(this.config.backupRoot);
     await prepareBackupRoot(backupRoot);
-    let releaseLock: (() => Promise<void>) | null = null;
+    const pruned: string[] = [];
+    let lock: BackupLock | null = null, unread: string[];
     try {
-      releaseLock = await acquireLock(join(backupRoot, ".backup.lock"));
+      lock = await acquireBackupLock(backupRoot, "backup");
       const autoBackups = (await this.listBackups()).filter((entry) => entry.kind === "auto");
       const toPrune = autoBackups.slice(this.policy.backup_retention_count);
-      const pruned: string[] = [];
       for (const entry of toPrune) {
         const fullPath = join(backupRoot, entry.name);
+        await lock.require();
         try {
           await unlink(fullPath);
           pruned.push(fullPath);
@@ -160,28 +250,33 @@ export class BackupService {
           // Continue pruning later entries; one filesystem race must not abort retention cleanup.
         }
       }
-      return pruned;
+      ({ unread } = await new BackupArchives(backupRoot).pruneObjects(lock));
     } catch (error) {
       if (error instanceof BackupInProgressError) return [];
       throw error;
     } finally {
-      await releaseLock?.();
+      await lock?.release();
     }
+    await this.tell((alerts) => unread.length
+      ? alerts.raise(ARCHIVES_UNREAD, "Backup files that are no longer needed are kept",
+        `The backup cannot tell which stored files these archives need, so it deletes none: ${unread.slice(0, 5).join(", ")}${unread.length > 5 ? ` and ${unread.length - 5} more` : ""}. Move damaged archives out of the backup directory.`)
+      : alerts.clear(ARCHIVES_UNREAD));
+    return pruned;
   }
 
   async pruneMigrationArtifacts(warn?: (message: string) => void): Promise<string[]> {
     const backupRoot = resolve(this.config.backupRoot);
     await prepareBackupRoot(backupRoot);
-    let releaseLock: (() => Promise<void>) | null = null;
+    let lock: BackupLock | null = null;
     try {
-      releaseLock = await acquireLock(join(backupRoot, ".backup.lock"));
+      lock = await acquireBackupLock(backupRoot, "backup");
       return await pruneMigrationArtifacts(this.config.rainverHome, backupRoot, this.policy.backup_retention_count, {
         warn, appliedMigrations: await this.appliedMigrations(warn),
       });
     } catch (error) {
       if (error instanceof BackupInProgressError) return [];
       throw error;
-    } finally { await releaseLock?.(); }
+    } finally { await lock?.release(); }
   }
 
   /** This instance's applied history, so retention can resolve pairs it no longer needs. */
@@ -197,27 +292,28 @@ export class BackupService {
     }
   }
 
-  private async stage(
-    dataRoot: string,
-    staging: string,
-  ): Promise<{ included: string[]; excluded: string[]; warnings: string[] }> {
-    const included: string[] = [];
-    const excluded: string[] = [];
-    const warnings: string[] = [];
-
-    const dbDir = join(staging, "db");
+  /** Dumps the database and reads, in the same snapshot, which stored files it names. */
+  private async stageDatabase(staging: string): Promise<{ stored: StoredObjects; metadata: VersionMetadata }> {
+    const databaseUrl = this.config.backupDatabaseUrl!, dbDir = join(staging, "db");
     await mkdir(dbDir, { recursive: true });
-    const dumpPath = join(dbDir, "rainver.dump");
+    const snapshot = await openSnapshot(databaseUrl);
     try {
-      await pgDump(this.config.backupDatabaseUrl!, dumpPath);
-      included.push("db/rainver.dump (pg_dump_custom)");
-    } catch (error) {
-      throw new BackupError(
-        `pg_dump failed; backup aborted: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      try {
+        await pgDump(databaseUrl, join(dbDir, "rainver.dump"), snapshot.id);
+      } catch (error) {
+        throw new BackupError(`pg_dump failed; backup aborted: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return { stored: await storedObjects(snapshot.db, this.config), metadata: await this.versionMetadata(snapshot) };
+    } finally {
+      await snapshot.close();
     }
+  }
 
-    for (const dirname of BACKUP_DATA_DIRS) {
+  private async stageDirectories(dataRoot: string, staging: string): Promise<{ included: string[]; excluded: string[] }> {
+    const included: string[] = ["db/rainver.dump (pg_dump_custom)"];
+    const excluded: string[] = [];
+
+    for (const dirname of COPIED_DIRS) {
       const source = join(dataRoot, dirname);
       if (!(await pathExists(source))) {
         excluded.push(`${dirname}/ (not found)`);
@@ -248,39 +344,57 @@ export class BackupService {
       excluded.push(`${dirname}/ (${reason})`);
     }
 
-    return { included, excluded, warnings };
+    return { included, excluded };
   }
 
-  private async versionMetadata(): Promise<Pick<
-    BackupManifest,
-    | "app_version"
-    | "git_commit"
-    | "schema_migration_version"
-    | "schema_migration_checksum"
-    | "postgres_server_version"
-    | "pg_dump_version"
-  >> {
-    const databaseUrl = this.config.backupDatabaseUrl;
-    const [
-      git_commit,
-      schemaMigration,
-      postgres_server_version,
-      pg_dump_version,
-    ] = await Promise.all([
-      gitCommit(),
-      schemaMigrationVersion(databaseUrl),
-      postgresServerVersion(databaseUrl),
-      readPgDumpVersion(),
-    ]);
+  private async versionMetadata(snapshot: DatabaseSnapshot): Promise<VersionMetadata> {
+    const [git_commit, pg_dump_version] = await Promise.all([gitCommit(), readPgDumpVersion()]);
     return {
       app_version: this.config.appVersion,
       git_commit,
-      schema_migration_version: schemaMigration?.version ?? null,
-      schema_migration_checksum: schemaMigration?.checksum ?? null,
-      postgres_server_version,
+      schema_migration_version: snapshot.migration?.version ?? null,
+      schema_migration_checksum: snapshot.migration?.checksum ?? null,
+      postgres_server_version: snapshot.serverVersion,
       pg_dump_version,
     };
   }
+}
+
+type VersionMetadata = Pick<
+  BackupManifest,
+  | "app_version"
+  | "git_commit"
+  | "schema_migration_version"
+  | "schema_migration_checksum"
+  | "postgres_server_version"
+  | "pg_dump_version"
+>;
+
+/** A stored file and where this backup must hold it. */
+interface Expected {
+  object: StoredObject;
+  path: string;
+}
+
+/** The expected files that `found` lacks, or has with another size or, once it is read, another content. */
+function lostFrom(expected: readonly Expected[], found: readonly (StorageFile | StorageEntry)[]): StoredObject[] {
+  const byPath = new Map(found.map((file) => [file.path, file]));
+  return expected.filter(({ object, path }) => {
+    const file = byPath.get(path);
+    return !file || (object.bytes !== null && object.bytes !== file.size) || ("sha256" in file && object.sha256 !== null && object.sha256 !== file.sha256);
+  }).map(({ object }) => object);
+}
+
+async function lostFromDirectories(expected: readonly Expected[]): Promise<StoredObject[]> {
+  const lost: StoredObject[] = [];
+  for (const { object, path } of expected) {
+    const content = await hashFile(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!content || (object.bytes !== null && object.bytes !== content.size) || (object.sha256 !== null && object.sha256 !== content.sha256)) lost.push(object);
+  }
+  return lost;
 }
 
 export async function assertSafeBackupTree(root: string): Promise<void> {
@@ -309,8 +423,9 @@ export async function assertSafeBackupTree(root: string): Promise<void> {
 export async function runScheduledBackup(
   config: ServerConfig,
   policy?: InstanceOperationsPolicy,
+  log?: { warn(message: string): void },
 ): Promise<void> {
-  const service = new BackupService(config, policy);
+  const service = new BackupService(config, policy, log);
   await service.createBackup("auto");
   await service.pruneOldBackups();
 }
@@ -341,196 +456,6 @@ async function publishArchive(source: string, stem: string): Promise<string> {
   }
 }
 
-// Reserve the path before any asynchronous acquisition or stale-lock check.
-const LOCAL_LOCKS = new Set<string>();
-
-async function acquireLock(lockPath: string): Promise<() => Promise<void>> {
-  if (LOCAL_LOCKS.has(lockPath)) throw new BackupInProgressError();
-  LOCAL_LOCKS.add(lockPath);
-  try {
-    await acquireLockFile(lockPath);
-  } catch (error) {
-    LOCAL_LOCKS.delete(lockPath);
-    throw error;
-  }
-  let released = false;
-  return async () => {
-    if (released) return;
-    released = true;
-    await unlink(lockPath).catch(() => undefined);
-    LOCAL_LOCKS.delete(lockPath);
-  };
-}
-
-async function acquireLockFile(lockPath: string): Promise<void> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const content = `pid=${process.pid} acquired_at=${new Date().toISOString()}\n`;
-    try {
-      const handle = await open(lockPath, "wx", 0o600);
-      try {
-        await handle.writeFile(content);
-      } catch (error) {
-        await handle.close().catch(() => undefined);
-        await unlink(lockPath).catch(() => undefined);
-        throw error;
-      }
-      await handle.close();
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw error;
-      }
-      if (await removeStaleLock(lockPath)) continue;
-      throw new BackupInProgressError();
-    }
-  }
-  throw new BackupInProgressError();
-}
-
-async function removeStaleLock(lockPath: string, now = new Date()): Promise<boolean> {
-  let lockStat: Awaited<ReturnType<typeof stat>>;
-  try {
-    lockStat = await stat(lockPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-    throw error;
-  }
-
-  let content = "";
-  try {
-    content = await readFile(lockPath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-    throw error;
-  }
-
-  const parsed = parseLockContent(content);
-  // A same-process holder could not reach this check through the reservation.
-  // PID 1 is reused across container restarts.
-  const leftByPredecessor = parsed.pid === process.pid;
-  const pidAlive = parsed.pid === null ? null : leftByPredecessor ? false : isProcessAlive(parsed.pid);
-  const ageAnchor = parsed.acquiredAt ?? lockStat.mtime;
-  const staleByAge = now.getTime() - ageAnchor.getTime() > LOCK_STALE_AFTER_MS;
-  const stale = pidAlive === false || (pidAlive === null && staleByAge);
-  if (!stale) return false;
-
-  try {
-    await unlink(lockPath);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-    throw error;
-  }
-}
-
-function parseLockContent(content: string): { pid: number | null; acquiredAt: Date | null } {
-  const parts = new Map(
-    content
-      .trim()
-      .split(/\s+/)
-      .map((part) => {
-        const [key, ...valueParts] = part.split("=");
-        return [key, valueParts.join("=")] as const;
-      }),
-  );
-  const pidRaw = parts.get("pid");
-  const pid = pidRaw && /^\d+$/.test(pidRaw) ? Number(pidRaw) : null;
-  const acquiredRaw = parts.get("acquired_at");
-  const acquiredAt = acquiredRaw ? new Date(acquiredRaw) : null;
-  return {
-    pid: pid && Number.isSafeInteger(pid) && pid > 0 ? pid : null,
-    acquiredAt: acquiredAt && !Number.isNaN(acquiredAt.getTime()) ? acquiredAt : null,
-  };
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-/**
- * libpq's own connection-parameter environment variables (PostgreSQL docs,
- * "Environment Variables"). A URI query parameter maps onto one of these, so
- * pg_dump gets the URL's whole meaning — TLS mode and roots included — without
- * the URL, its password, or any of it on the command line.
- */
-const LIBPQ_PARAMETER_ENV: Readonly<Record<string, string>> = {
-  host: "PGHOST", hostaddr: "PGHOSTADDR", port: "PGPORT", dbname: "PGDATABASE", user: "PGUSER",
-  password: "PGPASSWORD", passfile: "PGPASSFILE", channel_binding: "PGCHANNELBINDING", service: "PGSERVICE",
-  options: "PGOPTIONS", application_name: "PGAPPNAME", sslmode: "PGSSLMODE", sslnegotiation: "PGSSLNEGOTIATION",
-  sslcompression: "PGSSLCOMPRESSION", sslcert: "PGSSLCERT", sslkey: "PGSSLKEY", sslcertmode: "PGSSLCERTMODE",
-  sslrootcert: "PGSSLROOTCERT", sslcrl: "PGSSLCRL", sslcrldir: "PGSSLCRLDIR", sslsni: "PGSSLSNI",
-  requirepeer: "PGREQUIREPEER", require_auth: "PGREQUIREAUTH", ssl_min_protocol_version: "PGSSLMINPROTOCOLVERSION",
-  ssl_max_protocol_version: "PGSSLMAXPROTOCOLVERSION", gssencmode: "PGGSSENCMODE", krbsrvname: "PGKRBSRVNAME",
-  gsslib: "PGGSSLIB", gssdelegation: "PGGSSDELEGATION", connect_timeout: "PGCONNECT_TIMEOUT",
-  client_encoding: "PGCLIENTENCODING", target_session_attrs: "PGTARGETSESSIONATTRS", load_balance_hosts: "PGLOADBALANCEHOSTS",
-};
-const LIBPQ_ENV_NAMES = new Set([...Object.values(LIBPQ_PARAMETER_ENV), "PGSYSCONFDIR", "PGSERVICEFILE", "PGTZ", "PGDATESTYLE"]);
-/** What pg_dump itself needs from the parent beyond libpq: lookup, locale, and `~/.postgresql` defaults. */
-const PG_DUMP_PROCESS_ENV = ["PATH", "HOME", "LANG", "LC_ALL", "LC_MESSAGES", "TZ", "TMPDIR"];
-
-/**
- * pg_dump's argv and a minimal environment for `databaseUrl`. The child gets
- * no provider keys or other server secrets; libpq variables already set for
- * the server keep their meaning and the URL's own parameters override them.
- * A parameter libpq does not define (node-postgres' `ssl=true` or
- * `sslmode=no-verify`) is refused rather than silently dropped, since dropping
- * a TLS setting downgrades the connection.
- */
-export function pgDumpInvocation(databaseUrl: string, dest: string, parentEnv: NodeJS.ProcessEnv = process.env): { args: string[]; env: Record<string, string> } {
-  let parsed: URL;
-  try {
-    parsed = new URL(databaseUrl.replace(/^postgresql\+psycopg:/, "postgresql:"));
-  } catch {
-    throw new BackupError("The backup database URL is not a valid PostgreSQL connection URI.");
-  }
-  if (parsed.protocol !== "postgresql:" && parsed.protocol !== "postgres:") {
-    throw new BackupError("The backup database URL must use the postgresql: scheme.");
-  }
-  const decode = (value: string) => {
-    try {
-      return decodeURIComponent(value);
-    } catch {
-      throw new BackupError("The backup database URL is not a valid PostgreSQL connection URI.");
-    }
-  };
-  const env: Record<string, string> = {};
-  for (const name of PG_DUMP_PROCESS_ENV) if (parentEnv[name] !== undefined) env[name] = parentEnv[name]!;
-  for (const name of LIBPQ_ENV_NAMES) if (parentEnv[name] !== undefined) env[name] = parentEnv[name]!;
-  const hostname = decode(parsed.hostname).replace(/^\[(.*)\]$/, "$1");
-  if (hostname) env.PGHOST = hostname;
-  if (parsed.port) env.PGPORT = parsed.port;
-  if (parsed.username) env.PGUSER = decode(parsed.username);
-  if (parsed.password) env.PGPASSWORD = decode(parsed.password);
-  const dbName = decode(parsed.pathname.replace(/^\//, ""));
-  if (dbName) env.PGDATABASE = dbName;
-  for (const [key, value] of parsed.searchParams) {
-    const name = LIBPQ_PARAMETER_ENV[key];
-    // Unknown to libpq (`ssl=true`) or argv-only (`sslpassword`, `keepalives`): never dropped, never put on argv.
-    if (!name) throw new BackupError(`The backup database URL parameter "${key}" has no libpq environment variable; pg_dump cannot honor it without putting it on the command line.`);
-    env[name] = value;
-  }
-  return { args: ["--no-password", "-Fc", "--no-owner", "--no-acl", "-f", dest], env };
-}
-
-export async function pgDump(databaseUrl: string, dest: string): Promise<void> {
-  const { args, env } = pgDumpInvocation(databaseUrl, dest);
-  await execFileAsync("pg_dump", args, { env, timeout: 300_000 });
-}
-
-async function readPgDumpVersion(): Promise<string | null> {
-  try {
-    const { stdout } = await execFileAsync("pg_dump", ["--version"], { timeout: 5_000 });
-    return stdout.match(/(\d+(?:\.\d+)*)/)?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
-
 async function gitCommit(): Promise<string | null> {
   try {
     const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { timeout: 10_000 });
@@ -539,45 +464,6 @@ async function gitCommit(): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-async function schemaMigrationVersion(
-  databaseUrl: string | null,
-): Promise<{ version: string; checksum: string } | null> {
-  if (!databaseUrl) return null;
-  const pool = getDbPool(normalizePostgresConnectionString(databaseUrl));
-  try {
-    const result = await pool.query<{ version: string; checksum: string }>(
-      `SELECT version, checksum
-         FROM server_schema_migrations
-        ORDER BY version DESC
-        LIMIT 1`,
-    );
-    const row = result.rows[0];
-    return row ? { version: row.version, checksum: row.checksum } : null;
-  } catch {
-    return null;
-  }
-}
-
-async function postgresServerVersion(databaseUrl: string | null): Promise<string | null> {
-  return queryBackupScalar(databaseUrl, "SHOW server_version");
-}
-
-async function queryBackupScalar(databaseUrl: string | null, sql: string): Promise<string | null> {
-  if (!databaseUrl) return null;
-  const pool = getDbPool(normalizePostgresConnectionString(databaseUrl));
-  try {
-    const result = await pool.query(sql);
-    const value = result.rows[0] ? Object.values(result.rows[0])[0] : null;
-    return value === null || value === undefined ? null : String(value);
-  } catch {
-    return null;
-  }
-}
-
-function normalizePostgresConnectionString(databaseUrl: string): string {
-  return databaseUrl.replace(/^postgresql\+psycopg:/, "postgresql:");
 }
 
 function formatTimestamp(date: Date): string {
@@ -595,18 +481,4 @@ async function pathExists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-async function prepareBackupRoot(path: string): Promise<void> {
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  await chmod(path, 0o700);
-}
-
-async function chmodFile(path: string, mode: number): Promise<void> {
-  await chmod(path, mode);
-}
-
-async function rmDirSafe(path: string): Promise<void> {
-  const { rm } = await import("node:fs/promises");
-  await rm(path, { recursive: true, force: true });
 }

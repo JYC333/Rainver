@@ -8,7 +8,7 @@ import {
   briefingWorld, output, outputValue,
 } from "./support/briefingFixture.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { informationDigestModule } from "../src/modules/informationDigest/index.js";
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import { ReadingPreferences } from "../src/modules/informationDigest/readingPreferences.js";
 import { goalPresentationTitleSql } from "../src/modules/sources/goals/presentation.js";
 import { personalBriefingScope } from "../src/modules/informationDigest/briefing/personalScope.js";
@@ -21,7 +21,7 @@ import { automationTargetHandlerRegistry } from "../src/modules/automations/targ
 import { registerInformationDigestAutomationTarget } from "../src/modules/informationDigest/automationTarget.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { PostRunFinalizationService } from "../src/modules/runs/finalizationService.js";
-import { runSettlement } from "../src/modules/runs/runSettlement.js";
+import { runSettlement } from "../src/composition/runSettlement.js";
 
 const db = useTestDatabase(import.meta.filename);
 const w = briefingWorld(db);

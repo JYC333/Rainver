@@ -1,7 +1,14 @@
+import { getDatabaseReadAuthority } from "../../db/readAuthority.js";
+import { domainRunGated, domainRunReadable, projectDomainRunLevel, readVisibleRunRows } from "./visibleRunRead.js";
+import { isPendingLiveInputMessage, readLatestRunAttempt, readRunRecord, RUN_READ_COLUMNS, RUN_READ_SOURCE } from "./runRecordRead.js";
+import { domainRunAccessLevel } from "./runAccessProjection.js";
+import { observingWaitOf } from "./observingWait.js";
 import { hasPendingRoomPrompt } from "../hosts/threadDispatchInputs.js";
-import { prepareQueuedRoomResume, checkDelegatedStandingContext } from "./roomResume.js";
+import { checkDelegatedStandingContext } from "./delegatedStandingContext.js";
+import { runExecutionPolicy } from "./executionPolicyRuntime.js";
 import { withResumeCheck } from "./resumeCheck.js";
-import { roomAgentUseSql, conversationAgentParticipatesSql, lockRoomExecutionAuthority, runExecutionPlacement } from "../rooms/agentUsageSql.js";
+import { lockRoomExecutionAuthority } from "../rooms/agentUsageSql.js";
+import { roomAgentUseSql, conversationAgentParticipatesSql, runExecutionPlacement } from "../access/roomExecutionAccess.js";
 import {OperationError} from '../systemActions/operations/errors.js';
 import {recordPreparedRunCreation,assertPreparedFreshRunUnlinked,preparedRunTerminalOwner,lockRunProposalTransitions} from '../systemActions/operations/proposalTransitions.js';
 import { randomUUID } from "node:crypto";
@@ -17,10 +24,10 @@ import {
 } from "./evidenceRedaction.js";
 import {PgConversationRuntimeSessionRepository} from '../sessions/conversationRuntimeSessionRepository.js';
 import { assertProjectInSpace } from "../projects/access.js";
-import { contentAccessLevelSql, contentReadSql, projectReadAccessSql, proposalReadSql, roomConversationAudienceSql, roomRunReadAccessSql, runReadSql } from "../access/contentAccessSql.js";
+import { contentAccessLevelSql, contentReadSql, contentWithheldSql, roomRunReadAccessSql, runReadSql, runRowReadSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
-import { RUN_TERMINAL_STATUS_VALUES } from "@rainver/protocol";
+import { contentRowDecision } from "../access/contentRowAccess.js";
+import { RUN_TERMINAL_STATUS_VALUES, type DelegatedRunLink } from "@rainver/protocol";
 import { RUN_CANCELLATION_RECONCILE_JOB, SUPERSEDED_AGENT_RUN_JOB } from "../jobs/agentRunGeneration.js";
 import type { RecoveryCursor } from "./recoveryCursor.js";
 import type { ContentAccessDecision, ContentAccessLevel } from "../access/contentAccessTypes.js";
@@ -34,7 +41,6 @@ import {
 } from "./runRepositoryHelpers.js";
 import {
   type ModelProviderSummaryRecord,
-  type ProposalSummaryRecord,
   type Queryable,
   type DelegatedChildRunCreateInput,
   RunCreateValidationError,
@@ -51,6 +57,7 @@ import {
   type RunRecord,
   type AgentRunRecord,
   type RunAttemptRecord,
+  type VisibleRunRead,
   type VisibleRunRecord,
   type RuntimeProfileSelectionSource,
   type RunStepDetailRecord,
@@ -72,16 +79,22 @@ import {
   type RunContractSnapshotInput,
 } from "./contractSnapshot.js";
 import { assertBudgetSourcesAvailable, checkRunBudget } from "./budgetEnforcement.js";
-import { independentPoolOrNull, withQueryableTransaction } from "../routeUtils/common.js";
-import { gmailDigestRunAdmits, gmailDigestRunContext, gmailDigestRunTools } from "../sources/gmail/gmailDigests.js";
+import { dateIso, HttpError, independentPoolOrNull, withQueryableTransaction } from "../routeUtils/common.js";
+import { readerQuestionOf } from "./readerQuestionContract.js";
+import { gmailDigestRunContext } from "./gmailDigestContract.js";
+import { gmailDigestRunTools } from "../systemActions/gmailDigestToolAllowance.js";
+import { checkRunExecutionAuthorization, type RunExecutionAuthorization, type RunExecutionCandidate } from "./executionAuthorization.js";
 import { conversationInheritance, NO_CONVERSATION_INHERITANCE, persistConversationInheritance } from "./contextTaint.js";
-import { isolatingSensitiveReads } from "./sensitiveRuntimeProfile.js";
+import { isolatingSensitiveReads } from "./sensitiveReadIsolation.js";
 import type { VerificationResultRecord } from "./verification/types.js";
 import { PgUsageRepository } from "../usage/repository.js";
 import { buildRunToolGrants } from "../systemActions/runToolGrants.js";
-import { pluginToolPins, runAudience, scenarioOrigin, type RunScenario } from "../plugins/dataAccess.js";
-import { lockPluginRoleAgentAdmission, pluginOfAgentRole, pluginRoleAgentRefusal } from "../plugins/agentRoleAdmission.js";
+import { pluginToolPins } from "../plugins/dataAccess.js";
+import { runAudience } from "../plugins/runAudience.js";
+import { scenarioOrigin, type RunScenario } from "../plugins/scenarioOrigin.js";
+import { lockPluginRoleAgentAdmission, pluginOfAgentRole } from "../plugins/agentRoleAdmission.js";
 import { isHardTerminalRunStatus } from "./orchestrationResults.js";
+import type { InterruptionReason } from "./runInterruption.js";
 import { agentHostResetGenerationSql, agentHostResetLockKey, launchRecordResetSql } from "../hosts/agentHostResetGeneration.js";
 
 /** How many transactions a launch's bind judges in before an unsettled judgement is answered (`LaunchResumeGuard.unsettled`). */
@@ -128,7 +141,6 @@ export {
   RunCreateValidationError,
   type ArtifactSummaryRecord,
   type ModelProviderSummaryRecord,
-  type ProposalSummaryRecord,
   type QueryResult,
   type Queryable,
   type DelegatedChildRunCreateInput,
@@ -198,13 +210,6 @@ export class PgRunRepository {
 
   constructor(private readonly db: Queryable,private readonly config?:ServerConfig) {
     this.usageRepository = new PgUsageRepository(db);
-  }
-
-  private async withRunUsage(run: RunRecord): Promise<RunRecord> {
-    return {
-      ...run,
-      usage: await this.usageRepository.summarizeRunUsage(run.space_id, run.project_id, [run.id]),
-    };
   }
 
   private async withRunsUsage<T extends RunRecord>(runs: T[]): Promise<T[]> {
@@ -299,7 +304,7 @@ export class PgRunRepository {
           USING recovered_runs run
           WHERE execution_lock.run_id = run.id
        )
-       SELECT id, space_id FROM recovered_runs`,
+       SELECT id, space_id, status, error_json FROM recovered_runs`,
       [
         cutoff,
         completedAt,
@@ -311,6 +316,9 @@ export class PgRunRepository {
       ],
     );
     await transitions.finish();
+    // An Automation's Run orphaned or cancelled here ends its run record too (ADR 0040): it never stays running.
+    {const{automationAgentRunTerminal}=await import('./automationRunRecords.js');
+     for(const row of result.rows as unknown as {id:string;status:string;error_json:unknown}[])await automationAgentRunTerminal(db,row);}
     return result.rowCount ?? result.rows.length;
       });}catch(error){
         if((error as {code?:string}).code==='55P03')continue;
@@ -577,6 +585,12 @@ export class PgRunRepository {
     /** The bounded task's capability identity; never a routing requirement. */
     capability_id?: string | null;
     contract_snapshot?: RunContractSnapshotInput;
+    /**
+     * The Run whose turn caused this task, when it is not a person's own request: every origin gate
+     * (`effectiveRunTrigger`) — credential spend included — then answers for its root, so the task
+     * spends and writes only as that turn could. Must be a Run of the same Space.
+     */
+    parent_run_id?: string | null;
   }): Promise<{ id: string; space_id: string; execution_kind: "provider_task"; status: string }> {
     return withQueryableTransaction(this.db, async (db) => {
       const now = new Date().toISOString();
@@ -588,6 +602,10 @@ export class PgRunRepository {
         );
       }
       if(input.session_id)await new PgRunRepository(db).assertOptionalSpaceRef("sessions",input.session_id,input.space_id,"Session");
+      const parent = input.parent_run_id
+        ? (await db.query<{ id: string; root_run_id: string | null }>("SELECT id, root_run_id FROM runs WHERE id=$1 AND space_id=$2", [input.parent_run_id, input.space_id])).rows[0]
+        : null;
+      if (input.parent_run_id && !parent) throw new Error("Parent Run of a queued ProviderTask Run not found in this Space");
       const result = await db.query<{
         id: string;
         space_id: string;
@@ -599,19 +617,20 @@ export class PgRunRepository {
            run_type, trigger_origin, status, mode, prompt, instruction,
            instructed_by_user_id, owner_user_id, visibility, access_level,
            required_sandbox_level, contract_snapshot_json, project_id, capability_id,
-           created_at, updated_at, session_id
+           created_at, updated_at, session_id, parent_run_id, root_run_id
          ) VALUES (
            $1, $2, NULL, NULL, 'provider_task',
            $3, $4, 'queued', 'live', $5, $6,
            $7, $7, $12, 'full',
            'none', $8::jsonb, $9, $10,
-           $11, $11, $13
+           $11, $11, $13, $14, $15
          ) RETURNING id, space_id, execution_kind, status`,
         [
           randomUUID(), input.space_id, input.run_type, input.trigger_origin,
           input.prompt, input.instruction ?? null, input.user_id,
           JSON.stringify(contractSnapshot), input.project_id ?? null,
           input.capability_id ?? null, now, input.visibility ?? "space_shared", input.session_id ?? null,
+          parent?.id ?? null, parent ? parent.root_run_id ?? parent.id : null,
         ],
       );
       const row = result.rows[0];
@@ -957,9 +976,6 @@ export class PgRunRepository {
       // A scheduled Gmail digest Run reads its frozen window and nothing else; nobody is there to approve a request.
       : gmailDigestRunContext({ contract_snapshot_json: contractSnapshot })
         ? declaredToolGrants.filter((grant) => gmailDigestRunTools(gmailDigestRunContext({ contract_snapshot_json: contractSnapshot })!).includes(grant.action_id))
-      // A withdrawn private Gmail check (ADR 0033 §6) never gets a tool; such a Run is refused before dispatch.
-      : (contractSnapshot.workflow_input_json as {gmail_private_check?:unknown}|undefined)?.gmail_private_check
-        ? []
       : ((contractSnapshot.workflow_input_json as {source_goal?:{purpose?:string};material_processing?:unknown}|undefined)?.source_goal?.purpose==='collect'||!!(contractSnapshot.workflow_input_json as {material_processing?:unknown}|undefined)?.material_processing)
         ? declaredToolGrants.filter(grant=>grant.action_id==='source.material.submit'||(!!(contractSnapshot.workflow_input_json as {material_processing?:{investigation?:boolean}}|undefined)?.material_processing?.investigation&&grant.action_id==='source.material.investigate')) : declaredToolGrants;
     const pluginPins = pluginToolPins(this.config, toolGrants);
@@ -1232,37 +1248,7 @@ export class PgRunRepository {
   }
 
   async getRun(spaceId: string, runId: string): Promise<RunRecord | null> {
-    const result = await this.db.query<RunRecord>(
-      `SELECT r.id, r.space_id, r.agent_id, r.agent_version_id,
-              r.execution_kind, r.runtime_key,
-              a.name AS agent_name,
-              r.run_role, r.requested_runtime_profile_id,
-              r.runtime_profile_id, r.runtime_profile_selection_source,
-              av.system_prompt AS system_prompt,
-              r.run_type, r.status, r.mode, r.prompt,
-              r.instruction, r.project_folder_id, r.workspace_location_id, r.trust_mode, r.host_task_thread_id, r.session_id, r.parent_run_id,
-              r.root_run_id, r.run_group_id, r.delegation_id,
-              r.project_id, r.scheduled_at, r.runtime_key, r.capability_id,
-              r.capabilities_json, r.model_provider_id, r.model_override_json, r.required_sandbox_level,
-              r.runtime_profile_snapshot_json, r.permission_snapshot_json,
-              COALESCE(r.runtime_profile_snapshot_json->'runtime_config_json', '{}'::jsonb) AS runtime_config_json,
-              r.contract_snapshot_json, r.workflow_version_id, r.route_decision_id,
-              r.trigger_origin, r.instructed_by_user_id, r.instructed_by_agent_id, r.error_message,
-              r.error_json, r.output_json, r.started_at,
-              r.ended_at, r.created_at, r.updated_at, r.owner_user_id, r.visibility, r.access_level,
-              r.has_context_taint, r.context_taint_json
-         FROM runs r
-         LEFT JOIN agent_versions av
-           ON av.id = r.agent_version_id
-          AND av.space_id = r.space_id
-          AND av.agent_id = r.agent_id
-         LEFT JOIN agents a
-           ON a.id = r.agent_id
-          AND a.space_id = r.space_id
-        WHERE r.space_id = $1 AND r.id = $2`,
-      [spaceId, runId],
-    );
-    return result.rows[0] ? this.withRunUsage(result.rows[0]) : null;
+    return readRunRecord(this.db, spaceId, runId);
   }
 
   async getAgentRun(spaceId: string, runId: string): Promise<AgentRunRecord | null> {
@@ -1271,46 +1257,97 @@ export class PgRunRepository {
   }
 
   /**
-   * The Room rule and the content rule, in the shape a single-row read needs:
-   * a non-member gets a 404 rather than a silently filtered row.
-   *
-   * It calls `roomRunReadAccessSql` rather than restating it. Do not
-   * hand-write the join, and do not omit the Room rule from `listRuns`.
-   * One definition is what keeps the list and this path in agreement.
+   * The Tasks each Run worked on, by their canonical TaskRun links, limited to
+   * those the viewer may read: a link never reveals a Task. A Run with none is absent.
    */
-  /**
-   * The Tasks a Run worked on, by their canonical TaskRun links, limited to
-   * those the viewer may read: a link never reveals a Task.
-   */
-  async linkedTasksForViewer(spaceId: string, runId: string, userId: string): Promise<Array<{ id: string; title: string }>> {
-    const result = await this.db.query<{ id: string; title: string }>(
-      `SELECT t.id, t.title
+  async linkedTasksForViewer(spaceId: string, runIds: readonly string[], userId: string): Promise<Map<string, Array<{ id: string; title: string }>>> {
+    if (runIds.length === 0) return new Map();
+    const result = await this.db.query<{ run_id: string; id: string; title: string }>(
+      `SELECT tr.run_id, t.id, t.title
          FROM task_runs tr
          JOIN tasks t ON t.id = tr.task_id AND t.space_id = tr.space_id
-        WHERE tr.space_id = $1 AND tr.run_id = $2
+        WHERE tr.space_id = $1 AND tr.run_id = ANY($2::varchar[])
           AND ${contentReadSql("task", "t", "$3")}
         ORDER BY tr.created_at ASC, t.id ASC`,
-      [spaceId, runId, userId],
+      [spaceId, runIds, userId],
     );
-    return result.rows;
+    const linked = new Map<string, Array<{ id: string; title: string }>>();
+    for (const { run_id, ...task } of result.rows) linked.set(run_id, [...linked.get(run_id) ?? [], task]);
+    return linked;
   }
 
+  /**
+   * The Runs of a set this viewer can read now, each under the same gates:
+   * the content rule and its Room in the statement that reads the rows
+   * (`runRowReadSql`; do not hand-write either, and do not omit the Room rule
+   * from `listRuns`, so a list and this path agree), then its domain's own
+   * (`domainRunReadable`). A Run that is not there, belongs to another Space
+   * or is refused by any gate is absent, so no caller can tell these apart. A
+   * domain gate that fails is that Run's answer alone (`error`).
+   *
+   * However many Runs it names, a set costs one read of the Runs and one of
+   * their usage; only a domain gate still asks for its own Run.
+   */
+  async getVisibleRuns(spaceId: string, userId: string, runIds: readonly string[]): Promise<Map<string, VisibleRunRead>> {
+    if (runIds.length === 0) return new Map();
+    const reads = await readVisibleRunRows(getDatabaseReadAuthority(this.db)?.run, this.db, spaceId, userId, runIds);
+    const readable = [...reads.values()].flatMap(read => "run" in read ? [read.run] : []);
+    for (const run of await this.withRunsUsage(readable)) reads.set(run.id, { run });
+    return reads;
+  }
+
+  /** One Run as `getVisibleRuns` reads it; null is the 404 its reader gets. */
   async getVisibleRun(spaceId: string, userId: string, runId: string): Promise<VisibleRunRecord | null> {
-    const roomReadable = await this.db.query<{ allowed: boolean }>(
-      `SELECT ${roomRunReadAccessSql("$2", "$1", "$3")} AS allowed`,
-      [spaceId, runId, userId],
+    const read = (await this.getVisibleRuns(spaceId, userId, [runId])).get(runId);
+    if (!read) return null;
+    if ("error" in read) throw read.error;
+    return read.run;
+  }
+
+  /** Those of these Runs an Agent delegated and this viewer can read (the gates of `getVisibleRuns`). */
+  async listDelegatedRunLinks(spaceId: string, userId: string, runIds: readonly string[]): Promise<DelegatedRunLink[]> {
+    if (runIds.length === 0) return [];
+    const { rows } = await this.db.query<RunRecord>(
+      `SELECT r.*
+         FROM runs r
+        WHERE r.space_id = $1 AND r.id = ANY($2::varchar[])
+          AND r.delegation_id IS NOT NULL AND r.parent_run_id IS NOT NULL
+          AND ${runRowReadSql("$3")}
+        ORDER BY r.created_at, r.id`,
+      [spaceId, runIds, userId],
     );
-    if (!roomReadable.rows[0]?.allowed) return null;
-    const decision = await contentDecisionFromDb(
-      this.db,
-      { spaceId, userId },
-      "run",
-      runId,
-    );
-    if (decision === "deny") return null;
-    const run = await this.getRun(spaceId, runId);
-    if(run && !await domainRunReadable(this.db,run,userId))return null;
-    return run ? { ...run, effective_access_level: domainRunAccessLevel(run, decision) } : null;
+    const links: DelegatedRunLink[] = [];
+    for (const run of rows) {
+      if (!await domainRunReadable(getDatabaseReadAuthority(this.db)?.run, this.db, run, userId)) continue;
+      links.push({
+        id: run.id, delegation_id: run.delegation_id!, parent_run_id: run.parent_run_id!, agent_id: run.agent_id ?? null,
+        instructed_by_agent_id: run.instructed_by_agent_id ?? null, status: run.status,
+        created_at: dateIso(run.created_at)!, ended_at: dateIso(run.ended_at),
+      });
+    }
+    return links;
+  }
+
+  /**
+   * A Run whose turn this person follows or stops: one they can read, or the question about a PDF that they asked
+   * themself, which no other read shows (`withheldPredicate`). To read it they must still read the document.
+   */
+  async getFollowedRun(spaceId: string, userId: string, runId: string, { toRead }: { toRead: boolean }): Promise<VisibleRunRecord | null> {
+    const run = await this.getVisibleRun(spaceId, userId, runId);
+    if (run) return run;
+    const { rows: [question] } = await this.db.query<VisibleRunRecord>(
+      `SELECT ${RUN_READ_COLUMNS}, 'full' AS effective_access_level FROM ${RUN_READ_SOURCE}
+        WHERE r.space_id = $1 AND r.id = $2 AND r.owner_user_id = $3 AND r.instructed_by_user_id = $3 AND ${contentWithheldSql("run", "r")}
+          AND EXISTS (SELECT 1 FROM space_memberships member WHERE member.space_id = r.space_id AND member.user_id = $3 AND member.status = 'active')`,
+      [spaceId, runId, userId]);
+    const document = question && readerQuestionOf(question)?.document;
+    if (!document) return null;
+    if (toRead) {
+      const { readableFileVersion } = await import("../files/index.js");
+      try { await readableFileVersion(this.db, { spaceId: document.space_id, userId }, document.version_id); }
+      catch (error) { if (error instanceof HttpError && error.statusCode === 404) return null; throw error; }
+    }
+    return question;
   }
 
   async listActiveRoomRunIds(spaceId: string, userId: string, roomId: string, sessionId: string): Promise<string[]> {
@@ -1326,40 +1363,9 @@ export class PgRunRepository {
     );
     const ids: string[] = [];
     for (const run of result.rows) {
-      if (await domainRunReadable(this.db, run, userId)) ids.push(run.id);
+      if (await domainRunReadable(getDatabaseReadAuthority(this.db)?.run, this.db, run, userId)) ids.push(run.id);
     }
     return ids;
-  }
-
-  /**
-   * What a conversation directory's `is_running` rests on, from one read: the
-   * unfinished agent Runs of each conversation that are not held for review
-   * (the predicate of `conversationHasUnfinishedAgentsSql(s, false)`), each
-   * with the database-owned `status_version` it had in this read. `runs` names
-   * them only when the viewer can read every one; otherwise it is null and only
-   * `running` is said, so no unreadable Run is named.
-   */
-  async conversationRunningRuns(spaceId: string, userId: string, sessionIds: readonly string[]): Promise<Map<string, { running: boolean; runs: Array<{ run_id: string; status_version: number }> | null }>> {
-    const out = new Map(sessionIds.map(id => [id, { running: false, runs: [] as Array<{ run_id: string; status_version: number }> | null }]));
-    if (!sessionIds.length) return out;
-    const result = await this.db.query<RunRecord & { conversation_id: string; sql_readable: boolean; status_version: number }>(
-      `SELECT s.id AS conversation_id, r.*, (${runReadSql("$3")}) AS sql_readable
-         FROM unnest($2::varchar[]) AS s(id)
-         JOIN runs r ON r.space_id = $1
-          AND (r.session_id = s.id OR r.run_group_id IN (
-            SELECT g.id FROM agent_run_groups g WHERE g.space_id = $1 AND g.session_id = s.id))
-        WHERE r.execution_kind = 'agent' AND r.status <> ALL($4::varchar[])
-        ORDER BY r.created_at, r.id`,
-      [spaceId, sessionIds, userId, [...RUN_TERMINAL_STATUS_VALUES, "waiting_for_review"]],
-    );
-    for (const { conversation_id: id, sql_readable: readable, ...run } of result.rows) {
-      const entry = out.get(id)!;
-      entry.running = true;
-      if (!entry.runs) continue;
-      if (readable && await domainRunReadable(this.db, run as RunRecord, userId)) entry.runs.push({ run_id: run.id, status_version: run.status_version });
-      else entry.runs = null;
-    }
-    return out;
   }
 
   /**
@@ -1370,7 +1376,7 @@ export class PgRunRepository {
    * because oversight is audit and must not become a route to copy out.
    */
   async ownRunBodyLevel(run: Pick<RunRecord, "id" | "space_id" | "contract_snapshot_json">, userId: string): Promise<ContentAccessDecision> {
-    const decision = await contentDecisionFromDb(this.db, { spaceId: run.space_id, userId }, "run", run.id, { includeOversight: false });
+    const decision = await contentRowDecision(this.db, { spaceId: run.space_id, userId }, "run", run.id, { includeOversight: false });
     return decision === "deny" ? "deny" : domainRunAccessLevel(run, decision);
   }
 
@@ -1435,7 +1441,12 @@ export class PgRunRepository {
     );
     const readable:VisibleRunRecord[]=[];
     const at:number[]=[];
-    for(const [index,run] of result.rows.entries())if(await domainRunReadable(this.db,run,filters.user_id)){readable.push({...run,effective_access_level:domainRunAccessLevel(run,run.effective_access_level)});at.push(index);}
+    for (const [index, run] of result.rows.entries()) {
+      const level = await projectDomainRunLevel(getDatabaseReadAuthority(this.db)?.run, this.db, run, filters.user_id, run.effective_access_level);
+      if (level === null) continue;
+      readable.push({ ...run, effective_access_level: level });
+      at.push(index);
+    }
     // The page read before the domain gate dropped any Run: a caller scanning past this page continues from there.
     if(filters.scan){filters.scan.raw=result.rows.length;filters.scan.at=at;}
     return this.withRunsUsage(readable);
@@ -1446,21 +1457,23 @@ export class PgRunRepository {
     return this.db;
   }
 
-  async getModelProviderSummary(
+  /** The Providers of a set that this Space may use, by id; one it may not use (or no longer) is absent. */
+  async getModelProviderSummaries(
     spaceId: string,
-    providerId: string | null | undefined,
-  ): Promise<ModelProviderSummaryRecord | null> {
-    if (!providerId) return null;
+    providerIds: ReadonlyArray<string | null | undefined>,
+  ): Promise<Map<string, ModelProviderSummaryRecord>> {
+    const ids = [...new Set(providerIds.filter((id): id is string => Boolean(id)))];
+    if (ids.length === 0) return new Map();
     const result = await this.db.query<ModelProviderSummaryRecord>(
       `SELECT p.id, p.name, p.provider_type, p.default_model, p.enabled, p.credential_id
          FROM model_provider_space_grants g
          JOIN model_providers p ON p.id = g.provider_id
         WHERE g.space_id = $1
-          AND g.provider_id = $2
+          AND g.provider_id = ANY($2::varchar[])
           AND g.enabled = TRUE`,
-      [spaceId, providerId],
+      [spaceId, ids],
     );
-    return result.rows[0] ?? null;
+    return new Map(result.rows.map((provider) => [provider.id, provider]));
   }
 
   async getChatRunResult(
@@ -1553,45 +1566,6 @@ export class PgRunRepository {
   }
 
   /**
-   * The non-staged Proposals a finished Run created that this viewer can
-   * read, with the same report-derived title withholding as the Proposal collection.
-   */
-  async listProposalSummaries(
-    spaceId: string,
-    runId: string,
-    viewerUserId: string,
-  ): Promise<ProposalSummaryRecord[]> {
-    const result = await this.db.query<ProposalSummaryRecord & { payload_json: unknown }>(
-      `SELECT proposal.id, proposal.space_id, proposal.proposal_type,
-              proposal.status, proposal.title, proposal.visibility, proposal.payload_json,
-              proposal.created_at, proposal.preview, proposal.urgency,
-              proposal.review_deadline, proposal.expires_at,
-              proposal.created_by_run_id
-         FROM proposals proposal
-         JOIN runs run
-           ON run.id = proposal.created_by_run_id
-          AND run.space_id = proposal.space_id
-        WHERE proposal.space_id = $1
-          AND proposal.created_by_run_id = $2
-          AND proposal.status <> 'staged'
-          AND run.status IN ('succeeded', 'failed', 'degraded', 'cancelled', 'orphaned')
-          AND ${proposalReadSql("$3", "proposal")}
-        ORDER BY proposal.created_at ASC, proposal.id ASC`,
-      [spaceId, runId, viewerUserId],
-    );
-    if (result.rows.length === 0) return [];
-    const { proposalDisplayWithheld, withheldProposalTitle } = await import("../retrieval/proposalReportRelease.js");
-    const summaries: ProposalSummaryRecord[] = [];
-    for (const { payload_json, ...summary } of result.rows) {
-      if (await proposalDisplayWithheld(this.db, { spaceId, userId: viewerUserId }, {
-        proposal_type: summary.proposal_type, payload_json,
-      })) summary.title = withheldProposalTitle(summary.proposal_type);
-      summaries.push(summary);
-    }
-    return summaries;
-  }
-
-  /**
    * The children of a Run that this viewer can read — the same content, Room
    * and domain read gates as `getVisibleRun` — and the rest are not listed.
    * Each carries the viewer's effective access level: a caller that reads a
@@ -1619,7 +1593,7 @@ export class PgRunRepository {
     for (const row of result.rows) {
       if (domainRunGated(row)) {
         const full = await this.getRun(spaceId, row.id);
-        if (!full || !await domainRunReadable(this.db, full, viewerUserId)) continue;
+        if (!full || !await domainRunReadable(getDatabaseReadAuthority(this.db)?.run, this.db, full, viewerUserId)) continue;
       }
       readable.push({ ...row, effective_access_level: domainRunAccessLevel(row, row.effective_access_level) });
     }
@@ -2144,16 +2118,16 @@ export class PgRunRepository {
         if(agentStatus!=="active")return refused({error_code:"agent_not_active",error_message:"This Agent was stopped, so the Run was not started."});
       }
       if(candidate&&(placement?.room_id||companionPlugin)){
-        const authorization=await new PgRunRepository(db,this.config).checkRunExecutionAuthorization(candidate);
+        const authorization=await checkRunExecutionAuthorization(db, this.config, candidate);
         if(!authorization.allowed)return refused(authorization);
       }
-    if (candidate && (gmailDigestRunContext(candidate) || gmailPrivateCheckIdOf(candidate.contract_snapshot_json))) {
-      const authorization = await new PgRunRepository(db, this.config).checkRunExecutionAuthorization(candidate);
+    if (candidate && gmailDigestRunContext(candidate)) {
+      const authorization = await checkRunExecutionAuthorization(db, this.config, candidate);
       if (!authorization.allowed) return refused(authorization);
     }
     const preparing = candidate?.status === "queued" && hasPendingRoomPrompt(candidate);
-    if (preparing && !await prepareQueuedRoomResume(db, candidate, placement?.room_id ?? null, this.config)) {
-      return unclaimed();
+    if (preparing) {
+      if (!await runExecutionPolicy(this.config).prepareRoomResume(db, candidate, placement?.room_id ?? null)) return unclaimed();
     }
     if (candidate?.delegation_id && candidate.status === "queued") await checkDelegatedStandingContext(db, candidate);
     const attemptId = randomUUID();
@@ -2295,8 +2269,6 @@ export class PgRunRepository {
       const row = selected.rows[0];
       if (!row) return null;
       const declared = Array.isArray(row.capabilities_json) ? row.capabilities_json : [];
-      // A Run of the withdrawn private Gmail check (ADR 0033 §6) is never rebound or dispatched.
-      if (gmailPrivateCheckIdOf(row.contract_snapshot_json)) return null;
       // Work Context binding may change the selected AgentVersion, but a
       // scenario allowance belongs to the place where the Run was opened.
       // Preserve the snapshotted allowance instead of silently replacing it
@@ -2352,113 +2324,8 @@ export class PgRunRepository {
     });
   }
 
-  async checkRunExecutionAuthorization(
-    run: Pick<
-      RunRecord,
-      | "space_id"
-      | "instructed_by_user_id"
-      | "project_id"
-      | "project_folder_id"
-      | "run_group_id"
-    > & Partial<Pick<RunRecord, "agent_id" | "session_id" | "id" | "contract_snapshot_json" | "owner_user_id" | "visibility">>,
-  ): Promise<{ allowed: boolean; error_code?: string; error_message?: string }> {
-    // A Run of the withdrawn private Gmail check (ADR 0033 §6) ends before dispatch: Gmail is read in the
-    // conversation itself now, and nothing delivers such a Run's answer any more.
-    if (gmailPrivateCheckIdOf(run.contract_snapshot_json)) {
-      return { allowed: false, error_code: "gmail_private_check_withdrawn", error_message: "This earlier private Gmail check was withdrawn; ask in the conversation instead." };
-    }
-    // A digest delivery starts only while its consent and its conversation's whole audience still admit it
-    // (the same rule as the scheduler, every Gmail send and settlement); a refusal settles the delivery.
-    if (gmailDigestRunContext(run)) {
-      const admitted = run.id && run.instructed_by_user_id
-        ? await gmailDigestRunAdmits(this.db, { spaceId: run.space_id, ownerUserId: run.instructed_by_user_id, runId: run.id })
-        : { ok: false as const, code: "gmail_digest_unavailable" as const };
-      if (!admitted.ok) {
-        return { allowed: false, error_code: admitted.code, error_message: admitted.code === "gmail_digest_audience_not_owner"
-          ? "Automatic application updates run only in the mailbox owner's own private conversation, so they were not run here."
-          : admitted.code === "gmail_digest_audience_outside_project"
-          ? "Someone who reads this conversation does not work in its Project, so this Gmail digest was not run."
-          : admitted.code === "gmail_digest_rule_changed"
-          ? "This automatic application update was started for an earlier version of its rule or model, so it was not run; its mail waits for the current one."
-          : admitted.code === "gmail_digest_agent_not_in_project"
-          ? "Its Agent is no longer on the Project's Agent list, so this Gmail automation was not run."
-          : "This Gmail digest no longer has permission to run." };
-      }
-    }
-    // A plugin's companion Agent runs only in a Project and Room where its plugin is set up now.
-    const pluginAgent = await pluginRoleAgentRefusal(this.db, this.config, run);
-    if (pluginAgent) return { allowed: false, ...pluginAgent };
-    if (!run.instructed_by_user_id) return { allowed: true };
-    // Where the Run executes: the one resolution claim, companion admission and
-    // plugin entry use, so a Run with or without a Run Group is decided by the
-    // same Room and conversation. Inside a Room the instructing person must be an
-    // active member who reads that conversation (its frozen audience) and the
-    // Agent usable there (`roomAgentUseSql`: an active Room Agent, through the
-    // person's content read of it or a live Room grant). Reading the Agent
-    // alone never admits it into a Room, and a Room grant never reads it.
-    const placement = await runExecutionPlacement(this.db, run.space_id, run);
-    const result = await this.db.query<{ allowed: boolean }>(
-      `SELECT (
-          EXISTS (
-            SELECT 1
-              FROM space_memberships membership
-             WHERE membership.space_id = $1
-               AND membership.user_id = $2
-               AND membership.status = 'active'
-          )
-          AND (
-            $3::varchar IS NULL
-            OR ${projectReadAccessSql("$1", "$3", "$2")}
-          )
-          AND (
-            $4::varchar IS NULL
-            OR EXISTS (
-              SELECT 1
-                FROM room_user_members room_member
-               WHERE room_member.room_id = $4
-                 AND room_member.space_id = $1
-                 AND room_member.user_id = $2
-                 AND room_member.status = 'active'
-            )
-          )
-          AND ($7::varchar IS NULL OR ${roomConversationAudienceSql("$1", "$7", "$2")})
-          AND (
-            $5::varchar IS NULL
-            OR EXISTS (
-              SELECT 1
-                FROM project_folders execution_folder
-               WHERE execution_folder.id = $5
-                 AND execution_folder.space_id = $1
-                 AND execution_folder.project_id = $3
-                 AND execution_folder.status = 'active'
-            )
-          )
-          AND ($6::varchar IS NULL OR $7::varchar IS NULL OR ${conversationAgentParticipatesSql("$1", "$7", "$6")})
-          AND ($6::varchar IS NULL OR EXISTS (
-            SELECT 1 FROM agents execution_agent
-             WHERE execution_agent.id = $6 AND execution_agent.space_id = $1
-               AND execution_agent.status = 'active'
-               AND (($4::varchar IS NULL AND ${contentReadSql("agent", "execution_agent", "$2")})
-                 OR ($4::varchar IS NOT NULL AND ${roomAgentUseSql("execution_agent", "$2", "$4")}))
-          ))
-        ) AS allowed`,
-      [
-        run.space_id,
-        run.instructed_by_user_id,
-        run.project_id,
-        placement.room_id,
-        run.project_folder_id,
-        run.agent_id ?? null,
-        placement.session_id,
-      ],
-    );
-    return result.rows[0]?.allowed
-      ? { allowed: true }
-      : {
-          allowed: false,
-          error_code: "run_execution_authorization_revoked",
-          error_message: "Run execution authorization is no longer active.",
-        };
+  checkRunExecutionAuthorization(run: RunExecutionCandidate): Promise<RunExecutionAuthorization> {
+    return checkRunExecutionAuthorization(this.db, this.config, run);
   }
 
   async updateRunSandboxLevel(input: {
@@ -2626,6 +2493,8 @@ export class PgRunRepository {
       ],
     );
     if(transitions)await transitions.finish();
+    // An Automation's Agent or Workflow Run: its run record ends with it (ADR 0040, `automations/workRunRecords.ts`).
+    if(result.rows[0]){const{automationAgentRunTerminal}=await import('./automationRunRecords.js');await automationAgentRunTerminal(db,result.rows[0]);}
     return result.rows[0] ?? null;
     });
   }
@@ -2736,18 +2605,7 @@ export class PgRunRepository {
   }
 
   async getLatestRunAttempt(spaceId: string, runId: string): Promise<RunAttemptRecord | null> {
-    const result = await this.db.query<RunAttemptRecord>(
-      `SELECT id, space_id, run_id, attempt_number, status,
-              started_at, ended_at, last_activity_at,
-              cancel_requested_at, cancel_confirmed_at, exit_code,
-              error_code, error_json, launch_id, launch_isolation_json->>'host_id' AS launch_host_id, created_at, updated_at
-         FROM run_attempts
-        WHERE space_id = $1 AND run_id = $2
-        ORDER BY attempt_number DESC
-        LIMIT 1`,
-      [spaceId, runId],
-    );
-    return result.rows[0] ?? null;
+    return readLatestRunAttempt(this.db, spaceId, runId);
   }
 
   async listRunAttempts(spaceId: string, runId: string): Promise<RunAttemptRecord[]> {
@@ -3038,13 +2896,20 @@ export class PgRunRepository {
     resume_instruction: string | null;
     depends_on_run_ids: string[];
     paused_at: string;
+    /** Messages a wake was for and did not get to answer (it failed); the next resume carries them again. */
+    unanswered_message_ids?: string[];
   }): Promise<{
     status: "waiting" | "ready" | "run_not_running" | "dependencies_changed" | "dependency_cycle";
     dependency_statuses: Array<{ id: string; status: string }>;
     delivered_run_ids?: string[];
     current_status?: string;
   }> {
-    const dependsOnRunIds = [...new Set(input.depends_on_run_ids)];
+    // A coordinator woken for a person's message still owes the wait it was
+    // woken from: whatever it waits for now is added to it, and it always parks,
+    // because only its next resume gives it the results and write access back.
+    const held = observingWaitOf((await this.db.query<{ output_json: unknown }>(
+      `SELECT output_json FROM runs WHERE space_id = $1 AND id = $2`, [input.space_id, input.run_id])).rows[0] ?? {});
+    const dependsOnRunIds = [...new Set([...(held?.depends_on_run_ids ?? []), ...input.depends_on_run_ids])];
     if (dependsOnRunIds.length === 0 || dependsOnRunIds.includes(input.run_id)) {
       return { status: "dependencies_changed", dependency_statuses: [] };
     }
@@ -3085,7 +2950,7 @@ export class PgRunRepository {
           current_status: current.status,
         };
       }
-      if (lockedDependencies.rows.every((dependency) => isHardTerminalRunStatus(dependency.status))) {
+      if (!held && lockedDependencies.rows.every((dependency) => isHardTerminalRunStatus(dependency.status))) {
         return { status: "ready", dependency_statuses: lockedDependencies.rows,
           delivered_run_ids: Array.isArray(current.delivered) ? current.delivered : [] };
       }
@@ -3138,10 +3003,11 @@ export class PgRunRepository {
         // This wait, as distinct from the Run's earlier and later ones: a resume
         // read for one round never wakes the next (`requeueWaitingDependencyRun`).
         round_id: randomUUID(),
-        scope: input.scope,
-        reason: input.reason,
-        resume_instruction: input.resume_instruction,
+        scope: held?.scope === "own_delegations" ? held.scope : input.scope,
+        reason: input.reason ?? held?.reason ?? null,
+        resume_instruction: input.resume_instruction ?? held?.resume_instruction ?? null,
         depends_on_run_ids: dependsOnRunIds,
+        ...(input.unanswered_message_ids?.length ? { unanswered_message_ids: input.unanswered_message_ids } : {}),
       });
       const updated = await db.query<{ id: string }>(
         `WITH parked AS (
@@ -3189,6 +3055,29 @@ export class PgRunRepository {
   }
 
   /**
+   * The turn a person's message woke (`observingWait.ts`) ended without waiting
+   * again: the Run goes back to the wait it was woken from, plus whatever it
+   * delegated meanwhile. Null when this Run was not in such a turn.
+   */
+  async parkObservingRunAgain(run: RunRecord, input: { answered: boolean; paused_at: string }): Promise<"waiting" | null> {
+    const held = observingWaitOf(run);
+    if (!held || !run.run_group_id) return null;
+    const started = await this.db.query<{ id: string }>(
+      `SELECT child.id FROM run_delegations delegation
+         JOIN runs child ON child.id = delegation.child_run_id AND child.space_id = delegation.space_id
+        WHERE delegation.space_id = $1 AND delegation.parent_run_id = $2 AND child.run_group_id = $3
+          AND child.status NOT IN ('succeeded','failed','degraded','cancelled','orphaned')`,
+      [run.space_id, run.id, run.run_group_id]);
+    const parked = await this.parkRunForDependencyResults({
+      run_id: run.id, space_id: run.space_id, run_group_id: run.run_group_id,
+      scope: held.scope, reason: held.reason, resume_instruction: held.resume_instruction,
+      depends_on_run_ids: started.rows.map(row => row.id), paused_at: input.paused_at,
+      ...(input.answered ? {} : { unanswered_message_ids: held.message_ids }),
+    });
+    return parked.status === "waiting" ? "waiting" : null;
+  }
+
+  /**
    * A parked Host-thread Run resumes the ACP session it parked in. Its
    * `host_thread.runtime_session_id` was written at creation; once an attempt
    * has started a session, the next attempt must ask for that one, or the CLI
@@ -3201,12 +3090,21 @@ export class PgRunRepository {
    * thread's pointer does not name yet is resumed with network only on it
    * (`networkedResumeVerdict`, ADR 0036 §11–§13); with no reporting nonce, or
    * one no attempt of this Run carries now, it is recorded as unknown (null).
+   *
+   * An interrupted attempt (`interrupted`: the subscription limit, or a server
+   * restart whose lost launch the Host confirmed stopped) records its session
+   * the same way, while the Run is still `running` in that very launch: before
+   * it goes terminal, because the Supervisor may then requeue it under the Run
+   * row's lock, where the reset fence below can no longer be taken first. What
+   * the Run was in is kept beside it (`runs/runInterruption.ts`). A session
+   * the Run joined rather than opened keeps the launch evidence it had.
    */
   async recordParkedHostThreadSession(input: {
     run_id: string;
     space_id: string;
     vendor_session_id: string;
     launch_id?: string | null;
+    interrupted?: { reason: InterruptionReason; context_window: { used: number; size: number } | null } | null;
   }): Promise<void> {
     // Serialized with a reset of this Agent's state on the Host (ADR 0036 §16): the park and its retirement judgement
     // are one transaction under the reset's advisory lock (`agentHostResetLockKey`), taken shared before any row. The
@@ -3231,22 +3129,48 @@ export class PgRunRepository {
       for (const key of fences.rows.map((row) => agentHostResetLockKey(row.key_host, row.agent_id)).sort()) {
         await tx.query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [key]);
       }
-      await tx.query(
-        `UPDATE runs
-            SET model_override_json = jsonb_set(
-                  jsonb_set(model_override_json, '{host_thread,runtime_session_id}', to_jsonb($3::text)),
-                  '{host_thread,runtime_session_launch}',
+      const launchRecord = `jsonb_build_object('runtime_session_launch',
                   COALESCE((SELECT attempt.launch_isolation_json || jsonb_build_object('attempt_id', attempt.id)
                               FROM run_attempts attempt
                              WHERE attempt.space_id = $1 AND attempt.run_id = $2 AND attempt.launch_id = $4::varchar
-                               AND jsonb_typeof(attempt.launch_isolation_json) = 'object'), 'null'::jsonb)),
-                updated_at = now()
-          WHERE space_id = $1 AND id = $2
-            AND host_task_thread_id IS NOT NULL
-            AND jsonb_typeof(model_override_json->'host_thread') = 'object'
-            AND status IN ('waiting_for_dependency', 'waiting_for_review')`,
-        [input.space_id, input.run_id, input.vendor_session_id, input.launch_id ?? null],
-      );
+                               AND jsonb_typeof(attempt.launch_isolation_json) = 'object'), 'null'::jsonb))`;
+      if (input.interrupted) {
+        const startedSession = `(model_override_json #>> '{host_thread,runtime_session_id}' IS DISTINCT FROM $3::text
+                  OR model_override_json #> '{host_thread,interrupted,started_session}' IS NOT DISTINCT FROM 'true'::jsonb)`;
+        await tx.query(
+          `UPDATE runs
+              SET model_override_json = jsonb_set(model_override_json, '{host_thread}', (model_override_json->'host_thread')
+                    || jsonb_build_object('runtime_session_id', $3::text, 'interrupted',
+                         jsonb_build_object('started_session', ${startedSession}, 'context_window', $5::jsonb, 'reason', $6::text))
+                    || CASE WHEN ${startedSession} THEN ${launchRecord} ELSE '{}'::jsonb END),
+                  updated_at = now()
+            WHERE space_id = $1 AND id = $2
+              AND host_task_thread_id IS NOT NULL
+              AND jsonb_typeof(model_override_json->'host_thread') = 'object'
+              -- Neither a WeChat reply nor a handoff candidate is ever retried (\`PgRunSupervisor.supervise\`).
+              AND model_override_json->'wechat_reply' IS DISTINCT FROM 'true'::jsonb
+              AND model_override_json #>> '{host_thread,handoff_candidate}' IS NULL
+              AND status = 'running'
+              -- Only the launch the Run is in now: a successor may already be running when a lost one is settled.
+              AND $4::varchar = (SELECT latest.launch_id FROM run_attempts latest
+                WHERE latest.space_id = $1 AND latest.run_id = $2 ORDER BY latest.attempt_number DESC LIMIT 1)`,
+          [input.space_id, input.run_id, input.vendor_session_id, input.launch_id ?? null,
+            JSON.stringify(input.interrupted.context_window), input.interrupted.reason],
+        );
+      } else {
+        await tx.query(
+          `UPDATE runs
+              SET model_override_json = jsonb_set(model_override_json, '{host_thread}',
+                    ((model_override_json->'host_thread') - 'interrupted'::text)
+                    || jsonb_build_object('runtime_session_id', $3::text) || ${launchRecord}),
+                  updated_at = now()
+            WHERE space_id = $1 AND id = $2
+              AND host_task_thread_id IS NOT NULL
+              AND jsonb_typeof(model_override_json->'host_thread') = 'object'
+              AND status IN ('waiting_for_dependency', 'waiting_for_review')`,
+          [input.space_id, input.run_id, input.vendor_session_id, input.launch_id ?? null],
+        );
+      }
       // A park reported after a reset of this Agent's state on the launch's Host (the Run waited for review, which the
       // reset admits, while its launch was still reporting): the session is in a profile the reset archived. Its frozen
       // record already refuses the resume (`networkedResumeVerdict`, ADR 0036 §15); it is also retired on its thread, as
@@ -3290,6 +3214,8 @@ export class PgRunRepository {
      * Run's next wait with the previous round's results.
      */
     expected_wait?: { round_id: string | null; depends_on_run_ids: string[] };
+    /** Woken for a person's message only, still owing this wait (`observingWait.ts`). */
+    observe?: { message_ids: string[] };
   }): Promise<RunRecord | null> {
     const resumeJson = sanitizeEvidenceJson({
       waiting_for_results_resume: {
@@ -3305,8 +3231,9 @@ export class PgRunRepository {
               output_json = jsonb_set(
                 COALESCE(output_json, '{}'::jsonb),
                 '{waiting_for_results}',
-                COALESCE(output_json->'waiting_for_results', '{}'::jsonb)
+                (COALESCE(output_json->'waiting_for_results', '{}'::jsonb) - 'observe' - 'unanswered_message_ids')
                   || jsonb_build_object('status', 'resumed')
+                  || CASE WHEN $9::jsonb IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('observe', $9::jsonb) END
                   || CASE WHEN $7::jsonb IS NULL THEN '{}'::jsonb
                           ELSE jsonb_build_object('delivered_run_ids', $7::jsonb) END,
                 true
@@ -3360,6 +3287,7 @@ export class PgRunRepository {
         input.model_override_json ? JSON.stringify(input.model_override_json) : null,
         input.delivered_run_ids ? JSON.stringify(input.delivered_run_ids) : null,
         input.expected_wait ? JSON.stringify(input.expected_wait) : null,
+        input.observe ? JSON.stringify(input.observe) : null,
       ],
     );
     return result.rows[0] ?? null;
@@ -3632,30 +3560,8 @@ export class PgRunRepository {
    * Appends one Run event. Returns null only for an event of an attempt a
    * retry has superseded (`input.attempt_number`), which is dropped.
    */
-  /** A command-authorized live Message on the currently executing attempt.
-   * Ordinary Messages cannot replace a Run's immutable triggering Message. */
   async isPendingLiveInputMessage(spaceId: string, runId: string, messageId: string, userId: string): Promise<boolean> {
-    const result = await this.db.query<{ allowed: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM run_events event
-         JOIN runs run ON run.id=event.run_id AND run.space_id=event.space_id
-         JOIN invocation_snapshots snapshot
-           ON snapshot.delivery_id=event.metadata_json->>'binding_id'
-          AND snapshot.invocation_id=event.run_id AND snapshot.space_id=event.space_id
-         JOIN actors actor ON actor.id=event.actor_id AND actor.space_id=event.space_id
-         WHERE event.space_id=$1 AND event.run_id=$2 AND actor.user_id=$4 AND actor.actor_type='user' AND actor.status='active'
-           AND event.event_type='action_invoked' AND event.status='pending' AND event.metadata_json->>'action_name'='run.live_input'
-           AND event.metadata_json->>'message_id'=$3 AND run.status='running'
-           AND event.attempt_number IS NOT DISTINCT FROM
-             (SELECT MAX(attempt_number) FROM run_attempts WHERE space_id=$1 AND run_id=$2)
-           AND NOT EXISTS (
-             SELECT 1 FROM run_events settled WHERE settled.space_id=event.space_id AND settled.run_id=event.run_id
-               AND settled.event_type='action_completed' AND settled.metadata_json->>'action_name'='run.live_input'
-               AND settled.metadata_json->>'message_id'=$3 AND settled.event_index>event.event_index
-           )
-       ) AS allowed`, [spaceId, runId, messageId, userId],
-    );
-    return result.rows[0]?.allowed === true;
+    return isPendingLiveInputMessage(this.db, spaceId, runId, messageId, userId);
   }
 
   async appendRunEvent(input: RunEventInput): Promise<RunEventRecord | null> {
@@ -3873,79 +3779,11 @@ function scenarioToolAllowanceFromSnapshot(value: unknown): string[] | undefined
   return normalized.length === allowance.length ? [...new Set(normalized)] : [];
 }
 
-/** Only the new reading-owned contracts need the extra private-input read gate. */
-function isReadingMethodRun(run:{contract_snapshot_json?:unknown}):boolean{const input=(run.contract_snapshot_json as {workflow_input_json?:{reading_method?:unknown;reading_method_trial?:unknown;reading_method_generation?:unknown}}|null)?.workflow_input_json;return !!(input?.reading_method||input?.reading_method_trial||input?.reading_method_generation);}
-
-/**
- * A monitoring comparison batch Run, focused (`project_research.stage_key`
- * `monitor_compare`) or standing (`project_research_standing`). Its prompt
- * carries the frozen baseline Note and the screened material, and its output is
- * an internal staged result: the comparison's own publication path (the focused
- * final merge, or the standing batch settlement) rechecks the frozen baseline
- * and each Source item's policy before anything reaches a reader.
- */
-export function isMonitoringComparisonRun(run: { contract_snapshot_json?: unknown }): boolean {
-  const workflow = recordValue(recordValue(run.contract_snapshot_json).workflow_input_json);
-  if (Object.hasOwn(workflow, "project_research_standing")) return true;
-  return recordValue(workflow.project_research).stage_key === "monitor_compare";
-}
-
-/**
- * A generic Run read (detail, I/O, list, trace, turn stream, attempts,
- * finalization) keeps a comparison batch Run's status, timing and usage but
- * never its body, for every viewer and at every status: only the comparison's
- * publication releases what it produced. Internal readers query `runs` directly.
- */
-export function domainRunAccessLevel(run: { contract_snapshot_json?: unknown }, level: ContentAccessLevel): ContentAccessLevel {
-  return isMonitoringComparisonRun(run) ? "summary" : level;
-}
-
-/** Whether `domainRunReadable` has a gate beyond the Run/Room SQL for this Run. */
-function domainRunGated(run:{contract_snapshot_json?:unknown;capability_id?:string|null}):boolean{
- const workflow=recordValue(recordValue(run.contract_snapshot_json).workflow_input_json);
- return isReadingMethodRun(run)||!!workflow.project_reading_theme||Object.hasOwn(workflow,'plugin_note_draft')||run.capability_id==='plugin_note_draft';
-}
-
-/** Domain-derived private text keeps its current dependency gate on generic
- * Run reads as well; the ordinary Run/Room SQL gate remains the first layer. */
-async function domainRunReadable(db:Queryable,run:RunRecord,userId:string):Promise<boolean>{
- if(isReadingMethodRun(run)&&!await (await import('../prompts/reading/dispatch.js')).readingRunReadable(db,run,userId))return false;
- const workflow=recordValue(recordValue(run.contract_snapshot_json).workflow_input_json);
- if(workflow.project_reading_theme)return (await import('../informationDigest/index.js')).themeRunReadable(db,run,userId);
- // A plugin Note draft: its starter alone, while they still read its Project and every pinned input.
- if(Object.hasOwn(workflow,'plugin_note_draft')||run.capability_id==='plugin_note_draft')return (await import('../plugins/noteDraftPort.js')).draftRunReadable(db,run,userId);
- return true;
-}
-
-/**
- * The ModelProviders a Run's domain gate judges its egress by (`domainRunReadable`: a reading method, generation, trial
- * or deep read Run's `assertReadingRunEgress`): the Provider the Run is bound to and the API Provider its generation or
- * trial froze. None for a Run without a domain gate. A caller that commits on that judgement holds them first
- * (`holdProviderRoutes`).
- */
-export function domainRunProviders(run: { contract_snapshot_json?: unknown; capability_id?: string | null; model_provider_id?: string | null }): string[] {
-  if (!isReadingMethodRun(run)) return [];
-  const input = recordValue(recordValue(run.contract_snapshot_json).workflow_input_json);
-  const frozen = [recordValue(input.reading_method_generation).provider, recordValue(input.reading_method_trial).provider]
-    .map(provider => recordValue(provider).id);
-  return [run.model_provider_id, ...frozen].filter((id): id is string => typeof id === "string" && !!id);
-}
-
 /**
  * A Run's level for a reader past its domain: null when its domain's gate refuses it (`domainRunReadable`),
  * otherwise `level` as its domain serves it (`domainRunAccessLevel`). The level its own read gate gives is the
  * caller's (`getVisibleRun`'s decision, `contentAccessLevelSql`); the model channel judges a Run it pinned by this.
  */
 export async function domainRunLevel(db: Queryable, run: RunRecord, userId: string, level: ContentAccessLevel): Promise<ContentAccessLevel | null> {
-  if (domainRunGated(run) && !await domainRunReadable(db, run, userId)) return null;
-  return domainRunAccessLevel(run, level);
-}
-
-/** The private Gmail check a Run was started for (ADR 0033 §6), from its frozen contract snapshot. */
-function gmailPrivateCheckIdOf(contractSnapshot: unknown): string | null {
-  const input = contractSnapshot && typeof contractSnapshot === "object" && !Array.isArray(contractSnapshot)
-    ? (contractSnapshot as { workflow_input_json?: { gmail_private_check?: { check_id?: unknown } } }).workflow_input_json
-    : undefined;
-  const checkId = input?.gmail_private_check?.check_id;
-  return typeof checkId === "string" ? checkId : null;
+  return projectDomainRunLevel(getDatabaseReadAuthority(db)?.run, db, run, userId, level);
 }

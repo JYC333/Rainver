@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { ExternalLink, Mail } from 'lucide-react'
-import { GMAIL_MANUAL_REVOCATION_URL, GmailOAuthCallbackResultSchema, type GmailAgentReadGrant, type GmailConnection, type GmailConnectionList, type GmailConnectorState, type GmailDigest, type GmailOAuthCallbackResult } from '@rainver/protocol'
+import { GMAIL_MANUAL_REVOCATION_URL, GmailOAuthCallbackResultSchema, type GmailAgentReadGrant, type GmailConnection, type GmailConnectionList, type GmailConnectorState, type GmailDigest, type GmailOAuthCallbackResult, type GmailProjectAccessChange } from '@rainver/protocol'
 import { GMAIL_CLEARING_FAILURES, gmailApi, gmailConnectorApi, gmailConsentUrl, gmailFailure, type GmailFailure } from '../../../api/gmail'
 import { ApiRequestError } from '../../../api/transport'
 import { spacePath } from '../../../core/navigation'
@@ -228,11 +228,11 @@ export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revisio
   const configured = data?.configured ?? false
   const titleId = scoped ? 'gmail-rules-title' : 'gmail-connections-title'
   const access = data?.connector?.mailboxes.find(mailbox => mailbox.connection.id === accessFor)
-  async function saveAccess(allow: string[], revoke: string[]) {
+  async function saveAccess(change: Omit<GmailProjectAccessChange, 'connected_at' | 'share_project_results'>) {
     if (!access || busy) return
     setBusy('projects'); setActionFailure(null)
     const result = await run(signal => gmailConnectorApi.changeProjects(
-      access.connection.id, { connected_at: access.connection.connected_at, share_with_project_members: true, allow, revoke }, signal,
+      access.connection.id, { connected_at: access.connection.connected_at, share_project_results: true, ...change }, signal,
     ))
     if (!result) return
     setBusy(null)
@@ -288,6 +288,7 @@ export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revisio
                 {connection.agent_read_grants.map(grant => <li key={grant.grant_id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="min-w-0 break-words">
                     <span className="font-medium">{grant.project_name ?? t('gmail_ui.connections.agent_read.grant_unknown_project')}</span>
+                    <span className="text-muted-foreground"> · {t(`gmail_ui.connections.agent_read.purpose.${grant.purpose}`)}</span>
                     <span className="text-muted-foreground"> · {grant.last_used_at
                       ? t('gmail_ui.connections.agent_read.last_used', { date: formatDateTime(grant.last_used_at) })
                       : t('gmail_ui.connections.agent_read.allowed_at', { date: formatDateTime(grant.created_at) })}</span>
@@ -328,7 +329,9 @@ export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revisio
                       {t('gmail_ui.digests.open_project_applications', { project: digest.project_name })}
                     </Link>
                   </Button>}
-                  {digest.status !== 'ended' && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>}
+                  {digest.status !== 'ended' && digest.ownership !== 'project' && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>}
+                  {/* ADR 0040: a Project's rule on this mailbox is managed in the Project; the owner controls only the offer and the connection. */}
+                  {digest.ownership === 'project' && <p className="w-full text-muted-foreground">{t('gmail_ui.digests.rules.project_rule_on_mailbox')}</p>}
                   <p className="w-full text-muted-foreground">{[
                     digest.last_delivered_at ? t('gmail_ui.digests.application_last_round', { date: formatDateTime(digest.last_delivered_at) }) : t('gmail_ui.digests.application_no_delivery'),
                     digest.mail_items && digest.status !== 'ended' ? t('gmail_ui.digests.mail_items', digest.mail_items) : null,
@@ -426,10 +429,11 @@ export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revisio
       key={access.connection.id}
       mailbox={access}
       projects={data.connector.projects}
+      pushConfigured={data.connector.push_configured}
       busy={busy === 'projects'}
       error={actionError}
       onClose={() => setAccessFor(null)}
-      onSave={(allow, revoke) => void saveAccess(allow, revoke)}
+      onSave={change => void saveAccess(change)}
     />}
     <ConfirmDialog
       open={pending !== null}

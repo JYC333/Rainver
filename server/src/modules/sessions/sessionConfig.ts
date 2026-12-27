@@ -1,5 +1,6 @@
 import {
   isCursorVariantModelValue,
+  type ConversationAccountModels,
   type RuntimeSessionConfigDroppedSelection,
   type RuntimeSessionConfigOption,
   type RuntimeSessionConfigSelection,
@@ -25,6 +26,25 @@ export function conversationConfigOptions(
         : [{ value: "default", name: null, description: null, group: null }, ...option.options],
     };
   });
+}
+
+/**
+ * What a person may save here. Under an automatic account choice that includes
+ * the models of every account they ticked: the turn runs on one that offers it
+ * (`hosts/accountSelection.ts`), and leaves out what only an unticked one has. Any other account's model takes a confirmed
+ * move (`account_model`), so it stays refused.
+ */
+export function savableConfigOptions(
+  backend: { session_config_options?: RuntimeSessionConfigOption[]; account_models?: ConversationAccountModels },
+): RuntimeSessionConfigOption[] {
+  const options = backend.session_config_options ?? [];
+  const models = backend.account_models?.mode === "auto" ? backend.account_models.models : [];
+  if (!models.length) return options;
+  return options.map(option => option.category === "model" && option.type === "select" ? {
+    ...option,
+    options: [...option.options.filter(choice => choice.value === "default"),
+      ...models.map(({ accounts: _accounts, ...choice }) => choice)],
+  } : option);
 }
 
 export interface ValidateSessionConfigOptions {
@@ -120,7 +140,9 @@ export function retainsBoundServiceModel(backend: { backend_mode?: string | null
  * `dropped`, which the Run records so the conversation can say so. Saved
  * conversation model choices are preserved for live validation. A model of an
  * already bound service is also preserved: dispatch refuses it when the
- * catalog cannot confirm it, instead of billing another model.
+ * catalog cannot confirm it, instead of billing another model. A toggle saved
+ * as off loses nothing when the current model has no such toggle: it is kept,
+ * not reported, and the live session still turns it off if it offers it.
  */
 export function reconcileSavedSessionConfig(
   saved: unknown,
@@ -140,7 +162,9 @@ export function reconcileSavedSessionConfig(
     // omits. A bound service keeps the person's model even when this read
     // cannot list it; the launch refuses that turn rather than substituting one.
     const keepModel = selection.category === "model" && (runtimeKey !== undefined || retainUnlistedModel);
-    if (problem && !keepModel) {
+    const offWithoutToggle = selection.type === "boolean" && selection.value === false
+      && !advertised.some((option) => option.id === selection.id);
+    if (problem && !keepModel && !offWithoutToggle) {
       dropped.push({ id: selection.id, category: selection.category, value: selection.value, reason: problem.reason });
     } else {
       selections.push(selection);

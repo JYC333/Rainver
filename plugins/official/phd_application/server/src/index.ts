@@ -448,9 +448,15 @@ async function applyMailFact(ctx: Ctx, input: In<'mail_fact.apply'>) {
     : input.effect.kind === 'deadline' ? `deadline:${input.effect.deadline_kind}`
     : input.effect.kind === 'submission_received' ? 'submission' : input.effect.kind;
   const effect = input.effect.kind === 'status' ? input.effect.status : input.effect.kind;
+  // The host names the stable mailbox this fact comes from; without it nothing is recorded.
+  const mailbox = ctx.gmailMailboxId;
+  if (!mailbox) throw refuse('invalid', 'mailbox_unknown');
   const app = await lockApplication(db, input.project_id, input.application_id, {allowArchived: true});
-  const prior = (await db.query<MailFactRow>(`SELECT * FROM application_mail_facts WHERE ${OWN} AND source_message_id=$2 AND effect_key=$3 AND application_id=$4`,
-    [input.project_id, input.source.message_id, effectKey, input.application_id])).rows[0];
+  // One outcome per Project, mailbox, message, effect and application, whichever rule, Run or operator asks again.
+  const prior = (await db.query<MailFactRow>(`SELECT * FROM application_mail_facts WHERE ${PROJECT}
+      AND source_mailbox_id=$5 AND source_message_id=$2 AND effect_key=$3 AND application_id=$4
+    ORDER BY created_at,id LIMIT 1`,
+    [input.project_id, input.source.message_id, effectKey, input.application_id, mailbox])).rows[0];
   const shared = {project_shared: app.project_shared, institution: app.institution, program: app.program,
     deadline_kind: input.effect.kind === 'deadline' ? input.effect.deadline_kind : null};
   if (prior) return {...mailFactOut(prior), revision: app.revision, replayed: true, ...shared};
@@ -536,10 +542,10 @@ async function applyMailFact(ctx: Ctx, input: In<'mail_fact.apply'>) {
   };
   // A revision conflict describes this Run's stale read, not the message: a later Run decides it on the current revision.
   if (decision.reason !== 'revision_conflict') {
-    row.created_at = (await db.query<{created_at: Date}>(`INSERT INTO application_mail_facts(space_id,user_id,project_id,id,application_id,source_message_id,source_received_at,
+    row.created_at = (await db.query<{created_at: Date}>(`INSERT INTO application_mail_facts(space_id,user_id,project_id,id,application_id,source_mailbox_id,source_message_id,source_received_at,
         effect_key,effect,outcome,reason,before_value,after_value,deadline_id)
-      VALUES(${SPACE},${PERSON},$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING created_at`,
-    [input.project_id, row.id, app.id, row.source_message_id, receivedAt.toISOString(), effectKey, effect, row.outcome, row.reason, row.before_value, row.after_value, row.deadline_id])).rows[0]!.created_at;
+      VALUES(${SPACE},${PERSON},$1,$2,$3,$13,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING created_at`,
+    [input.project_id, row.id, app.id, row.source_message_id, receivedAt.toISOString(), effectKey, effect, row.outcome, row.reason, row.before_value, row.after_value, row.deadline_id, mailbox])).rows[0]!.created_at;
   }
   return {...mailFactOut(row), revision, replayed: false, ...shared};
 }

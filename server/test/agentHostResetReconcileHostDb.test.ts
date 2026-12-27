@@ -1,3 +1,4 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { randomUUID, createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -97,7 +98,6 @@ beforeEach(async () => {
      VALUES ($1, $2, $3, 'laptop', 'remote', 'linux_native', 'online', $4::jsonb, $5, $5)`, [HOST, OWNER, MACHINE, JSON.stringify(RECEIPTS), now]);
   stateDir = await mkdtemp(join(tmpdir(), "rainver-reset-fence-"));
   process.env.RAINVER_HOST_CONFIG_DIR = stateDir;
-  vi.resetModules();
   const source = (path: string) => fileURLToPath(new URL(`../../packages/host-daemon/src/${path}`, import.meta.url));
   journal = await import(source("hostCommandJournal.ts")) as Journal;
   ({ archiveAgentProfiles } = await import(source("managedWorkspaces.ts")) as { archiveAgentProfiles: typeof archiveAgentProfiles });
@@ -115,7 +115,7 @@ beforeEach(async () => {
     if (fault === "lost_ack") return lost;
     return { sent: true, outcome: answer.outcome, replayed: answer.replayed, result: answer.result, error: answer.error };
   });
-  const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+  const config = runtimeConfig(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
   app = buildModuleServer(config, [hostsModule]);
   commands = hostCommandHarness(db.pool, config);
   __setAuthIdentityForTests({ spaceId: SPACE, userId: OWNER });
@@ -285,9 +285,7 @@ describe("the Agent host-state reset fence", () => {
     expect((await fence())?.id).toBe(id);
 
     // The daemon restarts before it records the outcome: the receipt on disk is only `in_progress`.
-    vi.resetModules();
-    journal = await import(source("hostCommandJournal.ts")) as Journal;
-    ({ archiveAgentProfiles } = await import(source("managedWorkspaces.ts")) as { archiveAgentProfiles: typeof archiveAgentProfiles });
+    // What it held in memory is all in the journal; the server's modules must stay the ones composed above.
     journal.resetHostCommandJournalForTest();
     await processAgain();
     // The repeat finished it under the fence (it moves only what is still there) and its receipt

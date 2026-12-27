@@ -5,8 +5,8 @@ import type {ModuleContext} from '../../gateway/routeRegistry.js';
 import type {OperationRegistration,ResolvedOperation} from '../systemActions/operations/types.js';
 import {registerOperationAdapters} from '../systemActions/operations/routeAdapter.js';
 import {hidden,OperationError,markedRefusal} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
-import {contentDecisionFromDb,contentOwnerFromDb} from '../access/contentAccessQuery.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
+import { contentRowDecision, contentOwnerFromDb } from "../access/contentRowAccess.js";
 import {assertProjectWriterForMutation,assertProjectReadableLocked} from '../projects/access.js';
 import type {Queryable} from '../routeUtils/common.js';
 import {AcademicService} from './service.js';
@@ -27,10 +27,10 @@ export function academicRegistrations(defs:ReadonlyMap<string,RegisteredSystemAc
   for(const [project,write] of b.projects)await(write?assertProjectWriterForMutation:assertProjectReadableLocked)(db,a.space_id,project,a.on_behalf_of_user_id!);
   for(const ref of b.refs)await db.query('SELECT id FROM space_objects WHERE space_id=$1 AND id=$2 FOR UPDATE',[a.space_id,ref]);
   if(canonical(await discover(db,i,a))!==canonical(b))throw new OperationError('operation_conflict',409);
-  for(const ref of b.refs)if(await contentDecisionFromDb(db,person(a),'space_object',ref,{includeOversight:false})!=='full')throw hidden();
+  for(const ref of b.refs)if(await contentRowDecision(db,person(a),'space_object',ref,{includeOversight:false})!=='full')throw hidden();
   if(i.object_id&&!await contentOwnerFromDb(db,person(a),'space_object',i.object_id))throw hidden();
  },
- async authorizeResult(db,raw,a){const out=raw as {space_id:string;id:string;object_id:string;kind:string};if(out.space_id!==a.space_id)throw hidden();if(out.kind==='proposal'&&await contentDecisionFromDb(db,person(a),'proposal',out.id,{includeOversight:false})!=='full')throw hidden();if(!await contentOwnerFromDb(db,person(a),'space_object',out.object_id))throw hidden();},
+ async authorizeResult(db,raw,a){const out=raw as {space_id:string;id:string;object_id:string;kind:string};if(out.space_id!==a.space_id)throw hidden();if(out.kind==='proposal'&&await contentRowDecision(db,person(a),'proposal',out.id,{includeOversight:false})!=='full')throw hidden();if(!await contentOwnerFromDb(db,person(a),'space_object',out.object_id))throw hidden();},
  classifyError(error){return error instanceof AcademicInputError?markedRefusal(error,'academic'):undefined;},
  async execute(db,raw,a){const i=raw as Input,s=new AcademicService(db,new AcademicRepository(db));
   const result=id==='academic.paper.create'?await s.createPaper(person(a),{...i,visibility:i.project_id?'space_shared':'private'}):id==='academic.paper.update'?await s.updatePaper(person(a),i.object_id,i):id==='academic.paper.author.propose'?await s.linkAuthor(person(a),i.object_id,i):await s.linkCitation(person(a),i.object_id,i);

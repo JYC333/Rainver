@@ -6,6 +6,7 @@
  */
 
 import { z } from "zod";
+import { ConversationAccountModelsSchema } from "./conversationAccounts.js";
 import { ConversationGitSnapshotSchema } from "./conversationExecution.js";
 import { IdSchema, ISODateTimeSchema, SecretResponseGuards } from "./common.js";
 import { RuntimeSessionConfigOptionSchema, RuntimeSessionConfigSelectionSchema } from "./hosts.js";
@@ -138,6 +139,8 @@ const CommonMessageMetadata = {
 export const ConversationMessageMetadataSchema = z.object({
   /** The server's own record of a failed turn, not a reply (RUN_NOTICE_KEY in runNotices.ts). */
   run_notice: z.literal("failed").optional(),
+  /** An answer an Agent gave before its turn was over; the Run's own reply is a later message. */
+  interim_run_id: IdSchema.optional(),
   gmail_result: z.literal(true).optional(),
   gmail_digest: z.object({ digest_id: IdSchema, delivery_id: IdSchema, kind: z.enum(["daily", "rule", "application"]) }).strict().optional(),
   shared_from: z.enum(["private_gmail_summary", "private_assistant_excerpt"]).optional(),
@@ -153,8 +156,6 @@ export const ConversationMessageMetadataSchema = z.object({
    * These provenance keys are the server's inheritance record: stored with the text, never returned by a message read.
    */
   source_facts_version: z.union([z.literal(1), z.literal(2)]).optional(),
-  /** The person's own request, carried from another conversation into this private one by their Gmail check card. */
-  gmail_private_read: z.object({ proposal_id: IdSchema }).strict().optional(),
   source_goal_message_key:z.string().max(128).nullish(),
   source_goal_dispatch_pending:z.boolean().nullish(),
   source_goal_paused_request:z.boolean().nullish(),
@@ -196,6 +197,8 @@ export const InternalMessageMetadataSchema = z.object({
   continuation_within_budget: z.boolean().nullish(),
   continuation_directive: z.string().nullish(),
   continuation_context: JsonObjectSchema.nullish(),
+  /** The coordinator's Run that passed this instruction on to a delegated Agent at work. */
+  relayed_by_run_id: IdSchema.optional(),
   ...CommonMessageMetadata,
 }).strict();
 
@@ -409,6 +412,8 @@ export const ConversationBackendOptionSchema = z.object({
   is_default: z.boolean().optional(),
   runtime_name: z.string().optional(),
   runtime_installation: z.string().nullish().optional(),
+  /** The name of an added CLI account (`nativeAccounts.ts`); absent for the copy's own login. */
+  account_label: z.string().optional(),
   workspace_name: z.string().nullish().optional(),
   usable: z.boolean().optional(),
   reason: z.string().nullish().optional(),
@@ -428,6 +433,8 @@ export const ConversationBackendOptionSchema = z.object({
    * in `session_config_options`; free models are not appended to it.
    */
   model_sources: ConversationModelSourcesSchema.optional(),
+  /** Present only where the accounts this person may use here list different models. */
+  account_models: ConversationAccountModelsSchema.optional(),
   prompt_capabilities: z.object({
     image: z.boolean().nullable(),
     embedded_context: z.boolean().nullable(),
@@ -445,6 +452,12 @@ const ConversationBackendIdentitySchema = z.object({
   model_name: z.string().nullable(),
 }).strict();
 export type ConversationBackendIdentity = z.infer<typeof ConversationBackendIdentitySchema>;
+
+/** The model, and optionally effort, an Agent's own clones use. Every other option stays the Agent's. */
+export const ConversationCloneConfigSchema = z.array(RuntimeSessionConfigSelectionSchema).min(1).max(2)
+  .refine(items => items.filter(item => item.category === "model").length === 1
+    && items.every(item => item.category === "model" || item.category === "thought_level"),
+  { message: "Clone settings hold one model and optionally its effort" });
 
 export const ConversationSessionConfigSaveSchema = z.object({
   allow_quota_model_switch: z.boolean().optional(),
@@ -480,6 +493,8 @@ export const ConversationBackendCatalogSchema = z.object({
   options: z.array(ConversationBackendOptionSchema),
   binding: ConversationBackendBindingSchema.nullable(),
   session_config: z.array(RuntimeSessionConfigSelectionSchema).optional(),
+  /** What this Agent's clones use here; null follows the Agent. Absent where clones cannot run. */
+  clone_config: ConversationCloneConfigSchema.nullable().optional(),
 }).strict();
 export type ConversationBackendCatalog = z.infer<
   typeof ConversationBackendCatalogSchema

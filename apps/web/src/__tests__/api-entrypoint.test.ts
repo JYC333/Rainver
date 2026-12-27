@@ -74,14 +74,13 @@ describe('web API entrypoint', () => {
     expect(proxyKeysFor(proxy, '/internal/hosts/register')).toEqual([])
   })
 
-  it('routes authenticated reads to NetworkOnly and allows no runtime cache strategy for API mutations', async () => {
+  it('leaves every API request to the browser, out of the service worker', async () => {
+    // A cached body would outlive its session. A stream the worker answers,
+    // even from the network, keeps a new worker from activating.
     const { workbox } = await devConfig()
     const routes = workbox.runtimeCaching ?? []
     for (const [method, path] of apiRequests) {
-      const matching = routes.filter(entry => routeMatches(entry, origin + path, method))
-      if (method === 'GET') expect(matching.length, `${method} ${path} has a route`).toBeGreaterThan(0)
-      // A mutation without a matching route uses the browser network directly.
-      expect(matching.filter(entry => entry.handler !== 'NetworkOnly'), `${method} ${path}`).toEqual([])
+      expect(routes.filter(entry => routeMatches(entry, origin + path, method)), `${method} ${path}`).toEqual([])
     }
   })
 

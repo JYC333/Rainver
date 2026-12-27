@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { knowledgeApi, objectSchemaApi } from '../../api/client'
+import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg } from '../../lib/utils'
 import type {
   KnowledgeContentFormat,
@@ -58,6 +59,7 @@ interface KnowledgeCreateProposalFormProps {
 }
 
 export default function KnowledgeCreateProposalForm({ hasOperationalSpace }: KnowledgeCreateProposalFormProps) {
+  const spaceId = useSpace().activeSpaceId ?? undefined
   const [form, setForm] = useState<CreateForm>(EMPTY_CREATE_FORM)
   const [objectProfiles, setObjectProfiles] = useState<SpaceObjectProfileOut[]>([])
   const [lastProposal, setLastProposal] = useState<Proposal | null>(null)
@@ -68,10 +70,10 @@ export default function KnowledgeCreateProposalForm({ hasOperationalSpace }: Kno
       setObjectProfiles([])
       return
     }
-    objectSchemaApi.listKinds({ base_object_type: 'knowledge_item', status: 'active', limit: 100 })
+    objectSchemaApi.listKinds({ base_object_type: 'knowledge_item', status: 'active', limit: 100 }, { spaceId })
       .then(page => setObjectProfiles(page.items.filter(kind => isKnowledgeItemKind(kind.key))))
       .catch(() => setObjectProfiles([]))
-  }, [hasOperationalSpace])
+  }, [hasOperationalSpace, spaceId])
 
   const kindOptions = useMemo(() => {
     const labels = new Map(objectProfiles.map(kind => [kind.key, kind.label]))
@@ -128,7 +130,7 @@ export default function KnowledgeCreateProposalForm({ hasOperationalSpace }: Kno
     }
     setSubmitting(true)
     try {
-      const p = await knowledgeApi.proposeCreate(body)
+      const p = await knowledgeApi.proposeCreate(body, undefined, { spaceId })
       setLastProposal(p)
       setForm(EMPTY_CREATE_FORM)
       toast.success('Knowledge proposal created')
@@ -179,7 +181,7 @@ export default function KnowledgeCreateProposalForm({ hasOperationalSpace }: Kno
       <div className="mt-5 border-t border-border pt-4">
         <CardTitle>Advanced Associations</CardTitle>
         <div className="grid gap-3 md:grid-cols-2 mt-3">
-          <ProjectFolderSelectors projectId={form.project_id} folderId={form.project_folder_id} onProjectChange={value => setField('project_id', value)} onFolderChange={value => setField('project_folder_id', value)} />
+          <ProjectFolderSelectors spaceId={spaceId} projectId={form.project_id} folderId={form.project_folder_id} onProjectChange={value => setField('project_id', value)} onFolderChange={value => setField('project_folder_id', value)} />
         </div>
       </div>
 

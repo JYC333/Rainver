@@ -12,7 +12,7 @@ import { ProjectOverviewService } from "../src/modules/projects/overviewService.
 import { ProposalApplierRegistry } from "../src/modules/proposals/applierRegistry.js";
 import type { ApplyProposal } from "../src/modules/memory/memoryApplyRepository.js";
 import type { ServerConfig } from "../src/config.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { getProjectUpdates } from "../src/modules/projectWork/updatesReadModel.js";
 import { THREAD_FAN_OUT_PER_TURN } from "../src/modules/inquiry/threadFanOut.js";

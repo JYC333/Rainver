@@ -1,5 +1,4 @@
-import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
-import { contentAccessLevelSql, contentReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
+import { contentFullReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
 import type { Queryable } from "../routeUtils/common.js";
 
 /** A Task–Inquiry Thread link (`task_entity_links`, `entity_type='inquiry_thread'`) by its two ends. */
@@ -61,10 +60,8 @@ export async function readableTaskInquiryLinks(
         AND thread_root.deleted_at IS NULL
       WHERE EXISTS (SELECT 1 FROM space_memberships m WHERE m.space_id=$1 AND m.user_id=$2 AND m.status='active')
         AND ${projectReadAccessSql("task.space_id", "task.project_id", "$2")}
-        AND ${contentReadSql("task", "task", "$2", { includeOversight: false })}
-        AND ${contentAccessLevelSql({ definition: contentResourceDefinition("task")!, alias: "task", userExpr: "$2", includeOversight: false })}='full'
-        AND ${contentReadSql("space_object", "thread_root", "$2", { includeOversight: false })}
-        AND ${contentAccessLevelSql({ definition: contentResourceDefinition("space_object")!, alias: "thread_root", userExpr: "$2", includeOversight: false })}='full'`,
+        AND ${contentFullReadSql("task", "task", "$2", { includeOversight: false })}
+        AND ${contentFullReadSql("space_object", "thread_root", "$2", { includeOversight: false })}`,
     [spaceId, userId, wanted],
   );
   return new Set(rows.map(taskInquiryLinkKey));

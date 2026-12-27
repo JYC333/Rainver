@@ -9,6 +9,7 @@ import {
   recipeVersionOut,
   type RecipeVersionRow,
 } from "./recipeVersionStore.js";
+import { nonEmptyString } from "../../routeUtils/values.js";
 
 /**
  * Applier for `source_recipe_activation` proposals — the Level 2 analogue of
@@ -81,7 +82,7 @@ async function applySourceRecipeActivation(context: ProposalApplyContext): Promi
     throw new SourceRecipeProposalApplyError(409, "Recipe version must have a successful dry-run result");
   }
 
-  const expectedActiveId = nullableString(payload.current_recipe_version_id);
+  const expectedActiveId = nonEmptyString(payload.current_recipe_version_id);
   if (connection.active_recipe_version_id !== expectedActiveId) {
     throw new SourceRecipeProposalApplyError(
       409,
@@ -146,10 +147,6 @@ function requiredString(value: unknown, field: string): string {
     throw new SourceRecipeProposalApplyError(422, `Proposal payload missing ${field}`);
   }
   return value;
-}
-
-function nullableString(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 function jsonDeepEqual(a: unknown, b: unknown): boolean {

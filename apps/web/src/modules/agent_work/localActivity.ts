@@ -21,6 +21,8 @@ export type LocalActivity = {
   /** The exact authorization request decided; other requests of that Run stay visible. */
   requestId: string | null
   phase: 'pending' | 'confirmed'
+  /** Confirmed: its place in `nextOrder`. A status read that began later already includes it. */
+  order: number
   /** Confirmed: the Runs the server said it started for a message. */
   runIds: readonly string[]
   /** Confirmed: the Run's status the command's own reread returned. */
@@ -31,11 +33,16 @@ export type LocalActivity = {
 export type LocalActivityStart = {
   kind: LocalActivityKind; spaceId: string | undefined | null
   sessionId?: string | null; runId?: string | null; requestId?: string | null
+  /** What an unanswered hint lasts as long as: it ends with the first of these. None, for one that only its owner ends. */
+  lifetimes?: readonly (AbortSignal | undefined)[]
 }
 export type LocalActivityHandle = {
-  /** The server accepted the command; keep the row steady until the projection shows the result. */
+  /**
+   * The server accepted the command, so what it says is read anew, once. A hint that still lasts then keeps the row
+   * steady until the projection shows the result, whatever ends afterwards; one that is over stays over.
+   */
   confirm: (result?: { sessionId?: string | null; runIds?: readonly string[]; runStatus?: string | null }) => void
-  /** Failure, abort, unmount or a superseded request: the row returns to what the server last said. */
+  /** Failure, abort, unmount or a superseded request: the row returns to what the server last said, and nothing follows. */
   end: () => void
 }
 
@@ -45,16 +52,24 @@ export type LocalActivityHandle = {
  * hint; it never decides a Run's or reason's state.
  */
 export const CONFIRMED_HINT_MS = 30_000
+let order = 0
+/** This tab's order of confirmed commands and status reads: neither clock can compare the two. */
+export const nextOrder = () => ++order
 const TERMINAL = new Set<string>(RUN_TERMINAL_STATUS_VALUES)
 const NOOP: LocalActivityHandle = { confirm: () => {}, end: () => {} }
 
 export class LocalActivityStore {
   private entries = new Map<number, LocalActivity>()
-  private timers = new Map<number, ReturnType<typeof setTimeout>>()
+  /** Per hint, how to let go of what would end it: its lifetimes while it is pending, its time once it is confirmed. */
+  private releases = new Map<number, () => void>()
   private listeners = new Set<() => void>()
   private next = 1
   private closed = false
+  /** Closed so many times. A command given before belongs to an account that was disposed of. */
+  private disposals = 0
   snapshot: readonly LocalActivity[] = []
+  /** `confirmed`: the server accepted this command, so what it says of its target is worth reading now. */
+  constructor(private readonly confirmed: (entry: LocalActivity) => void = () => {}) {}
 
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   getSnapshot = () => this.snapshot
@@ -62,31 +77,41 @@ export class LocalActivityStore {
     this.snapshot = [...this.entries.values()]
     for (const listener of this.listeners) listener()
   }
+  private release(id: number) { this.releases.get(id)?.(); this.releases.delete(id) }
   private remove(id: number) {
-    clearTimeout(this.timers.get(id)); this.timers.delete(id)
+    this.release(id)
     if (this.entries.delete(id)) this.publish()
   }
 
   begin(start: LocalActivityStart): LocalActivityHandle {
     if (this.closed || !start.spaceId) return NOOP
-    const id = this.next++
-    this.entries.set(id, {
+    const id = this.next++, account = this.disposals
+    const lifetimes = (start.lifetimes ?? []).filter((signal): signal is AbortSignal => Boolean(signal))
+    const over = () => lifetimes.some(signal => signal.aborted)
+    const pending: LocalActivity = {
       id, kind: start.kind, spaceId: start.spaceId, sessionId: start.sessionId ?? null, runId: start.runId ?? null,
-      requestId: start.requestId ?? null, phase: 'pending', runIds: [], runStatus: null, settledIn: new Set(),
-    })
-    this.publish()
+      requestId: start.requestId ?? null, phase: 'pending', order: 0, runIds: [], runStatus: null, settledIn: new Set(),
+    }
+    if (!over()) this.show(id, lifetimes, pending)
     let done = false
     return {
       confirm: result => {
-        const entry = this.entries.get(id)
-        if (done || !entry) return
+        if (done) return
         done = true
-        const runIds = result?.runIds ?? []
+        if (account !== this.disposals) return
+        const entry = over() ? undefined : this.entries.get(id), runIds = result?.runIds ?? []
+        const accepted: LocalActivity = { ...pending, phase: 'confirmed', order: nextOrder(), sessionId: result?.sessionId ?? pending.sessionId, runIds, runStatus: result?.runStatus ?? null }
         // A message without known Runs has nothing to converge on; the projection alone shows it.
-        if (!entry.runId && !runIds.length) { this.remove(id); return }
-        this.entries.set(id, { ...entry, phase: 'confirmed', sessionId: result?.sessionId ?? entry.sessionId, runIds, runStatus: result?.runStatus ?? null })
-        this.timers.set(id, setTimeout(() => this.remove(id), CONFIRMED_HINT_MS))
-        this.publish()
+        if (!entry || !entry.runId && !runIds.length) this.remove(id)
+        else {
+          this.release(id)
+          this.entries.set(id, accepted)
+          const timer = setTimeout(() => this.remove(id), CONFIRMED_HINT_MS)
+          this.releases.set(id, () => clearTimeout(timer))
+          this.publish()
+        }
+        // What was accepted holds for the account, also where the hint had nothing left to be shown for.
+        this.confirmed(accepted)
       },
       end: () => {
         if (done) return
@@ -94,6 +119,14 @@ export class LocalActivityStore {
         this.remove(id)
       },
     }
+  }
+
+  private show(id: number, lifetimes: readonly AbortSignal[], entry: LocalActivity) {
+    const end = () => this.remove(id)
+    for (const signal of lifetimes) signal.addEventListener('abort', end, { once: true })
+    this.releases.set(id, () => { for (const signal of lifetimes) signal.removeEventListener('abort', end) })
+    this.entries.set(id, entry)
+    this.publish()
   }
 
   /** The row in this context now shows the projected result; later windows there no longer need the hint. */
@@ -108,12 +141,16 @@ export class LocalActivityStore {
     if (changed) this.publish()
   }
 
+  /** The person is out of these Spaces: a command there, answered or not, says nothing of them any more. */
+  leave(isLeft: (spaceId: string) => boolean) { for (const { id, spaceId } of [...this.entries.values()]) if (isLeft(spaceId)) this.remove(id) }
+
   open() { this.closed = false }
   /** Account disposal: every hint ends; subscribers stay attached for a StrictMode remount. */
   close() {
     this.closed = true
-    for (const timer of this.timers.values()) clearTimeout(timer)
-    this.timers.clear(); this.entries.clear()
+    this.disposals += 1
+    for (const release of this.releases.values()) release()
+    this.releases.clear(); this.entries.clear()
     this.publish()
   }
 }

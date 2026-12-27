@@ -13,8 +13,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
-import { agents } from "./agents.js";
-import { runs } from "./runs.js";
+import { agents, runs } from "./coreSchemaTables.js";
 import { spaceMemberships, spaces } from "./spaces.js";
 
 /**
@@ -29,6 +28,12 @@ import { spaceMemberships, spaces } from "./spaces.js";
  */
 export const contentAccessGrantRevisionSeq = pgSequence("content_access_grant_revision_seq");
 
+/**
+ * Whoever writes a grant on a row that others can already see holds that row `FOR UPDATE` first, as
+ * `ContentAccessService.updatePolicy` does. A write that asks what *several* people may read locks the row shared and
+ * only the acting person's own grants, so nothing but this lock keeps another person's grant still until it commits
+ * ("Who else reads" in DATABASE_AND_TRANSACTIONS.md, "Shared files").
+ */
 export const contentAccessGrants = pgTable("content_access_grants", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),

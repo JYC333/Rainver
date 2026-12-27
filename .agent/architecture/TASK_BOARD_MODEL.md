@@ -198,7 +198,17 @@ refused or a Board write superseded it. Card moves defer Board reads until the
 in-flight moves settle, with one move per card at a time. Column saves and
 card moves cannot overlap in the same Board view. Column and Task writes only
 refresh, roll back, or show feedback while their originating Board is mounted
-in the same session. A column revision conflict refreshes the Board once. An
+in the same session. A column revision conflict refreshes the Board once. After a
+saved column change or a revision conflict, column edits, card moves and Task
+creation stay disabled until a read sent after it is applied. If that read
+fails the Board says so and offers a retry; an open dialog can still be closed.
+A choice made from replaced columns is not sent again. A refused creation keeps
+its draft and asks for its column among the ones read since, also when the
+original still exists. An open status-meaning or column-deletion confirmation
+likewise asks again. A column being added is saved where it stands in the
+columns now drawn: at the end, with its name and status meaning kept, once the
+column it stood beside is deleted. Cancelling it or leaving the Board
+drops it. A Board that became read-only sends no creation or column change. An
 `account_switched` refusal skips conflict recovery.
 
 Task Detail discards superseded reads and their error notices when the Task or

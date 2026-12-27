@@ -2,13 +2,15 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { prepareClaudeAcp } from "../src/acpAdapterCompatibility.js";
 import { probeAcpIdentity, probeAcpOptions } from "../src/acpProbe.js";
 import { resolvePackagedAdapter } from "../src/adapterInstallation.js";
 import { killProcessGroup } from "../src/processGroup.js";
 import { helperProcessEnv } from "../src/providerBinding.js";
+import { hasEnded } from "./support/processes.js";
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "rainver-acp-cleanup-")); });
@@ -86,15 +88,19 @@ describe("ACP probe cleanup", () => {
     expect(await probeAcpIdentity(process.execPath, ["-e", script], {}, dir, 2_000)).toEqual({ name: "wedged", version: "1" });
     const pid = Number(await readFile(join(dir, "descendant"), "utf8"));
     // SIGKILL delivery and the kernel's exit bookkeeping are asynchronous.
-    await expect.poll(() => {
-      const stat = `/proc/${pid}/stat`;
-      try { return readFileSync(stat, "utf8").split(") ")[1]?.startsWith("Z"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
-    }).toBe(true);
+    await expect.poll(() => hasEnded(pid)).toBe(true);
   });
 });
 
 describe("packaged Claude ACP shutdown", () => {
+  // The workspace postinstall prepares the adapter; an install that skipped scripts left it as published. Doing it here
+  // too changes nothing when done, and an upstream layout it no longer fits fails with the reason.
+  beforeAll(() => {
+    const entry = resolvePackagedAdapter("claude-agent-acp", {});
+    if (!entry) throw new Error("@agentclientprotocol/claude-agent-acp is not installed: run pnpm install from the repository root");
+    prepareClaudeAcp(dirname(dirname(entry)));
+  });
+
   it.each(["EOF", "SIGTERM"])("lets the native CLI finish persistence on %s", async (shutdown) => {
     const executable = join(dir, "fake-claude.cjs");
     await writeFile(executable, `#!${process.execPath}

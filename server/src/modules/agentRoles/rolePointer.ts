@@ -2,7 +2,7 @@ import type { ServerConfig } from "../../config.js";
 import { optionalString, type Queryable } from "../routeUtils/common.js";
 import { pluginOfAgentRole } from "../plugins/agentRoleAdmission.js";
 import { dependencyIds } from "../plugins/operationEnablement.js";
-import { operationPackageFacts } from "../plugins/operationRegistry.js";
+import { operationPackageFacts } from "../plugins/registry.js";
 import { listRoleDefinitions } from "./catalog.js";
 import { pluginOffersRoles, projectOffersPluginRoles } from "./specs.js";
 

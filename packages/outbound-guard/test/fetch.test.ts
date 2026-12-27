@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { AddressInfo } from "node:net";
+import { createServer as createSocketServer, type AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_MAX_REDIRECTS,
@@ -210,6 +210,18 @@ describe("guardedFetch", () => {
     expect(cancelled).toBe(true);
   });
 
+  it("gives a streaming parser the bounded prefix of an oversized first chunk", async () => {
+    const head = '<head><title>Workshop</title></head>';
+    const { fetch } = recorder([new Response(head + "x".repeat(256 * 1024))]);
+    const chunks: Uint8Array[] = [];
+    const result = await guardedFetch({ url: "https://example.test", maxDownloadBytes: 32 * 1024 },
+      { guard: publicGuard, fetch }, { onChunk: chunk => { chunks.push(chunk); } });
+    expect(result.truncated).toBe(true);
+    expect(result.bytes).toHaveLength(0);
+    expect(chunks.map(chunk => chunk.byteLength)).toEqual([32 * 1024]);
+    expect(new TextDecoder().decode(chunks[0]).startsWith(head)).toBe(true);
+  });
+
   it("delivers a guarded response to the stream sink without buffering a second copy", async () => {
     const events: string[] = [];
     const body = new ReadableStream<Uint8Array>({
@@ -385,6 +397,41 @@ describe("guardedFetch", () => {
     await expect(guardedFetch({ ...base, method: "POST", maxRedirects: 0, body: new Uint8Array(MAX_GUARDED_REQUEST_BODY_BYTES + 1) }, { guard: publicGuard, fetch }))
       .rejects.toMatchObject({ status: 422 });
     expect(hops).toHaveLength(0);
+  });
+
+  /**
+   * The parser waits while nobody takes the body. A sender that closes then must not raise in the socket's own event,
+   * where no caller can catch it (undici 6 before 6.29.2).
+   */
+  it.each(["read to its end", "stopped"])("survives a sender that closes while its body waits, %s", async (end) => {
+    const raised: unknown[] = [], hear = (error: unknown) => raised.push(error);
+    const others = process.listeners("uncaughtException");
+    process.removeAllListeners("uncaughtException").on("uncaughtException", hear);
+    const body = "x".repeat(64 * 1024);
+    const server = createSocketServer((socket) => {
+      socket.on("error", () => undefined).once("data", () => {
+        socket.write(`HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n`);
+        setTimeout(() => socket.end(body), 20);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const stop = new AbortController();
+      const answered = await undiciPinnedFetch(
+        `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+        { method: "GET", headers: {}, signal: stop.signal, redirect: "manual" }, [{ address: "127.0.0.1", family: 4 }]);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      if (end === "stopped") {
+        stop.abort(new Error("stopped"));
+        await expect(answered.text()).rejects.toThrow();
+      } else expect(await answered.text()).toBe(body);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(raised).toEqual([]);
+    } finally {
+      process.removeListener("uncaughtException", hear);
+      for (const other of others) process.on("uncaughtException", other);
+      server.close();
+    }
   });
 
   /** The same transport refuses when the guard pinned nothing for that family. */

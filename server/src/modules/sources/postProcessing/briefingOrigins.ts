@@ -1,4 +1,5 @@
 import type { Queryable } from "../../routeUtils/common.js";
+import { optionalObject } from "../../routeUtils/values.js";
 
 /** The aggregate key prefix of the formal daily briefing Activity (`upsertDailyBriefingActivity`). */
 const DAILY_BRIEFING_PREFIX = "source:briefing:";
@@ -20,8 +21,6 @@ export interface DailyBriefingOrigin {
   artifactIds: string[];
 }
 
-const record = (value: unknown): Record<string, unknown> | null =>
-  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const ids = (value: unknown): string[] | null =>
   Array.isArray(value) && value.every(entry => typeof entry === "string" && !!entry) ? value as string[] : null;
 const sortedUnique = (values: Iterable<string>) => [...new Set(values)].sort();
@@ -43,7 +42,7 @@ export async function dailyBriefingOrigins(
     [spaceId, sortedUnique(activityIds), DAILY_BRIEFING_PREFIX]);
   if (!rows.length) return out;
   const parsed = rows.map(row => {
-    const payload = record(row.payload_json);
+    const payload = optionalObject(row.payload_json);
     const channel = payload?.source_channel_id;
     const runs = ids(payload?.post_processing_run_ids), artifacts = ids(payload?.artifact_ids);
     const date = payload?.briefing_date;

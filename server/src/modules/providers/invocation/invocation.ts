@@ -36,7 +36,7 @@ import type {
   ProviderCommandStore,
   ProviderInfo,
 } from "../commands/store.js";
-import type { ProviderTaskAttemptRefs, ProviderTaskRunLifecycle } from "../commands/types.js";
+import type { ManagedSubscriptionAdmission, ProviderTaskAttemptRefs, ProviderTaskRunLifecycle } from "../commands/types.js";
 import type { CredentialSpendBasis } from "../../policy/credentialSpend.js";
 import type { UsageAttribution, UsageObservation } from "../../usage/index.js";
 import { classifyProviderFailure, type ProviderResilienceDecision } from "./resilience.js";
@@ -49,10 +49,13 @@ import {
   type ProviderSendTarget,
   type RetrievalEgressPolicy,
 } from "../../retrieval/egress/egressPolicy.js";
-import { normalizeGatewayShapes, normalizeNullableNearMisses, validateStructuredOutput } from "../../runs/structuredOutputValidation.js";
 import { providerSupportsStructuredOutput } from "../structuredOutputCapabilities.js";
 import { providerVendor } from "../vendors.js";
 import { completePiAiChat, resolveModelName } from "./piAiChat.js";
+import { nonNegativeNumber, objectValue } from "../../routeUtils/values.js";
+import { hasUsage } from '../usageFields.js';
+import { ProviderInvocationError } from "./invocationError.js";
+import { type ProviderStructuredOutput } from "./structuredOutput.js";
 
 export interface ChatMessage {
   role: string;
@@ -72,6 +75,8 @@ export interface ProviderChatRequestBody {
   egressPolicy?: RetrievalEgressPolicy | null;
   /** Managed Runtime Context deliveries authorize one physical provider only. */
   allow_provider_fallback?: boolean;
+  /** Shared by every Provider one call may reach (`oneSubscriptionPerVendor`): vendor -> subscription in use. */
+  subscriptions_in_use?: Map<string, string>;
   /** Durable Job owners may forbid every resend, including key rotation and JSON correction. */
   single_attempt?: true;
   /** Optional lifecycle integration for formal bounded-task Runs. */
@@ -105,41 +110,7 @@ type ProviderChatInvocationResult = ProviderChatResponseBody & {
   provider_id: string;
 };
 
-/**
- * Safe diagnostics for a structured-output failure.
- *
- * These describe the provider response shape plus a bounded normalized-text
- * preview for triage. They never retain prompt text, credentials, or request
- * headers. The full raw response, when available, is carried separately on
- * ProviderInvocationError for failure logging only.
- */
-type StructuredOutputDiagnostics = Record<string, unknown>;
-
-export interface ProviderStructuredOutput {
-  type: "json_schema";
-  schema_id: string;
-  schema: Record<string, unknown>;
-  strict?: boolean;
-  stage?: string;
-}
-
 export type ProviderMeteringContext = Partial<UsageObservation>;
-
-export class ProviderInvocationError extends Error {
-  constructor(
-    readonly statusCode: number,
-    message: string,
-    readonly resilience?: ProviderResilienceDecision,
-    /** Stable code so callers can branch (e.g. degrade) without string-matching. */
-    readonly code?: string,
-    readonly diagnostics?: StructuredOutputDiagnostics,
-    /** Provider text is retained only for the failure logger, not run evidence. */
-    readonly responseText?: string,
-  ) {
-    super(message);
-    this.name = "ProviderInvocationError";
-  }
-}
 
 /**
  * A guarded send that did not go: its send fence (`RetrievalEgressPolicy.authorizeSend`) refused it
@@ -400,281 +371,6 @@ function cohereV2Base(provider: ProviderInfo): string {
   return base.endsWith("/v2") ? base : `${base}/v2`;
 }
 
-function diagnosticSummary(diagnostics: StructuredOutputDiagnostics | undefined): string {
-  if (!diagnostics || Object.keys(diagnostics).length === 0) return "";
-  return Object.entries(diagnostics)
-    .filter(([, value]) => value !== undefined)
-    .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join(",") : String(value)}`)
-    .join("; ");
-}
-
-type StructuredOutputNormalization =
-  | "none"
-  | "reasoning_envelope"
-  | "json_fence"
-  | "embedded_json_fence"
-  | "json_slice";
-
-/**
- * Reasoning models wrap the contractual JSON in transport noise in several
- * combinable ways: a provider-specific `<think>...</think>` envelope, a
- * markdown code fence, and/or surrounding prose ("Here is the result: {...}
- * Let me know."). None of that noise is part of the structured-output
- * contract, so produce extraction candidates in decreasing strictness; the
- * caller takes the first one that parses as JSON. Schema validation remains
- * the real contract gate, so liberal extraction here cannot let a
- * non-conforming payload through.
- */
-function structuredOutputCandidates(text: string): Array<{
-  text: string;
-  normalization: StructuredOutputNormalization;
-}> {
-  const trimmed = text.trim();
-  const withoutReasoning = trimmed
-    .replace(/^<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>\s*/i, "")
-    .trim();
-  const base = withoutReasoning;
-  const baseNormalization: StructuredOutputNormalization = base === trimmed ? "none" : "reasoning_envelope";
-  const candidates: Array<{ text: string; normalization: StructuredOutputNormalization }> = [
-    { text: base, normalization: baseNormalization },
-  ];
-  const fenced = base.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  if (fenced) {
-    candidates.push({ text: fenced[1]!.trim(), normalization: "json_fence" });
-  } else {
-    const embedded = base.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-    if (embedded) candidates.push({ text: embedded[1]!.trim(), normalization: "embedded_json_fence" });
-  }
-  for (const slice of balancedJsonSlices(base)) {
-    if (candidates.every((candidate) => candidate.text !== slice)) {
-      candidates.push({ text: slice, normalization: "json_slice" });
-    }
-  }
-  return candidates;
-}
-
-function balancedJsonSlices(text: string): string[] {
-  const slices: string[] = [];
-  for (let start = 0; start < text.length; start += 1) {
-    const opening = text[start];
-    if (opening !== "{" && opening !== "[") continue;
-    const end = balancedJsonEnd(text, start);
-    if (end === null) continue;
-    const slice = text.slice(start, end).trim();
-    if (slice && !slices.includes(slice)) slices.push(slice);
-  }
-  return slices;
-}
-
-function balancedJsonEnd(text: string, start: number): number | null {
-  const opening = text[start];
-  if (opening !== "{" && opening !== "[") return null;
-  const stack: string[] = [opening];
-  let inString = false;
-  let escaped = false;
-
-  for (let index = start + 1; index < text.length; index += 1) {
-    const character = text[index];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (character === "\\") {
-        escaped = true;
-      } else if (character === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (character === '"') {
-      inString = true;
-      continue;
-    }
-    if (character === "{" || character === "[") {
-      stack.push(character);
-      continue;
-    }
-    if (character !== "}" && character !== "]") continue;
-    const expectedOpening = character === "}" ? "{" : "[";
-    if (stack.at(-1) !== expectedOpening) return null;
-    stack.pop();
-    if (stack.length === 0) return index + 1;
-  }
-  return null;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function withResponseText(error: ProviderInvocationError, text: string): ProviderInvocationError {
-  if (error.responseText !== undefined) return error;
-  return new ProviderInvocationError(error.statusCode, error.message, error.resilience, error.code, error.diagnostics, text);
-}
-
-function structuredOutputFromValue(
-  value: unknown,
-  outputFormat: ProviderStructuredOutput,
-  diagnostics?: StructuredOutputDiagnostics,
-): Record<string, unknown> {
-  if (isPlainObject(value)) {
-    const schemaError = validateStructuredOutput(value, outputFormat);
-    if (!schemaError) return value;
-    const attempts: Record<string, unknown>[] = [];
-    const push = (candidate: unknown) => { if (isPlainObject(candidate)) attempts.push(candidate); };
-    const expand = (candidate: Record<string, unknown>) => {
-      const unwrapped = unwrapTextNodes(candidate);
-      if (unwrapped.changed) push(unwrapped.value);
-      const base = unwrapped.changed && isPlainObject(unwrapped.value) ? unwrapped.value : candidate;
-      const nullNormalized = normalizeNullableNearMisses(base, outputFormat.schema);
-      if (nullNormalized.changed) push(nullNormalized.value);
-      const gatewayBase = nullNormalized.changed && isPlainObject(nullNormalized.value) ? nullNormalized.value : base;
-      const gatewayNormalized = normalizeGatewayShapes(gatewayBase, outputFormat.schema);
-      if (gatewayNormalized.changed) push(gatewayNormalized.value);
-    };
-    expand(value);
-    // Tool-call gateways sometimes nest the payload one level deep under the
-    // tool/schema name (observed with MiniMax-M3 forced tool calls). Peel
-    // single-key object wrappers, at most two levels, and revalidate.
-    let wrapper: Record<string, unknown> = value;
-    for (let depth = 0; depth < 2; depth += 1) {
-      const keys = Object.keys(wrapper);
-      if (keys.length !== 1) break;
-      const inner = wrapper[keys[0]!];
-      if (!isPlainObject(inner)) break;
-      push(inner);
-      expand(inner);
-      wrapper = inner;
-    }
-    for (const attempt of attempts) {
-      if (!validateStructuredOutput(attempt, outputFormat)) return attempt;
-    }
-    const details = {
-      json_top_level_keys: Object.keys(value).slice(0, 12).join("|") || "none",
-      ...(diagnostics ?? {}),
-    };
-    throw new ProviderInvocationError(
-      502,
-      `Provider returned structured output that failed schema '${outputFormat.schema_id}' at ${schemaError}${diagnosticSummary(details) ? ` (${diagnosticSummary(details)})` : ""}`,
-      { failure_class: "permanent", actions: ["fail"] },
-      "structured_output_invalid",
-      details,
-    );
-  }
-  const valueType = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
-  const details = { value_type: valueType, ...(diagnostics ?? {}) };
-  throw new ProviderInvocationError(
-    502,
-    `Provider returned invalid structured output for schema '${outputFormat.schema_id}' (${diagnosticSummary(details)})`,
-    { failure_class: "permanent", actions: ["fail"] },
-    "structured_output_invalid",
-    details,
-  );
-}
-
-/**
- * XML-to-JSON tool-call gateways (observed with MiniMax's OpenAI-compatible
- * layer) represent a string the model emitted where the schema expects an
- * object as a single-key text node: {"$text": "<json-encoded payload>"}.
- * Recursively replace exact {"$text": string} nodes with the parsed payload
- * (or the raw string when it is not JSON) so schema validation sees the value
- * the model intended. Objects with any other keys are never touched.
- */
-function unwrapTextNodes(value: unknown): { value: unknown; changed: boolean } {
-  if (Array.isArray(value)) {
-    let changed = false;
-    const items = value.map((item) => {
-      const result = unwrapTextNodes(item);
-      changed = changed || result.changed;
-      return result.value;
-    });
-    return { value: changed ? items : value, changed };
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record);
-    if (keys.length === 1 && keys[0] === "$text" && typeof record.$text === "string") {
-      try {
-        return { value: unwrapTextNodes(JSON.parse(record.$text)).value, changed: true };
-      } catch {
-        return { value: record.$text, changed: true };
-      }
-    }
-    let changed = false;
-    const entries = Object.entries(record).map(([key, item]) => {
-      const result = unwrapTextNodes(item);
-      changed = changed || result.changed;
-      return [key, result.value] as const;
-    });
-    return { value: changed ? Object.fromEntries(entries) : value, changed };
-  }
-  return { value, changed: false };
-}
-
-export function structuredOutputFromText(
-  text: unknown,
-  outputFormat: ProviderStructuredOutput,
-  diagnostics?: StructuredOutputDiagnostics,
-): Record<string, unknown> {
-  if (typeof text !== "string") {
-    return structuredOutputFromValue(text, outputFormat, {
-      response_kind: "non_text_content",
-      content_type: text === null ? "null" : Array.isArray(text) ? "array" : typeof text,
-      ...(diagnostics ?? {}),
-    });
-  }
-  const candidates = structuredOutputCandidates(text);
-  const diagnosticsFor = (candidate: { text: string; normalization: StructuredOutputNormalization }) => ({
-    response_kind: candidate.text ? "text" : "empty_text",
-    content_length: text.length,
-    normalized_length: candidate.text.length,
-    first_non_whitespace: text.trim()[0] ?? "none",
-    last_non_whitespace: text.trim().at(-1) ?? "none",
-    normalization: candidate.normalization,
-    ...(diagnostics ?? {}),
-  }) satisfies StructuredOutputDiagnostics;
-  let firstSchemaError: ProviderInvocationError | null = null;
-  for (const candidate of candidates) {
-    let value: unknown;
-    try {
-      value = JSON.parse(candidate.text);
-    } catch {
-      continue;
-    }
-    try {
-      return structuredOutputFromValue(value, outputFormat, {
-        ...diagnosticsFor(candidate),
-        parse_result: "valid_json",
-        json_value_type: value === null ? "null" : Array.isArray(value) ? "array" : typeof value,
-      });
-    } catch (error) {
-      if (error instanceof ProviderInvocationError && error.code === "structured_output_invalid") {
-        firstSchemaError ??= withResponseText(error, text);
-        continue;
-      }
-      throw error;
-    }
-  }
-  if (firstSchemaError) throw firstSchemaError;
-  throw invalidStructuredOutputError(outputFormat.schema_id, {
-    ...diagnosticsFor(candidates[0]!),
-    candidate_normalizations: candidates.map((candidate) => candidate.normalization).join(","),
-    parse_result: "invalid_json",
-  });
-}
-
-function invalidStructuredOutputError(
-  schemaId: string,
-  diagnostics?: StructuredOutputDiagnostics,
-): ProviderInvocationError {
-  return new ProviderInvocationError(
-    502,
-    `Provider returned invalid structured output for schema '${schemaId}'${diagnosticSummary(diagnostics) ? ` (${diagnosticSummary(diagnostics)})` : ""}`,
-    { failure_class: "permanent", actions: ["fail"] },
-    "structured_output_invalid",
-    diagnostics,
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Single-attempt provider calls (one key, one request)
 // ---------------------------------------------------------------------------
@@ -770,7 +466,7 @@ async function recordProviderUsage(
   const provider = target.provider;
   const costAccuracy = input.costAccuracy ?? context.cost_accuracy ?? "unknown";
   const catalogCost = costAccuracy === "catalog"
-    ? nonNegativeFiniteNumber(input.cost?.total)
+    ? nonNegativeNumber(input.cost?.total)
     : null;
   const observation: UsageObservation = {
     ...context,
@@ -812,26 +508,8 @@ async function recordProviderUsage(
   }
 }
 
-function nonNegativeFiniteNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
 function isUsageMeteringFailure(error: unknown): boolean {
   return error instanceof ProviderInvocationError && error.code === "usage_metering_failed";
-}
-
-function hasUsage(value: Record<string, unknown>): boolean {
-  return Object.values(value).some(hasUsageValue);
-}
-
-function hasUsageValue(value: unknown): boolean {
-  if (value === null || value === undefined) return false;
-  if (typeof value === "number") return Number.isFinite(value);
-  if (typeof value === "string") return value.trim().length > 0;
-  if (typeof value === "boolean") return true;
-  if (Array.isArray(value)) return value.some(hasUsageValue);
-  if (typeof value === "object") return Object.values(value).some(hasUsageValue);
-  return false;
 }
 
 function meteringContext(
@@ -856,7 +534,7 @@ async function beginProviderTaskAttempt(
   },
 ): Promise<ProviderTaskAttemptRefs | null> {
   if (!store.beginProviderTaskAttempt) return null;
-  const existingAudit = recordValue(metering.metadata).runtime_context_audit_refs;
+  const existingAudit = objectValue(metering.metadata).runtime_context_audit_refs;
   if (existingAudit && typeof existingAudit === "object") return null;
   const task = metering.task?.trim() || "provider_task";
   const ownerDomain = providerTaskOwnerDomain(task);
@@ -889,7 +567,7 @@ function meteringWithProviderTaskRefs(
   refs: ProviderTaskAttemptRefs | null,
 ): ProviderMeteringContext {
   if (!refs) {
-    const runtimeRefs = recordValue(recordValue(metering.metadata).runtime_context_audit_refs);
+    const runtimeRefs = objectValue(objectValue(metering.metadata).runtime_context_audit_refs);
     const usageSourceId = typeof runtimeRefs.usage_source_id === "string"
       ? runtimeRefs.usage_source_id
       : null;
@@ -905,14 +583,14 @@ function meteringWithProviderTaskRefs(
     } : {}),
     idempotency_key: refs.usage_source_id,
     dimensions: {
-      ...recordValue(metering.dimensions),
+      ...objectValue(metering.dimensions),
       provider_task_control_id: refs.control_id,
       delivery_id: refs.delivery_id,
       invocation_snapshot_id: refs.invocation_snapshot_id,
       usage_source_id: refs.usage_source_id,
     },
     metadata: {
-      ...recordValue(metering.metadata),
+      ...objectValue(metering.metadata),
       provider_task_audit_refs: refs,
     },
   };
@@ -954,7 +632,7 @@ async function recordFailedProviderAttemptUsage(
     metering: {
       ...metering,
       dimensions: {
-        ...recordValue(metering.dimensions),
+        ...objectValue(metering.dimensions),
         provider_attempt_status: "failed",
         provider_attempt_error_code: errorCode,
       },
@@ -981,12 +659,6 @@ function providerErrorCode(error: unknown): string {
   return error instanceof ProviderInvocationError
     ? error.code ?? `provider_http_${error.statusCode}`
     : "provider_invocation_failed";
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }
 
 function assertMeteringContext(context: ProviderMeteringContext): void {
@@ -1284,18 +956,42 @@ async function invokeProviderWithPool(
 async function* providerTargets(
   store: ProviderCommandStore, spaceId: string, primary: InvocationTarget,
   subjectUserId: string | null | undefined, allowFallback: boolean,
+  admitSubscription?: ManagedSubscriptionAdmission,
 ): AsyncGenerator<{ target: InvocationTarget; primary: boolean }> {
   yield { target: primary, primary: true };
   if (!allowFallback) return;
   for (const id of primary.fallback_provider_ids) {
     let target: InvocationTarget;
     try {
-      target = await store.getInvocationTarget(spaceId, id, subjectUserId);
+      target = await store.getInvocationTarget(spaceId, id, subjectUserId, admitSubscription);
     } catch {
-      continue; // Missing or disabled fallback.
+      continue; // Missing, disabled or refused fallback, or one whose sign-in failed.
     }
     yield { target, primary: false };
   }
+}
+
+class SubscriptionSwitchRefusedError extends ProviderInvocationError {
+  constructor() {
+    super(409, "Another subscription account is not used in place of the one this call started on",
+      undefined, "subscription_switch_refused");
+  }
+}
+
+/**
+ * One call uses at most one managed subscription of a vendor. A task chain,
+ * a fallback list or the caller's own Provider naming a second account must
+ * not carry the call over when the first fails: which account pays is the
+ * owner's choice, never a rotation (ADR 0008). The first account is recorded
+ * before its sign-in is read, so one that cannot be renewed still counts, and
+ * a second one is refused before its own sign-in is read or renewed.
+ */
+function oneSubscriptionPerVendor(inUse: Map<string, string>): ManagedSubscriptionAdmission {
+  return ({ provider_id, provider_type }) => {
+    const current = inUse.get(provider_type);
+    if (current === undefined) inUse.set(provider_type, provider_id);
+    else if (current !== provider_id) throw new SubscriptionSwitchRefusedError();
+  };
 }
 
 export async function completeProviderChat(
@@ -1320,10 +1016,12 @@ async function completeAuthorizedProviderChat(
     "llm.generation",
     body.metering,
   );
+  const admitSubscription = oneSubscriptionPerVendor(body.subscriptions_in_use ?? new Map<string, string>());
   const primary = await store.getInvocationTarget(
     spaceId,
     body.provider_id,
     body.metering.subject_user_id,
+    admitSubscription,
   );
   if (body.output_format && !providerSupportsStructuredOutput(primary.provider.provider_type)) {
     throw structuredOutputUnsupportedError(primary.provider.provider_type);
@@ -1331,7 +1029,7 @@ async function completeAuthorizedProviderChat(
   let lastError: unknown = null;
   let egressDenial: ProviderInvocationError | undefined;
   for await (const { target, primary: first } of providerTargets(store, spaceId, primary, body.metering.subject_user_id,
-    !body.single_attempt && body.allow_provider_fallback !== false)) {
+    !body.single_attempt && body.allow_provider_fallback !== false, admitSubscription)) {
     const effectiveBody = first ? body : { ...body, model: null };
     // Judged on the model the request will carry, the transport's default included.
     if (!providerTargetEgressAllowed(target, spaceId, body.egressPolicy, resolveModelName(target.provider, effectiveBody.model))) {
@@ -1481,8 +1179,10 @@ export async function completeProviderMessages(
   structured_output?: Record<string, unknown> | null;
   finish_reason?: string | null;
 }> {
+  const subscriptionsInUse = new Map<string, string>();
   const chatBody = (providerId: string, model: string | null | undefined): ProviderChatRequestBody => ({
     provider_id: providerId,
+    subscriptions_in_use: subscriptionsInUse,
     signal:input.signal,
     model,
     system: input.system,
@@ -1521,7 +1221,8 @@ export async function completeProviderMessages(
         };
       } catch (error) {
         if (input.single_attempt || isUsageMeteringFailure(error)) throw error;
-        lastError = error;
+        // The account's own failure is the reason to report, not the skipped second account.
+        if (!lastError || !(error instanceof SubscriptionSwitchRefusedError)) lastError = error;
         if (
           error instanceof ProviderInvocationError &&
           error.resilience?.failure_class === "permanent"
@@ -1538,7 +1239,8 @@ export async function completeProviderMessages(
     }
   }
 
-  const result = await completeAuthorizedProviderChat(store, spaceId, chatBody(input.provider_id, input.model));
+  const result = await completeAuthorizedProviderChat(store, spaceId, chatBody(input.provider_id, input.model))
+    .catch((error: unknown) => { throw lastError && error instanceof SubscriptionSwitchRefusedError ? lastError : error; });
   return {
     text: result.content,
     provider: result.provider,

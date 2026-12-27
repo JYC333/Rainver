@@ -300,7 +300,7 @@ describe("host release installer", () => {
     try {
       const hostPayload = join(packageDir, "rainver-host");
       const adapterPayload = join(packageDir, "rainver-host-adapters");
-      const sharedNodeDir = join(installRoot, "runtime", "node-v24-shared");
+      const sharedNodeDir = join(installRoot, "runtime", "node-v26-shared");
       await Promise.all([
         mkdir(join(hostPayload, "app", "dist"), { recursive: true }),
         mkdir(adapterPayload, { recursive: true }),
@@ -309,7 +309,7 @@ describe("host release installer", () => {
         mkdir(join(sharedNodeDir, "bin"), { recursive: true }),
       ]);
       // The machine's own Node is a 25: present, but not what Rainver Host
-      // runs on. The shared runtime a previous install downloaded is a 24.
+      // runs on. The shared runtime a previous install downloaded is a 26.
       await writeFile(
         join(fakeBin, "node"),
         '#!/bin/sh\ncase "$1" in --version) echo v25.2.1 ;; -p) echo 25 ;; *) exit 1 ;; esac\n',
@@ -317,7 +317,7 @@ describe("host release installer", () => {
       );
       await writeFile(join(fakeBin, "systemctl"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       await symlink(process.execPath, join(sharedNodeDir, "bin", "node"));
-      await symlink("node-v24-shared", join(installRoot, "runtime", "node-current"));
+      await symlink("node-v26-shared", join(installRoot, "runtime", "node-current"));
 
       const installer = await readFile(installerPath);
       const buildIdFile = `${buildId}\n`;
@@ -376,7 +376,7 @@ describe("host release installer", () => {
 
       const result = await runCommand("/bin/bash", [installerPath, "--update"], env);
 
-      expect(result.stdout).toContain("System Node.js v25.2.1 is not usable (Rainver Host needs 24.x); reusing the shared runtime v24.");
+      expect(result.stdout).toContain("System Node.js v25.2.1 is not usable (Rainver Host needs 26.x); reusing the shared runtime v26.");
       expect(result.stdout).not.toContain("Downloading shared Node.js runtime");
       expect(result.stdout).toContain(`Downloading Rainver Host stable for linux-${releaseArch}...`);
       expect(await readFile(join(installRoot, "current", "BUILD_ID"), "utf8")).toBe(buildIdFile);
@@ -392,6 +392,26 @@ describe("host release installer", () => {
       expect(recovered.stdout).not.toContain("already up to date");
       expect(await readFile(launcher, "utf8")).toContain(`releases/${buildId}/app/dist/daemon.js`);
       expect(existsSync(join(installRoot, ".activation-pending"))).toBe(false);
+
+      // The user moves to another Node of nvm: the service's PATH, written once, must lead there too.
+      const versions = join(root, "nvm", "versions", "node"), used = join(versions, "v26.1.0", "bin"), old = join(versions, "v24.1.0", "bin");
+      await mkdir(used, { recursive: true });
+      await mkdir(old, { recursive: true });
+      await writeFile(join(used, "node"), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
+      const serviceEnv = join(root, "xdg-config", "rainver-host", "service.env"), moved = { ...env, PATH: `${used}${delimiter}${env.PATH}` };
+      const servicePath = async (before: string) => {
+        await writeFile(serviceEnv, `PATH="${before}"\nRAINVER_HOST_CONFIG_DIR="${configDir}"\n`);
+        await writeFile(launcher, "#!/bin/sh\nexit 1\n");
+        await runCommand("/bin/bash", [installerPath, "--update"], moved);
+        const written = await readFile(serviceEnv, "utf8");
+        expect(written).toContain(`RAINVER_HOST_CONFIG_DIR="${configDir}"\n`);
+        return /^PATH="(.*)"$/m.exec(written)![1];
+      };
+      // The old directory stays behind the new one: CLIs installed with that Node live in it. A removed one goes.
+      expect(await servicePath(`/a:${old}:/usr/bin`)).toBe(`/a:${used}:${old}:/usr/bin`);
+      expect(await servicePath(`/a:${versions}/v22.0.0/bin:/usr/bin`)).toBe(`/a:${used}:/usr/bin`);
+      expect(await servicePath(`/a:${used}:${old}:/usr/bin`)).toBe(`/a:${used}:${old}:/usr/bin`);
+      expect(await servicePath("/a:/usr/bin")).toBe("/a:/usr/bin");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -701,6 +721,7 @@ describe("host release installer", () => {
 
       const unit = await readFile(join(systemdDir, "rainver-host.service"), "utf8");
       expect(unit).not.toContain("EnvironmentFile=");
+      expect(unit).toMatch(/^MemoryMax=70%\n(.*\n)*OOMPolicy=continue$/m);
       const cliLauncher = await readFile(join(binDir, "rainver-host"), "utf8");
       const daemonLauncher = await readFile(join(installRoot, "rainver-host-daemon"), "utf8");
       const serviceEnv = join(xdgConfig, "rainver-host", "service.env");

@@ -5,7 +5,7 @@ import {registerActionSplitAdapter} from '../sources/sourceObjectOperationRoutes
 import {dbPool,params,resolveIdentity,sendRouteError} from '../routeUtils/common.js';
 import {readReaderWriteRequest} from './writeJob.js';
 
-/** The twelve retained Reader write URLs as formal core adapters (thirteen operations). */
+/** The Reader write URLs as formal core adapters. */
 export function registerReaderOperationRoutes(app:FastifyInstance,context:ModuleContext){
  const doc={documentType:'document_type',documentId:'document_id'};
  registerOperationAdapters(app,context.config,[
@@ -18,8 +18,15 @@ export function registerReaderOperationRoutes(app:FastifyInstance,context:Module
   {method:'PATCH',url:'/api/v1/reader/comment-threads/:threadId',operation:'reader.thread.update',params:{threadId:'thread_id'}},
   {method:'POST',url:'/api/v1/reader/annotations/:annotationId/evidence',operation:'reader.evidence.create',params:{annotationId:'annotation_id'}},
   {method:'PUT',url:'/api/v1/reader/documents/:documentType/:documentId/position',operation:'reader.position.write',params:doc},
+  {method:'PUT',url:'/api/v1/reader/file-versions/:versionId/position',operation:'reader.file_position.write',params:{versionId:'version_id'}},
   {method:'PUT',url:'/api/v1/reader/preferences/appearance',operation:'reader.appearance.set'},
   {method:'POST',url:'/api/v1/reader/documents/:documentType/:documentId/note',operation:'reader.document_note.create',params:doc},
+  {method:'POST',url:'/api/v1/reader/annotations/:annotationId/note',operation:'reader.annotation.note.add',params:{annotationId:'annotation_id'}},
+  {method:'POST',url:'/api/v1/reader/questions',operation:'reader.question.ask'},
+  {method:'POST',url:'/api/v1/reader/questions/:questionId/forget',operation:'reader.question.forget',params:{questionId:'question_id'}},
+  {method:'POST',url:'/api/v1/reader/questions/:questionId/save',operation:'reader.answer.save',params:{questionId:'question_id'}},
+  {method:'PUT',url:'/api/v1/reader/note-excerpts/:excerptId/sharing',operation:'reader.note_excerpt.share',params:{excerptId:'excerpt_id'}},
+  {method:'POST',url:'/api/v1/reader/note-excerpts/:excerptId/convert',operation:'reader.note_excerpt.convert',params:{excerptId:'excerpt_id'}},
  ]);
  // The annotation's proposal kind selects its own registered proposal operation.
  registerActionSplitAdapter(app,context.config,{url:'/api/v1/reader/annotations/:annotationId/proposals',param:'annotationId',field:'annotation_id',discriminant:'proposal_type',operations:['reader.memory.propose','reader.knowledge.propose'],first:new Set(['memory_create'])});

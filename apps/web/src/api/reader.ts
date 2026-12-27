@@ -14,6 +14,7 @@ import type {
 } from '../types/api'
 import { operationAt } from './operations'
 import { pollRead, READ_PENDING } from './pollRead'
+import { mediaAddress } from './fileContent'
 import type { RequestOptions } from './transport'
 import { ApiRequestError, get } from './transport'
 import type {
@@ -28,7 +29,7 @@ import type {
 type ReaderWriteReceipt = import('@rainver/protocol').ReaderWriteReceipt
 
 /** One explicit-key Reader command, never retried; bodies come only from the authorized Reader readers. */
-function readerWrite(method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown, options: RequestOptions = {}): Promise<ReaderWriteReceipt> {
+export function readerWrite(method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown, options: RequestOptions = {}): Promise<ReaderWriteReceipt> {
   return operationAt<ReaderWriteReceipt>(method, `/reader${path}`, body ?? {}, crypto.randomUUID(), options)
 }
 
@@ -67,7 +68,16 @@ async function readerThreadsAfter(receipt: ReaderWriteReceipt): Promise<ReaderCo
   return (await get<{ items: ReaderCommentThread[] }>(`/reader/annotations/${receipt.annotation_id}/threads`, { spaceId: receipt.space_id })).items
 }
 
+const originalPath = (itemId: string, snapshotId: string, what: 'content' | 'cover') =>
+  `/reader/source-items/${encodeURIComponent(itemId)}/original/${encodeURIComponent(snapshotId)}/${what}`
+
 export const readerApi = {
+  /** The saved PDF of a Source item (the current one, or a named version's), readable without any extracted text. */
+  original: (itemId: string, snapshotId: string | null, options: RequestOptions = {}) =>
+    get<import('@rainver/protocol').ReaderPdfOriginal>(`/reader/source-items/${encodeURIComponent(itemId)}/original${snapshotId ? `?snapshot_id=${encodeURIComponent(snapshotId)}` : ''}`, options),
+  originalContentPath: (itemId: string, snapshotId: string) => originalPath(itemId, snapshotId, 'content'),
+  /** An address of the picture of the first page. The Reading list names the version that has one (`cover_snapshot_id`). */
+  originalCoverAddress: (itemId: string, snapshotId: string, spaceId?: string) => mediaAddress(originalPath(itemId, snapshotId, 'cover'), spaceId),
   sourceVersions: (itemId: string, offset = 0) =>
     get<import('@rainver/protocol').ReaderSourceVersions>(`/reader/source-items/${itemId}/versions?offset=${offset}`),
   sourceVersion: (itemId: string, snapshotId: string) =>
@@ -101,7 +111,8 @@ export const readerApi = {
     return readerAnnotationAfter(receipt)
   },
 
-  deleteAnnotation: async (annotationId: string) => { await readerWrite('DELETE', `/annotations/${annotationId}`) },
+  /** Tells the revision that the removed annotation has now, to bring it back from. */
+  deleteAnnotation: async (annotationId: string) => (await readerWrite('DELETE', `/annotations/${annotationId}`)).revision,
 
   listThreads: (annotationId: string) =>
     get<{ items: ReaderCommentThread[] }>(`/reader/annotations/${annotationId}/threads`),

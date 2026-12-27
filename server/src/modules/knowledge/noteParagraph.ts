@@ -1,20 +1,32 @@
+import { isNoteListItem } from "@rainver/reader-document";
 import { scopedToolRelease } from '../agents/scopedNoteContext.js'
 import type { ServerConfig } from '../../config.js'
 import { noteInputRuns } from '../agents/personalModelSources.js'
 import { isDeepStrictEqual } from 'node:util'
 import type { Queryable } from '../routeUtils/common.js'
 import { hidden, OperationError } from '../systemActions/operations/errors.js'
+import { editNoteAtom } from './noteAtomEdit.js'
 import { inheritNoteSourceLineage } from './noteSourceLineage.js'
 import { withNoteWrites } from './noteWriter.js'
 
 type Paragraph = { block_id?: string; before?: string; after?: string; position?: 'before' | 'after'; cite_note_id?: string }
-type Block = { type: string; attrs?: { blockId?: string }; content?: { type: string; text?: string; marks?: unknown[] }[] }
+type Block = { type: string; attrs?: Record<string, unknown>; content?: Block[]; text?: string; marks?: unknown[] }
 type Doc = { type: string; content: Block[] }
 function conflict(): never { throw new OperationError('operation_conflict', 409) }
-function unique(doc: Doc, id: string) {
-  const blocks = doc?.content?.filter(b => b.attrs?.blockId === id)
-  if (blocks?.length !== 1) return conflict()
-  return blocks[0]!
+type LocatedBlock = { block: Block; parent: Block[]; path: number[] };
+function unique(doc: Doc, id: string): LocatedBlock {
+  const matches: LocatedBlock[] = [];
+  function visit(parent: Block[], path: number[]) {
+    parent.forEach((block, index) => {
+      const at = [...path, index];
+      if ((!path.length || isNoteListItem(block.type)) && block.attrs?.blockId === id)
+        matches.push({ block, parent, path: at });
+      if (block.content) visit(block.content, at);
+    });
+  }
+  visit(doc.content ?? [], []);
+  if (matches.length !== 1) return conflict();
+  return matches[0]!;
 }
 export async function requireNoteRead(db: Queryable, space: string, user: string, run: string, note: string, version?: number) {
   const read = await db.query(`SELECT 1 FROM run_events e WHERE e.space_id=$1 AND e.run_id=$2
@@ -41,6 +53,25 @@ function plain(b: Block) {
   return node.text
 }
 
+/** A rich container can hold several independent text paragraphs. Select
+ * only an exact, unique read-back match and keep the table or callout around it. */
+function richTextPath(block: Block, before: string): number[] | null {
+  const containers = new Set(['noteCallout', 'details', 'detailsContent', 'table', 'tableRow', 'tableCell', 'tableHeader']);
+  const matches: number[][] = [];
+  function visit(node: Block, path: number[]) {
+    if (path.length && plain(node) === before) matches.push(path);
+    if (containers.has(node.type)) node.content?.forEach((child, index) => visit(child, [...path, index]));
+  }
+  visit(block, []);
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+function addressedText(block: Block, path: readonly number[]) {
+  let current: Block | undefined = block;
+  for (const index of path) current = current?.content?.[index];
+  return current;
+}
+
 /** Lock in the canonical order. A concurrent version is harmless only when
  * this exact stable block is unchanged, or already has the requested text. */
 export async function writeParagraph(db: Queryable, space: string, note: string, run: string,
@@ -63,10 +94,39 @@ export async function writeParagraph(db: Queryable, space: string, note: string,
     const blank: Block = {type:'paragraph'}
     row.base = row.current = {type:'doc',content:[blank]}
   }
-  const old = change.block_id ? unique(row.base,change.block_id) : row.base.content[0]!
-  const block = change.block_id ? unique(row.current,change.block_id) : row.current.content[0]!
+  const locate = (doc: Doc): LocatedBlock => change.block_id ? unique(doc, change.block_id)
+    : { block: doc.content[0]!, parent: doc.content, path: [0] };
+  const base = locate(row.base), current = locate(row.current);
+  const unchanged = { id: note, space_id: space, version: row.version };
+  const persist = async (diff: Record<string, unknown>) => {
+    const result = await withNoteWrites(db, scope => scope.write({
+      spaceId: space, noteId: note, expectVersion: row.version, source: 'ai_adhoc', runId: run,
+      ...(change.cite_note_id && { refs: [change.cite_note_id] }),
+      content: { kind: 'doc', doc: row.current }, diff: { block_id: change.block_id, base_version: version, ...diff },
+    }));
+    if (result.outcome !== 'written') return conflict();
+    return { id: note, space_id: space, version: result.note.version };
+  };
+
+  const item = isNoteListItem(base.block.type);
+  if (base.block.type !== current.block.type) return conflict();
+  const nested = !item && !insert && change.before !== undefined ? richTextPath(base.block, change.before) : null;
+  const path = item ? [0] : nested ?? [];
+  const old = addressedText(base.block, path);
+  const block = addressedText(current.block, path);
+  if (nested && !isDeepStrictEqual(base.block, current.block)) return conflict();
+  if (!old || !block) return conflict();
+  if (!insert && !change.cite_note_id && change.before && !nested && plain(old) !== change.before) {
+    const atom = editNoteAtom(base.block, current.block, change.before, text);
+    if (atom.kind === 'unchanged') return unchanged;
+    if (atom.kind === 'updated') {
+      current.parent[current.path.at(-1)!] = atom.block;
+      return persist({ item_path: [...current.path, ...atom.path], field: atom.field, markdown: text });
+    }
+    if (atom.kind === 'conflict') return conflict();
+  }
   if (insert ? old.type !== 'paragraph' || (change.before !== undefined && plain(old) !== change.before)
-    : change.before === undefined || plain(old) !== change.before) return conflict()
+    : change.before === undefined || plain(old) !== change.before) return conflict();
   const href = change.cite_note_id && `/spaces/${encodeURIComponent(space)}/knowledge/notes/${encodeURIComponent(change.cite_note_id)}`
   const content: NonNullable<Block['content']> = [{type:'text',text}]
   if (!insert) content.push(...(old.content?.slice(1) ?? []))
@@ -75,31 +135,30 @@ export async function writeParagraph(db: Queryable, space: string, note: string,
   if (href && !linked({type:'paragraph',content})) {
     content.push({type:'text', text:' ↗', marks:[{type:'link',attrs:{href}}]})
   }
-  const blocks = [...row.current.content]
-  const index = blocks.indexOf(block) + (change.position === 'after' ? 1 : 0)
-  const unchanged = { id: note, space_id: space, version: row.version }
+  const blocks = current.parent;
+  const index = current.path.at(-1)! + (change.position === 'after' ? 1 : 0);
+  const mainText = (candidate: Block | undefined) => item ? candidate?.content?.[0] : candidate;
   if (insert) {
-    if (!isDeepStrictEqual(old,block)) return conflict()
-    const neighbor = change.position === 'after' ? 1 : -1
-    const adjacent = blocks[blocks.indexOf(block) + neighbor]
-    if (adjacent?.type === 'paragraph' && isDeepStrictEqual(adjacent.content,content)) return unchanged
-    const baseNeighbor = row.base.content[row.base.content.indexOf(old) + neighbor]
-    if (!isDeepStrictEqual(baseNeighbor,adjacent)) return conflict()
-  } else if (isDeepStrictEqual(block,{...old,content})) return unchanged
-  if (!isDeepStrictEqual(old,block) || blocks.some(b =>
-    (insert || b !== block) && (plain(b) === text || (href && linked(b))))) return conflict()
-  blocks.splice(index,insert ? 0 : 1,insert ? {type:'paragraph',content} : {...block,content})
-  const doc = {...row.current,content:blocks}
-  const markdown = content.map(node=>node.text).join('')
-  const result = await withNoteWrites(db, scope => scope.write({
-    spaceId: space, noteId: note, expectVersion: row.version, source: 'ai_adhoc', runId: run,
-    ...(change.cite_note_id && { refs: [change.cite_note_id] }),
-    content: { kind: 'doc', doc }, diff: { block_id:change.block_id, base_version:version, ops:[
-      insert ? {op:'insert',index,markdown} : {op:'replace',index,count:1,markdown},
-    ] },
-  }))
-  if (result.outcome !== 'written') return conflict()
-  return { id: note, space_id: space, version: result.note.version }
+    if (!isDeepStrictEqual(base.block,current.block)) return conflict();
+    const neighbor = change.position === 'after' ? 1 : -1;
+    const adjacent = blocks[blocks.indexOf(current.block) + neighbor];
+    if (isDeepStrictEqual(mainText(adjacent)?.content, content)) return unchanged;
+    const baseNeighbor = base.parent[base.parent.indexOf(base.block) + neighbor];
+    if (!isDeepStrictEqual(baseNeighbor,adjacent)) return conflict();
+  } else if (isDeepStrictEqual(block,{...old,content})) return unchanged;
+  if (!isDeepStrictEqual(old,block) || blocks.some(candidate => {
+    const sibling = mainText(candidate);
+    return sibling && (insert || sibling !== block) && (plain(sibling) === text || (href && linked(sibling)));
+  })) return conflict();
+  const paragraph = insert ? {type:'paragraph',content} : {...block,content};
+  const replacement = !item ? paragraph : insert ? { type: current.block.type, content: [paragraph] }
+    : { ...current.block, content: [paragraph, ...(current.block.content?.slice(1) ?? [])] };
+  if (nested) block.content = paragraph.content;
+  else blocks.splice(index, insert ? 0 : 1, replacement);
+  const markdown = content.map(node=>node.text).join('');
+  return persist(item || nested
+    ? { item_path: [...current.path, ...(nested ?? [])], ...(insert && { position: change.position }), markdown }
+    : { ops: [insert ? {op:'insert',index,markdown} : {op:'replace',index,count:1,markdown}] });
 }
 
 /** Runs can use any of the Notes they saw, including search results. Check
@@ -111,7 +170,7 @@ export async function inheritConversationNotes(db: Queryable, spaceId: string, u
   if (!record) throw hidden()
   const {runs,scoped} = await noteInputRuns(db,record)
   if (!scoped) throw hidden()
-  const release = scoped.receipts.length ? await scopedToolRelease(db,record,[run],config) : new Map()
+  const release = scoped.receipts.length ? await scopedToolRelease(db,record,[run],config,{writeNoteId:noteId}) : new Map()
   if (!release) throw hidden()
   const { rows } = await db.query<{inputs: {foreign?: boolean;ids?:string[];pins?:string[]}}>(`
     SELECT metadata_json->'note_inputs' AS inputs FROM run_events

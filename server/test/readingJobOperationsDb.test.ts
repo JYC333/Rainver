@@ -112,7 +112,7 @@ it('core start retries frozen terminal inputs once and reauthorizes its receipt 
 });
 it('annotation retry reopens only the responsible episode with one mandatory Job; audit rollback is recoverable',async()=>{
  const {PgSourceAnnotationRepository}=await import('../src/modules/sourceAnnotation/repository.js');
- const {informationDigestModule}=await import('../src/modules/informationDigest/index.js');
+ const {informationDigestModule}=await import('../src/modules/informationDigest/routeModule.js');
  const item=await world.material('Failed annotation',{uri:'https://news.test/annotation-retry',analysed:false}),episode=randomUUID();
  await new PgSourceAnnotationRepository(db.pool).enqueueItems(SPACE,[item],null);
  await db.pool.query("UPDATE source_item_annotations SET status='failed',wait_reason='budget_exhausted',attempt_count=3,episode_id=$2 WHERE source_item_id=$1",[item,episode]);

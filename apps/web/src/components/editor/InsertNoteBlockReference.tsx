@@ -3,7 +3,7 @@ import type { Editor } from '@tiptap/core'
 import { NOTE_POINTER_NODE, NOTE_BLOCK_REFERENCE_NODE, NoteBlockReferenceSchema } from '@rainver/protocol'
 import { PanelsTopLeft } from 'lucide-react'
 import { Button } from '../ui/button'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, DialogTrigger } from '../ui/dialog'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '../ui/dialog'
 import { Input } from '../ui/input'
 import { Label } from '../ui/label'
 import { useAppTranslation } from '../../i18n'
@@ -14,6 +14,20 @@ export function InsertNoteBlockReference({ editor }: { editor: Editor }) {
   const { t } = useAppTranslation()
   const scope = useContext(NoteBlockReferenceScope)
   const [open, setOpen] = useState(false)
+  if (!scope) return null
+  return <>
+    <Button type="button" size="icon" variant="ghost" className="size-7" onClick={() => setOpen(true)}
+      aria-label={t('knowledge_ui.block_reference.insert')} title={t('knowledge_ui.block_reference.insert')}>
+      <PanelsTopLeft className="size-3.5" />
+    </Button>
+    <NoteBlockReferenceDialog editor={editor} open={open} setOpen={setOpen} />
+  </>
+}
+
+/** Asks for the link of a paragraph and shows that paragraph in this note. `prepare` runs right before it is put in. */
+export function NoteBlockReferenceDialog({ editor, open, setOpen, prepare }: { editor: Editor; open: boolean; setOpen: (open: boolean) => void; prepare?: () => void }) {
+  const { t } = useAppTranslation()
+  const scope = useContext(NoteBlockReferenceScope)
   const [url, setUrl] = useState('')
   const [version, setVersion] = useState('')
   const inputId = useId()
@@ -27,12 +41,6 @@ export function InsertNoteBlockReference({ editor }: { editor: Editor }) {
     setVersion('')
     setInvalid(null)
   }}>
-    <DialogTrigger asChild>
-      <Button type="button" size="icon" variant="ghost" className="size-7"
-        aria-label={t('knowledge_ui.block_reference.insert')} title={t('knowledge_ui.block_reference.insert')}>
-        <PanelsTopLeft className="size-3.5" />
-      </Button>
-    </DialogTrigger>
     <DialogContent className="w-[calc(100%-2rem)]">
       <DialogTitle>{t('knowledge_ui.block_reference.insert')}</DialogTitle>
       <DialogDescription>{t('knowledge_ui.block_reference.instructions')}</DialogDescription>
@@ -53,6 +61,7 @@ export function InsertNoteBlockReference({ editor }: { editor: Editor }) {
           setInvalid('version')
           return
         }
+        prepare?.()
         if (personal && personal.spaceId !== spaceId) {
           if (editor.commands.insertContent({ type: NOTE_POINTER_NODE, attrs: { ...parsed.data, spaceId: personal.spaceId } })) setOpen(false)
           return

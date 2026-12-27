@@ -25,14 +25,15 @@ import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import type { RunRecord } from "../../runs/repository.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
-import { lockGmailOwner } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailOwnerLock.js";
 import { gmailMonitorScenarioAllowed } from "./gmailMonitorProposal.js";
 import { gmailSummaryRule, validGmailDigestTimeZone } from "./gmailDigestSchedule.js";
 import { describeScheduleSpec, InvalidScheduleError } from "../../scheduler/scheduleSpec.js";
 import { gmailDigestConversationAdmits } from "./gmailDigests.js";
 import { gmailTaskChoice, gmailTaskScheduleText, resolveGmailTaskTarget, type GmailTaskTarget } from "./gmailTaskTarget.js";
 import { currentApplicationUpdateRuntime } from "./gmailApplicationUpdateRuns.js";
-import { gmailCardAudience, gmailCardAudienceText } from "./gmailApplicationSharedConversation.js";
+import { gmailCardAudience } from "./gmailApplicationSharedConversation.js";
+import { digestCardSummary } from "./gmailCardText.js";
 import type { GmailCardAudience } from "@rainver/protocol";
 import { effectiveRunTrigger } from "../../systemActions/effectiveRunTrigger.js";
 import { scenarioOrigin } from "../../plugins/dataAccess.js";
@@ -170,24 +171,6 @@ export function summaryTiming(input: { local_time?: string; time_zone?: string; 
   if (!input.local_time || !input.time_zone) return { refusal: refusal("gmail_digest_schedule_invalid", "Give local_time with time_zone for once a day, or schedule for any other time rule.") };
   if (!validGmailDigestTimeZone(input.time_zone)) return { refusal: refusal("gmail_digest_time_zone_invalid", "Use an IANA time zone such as Europe/Berlin or Asia/Shanghai; ask the owner if unsure.") };
   return { local_time: input.local_time, time_zone: input.time_zone };
-}
-
-/** What the one card tells the owner before they decide (shown only to them). */
-export function digestCardSummary(payload: {
-  kind: string; mailbox_email: string; local_time: string | null; time_zone: string | null; delivery_schedule?: ScheduleSpec | null; shared?: boolean;
-  agent_name?: string; model_label?: string; audience?: GmailCardAudience | null;
-}): string {
-  const what = payload.kind === "daily" && payload.delivery_schedule
-    ? "a summary of your inbox since the previous digest at each time of the rule (each one covers the mail since the previous one, including daylight-saving changes; no search words)"
-    : payload.kind === "daily"
-    ? "every day, a summary of your inbox since the previous digest (one daily window, including daylight-saving changes; no search words)"
-    : "a summary when your Gmail monitors match new mail (each message once)";
-  const where = payload.shared ? "delivered only into this conversation, where every member (all of them in this Project) reads it" : "delivered only into this private conversation";
-  // ADR 0035 §3: what it runs on, and that a change pauses it instead of switching silently.
-  const runtime = payload.agent_name && payload.model_label
-    ? ` Runs on ${payload.agent_name} with ${payload.model_label}; if this conversation's Agent, runtime or model changes, the digest pauses until you confirm a new card here.`
-    : "";
-  return `Mailbox ${payload.mailbox_email}: ${what}${payload.kind === "daily" ? payload.delivery_schedule ? `, ${describeScheduleSpec(payload.delivery_schedule)}` : `, at ${payload.local_time} (${payload.time_zone})` : ""}, ${where}.${runtime}${payload.audience ? ` ${gmailCardAudienceText(payload.audience)}` : ""}`;
 }
 
 function accepted(proposalId: string, status: string) {

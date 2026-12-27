@@ -744,9 +744,6 @@ describe("the launch of a Run that may read sensitive data", () => {
       .toBe("sensitive_conversation_isolation_required");
     expect(check({ run: { session_id: session, permission_snapshot_json: { sensitive_conversation: true } }, modelChannel: false }))
       .toBe("sensitive_conversation_isolation_required");
-    // A Run of the withdrawn private Gmail check never launches.
-    expect(check({ run: { session_id: null, permission_snapshot_json: {}, contract_snapshot_json: { workflow_input_json: { gmail_private_check: { check_id: randomUUID() } } } } }))
-      .toBe("gmail_private_check_withdrawn");
     // A Run that pins nothing sensitive and was not selected for isolation is not this check's.
     expect(check({ run: { session_id: session, permission_snapshot_json: {} }, modelChannel: false, strictHost: false })).toBeNull();
   });

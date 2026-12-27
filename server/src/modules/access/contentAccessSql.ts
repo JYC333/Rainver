@@ -1,4 +1,6 @@
-import {researchArtifactReadableSql} from '../projectResearch/researchArtifactAccess.js';
+import { createSourceReaderSql } from './sourceReaderSql.js';
+import { isNoteAgentRead, noteAgentContentSql } from "./noteAgentPrivacy.js";
+import { versionShownSql } from "../files/shownSql.js";
 import { projectFolderReadAccessSql } from "../projectFolders/access.js";
 import type { ContentProjectShareDeclaration } from "../ontology/entities.js";
 import type { ContentResourceDefinition } from "./contentAccessRegistry.js";
@@ -19,6 +21,11 @@ interface ContentAccessSqlOptions {
    * extend to publishing).
    */
   includeOversight?: boolean;
+  /**
+   * `false`: an Artifact read without the research-output gate, for a row that a Source fetch captured
+   * (`source_raw_snapshot`) and so is no research call's output.
+   */
+  researchOrigin?: false;
 }
 
 /** The resource's owner-only row predicate (see `ownerOnlyPredicate`), or `false` when it declares none. */
@@ -29,6 +36,14 @@ export function contentOwnerOnlySql(resourceType: string, alias: string): string
   return definition.ownerOnlyPredicate ? `COALESCE(${definition.ownerOnlyPredicate(alias)}, false)` : "false";
 }
 
+/** The rows of the resource that no content gate shows to anybody (see `withheldPredicate`), or `false` when it declares none. */
+export function contentWithheldSql(resourceType: string, alias: string): string {
+  assertSqlIdentifier(alias, "alias");
+  const definition = contentResourceDefinition(resourceType);
+  if (!definition) throw new Error(`Unknown content resource type: ${resourceType}`);
+  return definition.withheldPredicate ? `COALESCE(${definition.withheldPredicate(alias)}, false)` : "false";
+}
+
 export function contentReadSql(
   resourceType: string,
   alias: string,
@@ -37,7 +52,22 @@ export function contentReadSql(
 ): string {
   const definition = contentResourceDefinition(resourceType);
   if (!definition) throw new Error(`Unknown content resource type: ${resourceType}`);
-  return contentAccessSql({ definition, alias, userExpr, includeOversight: options?.includeOversight });
+  return contentAccessSql({ definition, alias, userExpr, includeOversight: options?.includeOversight, researchOrigin: options?.researchOrigin });
+}
+
+/**
+ * The row read in full: `contentReadSql(…)` and a `contentAccessLevelSql(…)` of `full` at once. Written as one predicate
+ * it names the viewer's grant and oversight once, where the pair names them three times; nested gates multiply that.
+ */
+export function contentFullReadSql(
+  resourceType: string,
+  alias: string,
+  userExpr: string,
+  options?: ContentAccessSqlOptions,
+): string {
+  const definition = contentResourceDefinition(resourceType);
+  if (!definition) throw new Error(`Unknown content resource type: ${resourceType}`);
+  return contentAccessSql({ definition, alias, userExpr, includeOversight: options?.includeOversight, researchOrigin: options?.researchOrigin, full: true });
 }
 
 /** Builds non-authoritative visibility filters without duplicating SQL literals. */
@@ -78,51 +108,55 @@ export function contentAccessSql(input: {
   alias: string;
   userExpr: string;
   includeOversight?: boolean;
+  researchOrigin?: false;
+  /** Only rows whose level for this viewer is `full` (`contentFullReadSql`). */
+  full?: true;
 }): string {
-  const { definition, alias, userExpr } = input;
+  return contentRuleSql({ ...input, oversight: input.includeOversight === false ? "false" : "true", inFull: input.full ? "true" : "false" });
+}
+
+/** The rule itself, `oversight` and `inFull` being SQL conditions: a database function has them as parameters. */
+export function contentRuleSql(input: {
+  definition: ContentResourceDefinition; alias: string; userExpr: string; oversight: string; inFull: string; researchOrigin?: false;
+}): string {
+  const { definition, alias, userExpr, oversight, inFull } = input;
   assertSqlIdentifier(alias, "alias");
-  const idExpr = `${alias}.id`;
   const spaceExpr = `${alias}.space_id`;
   const ownerExpr = `${alias}.${definition.ownerColumn}`;
   const scopeSql = contentScopeSql(definition, alias, userExpr);
-  const oversightEligibleSql = input.includeOversight === false
-    ? "false"
-    : contentOversightEligibleSql(spaceExpr, userExpr);
+  const oversightSql = whenAndSql(oversight, `EXISTS (SELECT 1 FROM access_overseen_spaces(${userExpr}) overseen WHERE overseen.space_id = ${spaceExpr}${andWhenSql(inFull, "overseen.mode IN ('content', 'full')")})`);
+  // A full read of a shared row needs the row's own level or a full grant; one of any level needs neither.
+  const sharedSql = `(${alias}.visibility = 'space_shared'${andWhenSql(inFull, `${alias}.access_level = 'full'`)})
+        OR (${alias}.visibility ${inFull === "false" ? "= 'selected_users'" : "IN ('space_shared', 'selected_users')"} AND ${viewerGrantSql(definition, alias, userExpr, inFull)})`;
   // Owner-only rows: no shared visibility, grant or oversight branch applies.
   const notOwnerOnlySql = definition.ownerOnlyPredicate ? `NOT COALESCE(${definition.ownerOnlyPredicate(alias)}, false)` : "true";
 
   return `(
-    EXISTS (
-      SELECT 1
-        FROM space_memberships content_member
-       WHERE content_member.space_id = ${spaceExpr}
-         AND content_member.user_id = ${userExpr}
-         AND content_member.status = 'active'
-    )
+    EXISTS (SELECT 1 FROM access_spaces(${userExpr}) joined WHERE joined.space_id = ${spaceExpr})
     AND ${scopeSql}
-    ${definition.resourceType==='artifact'?`AND ${researchArtifactReadableSql(alias,userExpr,input.includeOversight)}`:''}
+    ${definition.resourceType === "space_object" && isNoteAgentRead() ? `AND ${noteAgentContentSql(spaceExpr, `${alias}.id`)}` : ""}
+    ${definition.withheldPredicate ? `AND NOT COALESCE(${definition.withheldPredicate(alias)}, false)` : ""}
+    ${definition.resourceType==='artifact'&&input.researchOrigin!==false?`AND ${researchArtifactReadableSql(alias,userExpr,oversight)}`:''}
     AND ${alias}.visibility IN ('private', 'space_shared', 'selected_users')
     AND ${alias}.access_level IN ('full', 'summary')
     AND (
       ${ownerExpr} = ${userExpr}
       OR (${notOwnerOnlySql} AND (
-        ${alias}.visibility = 'space_shared'
-        OR (
-          ${alias}.visibility = 'selected_users'
-          AND EXISTS (
-            SELECT 1
-              FROM content_access_grants content_grant
-             WHERE content_grant.space_id = ${spaceExpr}
-               AND content_grant.resource_type = '${definition.resourceType}'
-               AND content_grant.resource_id = ${idExpr}
-               AND content_grant.grantee_user_id = ${userExpr}
-               AND content_grant.revoked_at IS NULL
-          )
-        )
-        OR ${oversightEligibleSql}
+        ${sharedSql}
+        OR ${oversightSql}
       ))
     )
   )`;
+}
+
+/** ` AND condition`, asked only where `when` holds. */
+const andWhenSql = (when: string, condition: string): string => when === "false" ? "" : when === "true" ? ` AND ${condition}` : ` AND (NOT ${when} OR ${condition})`;
+const whenAndSql = (when: string, condition: string): string => when === "false" ? "false" : when === "true" ? condition : `(${when} AND ${condition})`;
+
+/** The viewer holds a grant on the row that is not revoked: any one, or where `inFull` holds one of level `full`. */
+function viewerGrantSql(definition: ContentResourceDefinition, alias: string, userExpr: string, inFull = "false"): string {
+  return `EXISTS (SELECT 1 FROM access_grants(${userExpr}, '${definition.resourceType}') held
+    WHERE held.space_id = ${alias}.space_id AND held.resource_id = ${alias}.id${andWhenSql(inFull, "held.access_level = 'full'")})`;
 }
 
 export function contentAccessLevelSql(input: {
@@ -143,29 +177,14 @@ export function contentAccessLevelSql(input: {
   const ownerOnlyLevelSql = definition.ownerOnlyPredicate
     ? `WHEN COALESCE(${definition.ownerOnlyPredicate(alias)}, false) THEN 'deny'
     ` : "";
+  const withheldLevelSql = definition.withheldPredicate ? `WHEN COALESCE(${definition.withheldPredicate(alias)}, false) THEN 'deny'
+    ` : "";
   return `(CASE
-    WHEN ${alias}.${definition.ownerColumn} = ${userExpr} THEN 'full'
-    ${ownerOnlyLevelSql}WHEN ${alias}.visibility = 'space_shared' THEN
-      CASE WHEN ${alias}.access_level = 'full' OR EXISTS (
-        SELECT 1 FROM content_access_grants content_level_grant
-         WHERE content_level_grant.space_id = ${spaceExpr}
-           AND content_level_grant.resource_type = '${definition.resourceType}'
-           AND content_level_grant.resource_id = ${alias}.id
-           AND content_level_grant.grantee_user_id = ${userExpr}
-           AND content_level_grant.access_level = 'full'
-           AND content_level_grant.revoked_at IS NULL
-      ) OR ${oversightFullSql} THEN 'full'
-      ELSE 'summary' END
-    WHEN ${alias}.visibility = 'selected_users' THEN
-      CASE WHEN EXISTS (
-        SELECT 1 FROM content_access_grants content_level_grant
-         WHERE content_level_grant.space_id = ${spaceExpr}
-           AND content_level_grant.resource_type = '${definition.resourceType}'
-           AND content_level_grant.resource_id = ${alias}.id
-           AND content_level_grant.grantee_user_id = ${userExpr}
-           AND content_level_grant.access_level = 'full'
-           AND content_level_grant.revoked_at IS NULL
-      ) OR ${oversightFullSql} THEN 'full'
+    ${withheldLevelSql}WHEN ${alias}.${definition.ownerColumn} = ${userExpr} THEN 'full'
+    ${ownerOnlyLevelSql}WHEN ${alias}.visibility IN ('space_shared', 'selected_users') THEN
+      CASE WHEN (${alias}.visibility = 'space_shared' AND ${alias}.access_level = 'full')
+        OR ${viewerGrantSql(definition, alias, userExpr, "true")}
+        OR ${oversightFullSql} THEN 'full'
       ELSE 'summary' END
     WHEN ${oversightFullSql} THEN 'full'
     WHEN ${oversightEligibleSql} THEN 'summary'
@@ -175,56 +194,17 @@ export function contentAccessLevelSql(input: {
 
 /** True when the viewer is an active owner/admin of a Space with oversight enabled (any mode). */
 function contentOversightEligibleSql(spaceExpr: string, userExpr: string): string {
-  return `(
-    EXISTS (
-      SELECT 1 FROM spaces content_oversight_space
-       WHERE content_oversight_space.id = ${spaceExpr}
-         AND content_oversight_space.oversight_mode <> 'none'
-    )
-    AND EXISTS (
-      SELECT 1 FROM space_memberships content_oversight_member
-       WHERE content_oversight_member.space_id = ${spaceExpr}
-         AND content_oversight_member.user_id = ${userExpr}
-         AND content_oversight_member.status = 'active'
-         AND content_oversight_member.role IN ('owner', 'admin')
-    )
-  )`;
+  return `EXISTS (SELECT 1 FROM access_overseen_spaces(${userExpr}) overseen WHERE overseen.space_id = ${spaceExpr})`;
 }
 
 /** True when the viewer's oversight mode for this Space is `content` or `full` (full-level read). */
 function contentOversightLevelAtLeastFullSql(spaceExpr: string, userExpr: string): string {
-  return `(
-    EXISTS (
-      SELECT 1 FROM spaces content_oversight_level_space
-       WHERE content_oversight_level_space.id = ${spaceExpr}
-         AND content_oversight_level_space.oversight_mode IN ('content', 'full')
-    )
-    AND EXISTS (
-      SELECT 1 FROM space_memberships content_oversight_level_member
-       WHERE content_oversight_level_member.space_id = ${spaceExpr}
-         AND content_oversight_level_member.user_id = ${userExpr}
-         AND content_oversight_level_member.status = 'active'
-         AND content_oversight_level_member.role IN ('owner', 'admin')
-    )
-  )`;
+  return `EXISTS (SELECT 1 FROM access_overseen_spaces(${userExpr}) overseen WHERE overseen.space_id = ${spaceExpr} AND overseen.mode IN ('content', 'full'))`;
 }
 
 /** True only when the viewer's oversight mode is exactly `full`. */
 export function contentFullOversightSql(spaceExpr: string, userExpr: string): string {
-  return `(
-    EXISTS (
-      SELECT 1 FROM spaces content_full_oversight_space
-       WHERE content_full_oversight_space.id = ${spaceExpr}
-         AND content_full_oversight_space.oversight_mode = 'full'
-    )
-    AND EXISTS (
-      SELECT 1 FROM space_memberships content_full_oversight_member
-       WHERE content_full_oversight_member.space_id = ${spaceExpr}
-         AND content_full_oversight_member.user_id = ${userExpr}
-         AND content_full_oversight_member.status = 'active'
-         AND content_full_oversight_member.role IN ('owner', 'admin')
-    )
-  )`;
+  return `EXISTS (SELECT 1 FROM access_overseen_spaces(${userExpr}) overseen WHERE overseen.space_id = ${spaceExpr} AND overseen.mode = 'full')`;
 }
 
 function contentScopeSql(
@@ -235,8 +215,10 @@ function contentScopeSql(
   const conditions: string[] = [];
   if (definition.resourceType === "artifact") {
     // Original uploads are Project-contained, including for the uploader and selected-user grants.
+    // One whose file was removed is there no longer.
     conditions.push(`(${alias}.artifact_type <> 'project_document'
-      OR ${projectReadAccessSql(`${alias}.space_id`, `${alias}.project_id`, userExpr)})`);
+      OR (${projectReadAccessSql(`${alias}.space_id`, `${alias}.project_id`, userExpr)}
+        AND (${alias}.file_version_id IS NULL OR ${versionShownSql("project_document", `${alias}.id`, `${alias}.file_version_id`)})))`);
   }
   if (definition.projectColumn) {
     const projectExpr = `${alias}.${definition.projectColumn}`;
@@ -286,28 +268,9 @@ function projectShareReadAccessSql(
   assertSqlIdentifier(share.resourceColumn, "share resource column");
   assertSqlIdentifier(share.projectColumn, "share project column");
   assertSqlIdentifier(share.revokedColumn, "share revoked column");
-  return `EXISTS (
-    SELECT 1
-      FROM ${share.tableName} content_share
-      JOIN projects content_share_project
-        ON content_share_project.id = content_share.${share.projectColumn}
-       AND content_share_project.space_id = content_share.space_id
-      JOIN spaces content_share_space ON content_share_space.id = content_share_project.space_id
-      LEFT JOIN project_members content_share_member
-        ON content_share_member.space_id = content_share_project.space_id
-       AND content_share_member.project_id = content_share_project.id
-       AND content_share_member.user_id = ${userExpr}
-       AND content_share_member.status = 'active'
-     WHERE content_share.space_id = ${alias}.space_id
-       AND content_share.${share.resourceColumn} = ${alias}.id
-       AND content_share.${share.revokedColumn} IS NULL
-       AND content_share_project.deleted_at IS NULL
-       AND (
-         content_share_space.type = 'personal'
-         OR content_share_project.owner_user_id = ${userExpr}
-         OR content_share_member.user_id IS NOT NULL
-       )
-  )`;
+  return `EXISTS (SELECT 1 FROM ${share.tableName} content_share
+    JOIN access_projects(${userExpr}) shared_project ON shared_project.space_id = content_share.space_id AND shared_project.project_id = content_share.${share.projectColumn}
+    WHERE content_share.space_id = ${alias}.space_id AND content_share.${share.resourceColumn} = ${alias}.id AND content_share.${share.revokedColumn} IS NULL)`;
 }
 
 export function projectReadAccessSql(
@@ -315,24 +278,8 @@ export function projectReadAccessSql(
   projectExpr: string,
   userExpr: string,
 ): string {
-  return `EXISTS (
-    SELECT 1
-      FROM projects content_project
-      JOIN spaces content_project_space ON content_project_space.id = content_project.space_id
-      LEFT JOIN project_members content_project_member
-        ON content_project_member.space_id = content_project.space_id
-       AND content_project_member.project_id = content_project.id
-       AND content_project_member.user_id = ${userExpr}
-       AND content_project_member.status = 'active'
-     WHERE content_project.id = ${projectExpr}
-       AND content_project.space_id = ${spaceExpr}
-       AND content_project.deleted_at IS NULL
-       AND (
-         content_project_space.type = 'personal'
-         OR content_project.owner_user_id = ${userExpr}
-         OR content_project_member.user_id IS NOT NULL
-       )
-  )`;
+  return `EXISTS (SELECT 1 FROM access_projects(${userExpr}) read_project
+    WHERE read_project.project_id = ${projectExpr} AND read_project.space_id = ${spaceExpr})`;
 }
 
 /** Catalog entries also expose metadata to active Space owners and admins for roster management. */
@@ -428,19 +375,7 @@ export function roomConversationAudienceSql(
   sessionExpr: string,
   userExpr: string,
 ): string {
-  return `(
-    NOT EXISTS (
-      SELECT 1 FROM room_conversation_audiences conversation_audience
-       WHERE conversation_audience.session_id = ${sessionExpr}
-         AND conversation_audience.space_id = ${spaceExpr}
-    )
-    OR EXISTS (
-      SELECT 1 FROM room_conversation_audience_members conversation_audience_member
-       WHERE conversation_audience_member.session_id = ${sessionExpr}
-         AND conversation_audience_member.space_id = ${spaceExpr}
-         AND conversation_audience_member.user_id = ${userExpr}
-    )
-  )`;
+  return `EXISTS (SELECT 1 FROM access_conversation(${userExpr}, ${spaceExpr}, ${sessionExpr}))`;
 }
 
 /**
@@ -469,46 +404,48 @@ export function roomRunReadAccessSql(
   spaceExpr: string,
   userExpr: string,
 ): string {
-  const roomIdSql = `COALESCE(room_group.room_id, room_session.room_id)`;
-  const roomRunSql = `
-    FROM runs room_run
-    LEFT JOIN agent_run_groups room_group
-      ON room_group.id=room_run.run_group_id AND room_group.space_id=room_run.space_id
-    LEFT JOIN sessions room_session
-      ON room_session.id=room_run.session_id AND room_session.space_id=room_run.space_id
-   WHERE room_run.id=${runExpr}
-     AND room_run.space_id=${spaceExpr}
-     AND ${roomIdSql} IS NOT NULL`;
-  return `(
-    NOT EXISTS (SELECT 1 ${roomRunSql})
-    OR EXISTS (
-      SELECT 1
-        FROM runs room_read_run
-        LEFT JOIN agent_run_groups room_read_group
-          ON room_read_group.id=room_read_run.run_group_id
-         AND room_read_group.space_id=room_read_run.space_id
-        LEFT JOIN sessions room_read_session
-          ON room_read_session.id=room_read_run.session_id
-         AND room_read_session.space_id=room_read_run.space_id
-        JOIN rooms room_scope
-          ON room_scope.id=COALESCE(room_read_group.room_id, room_read_session.room_id)
-         AND room_scope.space_id=room_read_run.space_id
-        JOIN room_user_members room_member
-          ON room_member.room_id=room_scope.id
-         AND room_member.space_id=room_scope.space_id
-         AND room_member.user_id=${userExpr}
-         AND room_member.status='active'
-       WHERE room_read_run.id=${runExpr}
-         AND room_read_run.space_id=${spaceExpr}
-         AND room_scope.status='active'
-         AND ${projectReadAccessSql("room_scope.space_id", "room_scope.project_id", userExpr)}
-         -- A Run of a conversation frozen to an earlier audience stays inside it.
-         AND (
-           COALESCE(room_read_group.session_id, room_read_session.id) IS NULL
-           OR ${roomConversationAudienceSql("room_read_run.space_id", "COALESCE(room_read_group.session_id, room_read_session.id)", userExpr)}
-         )
-    )
-  )`;
+  return `NOT EXISTS (SELECT 1 FROM runs room_read_run
+    CROSS JOIN LATERAL access_refusing_room(${userExpr}, room_read_run.space_id, room_read_run.run_group_id, room_read_run.session_id)
+    WHERE room_read_run.id = ${runExpr} AND room_read_run.space_id = ${spaceExpr})`;
+}
+
+/** For a complete runs row only. Avoid looking the very same row up by id
+ * for every candidate, especially on a cold, unfiltered attention read. */
+export function runRowReadSql(userParam: string, alias = "r"): string {
+  assertSqlIdentifier(alias, "alias");
+  return `${contentReadSql("run", alias, userParam)}
+    AND NOT EXISTS (SELECT 1 FROM access_refusing_room(${userParam}, ${alias}.space_id, ${alias}.run_group_id, ${alias}.session_id))`;
+}
+
+interface ReferenceOptions { includeOversight?: boolean; /** Read in full. */ requireFull?: boolean }
+
+/**
+ * `contentReadSql(…)` for a row that a statement reaches through another one — a Run's Thread, a Task's Artifact — asked
+ * by its id of a called function (`access_reads`), which keeps its own plan. The row that a statement lists, or locks,
+ * keeps `contentReadSql`: a call for each row of a long list is slow, and a lock's recheck must see the locked row.
+ */
+export function contentReferenceReadSql(resourceType: string, alias: string, userExpr: string, options?: ReferenceOptions): string {
+  assertSqlIdentifier(alias, "alias");
+  const read = referenceSql(resourceType, `${alias}.space_id`, `${alias}.id`, userExpr, options);
+  return resourceType === "space_object" && isNoteAgentRead() ? `(${read} AND ${noteAgentContentSql(`${alias}.space_id`, `${alias}.id`)})` : read;
+}
+
+function referenceSql(resourceType: string, spaceExpr: string, idExpr: string, userExpr: string, options?: ReferenceOptions): string {
+  if (!contentResourceDefinition(resourceType)) throw new Error(`Unknown content resource type: ${resourceType}`);
+  return `access_reads(${userExpr}, '${resourceType}', ${spaceExpr}, ${idExpr}, ${options?.requireFull === true}, ${options?.includeOversight !== false})`;
+}
+
+/** `roomRunReadAccessSql(…)` for a reference, as above. */
+const roomRunReferenceSql = (runExpr: string, spaceExpr: string, userExpr: string): string => `access_run_room(${userExpr}, ${spaceExpr}, ${runExpr})`;
+
+/** `artifactReadSql(…)` for a reference, as above. */
+export const artifactReferenceReadSql = (userExpr: string, alias: string, options?: ReferenceOptions): string =>
+  `(${contentReferenceReadSql("artifact", alias, userExpr, options)} AND ${roomRunReferenceSql(`${alias}.run_id`, `${alias}.space_id`, userExpr)})`;
+
+/** Whether the viewer reads the Space object of this id, one not deleted, by its own access (`requireFull`: in full). */
+export function spaceObjectReadableSql(spaceExpr: string, objectExpr: string, userExpr: string, requireFull = false, options?: { includeOversight?: boolean }): string {
+  const read = `EXISTS (SELECT 1 FROM access_space_object(${userExpr}, ${spaceExpr}, ${objectExpr}, ${requireFull}, ${options?.includeOversight !== false}))`;
+  return isNoteAgentRead() ? `(${read} AND ${noteAgentContentSql(spaceExpr, objectExpr)})` : read;
 }
 
 export function assertSqlIdentifier(value: string, label: string): void {
@@ -570,11 +507,41 @@ export function artifactReadSql(userParam: string, alias = "a", options?: Conten
  * inside `data_json` rather than in a column of its own.
  */
 export function runInheritedReadSql(runExpr: string, spaceExpr: string, userParam: string, options?: {includeOversight?:boolean}): string {
-  return `(${runExpr} IS NULL OR EXISTS (
-    SELECT 1
-      FROM runs run_inherited
-     WHERE run_inherited.id = ${runExpr}
-       AND run_inherited.space_id = ${spaceExpr}
-       AND ${runReadSql(userParam, "run_inherited",options)}
-  ))`;
+  return `(${runExpr} IS NULL OR (${referenceSql("run", spaceExpr, runExpr, userParam, options)} AND ${roomRunReferenceSql(runExpr, spaceExpr, userParam)}))`;
+}
+
+/** The Thread and originating Run must still admit the reader of an existing research call. */
+export function researchCallReadableSql(alias: string, user: string, includeOversight?: boolean): string {
+  return `(EXISTS(SELECT 1 FROM space_objects metadata_thread WHERE metadata_thread.id=${alias}.research_call_json->>'thread_id' AND metadata_thread.space_id=${alias}.space_id AND metadata_thread.primary_project_id=${alias}.project_id AND ${contentReferenceReadSql("space_object","metadata_thread",user,{includeOversight,requireFull:true})}) AND ${runInheritedReadSql(`${alias}.research_call_json->>'requested_by_run_id'`,`${alias}.space_id`,user,{includeOversight})})`;
+}
+
+export const {
+  sourceItemFullContentReadClause,
+  sourceItemConnectionGateClause,
+  sourceItemHistoricalEligibilityClause,
+  connectionAdmitsReaderClause,
+  sourceConnectionLiveSubscriberClause,
+  sourceConnectionDeliveredToReaderClause,
+  sourceConnectionReaderConsentClause,
+  sourceItemConnectionRuleSql,
+  sourceConnectionConsentRuleSql,
+} = createSourceReaderSql(contentReadSql, contentFullReadSql);
+
+/**
+ * Additive provenance gate in the existing Artifact ACL; no new visibility state or publication. Few Artifacts have such
+ * an origin, so what each origin needs is asked by a called function (`researchOutputsReadableRuleSql`). `OFFSET 0` keeps
+ * PostgreSQL from asking it of every operation before it looks which of them produced the Artifact.
+ */
+export function researchArtifactReadableSql(artifact:string,user:string,oversight:string):string{
+ return `NOT EXISTS(SELECT 1 FROM (SELECT operation_id FROM access_research_origins(${artifact}.id,${artifact}.space_id,${artifact}.run_id) OFFSET 0) produced WHERE NOT access_research_outputs(${user},produced.operation_id,${oversight}))`;
+}
+
+/** The body of `access_research_outputs`: what a research operation (`artifact_origin`) needs for its outputs to be read. */
+export function researchOutputsReadableRuleSql(user:string,includeOversight:boolean):string{
+ return `(
+ ${researchCallReadableSql('artifact_origin',user,includeOversight)}
+ AND artifact_origin.research_call_json->>'schema_version'='research_call.v1'
+ AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(artifact_origin.progress_json->'source_item_ids')='array' THEN artifact_origin.progress_json->'source_item_ids' ELSE '[]'::jsonb END) origin_item_id WHERE NOT EXISTS(SELECT 1 FROM source_items origin_item WHERE origin_item.id=origin_item_id AND origin_item.space_id=artifact_origin.space_id AND ${sourceItemFullContentReadClause('origin_item',user)}))
+ AND NOT EXISTS(SELECT 1 FROM (SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(artifact_origin.research_call_json->'scope'->'source_channel_ids')='array' THEN artifact_origin.research_call_json->'scope'->'source_channel_ids' ELSE '[]'::jsonb END) AS id UNION SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(artifact_origin.progress_json->'channel_ids')='array' THEN artifact_origin.progress_json->'channel_ids' ELSE '[]'::jsonb END)) origin_channel_id WHERE NOT EXISTS(SELECT 1 FROM source_channels origin_channel JOIN source_connections origin_connection ON origin_connection.id=origin_channel.source_connection_id AND origin_connection.space_id=origin_channel.space_id WHERE origin_channel.id=origin_channel_id.id AND origin_channel.space_id=artifact_origin.space_id AND ${contentFullReadSql('source_connection','origin_connection',user,{includeOversight:false})}))
+ )`;
 }

@@ -1,6 +1,7 @@
-import { roomAgentUseSql } from "../rooms/agentUsageSql.js";
+import { roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { randomUUID } from "node:crypto";
 import type {
+  CliAccountChoice,
   ConversationAttachmentAccessMode,
   ConversationAttachmentSummary,
   ConversationExecutionHostSummary,
@@ -9,7 +10,8 @@ import type {
 import { projectReadAccessSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { isStale } from "../hosts/liveness.js";
-import { withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
+import { withQueryableTransaction, type Queryable, type SpaceUserIdentity, requiredDateIso } from "../routeUtils/common.js";
+import { effectiveAccountChoice } from "./accountChoice.js";
 import { loadRuntimeProfileSnapshot } from "./runtimeProfileSnapshot.js";
 
 export interface ExecutionSessionRow {
@@ -116,6 +118,8 @@ interface ConversationRuntimeThreadRow {
   workspace_location_id: string | null;
   runtime_key: string;
   runtime_installation: string;
+  /** The account this conversation chose for its Agent, when it chose one. */
+  account_choice?: CliAccountChoice | null;
   status: "active" | "session_reset" | "closed";
   /** How full the vendor session was after its last Run, and the handoff it was renewed from. */
   context_tokens: number | null;
@@ -502,7 +506,12 @@ export class PgConversationExecutionContextRepository {
         LIMIT 1`,
       [spaceId, sessionId, agentId],
     );
-    return result.rows[0] ?? null;
+    const thread = result.rows[0];
+    if (!thread) return null;
+    const { choice } = await effectiveAccountChoice(this.db, {
+      spaceId, sessionId, agentId, hostId: thread.execution_host_id, runtimeKey: thread.runtime_key,
+    });
+    return { ...thread, account_choice: choice };
   }
 
   async bindRuntime(input: {
@@ -667,7 +676,7 @@ export function hostSummary(host: ExecutionHostRow, sessionId: string): Conversa
     online: hostIsOnline(host),
     isolated_workspaces_available:(host.capabilities_json as {execution_workspaces?:{version:number}}|null)?.execution_workspaces?.version===2,
     managed_workspace_available: hostIsOnline(host) || hasConversationWorkspace(host.managed_workspaces_json, sessionId),
-    daemon_last_heartbeat_at: host.last_heartbeat_at ? dateIso(host.last_heartbeat_at) : null,
+    daemon_last_heartbeat_at: host.last_heartbeat_at ? requiredDateIso(host.last_heartbeat_at) : null,
   };
 }
 
@@ -689,9 +698,9 @@ export function attachmentSummary(row: ExecutionAttachmentRow): ConversationAtta
     access_mode: row.access_mode,
     status: row.status,
     granted_by_user_id: row.granted_by_user_id,
-    granted_at: dateIso(row.granted_at),
-    updated_at: dateIso(row.updated_at),
-    revoked_at: row.revoked_at ? dateIso(row.revoked_at) : null,
+    granted_at: requiredDateIso(row.granted_at),
+    updated_at: requiredDateIso(row.updated_at),
+    revoked_at: row.revoked_at ? requiredDateIso(row.revoked_at) : null,
   };
 }
 
@@ -712,10 +721,4 @@ export function primarySummary(
     };
   }
   return null;
-}
-
-function dateIso(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === "string") return new Date(value).toISOString();
-  return new Date(0).toISOString();
 }

@@ -15,12 +15,7 @@ import {
 import { sql } from "drizzle-orm";
 import { spaces } from "./spaces.js";
 import { users } from "./auth.js";
-import { agents } from "./agents.js";
-import { projects } from "./projects.js";
-import { projectFolders } from "./projectFolders.js";
-import { tasks } from "./tasks.js";
-import { runs } from "./runs.js";
-import { evolvableAssetVersions } from "./evolvableAssets.js";
+import { agents, evolvableAssetVersions, projectFolders, projects, runs, tasks } from "./coreSchemaTables.js";
 
 export const plans = pgTable("plans", {
   id: varchar({ length: 36 }).primaryKey().notNull(),

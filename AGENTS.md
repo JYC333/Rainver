@@ -70,6 +70,11 @@ only what the task authorizes; continue unaffected work.
 
 ## Repo Rules
 
+- For backend imports follow the [module dependency rules](.agent/architecture/MODULE_DEVELOPMENT_GUIDE.md#dependency-rules).
+  Keep runtime dependencies one-way, including re-exports and lazy imports.
+  Use explicit type imports or inject the reverse call at composition. Run
+  [the import check](.agent/COMMANDS.md#server-import-check) against the target
+  before integration. The backend, including its schema, has no runtime import cycles; add none.
 - Keep runtime data, user workspaces, sandboxes, secrets, databases, and logs
   outside the source repo. `RAINVER_ROOT` is the host parent of `dev/`, `test/`,
   `prod/`; `RAINVER_HOME` is the running instance root.
@@ -102,8 +107,10 @@ only what the task authorizes; continue unaffected work.
   checks, not tests mirroring implementation.
 - Run explicit affected tests from the owning package (`test/<pattern>` for
   server, `src/<pattern>` for web), including consumers when needed. Broaden only
-  for identified impact, failures, or required gates. Per COMMANDS, the full suite
-  runs before an authorized commit or in CI, not after every local edit.
+  for identified impact, failures, or required gates. Before an authorized commit
+  run [the affected tests](.agent/COMMANDS.md#affected-tests-of-your-own-checkout).
+  The full suites run before a push or once per batch of commits, and in CI; run
+  them earlier only when that command says it cannot choose.
 - Durable behavior tests use shared real PostgreSQL, never a fake DB fallback.
   If unavailable, report skipped verification separately from passes and complete
   independent checks; do not reset real data to make tests run.

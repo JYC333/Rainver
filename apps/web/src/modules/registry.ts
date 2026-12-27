@@ -1,5 +1,7 @@
 import {manifestModules} from './plugins/manifestCatalog'
-import { lazy, type ComponentType, type LazyExoticComponent } from 'react'
+import type { ComponentType, LazyExoticComponent } from 'react'
+import { lazyPage } from '../core/lazyPage'
+import { lazyPart } from '../core/lazyPart'
 
 export type NavSection = 'capture' | 'knowledge' | 'agents' | 'dev'
 export type AppGroup   = 'daily' | 'work' | 'knowledge' | 'agents' | 'system'
@@ -24,7 +26,7 @@ export interface Module {
   id: string
   label: string
   path: string
-  icon: string          // lucide icon name (kebab-case); official-plugin rail items use it
+  icon: string          // lucide icon name (kebab-case); official-plugin secondary links use it
   description: string   // stored on the entry; navigation does not read it
   group: AppGroup       // stored on the entry; navigation does not read it
   section: NavSection   // stored on the entry; navigation does not read it
@@ -34,7 +36,7 @@ export interface Module {
    * Set for entries with source: 'official_plugin'.
    *
    * The frontend overlays enabled/visible state for these entries from
-   * GET /api/v1/plugins/effective rather than from static registry values.
+   * GET /api/v1/me/plugins/effective rather than from static registry values.
    * See useEffectivePlugins hook and OFFICIAL_OPTIONAL_MODULES.md.
    */
   pluginId?: string
@@ -50,7 +52,7 @@ export interface Module {
    * Routes stay registered either way.
    *
    * For official_plugin entries the static value is the default; runtime state
-   * is overlaid from GET /api/v1/plugins/effective by useEffectivePlugins.
+   * is overlaid from GET /api/v1/me/plugins/effective by useEffectivePlugins.
    * The frontend is not the source of truth for enabled state.
    */
   enabled: boolean
@@ -84,8 +86,11 @@ export interface Module {
   requiresSpaceAdmin?: boolean
   /** Hide direct UI entry points unless the current user is the instance admin. */
   requiresInstanceAdmin?: boolean
-  component: LazyExoticComponent<ComponentType>
+  /** `preload` starts the page's code when a reload or link opens its address (`core/loadFirstScreen.ts`). */
+  component: LazyExoticComponent<ComponentType> & { preload?: () => Promise<unknown> }
 }
+
+const page = (load: () => Promise<{ default: ComponentType }>) => lazyPart(() => load().then(module => module.default))
 
 /**
  * Central app + module registry.
@@ -113,8 +118,8 @@ export interface Module {
  * modules and never denotes a Skill or callable Tool.
  *
  * ── State semantics ─────────────────────────────────────────────────────────
- *   enabled   = official plugins appear on the Global Rail only when true
- *   visible   = overlaid for official plugins; the rail does not read it
+ *   enabled   = official plugin links in the account menu require this
+ *   visible   = overlaid for official plugins; secondary links do not use it
  *   planned   = stored; navigation does not read it. Do not add a "soon" badge
  *   pinned    = stored; navigation does not read it
  * ───────────────────────────────────────────────────────────────────────────
@@ -125,7 +130,7 @@ export const MODULE_REGISTRY: Module[] = [
     section: 'capture', group: 'system', icon: 'plug',
     description: 'Personal notification connectors',
     source: 'built_in', enabled: true, visible: true, planned: false, perspectiveType: 'personal',
-    component: lazy(() => import('./connectors/ConnectorsPage')),
+    component: page(() => import('./connectors/ConnectorsPage')),
   },
   {
     id: 'calendar', label: 'Calendar', path: '/calendar',
@@ -134,7 +139,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./calendar/CalendarPage')),
+    component: page(() => import('./calendar/CalendarPage')),
   },
   {
     id: 'agent-work', label: 'Conversations', path: '/agent-work',
@@ -142,13 +147,13 @@ export const MODULE_REGISTRY: Module[] = [
     description: 'Continue conversations and review Agent work across Spaces.',
     source: 'built_in', enabled: true, visible: true, planned: false,
     perspectiveType: 'personal',
-    component: lazy(() => import('./agent_work/AgentWorkPage')),
+    component: lazyPage('agent_work/AgentWorkPage.tsx', () => import('./agent_work/AgentWorkPage')),
   },
 
   // ── Official optional modules ──────────────────────────────────────────────
   // These entries have source: 'official_plugin'. Their enabled/visible values
   // are static defaults; runtime state is overlaid by useEffectivePlugins from
-  // GET /api/v1/plugins/effective. The route stays registered. The plugin page
+  // GET /api/v1/me/plugins/effective. The route stays registered. The plugin page
   // itself says it is off. Do not turn a disabled plugin route into a 404.
   // ── Daily ─────────────────────────────────────────────────────────────────
   {
@@ -158,7 +163,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./today/TodayPage')),
+    component: page(() => import('./today/TodayPage')),
   },
   {
     id: 'capture', label: 'Capture', path: '/capture',
@@ -167,7 +172,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./capture/CapturePage')),
+    component: page(() => import('./capture/CapturePage')),
   },
   {
     id: 'activity', label: 'Inbox', path: '/activity',
@@ -177,7 +182,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     hasSubRoutes: true,
-    component: lazy(() => import('./activity/ActivityModule')),
+    component: page(() => import('./activity/ActivityModule')),
   },
   {
     id: 'library', label: 'Reading', path: '/library',
@@ -187,7 +192,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     hasSubRoutes: true,
-    component: lazy(() => import('./library/LibraryModule')),
+    component: page(() => import('./library/LibraryModule')),
   },
   {
     id: 'daily_reports', label: 'Daily Report', path: '/daily-report',
@@ -196,7 +201,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./daily_reports/DailyReportSettingsPage')),
+    component: page(() => import('./daily_reports/DailyReportSettingsPage')),
   },
   {
     id: 'sessions', label: 'Sessions', path: '/sessions',
@@ -205,7 +210,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./sessions/SessionsPage')),
+    component: page(() => import('./sessions/SessionsPage')),
   },
   {
     id: 'time', label: 'Time', path: '/time',
@@ -214,7 +219,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: true,
     perspectiveType: 'neutral',
-    component: lazy(() => import('./time/TimePage')),
+    component: page(() => import('./time/TimePage')),
   },
   {
     id: 'source', label: 'Sources', path: '/sources',
@@ -224,7 +229,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     hasSubRoutes: true,
-    component: lazy(() => import('./sources/SourcesModule')),
+    component: page(() => import('./sources/SourcesModule')),
   },
 
   // ── Work (task → outputs → review) ───────────────────────────────────
@@ -237,7 +242,7 @@ export const MODULE_REGISTRY: Module[] = [
     perspectiveType: 'space-scoped',
     order: 5,
     hasSubRoutes: true,
-    component: lazy(() => import('./projects/ProjectsModule')),
+    component: lazyPage('projects/ProjectsModule.tsx', () => import('./projects/ProjectsModule')),
   },
   {
     id: 'tasks', label: 'Tasks', path: '/tasks',
@@ -248,7 +253,7 @@ export const MODULE_REGISTRY: Module[] = [
     perspectiveType: 'space-scoped',
     order: 10,
     hasSubRoutes: true,
-    component: lazy(() => import('./tasks/TasksModule')),
+    component: lazyPage('tasks/TasksModule.tsx', () => import('./tasks/TasksModule')),
   },
   {
     id: 'plans', label: 'Plans', path: '/plans',
@@ -258,7 +263,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     hasSubRoutes: true,
-    component: lazy(() => import('./plans/PlansModule')),
+    component: page(() => import('./plans/PlansModule')),
   },
   {
     id: 'command_center', label: 'Command Center', path: '/command-center',
@@ -268,7 +273,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     order: 5,
-    component: lazy(() => import('./command_center/CommandCenterModule')),
+    component: page(() => import('./command_center/CommandCenterModule')),
   },
   {
     // No navigation entry: these addresses only lead old links to the work they belong to.
@@ -280,7 +285,7 @@ export const MODULE_REGISTRY: Module[] = [
     perspectiveType: 'space-scoped',
     order: 20,
     hasSubRoutes: true,
-    component: lazy(() => import('./runs/RunsModule')),
+    component: page(() => import('./runs/RunsModule')),
   },
   {
     id: 'proposals', label: 'Review', path: '/proposals',
@@ -291,7 +296,7 @@ export const MODULE_REGISTRY: Module[] = [
     perspectiveType: 'space-scoped',
     order: 30,
     hasSubRoutes: true,
-    component: lazy(() => import('./memory/ProposalsModule')),
+    component: page(() => import('./memory/ProposalsModule')),
   },
   {
     id: 'artifacts', label: 'Artifacts', path: '/artifacts',
@@ -302,7 +307,7 @@ export const MODULE_REGISTRY: Module[] = [
     perspectiveType: 'space-scoped',
     order: 40,
     hasSubRoutes: true,
-    component: lazy(() => import('./artifacts/ArtifactsModule')),
+    component: page(() => import('./artifacts/ArtifactsModule')),
   },
   {
     id: 'publications', label: 'Shared', path: '/publications',
@@ -311,7 +316,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./publications/PublicationsPage')),
+    component: page(() => import('./publications/PublicationsPage')),
   },
 
   // ── Knowledge ─────────────────────────────────────────────────────────────
@@ -323,7 +328,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     hasSubRoutes: true,
-    component: lazy(() => import('./knowledge/KnowledgeModule')),
+    component: page(() => import('./knowledge/KnowledgeModule')),
   },
   {
     id: 'graph', label: 'Graph', path: '/graph',
@@ -332,7 +337,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./graph/GraphPage')),
+    component: page(() => import('./graph/GraphPage')),
   },
   {
     id: 'cards', label: 'Cards', path: '/cards',
@@ -341,7 +346,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: false, visible: false, planned: true,
     perspectiveType: 'neutral',
-    component: lazy(() => import('./cards/CardReviewPage')),
+    component: page(() => import('./cards/CardReviewPage')),
   },
   {
     id: 'memory', label: 'Memory', path: '/memory',
@@ -351,7 +356,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     hasSubRoutes: true,
-    component: lazy(() => import('./memory/MemoryModule')),
+    component: page(() => import('./memory/MemoryModule')),
   },
   {
     id: 'ask_space', label: 'Ask Space', path: '/ask-space',
@@ -360,7 +365,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./ask_space/AskSpacePage')),
+    component: page(() => import('./ask_space/AskSpacePage')),
   },
   {
     id: 'context_ops', label: 'Context Health', path: '/context-ops',
@@ -369,7 +374,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./context_ops/ContextOpsPage')),
+    component: page(() => import('./context_ops/ContextOpsPage')),
   },
 
   // ── Agents (execution & infrastructure) ─────────────────────────────────────
@@ -381,7 +386,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: false, planned: false,
     perspectiveType: 'neutral',
     requiresInstanceAdmin: true,
-    component: lazy(() => import('./instance_settings/InstanceSettingsPage')),
+    component: page(() => import('./instance_settings/InstanceSettingsPage')),
   },
   {
     id: 'job_queue', label: 'Job Queue', path: '/jobs',
@@ -391,7 +396,7 @@ export const MODULE_REGISTRY: Module[] = [
     requiresInstanceAdmin: true,
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./job_queue/JobQueuePage')),
+    component: page(() => import('./job_queue/JobQueuePage')),
   },
   {
     id: 'evolution', label: 'Evolution', path: '/evolution',
@@ -399,9 +404,9 @@ export const MODULE_REGISTRY: Module[] = [
     description: 'Review evolution targets, signals, runs, proposals, and validation metrics.',
     source: 'built_in',
     enabled: true, visible: true, planned: false,
-    perspectiveType: 'neutral',
+    perspectiveType: 'space-scoped',
     hasSubRoutes: true,
-    component: lazy(() => import('./evolution/EvolutionModule')),
+    component: page(() => import('./evolution/EvolutionModule')),
   },
   {
     id: 'prompt_library', label: 'Prompt Library', path: '/prompts',
@@ -411,7 +416,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     requiresSpaceAdmin: true,
-    component: lazy(() => import('./prompts/PromptLibraryPage')),
+    component: page(() => import('./prompts/PromptLibraryPage')),
   },
 
   // ── Context ops ───────────────────────────────────────────────────────────
@@ -423,7 +428,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: false, planned: false,
     perspectiveType: 'space-scoped',
     requiresSpaceAdmin: true,
-    component: lazy(() => import('./retrieval_settings/RetrievalSettingsPage')),
+    component: page(() => import('./retrieval_settings/RetrievalSettingsPage')),
   },
 
   // ── Plugin management ─────────────────────────────────────────────────────
@@ -435,7 +440,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     requiresSpaceAdmin: true,
-    component: lazy(() => import('./plugins/PluginsPage')),
+    component: page(() => import('./plugins/PluginsPage')),
   },
 
   // ── System ────────────────────────────────────────────────────────────────
@@ -446,7 +451,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'neutral',
-    component: lazy(() => import('./settings/SettingsPage')),
+    component: page(() => import('./settings/SettingsPage')),
   },
   {
     id: 'space_settings', label: 'Space Settings', path: '/space-settings',
@@ -456,7 +461,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: false, planned: false,
     perspectiveType: 'space-scoped',
     requiresSpaceAdmin: true,
-    component: lazy(() => import('./space_settings/SpaceSettingsPage')),
+    component: page(() => import('./space_settings/SpaceSettingsPage')),
   },
   {
     id: 'skills', label: 'Skills', path: '/skills',
@@ -465,7 +470,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./skills/SkillsPage')),
+    component: page(() => import('./skills/SkillsPage')),
   },
   {
     id: 'data_packs', label: 'Data Packs', path: '/data-packs',
@@ -474,7 +479,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./data_packs/DataPacksPage')),
+    component: page(() => import('./data_packs/DataPacksPage')),
   },
   {
     // One person's followed topics and what they collected, across every Space and Project they read.
@@ -485,7 +490,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'personal',
-    component: lazy(() => import('./information_center/InformationCenterPage')),
+    component: page(() => import('./information_center/InformationCenterPage')),
   },
   {
     // One person's Agents across every Space; each entry opens in its own Space.
@@ -495,7 +500,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'personal',
-    component: lazy(() => import('./agents/MyAgentsPage')),
+    component: page(() => import('./agents/MyAgentsPage')),
   },
   {
     id: 'agents_mgmt', label: 'Agents', path: '/agents',
@@ -505,7 +510,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     hasSubRoutes: true,
-    component: lazy(() => import('./agents/AgentsModule')),
+    component: page(() => import('./agents/AgentsModule')),
   },
   {
     id: 'providers', label: 'Providers', path: '/providers',
@@ -514,7 +519,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./providers/ModelProvidersPage')),
+    component: page(() => import('./providers/ModelProvidersPage')),
   },
   {
     id: 'usage', label: 'Usage', path: '/usage',
@@ -523,7 +528,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./usage/UsagePage')),
+    component: page(() => import('./usage/UsagePage')),
   },
   {
     id: 'network_profiles', label: 'Network', path: '/network-profiles',
@@ -533,7 +538,7 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: false, planned: false,
     perspectiveType: 'space-scoped',
     requiresSpaceAdmin: true,
-    component: lazy(() => import('./network_profiles/NetworkProfilesPage')),
+    component: page(() => import('./network_profiles/NetworkProfilesPage')),
   },
   {
     id: 'automations', label: 'Automations', path: '/automations',
@@ -542,7 +547,7 @@ export const MODULE_REGISTRY: Module[] = [
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
-    component: lazy(() => import('./automations/AutomationsPage')),
+    component: page(() => import('./automations/AutomationsPage')),
   },
   ...manifestModules,
 ]

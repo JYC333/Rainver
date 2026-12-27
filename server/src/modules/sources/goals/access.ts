@@ -1,13 +1,14 @@
-import {contentAccessLevelSql,contentAccessSql} from '../../access/contentAccessSql.js';
-import {contentResourceDefinition} from '../../access/contentAccessRegistry.js';
+import { goalSourceFullReadSql } from "./sourceAvailabilitySql.js";
+export { goalChannelAvailableSql, goalSourceAvailableSql, goalSourceFullReadSql } from "./sourceAvailabilitySql.js";
 import type {ServerConfig} from '../../../config.js';
-import {enforce} from '../../policy/index.js';
+import { enforce } from "../../policy/service.js";
+import { PolicyAuditPersistError } from "../../policy/auditWriter.js";
 import {loadActionRegistry} from '../../policy/actionRegistry.js';
 import {createHash} from 'node:crypto';
 import type {SourceConnectionRow} from '../sourceRepositoryRows.js';
 import type {SourceGoalBudget,SourceGoalBindingSpec} from '@rainver/protocol';
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
-import {contentDecisionFromDb} from '../../access/contentAccessQuery.js';
+import { contentRowDecision } from "../../access/contentRowAccess.js";
 import {canReadProject,canWriteProject} from '../../projects/access.js';
 import {assertSourceConnectionManageable,assertSourceConnectionReadable} from '../sourceConnectionAccess.js';
 import {sourceGoalError} from './dispatchError.js';
@@ -34,9 +35,22 @@ export async function requireGoalSource(db:Queryable,config:ServerConfig,identit
  await requireGoal(db,identity,goal.id,write);
  const head=await goalSourceRow(db,identity.spaceId,spec);
  const offered=!!head&&head.owner_user_id!==goal.owner_user_id&&!!goal.project_id&&head.project_id===goal.project_id;
- if(write){const policy=await enforce(config,await loadActionRegistry(),{action:offered?'source.goal.manage':'source.connection.manage',actor_type:'user',actor_id:identity.userId,space_id:identity.spaceId,resource_type:offered?'source_goal':'source_connection',resource_id:offered?goal.id:spec.source_connection_id,force_record:false});if(policy.status==='blocked')throw new Error('source_policy_refused');}
+ if (write) {
+  const action = offered ? 'source.goal.manage' : 'source.connection.manage';
+  const policy = await enforce({ databaseUrl: config.databaseUrl, auditTransaction: db }, await loadActionRegistry(config), {
+   action,
+   actor_type: 'user',
+   actor_id: identity.userId,
+   space_id: identity.spaceId,
+   resource_type: offered ? 'source_goal' : 'source_connection',
+   resource_id: offered ? goal.id : spec.source_connection_id,
+   force_record: false,
+  });
+  if (policy.status === 'error') throw new PolicyAuditPersistError(action, identity.userId);
+  if (policy.status === 'blocked') throw new Error('source_policy_refused');
+ }
  if(write&&!offered)await assertSourceConnectionManageable(db,identity,spec.source_connection_id);else await assertSourceConnectionReadable(db,identity,spec.source_connection_id);
- if(await contentDecisionFromDb(db,identity,'source_connection',spec.source_connection_id,{includeOversight:false})!=='full')throw new HttpError(403,'Full source content access required');
+ if(await contentRowDecision(db,identity, 'source_connection',spec.source_connection_id,{includeOversight:false})!=='full')throw new HttpError(403,'Full source content access required');
  const c=await goalSourceRow(db,identity.spaceId,spec);
  if(c&&offered&&c.owner_user_id===head!.owner_user_id){const {grantedGoalSourceAdmits}=await import('./grantedSources.js');await grantedGoalSourceAdmits(db,goal,c,spec);}
  else if(!c || c.owner_user_id!==goal.owner_user_id || c.project_id!==goal.project_id)throw new HttpError(403,'Source context/owner mismatch');
@@ -70,28 +84,6 @@ export async function readableGoalSources(db: Queryable, identity: SpaceUserIden
   WHERE sc.space_id=$1 AND ch.id=ANY($2::varchar[]) AND ${goalSourceFullReadSql('sc','$3')}`,
   [identity.spaceId,[...new Set(channelIds)],identity.userId]);
  return new Map(rows.map(row=>[row.channel_id,row]));
-}
-
-/** The read gate `readableGoalSources` applies, as SQL: the connection is live and the viewer reads it in full themselves. */
-export function goalSourceFullReadSql(sc:string,user:string){
- const definition=contentResourceDefinition('source_connection')!;
- const policy={definition,alias:sc,userExpr:user,includeOversight:false};
- return `${sc}.deleted_at IS NULL AND ${definition.activePredicate?.(sc)??'true'} AND ${contentAccessSql(policy)} AND ${contentAccessLevelSql(policy)}='full'`;
-}
-
-/**
- * A topic's Source as its list shows it to the viewer (`SourceGoalService.list`): read in full by them and belonging to
- * the topic's owner and Project. `sourceExpr` is the connection id; a Channel topic's own Channel must pass it too.
- */
-export function goalSourceAvailableSql(goal:string,sourceExpr:string,user:string){
- return `EXISTS (SELECT 1 FROM source_connections avail_sc WHERE avail_sc.id=${sourceExpr} AND avail_sc.space_id=${goal}.space_id
-   AND avail_sc.owner_user_id=${goal}.owner_user_id AND avail_sc.project_id IS NOT DISTINCT FROM ${goal}.project_id AND ${goalSourceFullReadSql('avail_sc',user)})`;
-}
-
-/** A Channel topic is listed only while its own Channel's Source is available to the viewer (`goalSourceAvailableSql`). */
-export function goalChannelAvailableSql(goal:string,user:string){
- return `(${goal}.legacy_channel_id IS NULL OR EXISTS (SELECT 1 FROM source_channels avail_ch WHERE avail_ch.id=${goal}.legacy_channel_id
-   AND avail_ch.space_id=${goal}.space_id AND ${goalSourceAvailableSql(goal,'avail_ch.source_connection_id',user)}))`;
 }
 
 export async function goalSourceRow(db:Queryable,spaceId:string,spec:Pick<SourceGoalBindingSpec,'source_connection_id'|'source_channel_id'>,options:{activeOnly?:boolean;allowPausedChannel?:boolean}={}):Promise<GoalSourceRow|undefined>{
@@ -148,7 +140,8 @@ export async function canRequestGoalSourceActivation(db:Queryable,run:import('..
  * management policy in addition to owner and Project-writer authority. */
 export async function assertGoalAnalysisManagement(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,id:string){
  const g=await requireGoal(db,identity,id,true);
- const decision=await enforce(config,await loadActionRegistry(),{action:'source.goal.manage',actor_type:'user',actor_id:identity.userId,space_id:identity.spaceId,resource_type:'source_goal',resource_id:id,force_record:false});
+ const decision=await enforce({ databaseUrl: config.databaseUrl, auditTransaction: db },await loadActionRegistry(config),{action:'source.goal.manage',actor_type:'user',actor_id:identity.userId,space_id:identity.spaceId,resource_type:'source_goal',resource_id:id,force_record:false});
+ if (decision.status === 'error') throw new PolicyAuditPersistError('source.goal.manage', identity.userId);
  if(decision.status==='blocked')throw new HttpError(403,'Source goal management policy refused analysis consent');
  return g;
 }

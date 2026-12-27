@@ -93,7 +93,7 @@ async function mockApi(page, { annotations = 'ok', created, toolbar = false, rea
     let data
     if (path === '/me') data = { id: 'user-reader', name: 'Reader tester', email: 'reader@example.test', default_space_id: spaceId, instance_role: 'member' }
     else if (path === '/me/spaces') data = [{ id: spaceId, name: 'Reader Space', type: 'personal', role: 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (toolbar && path === '/prompts/reading-method/entry') data = { can_manage: true, project_id: projectId }
     else if (toolbar && path === '/reader/source-items/item-1/records') data = { original: null, items: [], next_offset: null }
     else if (toolbar && path.endsWith('/reading/items/item-1/favorite')) data = { item_id: 'item-1', favorite: false }
@@ -423,7 +423,7 @@ test('an unsent comment survives Shell navigation and browser history, and a mod
     await inspector.getByRole('button', { name: /阅读体验的第一步/ }).click()
     await inspector.getByPlaceholder('Add a comment…').fill('Draft kept across navigation')
     // Shell rail navigation, then browser Back.
-    await page.locator('a[href$="/home"]').first().click()
+    await page.locator('.global-rail').getByRole('link', { name: 'Home', exact: true }).click()
     await page.waitForURL(/\/home/)
     await page.goBack()
     await page.locator('.reader-surface p').first().waitFor()

@@ -1,4 +1,5 @@
 import {z} from 'zod';
+import {WorkItemAuthoritySchema} from './workKinds.js';
 
 /**
  * `monitoring.status.list`: one read-only, content-free view an Agent uses to answer "is my monitoring / schedule /
@@ -29,7 +30,7 @@ const code=z.string().regex(/^[a-z][a-z0-9_.:-]{0,79}$/);
 /**
  * - `state`: `active` works as set up; `paused` stopped by a person; `failing` set up but its latest attempts fail and it
  *   retries; `needs_owner` stopped until its owner acts (reconnect, new card, repair); `needs_operator` stopped until the
- *   instance's operator fixes its configuration; `ended` stopped (can_recover marks a shared rule eligible for replacement); `off` nothing is set up to run.
+ *   instance's operator fixes its configuration; `ended` stopped; `off` nothing is set up to run.
  * - `delivery`: `realtime` only where arrival was proven (a Gmail push that actually arrived); `scheduled` checks on a
  *   schedule; `manual` runs only when started; `delayed` should run but is late; `unknown` no evidence either way.
  * - A null time means it is not known or does not apply, never "now".
@@ -42,7 +43,6 @@ export const MonitoringStatusItemSchema=z.object({
   owner:z.enum(['you','other']),owner_name:z.string().max(200).nullable(),
   project_name:z.string().max(512).nullable(),
   state:z.enum(['active','paused','failing','needs_owner','needs_operator','ended','off']),
-  can_recover:z.literal(true).optional(),
   delivery:z.enum(['realtime','scheduled','manual','delayed','unknown']),
   cadence:z.string().max(160).nullable(),
   last_run_at:iso.nullable(),last_success_at:iso.nullable(),next_run_at:iso.nullable(),retry_at:iso.nullable(),
@@ -52,6 +52,8 @@ export const MonitoringStatusItemSchema=z.object({
   next_step:z.string().max(600),
   /** A narrower read that gives this kind's detail, when the run has it. */
   detail_tool:z.string().max(80).nullable(),
+  /** The viewer's one work decision for it (ADR 0040), its trigger, limits and verification; absent where it could not be decided. */
+  work:WorkItemAuthoritySchema.optional(),
 }).strict();
 export type MonitoringStatusItem=z.infer<typeof MonitoringStatusItemSchema>;
 
@@ -99,6 +101,8 @@ export const MonitoringStatusListOutputSchema=z.object({
  */
 export const MonitoringStatusMineInputSchema=z.object({
   project_id:z.string().min(1).max(128).optional(),
+  /** `project`: only that Project's work (the automation center's Project view); without it, `project_id` is the conversation the owner-only panel belongs to. */
+  scope:z.literal('project').optional(),
   categories:z.array(MonitoringCategorySchema).min(1).max(MONITORING_CATEGORIES.length).optional(),
   limit:z.number().int().min(1).max(MONITORING_STATUS_PAGE_MAX).optional(),
   cursor:z.string().max(600).optional(),

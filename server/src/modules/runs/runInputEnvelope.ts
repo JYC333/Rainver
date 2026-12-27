@@ -9,6 +9,7 @@ import type {
 } from "@rainver/protocol";
 import { contractRecord } from "./contractSnapshot.js";
 import type { RunRecord } from "./repository.js";
+import { nonNegativeInteger, objectValue, positiveInteger } from "../routeUtils/values.js";
 
 export function assembleRunInputEnvelope(
   run: RunRecord,
@@ -19,8 +20,8 @@ export function assembleRunInputEnvelope(
   } = {},
 ): RunInputEnvelope {
   const contract = contractRecord(run.contract_snapshot_json);
-  const routeHints = recordValue(contract.route_hints_json);
-  const modelOverride = recordValue(run.model_override_json);
+  const routeHints = objectValue(contract.route_hints_json);
+  const modelOverride = objectValue(run.model_override_json);
   const prompt = overrides.prompt ?? run.prompt ?? null;
   const instruction = overrides.instruction ?? run.instruction ?? null;
 
@@ -114,7 +115,7 @@ function canonicalMessages(value: unknown): CanonicalMessage[] {
   if (!Array.isArray(value) || value.length === 0) return [];
   const messages: CanonicalMessage[] = [];
   for (const item of value) {
-    const record = recordValue(item);
+    const record = objectValue(item);
     const role = stringValue(record.role);
     if (!role) return [];
     if (record.content !== null && typeof record.content !== "string") return [];
@@ -126,7 +127,7 @@ function canonicalMessages(value: unknown): CanonicalMessage[] {
 function attachmentManifest(value: unknown): RunInputAttachment[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item) => {
-    const record = recordValue(item);
+    const record = objectValue(item);
     const kind = record.kind === "artifact" || record.kind === "source" ? record.kind : null;
     const refId = stringValue(record.ref_id ?? record.id);
     const purpose = stringValue(record.purpose);
@@ -146,7 +147,7 @@ function attachmentManifest(value: unknown): RunInputAttachment[] {
 function outputDeclarations(value: unknown): RunOutputDeclaration[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item, index) => {
-    const record = recordValue(item);
+    const record = objectValue(item);
     const path = stringValue(record.path);
     if (!path) return [];
     if (path.startsWith("/") || path.startsWith("\\") || path.split(/[\\/]+/u).includes("..")) {
@@ -164,10 +165,10 @@ function outputDeclarations(value: unknown): RunOutputDeclaration[] {
 }
 
 function toolGrants(value: unknown): RunToolGrant[] {
-  const grants = recordValue(value).tool_grants;
+  const grants = objectValue(value).tool_grants;
   if (!Array.isArray(grants)) return [];
   return grants.flatMap((item) => {
-    const record = recordValue(item);
+    const record = objectValue(item);
     const actionId = stringValue(record.action_id);
     if (!actionId) return [];
     return [{
@@ -193,24 +194,10 @@ function jsonValue(value: unknown): JsonValue | null {
   return JSON.parse(JSON.stringify(value)) as JsonValue;
 }
 
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
 function stringValue(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
-}
-
-function positiveInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
-}
-
-function nonNegativeInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
 /**

@@ -12,6 +12,7 @@ import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
 import { isVendorCliAdapter } from "../runtimeAdapters/specs.js";
 import { effectiveRunProviderModel } from "../runs/remoteProviderBinding.js";
 import { availableModels } from "../providers/dbReader.js";
+import { nonNegativeInteger, objectValue, optionalString } from "../routeUtils/values.js";
 
 interface ExecutionControlSnapshotInputs {
   runtimeInstallation?: string | null;
@@ -40,10 +41,10 @@ export class ExecutionControlSnapshotRepository {
   ): Promise<ExecutionControlSnapshot> {
     const id = randomUUID();
     const createdAt = new Date().toISOString();
-    const profileSnapshot = recordValue(run.runtime_profile_snapshot_json);
+    const profileSnapshot = objectValue(run.runtime_profile_snapshot_json);
     const profileBackendMode = profileSnapshot.backend_mode;
     const profileProviderId = profileBackendMode === "model_provider"
-      ? stringValue(profileSnapshot.model_provider_id)
+      ? optionalString(profileSnapshot.model_provider_id)
       : null;
     const providerRequired = run.execution_kind === "provider_task"
       || profileBackendMode === "model_provider";
@@ -66,14 +67,14 @@ export class ExecutionControlSnapshotRepository {
       throw new Error("Execution preflight requires a provider selected by the execution authority");
     }
     const constraints = resolvedPolicy.policy.constraints;
-    const permissionSnapshot = recordValue(run.permission_snapshot_json);
+    const permissionSnapshot = objectValue(run.permission_snapshot_json);
     const automationId = run.trigger_origin === "automation" || run.root_run_id
       ? await this.automationIdForRun(run.space_id, run.id, run.root_run_id ?? null)
       : null;
     const runOutputContract = assembleRunInputEnvelope(run).output_contract;
     const hasOutputContract = runOutputContract.structured_output !== null
       || runOutputContract.required_outputs.length > 0;
-    const modelOverride = recordValue(run.model_override_json);
+    const modelOverride = objectValue(run.model_override_json);
     const bindings = effectiveBindings ?? await this.resolveEffectiveBindingsForRun(run);
     const projectContextRefs = await this.resolveProjectContextRefs(run.space_id, bindings, resolvedPolicy);
     const egress = providerId
@@ -219,8 +220,8 @@ export class ExecutionControlSnapshotRepository {
             }
           : null,
         unstructured_output_allowed: runOutputContract.structured_output === null,
-        max_output_tokens: nonnegativeInteger(modelOverride.max_output_tokens)
-          ?? nonnegativeInteger(modelOverride.max_tokens),
+        max_output_tokens: nonNegativeInteger(modelOverride.max_output_tokens)
+          ?? nonNegativeInteger(modelOverride.max_tokens),
       },
       governing_policy_version_refs: resolvedPolicy.contributing_versions,
       policy_decision_refs: [...new Set(inputs.policyDecisionRecordIds ?? [])]
@@ -447,23 +448,9 @@ export class ExecutionControlSnapshotRepository {
   }
 }
 
-function nonnegativeInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
-}
-
 function runtimeProfileId(value: unknown): string | null {
-  const ref = recordValue(value);
+  const ref = objectValue(value);
   return ref.type === "runtime_profile" && typeof ref.id === "string" ? ref.id : null;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 function refsFromRecords(
@@ -473,7 +460,7 @@ function refsFromRecords(
 ): Array<{ type: string; id: string }> {
   if (!Array.isArray(value)) return [];
   const ids = value.flatMap((item) => {
-    const id = recordValue(item)[idKey];
+    const id = objectValue(item)[idKey];
     return typeof id === "string" && id.trim() ? [id.trim()] : [];
   });
   return [...new Set(ids)].sort().map((id) => ({ type, id }));

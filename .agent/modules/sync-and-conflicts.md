@@ -15,7 +15,17 @@ PostgreSQL holds the first binary Yjs snapshot for each Note version under
 a unique key. Devices load that state and send changed map slots and length.
 Each slot contains a whole top-level Tiptap subtree. The server validates
 the payload and reconstructs the update on a copy of its own ancestor.
-Only disjoint edits or identical replacements can converge across versions.
+Disjoint edits and identical replacements can converge across versions. Inside
+an existing list, disjoint item edits can converge when all participants keep
+the same list topology. Different edits to a single paragraph, including text on one device and
+formatting on another, and competing structural edits go to review. Devices use the same legacy item IDs when they download the same
+body. New items receive random addresses so an old link cannot resolve to a
+replacement at the same position. Numbering alone does not conflict with an edit to a different item or
+slot.
+Drafts and queued writes record the editor's document format version at creation.
+Older stored jobs without a version are sent as version 1. Opening an older
+browser draft over a Note with rich content requires a comparison before a new
+write. An explicitly reviewed edit uses the current format version.
 The trial merge must match the expected blocks. At the next authorized read, the server can advance an existing snapshot
 through a complete chain of ordinary user revisions, including saves from
 an authorized collaborator. Each revision must preserve the unique ordered
@@ -32,10 +42,16 @@ still matches. Status changes and reviewed replacements always require
 the displayed head. Concurrent metadata edits still require review.
 Body validation uses the editor's default link schemes and accepts relative
 URLs, fragments and long links anywhere in the document. It rejects dangerous
-schemes and control characters. The body limit still applies across all
+schemes and control characters. Both editors normalize pasted HTML before it
+enters the body. Offline validation compares edits to the same legacy item-ID
+projection it uses for the merge. A document without a content field is an
+empty document. The body limit still applies across all
 links, text and structure. Duplicate block IDs can persist at their historical
 positions but cannot support a stale merge. Pointer cleanup strips extra
-attributes and reduces invalid pointers to unavailable placeholders.
+attributes and reduces invalid pointers to unavailable placeholders. Body
+schema 2 admits the Notes rich nodes. A schema 1 editor may read Notes but
+cannot replace a body containing content it would omit. The display mode is
+synced as metadata and has no body or history effect.
 
 The existing writer maintains IDs, reference sanitization, plain text,
 revision history and retrieval. The transaction also stores the operation
@@ -129,7 +145,11 @@ and report the failure kind (see [Failure messages](#failure-messages)). No memo
 Web Lock while SQLite owns the OPFS handles and pauses the pool on release.
 A separate lock serializes network sync per scope. Each successful Note
 checkpoints independently. Offline, auth and transport failures retain
-pending work. Missing Notes drop clean data and quarantine pending changes.
+pending work and replay the original operation. A definitive validation
+rejection pauses the queue for review. A corrected edit gets a new operation
+with the same base checks. Pending drafts can cite a recoverable abandoned
+upload under the [same attachment rules](files.md#note-attachments) as an
+online save. Missing Notes drop clean data and quarantine pending changes.
 
 `sync()` and the optional result handler report `pending` Note IDs,
 `incompleteBodies` for inventory entries without a verified current body, and
@@ -309,3 +329,13 @@ an organizer overlay has no position. Explicit removal masks native
 personal placement. Lists and graphs share that projection. Recent covers 30 days, with durable local edit times
 for queued drafts. Trash snapshots carry the server's restore status so an
 archived Note returns to Archive even after a later offline restart.
+
+## Note types and metadata offline
+
+Types, property values and manual tags require an online Note write. The
+device editor shows the last downloaded metadata read-only. Related Note
+targets and per-Agent grants are excluded from the device snapshot. Body tags and to-do edits use
+the ordinary offline body queue. When a revision lands, the server
+updates the body tag and to-do indexes from the resulting merged document.
+Metadata updates do not advance the body version. Template application and
+to-do writeback use the ordinary body version writer.

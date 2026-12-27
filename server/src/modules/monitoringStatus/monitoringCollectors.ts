@@ -24,9 +24,10 @@ import { channelTopicSql } from "../sources/sourceConnectionScheduler.js";
 import { channelAdmitsReader, processingProjectReadable } from "../sources/postProcessing/repository.js";
 import { connectionAdmitsReaderClause } from "../sources/sourceItemAccess.js";
 import { openOperatorFault, readGmailMonitoringState, type GmailMonitoringState } from "../sources/gmail/gmailMonitoringStatusTool.js";
+import { isMonitoringFailureReason } from "../projects/monitoring/failureReasons.js";
 import { GMAIL_DIGEST_OWED_SQL, GMAIL_DIGEST_REPLACED_SQL, GMAIL_ENDED_VISIBLE_DAYS, GMAIL_OPERATOR_CODES } from "../sources/gmail/gmailMonitoringHealth.js";
 import { gmailSummarySpec } from "../sources/gmail/gmailDigestSchedule.js";
-import type { MonitoringTurn } from "./monitoringAudience.js";
+import { scopedProjectId, type MonitoringTurn } from "./monitoringAudience.js";
 import { sourceRuleText } from "./scheduleTargetSourceChannel.js";
 
 export const COLLECTOR_BOUND = 200;
@@ -102,7 +103,15 @@ export async function collectGmail(ctx: CollectorContext): Promise<Partial<Recor
   const updates: MonitoringStatusItem[] = [];
   // In a shared conversation the reading already left out rules whose results stay private.
   for (const rule of state.updates) updates.push(applicationItem(rule, "you"));
-  for (const rule of state.others) updates.push(applicationItem(rule, "other"));
+  // A Project rule's missed-mail check is the Project's own schedule (its editors change it): its next time is shown with
+  // it wherever it is listed. A member's own rule keeps its mailbox times to its owner.
+  const projectNext = state.others.length ? new Map((await ctx.db.query<{ id: string; at: Time }>(
+    `SELECT id,catch_up_next_at AS at FROM gmail_digests WHERE id=ANY($1::varchar[]) AND space_id=$2 AND ownership='project' AND status='active' AND waiting_on IS NULL`,
+    [state.others.map((rule) => rule.digest_id), ctx.turn.spaceId])).rows.map((row) => [row.id, iso(row.at)])) : new Map<string, string | null>();
+  for (const rule of state.others) {
+    const listed = applicationItem(rule, "other");
+    updates.push(projectNext.has(rule.digest_id) ? { ...listed, next_run_at: projectNext.get(rule.digest_id) ?? null } : listed);
+  }
   out.gmail_application_update = { truncated: state.truncated.includes("application_updates") || state.truncated.includes("project_automations") || updates.length > COLLECTOR_BOUND,
     items: updates.slice(0, COLLECTOR_BOUND) };
   return out;
@@ -118,15 +127,14 @@ function applicationCadence(monitoring: GmailMonitoringState["updates"][number][
 }
 
 function applicationItem(rule: GmailMonitoringState["updates"][number], owner: "you" | "other"): MonitoringStatusItem {
-  // Covered writers can replace a shared rule directly after the mailbox is reconnected.
   // One its owner stopped (by hand, a disconnect, Agent reads off, the permission withdrawn) or replaced owes nothing.
-  const state: MonitoringStatusItem["state"] = rule.status === "ended" ? rule.ended_cause === "authorization_lost" && !rule.can_recover ? "needs_owner" : "ended"
+  const state: MonitoringStatusItem["state"] = rule.status === "ended" ? rule.ended_cause === "authorization_lost" ? "needs_owner" : "ended"
     : rule.status === "paused" ? rule.monitoring?.action === "owner" || rule.last_error_code ? "needs_owner" : "paused"
     : rule.monitoring?.mode === "delayed" ? rule.monitoring.action === "owner" ? "needs_owner" : "failing"
     : rule.last_error_code ? "failing" : "active";
   const mode = rule.monitoring?.mode;
   const delivery: MonitoringStatusItem["delivery"] = rule.status !== "active" || !mode ? "manual" : mode === "realtime" ? "realtime" : mode === "delayed" ? "delayed" : "scheduled";
-  return item({ category: "gmail_application_update", id: rule.digest_id, ...(rule.can_recover ? { can_recover: true } : {}), title: "Automatic application updates from Gmail", owner,
+  return item({ category: "gmail_application_update", id: rule.digest_id, title: "Automatic application updates from Gmail", owner,
     owner_name: owner === "other" ? clip(rule.owner_name ?? null, 200) : null, project_name: rule.project_name ?? null, state, delivery,
     cadence: applicationCadence(rule.monitoring),
     // The daily catch-up check's next slot is a mailbox time: only where its owner alone reads (`catch_up`).
@@ -135,13 +143,18 @@ function applicationItem(rule: GmailMonitoringState["updates"][number], owner: "
     last_error_code: rule.last_error_code, next_step: rule.explanation, detail_tool: "source.gmail.monitoring.status" });
 }
 
-/** The person's own new-mail monitors and scheduled summaries: their mail's settings, named only where they alone read. */
+/**
+ * The person's own new-mail monitors and scheduled summaries: their mail's settings, named only where they alone read. A
+ * summary is bound to a Project: listed only while its Project exists and the person reads it (leaving or a deletion
+ * removes it at once). A one-Project read lists only that Project's summaries; mailbox monitors are nobody's Project work.
+ */
 export async function collectGmailOwn(ctx: CollectorContext): Promise<Partial<Record<MonitoringCategory, Collected>>> {
   const { db, turn } = ctx;
   const monitors = bounded((await db.query<{ id: string; status: string; mailbox_email: string; connection_status: string; match_count: number; last_matched_at: Time; active_since: Time }>(
     `SELECT r.id,r.status,c.mailbox_email,c.status AS connection_status,r.match_count,r.last_matched_at,r.active_since
        FROM gmail_monitor_rules r JOIN gmail_connections c ON c.id=r.gmail_connection_id
-      WHERE r.space_id=$1 AND r.owner_user_id=$2 AND r.status<>'retired' ORDER BY r.created_at,r.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1])).rows);
+      WHERE r.space_id=$1 AND r.owner_user_id=$2 AND NOT $4::boolean ORDER BY r.created_at,r.id LIMIT $3`,
+    [turn.spaceId, turn.person, COLLECTOR_BOUND + 1, scopedProjectId(turn) !== null])).rows);
   const digests = bounded((await db.query<{ id: string; kind: "daily" | "rule"; status: string; project_id: string; mailbox_email: string; connection_status: string;
     local_time: string | null; time_zone: string | null; delivery_schedule: unknown; next_run_at: Time; retry_not_before: Time; last_delivered_at: Time; last_error_code: string | null;
     failure_count: number; owed: boolean; replaced: boolean }>(
@@ -151,7 +164,8 @@ export async function collectGmailOwn(ctx: CollectorContext): Promise<Partial<Re
             (d.status='ended' AND ${GMAIL_DIGEST_REPLACED_SQL}) AS replaced
        FROM gmail_digests d JOIN gmail_connections c ON c.id=d.gmail_connection_id
       WHERE d.space_id=$1 AND d.owner_user_id=$2 AND d.kind<>'application' AND (d.status<>'ended' OR d.ended_at>now()-make_interval(days=>$4))
-      ORDER BY d.created_at,d.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1, GMAIL_ENDED_VISIBLE_DAYS])).rows);
+        AND ($5::varchar IS NULL OR d.project_id=$5) AND ${projectReadAccessSql("d.space_id", "d.project_id", "$2")}
+      ORDER BY d.created_at,d.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1, GMAIL_ENDED_VISIBLE_DAYS, scopedProjectId(turn)])).rows);
   const names = await projectNames(db, turn, digests.rows.map((row) => row.project_id));
   return {
     gmail_monitor: { truncated: monitors.truncated, items: monitors.rows.map((row) => {
@@ -203,13 +217,13 @@ export async function collectGmailOwn(ctx: CollectorContext): Promise<Partial<Re
 export async function collectAutomations(ctx: CollectorContext): Promise<Collected> {
   const { db, turn } = ctx;
   const all = (await new PgAutomationRepository(db).list(turn.spaceId, {
-    readableBy: turn.person, ...(turn.audience === "project_shared" ? { projectId: turn.projectId } : {}),
+    readableBy: turn.person, ...(scopedProjectId(turn) ? { projectId: scopedProjectId(turn)! } : {}),
   })).filter((row) => row.status !== "archived" && row.access !== "ops");
   const { rows, truncated } = bounded(all);
   const ids = rows.map((row) => row.id);
   const last = new Map((await db.query<{ automation_id: string; at: Time; ended: Time; outcome: string | null; code: unknown }>(
     `SELECT DISTINCT ON (ar.automation_id) ar.automation_id,ar.created_at AS at,COALESCE(ar.native_ended_at,r.ended_at) AS ended,
-            COALESCE(ar.native_status,r.status) AS outcome,COALESCE(ar.native_error_json->>'code',r.error_json->>'code') AS code
+            COALESCE(ar.native_status,r.status) AS outcome,COALESCE(ar.native_error_json->>'error_code',ar.native_error_json->>'code',r.error_json->>'error_code',r.error_json->>'code') AS code
        FROM automation_runs ar LEFT JOIN runs r ON r.id=ar.run_id WHERE ar.automation_id=ANY($1::varchar[])
       ORDER BY ar.automation_id,ar.created_at DESC,ar.id DESC`, [ids])).rows.map((row) => [row.automation_id, row]));
   const success = new Map((await db.query<{ automation_id: string; at: Time }>(
@@ -257,29 +271,30 @@ export async function collectAutomations(ctx: CollectorContext): Promise<Collect
 export async function collectProjectMonitoring(ctx: CollectorContext): Promise<Collected> {
   const { db, turn } = ctx;
   const all = (await db.query<{ id: string; project_id: string; ordinal: number; siblings: number; paused: number; confirmed: boolean; next_run_at: Time; last_run_at: Time; blocked: string | null;
-    op_status: string | null; op_at: Time; success_at: Time; config_json: ProjectMonitoringConfig }>(
+    op_status: string | null; op_reason: string | null; op_at: Time; success_at: Time; config_json: ProjectMonitoringConfig }>(
     `SELECT m.id,m.project_id,m.paused,v.config_json,
             row_number() OVER (PARTITION BY m.project_id ORDER BY m.created_at,m.id)::int AS ordinal,
             count(*) OVER (PARTITION BY m.project_id)::int AS siblings,
             COALESCE(v.config_json ? 'schedule' AND v.config_json->'schedule' <> 'null'::jsonb,false) AS confirmed,
-            t.next_run_at,t.last_run_at,t.metadata_json->>'blocked_reason' AS blocked,op.status AS op_status,op.updated_at AS op_at,
+            t.next_run_at,t.last_run_at,t.metadata_json->>'blocked_reason' AS blocked,op.status AS op_status,op.reason AS op_reason,op.updated_at AS op_at,
             (SELECT max(ok.updated_at) FROM project_operations ok WHERE ok.space_id=m.space_id AND ok.project_id=m.project_id
                 AND ok.progress_json->>'purpose'='information_monitoring' AND ok.progress_json->>'monitoring_id'=m.id AND ok.status='completed') AS success_at
        FROM project_information_monitorings m
        JOIN projects p ON p.id=m.project_id AND p.space_id=m.space_id
        JOIN project_information_monitoring_versions v ON v.id=m.active_version_id AND v.space_id=m.space_id
        LEFT JOIN scheduler_tasks t ON t.task_type='project_information_monitoring' AND t.task_key=m.id AND t.space_id=m.space_id
-       LEFT JOIN LATERAL (SELECT o.status,o.updated_at FROM project_operations o WHERE o.space_id=m.space_id AND o.project_id=m.project_id
+       LEFT JOIN LATERAL (SELECT o.status,o.updated_at,o.progress_json->>'reason' AS reason FROM project_operations o WHERE o.space_id=m.space_id AND o.project_id=m.project_id
                 AND o.progress_json->>'purpose'='information_monitoring' AND o.progress_json->>'monitoring_id'=m.id ORDER BY o.created_at DESC LIMIT 1) op ON true
       WHERE p.space_id=$1 AND p.status='active' AND p.deleted_at IS NULL AND ${projectReadAccessSql("p.space_id", "p.id", "$2")}
         AND ($3::varchar IS NULL OR p.id=$3)
-      ORDER BY m.project_id,m.created_at,m.id LIMIT $4`, [turn.spaceId, turn.person, turn.audience === "project_shared" ? turn.projectId : null, COLLECTOR_BOUND + 1])).rows;
+      ORDER BY m.project_id,m.created_at,m.id LIMIT $4`, [turn.spaceId, turn.person, scopedProjectId(turn), COLLECTOR_BOUND + 1])).rows;
   const { rows, truncated } = bounded(all);
   const names = await projectNames(db, turn, [...new Set(rows.map((row) => row.project_id))]);
   return { truncated, items: rows.map((row) => {
     const paused = !!row.paused;
     const scheduled = !paused && row.confirmed;
-    const failed = row.op_status === "failed";
+    // A run ends `completed` with a reason; a fault reason (not a cap or partial coverage) is a failed run.
+    const failed = row.op_status === "failed" || (row.op_status === "completed" && isMonitoringFailureReason(row.op_reason));
     return item({
       category: "project_monitoring", id: row.id,
       // Several of one Project are told apart by their order (oldest first) and cadence; no objective text here.
@@ -288,9 +303,9 @@ export async function collectProjectMonitoring(ctx: CollectorContext): Promise<C
       state: paused ? "paused" : row.blocked === "permission_changed" ? "needs_owner" : row.blocked || failed ? "failing" : "active",
       delivery: scheduled ? "scheduled" : "manual", cadence: row.confirmed ? clip(describeMonitoringSchedule(row.config_json), 160) : null,
       last_run_at: iso(row.op_at ?? row.last_run_at), last_success_at: iso(row.success_at), next_run_at: scheduled ? iso(row.next_run_at) : null,
-      last_outcome: row.op_status === null ? null : row.op_status === "completed" ? "succeeded" : failed ? "failed" : row.op_status === "cancelled" ? "skipped"
+      last_outcome: row.op_status === null ? null : failed ? "failed" : row.op_status === "completed" ? "succeeded" : row.op_status === "cancelled" ? "skipped"
         : row.op_status === "active" || row.op_status === "waiting_review" ? "running" : null,
-      last_error_code: errorCode(row.blocked, failed ? "monitoring_run_failed" : null),
+      last_error_code: errorCode(row.blocked, failed ? errorCode(row.op_reason, "monitoring_run_failed") : null),
       next_step: paused ? "Paused; a Project writer resumes it in the Project's monitoring settings."
         : row.blocked === "permission_changed" ? "Its Source or Agent permission changed: a Project writer reviews and confirms the monitoring again."
         : row.blocked ? "Its scheduled collection is blocked; it retries at the next slot. The Project's monitoring page shows the reason."
@@ -322,13 +337,13 @@ export async function collectSourceGoals(ctx: CollectorContext): Promise<Collect
       WHERE g.space_id=$1 AND ${goalVisibleSql("g", "$2")} AND ($3::varchar IS NULL OR g.project_id=$3)
         AND NOT ${channelTopicSql("g")}
       ORDER BY g.created_at,g.id LIMIT $4`,
-    [turn.spaceId, turn.person, turn.audience === "project_shared" ? turn.projectId : null, COLLECTOR_BOUND + 1])).rows;
+    [turn.spaceId, turn.person, scopedProjectId(turn), COLLECTOR_BOUND + 1])).rows;
   const { rows, truncated } = bounded(all);
   const names = await projectNames(db, turn, rows.map((row) => row.project_id));
   return { truncated, items: rows.map((row) => {
     const running = row.status === "running";
     const setup = ["draft", "exploring", "needs_information", "preview_ready"].includes(row.status);
-    const failed = row.run_status === "failed";
+    const failed = row.run_status === "failed" || row.run_status === "interrupted";
     const seconds = Number(row.budget_json?.interval_seconds);
     const mine = row.owner_user_id === turn.person;
     return item({
@@ -338,7 +353,7 @@ export async function collectSourceGoals(ctx: CollectorContext): Promise<Collect
       delivery: running && row.task_status === "active" ? "scheduled" : "manual",
       cadence: Number.isFinite(seconds) && seconds > 0 ? clip(describeGoalCadence({ ...row, budget_json: { interval_seconds: seconds } }), 160) : null,
       last_run_at: iso(row.run_at ?? row.last_run_at), last_success_at: iso(row.last_success_at), next_run_at: running ? iso(row.next_run_at) : null, retry_at: iso(row.retry_at),
-      last_outcome: row.run_status === null ? null : row.run_status === "failed" ? "failed" : row.run_status === "succeeded" ? "succeeded" : "running",
+      last_outcome: row.run_status === null ? null : failed ? "failed" : row.run_status === "succeeded" ? "succeeded" : "running",
       last_error_code: failed ? errorCode((row.run_error as { code?: unknown } | null)?.code ?? row.run_error, "collection_failed") : row.repairs > 0 ? "source_repair_required" : null,
       next_step: row.status === "paused" ? "Paused by its owner; resume it under Sources → Following."
         : row.status === "needs_intervention" || row.repairs > 0 ? "A Source of it needs repair: its owner opens it under Sources → Following and confirms the repair."
@@ -354,7 +369,8 @@ export async function collectSourceGoals(ctx: CollectorContext): Promise<Collect
  * The person's own scheduled Source collection: channels they created that are fetched on a schedule, and only while
  * the channel's Source still admits them (`connectionAdmitsReaderClause`, the Sources read rule) — a creator who left
  * the Project of a Project Source, or whose Source was archived or deleted, learns nothing of it here. The rule is in
- * the query, before the bound, so a hidden channel neither takes a place nor is counted.
+ * the query, before the bound, so a hidden channel neither takes a place nor is counted. A one-Project read keeps only
+ * channels of that Project's Sources (the channel's work subject), also in the query before the bound.
  */
 export async function collectSourceChannels(ctx: CollectorContext): Promise<Collected> {
   const { db, turn } = ctx;
@@ -369,7 +385,8 @@ export async function collectSourceChannels(ctx: CollectorContext): Promise<Coll
           AND x.metadata_json->>'source_channel_id'=c.id ORDER BY x.created_at DESC LIMIT 1) j ON true
       WHERE c.space_id=$1 AND c.created_by_user_id=$2 AND c.status<>'archived' AND c.fetch_frequency<>'manual'
         AND ${connectionAdmitsReaderClause("conn", "$2")}
-      ORDER BY c.created_at,c.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1])).rows;
+        AND ($4::varchar IS NULL OR conn.project_id=$4)
+      ORDER BY c.created_at,c.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1, scopedProjectId(turn)])).rows;
   const { rows, truncated } = bounded(all);
   return { truncated, items: rows.map((row) => {
     const repair = row.repair_status !== null && row.repair_status !== "ok";
@@ -381,7 +398,7 @@ export async function collectSourceChannels(ctx: CollectorContext): Promise<Coll
       delivery: active && !repair && row.task_status === "active" ? "scheduled" : "manual", cadence: clip(sourceRuleText(row.fetch_frequency, row.schedule_rule_json), 160),
       last_run_at: iso(row.job_at ?? row.last_run_at), last_success_at: iso(row.success_at), next_run_at: active ? iso(row.next_run_at) : null,
       last_outcome: row.job_status === null ? null : row.job_status === "succeeded" ? "succeeded" : row.job_status === "failed" ? "failed" : row.job_status === "skipped" ? "skipped" : "running",
-      last_error_code: failed ? errorCode(row.job_code, "source_scan_failed") : repair ? `source_${row.repair_status}` : null,
+      last_error_code: failed ? errorCode(/^\d{3}$/.test(String(row.job_code)) ? `source_http_${row.job_code}` : row.job_code, "source_scan_failed") : repair ? `source_${row.repair_status}` : null,
       next_step: !active ? "Paused; resume it under Sources." : repair ? "Its Source needs repair under Sources before collection continues."
         : row.task_status === "active" && !row.next_run_at ? "Its collection rule has no slot left: set a new rule (schedule.update) or scan it now."
         : failed ? "Its latest scan failed; the next scheduled scan retries." : "Collects on its schedule.",
@@ -406,7 +423,7 @@ export async function collectSourceProcessingRules(ctx: CollectorContext): Promi
   const all = (await db.query<{ id: string; name: string; status: string; trigger_type: string; trigger_config_json: Record<string, unknown> | null; last_fired_at: Time; next_run_at: Time;
     run_status: string | null; run_error: unknown; run_at: Time; success_at: Time; project_id: string | null; responsible_user_id: string; responsible_name: string | null }>(
     `SELECT r.id,r.name,r.status,r.trigger_type,r.trigger_config_json,r.last_fired_at,t.next_run_at,r.project_id,r.responsible_user_id,ru.display_name AS responsible_name,
-            lr.status AS run_status,lr.error_json->>'code' AS run_error,COALESCE(lr.completed_at,lr.started_at) AS run_at,
+            lr.status AS run_status,COALESCE(lr.error_json->>'error_code',lr.error_json->>'agent_run_error_code',lr.error_json->>'code') AS run_error,COALESCE(lr.completed_at,lr.started_at) AS run_at,
             (SELECT max(ok.completed_at) FROM source_post_processing_runs ok WHERE ok.rule_id=r.id AND ok.status='succeeded') AS success_at
        FROM source_post_processing_rules r
        JOIN source_channels ch ON ch.id=r.source_channel_id AND ch.space_id=r.space_id
@@ -419,7 +436,7 @@ export async function collectSourceProcessingRules(ctx: CollectorContext): Promi
         AND CASE WHEN $4::varchar IS NULL
               THEN (r.responsible_user_id=$2 OR r.created_by_user_id=$2 OR (r.project_id IS NOT NULL AND sc.project_id=r.project_id))
               ELSE (r.project_id=$4 AND sc.project_id=$4) END
-      ORDER BY r.created_at,r.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1, turn.audience === "project_shared" ? turn.projectId : null])).rows;
+      ORDER BY r.created_at,r.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1, scopedProjectId(turn)])).rows;
   const { rows, truncated } = bounded(all);
   const names = await projectNames(db, turn, rows.map((row) => row.project_id));
   return { truncated, items: rows.map((row) => {
@@ -451,13 +468,14 @@ export async function collectDailyCaptureReport(ctx: CollectorContext): Promise<
   const task = (await db.query<{ state_json: { last_slot_outcome?: { status?: string } } | null; last_run_at: Time }>(
     `SELECT state_json,last_run_at FROM scheduler_tasks WHERE task_type='daily_capture_report' AND space_id=$1 AND user_id=$2 LIMIT 1`, [turn.spaceId, turn.person])).rows[0];
   const outcome = task?.state_json?.last_slot_outcome?.status ?? null;
-  const failed = outcome === "failed" || outcome === "error";
+  // A slot every day of which was refused (policy or the report's own refusal) did not report: a failure, not a success.
+  const failed = outcome === "failed" || outcome === "error" || outcome === "refused";
   return { truncated: false, items: [item({
     category: "daily_capture_report", id: setting.id, title: "Daily capture report", owner: "you",
     state: !setting.enabled ? "off" : failed ? "failing" : "active", delivery: setting.enabled ? "scheduled" : "manual",
     cadence: clip(setting.schedule ? `triggered ${describeScheduleSpec(setting.schedule)}; reports each complete local day not yet reported` : `daily at ${setting.local_time} ${setting.timezone}`, 160), last_run_at: iso(task?.last_run_at), last_success_at: null,
     next_run_at: setting.enabled ? iso(setting.next_run_at) : null, last_outcome: outcome === null ? null : failed ? "failed" : outcome === "skipped" ? "skipped" : "succeeded",
-    last_error_code: failed ? "daily_report_failed" : null,
+    last_error_code: failed ? outcome === "refused" ? "daily_report_refused" : "daily_report_failed" : null,
     next_step: !setting.enabled ? "Turned off; it can be turned on in the daily report settings." : failed ? "The last report failed; the next one runs at its time." : `Last report date: ${setting.last_report_date ?? "none yet"}.`,
   })] };
 }
@@ -469,15 +487,17 @@ export async function collectDailyCaptureReport(ctx: CollectorContext): Promise<
  */
 export async function collectPhdSearches(ctx: CollectorContext): Promise<Collected> {
   const { db, turn } = ctx;
-  // Only Projects the person still reads, decided in the query before the bound (a search of a Project they left is not theirs to see).
+  // Only Projects the person still reads, decided in the query before the bound (a search of a Project they left is not
+  // theirs to see); a one-Project read only that Project's searches, likewise before the bound.
   const tasks = bounded((await db.query<{ id: string; project_id: string }>(
     `SELECT t.id, t.metadata_json->>'project_id' AS project_id FROM scheduler_tasks t
        JOIN projects p ON p.space_id=t.space_id AND p.id=t.metadata_json->>'project_id' AND p.status='active' AND p.deleted_at IS NULL
       WHERE t.task_type='phd_opportunity_search' AND t.space_id=$1 AND t.user_id=$2 AND t.status<>'archived'
         AND ${projectReadAccessSql("p.space_id", "p.id", "$2")}
-      ORDER BY t.metadata_json->>'project_id',t.created_at,t.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1])).rows);
+        AND ($4::varchar IS NULL OR p.id=$4)
+      ORDER BY t.metadata_json->>'project_id',t.created_at,t.id LIMIT $3`, [turn.spaceId, turn.person, COLLECTOR_BOUND + 1, scopedProjectId(turn)])).rows);
   const [{ readPhdSearchSchedule }, { operationPackageFacts }, { operationPluginEnabled }, { phdSearchTitle }] = await Promise.all([
-    import("../plugins/phdSearchSchedule.js"), import("../plugins/operationRegistry.js"), import("../plugins/operationEnablement.js"),
+    import("../plugins/phdSearchSchedule.js"), import("../plugins/registry.js"), import("../plugins/operationEnablement.js"),
     import("./scheduleTargetPhd.js")]);
   // The scan runs a search only while the package is installed and enabled for its owner now (their switch, role and
   // dependencies); otherwise it searches nothing and pauses the schedule at its next time (`authority_lost`). So a
@@ -527,11 +547,11 @@ export async function collectPhdSearches(ctx: CollectorContext): Promise<Collect
  */
 export async function collectPhdReminders(ctx: CollectorContext): Promise<Collected> {
   const { db, turn, config } = ctx;
-  const { operationPackageFacts } = await import("../plugins/operationRegistry.js");
+  const { operationPackageFacts } = await import("../plugins/registry.js");
   if (!operationPackageFacts(config, "phd_application")) return { truncated: false, items: [] };
   const [{ applicationRecipients }, { operationPluginEnabled }] = await Promise.all([import("../plugins/phdSearchNotices.js"), import("../plugins/operationEnablement.js")]);
   const candidates: { project_id: string }[] = [];
-  for (const row of await applicationRecipients(db, turn.audience === "project_shared" ? turn.projectId : null)) {
+  for (const row of await applicationRecipients(db, scopedProjectId(turn))) {
     if (row.space_id !== turn.spaceId || row.user_id !== turn.person || !await canReadProject(db, turn.spaceId, row.project_id, turn.person)) continue;
     candidates.push(row);
     if (candidates.length > COLLECTOR_BOUND) break;

@@ -5,7 +5,7 @@ import {isInstanceAdminIn} from '../routeUtils/access.js';
 import {PgRoomRosterRepository} from '../rooms/rosterRepository.js';
 import {OperationError,hidden} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {endProjectDataConsents} from '../plugins/dataGrantRepository.js';
+import type { EndProjectDataConsents } from './projectConsentPort.js';
 
 /** Discover actual retained-Project and destination references before user locks.
  * Include terminal grants/invitations, so revocation does not shrink the set. */
@@ -32,7 +32,7 @@ async function admit(db:Queryable,config:ServerConfig,target:string,a:OperationA
  const user=(await db.query<{status:string}>('SELECT status FROM users WHERE id=$1',[target])).rows[0];
  if(!user||!['active','disabled'].includes(user.status))throw new OperationError('operation_invalid_input',422,false,'auth');
 }
-export function accountOperationRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,config:ServerConfig):OperationRegistration[]{
+export function accountOperationRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,config:ServerConfig,endProjectDataConsents:EndProjectDataConsents):OperationRegistration[]{
  return Object.keys(ACCOUNT_OPERATION_SCHEMAS).map(id=>({
   definition:definitions.get(id)!,admission:{kind:'person'},domainAuthorizationFirst:true,
   async resolve(_db,raw){const {user_id}=raw as {user_id:string};return {authority:`instance:user:${user_id}`,targets:{user_id},resourceType:'instance',resourceId:null};},

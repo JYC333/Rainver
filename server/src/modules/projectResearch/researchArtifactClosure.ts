@@ -1,5 +1,15 @@
 import type { Queryable } from "../routeUtils/common.js";
-import { researchArtifactOriginSql } from "./researchArtifactAccess.js";
+import { researchArtifactOriginSql } from "../access/researchArtifactOriginSql.js";
+import { stringArray } from "../routeUtils/values.js";
+
+/** The Research outputs among these Artifacts: those a research call produced (`researchArtifactOriginSql`). */
+export async function researchOutputs(db: Queryable, spaceId: string, ids: readonly string[]): Promise<string[]> {
+  const wanted = [...new Set(ids.filter(id => typeof id === "string" && id))].sort();
+  if (!wanted.length) return [];
+  return (await db.query<{ id: string }>(
+    `SELECT DISTINCT a.id FROM artifacts a JOIN project_operations op ON op.research_call_json IS NOT NULL AND ${researchArtifactOriginSql("a", "op")}
+      WHERE a.space_id=$1 AND a.id=ANY($2::varchar[]) ORDER BY a.id`, [spaceId, wanted])).rows.map(row => row.id);
+}
 
 /**
  * The rows `researchArtifactReadableSql` reads for a research-call output
@@ -23,8 +33,6 @@ export interface ResearchArtifactClosure {
   connections: Array<{ id: string; project_id: string | null }>;
 }
 
-const strings = (value: unknown): string[] =>
-  Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
 
 /** Unlocked read of the closure; callers lock it and then call this again. */
@@ -53,8 +61,8 @@ export async function discoverResearchArtifactClosure(
       thread_id: typeof call.thread_id === "string" ? call.thread_id : null,
       run_id: typeof call.requested_by_run_id === "string" ? call.requested_by_run_id : null,
       artifact_ids: [],
-      item_ids: sorted(strings(progress.source_item_ids)),
-      channel_ids: sorted([...strings(scope.source_channel_ids), ...strings(progress.channel_ids)]),
+      item_ids: sorted(stringArray(progress.source_item_ids)),
+      channel_ids: sorted([...stringArray(scope.source_channel_ids), ...stringArray(progress.channel_ids)]),
     };
     entry.artifact_ids = sorted([...entry.artifact_ids, row.artifact_id]);
     byOperation.set(row.id, entry);

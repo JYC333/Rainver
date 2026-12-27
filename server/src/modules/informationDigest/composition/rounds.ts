@@ -1,5 +1,5 @@
 import type {Queryable} from '../../routeUtils/common.js';
-import {goalReadingDayChecks} from '../../sources/index.js';
+import { goalReadingDayChecks } from "../../sources/goals/readingDay.js";
 import {projectRoundState} from '../topics/roundProjection.js';
 import type {EditionDay,RoundSummary} from './types.js';
 

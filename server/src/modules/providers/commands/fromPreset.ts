@@ -13,10 +13,7 @@ import {
   type ModelProviderCreateInput,
   type ProviderCommandStore,
 } from "./store.js";
-
-function trimmed(value: string | null | undefined): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
+import { optionalString } from "../../routeUtils/values.js";
 
 function providerIdFromCreated(value: unknown): string {
   if (value && typeof value === "object" && typeof (value as { id?: unknown }).id === "string") {
@@ -26,7 +23,7 @@ function providerIdFromCreated(value: unknown): string {
 }
 
 function selectedModel(preset: ProviderPreset, input: ProviderFromPresetCreateRequest): string | null {
-  return trimmed(input.default_model)
+  return optionalString(input.default_model)
     ?? preset.default_model
     ?? preset.available_models[0]
     ?? null;

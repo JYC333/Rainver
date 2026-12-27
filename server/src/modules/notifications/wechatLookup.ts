@@ -1,8 +1,9 @@
+import { personalAggregatedRetrievalRegistry } from "../crossSpaceRetrieval/service.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { ContentAccessAuditService } from "../contentAccess/audit.js";
-import { CrossSpaceRetrievalService, personalAggregatedRetrievalRegistry, recordContentEgress } from "../crossSpaceRetrieval/service.js";
+import { CrossSpaceRetrievalService, recordContentEgress } from "../crossSpaceRetrieval/requestService.js";
 import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
 import { externalConversation, readExternalConversationReply } from "../rooms/externalConversation.js";
 import { HttpError, type Queryable, withQueryableTransaction } from "../routeUtils/common.js";
@@ -129,7 +130,7 @@ async function materialPreviews(db: Queryable, userId: string, ids: string[]): P
   for (const { pointer, title, snippet } of items) {
     const { space_id: spaceId, resource_type: type, id } = pointer;
     if (type !== "knowledge_item" && type !== "note") return null;
-    const canonical = await personalAggregatedRetrievalRegistry.adapterFor(type)?.loadCanonical(db, spaceId, type, id);
+    const canonical = await personalAggregatedRetrievalRegistry(db).adapterFor(type)?.loadCanonical(db, spaceId, type, id);
     if (!canonical || canonical.sourceConnectionIds.length) return null;
     // Connected and imported content needs its own destination-specific release
     // authority. A provider processing consent cannot authorize a WeChat copy.
@@ -137,7 +138,7 @@ async function materialPreviews(db: Queryable, userId: string, ids: string[]): P
       "SELECT 1 FROM provenance_links WHERE space_id=$1 AND target_type=$2 AND target_id=$3 LIMIT 1",
       [spaceId, type === "note" ? "note" : "knowledge", id],
     )).rowCount) return null;
-    const level = await contentDecisionFromDb(db, { spaceId, userId }, "space_object", id, { includeOversight: false });
+    const level = await contentRowDecision(db, { spaceId, userId }, "space_object", id, { includeOversight: false });
     if (level !== "full" && level !== "summary") return null;
     const root = (await db.query<{ summary: string | null }>(
       "SELECT summary FROM space_objects WHERE space_id=$1 AND id=$2", [spaceId, id],

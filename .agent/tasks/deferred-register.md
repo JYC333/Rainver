@@ -359,7 +359,7 @@ were deliberately left, each with the reason it is safe to leave.
 
 ## Gmail — real-environment acceptance and limits
 
-Current behaviour is in [Sources → Personal Gmail connections](../modules/sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-legacy-project-selections),
+Current behaviour is in [Sources → Personal Gmail connections](../modules/sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-mail-reads),
 [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md).
 
 | Item | Trigger | Owner |
@@ -372,7 +372,7 @@ Current behaviour is in [Sources → Personal Gmail connections](../modules/sour
 | **The new-mail monitor drafting turn's own words.** The `source.gmail.monitor.propose` call's arguments and result are withheld from both event logs for everyone (`privateToolCalls.ts`), but the person's message, and assistant prose that restates it, keep the conversation's ordinary read rules; an argument file the Agent writes in a separate tool call first is an ordinary tool call. Agent guidance relies on the tool description; no prompt-policy sentence was added. | Monitor criteria are seen leaking to another reader through the conversation | Sources + Rooms |
 | **Monitor-draft audience is checked at call time only.** A Room whose audience widens after the draft does not withdraw the private proposal (it never contained mail). The mainline-Room audience path is tested through `runAudience` with Run visibility, not a seeded Room. | Next change to `gmailMonitorProposal.ts` or `runAudience` | Sources |
 | **Monitors cannot be edited.** Changing criteria means deleting the monitor and asking for a new draft (`source.gmail.monitor.set_status` / `delete` only). | Owners are seen deleting and redrafting monitors to change them | Sources |
-| **The legacy selection table is kept.** Manual thread search and adding selections were retired, but `gmail_project_thread_selections` and its data stay; dropping it needs a generated Drizzle migration. The retention task also returns one total for the content-access log and the Gmail tables it prunes (`scheduler/backgroundServices.ts`). | Legacy selection reads are retired, or the next Gmail schema migration | Sources |
+| **The retention task returns one total.** It sums the content-access log and the Gmail tables it prunes (`scheduler/backgroundServices.ts`). | Per-table retention counts are needed | Sources |
 
 ## Testing — durable behaviour asserted only against a fake database
 

@@ -5,6 +5,7 @@ import type {ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import type {HostConnectionRegistry} from './connectionRegistry.js';
 import {recordNativeChildAdoption} from './workspaceNativeAdoption.js';
+import {settleStoppedBatch,stoppedBatch} from './workspaceStoppedAdoption.js';
 
 const ACTIVE="('queued','running','cancelling','waiting_for_dependency','waiting_for_review')";
 /** Saved child adoption, through either a published parent version or a saved
@@ -103,8 +104,8 @@ const PROOF_RECHECK_MS=6*60*60_000;
  *   current target or a bounded historical target version (`target_paths_match`),
  *   or the source is itself target history. Branch absence and titles prove nothing.
  *
- * Active Runs, pending checkpoints/native requests, integrations, blocked or
- * quarantined owners and owners without a target are never touched. Git reads
+ * A stopped conversation merge can use the same proof with its own attempt,
+ * contributor and checkpoint guards. No active integration is touched. Git reads
  * run outside the transaction; the freeze is rechecked under the row lock.
  * A refused proof is not retried until the target tip or the source changes
  * (or six hours pass). Retention, private-baseline protection, grace and the
@@ -114,9 +115,12 @@ export async function reconcileWorkspaceAdoption(db:Queryable,w:ExecutionWorkspa
  if(w.state==='blocked'||Number(w.inventory_json?.quarantined_whole??0)>0)return false;
  if(w.owner_kind==='task')return false;
  const EMPTY=`c.workspace_id=$1 AND c.state='open' AND (c.source_commit IS NULL OR c.source_commit=c.base_commit) AND NOT (c.verification_json ? 'submitted_commit')`;
- // Look before locking: most passes have nothing to close.
- const hasEmpty=Boolean((await db.query(`SELECT 1 FROM workspace_change_sets c WHERE ${EMPTY} LIMIT 1`,[w.id])).rowCount);
- const empty=!hasEmpty?0:await withQueryableTransaction(db,async tx=>{
+ // Look before locking or checking contributor lineage. A blocked batch
+ // rules out open-batch settlement on this pass.
+ const {has_empty:hasEmpty,blocked}=(await db.query<{has_empty:boolean;blocked:boolean}>(`SELECT
+  EXISTS(SELECT 1 FROM workspace_change_sets c WHERE ${EMPTY}) AS has_empty,
+  EXISTS(SELECT 1 FROM workspace_change_sets c WHERE c.workspace_id=$1 AND c.state='blocked') AS blocked`,[w.id])).rows[0]!;
+ const empty=!hasEmpty||blocked?0:await withQueryableTransaction(db,async tx=>{
   await tx.query('SELECT id FROM execution_workspaces WHERE id=$1 FOR UPDATE',[w.id]);
   return (await tx.query(`UPDATE workspace_change_sets c SET state='no_changes',revision=revision+1,verification_json=verification_json||'{"no_change_reason":"empty_saved_delta"}'::jsonb,updated_at=now()
    WHERE ${EMPTY}
@@ -125,13 +129,15 @@ export async function reconcileWorkspaceAdoption(db:Queryable,w:ExecutionWorkspa
     AND ${SETTLED_GUARDS} RETURNING c.id`,[w.id])).rowCount??0;
  });
  if(w.owner_kind!=='conversation'||!w.target_ref)return empty>0;
- const candidate=(await db.query<{id:string;revision:number;base_commit:string;source_commit:string;originating_run_id:string}>(`SELECT c.id,c.revision,c.base_commit,c.source_commit,c.originating_run_id FROM workspace_change_sets c
+ const open=blocked?undefined:(await db.query<{id:string;revision:number;base_commit:string;source_commit:string;originating_run_id:string}>(`SELECT c.id,c.revision,c.base_commit,c.source_commit,c.originating_run_id FROM workspace_change_sets c
   WHERE c.workspace_id=$1 AND c.state='open' AND c.base_commit IS NOT NULL AND c.source_commit IS NOT NULL AND c.source_commit<>c.base_commit AND NOT (c.verification_json ? 'submitted_commit') AND ${SETTLED_GUARDS}
   ORDER BY c.sequence DESC LIMIT 1`,[w.id])).rows[0];
- if(!candidate||![candidate.base_commit,candidate.source_commit].every(c=>/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(c)))return empty>0;
+ const stopped=blocked?await stoppedBatch(db,w,userId):undefined;
+ const candidate=open??stopped;
+ if(!candidate||![candidate.base_commit,candidate.source_commit].every(validCommit))return empty>0;
  const git=await hostLocationGit(db,w,candidate.originating_run_id,hosts,workspaceRoot,userId);
  const tip=(await git(['rev-parse','--verify','--quiet',`${w.target_ref}^{commit}`]))?.trim();
- if(!tip||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(tip))return empty>0;
+ if(!tip||!validCommit(tip))return empty>0;
  const checked=w.retention_json?.adoption_check as {target?:string;base?:string;source?:string;at?:string}|undefined;
  if(checked?.target===tip&&checked.base===candidate.base_commit&&checked.source===candidate.source_commit&&Date.parse(checked.at??'')>Date.now()-PROOF_RECHECK_MS)return empty>0;
  const proof=await findHistoricalAdoption(git,candidate.base_commit,candidate.source_commit,tip);
@@ -139,13 +145,17 @@ export async function reconcileWorkspaceAdoption(db:Queryable,w:ExecutionWorkspa
   await db.query(`UPDATE execution_workspaces SET retention_json=retention_json||jsonb_build_object('adoption_check',jsonb_build_object('target',$2::text,'source',$3::text,'base',$4::text,'at',now())) WHERE id=$1`,[w.id,tip,candidate.source_commit,candidate.base_commit]);
   return empty>0;
  }
+ if(stopped&&await git(['merge-base','--is-ancestor',proof.at,w.target_ref])===null)return empty>0;
+ const evidence={adoption_proof:'target_paths_match',already_present_at:proof.at,adoption_base:candidate.base_commit,adoption_source:candidate.source_commit,adoption_generation:w.generation,adoption_target_ref:w.target_ref,adoption_paths:proof.pathCount};
  return withQueryableTransaction(db,async tx=>{
   await assertProjectWriterForMutation(tx,w.space_id,w.project_id,userId);
   const current=(await tx.query<ExecutionWorkspaceRow>('SELECT * FROM execution_workspaces WHERE id=$1 AND space_id=$2 FOR UPDATE',[w.id,w.space_id])).rows[0];
-  if(!current||current.state==='blocked'||current.generation!==w.generation||current.head_commit!==candidate.source_commit||current.target_ref!==w.target_ref)return empty>0;
+  if(!current||current.state==='blocked'||current.generation!==w.generation||current.target_ref!==w.target_ref)return empty>0;
+  if(stopped)return await settleStoppedBatch(tx,w,userId,stopped,evidence)||empty>0;
+  if(current.head_commit!==candidate.source_commit)return empty>0;
   const changed=await tx.query(`UPDATE workspace_change_sets c SET state='no_changes',revision=revision+1,verification_json=verification_json||$4::jsonb,updated_at=now()
    WHERE c.id=$1 AND c.workspace_id=$5 AND c.state='open' AND c.revision=$2 AND c.source_commit=$3 AND ${SETTLED_GUARDS} RETURNING c.id`,
-   [candidate.id,candidate.revision,candidate.source_commit,JSON.stringify({adoption_proof:'target_paths_match',already_present_at:proof.at,adoption_base:candidate.base_commit,adoption_source:candidate.source_commit,adoption_generation:w.generation,adoption_target_ref:w.target_ref,adoption_paths:proof.pathCount}),w.id]);
+   [candidate.id,candidate.revision,candidate.source_commit,JSON.stringify(evidence),w.id]);
   return Boolean(changed.rowCount)||empty>0;
  });
 }

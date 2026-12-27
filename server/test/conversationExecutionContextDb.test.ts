@@ -11,7 +11,7 @@ import { useTestDatabase } from "./support/testDatabase.js";
 import { ConversationExecutionContextService } from "../src/modules/sessions/executionContextService.js";
 import { PgProjectFolderRepository } from "../src/modules/projectFolders/repository.js";
 import { PgWorkspaceLocationRepository } from "../src/modules/projectFolders/workspaceLocations.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { PgRouteDecisionRepository } from "../src/modules/routing/repository.js";
 import { seedAgentWithVersion, seedRoomManager, seedRun } from "./support/domainSeeds.js";
@@ -1469,7 +1469,7 @@ describe('Room conversation participant snapshots (real PostgreSQL)',()=>{
   it.each(['foreign Host','offline Host','withdrawn model','disabled profile'])('lets B patch Y through public HTTP without revalidating A’s X default: %s',async reason=>{
     const {RoomRosterService}=await import('../src/modules/rooms/rosterService.js');
     const {systemActionsModule}=await import('../src/modules/systemActions/index.js');
-    const {roomsModule}=await import('../src/modules/rooms/index.js');
+    const {roomsModule}=await import('../src/modules/rooms/routeModule.js');
     const x=await specialist(),y=await specialist();
     const room=(await db.pool.query('SELECT room_id FROM sessions WHERE id=$1',[SESSION])).rows[0].room_id;
     await db.pool.query(`INSERT INTO users(id,email,display_name,status,registration_source,created_at,updated_at) VALUES($1,'b@example.test','B','active','system',now(),now())`,[VIEWER]);
@@ -1616,6 +1616,22 @@ describe('Room conversation participant snapshots (real PostgreSQL)',()=>{
     expect(await new PgConversationBackendRepository(db.pool).sessionConfig(SPACE,SESSION,AGENT)).toEqual(stale);
     expect(await new PgConversationBackendRepository(db.pool).sessionConfig(SPACE,SESSION,optional.agent_id)).toEqual([]);
     expect((await service.preview(identity,SESSION)).summary.can_send).toBe(true);
+  });
+
+  it('starts a conversation with the Room default for clones, and with none where its model is not set there',async()=>{
+    const optional=await specialist();
+    await db.pool.query(`UPDATE hosts SET capabilities_json=jsonb_set(capabilities_json,'{installations,claude_code}',$2::jsonb,true) WHERE id=$1`,[HOST,JSON.stringify([{id:'managed:1.0.0',version:'1.0.0',logged_in:true,health_check_protocol:'acp',options:{session_available:true,config_options:[{id:'model',name:'Model',category:'model',type:'select',current_value:'a',options:[{value:'a'},{value:'b'}]}]}}])]);
+    const {RoomRosterService}=await import('../src/modules/rooms/rosterService.js');
+    const room=(await db.pool.query('SELECT room_id AS id,(SELECT roster_revision FROM rooms WHERE id=room_id)::int AS revision FROM sessions WHERE id=$1',[SESSION])).rows[0];
+    const clone=[{id:'model',type:'select' as const,category:'model',value:'b'}],roster=new RoomRosterService(db.pool);
+    const own={agent_id:AGENT,participating:true,runtime_profile_id:RUNTIME,session_config:[]};
+    await expect(roster.saveConversationDefaults(identity,room.id,[{...own,runtime_profile_id:null,clone_config:clone}],room.revision)).rejects.toMatchObject({statusCode:422});
+    await expect(roster.saveConversationDefaults(identity,room.id,[{...own,clone_config:[{...clone[0]!,value:'missing'}]}],room.revision)).rejects.toMatchObject({statusCode:422});
+    await roster.saveConversationDefaults(identity,room.id,[{...own,clone_config:clone},{agent_id:optional.agent_id,participating:true,runtime_profile_id:optional.runtime_profile_id,session_config:[]}],room.revision);
+    await new ConversationExecutionContextService(db.pool).initialize(identity,SESSION,request);
+    const backends=new PgConversationBackendRepository(db.pool);
+    expect(await backends.cloneConfig(SPACE,SESSION,AGENT)).toEqual(clone);
+    expect(await backends.cloneConfig(SPACE,SESSION,optional.agent_id)).toBeNull();
   });
 
 });

@@ -3,13 +3,9 @@ import { PgArtifactRepository } from "../artifacts/repository.js";
 import { PgProposalRepository } from "../proposals/repository.js";
 import { proposalModel } from "../proposals/proposalModelProjection.js";
 import { HttpError, independentPoolOrNull, withRepeatableRead, type Queryable } from "../routeUtils/common.js";
-import { bodyWithheld } from "../access/contentAccessTypes.js";
-import { isolatedWorkspaceContract } from "../projectFolders/executionWorkspaces.js";
-import { workspaceChangesForRun } from "../projectFolders/workspaceReadModel.js";
-import { InvocationSnapshotService } from "../runtimeContext/index.js";
 import { modelBodyRows, namedOnly, pathGated, personReadEntry, pointerAt, type PersonReadInput } from "../systemActions/personReadEntry.js";
-import { PgRunToolIdentityRepository } from "./runToolIdentityRepository.js";
-import { PgRunRepository, type VisibleRunRecord } from "./repository.js";
+import { PgRunRepository } from "./repository.js";
+import { readRunDetails, runDetailOf } from "./runDetails.js";
 import { STABLE_RUN_FAILURE_REASON_CODES } from "./finalizationService.js";
 import {
   runAttemptToOut, runEvaluationToOut, runFinalizationToOut, runStatusToOut, runSupervisorDecisionToOut, runToOut, verificationResultToOut,
@@ -119,23 +115,15 @@ export const runListPersonRead = personReadEntry({
       ...runListPage(q), scan,
     });
     // One connection may be a transaction (the Assistant's read): its queries run one after another.
-    const providers = new Map<string, Awaited<ReturnType<PgRunRepository["getModelProviderSummary"]>>>();
-    const summaries: Array<Awaited<ReturnType<PgRunRepository["getModelProviderSummary"]>> | null> = [];
-    for (const run of runs as VisibleRunRecord[]) {
-      if (!run.model_provider_id) { summaries.push(null); continue; }
-      const key = JSON.stringify([run.space_id, run.model_provider_id]);
-      if (!providers.has(key)) providers.set(key, await repository.getModelProviderSummary(run.space_id, run.model_provider_id));
-      summaries.push(providers.get(key) ?? null);
-    }
+    const providers = await repository.getModelProviderSummaries(identity.spaceId, runs.map(run => run.model_provider_id));
     const remote = await resolveRunRemoteness(repository.queryable, runs);
-    return runs.map((run, index) => runToOut(run, summaries[index] ?? null, { executes_remotely: remote.has(run.id) }));
+    return runs.map(run => runToOut(run, providers.get(run.model_provider_id ?? "") ?? null, { executes_remotely: remote.has(run.id) }));
   },
 });
 
 /**
- * One Run the person can see (`getVisibleRun`: its Room, its own read gate and its domain's), as the Run page
- * reads it: the Run DTO with its invocation snapshots, the readable Tasks it is linked to, its workspace changes
- * and its work Skill hash. The personal Assistant's model receives `runModelRow` of the Run — its own text only
+ * One Run the person can see (`getVisibleRuns`: its Room, its own read gate and its domain's), as the Run page
+ * reads it (`readRunDetails`). The personal Assistant's model receives `runModelRow` of the Run — its own text only
  * as `runs.list` releases it — with the Skill hash. The linked Tasks (their titles, each filtered by the Task's
  * read gate when the page is read), the invocation snapshots and workspace changes stay on the person's card: a
  * title is the Task's content, judged by a gate the model channel does not pin, so the model, its ledger and its
@@ -157,28 +145,7 @@ export const runDetailPersonRead = personReadEntry({
     ...(runModelRow(row) as Record<string, unknown>),
     work_skill: (row as Record<string, unknown>).work_skill ?? null,
   }),
-  read: async ({ db, config }, identity, { params }) => {
-    const repository = new PgRunRepository(db, config);
-    const run = await repository.getVisibleRun(identity.spaceId, identity.userId, params.runId ?? "");
-    if (!run) throw new HttpError(404, "Run not found in this space");
-    // One connection may be a transaction (the Assistant's read): its queries run one after another.
-    const provider = await repository.getModelProviderSummary(run.space_id, run.model_provider_id);
-    // A remote run records a provider it never used, so the read model has to know where it actually executes.
-    const remote = await resolveRunRemoteness(repository.queryable, [run]);
-    const invocationSnapshots = await new InvocationSnapshotService(db).listSafeForInvocation(run.space_id, run.id);
-    const linked = await repository.linkedTasksForViewer(run.space_id, run.id, identity.userId);
-    const workSkillContentHash = await new PgRunToolIdentityRepository(repository.queryable).workSkillContentHash(run.space_id, run.id);
-    const workspaceChanges = !isolatedWorkspaceContract(run.contract_snapshot_json) || bodyWithheld(run.effective_access_level)
-      ? [] : await workspaceChangesForRun(db, run, identity.userId);
-    return {
-      ...runToOut(run, provider, { executes_remotely: remote.has(run.id) }),
-      invocation_snapshots: invocationSnapshots,
-      linked_tasks: linked,
-      workspace_changes: workspaceChanges,
-      // A hash of code-owned Skill text, not Run content, so a summary viewer sees it too.
-      work_skill: workSkillContentHash ? { content_hash: workSkillContentHash } : null,
-    };
-  },
+  read: async (deps, identity, { params: { runId = "" } }) => runDetailOf(await readRunDetails(deps, identity, [runId]), runId),
 });
 
 /**

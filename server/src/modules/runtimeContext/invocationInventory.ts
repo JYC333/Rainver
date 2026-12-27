@@ -52,6 +52,9 @@ export const RUNTIME_INVOCATION_INVENTORY = [
   providerCall("importedSessions/extraction.ts", "completeProviderText", 1, "bounded_provider_task", "importedSessions", "provider_task"),
   // Optional bounded cleanup of a user's transcribed voice text.
   providerCall("sessions/voiceCleanup.ts", "completeProviderMessages", 1, "bounded_provider_task", "sessions", "provider_task"),
+  // A person's one-shot merge suggestion for their own Note paragraph. Its module rechecks the person, the Note and the
+  // Space's egress consent before the send; it reads no Agent context and writes nothing.
+  providerCall("knowledge/offlineMergeSuggestion.ts", "completeProviderChat", 1, "bounded_provider_task", "knowledge", "provider_task"),
   providerCall("projectResearch/questionRefineService.ts", "completeProviderMessages", 1, "bounded_provider_task", "projectResearch", "provider_task"),
   providerCall("research/queryPlanning/intentPlanner.ts", "completeProviderMessages", 1, "bounded_provider_task", "research", "provider_task"),
   providerCall("retrieval/embedding/providerEmbedder.ts", "completeProviderEmbedding", 1, "bounded_provider_task", "retrieval", "provider_task"),

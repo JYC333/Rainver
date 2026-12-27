@@ -2,7 +2,7 @@ import {pgTable,varchar,jsonb,timestamp,index,uniqueIndex,foreignKey,check} from
 import {sql} from 'drizzle-orm';
 import {spaces} from './spaces.js';
 import {users} from './auth.js';
-import {projects} from './projects.js';
+import { projects } from "./coreSchemaTables.js";
 /** Private Folder import/file-effect intent. Jobs carry only this row's opaque id. */
 export const projectFolderIoIntents=pgTable('project_folder_io_intents',{
   id:varchar({length:36}).primaryKey().notNull(),

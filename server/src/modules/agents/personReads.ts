@@ -31,9 +31,12 @@ export const myAgentsPersonRead = personReadEntry<MyAgentsDeps, { userId: string
   },
   modelSpaces: true,
   read: ({ db, config }, { userId }, { query, spaces }) => {
-    const filters = MyAgentsQuerySchema.safeParse({ manage: query.manage || undefined, source: query.source || undefined });
+    const filters = MyAgentsQuerySchema.safeParse({ manage: query.manage || undefined, source: query.source || undefined, space: query.space || undefined });
     if (!filters.success) throw new HttpError(422, "Unknown My Agents filter");
-    return withReadSnapshot(db, tx => listMyAgents(tx, config, userId, { ...filters.data, ...parsePage(query), ...(spaces && { spaces }) }));
+    const { space, ...filter } = filters.data;
+    // Both narrow: a model page scans only the Spaces whose switch is on, whatever Space was asked for.
+    const within = space === undefined ? spaces : (spaces?.includes(space) ?? true) ? [space] : [];
+    return withReadSnapshot(db, tx => listMyAgents(tx, config, userId, { ...filter, ...parsePage(query), ...(within && { spaces: within }) }));
   },
 });
 

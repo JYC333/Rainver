@@ -7,7 +7,7 @@ import {buildModuleServer} from './support/moduleServer.js';
 import {inquiryModule} from '../src/modules/inquiry/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {InquiryThreadService} from '../src/modules/inquiry/threadService.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {waitForLockWaiter} from './support/lockWait.js';
 const db=useTestDatabase(import.meta.filename,{max:6});

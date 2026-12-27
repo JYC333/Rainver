@@ -13,12 +13,9 @@ import {
   type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { artifacts } from "./artifacts.js";
+import { artifacts, evolutionSignals, projects, runs } from "./coreSchemaTables.js";
 import { automationRuns, automations } from "./automations.js";
 import { users } from "./auth.js";
-import { evolutionSignals } from "./evolution.js";
-import { projects } from "./projects.js";
-import { runs } from "./runs.js";
 import { spaces } from "./spaces.js";
 
 export const autonomyTicks = pgTable("autonomy_ticks", {

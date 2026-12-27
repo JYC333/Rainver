@@ -1,4 +1,4 @@
-import { HostUsageQuotaSchema, subscriptionUsageProbe, type HostUsageQuota } from "@rainver/protocol";
+import { ACCOUNT_VERIFICATION_REQUIRED, HostUsageQuotaSchema, subscriptionUsageProbe, type HostUsageQuota } from "@rainver/protocol";
 import type { Pool } from "../../db/pool.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { sharedHostConnectionRegistry, type HostConnectionRegistry } from "./connectionRegistry.js";
@@ -83,6 +83,7 @@ function quotaOf(value: unknown): HostUsageQuota {
     week_pct: typeof row.week_pct === "number" ? row.week_pct : null,
     week_resets: typeof row.week_resets === "string" ? row.week_resets : null,
     error: typeof row.error === "string" ? row.error : null,
+    verification_url: HostUsageQuotaSchema.shape.verification_url.safeParse(row.verification_url).data,
   });
 }
 
@@ -144,7 +145,7 @@ async function writeHostUsage(pool: Pool, hostId: string, runtimeKey: string, in
 const TRANSIENT_USAGE_FAILURE = /offline|Claude usage will be available after Claude Code renews this login|Cursor quota is temporarily unavailable|did not answer|in time|before the check ended|unreachable|being upgraded|retry in a moment|could not (?:start|be started)|HTTP (?:408|429|5\d\d)\b/i;
 const LOGIN_USAGE_FAILURE = /log ?in|logged|sign(?:ed)? ?in|expired|scope|unauthori[sz]ed|forbidden|authenticat|HTTP 40[13]\b|\b40[13]\b|not have .+ installed|reinstall|account changed|no subscription quota/i;
 export function usageFailureEndsReading(quota: Pick<HostUsageQuota, "account" | "error">): boolean {
-  if (quota.account === null) return true;
+  if (quota.account === null || quota.error === ACCOUNT_VERIFICATION_REQUIRED) return true;
   const error = quota.error ?? "";
   return !TRANSIENT_USAGE_FAILURE.test(error) && LOGIN_USAGE_FAILURE.test(error);
 }
@@ -326,7 +327,7 @@ export async function refreshAllHostUsage(
     for (const [runtimeKey, copies] of Object.entries(capabilities.installations)) {
       if (!hasSubscriptionQuota(runtimeKey)) continue;
       for (const copy of copies) {
-        if (copy.logged_in === false) continue;
+        if (copy.logged_in === false || copy.native_account?.disabled) continue;
         // A transient failure keeps its original clock, so it is retried here;
         // so does a reading only partly refreshed by Runs (`sweepMeasuredAt`).
         const checkedAt = checked.get(JSON.stringify([runtimeKey, copy.id]));

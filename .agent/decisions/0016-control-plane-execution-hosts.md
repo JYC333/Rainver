@@ -214,7 +214,9 @@ derived from this trust level.
 The owner-only trusted-Host authority is unchanged by this. A personal Linux
 Host on a daemon that supports it may opt into an explicit
 `workspace_access: read` Run using the existing rootless bubblewrap mount/PID
-namespace and readiness protocol. This narrows workspace writes; it does not
+namespace and readiness protocol. The same namespace enforces a `read`
+attachment of a Run that may write its own workspace: only a mount makes that
+grant hold. This narrows workspace writes; it does not
 turn the Host into the shared strict trust mode, add mandatory network
 isolation or grant another user access to the machine. Declared login files
 replace whole-HOME exposure for this mode. A local seccomp filter blocks named
@@ -402,6 +404,16 @@ when declared, otherwise a credential-file link. A native selector keeps the
 credential writes and refresh locks together while sessions and auto-memory
 remain in the Agent's profile. Credentials are never copied into a shared
 credential store, handed to a subprocess as a token, or brokered per Run.
+
+A copy may hold several vendor accounts beside its own login, each with a login
+home of its own and an installation id of its own (`own~<id>`,
+`managed:<version>~<id>`). An Agent uses one only by naming it, an unusable one
+stops the Run, and the login the machine itself uses is never switched
+([Host login lifecycle](../modules/hosts.md#several-accounts-for-one-copy)).
+*Amended 2026-12-23:* the Host's owner may also name an account for one
+conversation, or tick the accounts Rainver may choose among there
+([Conversation accounts](../modules/rooms.md#conversation-accounts)). This
+selects between logins already on the Host; the credential rules above stand.
 
 Enabling a registry agent for the deployment is instance-admin gated,
 separately from installing it on a host.

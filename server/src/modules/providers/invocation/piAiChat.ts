@@ -13,13 +13,10 @@ import type {
 import type { ProviderInfo } from "../commands/store.js";
 import { effectiveMaxOutputTokens } from "../modelOutputLimits.js";
 import { requireProviderVendor } from "../vendors.js";
-import type {
-  ChatMessage,
-  ProviderChatRequestBody,
-  ProviderChatResponseBody,
-  ProviderStructuredOutput,
-} from "./invocation.js";
-import { ProviderInvocationError, structuredOutputFromText } from "./invocation.js";
+import type { ChatMessage, ProviderChatRequestBody, ProviderChatResponseBody } from "./invocation.js";
+import type { ProviderStructuredOutput } from "./structuredOutput.js";
+import { structuredOutputFromText } from "./structuredOutput.js";
+import { ProviderInvocationError } from "./invocationError.js";
 import type { ManagedAuthEvent, ManagedAuthPrompt, ManagedOAuthFlow } from "../managedOAuth.js";
 import { classifyProviderFailure, type ProviderResilienceDecision } from "./resilience.js";
 

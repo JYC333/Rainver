@@ -1,7 +1,8 @@
-import { ORDINARY_EXTRACTION_JOB_SQL } from "./extractionJobScope.js";
+import { ITEM_FETCH_JOB_SQL, isStoredTextJob, ORDINARY_EXTRACTION_JOB_SQL, textRequested, textRequesters } from "./extractionJobScope.js";
+import { PDF_WITHOUT_TEXT, pdfVersionReadable } from "./pdfTextJobs.js";
 import { excerptHead } from "../../text.js";
-import {SourceDispatchBusyError} from './sourceDispatchExecution.js';
-import {storeSourceReaderArtifact,saveSourceReadingDocument} from './materialProcessing/documents.js';
+import {SourceDispatchBusyError,withSourceClaim} from './sourceDispatchExecution.js';
+import {grantCapturedAccess,storeSourceReaderArtifact,saveSourceReadingDocument} from './materialProcessing/documents.js';
 import { observePage } from './monitoring/pageObservation.js';
 import { MonitoringAdmissionError } from '../projects/monitoringControl.js';
 import { monitoringChannelControlClause } from '../projects/monitoringControl.js';
@@ -22,9 +23,14 @@ import {
   type StructuredReaderContent,
 } from "./contentParsing.js";
 import { extractPdfReaderContent } from "./pdfExtract.js";
+import { hasPdfHeader } from "../files/contentTypes.js";
+import { discardOriginal, findLink, keepVersion, receivedOriginal, storeOriginal, versionContent, versionInStorage, versionsWithSameContent, type StoredOriginal } from "../files/index.js";
+import { authorizeSourceItemFile, itemFilePlace, lockItemFiles, placeItemPdfs, readPdfForText, type ItemFilePlace } from "./originalFiles.js";
+import { currentPdfOriginal, extractedTextOfSameBytes, readStoredPdf, storedPdfOrRefuse, type PdfOriginalVersion, type SamePdfBytes } from "./pdfOriginals.js";
 import { arxivHtmlUrl, arxivPdfUrl, parseArxivReference } from "./connectors/arxiv.js";
 import { acquireArxivRequestSlot } from "./connectors/arxivThrottle.js";
-import { fetchSource, type SourceFetchResult } from "./sourceFetch.js";
+import { LINK_INGEST_KEY, LinkDownloadFailure, mayPlaceLater, namesArxivVersion, parkAgain, parkForDownload, parkForPlaceRetry, type LargePdf, type LinkCapture } from "./linkDownload.js";
+import { fetchSource, LargePdfError, type SourceFetchResult } from "./sourceFetch.js";
 import type { OutboundGuard } from "./outboundUrlSafety.js";
 import { normalizeUrl, sourceDomain } from "./sourceRepositoryMappers.js";
 import { projectSourceRoutingHook } from "../projects/projectSourceRoutingRegistry.js";
@@ -60,12 +66,12 @@ import { PgCustomSourceHandlerRepository } from "./customSources/customSourceHan
 import { capturePolicyScanState } from "./capturePolicy.js";
 import { inheritContentAccessGrants } from "../access/contentAccessInheritance.js";
 import { sourceConnectorRegistry, type SourceConnectorHandler, type NormalizedSourceItem } from "./catalog/sourceConnectorRegistry.js";
-import { ProjectResearchPipelineService } from "../projectResearch/pipeline/researchPipelineService.js";
+import { observeScanCompletion } from "./scanCompletion.js";
 import { CustomSourceCredentialService } from "./customSources/customSourceCredentialService.js";
 import { upsertCanonicalEvidence } from "./evidenceIdentity.js";
 import { retainCollectedItems, retainSafely } from "../informationCenter/library/intake.js";
 import { queueChannelLinkAlertsSafely } from "../informationCenter/alerts/queue.js";
-import { sourceCaptureEvidence } from "./captureEvidence.js";
+import { sourceCaptureEvidence, type SourceCaptureEvidence } from "./captureEvidence.js";
 
 export interface SourceSnapshotInput {
     spaceId: string;
@@ -110,6 +116,19 @@ interface ExtractionJobRow {
   metadata_json: Record<string, unknown> | null;
 }
 
+/** A saved PDF whose text could not be taken from it (unparsable, or a scan without text): the file itself is fine. */
+class PdfTextFailure extends HttpError {
+  constructor(message: string, readonly snapshotId: string) { super(422, message); this.name = "PdfTextFailure"; }
+}
+
+/** Nobody the text was asked for may read the version it would be of. It names no version: that one's readers see no failure. */
+class PdfTextRefused extends HttpError {
+  constructor(readonly asked: number) { super(403, "The saved PDF is not readable by whoever asked for its text"); this.name = "PdfTextRefused"; }
+}
+
+/** What one fetch of an item brought: a saved PDF, whose text is a separate step, or a page with its own text. */
+interface FetchedBody { pdf: boolean; textFailure?: { code: string; message: string } }
+
 interface SourceItemRow {
   id: string;
   space_id: string;
@@ -132,6 +151,8 @@ const JOB_COLUMNS = `
 `;
 
 const CONNECTION_SCAN_CHILD_JOB_LIMIT = 25;
+/** How often a text job follows a PDF replaced under it before it gives up. */
+const PDF_TEXT_VERSION_ATTEMPTS = 5;
 export const SOURCE_EXTRACTION_LOCK_PREFIX = "source-extraction:";
 
 interface ConnectionWithConnectorRow extends SourceConnectionRow {
@@ -184,12 +205,15 @@ export class SourceExtractionWorker {
   async runPendingJob(jobId: string, spaceId: string): Promise<ExtractionJobRow> {
     // Use the same session for ownership and all writes. A job left running
     // after connection loss is available to the next worker.
-    const locked = await tryWithSessionBoundAdvisoryLock(
+    const locked = await withSourceClaim(jobId, entered => tryWithSessionBoundAdvisoryLock(
       this.db,
       `${SOURCE_EXTRACTION_LOCK_PREFIX}${spaceId}:${jobId}`,
-      (db, signal) => new SourceExtractionWorker(db, this.config, this.guard, this.monitoringOperationId, signal)
-        .runAdmittedJob(jobId, spaceId),
-    );
+      (db, signal) => {
+        entered();
+        return new SourceExtractionWorker(db, this.config, this.guard, this.monitoringOperationId, signal)
+          .runAdmittedJob(jobId, spaceId);
+      },
+    ));
     if (!locked.acquired) throw new SourceDispatchBusyError(`ExtractionJob ${jobId} is already running`, jobId);
     // Children obtain their own lock/session from the original connection pool.
     if (locked.value.runChildren) await this.runPendingConnectionScanChildren(locked.value.job);
@@ -226,15 +250,15 @@ export class SourceExtractionWorker {
     let runChildrenAfterSuccess = false;
     try {
       if (job.job_type === "connection_scan") {
+        await this.assertChannelScanAdmitted(job);
+        await this.recordChannelScanStarted(job);
         const connectionScanResult = await this.executeConnectionScan(job);
         // Settle the page on its segment before the job reads as succeeded:
         // the backfill reconciler settles a segment whose current job has
         // succeeded, and would otherwise close it before its next page.
         await this.queueBackfillContinuationIfNeeded(job, connectionScanResult);
-      } else if (job.job_type === "manual_url" || job.job_type === "extract_text") {
-        await this.executeTextExtraction(job);
-      } else if (job.job_type === "snapshot") {
-        await this.executeSnapshot(job);
+      } else if (isBodyFetch(job)) {
+        if (await this.executeBodyFetch(job) === "parked") return { job: await this.getJob(jobId, spaceId) ?? job, runChildren: false };
       } else if (
         ["normalize_activity", "normalize_artifact", "normalize_run_event"].includes(job.job_type)
       ) {
@@ -245,19 +269,7 @@ export class SourceExtractionWorker {
       } else {
         throw new HttpError(422, `Unsupported pending job_type: ${job.job_type}`);
       }
-      if (job.job_type === "manual_url" || job.job_type === "extract_text") {
-        await withQueryableTransaction(this.db, async (tx) => {
-          // The status update serializes against writers that append follow-ups to running jobs.
-          const metadata = await this.finishJob(jobId, spaceId, "succeeded", null, null, tx);
-          await emitSourcePostProcessingDeepAnalysisEvent(tx, {
-            spaceId,
-            sourceItemId: job.source_item_id,
-            metadata,
-          });
-        });
-      } else {
-        await this.finishJob(jobId, spaceId, "succeeded", null, null);
-      }
+      if (!isBodyFetch(job)) await this.finishJob(jobId, spaceId, "succeeded", null, null);
       // A newly captured original body enters its eligible owners' Information Library (never fails the job).
       // Only body extraction qualifies: a `manual_url` item has no collecting Source or follow, so it never could.
       const capturedItemId = job.source_item_id;
@@ -265,10 +277,22 @@ export class SourceExtractionWorker {
         await retainSafely(this.db, (tx) => retainCollectedItems(tx, { spaceId, itemIds: [capturedItemId] }));
       }
       runChildrenAfterSuccess = job.job_type === "connection_scan";
+      await this.recordChannelScanRun(job, null);
     } catch (error) {
       this.sessionSignal?.throwIfAborted();
       const message = error instanceof Error ? error.message : String(error);
-      const code = error instanceof MonitoringAdmissionError ? error.code : error instanceof HttpError ? String(error.statusCode) : "run_error";
+      const refusal = error instanceof Error && error.name === "WorkAuthorityRefusal" ? (error as Error & { decision: { reason: string | null } }) : null;
+      const code = refusal ? `work_${refusal.decision.reason ?? "refused"}` : error instanceof MonitoringAdmissionError || error instanceof LinkDownloadFailure ? error.code : error instanceof HttpError ? String(error.statusCode) : "run_error";
+      // A stop of the channel by the work decision (its connection paused or deleted, its Project archived:
+      // `workRefusalIsStop`) is no fault: the queued scan ends skipped with nothing collected, its run closes
+      // `unverified`, and no failure, backoff or schedule change follows. A lost basis is still a failure (below).
+      if (refusal && job.job_type === "connection_scan" && (await import("../access/workSubjects.js")).workRefusalIsStop(refusal)) {
+        await this.finishJob(jobId, spaceId, "skipped", code, message);
+        await this.recordChannelScanRun(job, null, true);
+        const stopped = await this.getJob(jobId, spaceId);
+        if (!stopped) throw new HttpError(404, "Extraction job not found");
+        return { job: stopped, runChildren: false };
+      }
       if(error instanceof MonitoringAdmissionError){
         await this.db.query(`UPDATE extraction_jobs SET metadata_json=COALESCE(metadata_json,'{}'::jsonb)||jsonb_build_object('monitoring_admission', $3::jsonb) WHERE id=$1 AND space_id=$2`,[job.id,job.space_id,JSON.stringify({code:error.code,reason:error.reason})]);
       }
@@ -281,13 +305,8 @@ export class SourceExtractionWorker {
       if (job.job_type === "connection_scan" && job.connection_id && !isBackfillJob(job)) {
         await this.recordFailedConnectionScan(job);
       }
-      if (job.source_item_id) {
-        await this.db.query(
-          `UPDATE source_items SET content_state = 'extraction_failed', updated_at = $3
-           WHERE space_id = $1 AND id = $2`,
-          [spaceId, job.source_item_id, new Date().toISOString()],
-        );
-      }
+      await this.recordChannelScanRun(job, code);
+      if (job.source_item_id) await this.settleItemOfFailedJob(job, job.source_item_id);
     }
     if (job.source_item_id && ['extract_text','snapshot'].includes(job.job_type) && !record(job.metadata_json).deep_project) {
       await (await import('../informationDigest/index.js')).wakeThemeRoundsForItem(this.db, spaceId, job.source_item_id);
@@ -295,6 +314,47 @@ export class SourceExtractionWorker {
     const updated = await this.getJob(jobId, spaceId);
     if (!updated) throw new HttpError(404, "Extraction job not found");
     return { job: updated, runChildren: runChildrenAfterSuccess };
+  }
+
+  /**
+   * What a failed job leaves its item as. A saved PDF stays readable whatever became of its text (or of a later fetch),
+   * as long as its file still is that version: an item without one, or whose file is lost or damaged, reads as failed.
+   * A job that worked on a saved PDF which is no longer the item's current capture (a page or another PDF replaced it)
+   * fails alone: the newer capture has already said how the item stands. The item lock every capture settles under
+   * keeps one from landing between that check and the write.
+   */
+  private async settleItemOfFailedJob(job: ExtractionJobRow, itemId: string): Promise<void> {
+    await withQueryableTransaction(this.db, async (tx) => {
+      const locked = await tx.query("SELECT id FROM source_items WHERE space_id = $1 AND id = $2 FOR UPDATE", [job.space_id, itemId]);
+      if (!locked.rows[0]) return;
+      const saved = await currentPdfOriginal(tx, job.space_id, itemId);
+      const stored = isStoredTextJob(job.metadata_json);
+      const worked = (await tx.query<{ pdf: string | null }>(
+        `SELECT CASE WHEN $4::boolean THEN j.metadata_json->>'original_snapshot_id' ELSE
+            (SELECT s.id FROM source_snapshots s JOIN artifacts a ON a.space_id = s.space_id AND a.id = s.artifact_id
+              WHERE s.space_id = j.space_id AND s.source_item_id = $3 AND s.id = j.source_snapshot_id
+                AND s.snapshot_type = 'raw' AND a.mime_type = 'application/pdf') END AS pdf
+           FROM extraction_jobs j WHERE j.space_id = $1 AND j.id = $2`,
+        [job.space_id, job.id, itemId, stored])).rows[0]?.pdf ?? null;
+      if ((stored || worked) && worked !== saved?.snapshot_id) return;
+      const writer = new SourceExtractionWorker(tx, this.config, this.guard, this.monitoringOperationId, this.sessionSignal);
+      // Whoever asked for text but may not read the current version learns nothing of its file: it is not opened, and
+      // the item only stops waiting for a fetch that ended.
+      const refused = saved !== null && (stored || textRequested((await writer.getJob(job.id, job.space_id))?.metadata_json))
+        && await writer.pdfTextRefusal(job, itemId, saved.snapshot_id) !== null;
+      if (refused && stored) return;
+      const readable = refused || (saved?.file_version_id ? await versionInStorage(this.config, tx, job.space_id, saved.file_version_id).catch(() => false)
+        : saved ? await readStoredPdf(this.config, saved).then((file) => file.state === "ok", () => false) : false);
+      await tx.query(
+        `UPDATE source_items SET content_state = CASE WHEN NOT $4::boolean THEN 'extraction_failed'
+              WHEN extracted_artifact_id IS NULL THEN 'snapshot_saved' ELSE 'content_saved' END, updated_at = $3
+         WHERE space_id = $1 AND id = $2 AND (NOT $6::boolean OR content_state IN ('content_queued', 'snapshot_queued'))
+           -- Local work on a saved PDF says nothing of a fetch still under way.
+           AND NOT ($5::boolean AND EXISTS (SELECT 1 FROM extraction_jobs WHERE extraction_jobs.space_id = $1 AND extraction_jobs.source_item_id = $2
+             AND extraction_jobs.status IN ('pending', 'running') AND extraction_jobs.job_type <> 'connection_scan' AND ${ITEM_FETCH_JOB_SQL}))`,
+        [job.space_id, itemId, new Date().toISOString(), readable, stored, refused],
+      );
+    });
   }
 
   private async getJob(jobId: string, spaceId: string): Promise<ExtractionJobRow | null> {
@@ -588,7 +648,7 @@ export class SourceExtractionWorker {
     scanWindowEnd: string | null,
     newItemCount: number,
   ): Promise<void> {
-    await new ProjectResearchPipelineService(this.db, this.config).onSourceScanCompleted({
+    await observeScanCompletion(this.config, this.db, {
       spaceId: job.space_id,
       sourceChannelId,
       scanJobId: job.id,
@@ -1044,57 +1104,321 @@ export class SourceExtractionWorker {
     return { itemId, created };
   }
 
-  private async executeTextExtraction(job: ExtractionJobRow): Promise<void> {
+  /**
+   * An item's own body: fetch, then (once asked for) the text of a PDF, then settlement. A request that joined the job
+   * is read again under its row lock before it settles, so joining before the claim, during the fetch or during the
+   * text gives one result. A PDF saved here stays a success when its text cannot be taken from it, with that failure
+   * recorded on the job; storage, database and session failures are never recorded away: they fail the job.
+   * A job bound to a saved version (`isStoredTextJob`) only ever reads stored files, whatever its row says later.
+   */
+  private async executeBodyFetch(job: ExtractionJobRow): Promise<"done" | "parked"> {
+    const asked = record(job.metadata_json);
+    const stored = isStoredTextJob(asked);
+    // What the job was parked for stands in for one fetch.
+    let download = stringValue(asked[LINK_INGEST_KEY]);
+    let next: "fetch" | "text" | null = stored ? "text" : download ? "fetch" : job.job_type === "snapshot" || !textRequested(asked) || asked.refetch === true ? "fetch" : "text";
+    let savedHere = false, textRead = false;
+    let failure: { code: string; message: string; snapshot_id?: string } | null = null;
+    let refusedOf: number | null = null;
+    let failed: HttpError | null = null;
+    while (next) {
+      if (next === "text") {
+        try {
+          refusedOf = null;
+          if (await this.extractStoredPdfText(job, stored)) { textRead = true; failure = null; }
+          // Not a PDF: the page's own text comes with its fetch. Work bound to the saved PDF never turns to its address.
+          else if (stored) throw new HttpError(409, "The saved PDF was replaced while its text was being prepared");
+          else { next = "fetch"; continue; }
+        } catch (error) {
+          if (!(error instanceof PdfTextFailure || error instanceof PdfTextRefused)) throw error;
+          textRead = true;
+          failure = { code: String(error.statusCode), message: error.message, ...(error instanceof PdfTextFailure ? { snapshot_id: error.snapshotId } : {}) };
+          if (error instanceof PdfTextRefused) refusedOf = error.asked;
+        }
+      } else {
+        if (stored) throw new Error("A stored PDF's text job never fetches");
+        const fetched = download ? await this.placeDownload(job, download)
+          : job.job_type === "snapshot" ? await this.executeSnapshot(job) : await this.executeItemFetch(job);
+        if (!fetched) return "parked";
+        download = undefined;
+        savedHere = true;
+        textRead = !fetched.pdf;
+        failure = fetched.textFailure ?? null;
+      }
+      next = await withQueryableTransaction(this.db, async (tx) => {
+        const now = record((await tx.query<Pick<ExtractionJobRow, "metadata_json">>(
+          "SELECT metadata_json FROM extraction_jobs WHERE id = $1 AND space_id = $2 FOR UPDATE", [job.id, job.space_id])).rows[0]?.metadata_json);
+        if (now.refetch_again === true && !stored) {
+          await tx.query("UPDATE extraction_jobs SET metadata_json = (metadata_json - 'refetch_again' - $3::text) || '{\"refetch\":true}'::jsonb WHERE id = $1 AND space_id = $2", [job.id, job.space_id, LINK_INGEST_KEY]);
+          return "fetch";
+        }
+        const wanted = textRequested(now);
+        // Somebody else asked after the last answer was refused: they may be able to read it.
+        if (wanted && (!textRead || refusedOf !== null && textRequesters(now).length > refusedOf)) return "text";
+        const textError = wanted ? failure : null;
+        if (textError) await this.releaseOptionalFollowUps(tx, job, now);
+        if (textError && !savedHere) { failed = new HttpError(Number(textError.code) || 422, textError.message); return null; }
+        if (textError) await tx.query("UPDATE extraction_jobs SET metadata_json = metadata_json || jsonb_build_object('text_error', $3::jsonb) WHERE id = $1 AND space_id = $2",
+          [job.id, job.space_id, JSON.stringify(textError)]);
+        const metadata = await this.finishJob(job.id, job.space_id, "succeeded", textError?.code ?? null, textError?.message ?? null, tx);
+        if (!textError) {
+          await emitSourcePostProcessingDeepAnalysisEvent(tx, { spaceId: job.space_id, sourceItemId: job.source_item_id, metadata });
+        }
+        return null;
+      });
+      if (failed) throw failed;
+    }
+    return "done";
+  }
+
+  /**
+   * Goes on where the job was parked: the received file becomes the item's original as the first fetch settled it. Null
+   * while the download is under way. One that ended without the file fails the job with its code. The file is given back
+   * when the item refuses it or nothing says that a later attempt would do better; after a passing fault or a conflict the
+   * job waits, longer each time, and places it later, until the ingest ends.
+   */
+  private async placeDownload(job: ExtractionJobRow, ingestId: string): Promise<FetchedBody | null> {
+    const link = await findLink(this.db, job.space_id, ingestId);
+    if (link?.state === "arriving") {
+      await parkAgain(this.db, job);
+      return null;
+    }
+    // Placed by a worker that stopped before it could settle the job.
+    if (link?.state === "committed") return { pdf: true };
+    if (link?.state !== "received") throw new LinkDownloadFailure(link?.failureCode ?? null);
+    const capture = link.intent.capture as LinkCapture, finalUrl = stringValue(link.intent.final_url);
+    try {
+      const item = job.source_item_id ? await this.getItem(job.space_id, job.source_item_id) : null;
+      if (!item) throw new HttpError(404, "Source item not found");
+      await this.enforceItemRetentionPolicy(job.space_id, item, capture.captureMethod === "snapshot" ? "full_snapshot" : "full_text");
+      const place = await itemFilePlace(this.db, job.space_id, item.id, stringValue(record(job.metadata_json).requested_by_user_id));
+      const original = await receivedOriginal(this.config, this.db, job.space_id, ingestId);
+      if (!original) throw new LinkDownloadFailure(null);
+      await this.placePdfOriginal(job, item, place, original, { ...capture, metadata: { ...capture.metadata, ...(finalUrl ? { fetched_url: finalUrl } : {}) } });
+    } catch (error) {
+      if (mayPlaceLater(error)) {
+        console.warn(`[sources] a downloaded PDF waits for its place: job=${job.id} ${error instanceof Error ? error.message : String(error)}`);
+        await parkForPlaceRetry(this.db, job);
+        return null;
+      }
+      await discardOriginal(this.db, ingestId).catch(() => undefined);
+      throw error;
+    }
+    return { pdf: true };
+  }
+
+  /** A PDF above the Space's limit is downloaded on its own when a person asked for it. Nobody waits for one a Source collects. */
+  private async downloadApart(
+    job: ExtractionJobRow, item: SourceItemRow, pdf: LargePdf, sourceCapture: SourceCaptureEvidence | null, captureMethod: LinkCapture["captureMethod"],
+  ): Promise<null> {
+    const place = await itemFilePlace(this.db, job.space_id, item.id, stringValue(record(job.metadata_json).requested_by_user_id));
+    await parkForDownload(this.db, this.config, job, place, pdf, {
+      captureMethod, capturedAt: new Date().toISOString(), metadata: { ...pdf.contentMeta, ...(sourceCapture ? { source_capture: sourceCapture } : {}) },
+    });
+    return null;
+  }
+
+  /**
+   * Follow-ups that only prefer the text do not wait on a text that will not come: they go on with the item's abstract.
+   * They leave the job with their dispatch, so neither its failure nor a repeat dispatches them again; the ones that
+   * require the text stay with the failed request.
+   */
+  private async releaseOptionalFollowUps(tx: Queryable, job: ExtractionJobRow, metadata: Record<string, unknown>): Promise<void> {
+    const all = Array.isArray(metadata.source_post_processing_followups) ? metadata.source_post_processing_followups : [];
+    const optional = all.filter((followup) => record(followup).content_source === "prefer_extracted_text");
+    if (!optional.length) return;
+    await tx.query("UPDATE extraction_jobs SET metadata_json = metadata_json || jsonb_build_object('source_post_processing_followups', $3::jsonb) WHERE id = $1 AND space_id = $2",
+      [job.id, job.space_id, JSON.stringify(all.filter((followup) => !optional.includes(followup)))]);
+    await emitSourcePostProcessingDeepAnalysisEvent(tx, { spaceId: job.space_id, sourceItemId: job.source_item_id, metadata: { source_post_processing_followups: optional } });
+  }
+
+  /** Fetches an item. HTML, Markdown and plain text become its reading text; a PDF is saved as the original alone. */
+  private async executeItemFetch(job: ExtractionJobRow): Promise<FetchedBody | null> {
     if (!job.source_item_id) throw new HttpError(422, "extract_text requires source_item_id");
     const item = await this.getItem(job.space_id, job.source_item_id);
     if (!item?.source_uri) throw new HttpError(422, "Source item is missing source_uri");
     await this.enforceItemRetentionPolicy(job.space_id, item, "full_text");
-
     // The Source's state governing this fetch is recorded on the snapshot, so later readers prove it, not assume it.
     const sourceCapture = await sourceCaptureEvidence(this.db, job.space_id, item.connection_id);
-    const resolved = await this.fetchItemSourceContent(job.space_id, item.source_uri);
-    const response = resolved.response;
-    let rawSnapshotId: string | null = null;
-    let rawArtifactId: string | null = null;
-    if (response.isPdf) {
-      if (!response.bytes) throw new HttpError(415, "PDF response did not include binary content");
-      rawArtifactId = await this.writeRawArtifact(job.space_id, item.id, item.visibility, item.title ?? "snapshot", {
-        content: response.bytes,
-        mimeType: "application/pdf",
-      });
-      rawSnapshotId = await this.createSourceSnapshot({
-        spaceId: job.space_id,
-        sourceItemId: item.id,
-        connectionId: item.connection_id,
-        snapshotType: "raw",
-        artifactId: rawArtifactId,
-        contentHash: sha256(response.bytes),
-        sourceUri: item.source_uri,
-        captureMethod: "full_text",
-        trustLevel: "normal",
-        sourceVisibility: item.visibility,
-        metadata: { job_id: job.id, ...resolved.contentMeta },
-        capturedAt: new Date().toISOString(),
-      });
+    const resolved = await this.fetchItemSourceContent(job, item.source_uri);
+    if ("largePdf" in resolved) return this.downloadApart(job, item, resolved.largePdf, sourceCapture, "full_text");
+    if (resolved.response.isPdf) {
+      await this.savePdfOriginal(job, item, resolved, sourceCapture, "full_text");
+      return { pdf: true };
     }
-    const readerContent = resolved.readerContent
-      ?? await this.readerContentFromFetched(response, item.source_uri);
+    await this.saveExtractedText(job, item, resolved.readerContent ?? this.readerContentFromFetched(resolved.response, item.source_uri),
+      { ...resolved.contentMeta, ...(sourceCapture ? { source_capture: sourceCapture } : {}) });
+    return { pdf: false };
+  }
+
+  /** Stores a fetched PDF, before any transaction, and makes it a version of the item. */
+  private async savePdfOriginal(
+    job: ExtractionJobRow, item: SourceItemRow, resolved: { response: SourceFetchResult; contentMeta: Record<string, unknown> },
+    sourceCapture: SourceCaptureEvidence | null, captureMethod: "full_text" | "snapshot",
+  ): Promise<void> {
+    const capturedAt = new Date().toISOString();
+    const { bytes } = resolved.response;
+    if (!bytes || !hasPdfHeader(bytes)) throw new HttpError(415, "The response declared a PDF but did not contain one");
+    const place = await itemFilePlace(this.db, job.space_id, item.id, stringValue(record(job.metadata_json).requested_by_user_id));
+    const original = await storeOriginal(this.config, this.db, {
+      spaceId: job.space_id, kind: "link", chargedUserId: place.payerUserId, fileName: place.fileName,
+      byteSize: bytes.byteLength, bytes: [bytes], originUri: item.source_uri,
+    }, this.sessionSignal);
+    try {
+      await this.placePdfOriginal(job, item, place, original, {
+        captureMethod, capturedAt, metadata: { ...resolved.contentMeta, ...(sourceCapture ? { source_capture: sourceCapture } : {}) },
+      });
+    } catch (error) {
+      await discardOriginal(this.db, original.ingestId).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /**
+   * Makes a stored PDF the item's version captured when its response arrived. Identical bytes keep the version (and its
+   * links) already saved, also when its file was lost: the new copy stands in for it. Under the item lock it becomes the
+   * item's original only while no later capture stands. What it cannot place is the caller's to give back.
+   */
+  private async placePdfOriginal(
+    job: ExtractionJobRow, item: SourceItemRow, place: ItemFilePlace, original: StoredOriginal,
+    capture: { captureMethod: "full_text" | "snapshot"; capturedAt: string; metadata: Record<string, unknown> },
+  ): Promise<void> {
+    const spaceId = job.space_id, { captureMethod, capturedAt } = capture;
+    // What the standing version holds is known only once a job has read it; that never happens under a lock.
+    const before = await currentPdfOriginal(this.db, spaceId, item.id);
+    if (before?.file_version_id) await versionContent(this.db, spaceId, before.file_version_id, this.config);
+    await withQueryableTransaction(this.db, async (tx) => {
+      const writer = new SourceExtractionWorker(tx, this.config, this.guard, this.monitoringOperationId, this.sessionSignal);
+      const files = await lockItemFiles(tx, spaceId, [place]);
+      const standing = await currentPdfOriginal(tx, spaceId, item.id);
+      const content = standing?.file_version_id ? await versionContent(tx, spaceId, standing.file_version_id) : null;
+      let snapshotId = standing?.snapshot_id, artifactId = standing?.artifact_id, current = true;
+      if (standing && content?.sha256 === original.sha256 && content.fileId === files.get(item.id)?.id) {
+        await keepVersion(tx, spaceId, content.versionId, original);
+      } else {
+        const [placed] = await placeItemPdfs(tx, spaceId, files, [{ place, original, originUri: item.source_uri }]);
+        artifactId = await writer.insertRawArtifact(spaceId, item.id, item.visibility, item.title ?? "snapshot", {
+          fileVersionId: placed!.versionId, mimeType: "application/pdf",
+        });
+        snapshotId = await writer.createSourceSnapshot({
+          spaceId, sourceItemId: item.id, connectionId: item.connection_id, snapshotType: "raw", artifactId,
+          contentHash: original.sha256, sourceUri: item.source_uri, captureMethod, trustLevel: "normal", sourceVisibility: item.visibility,
+          metadata: { job_id: job.id, ...capture.metadata }, capturedAt,
+        });
+        current = (await currentPdfOriginal(tx, spaceId, item.id))?.snapshot_id === snapshotId;
+      }
+      // Text of an earlier version stays readable; it never stands for this one (`currentPdfOriginal` tells them apart).
+      await tx.query(
+        `UPDATE source_items
+            SET raw_artifact_id = CASE WHEN $6::boolean THEN $3 ELSE raw_artifact_id END,
+                content_state = CASE WHEN extracted_artifact_id IS NULL THEN 'snapshot_saved' ELSE 'content_saved' END,
+                content_hash = CASE WHEN $6::boolean AND extracted_artifact_id IS NULL THEN $4 ELSE content_hash END,
+                -- Fetching an archived PDF again never takes its archive retention back.
+                retention_policy = CASE WHEN $7::boolean AND retention_policy IN ('full_snapshot', 'archived') THEN retention_policy ELSE $5 END,
+                updated_at = now()
+          WHERE space_id = $1 AND id = $2`,
+        [spaceId, item.id, artifactId, original.sha256, captureMethod === "snapshot" ? "full_snapshot" : "full_text", current, standing !== null],
+      );
+      await tx.query(`UPDATE extraction_jobs SET source_snapshot_id = $3 WHERE id = $1 AND space_id = $2`, [job.id, spaceId, snapshotId]);
+    });
+  }
+
+  /**
+   * The text of the PDF an item currently is, from its saved bytes, which are checked first: text of the same bytes
+   * already extracted is reused where someone who asked may read it too, otherwise it is parsed now. When a newer version
+   * was saved meanwhile, this text stays that version's history and the newer one is read next. False when the item's
+   * current capture is not a PDF. A lost or damaged file is refused by name; a PDF without usable text is a
+   * `PdfTextFailure` of its version (the job names the version it read).
+   *
+   * Being asked for one version's text is no authority over another: before a version's bytes are read, its text reused
+   * or anything derived from it, someone who asked must be able to read that very version now. A job bound to a version
+   * (`stored`) moves to one that replaced it only then, and otherwise ends saying only that its own was replaced.
+   */
+  private async extractStoredPdfText(job: ExtractionJobRow, stored: boolean): Promise<boolean> {
+    if (!job.source_item_id) return false;
+    let bound = stored ? stringValue(record(job.metadata_json).original_snapshot_id) : null;
+    if (stored && !bound) throw new HttpError(409, "This request names no saved PDF version; ask for its text again");
+    for (let attempt = 0; attempt < PDF_TEXT_VERSION_ATTEMPTS; attempt += 1) {
+      const item = await this.getItem(job.space_id, job.source_item_id);
+      const original = item && await currentPdfOriginal(this.db, job.space_id, item.id);
+      if (!item || !original) return false;
+      const refused = await this.pdfTextRefusal(job, item.id, original.snapshot_id);
+      if (refused) throw bound && bound !== original.snapshot_id ? new HttpError(409, "The saved PDF was replaced while its text was being prepared") : refused;
+      if (bound && bound !== original.snapshot_id) {
+        bound = original.snapshot_id;
+        await this.db.query("UPDATE extraction_jobs SET metadata_json = metadata_json || jsonb_build_object('original_snapshot_id', $3::text) WHERE id = $1 AND space_id = $2", [job.id, job.space_id, bound]);
+      }
+      await this.enforceItemRetentionPolicy(job.space_id, item, "full_text");
+      await this.db.query(`UPDATE extraction_jobs SET source_snapshot_id = $3 WHERE id = $1 AND space_id = $2`, [job.id, job.space_id, original.snapshot_id]);
+      const { bytes, same } = await this.storedPdfForText(job, item.id, original);
+      let text = await extractedTextOfSameBytes(this.db, job.space_id, item.id, same,
+        async (snapshotId) => await this.pdfTextRefusal(job, item.id, original.snapshot_id, snapshotId) === null);
+      // The words are the same; the address the other version was read from is not this one's.
+      if (text) text = { ...text, source_uri: item.source_uri };
+      else {
+        try {
+          text = await extractPdfReaderContent(new Uint8Array(bytes), item.source_uri);
+        } catch (error) {
+          this.sessionSignal?.throwIfAborted();
+          throw new PdfTextFailure(error instanceof Error ? error.message : String(error), original.snapshot_id);
+        }
+        if (!text.plain_text.trim()) throw new PdfTextFailure(PDF_WITHOUT_TEXT, original.snapshot_id);
+        // Parsing is slow; access may have been withdrawn meanwhile.
+        const withdrawn = await this.pdfTextRefusal(job, item.id, original.snapshot_id);
+        if (withdrawn) throw withdrawn;
+      }
+      // What the capture proved (address, Source state at that moment) belongs to the text taken from it.
+      const { job_id: _captureJob, ...captured } = original.metadata_json ?? {};
+      if (await this.saveExtractedText(job, item, text, captured, original.snapshot_id)) return true;
+    }
+    throw new HttpError(409, "The saved PDF kept changing while its text was being prepared");
+  }
+
+  /** The bytes of a version whose text was asked for, opened as one of the people who asked, and what tells its equals. */
+  private async storedPdfForText(job: ExtractionJobRow, itemId: string, original: PdfOriginalVersion): Promise<{ bytes: Buffer; same: SamePdfBytes }> {
+    if (!original.file_version_id) return { bytes: await storedPdfOrRefuse(this.config, original), same: { versionIds: [], contentHash: original.content_hash } };
+    for (const userId of textRequesters((await this.getJob(job.id, job.space_id))?.metadata_json)) {
+      const authorized = await authorizeSourceItemFile(this.db, { spaceId: job.space_id, userId, includeOversight: true }, itemId, original.file_version_id);
+      if (!authorized) continue;
+      const found = await readPdfForText(this.config, this.db, authorized);
+      if (found.state === "missing") throw new HttpError(410, "The saved file is no longer in storage");
+      if (found.state === "damaged") throw new HttpError(422, "The saved file is damaged or is not a PDF");
+      if (found.state === "too_large") throw new PdfTextFailure("This PDF is too large to extract text", original.snapshot_id);
+      return { bytes: found.bytes, same: { versionIds: await versionsWithSameContent(this.db, job.space_id, original.file_version_id), contentHash: null } };
+    }
+    throw new PdfTextRefused(textRequesters(job.metadata_json).length);
+  }
+
+  /** Null while someone the job's text was asked for, as recorded now, may read this version (and every other one named). */
+  private async pdfTextRefusal(job: ExtractionJobRow, itemId: string, ...snapshotIds: string[]): Promise<PdfTextRefused | null> {
+    const asked = textRequesters((await this.getJob(job.id, job.space_id))?.metadata_json);
+    for (const userId of asked) {
+      let reads = true;
+      for (const snapshotId of snapshotIds) reads &&= await pdfVersionReadable(this.db, { spaceId: job.space_id, userId }, itemId, snapshotId);
+      if (reads) return null;
+    }
+    return new PdfTextRefused(asked.length);
+  }
+
+  /** False: the text was kept as the history of `rawSnapshotId`, which a newer capture has replaced. */
+  private async saveExtractedText(
+    job: ExtractionJobRow, item: SourceItemRow, readerContent: StructuredReaderContent, metadata: Record<string, unknown>, rawSnapshotId?: string,
+  ): Promise<boolean> {
     const text = readerContent.plain_text;
-    const evidenceExtractionMethod = response.isPdf ? "pdf_text_v1" : "full_text";
+    const method = readerContent.extraction_method === "pdf_text_v1" ? "pdf_text_v1" : "full_text";
     const now = new Date().toISOString();
-    const {artifactId,snapshotId:sourceSnapshotId,contentHash}=await saveSourceReadingDocument(this.db,{spaceId:job.space_id,itemId:item.id,document:readerContent,metadata:{job_id:job.id,...(rawSnapshotId?{raw_source_snapshot_id:rawSnapshotId}:{}),...resolved.contentMeta,...(sourceCapture?{source_capture:sourceCapture}:{})}});
-    if(rawArtifactId)await this.db.query('UPDATE source_items SET raw_artifact_id=$3 WHERE id=$1 AND space_id=$2',[item.id,job.space_id,rawArtifactId]);
-    const access = await this.db.query<{ owner_user_id: string | null; access_level: string }>(
-      `SELECT owner_user_id, access_level FROM source_items WHERE space_id=$1 AND id=$2`,
-      [job.space_id, item.id],
-    );
-    if (!access.rows[0]) throw new Error("Evidence source item disappeared");
+    const saved = await saveSourceReadingDocument(this.db, {
+      spaceId: job.space_id, itemId: item.id, document: readerContent, metadata: { job_id: job.id, ...metadata }, ...(rawSnapshotId ? { rawSnapshotId } : {}),
+    });
+    const { artifactId, snapshotId: sourceSnapshotId, contentHash, access } = saved;
+    if (saved.current === false) return false;
+    if (!access) throw new Error("Evidence source item disappeared");
     const evidenceId = await upsertCanonicalEvidence(this.db, {
       spaceId: job.space_id,
-      projectId: item.project_id ?? null,
-      ownerUserId: access.rows[0].owner_user_id,
-      visibility: item.visibility,
-      accessLevel: access.rows[0].access_level,
+      projectId: access.project_id ?? item.project_id ?? null,
+      ownerUserId: access.owner_user_id,
+      visibility: access.visibility,
+      accessLevel: access.access_level,
       sourceItemId: item.id,
       extractionJobId: job.id,
       sourceSnapshotId,
@@ -1108,20 +1432,13 @@ export class SourceExtractionWorker {
       sourceUri: item.source_uri,
       sourceTitle: item.title,
       trustLevel: "normal",
-      extractionMethod: evidenceExtractionMethod,
+      extractionMethod: method,
       confidence: 0.7,
       status: "candidate",
       metadata: {},
       observedAt: now,
     });
-    if (item.visibility === "selected_users") await inheritContentAccessGrants(this.db, {
-      spaceId: job.space_id,
-      sourceResourceType: "source_item",
-      sourceResourceId: item.id,
-      targetResourceType: "extracted_evidence",
-      targetResourceId: evidenceId,
-      inheritedAt: now,
-    });
+    if (access.visibility === "selected_users") await grantCapturedAccess(this.db, job.space_id, access, { type: "extracted_evidence", id: evidenceId }, now);
     await projectSourceRoutingHook().routeEvidence(this.db, {
       spaceId: job.space_id,
       sourceItemId: item.id,
@@ -1132,17 +1449,24 @@ export class SourceExtractionWorker {
       `UPDATE extraction_jobs SET source_snapshot_id = $3 WHERE id = $1 AND space_id = $2`,
       [job.id, job.space_id, sourceSnapshotId],
     );
+    return true;
   }
 
-  private async executeSnapshot(job: ExtractionJobRow): Promise<void> {
+  /** Archives the fetched original; a page's text comes with it, a PDF's is a separate step (`executeBodyFetch`). */
+  private async executeSnapshot(job: ExtractionJobRow): Promise<FetchedBody | null> {
     if (!job.source_item_id) throw new HttpError(422, "snapshot requires source_item_id");
     const item = await this.getItem(job.space_id, job.source_item_id);
     if (!item?.source_uri) throw new HttpError(422, "Source item is missing source_uri");
     await this.enforceItemRetentionPolicy(job.space_id, item, "full_snapshot");
 
     const sourceCapture = await sourceCaptureEvidence(this.db, job.space_id, item.connection_id);
-    const resolved = await this.fetchItemSourceContent(job.space_id, item.source_uri);
+    const resolved = await this.fetchItemSourceContent(job, item.source_uri);
+    if ("largePdf" in resolved) return this.downloadApart(job, item, resolved.largePdf, sourceCapture, "snapshot");
     const response = resolved.response;
+    if (response.isPdf) {
+      await this.savePdfOriginal(job, item, resolved, sourceCapture, "snapshot");
+      return { pdf: true };
+    }
     const rawContent = this.rawContentFromFetched(response);
     const artifactId = await this.writeRawArtifact(job.space_id, item.id, item.visibility, item.title ?? "snapshot", rawContent);
     const contentHash = sha256(rawContent.content);
@@ -1172,9 +1496,10 @@ export class SourceExtractionWorker {
       [job.space_id, item.id, artifactId, contentHash, now],
     );
 
+    let textFailure: FetchedBody["textFailure"];
     try {
       const readerContent = resolved.readerContent
-        ?? await this.readerContentFromFetched(response, item.source_uri);
+        ?? this.readerContentFromFetched(response, item.source_uri);
       const text = readerContent.plain_text;
       if (text || readerContent.content_json.content.length > 0) {
         const extractedId = await storeSourceReaderArtifact(this.db,
@@ -1209,14 +1534,16 @@ export class SourceExtractionWorker {
           [job.space_id, item.id, extractedId, sha256(text), now],
         );
       }
-    } catch {
-      // Snapshot succeeded even when text extraction fails.
+    } catch (error) {
+      // The archive succeeded even when the page's text could not be taken; a request for that text is told so.
+      textFailure = { code: error instanceof HttpError ? String(error.statusCode) : "run_error", message: error instanceof Error ? error.message : String(error) };
     }
 
     await this.db.query(
       `UPDATE extraction_jobs SET source_snapshot_id = $3 WHERE id = $1 AND space_id = $2`,
       [job.id, job.space_id, rawSnapshotId],
     );
+    return { pdf: false, ...(textFailure ? { textFailure } : {}) };
   }
 
   private async executeInternalNormalization(job: ExtractionJobRow): Promise<string> {
@@ -1395,38 +1722,65 @@ export class SourceExtractionWorker {
 
   /**
    * Fetches an item's content for extraction/snapshot. Non-arXiv URLs keep the
-   * existing single-fetch behavior. arXiv abs/pdf/html URLs resolve HTML-first
-   * candidates (html -> pdf -> original URL) and pre-validate reader extraction
-   * so extraction can fall back from HTML to PDF.
+   * existing single-fetch behavior. arXiv abs/html URLs resolve HTML-first
+   * candidates (html -> pdf -> original URL) and pre-validate the HTML
+   * rendition so the fetch can fall back to the PDF. A saved arXiv PDF address
+   * is that PDF: it is fetched as written first. An address naming a version
+   * (`v2`) only ever yields that version: a named PDF is that PDF or a
+   * failure, never the unversioned page, file or another version. A PDF is
+   * returned as bytes; its text is never extracted here.
    */
   private async fetchItemSourceContent(
-    spaceId: string,
+    job: ExtractionJobRow,
     sourceUri: string,
   ): Promise<{
     response: SourceFetchResult;
     readerContent: StructuredReaderContent | null;
     contentMeta: Record<string, unknown>;
-  }> {
-    const maxDownloadBytes = await this.maxDownloadBytes(spaceId);
+  } | { largePdf: LargePdf }> {
+    const maxDownloadBytes = await this.maxDownloadBytes(job.space_id);
+    const requested = stringValue(record(job.metadata_json).requested_by_user_id) !== undefined;
     const arxivRef = parseArxivReference(sourceUri);
     if (!arxivRef) {
-      const response = await fetchSource(sourceUri, { maxDownloadBytes, beforeSend: this.assertSession, ...this.guardOption });
+      const response = await fetchSource(sourceUri, { maxDownloadBytes, beforeSend: this.assertSession, ...this.guardOption }).catch((error: unknown) => {
+        if (requested && error instanceof LargePdfError) return error;
+        throw error;
+      });
+      if (response instanceof LargePdfError) return { largePdf: { address: sourceUri, contentMeta: { fetched_url: response.finalUrl }, arxiv: null } };
       if (!response.ok) {
         throw new HttpError(502, `Failed to fetch source URL (${response.status})`);
       }
       return { response, readerContent: null, contentMeta: {fetched_url: response.finalUrl} };
     }
 
-    const candidates: Array<{ url: string; format: "html" | "pdf" | "auto" }> = [
-      { url: arxivHtmlUrl(arxivRef.baseId), format: "html" },
-      { url: arxivPdfUrl(arxivRef.baseId), format: "pdf" },
+    const { version } = arxivRef, id = `${arxivRef.baseId}${version ?? ""}`;
+    const isPdfAddress = /^https?:\/\/[^/]+\/pdf\//i.test(sourceUri);
+    const candidates: Array<{ url: string; format: "html" | "pdf" | "auto" }> = version && isPdfAddress ? [] : [
+      { url: arxivHtmlUrl(id), format: "html" },
+      { url: arxivPdfUrl(id), format: "pdf" },
     ];
+    if (isPdfAddress) {
+      const same = candidates.findIndex((candidate) => candidate.url === sourceUri);
+      if (same >= 0) candidates.splice(same, 1);
+      candidates.unshift({ url: sourceUri, format: "pdf" });
+    }
     if (!candidates.some((candidate) => candidate.url === sourceUri)) {
       candidates.push({ url: sourceUri, format: "auto" });
     }
 
     let lastError: unknown = null;
     let htmlFallbackReason: string | null = null;
+    const named = version ? { base_id: arxivRef.baseId, version } : null;
+    const metaOf = (url: string, finalUrl: string | undefined, format: string) => ({
+      fetched_url: finalUrl,
+      content_source_format: format,
+      content_source_url: url,
+      arxiv_id: arxivRef.baseId,
+      ...(version ? { arxiv_version: version } : {}),
+      ...(htmlFallbackReason
+        ? { fallback_from: "html", fallback_reason: excerptHead(htmlFallbackReason, 300) }
+        : {}),
+    });
     for (const candidate of candidates) {
       await acquireArxivRequestSlot();
       try {
@@ -1434,10 +1788,14 @@ export class SourceExtractionWorker {
         if (!response.ok) {
           throw new HttpError(502, `Failed to fetch source URL (${response.status})`);
         }
+        // A named version is only that version when the address that finally answered says so.
+        if (named && !namesArxivVersion(response.finalUrl, named)) {
+          throw new HttpError(502, response.finalUrl && parseArxivReference(response.finalUrl) ? `arXiv answered for ${id} with another version` : `The address that answered for ${id} does not confirm it is that version`);
+        }
         const format = candidate.format === "auto"
           ? (response.isPdf ? "pdf" : "html")
           : candidate.format;
-        let readerContent: StructuredReaderContent;
+        let readerContent: StructuredReaderContent | null = null;
         if (format === "html") {
           if (!response.isText || response.text === null) {
             throw new HttpError(415, `Unsupported source content type (${response.contentType ?? "unknown"})`);
@@ -1451,27 +1809,19 @@ export class SourceExtractionWorker {
             throw new HttpError(422, "HTML extraction produced no text");
           }
         } else {
-          if (!response.isPdf || !response.bytes) {
+          if (!response.isPdf || !response.bytes || !hasPdfHeader(response.bytes)) {
             throw new HttpError(415, `Unsupported source content type (${response.contentType ?? "unknown"})`);
           }
-          // Copy the bytes: pdf.js detaches the buffer it parses, and the
-          // caller writes response.bytes as the raw artifact.
-          readerContent = await extractPdfReaderContent(response.bytes.slice(), candidate.url);
         }
         return {
           response,
           readerContent,
-          contentMeta: {
-            fetched_url: response.finalUrl,
-            content_source_format: format,
-            content_source_url: candidate.url,
-            arxiv_id: arxivRef.baseId,
-            ...(htmlFallbackReason
-              ? { fallback_from: "html", fallback_reason: excerptHead(htmlFallbackReason, 300) }
-              : {}),
-          },
+          contentMeta: metaOf(candidate.url, response.finalUrl, format),
         };
       } catch (error) {
+        if (requested && error instanceof LargePdfError && candidate.format !== "html" && (!named || namesArxivVersion(error.finalUrl, named))) {
+          return { largePdf: { address: candidate.url, contentMeta: metaOf(candidate.url, error.finalUrl, "pdf"), arxiv: named } };
+        }
         lastError = error;
         if (htmlFallbackReason === null) {
           htmlFallbackReason = error instanceof Error ? error.message : String(error);
@@ -1569,6 +1919,46 @@ export class SourceExtractionWorker {
       cursor: compactCursor(cursor) as Record<string, unknown>,
       ...(cursor.last_published_at ? { watermark: { value: cursor.last_published_at } } : {}),
       updatedAt: completedAt,
+    });
+  }
+
+  /**
+   * A channel's regular scan as a run of that channel (ADR 0040 `access/workRuns.ts`): items it created are what it
+   * wrote, a scan that created none is a real no match, a failure fails it with a stable code (an HTTP status reads
+   * `source_http_<status>`), and a stop by the work decision closes it `unverified`. Source backfill pages are an
+   * independent authorization's work, not the channel's.
+   */
+  /**
+   * A channel's own scan runs only on the work decision (ADR 0040), as the channel itself: active, its owner still in the
+   * Space. Backfill pages and a Project monitoring's bounded pages stand on their own authorizations instead.
+   */
+  private async assertChannelScanAdmitted(job: ExtractionJobRow): Promise<void> {
+    const channelId = (job.metadata_json as { source_channel_id?: unknown } | null)?.source_channel_id;
+    if (typeof channelId !== "string" || isBackfillJob(job) || record(job.metadata_json).monitoring_operation_id) return;
+    const { assertWorkCapability } = await import("../access/workSubjects.js");
+    await assertWorkCapability(this.db, "source_channel", job.space_id, channelId, "execute");
+  }
+
+  /** The scan's run starts here, with the channel's configuration it scans (`recordChannelScanRun` ends it). */
+  private async recordChannelScanStarted(job: ExtractionJobRow): Promise<void> {
+    const channelId = (job.metadata_json as { source_channel_id?: unknown } | null)?.source_channel_id;
+    if (typeof channelId !== "string" || isBackfillJob(job)) return;
+    const createdBy = (job.metadata_json as { created_by?: unknown }).created_by;
+    const { workRunStarted } = await import("../access/workRuns.js");
+    await workRunStarted(this.db, { spaceId: job.space_id, category: "source_channel", itemId: channelId, trigger: createdBy === "source_goal_schedule" ? "scheduled" : "manual",
+      runKey: `source_scan:${job.id}` });
+  }
+
+  private async recordChannelScanRun(job: ExtractionJobRow, failure: string | null, stopped = false): Promise<void> {
+    const channelId = (job.metadata_json as { source_channel_id?: unknown } | null)?.source_channel_id;
+    if (job.job_type !== "connection_scan" || typeof channelId !== "string" || isBackfillJob(job)) return;
+    const createdBy = (job.metadata_json as { created_by?: unknown }).created_by;
+    const code = failure === null ? null : /^\d{3}$/.test(failure) ? `source_http_${failure}` : /^[a-z][a-z0-9_.:-]{0,79}$/.test(failure) ? failure : "source_scan_failed";
+    const { recordSafely, workRunFinished } = await import("../access/workRuns.js");
+    await recordSafely(this.db, async () => {
+      const created = failure || stopped ? 0 : Number((await this.db.query<{ n: number }>(`SELECT COALESCE(items_created,0)::int AS n FROM extraction_jobs WHERE id=$1 AND space_id=$2`, [job.id, job.space_id])).rows[0]?.n ?? 0);
+      await workRunFinished(this.db, { spaceId: job.space_id, category: "source_channel", itemId: channelId, trigger: createdBy === "source_goal_schedule" ? "scheduled" : "manual",
+        runKey: `source_scan:${job.id}`, outcome: stopped ? "unverified" : code ? "failed" : created > 0 ? "wrote" : "no_match", failureCode: code });
     });
   }
 
@@ -1715,6 +2105,7 @@ export class SourceExtractionWorker {
           AND source_item_id = $2
           AND job_type = $3
           AND status IN ('pending', 'running')
+          AND NOT COALESCE(metadata_json->'stored_original' = 'true'::jsonb, false)
         ORDER BY created_at DESC, id DESC
         LIMIT 1`,
       [spaceId, sourceItemId, jobType],
@@ -1745,12 +2136,23 @@ export class SourceExtractionWorker {
       await rm(absPath, { force: true }).catch(() => undefined);
       throw error;
     }
+    return this.insertRawArtifact(spaceId, sourceItemId, sourceVisibility, title, { artifactId, storagePath: relPath, mimeType: input.mimeType });
+  }
+
+  private async insertRawArtifact(
+    spaceId: string,
+    sourceItemId: string,
+    sourceVisibility: string,
+    title: string,
+    file: { artifactId?: string; mimeType: string } & ({ storagePath: string } | { fileVersionId: string }),
+  ): Promise<string> {
+    const artifactId = file.artifactId ?? randomUUID(), format = exportFormatForMime(file.mimeType);
     const now = new Date().toISOString();
     await this.db.query(
       `INSERT INTO artifacts (
          id, space_id, artifact_type, title, content, storage_path, mime_type,
          exportable, export_formats_json, canonical_format, preview,
-         created_at, updated_at, visibility, access_level, owner_user_id, trust_level, project_id
+         created_at, updated_at, visibility, access_level, owner_user_id, trust_level, project_id, file_version_id
        ) VALUES (
          $1, $2, 'source_raw_snapshot', $3, NULL, $4, $5,
          false, $6::jsonb, $7, false,
@@ -1759,14 +2161,15 @@ export class SourceExtractionWorker {
          (SELECT access_level FROM source_items WHERE space_id = $12::varchar AND id = $13::varchar),
          (SELECT owner_user_id FROM source_items WHERE space_id = $14::varchar AND id = $15::varchar),
          'medium',
-         (SELECT project_id FROM source_items WHERE space_id = $10::varchar AND id = $11::varchar)
+         (SELECT project_id FROM source_items WHERE space_id = $10::varchar AND id = $11::varchar),
+         $16
        )`,
       [
         artifactId,
         spaceId,
         excerptHead(title, 512),
-        relPath,
-        input.mimeType,
+        "storagePath" in file ? file.storagePath : null,
+        file.mimeType,
         JSON.stringify([format]),
         format,
         now,
@@ -1777,6 +2180,7 @@ export class SourceExtractionWorker {
         sourceItemId,
         spaceId,
         sourceItemId,
+        "fileVersionId" in file ? file.fileVersionId : null,
       ],
     );
     if (sourceVisibility === "selected_users") await inheritContentAccessGrants(this.db, {
@@ -1790,14 +2194,11 @@ export class SourceExtractionWorker {
     return artifactId;
   }
 
-  private async readerContentFromFetched(
+  /** Text responses only: a PDF is saved as an original and never reaches here (`savePdfOriginal`). */
+  private readerContentFromFetched(
     response: SourceFetchResult,
     sourceUri: string,
-  ): Promise<StructuredReaderContent> {
-    if (response.isPdf) {
-      if (!response.bytes) throw new HttpError(415, "PDF response did not include binary content");
-      return extractPdfReaderContent(response.bytes, sourceUri);
-    }
+  ): StructuredReaderContent {
     if (response.isText && response.text !== null) {
       // HTML, Markdown and plain text each by the syntax the response declares.
       return readerContentFromFetchedText(response.text, response.contentType, sourceUri);
@@ -1808,10 +2209,6 @@ export class SourceExtractionWorker {
   private rawContentFromFetched(
     response: SourceFetchResult,
   ): { content: string | Uint8Array; mimeType: string } {
-    if (response.isPdf) {
-      if (!response.bytes) throw new HttpError(415, "PDF response did not include binary content");
-      return { content: response.bytes, mimeType: "application/pdf" };
-    }
     if (response.isText && response.text !== null) {
       return { content: response.text, mimeType: response.contentType ?? "text/html" };
     }
@@ -1842,6 +2239,11 @@ function backfillMaxItems(metadata: unknown): number {
   const window = record(record(metadata).window);
   const value = Number(window.page_size ?? window.remaining_items ?? window.max_items ?? 100);
   return Number.isInteger(value) ? Math.min(100, Math.max(1, value)) : 100;
+}
+
+/** An item's own body: its link's first fetch, its text, or its archive. */
+function isBodyFetch(job: ExtractionJobRow): boolean {
+  return job.job_type === "manual_url" || job.job_type === "extract_text" || job.job_type === "snapshot";
 }
 
 function isBackfillJob(job: ExtractionJobRow): boolean {

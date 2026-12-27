@@ -54,6 +54,13 @@ use the corresponding `var(--…)` tokens. Terminal canvases, annotations,
 charts, brand artwork and modal scrims have distinct colour semantics.
 Preserve the Reader's document appearance settings.
 
+Never put `:has()` on the page root (`html`, `body`, `:root`) or on no element in
+particular (`:not(:has(…))`, `* > :has(…)`): each typed character then matches the
+styles of the whole page again. The component that owns the state writes it as an
+attribute above what depends on it, and CSS matches the attribute. `:has()` stays
+for a named element looking at its own content. `src/styles.test.ts` checks this,
+reading `:is()` and `:where()` as if written out.
+
 When changing the canvas, check the default browser chrome in
 [index.html](../../apps/web/index.html), the PWA manifest colours in
 [vite.config.ts](../../apps/web/vite.config.ts), the saved light preference
@@ -85,6 +92,26 @@ use `p-3` or `p-4`. Avoid one-off shadows, dimensions and inline styles for
 ordinary controls. Runtime measurements, editor positioning and progress
 values can require dynamic styles.
 
+### Phone density
+
+Use compact controls across phone views. Keep the normal type scale and
+reading line height. Reduce excess vertical padding in headers, toolbars,
+list rows and cards first. Keep icon backgrounds small and use the smaller
+shared corner radii where available.
+
+- Aim for a visible primary button height of 32px for a single line. Keep
+  the interactive element at least 44px tall and 44px wide, including for
+  icon buttons. Centre the visible surface inside that target. Keep adjacent
+  targets separate and the focus outline visible. A `Button` gets this from
+  [phoneCompact](../../apps/web/src/components/ui/phoneCompact.ts): the spare
+  height is a transparent border inside the element, so the whole 44px takes the tap.
+- Use a short label with an icon and no surrounding border for routine
+  secondary actions. Reserve a solid fill for the main action. Keep search
+  fields and segmented controls visually light using the same spacing rules.
+- Let controls grow or wrap when labels or enlarged text need room. Check
+  at 320px as well as 390px with populated content. Verify that neighbouring
+  actions remain easy to tap and that compact spacing preserves safe areas.
+
 ### Icons and motion
 
 Use Lucide line icons at the size of neighbouring controls. The
@@ -113,7 +140,8 @@ scrollbars.
 | Card/dialog/tabs | shared `Card`, dialog and tabs | Keep shared surface, selection, focus and keyboard conventions |
 | Date entry | `components/ui/date-picker.tsx` | ISO `YYYY-MM-DD` value with an accessible label. By default the calendar renders inline beside its trigger, so a modal Dialog keeps it inside its focus trap and pointer scope. Outside modals, a trigger in a clipping list or narrow column passes `portal` for the shared Radix popover (collision-aware, scrolls within the available height); never pass it inside a modal Dialog. Inline, Escape closes only the calendar (before a Dialog's capture-phase handler), Tab out of the whole control closes it and leaves focus on the new field, and a surrounding `<label>` cannot reopen it after a selection. Arrows move dates across months; Escape and selection return focus to the trigger |
 | Searchable single choice | `components/ui/searchable-select.tsx` | For lists too long to scan (for example Projects across Spaces): a search combobox over a listbox in the shared Radix popover. Options carry a `description` line (source and access to tell same names apart) and search `keywords`; the caller supplies loading/failure notes with their own Retry through `status`, and an optional named clear button. ArrowUp/Down/PageUp/PageDown move the active option, Enter chooses and returns focus to the trigger, Escape closes only the menu. The active option is held by value: options that arrive late, reorder or disappear never move it to another option, and a removed one leaves none active until the person moves, even if it comes back. Keys that confirm an input-method composition (Enter, arrows, Escape, Tab; `isComposing` or keyCode 229) are left to the input method, and a composing Tab is kept from the popover's focus scope without being cancelled. A focused Retry that disappears hands focus back to the search field; Tab between the search field and a Retry stays in the menu, and Tab past its last control or Shift+Tab before its first leaves from the trigger's place (`focus-order.ts`, shared with `Select`; Radix focus guards are not stops), or stays on the trigger when no control lies on that side. Reopening scrolls the chosen option into view. Multi-choice uses `searchable-multi-select.tsx` |
-| Docked panel divider | `components/ui/panel-resize-handle.tsx` | One focusable `role="separator"` with its value and bounds: pointer drag, Arrow keys (16px), Home/End, and Enter for an optional collapse. The owner clamps the width to its container and remembers it; Reader panels and the Agent Work list use it |
+| Docked panel divider | `components/ui/panel-resize-handle.tsx` | One focusable `role="separator"` with its value and bounds: pointer drag, Arrow keys (16px), Home/End, and Enter for an optional collapse; `onReset` restores a default by double-click, and by Enter where nothing collapses. `PANEL_DIVIDER` is its 1px look with a wider grab area. The owner clamps the width to its container and remembers it; Reader panels, the Agent Work list and the Project notes tree use it |
+| Name cut to one line | `components/ui/overflow-tooltip.tsx` | `OverflowTooltip` around a control holding a `truncate` element, or `TruncatedText` for plain text: the whole name on hover and keyboard focus, only while it is cut off. Do not add a native `title` with the same name |
 | Interactive floating detail | `components/ui/popover.tsx` | Use the theme-token Radix surface for source/context cards; keep collision handling and dismissal with Radix. Tooltips remain for noninteractive hints |
 
 Use [projectNavClass](../../apps/web/src/modules/plugins/ProjectPluginNavigation.tsx)
@@ -225,8 +253,8 @@ cannot establish native keyboard behaviour.
 Presentation changes need affected consumer tests where behaviour could regress,
 type/build checks and suitable browser evidence; avoid unit tests that merely
 assert the exact utility class string. Do not run unrelated server/database suites
-for a visual-only change. Full-suite requirements before an authorized commit
-remain in [COMMANDS](../COMMANDS.md).
+for a visual-only change. What runs before a commit and before a push is in
+[COMMANDS](../COMMANDS.md#affected-tests-of-your-own-checkout).
 
 ## Live data on open pages
 
@@ -235,3 +263,9 @@ background job must refresh its visible data automatically after committed
 changes. Reuse the owning surface's live invalidation and normal authorized
 read. Keep the current route, selections and unsaved edits during refresh.
 Manual refresh may remain a recovery control.
+
+A row that stands for a conversation or Agent work shows its state only through
+`ConversationStatus`, or `StatusIndicator` with `NeedsActionBadge`, by the rule in
+[Conversation status](../modules/agent-attention.md#conversation-status). Do not
+add a local spinner, unread dot or status badge. An unread number or navigation dot
+follows [When unread is prompted](../modules/agent-attention.md#when-unread-is-prompted).

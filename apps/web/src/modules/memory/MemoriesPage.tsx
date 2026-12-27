@@ -3,8 +3,13 @@ import { useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { Activity, ChevronRight, FileText, FolderKanban, Loader2, PackageCheck, Search, Wrench, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { agentsApi, knowledgeApi, memoryApi, spacesApi } from '../../api/client'
+import type { AllSpacesSource } from '@rainver/protocol'
+import { agentsApi, allSpacesApi, knowledgeApi, memoryApi, spacesApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
+import { PartialSpacesNotice, TargetSpaceSelect } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
+import { searchSpaces, type InSpace } from '../../core/spaceSearch'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { useAuth } from '../../contexts/AuthContext'
 import { errMsg } from '../../lib/utils'
 import type {
@@ -45,13 +50,21 @@ const EMPTY_FORM: MemoryForm = {
 const MEMORY_PAGE_SIZE = 50
 
 export default function MemoriesPage() {
-  const { activeSpaceId } = useSpace()
-  return <ScopedMemoriesPage key={activeSpaceId ?? ''} />
+  const { activeSpaceId, userId } = useSpace()
+  return <ScopedMemoriesPage key={`${userId}:${activeSpaceId ?? ''}`} />
 }
 
 function ScopedMemoriesPage() {
   const { t } = useAppTranslation()
-  const { activeSpaceId, activeSpaceName } = useSpace()
+  const { activeSpaceId, activeSpaceName, spaces } = useSpace()
+  const allSpaces = activeSpaceId === null
+  const spaceLabel = useSpaceLabel()
+  // Over all Spaces the list is everyone's; what is proposed or scanned here goes to the one Space named for it.
+  const [chosenSpaceId, setChosenSpaceId] = useState<string | null>(null)
+  const targetSpaceId = activeSpaceId ?? chosenSpaceId
+  const spaceIds = activeSpaceId ?? (spaces ?? []).map(space => space.id).join(' ')
+  const [partial, setPartial] = useState<AllSpacesSource[]>()
+  const [searchPartial, setSearchPartial] = useState<Pick<AllSpacesSource, 'space_id' | 'status'>[]>()
   const { currentUser } = useAuth()
   const [searchParams, setSearchParams] = useSearchParams()
   const projectFilter = searchParams.get('project_id') ?? ''
@@ -80,11 +93,11 @@ function ScopedMemoriesPage() {
   const [loadedMemoryOffset, setLoadedMemoryOffset] = useState(0)
   const [settledFilter, setSettledFilter] = useState<string>()
   const [pageError, setPageError] = useState<string | null>(null)
-  const [agents, setAgents] = useState<AgentOut[]>([])
+  const [agents, setAgents] = useState<InSpace<AgentOut>[]>([])
   const [submittingProposal, setSubmittingProposal] = useState(false)
   const [form, setForm]         = useState<MemoryForm>(EMPTY_FORM)
   const [query, setQuery]       = useState('')
-  const [searchResults, setSearchResults] = useState<RetrievalSearchResult[] | null>(null)
+  const [searchResults, setSearchResults] = useState<InSpace<RetrievalSearchResult>[] | null>(null)
   const [appliedSearchQuery, setAppliedSearchQuery] = useState('')
   const [searching, setSearching] = useState(false)
   const [maintenanceLimit, setMaintenanceLimit] = useState('500')
@@ -113,7 +126,7 @@ function ScopedMemoriesPage() {
   // filter would skip or repeat rows.
   const filterKey = [activeSpaceId ?? '', projectFilter, agentFilter, statusFilter, scopeFilter, writtenByFilter, sessionFilter, runFilter, sinceFilter].join('\u0000')
   if (pageRequest.filter !== filterKey) setPageRequest({ filter: filterKey, offset: 0 })
-  const loadingList = Boolean(activeSpaceId) && settledFilter !== filterKey
+  const loadingList = settledFilter !== filterKey
   const requestedOffset = pageRequest.offset
   const changePage = useCallback((offset: number) => setPageRequest({ filter: filterKey, offset }), [filterKey])
   function refreshPage() {
@@ -137,13 +150,8 @@ function ScopedMemoriesPage() {
       setMemoryTotal(0)
       setLoadedMemoryOffset(0)
     }
-    if (!activeSpaceId) {
-      setMemories([])
-      setMemoryTotal(0)
-      return
-    }
     try {
-      const page = await memoryApi.list({
+      const filters = {
         limit: MEMORY_PAGE_SIZE,
         offset: requestedOffset,
         status: statusFilter,
@@ -154,10 +162,13 @@ function ScopedMemoriesPage() {
         since: sinceFilter || undefined,
         session: sessionFilter || undefined,
         run: runFilter || undefined,
-      })
+      }
+      const page = activeSpaceId ? { ...await memoryApi.list(filters, { spaceId: activeSpaceId }), spaces: undefined }
+        : await allSpacesApi.list<Memory>('memory', filters)
       if (request !== listRequest.current) return
+      setPartial(page.spaces)
       setMemories(page.items)
-      setMemoryTotal(page.total)
+      setMemoryTotal(page.total ?? page.items.length)
       setLoadedMemoryOffset(requestedOffset)
       if (completedActions.length) {
         for (const id of completedActions) actionsAwaitingRefresh.current.delete(id)
@@ -180,28 +191,29 @@ function ScopedMemoriesPage() {
   useEffect(() => { load() }, [load])
 
   useEffect(() => {
-    if (!activeSpaceId) { setAgents([]); return }
-    void agentsApi.list({ limit: '200', status: 'active,disabled,inactive' })
-      .then(setAgents)
-      .catch(() => setAgents([]))
-  }, [activeSpaceId])
+    let current = true
+    void Promise.allSettled((spaceIds ? spaceIds.split(' ') : []).map(async spaceId =>
+      (await agentsApi.list({ limit: '200', status: 'active,disabled,inactive' }, { spaceId })).map(agent => ({ ...agent, space_id: spaceId }))))
+      .then(lists => { if (current) setAgents(lists.flatMap(list => list.status === 'fulfilled' ? list.value : [])) })
+    return () => { current = false }
+  }, [spaceIds])
 
   useEffect(() => {
-    if (!activeSpaceId) {
+    if (!targetSpaceId) {
       setRetrievalSettings(null)
       return
     }
     let cancelled = false
     ;(async () => {
       try {
-        const settings = await spacesApi.getRetrievalSettings(activeSpaceId)
+        const settings = await spacesApi.getRetrievalSettings(targetSpaceId)
         if (!cancelled) setRetrievalSettings(settings)
       } catch {
         if (!cancelled) setRetrievalSettings(null)
       }
     })()
     return () => { cancelled = true }
-  }, [activeSpaceId])
+  }, [targetSpaceId])
 
   const spaceOpsReviewAllowed = retrievalSettings
     ? retrievalSettings.context_ops_review_mode !== 'private_only'
@@ -222,10 +234,6 @@ function ScopedMemoriesPage() {
 
   async function runSearch() {
     const q = query.trim()
-    if (!activeSpaceId) {
-      toast.error(t('workspace_ui.memories.no_space_search'))
-      return
-    }
     if (!q) {
       clearSearch()
       return
@@ -233,11 +241,12 @@ function ScopedMemoriesPage() {
     const request = ++searchRequest.current
     setSearching(true)
     try {
-      const response = await memoryApi.retrievalSearch({
+      const response = await searchSpaces(spaceIds ? spaceIds.split(' ') : [], spaceId => memoryApi.retrievalSearch({
         query: q,
         object_types: ['memory_entry'],
-      })
+      }, { spaceId }))
       if (request !== searchRequest.current) return
+      setSearchPartial(response.spaces)
       setSearchResults(response.items)
       setAppliedSearchQuery(q)
     } catch (e) {
@@ -255,7 +264,7 @@ function ScopedMemoriesPage() {
     setAppliedSearchQuery('')
   }
 
-  function recordSearchOpen(result: RetrievalSearchResult) {
+  function recordSearchOpen(result: InSpace<RetrievalSearchResult>) {
     if (!showingSearch || !appliedSearchQuery) return
     void memoryApi.feedback({
       query: appliedSearchQuery,
@@ -263,12 +272,12 @@ function ScopedMemoriesPage() {
       object_id: result.object_id,
       signal_type: 'opened',
       metadata: { source: 'result_open' },
-    }).catch(() => undefined)
+    }, undefined, { spaceId: result.space_id }).catch(() => undefined)
   }
 
   async function addMemory() {
     if (submittingProposal) return
-    if (!activeSpaceId) {
+    if (!targetSpaceId) {
       toast.error(t('workspace_ui.memories.no_space_propose'))
       return
     }
@@ -280,7 +289,7 @@ function ScopedMemoriesPage() {
       await memoryApi.create({
         ...form,
         project_id: projectFilter || null,
-      })
+      }, undefined, { spaceId: targetSpaceId })
       setForm(current => current === form ? EMPTY_FORM : current)
       toast.success(t('workspace_ui.memories.proposal_submitted'))
       refreshPage()
@@ -316,29 +325,29 @@ function ScopedMemoriesPage() {
     }
   }
 
-  function deleteMemory(id: string) {
+  function deleteMemory({ id, space_id: spaceId }: Memory) {
     return runMemoryAction(id, async () => {
-      const result = await memoryApi.delete(id)
+      const result = await memoryApi.delete(id, undefined, { spaceId })
       toast(isMemory(result) ? t('workspace_ui.memories.archived_toast') : t('workspace_ui.memories.archive_proposal_submitted'))
     })
   }
 
-  function revertMemory(id: string) {
+  function revertMemory({ id, space_id: spaceId }: Memory) {
     return runMemoryAction(id, async () => {
-      await memoryApi.revert(id)
+      await memoryApi.revert(id, undefined, { spaceId })
       toast(t('workspace_ui.memories.reverted'))
     })
   }
 
-  function restoreMemory(id: string) {
+  function restoreMemory({ id, space_id: spaceId }: Memory) {
     return runMemoryAction(id, async () => {
-      await memoryApi.restore(id)
+      await memoryApi.restore(id, undefined, { spaceId })
       toast(t('workspace_ui.memories.restored'))
     })
   }
 
   async function runMaintenanceScan(cursorOverride?: string | null) {
-    if (!activeSpaceId) {
+    if (!targetSpaceId) {
       toast.error(t('workspace_ui.memories.no_space_scan'))
       return
     }
@@ -356,7 +365,7 @@ function ScopedMemoriesPage() {
         project_id: projectFilter || null,
         scan_mode: maintenanceScanMode,
         cursor: cursor || undefined,
-      })
+      }, { spaceId: targetSpaceId })
       setMaintenanceReport(report)
       setMaintenanceCursor(cursor)
       setMaintenanceNextCursor(report.next_cursor ?? null)
@@ -380,7 +389,7 @@ function ScopedMemoriesPage() {
       const result = await knowledgeApi.claimCandidatePacket({
         source_artifact_ids: [maintenanceReport.artifact_id],
         review_scope: maintenanceReportReviewScope,
-      })
+      }, { spaceId: targetSpaceId ?? undefined })
       setClaimPacketResult(result)
       toast.success(result.proposal_id ? t('workspace_ui.memories.claim_packet_created') : t('workspace_ui.memories.claim_artifact_created'))
     } catch (e) {
@@ -389,6 +398,16 @@ function ScopedMemoriesPage() {
       setClaimPacketCreating(false)
     }
   }
+
+  /** A scan, its report and its cursor belong to the Space they ran in. */
+  function chooseTarget(spaceId: string) {
+    setChosenSpaceId(spaceId)
+    setMaintenanceReport(null)
+    setClaimPacketResult(null)
+    resetMaintenanceCursor()
+  }
+  const targetSelect = allSpaces && <TargetSpaceSelect className="mb-3 max-w-sm" value={chosenSpaceId} onChange={chooseTarget}
+    disabled={submittingProposal || maintenanceRunning || claimPacketCreating} />
 
   function resetMaintenanceCursor() {
     setMaintenanceCursor('')
@@ -412,7 +431,7 @@ function ScopedMemoriesPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t('workspace_ui.memories.title')}</h1>
           <p className="text-sm text-muted-foreground">{t('workspace_ui.memories.subtitle')}</p>
-          <p className="text-xs text-muted-foreground">{t('workspace_ui.memories.viewing', { space: activeSpaceName ?? activeSpaceId ?? t('workspace_ui.memories.no_space') })}</p>
+          <p className="text-xs text-muted-foreground">{t('workspace_ui.memories.viewing', { space: allSpaces ? t('space.all') : activeSpaceName ?? activeSpaceId })}</p>
           {projectFilter && (
             <span className="inline-flex items-center gap-1 mt-0.5 px-2 py-0.5 rounded-full bg-accent/40 text-xs text-accent-foreground">
               <FolderKanban className="size-3" />
@@ -427,6 +446,7 @@ function ScopedMemoriesPage() {
 
       <Card>
         <CardTitle>{t('workspace_ui.memories.propose_title')}</CardTitle>
+        {targetSelect}
         <div className="grid grid-cols-2 gap-3 mb-3">
           <div>
             <Label>{t('workspace_ui.memories.field_title')}</Label>
@@ -449,11 +469,12 @@ function ScopedMemoriesPage() {
           <Label>{t('workspace_ui.memories.field_content')}</Label>
           <Textarea value={form.content} onChange={e => setField('content', e.target.value)} placeholder={t('workspace_ui.memories.content_placeholder')} />
         </div>
-        <Button onClick={addMemory} disabled={!activeSpaceId || submittingProposal}>{t('workspace_ui.memories.submit_proposal')}</Button>
+        <Button onClick={addMemory} disabled={!targetSpaceId || submittingProposal}>{t('workspace_ui.memories.submit_proposal')}</Button>
       </Card>
 
       <Card>
-        <div className="flex flex-col gap-3 xl:flex-row xl:items-end xl:justify-between">
+        {targetSelect}
+        <div className="flex flex-col gap-3 2xl:flex-row 2xl:items-end 2xl:justify-between">
           <div className="flex items-start gap-3">
             <div className="mt-0.5 rounded-md border border-border bg-muted/30 p-2">
               <Wrench className="size-4 text-accent-foreground" />
@@ -469,7 +490,7 @@ function ScopedMemoriesPage() {
               )}
             </div>
           </div>
-          <div className="grid gap-2 md:grid-cols-[90px_90px_90px_90px_120px_minmax(180px,1fr)_130px_auto]">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-[90px_90px_90px_90px_120px_minmax(180px,1fr)_130px_auto]">
             <NumberField label={t('workspace_ui.memories.field_limit')} value={maintenanceLimit} onChange={setMaintenanceLimit} />
             <NumberField label={t('workspace_ui.memories.field_stale_days')} value={staleAfterDays} onChange={setStaleAfterDays} />
             <NumberField label={t('workspace_ui.memories.field_thin_chars')} value={thinContentChars} onChange={setThinContentChars} />
@@ -525,7 +546,7 @@ function ScopedMemoriesPage() {
                 />
                 {t('workspace_ui.memories.create_packet')}
               </label>
-              <Button size="sm" onClick={() => void runMaintenanceScan()} disabled={maintenanceRunning || !activeSpaceId}>
+              <Button size="sm" onClick={() => void runMaintenanceScan()} disabled={maintenanceRunning || !targetSpaceId}>
                 {maintenanceRunning ? <Loader2 className="size-3.5 animate-spin" /> : <FileText className="size-3.5" />}
                 {t('workspace_ui.memories.scan')}
               </Button>
@@ -557,12 +578,12 @@ function ScopedMemoriesPage() {
                 </Button>
               )}
               {maintenanceReport.artifact_id && (
-                <Link to={`/artifacts/${maintenanceReport.artifact_id}`} className="text-accent-foreground hover:underline">
+                <Link spaceId={targetSpaceId} to={`/artifacts/${maintenanceReport.artifact_id}`} className="text-accent-foreground hover:underline">
                   {t('workspace_ui.memories.open_report')}
                 </Link>
               )}
               {maintenanceReport.proposal_id && (
-                <Link to={`/proposals/${maintenanceReport.proposal_id}`} className="text-accent-foreground hover:underline">
+                <Link spaceId={targetSpaceId} to={`/proposals/${maintenanceReport.proposal_id}`} className="text-accent-foreground hover:underline">
                   {t('workspace_ui.memories.open_packet')}
                 </Link>
               )}
@@ -579,10 +600,10 @@ function ScopedMemoriesPage() {
               )}
               {claimPacketResult && (
                 <>
-                  <Link to={`/artifacts/${claimPacketResult.artifact_id}`} className="text-accent-foreground hover:underline">
+                  <Link spaceId={targetSpaceId} to={`/artifacts/${claimPacketResult.artifact_id}`} className="text-accent-foreground hover:underline">
                     {t('workspace_ui.memories.open_claim_artifact')}
                   </Link>
-                  <Link to={`/proposals/${claimPacketResult.proposal_id}`} className="text-accent-foreground hover:underline">
+                  <Link spaceId={targetSpaceId} to={`/proposals/${claimPacketResult.proposal_id}`} className="text-accent-foreground hover:underline">
                     {t('workspace_ui.memories.open_claim_proposal')}
                   </Link>
                 </>
@@ -664,7 +685,7 @@ function ScopedMemoriesPage() {
                     value={agentFilter}
                     options={[
                       { value: '', label: t('workspace_ui.memories.all_agents') },
-                      ...agents.map(agent => ({ value: agent.id, label: agent.name })),
+                      ...agents.map(agent => ({ value: agent.id, label: allSpaces ? `${agent.name} · ${spaceLabel(agent.space_id) ?? ''}` : agent.name })),
                     ]}
                     onChange={value => setSearchParams(previous => {
                       if (value) {
@@ -725,7 +746,7 @@ function ScopedMemoriesPage() {
               placeholder={t('workspace_ui.memories.search_placeholder')}
               className="min-w-0 lg:w-72"
             />
-            <Button type="submit" variant="outline" disabled={!activeSpaceId || searching}>
+            <Button type="submit" variant="outline" disabled={searching}>
               <Search className="size-4" /> {t('workspace_ui.memories.search')}
             </Button>
             {showingSearch && (
@@ -735,15 +756,15 @@ function ScopedMemoriesPage() {
             )}
           </form>
         </div>
+        <PartialSpacesNotice sources={showingSearch ? searchPartial : partial} message={showingSearch ? 'space.search_partial' : 'space.partial'}
+          onRetry={() => { if (showingSearch) void runSearch(); else refreshPage() }} />
         {!showingSearch && loadingList ? (
           <p role="status" className="text-muted-foreground text-center py-10 text-sm">
             {t('workspace_ui.memories.loading_list')}
           </p>
         ) : (showingSearch ? searchResults.length : memories.length) === 0
           ? !showingSearch && pageError ? null : <p className="text-muted-foreground text-center py-10 text-sm">
-              {activeSpaceId
-                ? showingSearch ? t('workspace_ui.memories.no_search_results') : statusFilter === 'archived' ? t('workspace_ui.memories.no_archived') : t('workspace_ui.memories.no_active')
-                : t('workspace_ui.memories.no_space_browse')}
+              {showingSearch ? t('workspace_ui.memories.no_search_results') : statusFilter === 'archived' ? t('workspace_ui.memories.no_archived') : t('workspace_ui.memories.no_active')}
             </p>
           : showingSearch ? (
             <Table>
@@ -758,12 +779,14 @@ function ScopedMemoriesPage() {
                   <TableRow key={`${result.object_type}:${result.object_id}`}>
                     <TableCell className="max-w-[420px]">
                       <Link
+                        spaceId={result.space_id}
                         to={`/memory/${result.object_id}`}
                         onClick={() => recordSearchOpen(result)}
                         className="font-medium text-accent-foreground hover:underline"
                       >
                         {result.title || t('workspace_ui.memories.untitled')}
                       </Link>
+                      {allSpaces && <div className="mt-1"><SpaceBadge spaceId={result.space_id} /></div>}
                       {result.object_profile_label && (
                         <div className="mt-1">
                           <Badge variant="secondary">{result.object_profile_label}</Badge>
@@ -793,6 +816,7 @@ function ScopedMemoriesPage() {
                   <TableRow key={m.id}>
                     <TableCell className="max-w-[220px]">
                       <Link
+                        spaceId={m.space_id}
                         to={`/memory/${m.id}`}
                         className="font-medium text-accent-foreground hover:underline"
                       >
@@ -803,6 +827,7 @@ function ScopedMemoriesPage() {
                           {agents.find(agent => agent.id === m.agent_id)?.name ?? t('workspace_ui.memories.agent_fallback')}
                         </Badge>
                       )}
+                      {allSpaces && <div className="mt-1"><SpaceBadge spaceId={m.space_id} /></div>}
                       {m.content && <p className="text-xs text-muted-foreground truncate mt-0.5">{m.content}</p>}
                     </TableCell>
                     <TableCell><Badge variant="secondary">{m.type}</Badge></TableCell>
@@ -832,14 +857,14 @@ function ScopedMemoriesPage() {
                         // fallback the way archive does, so offering it on
                         // someone else's entry is a button that only 404s.
                         ? (m.owner_user_id === currentUser?.id
-                          ? <Button variant="outline" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => restoreMemory(m.id)}>{t('workspace_ui.memories.restore')}</Button>
+                          ? <Button variant="outline" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => restoreMemory(m)}>{t('workspace_ui.memories.restore')}</Button>
                           : null)
                         : m.type === 'persona' && m.supersedes_memory_id && m.owner_user_id === currentUser?.id
                           // An Agent must have some persona, so the reversal
                           // is one action: retire this version, bring back the
                           // one it replaced.
-                          ? <Button variant="outline" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => revertMemory(m.id)}>{t('workspace_ui.memories.undo_change')}</Button>
-                          : <Button variant="destructive" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => deleteMemory(m.id)} aria-label={t('workspace_ui.memories.archive_aria', { title: m.title || t('workspace_ui.memories.untitled') })} title={t('workspace_ui.memories.archive')}>×</Button>}
+                          ? <Button variant="outline" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => revertMemory(m)}>{t('workspace_ui.memories.undo_change')}</Button>
+                          : <Button variant="destructive" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => deleteMemory(m)} aria-label={t('workspace_ui.memories.archive_aria', { title: m.title || t('workspace_ui.memories.untitled') })} title={t('workspace_ui.memories.archive')}>×</Button>}
                     </TableCell>
                   </TableRow>
                 ))}

@@ -6,7 +6,7 @@ import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { loadConfig } from "../src/config.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { PgHostRepository } from "../src/modules/hosts/repository.js";
 import { PgRunToolIdentityRepository } from "../src/modules/runs/runToolIdentityRepository.js";

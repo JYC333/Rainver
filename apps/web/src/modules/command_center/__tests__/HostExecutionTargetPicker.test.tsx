@@ -448,4 +448,53 @@ describe('HostExecutionTargetPicker', () => {
     expect(html).not.toContain('not in your available list')
     expect(html).not.toContain('not available yet')
   })
+
+  describe('added CLI accounts', () => {
+    const WORK = 'own~aaaaaaaaaa', GONE = 'own~cccccccccc'
+    const copies = (state: object = {}) => [
+      { id: WORK, version: '2.1.0', logged_in: true, native_account: { id: 'aaaaaaaaaa', label: 'Work', disabled: false, ...state } },
+      { id: 'own', version: '2.1.0', logged_in: true },
+    ]
+    const targets = (state?: object) => ({ targets: [{ host_id: 'host-1', host_name: 'Workstation', host_kind: 'remote', host_online: true, managed_workspace_available: true, locations: [],
+      runtimes: [{ runtime_key: 'claude_code', display_name: 'Claude Code', installations: copies(state) }] }] })
+    const chosen = (installation: string): HostExecutionSelection => ({ host_id: 'host-1', workspace_location_id: null, workspace_mode: 'managed', runtime_key: 'claude_code', installation })
+    const show = (installation: string | null, backendMode: 'runtime_native' | 'model_provider' = 'runtime_native', onChange = vi.fn()) => {
+      mockedApi.listRuntimeDefinitions.mockResolvedValue({ items: [] })
+      render(<HostExecutionTargetPicker projectId={null} backendMode={backendMode} value={installation ? chosen(installation) : null} onChange={onChange} />)
+      return onChange
+    }
+    const open = async () => { const field = await screen.findByLabelText('Runtime installation'); fireEvent.click(field); return screen.getAllByRole('option').map(option => option.textContent) }
+
+    it('offers an account by its name, and starts from the copy\'s own login until one is chosen', async () => {
+      mockedApi.executionTargets.mockResolvedValue(targets())
+      const onChange = show(null)
+      await openHosts()
+      fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
+      expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ installation: 'own' }))
+      expect(await open()).toEqual(expect.arrayContaining([expect.stringContaining('own · Work'), expect.stringMatching(/^own · 2/)]))
+      fireEvent.click(screen.getByRole('option', { name: /own · Work/ }))
+      expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ installation: WORK }))
+    })
+
+    it('keeps an unusable or removed account as the choice and says so', async () => {
+      mockedApi.executionTargets.mockResolvedValue(targets({ disabled: true }))
+      const onChange = show(WORK)
+      expect(await screen.findByText('The chosen account cannot be used')).toBeInTheDocument()
+      expect(screen.getByRole('link', { name: /Manage accounts/ })).toHaveAttribute('href', expect.stringContaining('own%7Eaaaaaaaaaa'))
+      expect(screen.getByLabelText('Runtime installation')).toHaveTextContent('own · Work')
+      expect(onChange).not.toHaveBeenCalled()
+    })
+    it('names a removed account as not reported', async () => {
+      mockedApi.executionTargets.mockResolvedValue(targets())
+      const onChange = show(GONE)
+      expect(await screen.findByLabelText('Runtime installation')).toHaveTextContent('own · account cccc')
+      expect(onChange).not.toHaveBeenCalled()
+    })
+
+    it('does not offer accounts to an Agent a Provider pays for', async () => {
+      mockedApi.executionTargets.mockResolvedValue(targets())
+      show('own', 'model_provider')
+      expect(await open()).toEqual([expect.stringMatching(/^own/)])
+    })
+  })
 })

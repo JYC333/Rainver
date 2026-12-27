@@ -25,8 +25,12 @@ export const NoteBlockReferenceScope = createContext<{
   isCurrent: () => boolean
   personal?: boolean
   hostNoteId?: string
+  projectId?: string | null
+  personalSpaceId?: string | null
   reading?: boolean
   localPreview?: (pointer: import('@rainver/protocol').NotePointer) => import('@rainver/protocol').MyNotePreview | undefined
+  /** With `localPreview`, whose editor is used on a trusted device also while it is connected: whether the server can be asked for what the device does not hold. */
+  online?: boolean
 } | null>(null)
 
 const REFRESH_MS = 15_000
@@ -146,7 +150,7 @@ function ScopedPreview({ scope, pointer, showOrigin }: {
     const label = text.replace(/^(.{100}).+$/u, '$1…') || t('knowledge_ui.block_reference.open_source')
     return <NoteLinkHover data-note-block-preview scope={scope} blockPreview={<>
       {version !== null && <p className="text-xs font-medium text-muted-foreground">{origin}</p>}
-      <ReadOnlyTiptapReader contentJson={block.content_json} normalizedText="" className="max-w-full break-words" />
+      <ReadOnlyTiptapReader noteBody contentJson={block.content_json} normalizedText="" className="max-w-full break-words" />
     </>}>
       <Link to={path} aria-description={origin}>{label}</Link>
     </NoteLinkHover>
@@ -163,7 +167,7 @@ function ScopedPreview({ scope, pointer, showOrigin }: {
     </div>
     {query
       ? <NoteQueryPreview key={JSON.stringify([noteId, sourceBlockId, version])} attrs={source.attrs} sourceCheck={sourceCheck} />
-      : <ReadOnlyTiptapReader contentJson={block.content_json} normalizedText="" className="max-w-full break-words" />}
+      : <ReadOnlyTiptapReader noteBody contentJson={block.content_json} normalizedText="" className="max-w-full break-words" />}
   </section>
 }
 

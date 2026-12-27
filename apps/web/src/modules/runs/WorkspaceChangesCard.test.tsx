@@ -203,3 +203,32 @@ it.each([{status:409,code:'operation_conflict',refresh:true},{status:503,code:'o
  const calls=vi.mocked(callOperation).mock.calls;
  if(refresh)expect(calls[0]![2]).not.toBe(calls[1]![2]);else expect(calls[0]![2]).toBe(calls[1]![2]);
 });
+
+it.each(['duplicate','review'])('requires confirmation for a %s folder and binds it to the exact reviewed copy',async status=>{
+ const token='d'.repeat(64);
+ const item=workspaceChange({cleanup_state:'blocked',cleanup_retryable:false,inventory:{quarantined_whole:1,quarantine_review:{token,created_at:'2026-12-25T01:02:03.000Z',status,verified_files:42}}});
+ const current={...run,workspace_changes:[item]};
+ vi.mocked(runsApi.get).mockResolvedValue(current);
+ render(<MemoryRouter><WorkspaceChangesCard run={current}/></MemoryRouter>);
+ fireEvent.click(await screen.findByRole('button',{name:'Review old folder'}));
+ expect(screen.getByText(/42 files matched/)).toBeInTheDocument();
+ if(status==='review')expect(screen.queryByRole('button',{name:'Clean up copy'})).not.toBeInTheDocument();
+ fireEvent.click(screen.getByRole('button',{name:status==='review'?'Recover separately':'Clean up copy'}));
+ expect(callOperation).not.toHaveBeenCalled();
+ fireEvent.click(screen.getByRole('button',{name:status==='review'?'Recover folder':'Delete old copy'}));
+ await waitFor(()=>expect(callOperation).toHaveBeenCalledWith('workspace.retention.update',{
+  change_set_id:item.change_set_id,expected_revision:item.revision,quarantine_token:token,
+  action:status==='review'?'restore_quarantine':'cleanup_quarantine'
+ },expect.any(String),expect.anything()));
+});
+
+it('offers a save retry without requesting a merge when launch evidence is exhausted',async()=>{
+ const item=workspaceChange({state:'open',native_integration:true,integration_detail:{checkpoint_recovery:{state:'exhausted',proof_paused:true}}});
+ const current={...run,workspace_changes:[item]};
+ vi.mocked(runsApi.get).mockResolvedValue(current);
+ render(<MemoryRouter><WorkspaceChangesCard run={current}/></MemoryRouter>);
+ expect(await screen.findByText(/after five checks/)).toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:/Merge into/})).not.toBeInTheDocument();
+ fireEvent.click(screen.getByRole('button',{name:'Retry save check'}));
+ await waitFor(()=>expect(callOperation).toHaveBeenCalledWith('workspace.retention.update',{change_set_id:item.change_set_id,action:'recover',expected_revision:item.revision},expect.any(String),expect.anything()));
+});

@@ -1,17 +1,24 @@
 import { customType, pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, integer, boolean, doublePrecision, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { retrievalObjectType } from "./_types.js";
-import { agents } from "./agents.js";
-import { activityRecords } from "./activity.js";
+import { NOTE_CITATION_TOKENS_SQL, NOTE_HAS_REFERENCES_SQL } from "./noteCitationTokens.js";
+import {
+  activityRecords,
+  agents,
+  artifacts,
+  extractionJobs,
+  projectFolders,
+  projects,
+  proposals,
+  runs,
+  sourceConnections,
+  sourceItems,
+  sourceSnapshots,
+} from "./coreSchemaTables.js";
+import { noteTypes } from "./noteTypes.js";
 import { users } from "./auth.js";
-import { runs } from "./runs.js";
 import { spaces } from "./spaces.js";
 import { focusAreas } from "./focusAreas.js";
-import { projectFolders } from "./projectFolders.js";
-import { artifacts } from "./artifacts.js";
-import { proposals } from "./proposals.js";
-import { projects } from "./projects.js";
-import { extractionJobs, sourceConnections, sourceItems, sourceSnapshots } from "./sources.js";
 
 export const evidenceLinks = pgTable("evidence_links", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),
@@ -832,9 +839,13 @@ export const noteCollections = pgTable("note_collections", {
 	isSystem: boolean("is_system").notNull(),
 	isHidden: boolean("is_hidden").notNull(),
 	projectId: varchar("project_id", { length: 36 }),
+	// The note this folder opens with. It counts only while the note is active and placed in the folder
+	// (`noteFolderHomes.ts`), so a trashed or moved home needs no clean-up here.
+	homeNoteId: varchar("home_note_id", { length: 36 }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
+	uniqueIndex("ix_note_collections_home_note_id").using("btree", table.homeNoteId.asc().nullsLast()).where(sql`(home_note_id IS NOT NULL)`),
 	uniqueIndex("ix_note_collections_one_archive_per_space").using("btree", table.spaceId.asc().nullsLast()).where(sql`((system_role)::text = 'archive'::text)`),
 	uniqueIndex("ix_note_collections_one_inbox_per_space").using("btree", table.spaceId.asc().nullsLast()).where(sql`((system_role)::text = 'inbox'::text)`),
 	uniqueIndex("ix_note_collections_one_projects_root_per_space").using("btree", table.spaceId.asc().nullsLast()).where(sql`((system_role)::text = 'projects_root'::text)`),
@@ -863,6 +874,17 @@ export const noteCollections = pgTable("note_collections", {
 			foreignColumns: [projects.id, projects.spaceId],
 			name: "note_collections_project_id_fkey"
 		}).onDelete("cascade"),
+	// The first clears the reference when the note is purged, the second holds the note to the folder's Space.
+	foreignKey({
+			columns: [table.homeNoteId],
+			foreignColumns: [notes.objectId],
+			name: "note_collections_home_note_delete_fkey"
+		}).onDelete("set null"),
+	foreignKey({
+			columns: [table.homeNoteId, table.spaceId],
+			foreignColumns: [notes.objectId, notes.spaceId],
+			name: "note_collections_home_note_id_space_id_fkey"
+		}),
 	unique("note_collections_id_space_id_key").on(table.id, table.spaceId),
 	check("ck_note_collections_not_self_parent", sql`(parent_id IS NULL) OR ((parent_id)::text <> (id)::text)`),
 	check("ck_note_collections_system_role", sql`(system_role)::text = ANY (ARRAY[('normal'::character varying)::text, ('inbox'::character varying)::text, ('archive'::character varying)::text, ('project'::character varying)::text, ('projects_root'::character varying)::text])`),
@@ -898,6 +920,12 @@ export const noteCollectionItems = pgTable("note_collection_items", {
 ]);
 
 export const notes = pgTable("notes", {
+	// Null follows the Note type default, which is currently document.
+	noteTypeId: varchar("note_type_id", { length: 36 }),
+	propertyValues: jsonb("property_values").default({}).notNull(),
+	metadataRevision: integer("metadata_revision").default(0).notNull(),
+	indexedVersion: integer("indexed_version").default(0).notNull(),
+	displayMode: varchar("display_mode", { length: 16, enum: ["document", "outline"] }),
 	objectId: varchar("object_id", { length: 36 }).primaryKey().notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),
 	contentJson: jsonb("content_json"),
@@ -946,12 +974,14 @@ export const notes = pgTable("notes", {
 	marginaliaOwnerUserId: varchar("marginalia_owner_user_id", { length: 36 }),
 	marginaliaTargetObjectId: varchar("marginalia_target_object_id", { length: 36 }),
 }, (table): PgTableExtraConfigValue[] => [
+	foreignKey({ columns: [table.spaceId, table.noteTypeId], foreignColumns: [noteTypes.spaceId, noteTypes.id], name: "notes_type_space_fkey" }),
+	index("notes_by_type").on(table.spaceId, table.noteTypeId),
+	index("notes_pending_body_index").on(table.spaceId, table.objectId).where(sql`indexed_version = 0`),
 	index("ix_notes_created_from_activity_id").using("btree", table.createdFromActivityId.asc().nullsLast()),
-	// Candidate tokens only. The reader verifies exact pointers and both endpoints.
-	index("ix_notes_citation_candidates").using("gin", sql`regexp_split_to_array(
-		jsonb_path_query_array(content_json, '$.**.attrs.noteId')::text || ' ' ||
-		regexp_replace(jsonb_path_query_array(content_json, '$.**.attrs.href')::text, '%+', ' encoded_url ', 'g'),
-		'[^a-zA-Z0-9_-]+|[a-zA-Z0-9_-]{37,}')`),
+	index("ix_notes_citation_candidates").using("gin", sql.raw(NOTE_CITATION_TOKENS_SQL)),
+	index("ix_notes_with_references")
+		.using("btree", table.spaceId.asc().nullsLast(), table.objectId.asc().nullsLast())
+		.where(sql.raw(NOTE_HAS_REFERENCES_SQL)),
 	index("ix_notes_status").using("btree", table.status.asc().nullsLast()),
 	index("ix_notes_space_id").using("btree", table.spaceId.asc().nullsLast()),
 	uniqueIndex("ix_notes_one_note_per_project_role")
@@ -1046,7 +1076,7 @@ export const noteRevisions = pgTable("note_revisions", {
 	foreignKey({ columns: [table.createdByRunId], foreignColumns: [runs.id], name: "note_revisions_run_delete_fkey" }).onDelete("set null"),
 	foreignKey({ columns: [table.createdByRunId, table.spaceId], foreignColumns: [runs.id, runs.spaceId], name: "note_revisions_run_fkey" }),
 	check("ck_note_revisions_version", sql`version >= 1`),
-	check("ck_note_revisions_source", sql`source IN ('user_edit','ai_monitoring','ai_adhoc','seed','rollback')`),
+	check("ck_note_revisions_source", sql`source IN ('user_edit','ai_monitoring','ai_adhoc','ai_work_docs','seed','rollback')`),
 	check("ck_note_revisions_refs_array", sql`jsonb_typeof(refs_json) = 'array'`),
 ]);
 
@@ -1129,3 +1159,72 @@ export const noteOfflineIdentities = pgTable("note_offline_identities", {
   digest: text().primaryKey(),
   spaceId: varchar("space_id", { length: 36 }).notNull().references(() => spaces.id, { onDelete: "cascade" }),
 });
+
+export const noteMetadataHistory = pgTable("note_metadata_history", {
+  spaceId: varchar("space_id", { length: 36 }).notNull(),
+  noteId: varchar("note_id", { length: 36 }).notNull(),
+  revision: integer().notNull(),
+  snapshot: jsonb().notNull(),
+  createdBy: varchar("created_by", { length: 36 }).references(() => users.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+}, table => [
+  unique("note_metadata_history_revision_key").on(table.spaceId, table.noteId, table.revision),
+  foreignKey({ columns: [table.noteId, table.spaceId], foreignColumns: [notes.objectId, notes.spaceId] }).onDelete("cascade"),
+]);
+
+export const noteTags = pgTable("note_tags", {
+  spaceId: varchar("space_id", { length: 36 }).notNull(),
+  noteId: varchar("note_id", { length: 36 }).notNull(),
+  tag: varchar({ length: 100 }).notNull(),
+  fromBody: boolean("from_body").default(false).notNull(),
+  manual: boolean().default(false).notNull(),
+}, table => [
+  unique("note_tags_note_tag_key").on(table.spaceId, table.noteId, table.tag),
+  index("note_tags_lookup").on(table.spaceId, table.tag, table.noteId),
+  foreignKey({ columns: [table.noteId, table.spaceId], foreignColumns: [notes.objectId, notes.spaceId] }).onDelete("cascade"),
+  check("note_tags_origin", sql`from_body OR manual`),
+]);
+
+export const noteTodos = pgTable("note_todos", {
+  spaceId: varchar("space_id", { length: 36 }).notNull(),
+  noteId: varchar("note_id", { length: 36 }).notNull(),
+  blockId: varchar("block_id", { length: 256 }).notNull(),
+  label: text().notNull(),
+  checked: boolean().notNull(),
+  dueOn: varchar("due_on", { length: 10 }),
+  taskId: varchar("task_id", { length: 36 }),
+  taskSpaceId: varchar("task_space_id", { length: 36 }),
+}, table => [
+  unique("note_todos_block_key").on(table.spaceId, table.noteId, table.blockId),
+  index("note_todos_due").on(table.spaceId, table.checked, table.dueOn),
+  foreignKey({ columns: [table.noteId, table.spaceId], foreignColumns: [notes.objectId, notes.spaceId] }).onDelete("cascade"),
+]);
+
+export const privateNoteAgentGrants = pgTable("private_note_agent_grants", {
+  spaceId: varchar("space_id", { length: 36 }).notNull(),
+  noteId: varchar("note_id", { length: 36 }).notNull(),
+  agentId: varchar("agent_id", { length: 36 }).notNull().references(() => agents.id, { onDelete: "cascade" }),
+  ownerId: varchar("owner_id", { length: 36 }).notNull().references(() => users.id, { onDelete: "cascade" }),
+  canWrite: boolean("can_write").default(false).notNull(),
+}, table => [
+  unique("private_note_agent_grants_key").on(table.spaceId, table.noteId, table.agentId),
+  foreignKey({ columns: [table.noteId, table.spaceId], foreignColumns: [notes.objectId, notes.spaceId] }).onDelete("cascade"),
+]);
+
+/** Import receipts are private to a person and destination. A changed file can
+ * create a new Note without replacing the receipt for the earlier content. */
+export const noteMarkdownImports = pgTable("note_markdown_imports", {
+	noteId: varchar("note_id", { length: 36 }).primaryKey(),
+	spaceId: varchar("space_id", { length: 36 }).notNull(),
+	userId: varchar("user_id", { length: 36 }).notNull().references(() => users.id, { onDelete: "cascade" }),
+	destination: varchar({ length: 36 }).notNull(),
+	path: varchar({ length: 512 }).notNull(),
+	digest: varchar({ length: 64 }).notNull(),
+}, table => [
+	foreignKey({
+		columns: [table.noteId, table.spaceId],
+		foreignColumns: [notes.objectId, notes.spaceId],
+		name: "note_markdown_imports_note_fkey",
+	}).onDelete("cascade"),
+	unique("note_markdown_imports_destination_path_digest").on(table.spaceId, table.userId, table.destination, table.path, table.digest),
+]);

@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { randomUUID } from "node:crypto";
 import { PROJECT_SUMMARY_DRAFT_SCHEMAS } from "@rainver/protocol";
 import type { FastifyInstance } from "fastify";
@@ -340,7 +341,7 @@ describe("projectPublicSummariesDb", () => {
             return result as unknown as QueryResult<never>;
           },
         } as Queryable;
-        return new PgProjectRepository(proxy);
+        return new PgProjectRepository(composeDatabaseReadPort(proxy));
       };
       const reset = async () => {
         await db.pool.query("DELETE FROM project_public_summary_publications WHERE project_id=$1", [PROJECT]);

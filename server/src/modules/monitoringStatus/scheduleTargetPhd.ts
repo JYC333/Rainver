@@ -1,7 +1,6 @@
 /**
  * Schedule control for one of the person's recurring PhD opportunity searches (`phd_opportunity_search`, id = the
- * search's own id; a person may keep several in one Project, ADR 0039 §3 — an older conversation's Project id still
- * addresses the person's only search there, and is refused as ambiguous once there are several), through
+ * search's own id; a person may keep several in one Project, ADR 0039 §3), through
  * the PhD Application host's own scheduler (`plugins/phdSearchSchedule.ts`), under the authority the scan and the
  * `opportunity_schedule.*` commands use: the package enabled for the person now, a writer of the bound active Project.
  *
@@ -28,12 +27,13 @@ export const phdSearchTitle = (criteria: readonly string[]) =>
 /** The search's own refusals as reasons the Agent can relay; a hidden one reads as not found. */
 const step = <T>(work: () => Promise<T>) => domainStep(work, notFound);
 
-/** The person's own search this id names: by its id, or (an older id) their only search in that Project. */
+/** The person's own search this id names (its own id, as monitoring.status.list gives it). */
 async function resolve(ctx: ScheduleTargetContext, id: string) {
   const own = (await ctx.db.query<{ project_id: string }>(`SELECT metadata_json->>'project_id' AS project_id FROM scheduler_tasks
     WHERE id::text=$1 AND task_type='phd_opportunity_search' AND space_id=$2 AND user_id=$3 AND status<>'archived'`,
   [id, ctx.turn.spaceId, ctx.turn.person])).rows[0];
-  return own ? { project: own.project_id, search: id } : { project: id, search: undefined };
+  if (!own) throw notFound();
+  return { project: own.project_id, search: id };
 }
 
 async function authorize(ctx: ScheduleTargetContext, id: string) {

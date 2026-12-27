@@ -64,13 +64,16 @@ Registry adapters declare verified state selectors and login locations in
 `acpAgents/stateBoundaries.ts`. MiniMax Code uses the shared path-bound login
 mechanism because the account identity depends on the absolute login path.
 See [Host login lifecycle](hosts.md#login-state-one-per-host--installation)
-for Linux requirements and renewal limits.
+for Linux requirements and renewal limits. A runtime is offered
+[several accounts](hosts.md#several-accounts-for-one-copy) only when it is listed in
+`NATIVE_ACCOUNT_RUNTIMES`, after its login is shown to stay in the directory Rainver chooses. Antigravity is listed, but
+each Host decides whether that holds there.
 
 Antigravity (`acp_antigravity_acp`) uses the official Google CLI’s `agy acp`
 entrypoint over ACP v1. Its install/update catalog comes from Google’s CLI
 platform manifests, including SHA-512 verification. The Host translates its
-Rainver profile selector to `--gemini-dir`, links only the native OAuth token
-file, and delivers skills through the official discovery manifest. Models and
+Rainver profile selector to `--gemini-dir`, links only the CLI's own
+[login files](hosts.md#antigravity-login-files), and delivers skills through the official discovery manifest. Models and
 configuration options remain runtime-reported; Rainver does not impersonate
 another editor to unlock model access.
 
@@ -134,6 +137,14 @@ Delivery binding must still match. Accepted, rejected and unconfirmed outcomes
 are acknowledged and audited. One submission is in flight; a lost acknowledgement
 never causes an automatic resend. Ordinary Room FIFO messages are unchanged.
 
+An ACP CLI without that extension gets the input as a second `session/prompt`
+in the same session, sent at once (`cliConversationProtocol.ts`). What it does
+with the work in progress is its own behaviour: it may cancel the earlier prompt
+and go on with the new one, or answer both. One that refuses a second prompt
+while busy gets the input as soon as its current prompt ends, in the same Run.
+A native steer answered `promptRequired` is likewise submitted as the Run's
+next prompt. The Run ends when every prompt it submitted has.
+
 The shared controller projects auth-state kinds, compaction transitions,
 OpenCode native retry deadlines and declared native subagent lifecycle into
 bounded status events. These are informational: no account detail is stored,
@@ -194,7 +205,18 @@ A resumed session that may not change models now (a full context,
 choice the requested alias names — the adapter resolved that alias to it on an
 earlier turn — is resumed as it is, attributed to that value, instead of being
 held for a handoff every turn; an alias that names no or several advertised
-choices is still held (ADR 0034 §4).
+choices is still held (ADR 0034 §4). The same holds between the symbolic
+`default` and a concrete choice when the `default` choice's description is the
+display name of exactly that one other choice: the Claude adapter reports
+`default` for a resumed session on the model `default` stands for, whichever
+choice it was started with.
+Codex resumes a thread on its own configured model and reports that one, not
+the one the thread ran on. `canApplyConversationModel` therefore allows an
+unattended Run to set the requested model when it is exactly the model the
+runtime reported to the last launch that prompted this session, on the Host's
+own login and without a fallback: the session is set back, not switched.
+Launches that failed before their prompt are passed over. Runtimes with model
+aliases are excluded, because an alias can name another model later.
 Rainver's `initialize` opts into boolean session options, so an adapter may
 advertise a toggle (Codex `fast-mode`, Claude `fast`) as `type: "boolean"`;
 the controller then sets it as `{ type: "boolean", value }`, the protocol's
@@ -234,7 +256,10 @@ authentication, rate limits, and known transient failures. Raw vendor payloads
 are not persisted. An opaque
 `-32603` alone is not evidence of a transient failure; `-32000` alone is not
 evidence of authentication failure. Authentication is non-retryable
-`runtime_auth_required`; known rate/transient failures use the existing bounded
+`runtime_auth_required`, or `runtime_account_verification_required` when
+Antigravity's whole reply is `⚠ Verification Required`: Google wants the account
+verified, so signing in again does not help, and the Host is asked for a new
+reading, which holds the link. Known rate/transient failures use the existing bounded
 Supervisor policy. A quota/auth/rate/transient refusal during resume preserves
 the stored native session; an invalid resume still clears it.
 
@@ -316,7 +341,7 @@ Reuse / Dependency Check:
    protocol. Rainver retains Run finalization, cancellation/recovery,
    artifacts, usage, tool authorization and audit ownership.
 
-At the attempt bind, `agents/noteRecall.ts` may add one related Note from
+At the attempt bind, the composed Run policy calls `agents/noteRecall.ts` to add at most one related Note from
 the current Space to the ACP reference section. Topic terms come from the
 assigned task (`noteRecallTopicTerms`): request, approval, question and
 discourse words are dropped, identifier-like words rank first, and the six
@@ -439,7 +464,9 @@ usage for SDK-owned runs. Cursor keeps its ACP Room execution path and
 reports unknown usage when the turn carries no token counts. Per-Run usage must
 come from that same execution. The subscription meter is a billing-cycle
 observation for display and refresh.
-A spec's `usage.prompt_cache_ttl_seconds` remains a preflight notice only.
+A spec's `usage.prompt_cache_ttl_seconds` drives the preflight notice,
+[account choice and the idle summary](rooms.md#conversation-accounts). Claude Code
+declares 60 minutes and Codex 30 (OpenAI's minimum since GPT-5.6).
 The accepted Gateway plan's numeric allocation estimate is diagnostic; vendor
 transcripts are never read to guess missing measurements. History is not
 rewritten by this upgrade. See [execution accounting](../architecture/EXECUTION_MODEL.md).
@@ -665,7 +692,8 @@ Independent quota allowances carry `windows[].scope` (`account`, `model`, or
 `family`). Claude's shared session/week rows remain account meters; its scoped
 weekly rows and Antigravity's model-family buckets never become a maximum-based
 account total. Antigravity exposes no overall meter, so its legacy summary
-percentages remain unknown. The server also corrects older cached Antigravity
+percentages remain unknown. Cursor's `cursor_own_models` and `cursor_other_models` sit
+beside its billing-cycle total when the plan reports them. The server also corrects older cached Antigravity
 summaries and prefers Claude's named shared meters. A refusal with independently
 scoped allowances is not itself proof that the entire login is exhausted.
 
@@ -674,11 +702,14 @@ A [recovery switch](../architecture/RUNS_AND_OUTPUTS.md#quota-recovery) changes
 only the interrupted Run's requested ACP model. Given a known current model,
 the server selects the first distinct non-default option on the same native
 CLI installation, excluding recognized aliases. A measured shared window at or above
-reserve blocks selection. For a retained conversation, selection and admission
+reserve blocks selection. Where allowances are metered apart (Antigravity's Gemini and
+third-party models, Cursor's own and other models), only a model of the other allowance
+with room is offered. For a retained conversation, selection and admission
 require a matching vendor session and known context usage at most 4,096 tokens
-and at most a quarter of the window.
+and at most a quarter of the window. A session the interrupted Run opened itself
+is not retained: the switch gives it up and the retry starts fresh.
 
-The choice preserves login, workspace, native session and other options. It authorizes
+The choice preserves login, workspace, a retained native session and other options. It authorizes
 no Host or funding change and guarantees neither the route nor vendor acceptance.
 Another refusal still counts against the Supervisor's attempt budget.
 

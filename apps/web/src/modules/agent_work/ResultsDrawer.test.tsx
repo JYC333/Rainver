@@ -1,10 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { agentAttentionApi, contentAccessApi, evolutionApi, personalMemoryGrantsApi, runsApi, spacesApi } from '../../api/client'
 import type { Run } from '../../types/api'
 import { ConversationResults } from './ConversationResults'
-import { run, workRun } from './fixtures.test-support'
+import { deferred, run, workRun } from './fixtures.test-support'
 
 vi.mock('../../api/client', async original => ({
   ...await original<typeof import('../../api/client')>(),
@@ -43,6 +43,31 @@ beforeEach(() => {
   vi.mocked(runsApi.artifacts).mockResolvedValue({ items: [], total: 0 } as never)
   vi.mocked(personalMemoryGrantsApi.listPersonalMemoryGrants).mockResolvedValue([] as never)
   vi.mocked(agentAttentionApi.conversation).mockResolvedValue(results(workRun({ agent_name: 'Builder' })))
+})
+
+describe('the results of an open drawer when the role changes', () => {
+  it.each(['its first page', 'a further page'])('start again in the new role; %s asked for before is nobody’s', async which => {
+    vi.mocked(runsApi.get).mockImplementation(async id => run({ id }))
+    const page = () => <MemoryRouter><ConversationResults spaceId="space-b" sessionId="session-b" title="Plan" /></MemoryRouter>
+    const late = deferred<never>()
+    const first = { ...results(workRun({ run_id: 'current', agent_name: 'Builder' })) as object, next_cursor: 'more' } as never
+    if (which === 'its first page') vi.mocked(agentAttentionApi.conversation).mockReturnValueOnce(late.promise)
+    else vi.mocked(agentAttentionApi.conversation).mockResolvedValueOnce(first).mockReturnValueOnce(late.promise)
+    const view = render(page())
+    const drawer = await openDrawer()
+    if (which !== 'its first page') fireEvent.click(await within(drawer).findByRole('button', { name: 'Show earlier outputs' }))
+    await waitFor(() => expect(agentAttentionApi.conversation).toHaveBeenCalledTimes(which === 'its first page' ? 1 : 2))
+    const signal = vi.mocked(agentAttentionApi.conversation).mock.calls.at(-1)![2]!.signal!
+    vi.mocked(agentAttentionApi.conversation).mockResolvedValue(results(workRun({ run_id: 'present', agent_name: 'Reviewer' })))
+    role.value = 'viewer'
+    view.rerender(page())
+    await waitFor(() => expect(runsApi.get).toHaveBeenCalledWith('present', expect.anything()))
+    expect(signal.aborted).toBe(true)
+    await act(async () => late.resolve(results(workRun({ run_id: 'old', agent_name: 'Former' }))))
+    expect(vi.mocked(runsApi.get).mock.calls.map(([id]) => id)).not.toContain('old')
+    expect(vi.mocked(agentAttentionApi.conversation).mock.calls.at(-1)![1]).toMatchObject({ cursor: null })
+    expect(within(drawer).queryByText('Former')).toBeNull()
+  })
 })
 
 describe('outputs and options of a conversation, away from its Space', () => {

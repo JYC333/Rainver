@@ -38,11 +38,18 @@ export function AssistantLauncher() {
     setUnread(false)
   }, [])
 
+  // An answer to what was asked in the panel shows late by a tenth of the wait at most. Others can come from
+  // elsewhere at any time, and are looked for now and then.
+  const usedAt = useRef(-Infinity)
   useEffect(() => {
-    if (open || host) return
+    if (open || host) return () => { usedAt.current = performance.now() }
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
+    let reading = false
     async function poll() {
+      clearTimeout(timer)
+      if (reading || document.visibilityState !== 'visible') return
+      reading = true
       try {
         const { reply_id: id } = await personalAssistantApi.latestReply(controller.signal)
         if (controller.signal.aborted) return
@@ -51,13 +58,16 @@ export function AssistantLauncher() {
       } catch {
         // Ignore a transient failure and keep the last known status.
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, 3000)
+        reading = false
+        if (!controller.signal.aborted) timer = setTimeout(poll, Math.min(30_000, Math.max(3000, (performance.now() - usedAt.current) / 10)))
       }
     }
     void poll()
+    document.addEventListener('visibilitychange', poll)
     return () => {
       controller.abort()
       clearTimeout(timer)
+      document.removeEventListener('visibilitychange', poll)
     }
   }, [open, host, setUnread])
 
@@ -69,7 +79,7 @@ export function AssistantLauncher() {
       {!host && <DialogTrigger asChild>
         <Button ref={launcher} variant="secondary" size="icon" aria-label={t('personal_assistant.title')}
           aria-describedby={!open && unread ? 'personal-assistant-unread' : undefined}
-          data-floating-launcher="personal" className="fixed bottom-[calc(8.5rem+var(--app-safe-bottom))] right-5 z-40 size-12 max-md:size-[44px] rounded-full border shadow-lg md:bottom-5 md:right-[calc(4.75rem+var(--project-content-right-inset,0px))]">
+          data-floating-launcher="personal" className="fixed bottom-[calc(5rem+var(--shell-tab-bar)+var(--app-safe-bottom))] right-5 z-40 size-12 max-md:size-[44px] rounded-full border shadow-lg md:bottom-5 md:right-[calc(4.75rem+var(--project-content-right-inset,0px))]">
           <MessageCircle className="size-5" />
           {!open && unread && <>
             <span aria-hidden="true" className="absolute right-0.5 top-0.5 size-2.5 rounded-full bg-destructive ring-2 ring-background" />

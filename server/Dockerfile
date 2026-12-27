@@ -7,41 +7,53 @@
 # This image serves the backend. The production image runs compiled JS
 # (not tsx/ts-node).
 
-# ---- server-base: online backup client for dev and runtime ---------------------
-FROM node:24.18.0-slim AS server-base
+# ---- server-base: system packages for dev and runtime --------------------------
+FROM node:26.15.1-slim AS server-base
+# Draws the text of covers whose PDF names a font without holding it, in Latin and Chinese; without one that text would
+# be missing.
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-wqy-microhei && rm -rf /var/lib/apt/lists/*
+
 # Match the PostgreSQL major used by the bundled Compose database.
 ADD --chmod=644 --checksum=sha256:0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76 https://www.postgresql.org/media/keys/ACCC4CF8.asc /etc/apt/keyrings/postgresql.asc
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && . /etc/os-release \
     && printf 'deb [signed-by=/etc/apt/keyrings/postgresql.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' "$VERSION_CODENAME" > /etc/apt/sources.list.d/pgdg.list \
-    && apt-get update && apt-get install -y --no-install-recommends postgresql-client-18 \
+    && apt-get update && apt-get install -y --no-install-recommends git postgresql-client-18 \
     && rm -f /etc/apt/sources.list.d/pgdg.list \
     && rm -rf /var/lib/apt/lists/*
 
-# ---- deps: install workspace dependencies and build the protocol package ------
-FROM server-base AS deps
+# ---- pnpm-base: the pinned pnpm and the workspace manifests --------------------
+# No compiler: the only packages with a native build are ssh2's optional speedups,
+# which reach the workspace through testcontainers and fall back to JavaScript.
+FROM server-base AS pnpm-base
 WORKDIR /app
 
 ENV PNPM_HOME=/pnpm \
     PATH=/pnpm:$PATH \
+    PNPM_CONFIG_STORE_DIR=/pnpm/cache/store \
+    PNPM_CONFIG_CACHE_DIR=/pnpm/cache/metadata \
     PNPM_CONFIG_FETCH_RETRIES=5 \
     PNPM_CONFIG_FETCH_RETRY_MINTIMEOUT=20000 \
     PNPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=120000
-RUN corepack enable
+COPY package.json ./
+# Node no longer ships Corepack; `packageManager` still names the one version.
+RUN npm install -g "$(node -p "require('./package.json').packageManager.split('+')[0]")"
 
-# Build toolchain for native modules in the dependency tree.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git python3 make g++ util-linux \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
+COPY pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
 COPY packages/protocol/package.json ./packages/protocol/
 COPY packages/folder-read/package.json ./packages/folder-read/
 COPY packages/outbound-guard/package.json ./packages/outbound-guard/
 COPY packages/reader-document/package.json ./packages/reader-document/
 COPY server/package.json ./server/
 COPY apps/web/package.json ./apps/web/
-RUN pnpm install --frozen-lockfile \
+
+# ---- deps: install workspace dependencies and build the workspace packages ----
+# The server, web and sandbox images share one cache by its id. It keeps the
+# downloads and pnpm's record that this lockfile passed the supply-chain check,
+# which otherwise asks the registry about every package in it on each install.
+FROM pnpm-base AS deps
+RUN --mount=type=cache,id=rainver-pnpm,target=/pnpm/cache \
+    pnpm install --frozen-lockfile \
     --filter @rainver/protocol \
     --filter @rainver/folder-read \
     --filter @rainver/outbound-guard \
@@ -108,26 +120,10 @@ HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
 
 CMD ["node", "dist/index.js"]
 
-# ---- prod-deps: production node_modules (with native builds) -------------------
-FROM node:24.18.0-slim AS prod-deps
-WORKDIR /app
-
-ENV PNPM_HOME=/pnpm \
-    PATH=/pnpm:$PATH
-RUN corepack enable
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates python3 make g++ \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
-COPY packages/protocol/package.json ./packages/protocol/
-COPY packages/folder-read/package.json ./packages/folder-read/
-COPY packages/outbound-guard/package.json ./packages/outbound-guard/
-COPY packages/reader-document/package.json ./packages/reader-document/
-COPY server/package.json ./server/
-COPY apps/web/package.json ./apps/web/
-RUN pnpm install --prod --frozen-lockfile \
+# ---- prod-deps: production node_modules ----------------------------------------
+FROM pnpm-base AS prod-deps
+RUN --mount=type=cache,id=rainver-pnpm,target=/pnpm/cache \
+    pnpm install --prod --frozen-lockfile \
     --filter @rainver/protocol \
     --filter @rainver/folder-read \
     --filter @rainver/outbound-guard \
@@ -142,10 +138,6 @@ ENV NODE_ENV=production
 # pulled image is. A local build leaves it empty and the status stays null.
 ARG RAINVER_BUILD_SHA=""
 ENV APP_VERSION=${RAINVER_BUILD_SHA}
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git \
-    && rm -rf /var/lib/apt/lists/*
 
 COPY packages/protocol/package.json ./packages/protocol/package.json
 COPY --from=deps /app/packages/protocol/dist ./packages/protocol/dist
@@ -179,8 +171,9 @@ USER node
 ENV HOME=/home/node
 
 # Check dependency resolution and plugin artifact access as the runtime user.
-RUN pg_dump --version \
-    && node --input-type=module -e "await import('@rainver/outbound-guard'); await import('@rainver/reader-document'); await import('./dist/modules/plugins/builtInPlugins.js')"
+RUN pg_dump --version && flock --version \
+    && node --input-type=module -e "await import('@rainver/outbound-guard'); await import('@rainver/reader-document'); await import('./dist/modules/plugins/builtInPlugins.js')" \
+    && node -e "process.exit(require('@napi-rs/canvas').GlobalFonts.families.length ? 0 : 1)"
 
 EXPOSE 8010
 

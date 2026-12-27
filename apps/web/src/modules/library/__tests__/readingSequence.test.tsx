@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('../../../api/client', () => ({ informationDigestsApi: { reading: vi.fn(), readingState: vi.fn() } }))
+vi.mock('../../../api/client', () => ({ allSpacesApi: { reading: vi.fn() }, informationDigestsApi: { reading: vi.fn(), readingState: vi.fn() } }))
 vi.mock('../../../core/spaceNav', async () => {
   const { Link, useNavigate } = await import('react-router-dom')
   return { SpaceLink: Link, useSpaceNavigate: useNavigate }
@@ -10,7 +10,7 @@ vi.mock('../../../core/spaceNav', async () => {
 const toasts = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), message: vi.fn() }))
 vi.mock('sonner', () => ({ toast: toasts }))
 
-import { informationDigestsApi } from '../../../api/client'
+import { allSpacesApi, informationDigestsApi } from '../../../api/client'
 import { neighbours, readingReturnFor, readingSequenceFor, saveReadingReturn, saveReadingSequence, type ReadingSequence, type SequenceEntry } from '../readingSequence'
 import { ReadingSequenceNav } from '../ReadingSequenceNav'
 import { readingReturnTo } from '../readingLinks'
@@ -269,5 +269,54 @@ describe('optional article swipes', () => {
     touch(paragraph, 'pointerdown', 200); touch(paragraph, 'pointerup', 20)
     expect(screen.getByTestId('where')).toHaveTextContent('/library/items/b')
     expect(informationDigestsApi.readingState).not.toHaveBeenCalled()
+  })
+})
+
+describe('a Reading list over all Spaces', () => {
+  it('opens each neighbour in its own Space and carries on with the list of all Spaces', async () => {
+    const returnTo = '/library/reading'
+    saveReadingSequence({ ...sequence([entry('a', { space_id: 'space-a' }), entry('b', { space_id: 'space-b' })], 'all-cursor'), spaceId: 'all', returnTo, query: { view: 'pending' } })
+    vi.mocked(allSpacesApi.reading).mockResolvedValue({ items: [{ ...readingItem('c'), space_id: 'space-a' }], total: 3, next_cursor: null, spaces: [] } as never)
+    render(<MemoryRouter><ReadingSequenceNav userId="reader-user" spaceId="space-b" listScope="all" itemId="b" changeId={null} returnTo={returnTo} /><Where /></MemoryRouter>)
+    expect(screen.getByRole('link', { name: 'Previous item' })).toHaveAttribute('href', '/spaces/space-a/library/items/a?from=library&returnTo=%2Flibrary%2Freading&all=1')
+    fireEvent.click(screen.getByRole('button', { name: 'Next item' }))
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/spaces/space-a/library/items/c?from=library&returnTo=%2Flibrary%2Freading&all=1'))
+    expect(allSpacesApi.reading).toHaveBeenCalledWith(expect.objectContaining({ cursor: 'all-cursor' }))
+    expect(informationDigestsApi.reading).not.toHaveBeenCalled()
+  })
+  const all = (entries: SequenceEntry[], next_cursor: string | null = null) => ({ ...sequence(entries, next_cursor), spaceId: 'all', returnTo: '/library/reading', query: { view: 'pending' as const } })
+  const open = (itemId: string, spaceId: string, spaceIds?: string[]) => render(<MemoryRouter><ReadingSequenceNav userId="reader-user" spaceId={spaceId} listScope="all" spaceIds={spaceIds} itemId={itemId} changeId={null} returnTo="/library/reading" /><Where /></MemoryRouter>)
+  const kept = (itemId: string) => readingSequenceFor('reader-user', 'all', '/library/reading', at(itemId))
+
+  it('goes on to the copy of the same material in another Space', async () => {
+    saveReadingSequence(all([entry('a', { space_id: 'space-a', key: 'capture:same' })], 'all-cursor'))
+    vi.mocked(allSpacesApi.reading).mockReset().mockResolvedValue({ items: [
+      { ...readingItem('a'), key: 'capture:same', space_id: 'space-a' }, { ...readingItem('b'), key: 'capture:same', space_id: 'space-b' },
+    ], total: 2, next_cursor: null, spaces: [] } as never)
+    open('a', 'space-a')
+    fireEvent.click(screen.getByRole('button', { name: 'Next item' }))
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/spaces/space-b/library/items/b?'))
+    expect(kept('b')?.entries.map(row => row.source_item_id)).toEqual(['a', 'b'])
+  })
+
+  it('does not offer a kept row of a Space the person is no longer in', () => {
+    saveReadingSequence(all([entry('gone', { space_id: 'space-x' }), entry('a', { space_id: 'space-a' }), entry('gone-2', { space_id: 'space-x' }), entry('b', { space_id: 'space-b' })]))
+    open('a', 'space-a', ['space-a', 'space-b'])
+    expect(screen.queryByRole('link', { name: 'Previous item' })).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Next item' })).toHaveAttribute('href', expect.stringContaining('/spaces/space-b/library/items/b?'))
+  })
+
+  it('drops every kept neighbour when the server says the list changed, but keeps them through a lost connection', async () => {
+    saveReadingSequence(all([entry('gone', { space_id: 'space-x' }), entry('a', { space_id: 'space-a' })], 'all-cursor'))
+    vi.mocked(allSpacesApi.reading).mockReset().mockRejectedValueOnce(new TypeError('offline')).mockRejectedValueOnce(Object.assign(new Error('changed'), { status: 409 }))
+    open('a', 'space-a')
+    fireEvent.click(screen.getByRole('button', { name: 'Next item' }))
+    await waitFor(() => expect(toasts.error).toHaveBeenCalledTimes(1))
+    expect(screen.getByRole('link', { name: 'Previous item' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Next item' }))
+    expect(await screen.findByRole('button', { name: 'Return to the reading list to continue' })).toBeDisabled()
+    expect(screen.queryByRole('link', { name: 'Previous item' })).not.toBeInTheDocument()
+    expect(toasts.error).toHaveBeenCalledTimes(1)
+    expect(kept('a')).toMatchObject({ entries: [{ source_item_id: 'a' }], next_cursor: null })
   })
 })

@@ -49,16 +49,25 @@ The current engine supports:
   `ValidationRecipe` or Project Folder Execution Config, sent to the execution
   host that holds the Run's workspace as a `command_run` frame and executed
   without a shell, with bounded timeout/output and a minimal environment.
-  Overflow is an error, never successful partial evidence. On the built-in
-  host the daemon wraps them in a bubblewrap namespace with no network; on a
-  paired host they run natively with that machine's network access,
-  which is what makes verification available there.
+  Overflow is `failed`, never successful partial evidence. The frame sets no
+  `isolation`. The built-in host wraps each command in a bubblewrap namespace
+  of its own, not the Run's: the main workspace is writable, a `read`
+  attachment is read-only, and there is no network. A paired host runs the
+  command natively under its owner's trust, with that machine's network access,
+  which is what makes verification available there. Only when an attachment is
+  `read` does it use the same kind of namespace, and then it never falls back to
+  a native run. If a namespace cannot be set up, on either kind of host, the
+  command does not run. A check of these four types is then `error`, and so is
+  `file_exists`, whether the host cannot provide or prepare the namespace or
+  bubblewrap ends, or is stopped for what it prints, before it is built. If the
+  check's time limit stops it before that, these four types are `failed`, as for
+  any time limit, and `file_exists` is `error`. If it is built and only the
+  command cannot be executed in it, the check is `failed`.
 
 A recipe's argv is executed on that host, so a recipe is code rather than data
-(B13): on the built-in host inside the Run's namespace, on a paired host
-natively under its owner's trust. The engine refuses shell metacharacters, but
-that bounds nothing for a `spawn` without a shell — what bounds it is who may
-author a recipe, which is Project write access.
+(B13). The engine refuses shell metacharacters, but that bounds nothing for a
+`spawn` without a shell — what bounds it is who may author a recipe, which is
+Project write access.
 
 - `file_exists`, `file_changed`, `diff_scope`, `no_forbidden_change`: asked of
   the host the same way — `test -e` and `git diff`/`git status` through that
@@ -107,6 +116,112 @@ Root and integration verification are implemented by the Plan graph layer.
 Integration nodes verify completed dependency evaluations, while the root
 records dependency closure, child evaluation, and cross-node output-shape
 checks before it can become succeeded.
+
+## Reuse in automatic merges
+
+For a configured conversation merge or a person's explicit one-time Git
+check selection, `conversationPlanReader` omits inherited
+Folder commands and the Folder's default recipe. It preserves explicit Run
+requirements, named recipe references and forbidden paths. It adds
+`git diff --check HEAD~1 HEAD --` over the controlled candidate's complete
+delta from its first parent (the target) and any selected affected or full
+commands. The same declarations feed command receipts and the plan check
+before finish. A changed policy invalidates the selection. Quick mode reports
+basic verification. Optional [post-merge checks](../COMMANDS.md#conversation-merge-checks)
+run separately and never authorize publication.
+
+An automatic background merge may be verified more than once for one tree: its
+candidate was already checked [before the click](../modules/hosts.md), the
+server restarts, or publication waits for the person's local edits and they
+click again. `verifyTaskWorkspace` accepts `reuse` for this. The integration
+keeps a `verification_receipt` in its private `detail_json`, written only when
+the engine itself saw a command pass. An Agent's attestation, a Run's earlier
+verification or a patch comparison never creates one.
+
+The receipt's subject is a hash of the requester, Space, workspace generation,
+source, base, target ref and commit, exact candidate tree, mounts with their
+checkpoint commits, and the Host's identity, platform, daemon and tool
+versions. When the Host cannot name the tree there is no subject, so no command
+runs: it could not be recorded, and the next round would not know what it left
+behind. A merge reads again, at most three times, then stops for the
+person with `integration_candidate_unidentified`; the check before the click
+fails instead. The receipt expires 30 minutes after its first command. The engine matches the
+commands and their configuration by fingerprint and order:
+
+- in the same candidate worktree, the unbroken leading run of passed commands is
+  skipped and the rest run. The receipt also names a command that `started`
+  without a recorded pass. A merge stays in the worktree only while the receipt
+  applies and all commands that ran there passed and are a leading part of the
+  current list (`candidateFitsCommands`); otherwise it continues in a clean
+  candidate, because their leftovers could mask a failure. So a restart between
+  commands resumes in place, and one after a failed command does not. A command
+  that was still running is [asked for again](#interrupted-commands) first;
+- in a new worktree, only the complete unchanged list is reused, because a
+  later command may need what an earlier one built;
+- file and git checks always run. In a new worktree a missing `file_exists`
+  path after a reuse runs every command again, because a skipped command may
+  have built it. No other failure repeats commands that passed.
+
+A target move normally changes the tree, so everything runs again. Recipes do
+not declare which paths a command reads, so the engine does not infer that an
+unrelated change leaves a result valid. Authority, egress, seal and target
+checks are never covered by a receipt.
+
+### Interrupted commands
+
+A Host reporting `verification_command_receipts` runs an automatic merge's
+`command_run` through its [command journal](../modules/hosts.md#host-commands-hostshostcommandsts-hostcommandworkerts-daemon-srchostcommandjournalts)
+under a `command_id` derived from the attempt, the receipt's subject, the
+position and the command. The receipt marks such a `started` command
+`answerable`. After a server restart, lost connection or expired wait, the next
+round sends the identical frame: the Host joins the running command or returns
+its stored result, and never starts it twice. The commands before it stay
+passed and only the rest run. This needs the same worktree, the same subject,
+an unexpired receipt and the command still next in the list. The Host keeps
+these results for 24 hours.
+
+A round without a result is `unanswered`, never a pass or a check failure, and
+no Agent starts for it:
+
+| What is known | What the merge does |
+|---|---|
+| The Host still runs the command, is offline, or has not stored its result yet (`waiting`) | Job deferred 30 s, then asked again; at most `verificationWaits` answers from an online Host |
+| The daemon died during the command, the Host is older and the answer was lost, or the receipt no longer applies (`lost`) | Every command runs in a clean candidate; the third such end stops for the person with `integration_verification_interrupted` |
+| The command reached its own time limit | Once more in a clean candidate (`verificationTimeouts`); a second time it counts as failed and passes to the Agent |
+
+A command's time limit is not extended by any of this. The passed commands of a
+`lost` round are not carried into the new candidate, since recipes do not say
+which later command needs what an earlier one built.
+
+Reuse / Dependency Check: the Host command journal, its frame and replay rules,
+the verification receipt, candidate replacement and Job deferral are the
+existing ones. The additions are one frame type in the journal, one capability
+and three counters. No new dependency, table or executor.
+
+Checks before the click write the same receipt on the batch, for the candidate
+the merge then takes over. The merge computes the subject again from current
+state, so a different person, generation, source, base, target, tree, mount
+layout or Host environment, or an expired receipt, answers nothing.
+Such a run may only be continued when every command in it passed.
+`verification.coverage` holds `commands`, `reused` and `reason`:
+`earlier_results_apply`, `remaining_commands_run`,
+`earlier_results_do_not_apply` or `no_earlier_results`.
+
+These merges verify with `unattended`. At least one declared command is
+required: file and git checks alone answer `not_required`, also when the
+commands disappear after the click. The first check that does not pass ends the
+round and the rest are reported as skipped, so a broken install is not repeated
+by every command. The caller passes the plan it decided on as `approved_plan`;
+if the declarations the engine reads differ, it answers `plan_changed` before
+any command, file or git check reaches the Host. Every other outcome carries `plan`, a hash of all effective
+workspace declarations in order. Immediately before `finish`, inside the
+Folder's publication lock, the integration compares it with
+`workspaceVerificationPlan`. A difference discards the result and verifies
+again, in the same candidate when commands were only appended and in a clean one
+otherwise; after three changes in one click the merge stops with
+`integration_verification_keeps_changing`. Configuration writes do not take that
+lock, so an edit committed while `finish` is already on its way to the Host
+applies from the next merge.
 
 ## Evaluation contract
 

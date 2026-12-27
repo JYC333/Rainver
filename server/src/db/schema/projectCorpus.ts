@@ -2,8 +2,7 @@ import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, 
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { extractedEvidence, spaceObjects } from "./knowledge.js";
-import { projects } from "./projects.js";
-import { sourceConnections, sourceItems, sourcePostProcessingItemDecisions } from "./sources.js";
+import { projects, sourceConnections, sourceItems, sourcePostProcessingItemDecisions } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
 
 export const projectCorpusItems = pgTable("project_corpus_items", {

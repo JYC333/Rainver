@@ -1,10 +1,17 @@
 import type { ContentVisibility } from "../access/contentAccessTypes.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 interface ContextTaintInput {
   ownerUserId: string | null;
   visibility: ContentVisibility;
   /** The live delivery authorizer proved this is part of the Room's own turn. */
   roomTurnBaseline?: boolean;
+  /**
+   * The Project's work documents given to a Room turn, which the live gate proved everyone who reads the answer
+   * reads. Not the turn's own words, so such a reply never leaves the Space on `room_reply_baseline_only`; nor
+   * anything its readers lack, so what the turn says is still its conversation's (`isRoomTurnProjectContent`).
+   */
+  projectDocuments?: boolean;
   /**
    * This item only names the owner of a plugin read recorded in the same write (`pluginReads`), whose
    * provenance that entry carries. Any other item, including one whose writer does not say, is ordinary content.
@@ -25,7 +32,7 @@ interface ContextTaintInput {
  */
 export const TURN_FRAMING_SOURCE_TYPES: ReadonlySet<string> = new Set([
   "message", "run_request", "room_recipient_instruction", "room_routing_instruction", "run_instruction", "supervisor_retry",
-  "run_group_agent_identity", "agent_version", "project_instruction_version", "project_brief_version",
+  "run_group_agent_identity", "agent_version", "project_instruction_version", "project_brief_version", "project_work_docs",
   "role_system_skill", "system_data_pack", "skill_package_binding", "work_context_setup", "session", "semantic_checkpoint",
 ]);
 
@@ -54,6 +61,11 @@ interface RunContextTaintSummary {
   personal_memory_grant_ids: string[];
   /** Absence on older summaries means the origin of their input visibility is unknown. */
   room_reply_baseline_only?: boolean;
+  /**
+   * Recorded only once the Run was given the Project's work documents: whether they and its own Room turn are all it
+   * holds. Merge-only like the baseline: any later input makes it false.
+   */
+  room_turn_project_content_only?: boolean;
   /** Personal/sensitive plugin reads (ADR 0030). Merge-only: no writer removes an entry. */
   plugin_reads?: PluginReadTaint[];
 }
@@ -219,15 +231,28 @@ export function parseRunContextTaint(value: unknown): RunContextTaintSummary | n
     personal_memory_grant_ids: stringArray(row.personal_memory_grant_ids),
     ...pluginReadsOf(row.plugin_reads),
     ...(row.room_reply_baseline_only === undefined ? {} : { room_reply_baseline_only: isRoomReplyBaseline(row) }),
+    ...(row.room_turn_project_content_only === undefined ? {} : { room_turn_project_content_only: row.room_turn_project_content_only === true && isRoomTurnProjectContent(row) }),
   };
 }
 
 /** Requires positive provenance and a complete summary before a Room reply may leave the Space. */
 export function isRoomReplyBaseline(value: unknown): boolean {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const row = value as Record<string, unknown>;
-  return row.schema_version === 1 && isVisibility(row.narrowest_visibility)
-    && row.room_reply_baseline_only === true
+  return optionalObject(value)?.room_reply_baseline_only === true && unmixedRoomTurn(value);
+}
+
+/**
+ * Whether all the Run held is already its conversation's: its own Room turn, and at most the Project work documents
+ * everyone who reads that conversation reads. It decides who may read what the turn says inside the Project, never
+ * whether a reply may leave the Space.
+ */
+export function isRoomTurnProjectContent(value: unknown): boolean {
+  const row = optionalObject(value);
+  return (row?.room_reply_baseline_only === true || row?.room_turn_project_content_only === true) && unmixedRoomTurn(value);
+}
+
+function unmixedRoomTurn(value: unknown): boolean {
+  const row = optionalObject(value);
+  return row !== null && row.schema_version === 1 && isVisibility(row.narrowest_visibility)
     && Array.isArray(row.input_owner_user_ids)
     && row.input_owner_user_ids.every((owner) => typeof owner === "string" && owner.length > 0)
     // Every owner list it carries must be well formed: a malformed one makes the summary incomplete (`sensitiveTaintEntries`).
@@ -383,6 +408,14 @@ function mergedRunContextTaint(
       ...current.personal_memory_grant_ids,
     ]),
   };
+  if (previous?.room_turn_project_content_only !== undefined || input.items.some((item) => item.projectDocuments === true)) {
+    summary.room_turn_project_content_only = input.items.length > 0
+      && (previous === null || previous.room_reply_baseline_only === true || previous.room_turn_project_content_only === true)
+      && input.items.every((item) => item.roomTurnBaseline === true || item.projectDocuments === true)
+      && !current.non_instructing_owner_user_ids.length
+      && !current.personal_memory_grant_ids.length
+      && !input.pluginReads?.length;
+  }
   const pluginReads = mergePluginReads([...(previous?.plugin_reads ?? []), ...(input.pluginReads ?? [])]);
   if (pluginReads.length) summary.plugin_reads = pluginReads;
   return summary;
@@ -500,9 +533,12 @@ const readKey = (read: SensitiveConversationRead) =>
  * entry its old list names must be found there with the same owner; older
  * shared text cannot be checked, and malformed metadata of any kind is never
  * read as "no reads": each makes the answer incomplete.
+ *
+ * `until`: only what the conversation held by then — its Runs started and messages written no later. What a copied
+ * reference carries is always answered whole.
  */
-export async function sensitiveConversationReads(db: Queryable, spaceId: string, sessionId: string): Promise<SensitiveConversationReads> {
-  const state = { complete: true, held: new Map<string, Map<string, SensitiveConversationRead>>(), answeredBy: new Set<string>() };
+export async function sensitiveConversationReads(db: Queryable, spaceId: string, sessionId: string, options: { until?: string | null } = {}): Promise<SensitiveConversationReads> {
+  const state = { root: sessionId, until: options.until ?? null, complete: true, held: new Map<string, Map<string, SensitiveConversationRead>>(), answeredBy: new Set<string>() };
   const reads = await collectConversationReads(db, spaceId, sessionId, state);
   if (reads.size > SENSITIVE_READS_LIMIT || !await stillAnswerable(db, spaceId, state.answeredBy)) state.complete = false;
   return { reads: [...reads.values()].slice(0, SENSITIVE_READS_LIMIT), complete: state.complete };
@@ -511,14 +547,14 @@ export async function sensitiveConversationReads(db: Queryable, spaceId: string,
 /** One conversation's reads with those of the sources its old references are checked against (memoized; a cycle sees what is collected so far). */
 async function collectConversationReads(
   db: Queryable, spaceId: string, sessionId: string,
-  state: { complete: boolean; held: Map<string, Map<string, SensitiveConversationRead>>; answeredBy: Set<string> },
+  state: { root: string; until: string | null; complete: boolean; held: Map<string, Map<string, SensitiveConversationRead>>; answeredBy: Set<string> },
 ): Promise<Map<string, SensitiveConversationRead>> {
   const known = state.held.get(sessionId);
   if (known) return known;
   if (state.held.size >= LEGACY_REFERENCE_HOPS_LIMIT) { state.complete = false; return new Map(); }
   const held = new Map<string, SensitiveConversationRead>();
   state.held.set(sessionId, held);
-  const own = await conversationOwnReads(db, spaceId, sessionId, state.answeredBy);
+  const own = await conversationOwnReads(db, spaceId, sessionId, state.answeredBy, sessionId === state.root ? state.until : null);
   if (!own.complete) state.complete = false;
   for (const read of own.reads) held.set(readKey(read), read);
   for (const legacy of own.legacyReferences) {
@@ -576,9 +612,9 @@ async function stillAnswerable(db: Queryable, spaceId: string, sourceIds: Readon
 interface LegacyReference { sourceId: string; sourceExists: boolean; recorded: SensitiveConversationRead[] }
 
 /** One conversation's reads (Runs, shared text, references) and its old references to check against their source. */
-async function conversationOwnReads(db: Queryable, spaceId: string, sessionId: string, answeredBy: Set<string>): Promise<{ reads: SensitiveConversationRead[]; complete: boolean; legacyReferences: LegacyReference[] }> {
+async function conversationOwnReads(db: Queryable, spaceId: string, sessionId: string, answeredBy: Set<string>, until: string | null): Promise<{ reads: SensitiveConversationRead[]; complete: boolean; legacyReferences: LegacyReference[] }> {
   const fromRuns = runReadsFromRows((await db.query<RunReadsRow>(
-    `${RUN_READS_SELECT} WHERE r.space_id=$1 AND r.session_id=$2 AND r.context_taint_json IS NOT NULL`, [spaceId, sessionId],
+    `${RUN_READS_SELECT} WHERE r.space_id=$1 AND r.session_id=$2 AND r.context_taint_json IS NOT NULL AND ($3::timestamptz IS NULL OR r.created_at<=$3)`, [spaceId, sessionId, until],
   )).rows);
   let complete = fromRuns.complete;
   const reads = [...fromRuns.reads];
@@ -593,8 +629,9 @@ async function conversationOwnReads(db: Queryable, spaceId: string, sessionId: s
                     CASE WHEN m.role='system' AND m.metadata_json->>'room_display'='reference' THEN m.metadata_json->'reference' ELSE m.metadata_json END AS record
                FROM messages m
               WHERE m.space_id=$1 AND m.session_id=$2
+                AND ($3::timestamptz IS NULL OR m.created_at<=$3)
                 AND ((m.role='system' AND m.metadata_json->>'room_display'='reference') OR m.metadata_json->>'shared_from'='private_gmail_summary')) x`,
-    [spaceId, sessionId],
+    [spaceId, sessionId, until],
   )).rows;
   const legacy: { sourceId: string; recorded: SensitiveConversationRead[] }[] = [];
   for (const row of records) {
@@ -799,8 +836,8 @@ function runSourceFacts(taint: RunContextTaintSummary, instructingUserId: string
  * (`conversationInheritance`). This holds on its own, also where the reads aggregate stops at a recorded copy and
  * never visits the conversation this one follows.
  */
-export async function conversationSourceFacts(db: Queryable, spaceId: string, sessionId: string): Promise<ConversationSourceFacts & { complete: boolean }> {
-  const state = { complete: true, held: new Map<string, FactsAccumulator>(), answeredBy: new Set<string>() };
+export async function conversationSourceFacts(db: Queryable, spaceId: string, sessionId: string, options: { until?: string | null } = {}): Promise<ConversationSourceFacts & { complete: boolean }> {
+  const state = { root: sessionId, until: options.until ?? null, complete: true, held: new Map<string, FactsAccumulator>(), answeredBy: new Set<string>() };
   const held = await collectConversationFacts(db, spaceId, sessionId, state);
   const facts: ConversationSourceFacts = {
     ordinaryOwnerUserIds: sortedUnique(held.owners), personalMemoryGrantIds: sortedUnique(held.grants), personalReads: mergePluginReads(held.personal),
@@ -821,17 +858,18 @@ function addFacts(into: FactsAccumulator, facts: ConversationSourceFacts | Facts
 
 /** One conversation's facts with those of the sources its old references are answered by (memoized; a cycle sees what is collected so far). */
 async function collectConversationFacts(
-  db: Queryable, spaceId: string, sessionId: string, state: { complete: boolean; held: Map<string, FactsAccumulator>; answeredBy: Set<string> },
+  db: Queryable, spaceId: string, sessionId: string, state: { root: string; until: string | null; complete: boolean; held: Map<string, FactsAccumulator>; answeredBy: Set<string> },
 ): Promise<FactsAccumulator> {
   const known = state.held.get(sessionId);
   if (known) return known;
   if (state.held.size >= LEGACY_REFERENCE_HOPS_LIMIT) { state.complete = false; return { owners: [], grants: [], personal: [] }; }
   const held: FactsAccumulator = { owners: [], grants: [], personal: [] };
   state.held.set(sessionId, held);
+  const until = sessionId === state.root ? state.until : null;
   const runs = (await db.query<{ taint: unknown; taint_type: string | null; instructing_user_id: string | null }>(
     `SELECT context_taint_json AS taint, jsonb_typeof(context_taint_json) AS taint_type,
             COALESCE(instructed_by_user_id, owner_user_id) AS instructing_user_id
-       FROM runs WHERE space_id=$1 AND session_id=$2 AND context_taint_json IS NOT NULL`, [spaceId, sessionId],
+       FROM runs WHERE space_id=$1 AND session_id=$2 AND context_taint_json IS NOT NULL AND ($3::timestamptz IS NULL OR created_at<=$3)`, [spaceId, sessionId, until],
   )).rows;
   const parsed = runs.map((row) => ({ row, taint: parseRunContextTaint(row.taint) }));
   const attachers = parsed.some(({ taint }) => taint && needsAttachmentHistory(taint))
@@ -851,8 +889,9 @@ async function collectConversationFacts(
                     CASE WHEN m.role='system' AND m.metadata_json->>'room_display'='reference' THEN m.metadata_json->'reference' ELSE m.metadata_json END AS record
                FROM messages m
               WHERE m.space_id=$1 AND m.session_id=$2
+                AND ($3::timestamptz IS NULL OR m.created_at<=$3)
                 AND ((m.role='system' AND m.metadata_json->>'room_display'='reference') OR m.metadata_json->>'shared_from'='private_gmail_summary')) x`,
-    [spaceId, sessionId],
+    [spaceId, sessionId, until],
   )).rows;
   const legacy: string[] = [];
   for (const row of copies) {

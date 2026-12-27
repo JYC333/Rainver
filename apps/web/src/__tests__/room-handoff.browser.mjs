@@ -184,7 +184,7 @@ for (const [width, locale, theme] of [[1280, 'en', 'dark'], [390, 'zh-CN', 'ligh
           case '/me/timeline': case '/me/pending': case '/agents': return json([])
           case '/me/keyboard-shortcuts/voice_record': return json({ binding: 'default' })
           case '/conversation-inputs/voice': return json({ available: false })
-          case '/plugins/effective': return json({ plugins: {} })
+          case '/me/plugins/effective': return json({ spaces: [] })
           // What the composer's mention menu offers besides the Room's Agents: nothing here.
           case '/skills/available': return json([])
           case `/sessions/${conversation.id}/input-files`: return json({ items: [], truncated: false })
@@ -195,7 +195,7 @@ for (const [width, locale, theme] of [[1280, 'en', 'dark'], [390, 'zh-CN', 'ligh
             if (space === personal.id && personalRefuses) return json({ detail: 'Unavailable' }, 503)
             return json(pageOf(space === team.id ? [room] : [personalRoom]))
           case '/projects': return json(pageOf(space === team.id ? [project] : [{ ...project, id: 'notes-project', space_id: personal.id, name: 'Notes' }]))
-          case '/rooms/pending-approvals': case '/proposals': return json(pageOf([]))
+          case '/rooms/pending-approvals': case '/proposals': case '/me/lists/proposals': return json(pageOf([]))
           case `/projects/${project.id}`: return json(project)
           case `/projects/${project.id}/overview`: return json({ project, brief: null, attention: [] })
           case `/projects/${project.id}/readers`: return json({ readers: [] })
@@ -286,8 +286,9 @@ for (const [width, locale, theme] of [[1280, 'en', 'dark'], [390, 'zh-CN', 'ligh
       await page.keyboard.insertText('Check the 2025 surveys')
       const send = page.getByRole('button', { name: L.send, exact: true })
       for (let attempt = 0; attempt < 70 && !(await send.isEnabled().catch(() => false)); attempt += 1) await page.waitForTimeout(100)
+      const sentReadBack = page.waitForResponse(response => response.url().includes('message_id=sent-message'))
       await send.click()
-      await page.waitForResponse(response => response.url().includes('message_id=sent-message'))
+      await sentReadBack
       assert.equal(writes.length, 1)
       assert.equal(writes[0].path, '/actions/room.message.send')
       assert.equal(writes[0].body.session_id, conversation.id)
@@ -321,6 +322,9 @@ for (const [width, locale, theme] of [[1280, 'en', 'dark'], [390, 'zh-CN', 'ligh
       await again.getByRole('option', { name: 'Literature Reviewer' }).click()
       await shot('again-entry')
       await again.getByRole('link', { name: L.open }).click()
+      // The closing Assistant hands focus back to its button; typing starts only after that.
+      await again.waitFor({ state: 'hidden' })
+      if (width !== 390) await page.getByRole('button', { name: L.assistant, exact: true }).and(page.locator(':focus')).waitFor()
       await page.getByText(L.recipient, { exact: true }).waitFor()
       await page.waitForURL(url => !url.search.includes('recipient='))
       const address = new URL(page.url()).searchParams
@@ -332,6 +336,7 @@ for (const [width, locale, theme] of [[1280, 'en', 'dark'], [390, 'zh-CN', 'ligh
       await shot('again-room')
       await field.click()
       await page.keyboard.insertText('Compare with the 2024 list')
+      assert.equal((await field.innerText()).trim(), 'Compare with the 2024 list')
       // Undone and redone in the real editor: the text is the same, but an undo or redo can bring back anything the
       // editor ever held, so the send describes it as not typed (a description only: it admits or refuses nothing).
       await page.keyboard.press('ControlOrMeta+z')
@@ -384,8 +389,9 @@ for (const [width, locale, theme] of [[1280, 'en', 'dark'], [390, 'zh-CN', 'ligh
       await page.getByText('Chapter 2 sources').first().waitFor()
       assert.equal(writes.length, 3, 'nothing more was sent')
       await shot('back')
-      // Only the shell's and the Room's ambient reads, which the page shows without, were left unanswered.
-      assert.deepEqual([...unmatched].filter(path => !/\/(agent-attention|reading|retrieval-settings|workspace-changes)|project_binding/.test(path)), [])
+      // Only the shell's and the Room's ambient reads, which the page shows without, were left unanswered,
+      // and the first page of the conversation that is gone: it is asked for beside the Room, and never shown.
+      assert.deepEqual([...unmatched].filter(path => !/\/(gone-session\/messages|agent-attention|reading|retrieval-settings|workspace-changes)|project_binding/.test(path)), [])
 
       // The Room's older conversations failing for the moment leave the open conversation and its
       // composer in place, said beside the list with a retry of the list alone.
@@ -452,7 +458,8 @@ for (const [width, locale, theme] of [[1280, 'en', 'dark'], [390, 'zh-CN', 'ligh
       const more = first.getByRole('button', { name: L.moreConversations, exact: true })
       for (let pages = 1; pages < 3; pages += 1) {
         await more.click()
-        for (let attempt = 0; attempt < 50 && (await more.count()) && !(await more.isEnabled()); attempt += 1) await page.waitForTimeout(100)
+        // Read at once: the last page takes the button away, possibly between two questions about it.
+        for (let attempt = 0; attempt < 50 && (await more.evaluateAll(buttons => buttons.some(button => button.disabled))); attempt += 1) await page.waitForTimeout(100)
       }
       await more.waitFor({ state: 'detached' })
       await first.getByRole('button', { name: L.conversation, exact: true }).click()

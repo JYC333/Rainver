@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
-import vitestConfig, { pureFiles } from "../vitest.config.js";
+import vitestConfig, { loadFiles, pureFiles } from "../vitest.config.js";
 
 /**
  * Patterns that scale with the size of the system and must not come back.
@@ -49,17 +49,37 @@ describe("test hygiene", () => {
     expect(assigned.sort()).toEqual(expected);
   });
 
+  it("runs load tests last, alone, and in every unfiltered run", () => {
+    const projects = (vitestConfig.test?.projects ?? []).flatMap((project) => typeof project === "object" && "test" in project && project.test ? [project.test] : []);
+    const load = projects.filter((project) => project.name === "load");
+    expect(load).toHaveLength(1);
+    expect(load[0]).toMatchObject({ include: loadFiles, maxWorkers: 1, sequence: { groupOrder: 1 } });
+    for (const project of projects) if (project !== load[0]) expect(project.sequence?.groupOrder ?? 0, String(project.name)).toBe(0);
+    // A file that asks for the whole machine is a load test, and the reverse.
+    expect(offenders((_, text) => /wholeMachine: true/.test(text))).toEqual(loadFiles.map((file) => file.replace("test/", "")));
+    // `test` and `verify` leave nothing out; what `test:functional` leaves out is exactly what `test:load` runs.
+    const { scripts } = JSON.parse(readFileSync(join(testDir, "../package.json"), "utf8")) as { scripts: Record<string, string> };
+    expect(scripts.test).toBe("vitest run");
+    expect(scripts.verify).toMatch(/vitest run$/);
+    expect(scripts["test:functional"]).toBe("vitest run --project '!load'");
+    expect(scripts["test:load"]).toMatch(/vitest run --project load$/);
+  });
+
   it("keeps vi.mock out of split suites, whose entry files vitest.config cannot see it in", () => {
     expect(offenders((name, text) => name.endsWith(".suite.ts") && text.includes("vi.mock("))).toEqual([]);
   });
 
-  it("uses resetTables for fixture cleanup and reserves TRUNCATE for database contract tests", () => {
+  it("uses resetTables for fixture cleanup and reserves TRUNCATE for tests of the statement itself, run on a database or searched for in source text", () => {
     expect(offenders((_, text) => /\bTRUNCATE\b(?![^\n]*\/\/)/.test(text.replace(/\/\/[^\n]*/g, "")), [
       // Asserts the TRUNCATE *privilege* a runtime role must not hold (ADR 0031); it clears no rows.
       "runtimeRolesDb.test.ts",
       // Verify invalidation when an operator truncates a table, without using it for fixture cleanup.
       "agentAttentionInvalidationDb.test.ts",
       "roomConversationAudienceDb.test.ts",
+      // Empties one table beside resetTables: a vector index drops its deleted vectors for certain only with a new file.
+      "retrievalVectorArmDb.test.ts",
+      // Searches the source for statements that write the tables of files, this one among them; it runs none.
+      "boundaries.test.ts",
     ])).toEqual([]);
   });
 
@@ -84,6 +104,8 @@ describe("test hygiene", () => {
   it("declares its database with useTestDatabase, never its own container or pool", () => {
     expect(offenders((_, text) => /\bgetTestPostgres\(/.test(text))).toEqual([]);
     expect(offenders((_, text) => /\bnew Pool\(/.test(text), [
+      // Pools that cannot connect, to prove a failed lock connection gives its slot back.
+      "advisoryLockDb.test.ts",
       // Deliberately small pools, to prove the code under test survives saturation.
       "coreVersionIntegrityDb.test.ts",
       // One-client main/control pools prove Gmail read cancellation never releases a client early.
@@ -138,7 +160,7 @@ describe("test hygiene", () => {
       "projectResearchRetryService.test.ts", "projectResearchUsageDb.test.ts", "retrievalDiagnosticsPacket.test.ts",
       "retrievalExplainArtifacts.test.ts", "retrievalReindexIsolationDb.test.ts", "retrievalRelationalIntent.test.ts",
       "retrievalSourcePolicy.test.ts", "runWorkflowServiceDb.test.ts", "sourceRetrievalAccess.test.ts",
-      "sourceScanSchedule.test.ts", "sourceServiceBoundaries.test.ts", "usageOversight.test.ts",
+      "sourceServiceBoundaries.test.ts", "usageOversight.test.ts",
     ])).toEqual([]);
   });
 

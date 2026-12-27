@@ -1,4 +1,4 @@
-import type { MyNotesOrganizer, MyNotesChange, MyNotesPage } from "@rainver/protocol"
+import type { MyNotesFolderCounts, MyNotesOrganizer, MyNotesChange, MyNotesPage } from "@rainver/protocol"
 import type { NoteQueryRequest, NoteQueryResult } from '@rainver/protocol'
 import type { NoteBlockReference, NoteBlockReferenceRead } from '@rainver/protocol'
 import { sessionEpoch } from '../lib/sessionResidue'
@@ -112,8 +112,8 @@ export const focusAreasApi = {
     get<FocusArea[]>(`/focus-areas${includeArchived ? '?include_archived=true' : ''}`, options),
   get: (id: string) =>
     get<FocusArea>(`/focus-areas/${encodeURIComponent(id)}`),
-  create: (body: { name: string; description?: string | null }, key:string=crypto.randomUUID()) =>
-    commandReceipt('focus_area.create', body, key),
+  create: (body: { name: string; description?: string | null }, key:string=crypto.randomUUID(), options?: RequestOptions) =>
+    commandReceipt('focus_area.create', body, key, options),
   update: (id: string, body: { name?: string; description?: string | null }, key:string=crypto.randomUUID()) =>
     commandReceipt('focus_area.update', {...body,focus_area_id:id}, key),
   /** Each list continues from its own cursor; an omitted cursor reads that list's first page. */
@@ -132,16 +132,16 @@ export const focusAreasApi = {
 }
 
 export const publicationsApi = {
-  list: (view: 'received' | 'published' = 'received') =>
-    get<ContentPublicationList>(`/publications?view=${view}`),
+  list: (view: 'received' | 'published' = 'received', options: RequestOptions = {}) =>
+    get<ContentPublicationList>(`/publications?view=${view}`, options),
   get: (publicationId: string) =>
     get<ContentPublication>(`/publications/${encodeURIComponent(publicationId)}`),
   create: (body: CreatePublicationRequest, key:string = crypto.randomUUID(), options?: RequestOptions) =>
     operationAt<ContentPublication>('POST', '/publications', body, key, options),
-  import: (publicationId: string, key:string = crypto.randomUUID()) =>
-    operationAt<PublicationImport>('POST', `/publications/${encodeURIComponent(publicationId)}/import`, {}, key),
-  revoke: (publicationId: string, key:string = crypto.randomUUID()) =>
-    operationAt<ContentPublication>('POST', `/publications/${encodeURIComponent(publicationId)}/revoke`, {}, key),
+  import: (publicationId: string, key:string = crypto.randomUUID(), options?: RequestOptions) =>
+    operationAt<PublicationImport>('POST', `/publications/${encodeURIComponent(publicationId)}/import`, {}, key, options),
+  revoke: (publicationId: string, key:string = crypto.randomUUID(), options?: RequestOptions) =>
+    operationAt<ContentPublication>('POST', `/publications/${encodeURIComponent(publicationId)}/revoke`, {}, key, options),
 }
 
 // ── Memory ────────────────────────────────────────────────────────────────
@@ -160,7 +160,7 @@ export const memoryApi = {
     run?: string
     limit?: number
     offset?: number
-  } = {}) => {
+  } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
     if (params.scope !== undefined) q.scope = params.scope
     if (params.namespace !== undefined) q.namespace = params.namespace
@@ -174,11 +174,11 @@ export const memoryApi = {
     if (params.run !== undefined) q.run = params.run
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<Page<Memory>>('/memory?' + new URLSearchParams(q))
+    return get<Page<Memory>>('/memory?' + new URLSearchParams(q), options)
   },
-  get: (id: string) => get<Memory>(`/memory/${id}`),
-  create: async (data: OperationInput<'memory.propose_create'>, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('memory.propose_create', data, key)
+  get: (id: string, options: RequestOptions = {}) => get<Memory>(`/memory/${id}`, options),
+  create: async (data: OperationInput<'memory.propose_create'>, key: string = crypto.randomUUID(), options: RequestOptions = {}) => {
+    const receipt = await commandReceipt('memory.propose_create', data, key, options)
     return proposalsApi.get(receipt.id, {spaceId: receipt.space_id})
   },
   update: async (id: string, data: Omit<OperationInput<'memory.propose_update'>, 'memory_id'>, key: string = crypto.randomUUID()) => {
@@ -187,20 +187,20 @@ export const memoryApi = {
   },
   // 200 with the archived entry when it is the caller's own; 202 with a
   // proposal when it is someone else's (ADR 0003 §3).
-  delete: async (id: string, key: string = crypto.randomUUID()): Promise<Memory | Proposal> => {
-    const receipt = await commandReceipt('memory.archive', {memory_id: id}, key)
-    return receipt.outcome === 'archived' ? memoryApi.get(receipt.id) : proposalsApi.get(receipt.id, {spaceId: receipt.space_id})
+  delete: async (id: string, key: string = crypto.randomUUID(), options: RequestOptions = {}): Promise<Memory | Proposal> => {
+    const receipt = await commandReceipt('memory.archive', {memory_id: id}, key, options)
+    return receipt.outcome === 'archived' ? memoryApi.get(receipt.id, {spaceId: receipt.space_id}) : proposalsApi.get(receipt.id, {spaceId: receipt.space_id})
   },
-  restore: async (id: string, key: string = crypto.randomUUID()): Promise<Memory> => {
-    const receipt = await commandReceipt('memory.restore', {memory_id: id}, key)
-    return memoryApi.get(receipt.id)
+  restore: async (id: string, key: string = crypto.randomUUID(), options: RequestOptions = {}): Promise<Memory> => {
+    const receipt = await commandReceipt('memory.restore', {memory_id: id}, key, options)
+    return memoryApi.get(receipt.id, {spaceId: receipt.space_id})
   },
   // Undo one revision in a single action — archive what is there, bring back
   // what it replaced. An Agent's persona has to be reversed this way: it must
   // always have one, so archiving the head alone would leave it with none.
-  revert: async (id: string, key: string = crypto.randomUUID()): Promise<Memory> => {
-    const receipt = await commandReceipt('memory.revert', {memory_id: id}, key)
-    return memoryApi.get(receipt.id)
+  revert: async (id: string, key: string = crypto.randomUUID(), options: RequestOptions = {}): Promise<Memory> => {
+    const receipt = await commandReceipt('memory.revert', {memory_id: id}, key, options)
+    return memoryApi.get(receipt.id, {spaceId: receipt.space_id})
   },
   versions: (id: string) =>
     get<{ items: MemoryVersion[] }>(`/memory/${id}/versions`),
@@ -213,16 +213,16 @@ export const memoryApi = {
   search: (data: { query: string; scope?: string; namespace?: string; type?: string; limit?: number }) =>
     // Memory search is identity-scoped server-side; do not send space_id/user_id.
     contentRequest<Memory[]>('memory.search.request', data),
-  retrievalSearch: (data: RetrievalSearchRequest) =>
-    contentRequest<RetrievalSearchResponse>('memory.retrieval.search.request', data),
-  retrievalBrief: (data: RetrievalBriefRequest) =>
-    contentRequest<RetrievalBriefResponse>('memory.retrieval.brief.request', data),
-  feedback: async (data: RetrievalFeedbackRequest, key: string = crypto.randomUUID()): Promise<RetrievalFeedbackResponse> => {
-    await commandReceipt('memory.retrieval.feedback', data, key)
+  retrievalSearch: (data: RetrievalSearchRequest, options: RequestOptions = {}) =>
+    contentRequest<RetrievalSearchResponse>('memory.retrieval.search.request', data, undefined, options),
+  retrievalBrief: (data: RetrievalBriefRequest, options?: RequestOptions) =>
+    contentRequest<RetrievalBriefResponse>('memory.retrieval.brief.request', data, undefined, options),
+  feedback: async (data: RetrievalFeedbackRequest, key: string = crypto.randomUUID(), options: RequestOptions = {}): Promise<RetrievalFeedbackResponse> => {
+    await commandReceipt('memory.retrieval.feedback', data, key, options)
     return { ok: true }
   },
-  maintenanceScan: (data: MemoryMaintenanceScanRequestInput = {}) =>
-    contentRequest<MemoryMaintenanceReport>('memory.maintenance.scan', data),
+  maintenanceScan: (data: MemoryMaintenanceScanRequestInput = {}, options?: RequestOptions) =>
+    contentRequest<MemoryMaintenanceReport>('memory.maintenance.scan', data, undefined, options),
   createMaintenanceJob: (data: MemoryMaintenanceScanRequestInput = {}) =>
     contentRequest<MemoryMaintenanceJob>('memory.maintenance.job.create', data),
   getMaintenanceJob: (jobId: string) =>
@@ -255,8 +255,8 @@ export const knowledgeApi = {
   get: (id: string) => get<KnowledgeItem>(`/knowledge/items/${id}`),
   relations: (id: string) => get<KnowledgeRelation[]>(`/knowledge/items/${id}/relations`),
   backlinks: (id: string) => get<EntityLink[]>(`/knowledge/items/${id}/backlinks`),
-  proposeCreate: async (body: KnowledgeCreateProposalBody, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('knowledge.item.propose_create', body, key)
+  proposeCreate: async (body: KnowledgeCreateProposalBody, key: string = crypto.randomUUID(), options: RequestOptions = {}) => {
+    const receipt = await commandReceipt('knowledge.item.propose_create', body, key, options)
     return proposalsApi.get(receipt.id, {spaceId: receipt.space_id})
   },
   proposeUpdate: async (id: string, body: KnowledgeUpdateProposalBody, key: string = crypto.randomUUID()) => {
@@ -284,15 +284,15 @@ export const knowledgeApi = {
     const receipt = await commandReceipt('knowledge.relation.propose_archive', {relation_id:id}, key)
     return proposalsApi.get(receipt.id, {spaceId: receipt.space_id})
   },
-  summary: () => get<KnowledgeSummary>('/knowledge/summary'),
+  summary: (options?: RequestOptions) => get<KnowledgeSummary>('/knowledge/summary', options),
   search: (data: RetrievalSearchRequest, options?: RequestOptions) =>
     contentRequest<RetrievalSearchResponse>('knowledge.retrieval.search.request', data, undefined, options),
-  brief: (data: RetrievalBriefRequest) =>
-    contentRequest<RetrievalBriefResponse>('knowledge.retrieval.brief.request', data),
-  diagnosticsReport: (data: RetrievalDiagnosticsReportRequest) =>
-    contentRequest<RetrievalDiagnosticsReportResponse>('knowledge.eval.diagnostics.report', data),
-  calibrationDecision: (data: RetrievalCalibrationDecisionRequest) =>
-    contentRequest<RetrievalCalibrationDecisionResponse>('knowledge.eval.calibration.record', data),
+  brief: (data: RetrievalBriefRequest, options?: RequestOptions) =>
+    contentRequest<RetrievalBriefResponse>('knowledge.retrieval.brief.request', data, undefined, options),
+  diagnosticsReport: (data: RetrievalDiagnosticsReportRequest, options?: RequestOptions) =>
+    contentRequest<RetrievalDiagnosticsReportResponse>('knowledge.eval.diagnostics.report', data, undefined, options),
+  calibrationDecision: (data: RetrievalCalibrationDecisionRequest, options?: RequestOptions) =>
+    contentRequest<RetrievalCalibrationDecisionResponse>('knowledge.eval.calibration.record', data, undefined, options),
   maintenanceScan: (data: RetrievalMaintenanceScanRequestInput = {}, options?: RequestOptions) =>
     contentRequest<RetrievalMaintenanceScanResponse>('knowledge.maintenance.scan', data, undefined, options),
   claimCandidatePacket: (data: ClaimCandidatePacketCreateRequestInput, options?: RequestOptions) =>
@@ -301,10 +301,10 @@ export const knowledgeApi = {
     contentRequest<ClaimContradictionScanResponse>('knowledge.claim.contradictions.scan', data),
   relationDiscoveryScan: (data: RelationDiscoveryScanRequestInput = {}) =>
     contentRequest<RelationDiscoveryScanResponse>('knowledge.relation.discovery.scan', data),
-  explain: (data: RetrievalExplainRequest) =>
-    contentRequest<RetrievalExplainResponse>('knowledge.retrieval.explain.request', data),
-  feedback: async (data: RetrievalFeedbackRequest, key: string = crypto.randomUUID()): Promise<RetrievalFeedbackResponse> => {
-    await commandReceipt('knowledge.retrieval.feedback', data, key)
+  explain: (data: RetrievalExplainRequest, options?: RequestOptions) =>
+    contentRequest<RetrievalExplainResponse>('knowledge.retrieval.explain.request', data, undefined, options),
+  feedback: async (data: RetrievalFeedbackRequest, key: string = crypto.randomUUID(), options: RequestOptions = {}): Promise<RetrievalFeedbackResponse> => {
+    await commandReceipt('knowledge.retrieval.feedback', data, key, options)
     return { ok: true }
   },
 }
@@ -365,13 +365,13 @@ export const objectSchemaApi = {
     status?: SpaceObjectProfileStatus
     limit?: number
     offset?: number
-  } = {}) => {
+  } = {}, options?: RequestOptions) => {
     const q: Record<string, string> = {}
     if (params.base_object_type !== undefined) q.base_object_type = params.base_object_type
     if (params.status !== undefined) q.status = params.status
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<SpaceObjectProfilePage>('/knowledge/object-schema/profiles?' + new URLSearchParams(q))
+    return get<SpaceObjectProfilePage>('/knowledge/object-schema/profiles?' + new URLSearchParams(q), options)
   },
   proposeCreateKind: async (body: SpaceObjectProfileCreateProposalRequestInput, key: string = crypto.randomUUID()) => {
     const receipt = await commandReceipt('knowledge.object_kind.propose_create', body, key)
@@ -414,6 +414,12 @@ export const notesCollectionsApi = {
   create: async (body:NoteCollectionCreateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentCollection(await noteObjectCall('knowledge.collection.create',body,key,options)),
   update: async (id:string,body:NoteCollectionUpdateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentCollection(await noteObjectCall('knowledge.collection.update',{collection_id:id,changes:body},key,options)),
   delete: async (id:string,key:string=crypto.randomUUID(),options?:RequestOptions) => {await noteObjectCall('knowledge.collection.delete',{collection_id:id},key,options)},
+  /** Makes a folder of the Note, which becomes its home. */
+  fromNote: (spaceId: string, noteId: string, name: string, parentId: string | null) =>
+    noteObjectCall('knowledge.collection.create', { name, parent_id: parentId, home_note_id: noteId }, crypto.randomUUID(), { spaceId }),
+  /** Takes that back: what is in the folder moves up. */
+  dissolve: (spaceId: string, id: string) =>
+    noteObjectCall('knowledge.collection.delete', { collection_id: id, keep_notes: true }, crypto.randomUUID(), { spaceId }),
 }
 
 /**
@@ -467,6 +473,9 @@ async function trashNoteReceipt(id: string, key: string = crypto.randomUUID(), o
 
 export const notesApi = {
   trashReceipt: trashNoteReceipt,
+  /** The home of a folder or Project: a Project's is for its members to read, any other its creator's alone. */
+  createHome: (spaceId: string, body: NoteCreateBody, key: string, signal: AbortSignal) =>
+    noteObjectCall('knowledge.note.create', { ...body, folder_home: true, visibility: body.primary_project_id ? 'space_shared' : 'private' }, key, { spaceId, signal }),
   createPrivate: (spaceId: string, body: NoteCreateBody, key: string, signal: AbortSignal) =>
     noteObjectCall('knowledge.note.create', { ...body, visibility: 'private' }, key, { spaceId, signal }),
   personalGraph: (params: URLSearchParams, signal?: AbortSignal) =>
@@ -488,6 +497,8 @@ export const notesApi = {
   },
   mine: (params: URLSearchParams, signal?: AbortSignal) =>
     get<MyNotesPage>('/me/notes?' + params, { signal, includeSpaceContext: false }),
+  folderCounts: (place: Record<string, string>, signal?: AbortSignal) =>
+    get<MyNotesFolderCounts>('/me/notes/folder-counts?' + new URLSearchParams(place), { signal, includeSpaceContext: false }),
   organizer: (signal?: AbortSignal) =>
     get<MyNotesOrganizer>('/me/notes/organizer', { signal, includeSpaceContext: false }),
   organize: (change: MyNotesChange, key = crypto.randomUUID()) =>
@@ -512,8 +523,12 @@ export const notesApi = {
     if (params.offset !== undefined) q.offset = String(params.offset)
     return get<Page<NoteSummary>>('/knowledge/notes?' + new URLSearchParams(q), options)
   },
+  /** An editor read takes `plain_text` only for a note without a document: `content_json` already holds the same words. */
   get: (id: string, options?: RequestOptions & { editor?: boolean | "project" }) =>
-    get<Note>(`/knowledge/notes/${encodeURIComponent(id)}${options?.editor ? `?editor=${options.editor}` : ''}`, options),
+    get<Note>(`/knowledge/notes/${encodeURIComponent(id)}${options?.editor ? `?editor=${options.editor}&plain_text=fallback` : ''}`, options),
+  /** A Note as the editor reads it, without the body: for an editor that holds the body it just saved. */
+  head: (id: string, options: RequestOptions & { editor: true | 'project' }) =>
+    get<Omit<Note, 'content_json' | 'plain_text'>>(`/knowledge/notes/${encodeURIComponent(id)}?editor=${options.editor}&body=omit`, options),
   create: async (body:NoteCreateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentNote(await noteObjectCall('knowledge.note.create',body,key,options)),
   updateReceipt: updateNoteReceipt,
   update: async (id:string,body:NoteUpdateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentNote(await updateNoteReceipt(id,body,key,options)),
@@ -567,7 +582,7 @@ export const notesApi = {
   rollback: async (id:string,toVersion:number,expectVersion?:number,key:string=crypto.randomUUID(),options?:RequestOptions) => {
     const result=await callOperation('knowledge.note.rollback',{note_id:id,to_version:toVersion,expect_version:expectVersion??null},key, options);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Note revision restore did not complete');
-    return get<Note>(`/knowledge/notes/${encodeURIComponent(result.data.id)}?editor=true`,{spaceId:result.data.space_id});
+    return get<Note>(`/knowledge/notes/${encodeURIComponent(result.data.id)}?editor=true&plain_text=fallback`,{spaceId:result.data.space_id});
   },
   /**
    * Jot a note against an object and link it in one call. Two calls would
@@ -595,13 +610,13 @@ export const notesApi = {
 export const knowledgeSourcesApi = {
   get: (id: string, options?: RequestOptions) =>
     get<KnowledgeSourceSummary & { summary: string | null }>(`/knowledge/sources/${encodeURIComponent(id)}`, options),
-  list: (params: { source_type?: string; status?: string; q?: string; limit?: number; offset?: number } = {}) => {
+  list: (params: { source_type?: string; status?: string; q?: string; limit?: number; offset?: number } = {}, options?: RequestOptions) => {
     const q: Record<string, string> = {}
     if (params.source_type !== undefined) q.source_type = params.source_type
     if (params.status !== undefined) q.status = params.status
     if (params.q !== undefined) q.q = params.q
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<Page<KnowledgeSourceSummary>>('/knowledge/sources?' + new URLSearchParams(q))
+    return get<Page<KnowledgeSourceSummary>>('/knowledge/sources?' + new URLSearchParams(q), options)
   },
 }

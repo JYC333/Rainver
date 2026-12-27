@@ -74,6 +74,16 @@ describe('Project updates', () => {
     expect(projectsApi.updates).toHaveBeenLastCalledWith('project-1', { cursor: 'fresh-cursor' })
   })
 
+  it('says why a page is empty while there are older ones, and lists what those hold', async () => {
+    vi.mocked(projectsApi.updates).mockResolvedValueOnce(page({ items: [], next_cursor: 'older' }) as never).mockResolvedValueOnce(page() as never)
+    renderUpdates()
+    expect(await screen.findByRole('status')).toHaveTextContent('None of the most recent updates can be shown to you')
+    expect(screen.queryByText('Nothing reported yet')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
+    expect(await screen.findByText('Repaired the depth estimate')).toBeVisible()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
   it('shows an informational PhD match with a link to the batch', async () => {
     const target = '/projects/project-1/plugins/phd_application/opportunities?batch=batch-1'
     const fixture = page()
@@ -317,6 +327,16 @@ describe('Project updates', () => {
     expect(screen.getByText(/was: I answer briefly and ask before expanding scope/)).toBeInTheDocument()
     // Offered to a reader: this is the owner's own memory, not a Project write.
     expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1)
+  })
+
+  it('goes on from a page that held nothing for this reader, instead of saying there is nothing', async () => {
+    vi.mocked(projectsApi.updates).mockResolvedValueOnce(page({ items: [], next_cursor: 'further-back' }) as never)
+    renderUpdates()
+    const more = await screen.findByRole('button', { name: 'Load more' })
+    expect(screen.queryByText('Nothing reported yet')).not.toBeInTheDocument()
+    fireEvent.click(more)
+    expect(await screen.findByText('Repaired the depth estimate')).toBeInTheDocument()
+    expect(projectsApi.updates).toHaveBeenLastCalledWith('project-1', { cursor: 'further-back' })
   })
 
   it('says it could not load rather than that nothing was reported', async () => {

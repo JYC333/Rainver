@@ -5,16 +5,19 @@ import { visibleMessagePathSql } from "../sessions/messagePath.js";
 import { renderRoomStandingContext, roomExecutionRules, standingContextRequired } from "./roomStandingContext.js";
 import { handoffPromptBlock } from "./sessionHandoff.js";
 
-// A reset starts empty. Only an explicitly staged handoff can seed it.
+// A reset starts empty. Only an explicitly staged handoff can seed it, or, for
+// a session that took over from another account's, `history`: the messages
+// after its summary (all of them, when there is none), within the same budget.
 // A resume receives the visible increment strictly before the triggering message.
 export async function prepareRoomPrompt(db: Queryable, input: {
   spaceId: string; agentId: string; roomId: string; sessionId: string;
   currentMessageId: string; threadId: string; threadDigest: string | null;
   resume: boolean; title: string; handoffText?: string | null; compactIncrement?: boolean;
+  history?: { after: string | null } | null;
 }) {
   const messages = input.resume ? await listRoomMessagesSinceAgentTurn(
     db, input.spaceId, input.sessionId, input.currentMessageId, input.agentId, input.threadId,
-  ) : [];
+  ) : input.history ? await listRoomMessagesAfter(db, input.spaceId, input.sessionId, input.currentMessageId, input.history.after) : [];
   const increment = compactRoomIncrement(messages, input.compactIncrement ? 2 * WORKER_EXCERPT_CHARS : HISTORY_CHARS);
   for (const row of increment.messages) {
     if (row.role !== "user" && row.run_id) {
@@ -30,12 +33,14 @@ export async function prepareRoomPrompt(db: Queryable, input: {
       sent ? standing.text : null,
       input.resume ? null : `You are now in ${JSON.stringify(input.title)}.`,
       input.handoffText ? handoffPromptBlock(input.handoffText) : null,
+      input.history && !input.resume && increment.messages.length
+        ? "This conversation continues in a new session. These are its latest messages, your own replies included." : null,
       increment.notice, renderRoomPromptMessages(increment.messages),
     ].filter(Boolean).join("\n\n") || null,
     historyOmitted: increment.omitted,
     identity: {
       digest: standing.digest, sent,
-      baseline: !input.resume && !input.handoffText && (!sent || standing.text === roomExecutionRules()),
+      baseline: !input.resume && !input.handoffText && !increment.messages.length && (!sent || standing.text === roomExecutionRules()),
     },
   };
 }
@@ -106,6 +111,29 @@ async function listRoomMessagesSinceAgentTurn(
     [spaceId, sessionId, currentMessageId, agentId, hostThreadId],
   );
   return result.rows;
+}
+
+/** The visible path before the triggering message, from a point in time on. */
+async function listRoomMessagesAfter(
+  db: Queryable, spaceId: string, sessionId: string, currentMessageId: string, after: string | null,
+): Promise<RoomPromptMessage[]> {
+  return (await db.query<RoomPromptMessage>(
+    `SELECT message.id, message.user_id, message.sender_agent_id, message.run_id, message.role, message.content,
+            message.created_at, producer.instructed_by_user_id,
+            (message.role='system' AND message.metadata_json#>>'{reference,kind}'='briefing_highlight') AS briefing
+       FROM messages message
+       JOIN messages current ON current.space_id = $1 AND current.session_id = $2 AND current.id = $3
+       LEFT JOIN runs producer ON producer.space_id = message.space_id AND producer.id = message.run_id
+      WHERE message.space_id = $1 AND message.session_id = $2
+        AND ${visibleMessagePathSql({ alias: "message", spaceParam: "$1", sessionParam: "$2" })}
+        AND message.metadata_json->>'shared_from' IS DISTINCT FROM 'private_assistant_excerpt'
+        -- A notice of the control plane is for the person reading, not part of what was said.
+        AND message.metadata_json->>'room_display' IS DISTINCT FROM 'system_notice'
+        AND (message.path_depth, message.id) < (current.path_depth, current.id)
+        AND ($4::timestamptz IS NULL OR message.created_at > $4::timestamptz)
+      ORDER BY message.path_depth ASC, message.id ASC`,
+    [spaceId, sessionId, currentMessageId, after],
+  )).rows;
 }
 
 // Keep the newest complete messages. Bound the actual source text before

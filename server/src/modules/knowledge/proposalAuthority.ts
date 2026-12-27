@@ -1,5 +1,5 @@
 import {OperationError,hidden} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
 import {isContentOwner} from '../access/contentAccessPolicy.js';
 import {contentResourceDefinition} from '../access/contentAccessRegistry.js';

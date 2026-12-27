@@ -68,7 +68,7 @@ export interface SourceMaterialProcessingState {status:string;execution?:{agent_
 /** The selected Agent uses this feedback surface in its ordinary ACP tool loop. */
 export const SourceMaterialInvestigationSchema=z.discriminatedUnion('operation',[
  z.object({operation:z.literal('search'),query:z.string().trim().min(2).max(300)}).strict(),
- z.object({operation:z.literal('read'),item_id:IdSchema}).strict(),
+ z.object({operation:z.literal('read'),item_id:IdSchema,offset:z.number().int().min(0).max(5_000_000).optional()}).strict(),
  z.object({operation:z.literal('check'),draft:z.string().trim().min(1).max(60000),questions:z.array(z.object({question:z.string().trim().min(1).max(500),finding:z.string().trim().min(1).max(2000),explanation:z.string().trim().min(1).max(3000),evidence_urls:z.array(SearchResultUrlSchema).min(1).max(10),limitations:z.string().trim().min(1).max(1500),alternative:z.string().trim().min(1).max(1500)}).strict()).min(1).max(3),historical_comparison:z.string().trim().min(1).max(3000),remaining_gaps:z.array(z.string().trim().min(1).max(500)).max(8),stop_reason:z.string().trim().min(1).max(500)}).strict(),
 ]);
 export type SourceMaterialInvestigation=z.infer<typeof SourceMaterialInvestigationSchema>;

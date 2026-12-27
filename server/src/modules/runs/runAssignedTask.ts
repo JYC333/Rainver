@@ -1,4 +1,5 @@
 import type { RunRecord } from "./runRepositoryTypes.js";
+import { objectValue } from "../routeUtils/values.js";
 
 /**
  * What this Run was asked to do, as opposed to everything it was told.
@@ -22,7 +23,7 @@ import type { RunRecord } from "./runRepositoryTypes.js";
  * for a sibling to read, not a boundary crossing.
  */
 export function runAssignedTask(run: Pick<RunRecord, "prompt" | "model_override_json">): string | null {
-  const assigned = record(record(run.model_override_json).chat_turn).assigned_task;
+  const assigned = objectValue(objectValue(run.model_override_json).chat_turn).assigned_task;
   if (typeof assigned === "string" && assigned.trim()) return assigned;
   return run.prompt ?? null;
 }
@@ -41,10 +42,4 @@ export function runAssignedTaskExcerpt(run: Pick<RunRecord, "prompt" | "model_ov
   const task = runAssignedTask(run);
   if (!task || task.length <= HANDED_BACK_TASK_CHARS) return task;
   return `${task.slice(0, HANDED_BACK_TASK_CHARS)}… [${task.length - HANDED_BACK_TASK_CHARS} more characters of the task not repeated]`;
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }

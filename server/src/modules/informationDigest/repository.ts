@@ -6,6 +6,7 @@ import { contentAccessLevelSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { bodyWithheld } from "../access/contentAccessTypes.js";
 import { sourceItemReadableClause } from "../sources/sourceItemAccess.js";
+import { objectValue, stringArray } from "../routeUtils/values.js";
 
 const SOURCE_ITEM_ACCESS = contentResourceDefinition("source_item")!;
 
@@ -107,12 +108,9 @@ export class PgInformationDigestRepository {
            ON i.id = l.source_item_id AND i.space_id = l.space_id AND i.deleted_at IS NULL
          JOIN source_item_annotations a
            ON a.source_item_id = i.id AND a.space_id = i.space_id AND a.status = 'succeeded'
-         LEFT JOIN source_item_user_states state
-           ON state.source_item_id=i.id AND state.space_id=i.space_id AND state.user_id=$2
         WHERE sub.space_id = $1 AND sub.user_id = $2
           AND sub.status = 'subscribed' AND sub.digest_enabled = true
           AND c.status = 'active'
-          AND COALESCE(state.library_status, 'new') <> 'ignored'
           AND COALESCE(i.occurred_at, i.first_seen_at) >= $3::timestamptz
           AND COALESCE(i.occurred_at, i.first_seen_at) < $4::timestamptz
           AND ${sourceItemReadableClause("i", "$2", false)}
@@ -297,7 +295,7 @@ export class PgInformationDigestRepository {
         ORDER BY di.position`,
       [spaceId, digestId, readerUserId, root.project_id, root.digest_type === "project"],
     );
-    const monitoring = recordValue(root.settings_json).ranking === 'project_monitoring';
+    const monitoring = objectValue(root.settings_json).ranking === 'project_monitoring';
     const allowed = monitoring && root.project_id ? new Set(await sharedMonitoringItemIds(this.db,spaceId,root.project_id,items.rows.map(r=>r.source_item_id))) : null;
     const teamInsights = !monitoring && root.project_id
       ? await this.projectTeamInsights(spaceId, root.project_id, readerUserId)
@@ -307,7 +305,7 @@ export class PgInformationDigestRepository {
       period_start_utc: isoString(root.period_start_utc),
       period_end_utc: isoString(root.period_end_utc),
       generated_at: isoString(root.generated_at),
-      settings: recordValue(root.settings_json),
+      settings: objectValue(root.settings_json),
       team_aggregates_available: teamInsights.available,
       team_blind_spot_domains: teamInsights.blindSpots,
       items: items.rows.filter(r=>!allowed || allowed.has(r.source_item_id)).map(hydratePersistedItem),
@@ -391,14 +389,6 @@ function isoString(value: unknown): string {
   return value instanceof Date ? value.toISOString() : new Date(String(value)).toISOString();
 }
 
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
 function numberRecord(value: unknown): Record<string, number> {
-  return Object.fromEntries(Object.entries(recordValue(value)).filter((entry): entry is [string, number] => typeof entry[1] === "number"));
+  return Object.fromEntries(Object.entries(objectValue(value)).filter((entry): entry is [string, number] => typeof entry[1] === "number"));
 }

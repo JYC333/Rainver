@@ -21,9 +21,9 @@ import { conversationAudienceLabel, roomVisibilityLabel } from '../../agent_grou
 import { SidecarNavigator, sidecarRoomName, type SidecarTab } from './SidecarNavigator'
 import { PROJECT_CHAT_OPEN_EVENT, type ProjectChatOpenDetail } from './projectChatOpen'
 import { sortRoomConversations, useRoomConversationRefresh, type RoomConversationRefresh } from '../../conversation/useRoomConversationRefresh'
-import { useUnreadConversations } from '../../conversation/useUnreadConversations'
 import { Skeleton } from '../../../components/ui/skeleton'
 import { useProjectFolderConversation, type CurrentFileAttachment } from '../ProjectFolderConversationContext'
+import { AttentionInSight } from '../../agent_work/AgentAttentionProvider'
 
 /**
  * Talking to the Project's Agent without leaving what you are looking at.
@@ -167,13 +167,16 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
   const notes = /\/projects\/[^/]+\/notes(?:\/|$)/.test(pathname) ? dock : null
   const onRoomsArea = /\/rooms(\/|$)/.test(pathname)
   const onFilesArea = /\/files(\/|$)/.test(pathname)
+  // Materials and its Folders have a sidebar of their own; a chat nobody asked for would be a third column.
+  const besideMaterials = onFilesArea || /\/projects\/[^/]+\/sources(\/|$)/.test(pathname)
 
   const openKey = `${STORAGE_PREFIX}.${projectId}.open`
   const roomKey = `${STORAGE_PREFIX}.${projectId}.room`
   const conversationKey = (roomId: string) => `${STORAGE_PREFIX}.room.${roomId}.conversation`
   // This person's choice for this Project wins. Without one, the panel follows the
   // width: there on a wide screen, where it sits *beside* the page, and waiting
-  // behind its button from `lg` to 1279px, where it would squeeze the page. Below
+  // behind its button from `lg` to 1279px, where it would squeeze the page. Beside
+  // Materials, which brings its own sidebar, it waits behind the button at any width. Below
   // `lg` it overlays the page: an overlay that opens itself on a phone covers the
   // overview someone came for, so it always starts closed there. Only a choice is
   // stored, never the default, so a narrow window does not decide for a wide one.
@@ -186,7 +189,7 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
   const setChoice = (value: boolean) => setChosen({ key: openKey, value })
   const mobile = useMobileBreakpoint()
   const narrow = useSyncExternalStore(subscribeNarrow, isNarrow, () => false)
-  const desktopOpen = choice ?? !narrow
+  const desktopOpen = choice ?? !(narrow || besideMaterials)
   // The page (pathname) on which a phone chat the person opened was carried
   // beside the page by widening. Narrowed again on that page, the chat is
   // still the one they opened: it stays open, without a history entry, and
@@ -197,11 +200,12 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
   // over; counting it as closed for that render would remount the conversation.
   const open = mobile ? mobileChat.open || carriedOpen : notes ? notes.panel === 'chat' : desktopOpen || mobileChat.open
   const chooseOpen = (value: boolean) => { setChoice(value); writeStored(openKey, String(value)) }
-  // A panel the width put away, rather than the person, is only hidden: what is half-typed,
+  // A panel the width or Materials put away, rather than the person, is only hidden: what is half-typed,
   // attached or being read in it is still there when the window widens or they open it again.
-  const [shown, setShown] = useState({ open, mobile, narrow, parked: false })
-  if (shown.open !== open || shown.mobile !== mobile || shown.narrow !== narrow) {
-    setShown({ open, mobile, narrow, parked: !open && (shown.parked || (shown.open && (shown.mobile !== mobile || shown.narrow !== narrow))) })
+  const [shown, setShown] = useState({ open, mobile, narrow, besideMaterials, parked: false })
+  if (shown.open !== open || shown.mobile !== mobile || shown.narrow !== narrow || shown.besideMaterials !== besideMaterials) {
+    const putAway = shown.mobile !== mobile || shown.narrow !== narrow || shown.besideMaterials !== besideMaterials
+    setShown({ open, mobile, narrow, besideMaterials, parked: !open && (shown.parked || (shown.open && putAway)) })
   }
   const parked = !open && shown.parked
   /** Whether the panel is mounted, on screen or put away. */
@@ -340,7 +344,6 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
   const [roomsFailure, setRoomsFailure] = useState<string | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [conversations, setConversations] = useState<RoomConversationRecord[]>([])
-  const unreadConversations = useUnreadConversations(spaceId, projectId, present && !onRoomsArea)
   const [sessionId, setSessionId] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [ProjectSidecarConversation, setConversationComponent] = useState<SidecarConversation | null>(() => loadedConversation)
@@ -353,7 +356,7 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
   sessionIdRef.current = sessionId
   const [executionReady, setExecutionReady] = useState(false)
   const [executionSummary, setExecutionSummary] = useState<ConversationExecutionSummary | null>(null)
-  const { selectedFolderId, setConversationFolderIds, currentFileAttachment } = useProjectFolderConversation()
+  const { setConversationFolderIds, currentFileAttachment } = useProjectFolderConversation()
   const [currentFileIncluded, setCurrentFileIncluded] = useState(true)
 
   useEffect(() => {
@@ -670,18 +673,18 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
 
   const currentFileAvailability = useMemo(() => {
     if (!currentFileAttachment) return { allowed: false, reason: '' }
-    if (currentFileAttachment.status === 'conflict') return { allowed: false, reason: 'Resolve the current file conflict before attaching it.' }
-    if (currentFileAttachment.status === 'offline') return { allowed: false, reason: 'The Folder host is offline.' }
-    if (currentFileAttachment.status === 'unsupported') return { allowed: false, reason: 'This file is not an attachable text file.' }
+    if (currentFileAttachment.status === 'conflict') return { allowed: false, reason: t('conversation_ui.current_file.conflict_reason') }
+    if (currentFileAttachment.status === 'offline') return { allowed: false, reason: t('conversation_ui.current_file.offline_reason') }
+    if (currentFileAttachment.status === 'unsupported') return { allowed: false, reason: t('conversation_ui.current_file.unsupported_reason') }
     if (currentFileAttachment.byteSize > CONVERSATION_MAX_FILE_SNAPSHOT_BYTES) {
       return { allowed: false, reason: t('conversation_ui.input.current_file_over_limit', {
         excess: formatBytes(currentFileAttachment.byteSize - CONVERSATION_MAX_FILE_SNAPSHOT_BYTES),
         max: formatBytes(CONVERSATION_MAX_FILE_SNAPSHOT_BYTES),
       }) }
     }
-    if (conversationFolderIds === null) return { allowed: false, reason: 'Attach or initialize this Folder in the conversation first.' }
+    if (conversationFolderIds === null) return { allowed: false, reason: t('conversation_ui.current_file.not_initialized_reason') }
     if (!conversationFolderIds.includes(currentFileAttachment.projectFolderId)) {
-      return { allowed: false, reason: 'This Folder is outside the conversation execution context. Attach it explicitly or start a new conversation.' }
+      return { allowed: false, reason: t('conversation_ui.current_file.outside_reason') }
     }
     return { allowed: true, reason: '' }
   }, [conversationFolderIds, currentFileAttachment, t])
@@ -736,7 +739,7 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
         // over the page, so it is opaque. On a phone it is finger-sized, and the content under it
         // ends with room to scroll clear of it (`--launcher-clearance`).
         data-project-chat-trigger=""
-        className="fixed bottom-[calc(4.5rem+var(--app-safe-bottom))] left-4 z-40 bg-card text-foreground shadow max-md:min-h-[44px] max-md:px-3.5 md:bottom-[1.875rem] md:left-auto md:right-[9rem]"
+        className="fixed bottom-[calc(1rem+var(--shell-tab-bar)+var(--app-safe-bottom))] left-4 z-40 bg-card text-foreground shadow max-md:min-h-[44px] max-md:px-3.5 md:bottom-[1.875rem] md:left-auto md:right-[9rem]"
         onClick={() => setOpen(true)}
         aria-label={t('collab_ui.sidecar.open_label')}
       >
@@ -776,7 +779,7 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
       currentRoomId={room.id}
       conversations={conversations}
       selectedConversationId={sessionId}
-      unread={unreadConversations}
+      spaceId={spaceId}
       rooms={rooms}
       roomsFailure={roomsFailure}
       tab={navigatorTab}
@@ -828,7 +831,7 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
         title={conversations.find(item => item.id === sessionId)?.title || t('collab_ui.conversation.new')}
         room={room?.is_mainline ? t('collab_ui.rooms.default_room') : room?.title ?? t('collab_ui.sidecar.title')}
         audience={roomAudienceText} conversationAudience={audienceText}
-        conversations={conversations} selected={sessionId} unread={unreadConversations}
+        conversations={conversations} selected={sessionId} spaceId={spaceId}
         onSelect={selectConversation} onNew={startThread}
         back={<MobileConversationBack label={t('collab_ui.mobile.back')} onClick={() => setOpen(false)} />}
       >
@@ -913,6 +916,7 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
         <div className={mobile && navigatorOpen ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
           {/* The same conversation module the full Room page renders: one
               implementation of what a conversation is, two places it is read. */}
+          <AttentionInSight value={!parked && !(mobile && navigatorOpen)}>
           <ProjectSidecarConversation
               spaceId={spaceId}
               projectId={projectId}
@@ -928,7 +932,6 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
               conversations={conversations}
               executionReady={executionReady}
               executionSummary={executionSummary}
-              selectedFolderId={selectedFolderId}
               implicitInputResource={implicitInputResource}
               composerAttachments={onFilesArea && currentFileAttachment && (
                 <CurrentFileBar
@@ -954,6 +957,7 @@ export default function ProjectChatSidecar({ attention }: { attention?: React.Re
                 writeStored(conversationKey(room.id), conversation.id)
               }}
             />
+          </AttentionInSight>
         </div>
       )}
       <div className="flex items-center justify-start border-t border-border px-3 py-1.5">
@@ -986,8 +990,9 @@ function CurrentFileBar({
   availability: { allowed: boolean; reason: string }
   onToggle: () => void
 }) {
-  const stateLabel = attachment.sourceState === 'draft' ? 'Draft' : 'Saved'
-  const statusLabel = attachment.status === 'saving' ? 'saving…' : attachment.status === 'conflict' ? 'conflict' : null
+  const { t } = useAppTranslation()
+  const stateLabel = t(attachment.sourceState === 'draft' ? 'conversation_ui.current_file.draft' : 'conversation_ui.current_file.saved')
+  const statusLabel = attachment.status === 'saving' ? t('conversation_ui.current_file.saving') : attachment.status === 'conflict' ? t('conversation_ui.current_file.conflict') : null
   const disabled = !availability.allowed
   return (
     <div className="shrink-0 border-b border-border bg-muted/20 px-3 py-2" data-testid="current-file-bar">
@@ -995,7 +1000,7 @@ function CurrentFileBar({
         <FileCode2 className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 text-xs font-medium">
-            <span>Current file</span>
+            <span>{t('conversation_ui.current_file.title')}</span>
             <span className="rounded border px-1 text-[9px] font-normal text-muted-foreground">{stateLabel}</span>
             {statusLabel && <span className="text-[10px] text-warning">{statusLabel}</span>}
           </div>
@@ -1004,7 +1009,7 @@ function CurrentFileBar({
           </div>
           {attachment.selection && (
             <div className="text-[10px] text-muted-foreground">
-              Selection L{attachment.selection.start_line}:C{attachment.selection.start_column}–L{attachment.selection.end_line}:C{attachment.selection.end_column}
+              {t('conversation_ui.current_file.selection', { range: `L${attachment.selection.start_line}:C${attachment.selection.start_column}–L${attachment.selection.end_line}:C${attachment.selection.end_column}` })}
             </div>
           )}
           {disabled && <p className="mt-1 text-[10px] text-warning">{availability.reason}</p>}
@@ -1013,13 +1018,13 @@ function CurrentFileBar({
           type="button"
           size="sm"
           variant={included && !disabled ? 'secondary' : 'ghost'}
-          className="h-6 shrink-0 gap-1 px-2 text-[10px]"
+          className="h-6 shrink-0 gap-1 px-2 text-[10px] max-md:h-[44px] max-md:min-w-[44px]"
           disabled={disabled}
           onClick={onToggle}
-          aria-label={included && !disabled ? 'Remove current file' : 'Add current file'}
+          aria-label={included && !disabled ? t('conversation_ui.current_file.remove') : t('conversation_ui.current_file.add')}
           title={disabled ? availability.reason : undefined}
         >
-          {included && !disabled ? <><Check className="size-3" /> Included</> : 'Add'}
+          {included && !disabled ? <><Check className="size-3" /> {t('conversation_ui.current_file.included')}</> : t('conversation_ui.current_file.add_short')}
         </Button>
       </div>
     </div>

@@ -3,9 +3,9 @@ import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {researchGraphRunRefs} from './graphRuns.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
+import {assertProjectWriter,assertProjectWriterForMutation} from '../projects/access.js';
 import {ProjectCorpusRepository} from '../projects/corpusRepository.js';
 import {ProjectCorpusMutationError} from '../projects/corpusMutationError.js';
 import {assertThreadReadable} from '../inquiry/threadAccess.js';
@@ -21,9 +21,10 @@ import {ResearchProblemResultService} from './researchProblemResults.js';
 import {ResearchAcquisitionService} from './pipeline/researchAcquisitionService.js';
 import {ResearchWorkspaceMutationError} from './workspaceErrors.js';
 import {ProjectResearchQuestionRefineService} from './questionRefineService.js';
-import {researchState} from './operationProjection.js';
+import { researchState } from "./operationState.js";
 import {lockSourceReadClosure} from './researchArtifactClosure.js';
 import {sourceItemFullContentReadClause} from '../sources/sourceItemAccess.js';
+import { lockActiveProjectForOperation } from '../projects/operationPlacement.js';
 
 type Id=keyof typeof RESEARCH_CONTROL_SCHEMAS;
 type Input={project_id:string;workflow_id?:string;operation_id?:string;thread_id?:string;report_id?:string;advice_id?:string;checkpoint_id?:string};
@@ -52,7 +53,7 @@ export type Closure=Awaited<ReturnType<typeof discover>>;
 export async function authorizeClosure(db:Queryable,i:Input,a:OperationActor,before:Closure){
  const p=person(a);
  await assertProjectWriter(db,a.space_id,i.project_id,p.userId,{allowArchived:true});
- try{await lockActiveProjectForMutation(db,a.space_id,i.project_id);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'research');throw e;}
+ await lockActiveProjectForOperation(db,a.space_id,i.project_id,'research');
  await assertProjectWriterForMutation(db,a.space_id,i.project_id,p.userId);
  await db.query('SELECT id FROM project_members WHERE space_id=$1 AND project_id=$2 AND user_id=$3 FOR SHARE',[a.space_id,i.project_id,p.userId]);
  const roots=[...new Set([before.workflow,...before.threads].filter((v):v is string=>!!v))].sort();

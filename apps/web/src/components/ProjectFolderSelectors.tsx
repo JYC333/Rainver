@@ -11,18 +11,21 @@ export function ProjectSelector({
   onChange,
   label = 'Project',
   optional = true,
+  spaceId,
 }: {
   value: string
   onChange: (id: string) => void
   label?: string
   optional?: boolean
+  /** The Space whose Projects are offered, on a page over all Spaces. */
+  spaceId?: string
 }) {
   const [projects, setProjects] = useState<Project[]>([])
   useEffect(() => {
-    Promise.resolve().then(() => projectsApi.list({ status: 'active', limit: 200 }))
+    Promise.resolve().then(() => projectsApi.list({ status: 'active', limit: 200 }, { spaceId }))
       .then(page => setProjects(page.items))
       .catch(error => toast.error(errMsg(error)))
-  }, [])
+  }, [spaceId])
   return <div>
     <Label>{label}</Label>
     <Select value={value} onChange={onChange} options={[
@@ -40,6 +43,7 @@ export function ProjectFolderSelectors({
   projectLabel = 'Project (optional)',
   folderLabel = 'Project Folder (optional)',
   allowProject = true,
+  spaceId,
 }: {
   projectId: string
   folderId: string
@@ -48,22 +52,24 @@ export function ProjectFolderSelectors({
   projectLabel?: string
   folderLabel?: string
   allowProject?: boolean
+  /** The Space whose Projects are offered, on a page over all Spaces. */
+  spaceId?: string
 }) {
   const [projects, setProjects] = useState<Project[]>([])
   const [foldersByProject, setFoldersByProject] = useState<Record<string, ProjectFolder[]>>({})
 
   useEffect(() => {
-    Promise.resolve().then(() => projectsApi.list({ status: 'active', limit: 200 }))
+    Promise.resolve().then(() => projectsApi.list({ status: 'active', limit: 200 }, { spaceId }))
       .then(page => setProjects(page.items))
       .catch(error => toast.error(errMsg(error)))
-  }, [])
+  }, [spaceId])
 
   useEffect(() => {
     if (!projectId || foldersByProject[projectId]) return
-    Promise.resolve().then(() => projectFoldersApi.listExecutionReady(projectId, { status: 'active', limit: '200' }))
+    Promise.resolve().then(() => projectFoldersApi.listExecutionReady(projectId, { status: 'active', limit: '200' }, { spaceId }))
       .then(page => setFoldersByProject(current => ({ ...current, [projectId]: page.items })))
       .catch(error => toast.error(errMsg(error)))
-  }, [foldersByProject, projectId])
+  }, [foldersByProject, projectId, spaceId])
 
   const folders = useMemo(() => foldersByProject[projectId] ?? [], [foldersByProject, projectId])
 

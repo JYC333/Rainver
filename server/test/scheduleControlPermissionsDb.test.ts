@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CliAgentToolTransport } from "../src/modules/runs/cliToolTransport.js";
 import { OperationToolResponse } from "../src/modules/systemActions/operations/agentResult.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgAutomationRepository } from "../src/modules/automations/repository.js";
 import { registerAutomationOwnedTargetHandlers } from "../src/modules/automations/targetHandlers.js";
 import { workflowBindable } from "../src/modules/monitoringStatus/scheduleTargetAutomation.js";
-import { seedCalendarRun } from "./support/calendarRun.js";
+import { linkProjectAgent, seedCalendarRun } from "./support/calendarRun.js";
 import { seedProjectMainlineRoom, seedServerRuntimeProfile, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -44,6 +44,7 @@ async function privateRun(user = owner, inProject = true): Promise<Run> {
   await seedServerRuntimeProfile(db.pool, { space, agent: seeded.agent_id!, hostId: host });
   if (!inProject) return seeded;
   await db.pool.query("UPDATE sessions SET project_id=$2 WHERE id=$1", [seeded.session_id, project]);
+  await linkProjectAgent(db.pool, { space, project, agent: seeded.agent_id, user: seeded.instructed_by_user_id! });
   return (await db.pool.query<Run>("UPDATE runs SET project_id=$2 WHERE id=$1 RETURNING *", [seeded.id, project])).rows[0]!;
 }
 async function roomRun(): Promise<Run> {

@@ -29,8 +29,10 @@ import { inquiryRetrievalRegistry } from "../inquiry/retrievalAdapter.js";
 import { canInitiateContextOpsScan } from "../contextOps/reviewPolicy.js";
 import { buildClaimTrajectory } from "../knowledge/claimReviewLoop.js";
 import { persistAskSpaceSessionArtifact } from "./sessionArtifact.js";
-import { RetrievalArtifactWithheld, retrievalContributingRefs } from "../retrieval/artifactRelease.js";
+import { RetrievalArtifactWithheld } from "../retrieval/artifactRelease.js";
+import { retrievalContributingRefs } from "../retrieval/artifactDependencies.js";
 import { aggregateGaps, buildFollowUps, collectProvenance, dedupeDomains } from "./aggregate.js";
+import { uniqueSourceConnectionIds } from "../retrieval/candidateSources.js";
 
 interface AskSpaceInput {
   spaceId: string;
@@ -536,16 +538,6 @@ function sourceConnectionIdFromRef(ref: unknown): string {
   return stringValue(record.source_type) === "source_connection"
     ? stringValue(record.source_id)
     : "";
-}
-
-function uniqueSourceConnectionIds(candidates: readonly BriefCandidate[]): string[] {
-  const ids: string[] = [];
-  for (const candidate of candidates) {
-    for (const sourceId of candidate.sourceConnectionIds ?? []) {
-      if (sourceId && !ids.includes(sourceId)) ids.push(sourceId);
-    }
-  }
-  return ids;
 }
 
 function stringValue(value: unknown): string {

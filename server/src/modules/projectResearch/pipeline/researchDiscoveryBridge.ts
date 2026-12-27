@@ -2,6 +2,7 @@ import type { Queryable, SpaceUserIdentity } from "../../routeUtils/common.js";
 import { HttpError, objectValue } from "../../routeUtils/common.js";
 import { assertProjectWriter } from "../../projects/access.js";
 import type { ResearchScopeContext } from "../researchContext.js";
+import { stringArray } from "../../routeUtils/values.js";
 
 interface MaterializedChannelRow {
   question_snapshot: string;
@@ -50,16 +51,12 @@ export class ProjectResearchDiscoveryBridge {
       question: rows.rows[0]!.question_snapshot,
       sourceChannelIds: rows.rows.map((row) => row.source_channel_id),
       scope: {
-        sub_questions: strings(context.sub_questions),
-        in: strings(context.in_scope),
-        out: strings(context.out_of_scope),
-        must_have: strings(context.must_have),
-        nice_to_have: strings(context.nice_to_have),
+        sub_questions: stringArray(context.sub_questions),
+        in: stringArray(context.in_scope),
+        out: stringArray(context.out_of_scope),
+        must_have: stringArray(context.must_have),
+        nice_to_have: stringArray(context.nice_to_have),
       },
     };
   }
-}
-
-function strings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }

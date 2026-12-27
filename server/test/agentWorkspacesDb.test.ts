@@ -4,16 +4,17 @@ import type {HostConnectionRegistry} from '../src/modules/hosts/connectionRegist
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
+import { workspaceChangesForRun } from "./support/workspaceChanges.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedAgentWithVersion, seedRun, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
-import { conversationWorkspaceChangesForViewer, registerWorkspaceAttention, workspaceChangesForConversation, workspaceChangesForRun } from "../src/modules/projectFolders/workspaceReadModel.js";
+import { conversationWorkspaceChangesForViewer, registerWorkspaceAttention, workspaceChangesForConversation } from "../src/modules/projectFolders/workspaceReadModel.js";
 import { agentWorkspaceDetail, listAgentWorkspaces } from "../src/modules/projectFolders/workspaceOverview.js";
 import { listAgentWorkspaceGroups } from "../src/modules/projectFolders/workspaceOverviewGroups.js";
 import { workspaceIntegrationRecoveryHints } from "../src/modules/projectFolders/workspaceRecovery.js";
 import { projectAttentionRegistry } from "../src/modules/projects/attentionRegistry.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { runBodyReadableSql } from "../src/modules/runs/runBodyReadSql.js";
-import { authorizedWorkspaceChange } from "../src/modules/projectFolders/workspaceOperations.js";
+import { authorizedWorkspaceChange } from "../src/modules/projectFolders/workspaceChangeAuthority.js";
 import { sessionActor } from "../src/modules/systemActions/operations/actor.js";
 
 /**
@@ -174,6 +175,43 @@ describe("workspace progress ownership", () => {
     const clean = await conversationWorkspaceChangesForViewer(db.pool, SPACE, CONVERSATION, OWNER);
     expect(clean?.entries.map(({ change }) => change.change_set_id)).toEqual([pending]);
     expect(await attention()).toEqual([{ id: pending, reason: "workspace_integration_blocked" }]);
+  });
+
+  it("anchors each blocked workspace to its own newest visible batch, past newer ones the reader may not see", async ctx => {
+    if (!db.available) return ctx.skip();
+    const anchors: string[] = [];
+    for (const hidden of [0, 2]) {
+      const w = await workspace();
+      await batch(w, [await run()], "integrated");
+      anchors.push(await batch(w, [await run()], "no_changes"));
+      for (let i = 0; i < hidden; i++) await batch(w, [await run("succeeded", CONVERSATION, "hidden")], "integrated");
+      await db.pool.query("UPDATE execution_workspaces SET cleanup_state='blocked' WHERE id=$1", [w]);
+    }
+    // Nothing in this one is the reader's to see: it raises no alert.
+    const unseen = await workspace();
+    await batch(unseen, [await run("succeeded", CONVERSATION, "hidden")], "integrated");
+    await db.pool.query("UPDATE execution_workspaces SET cleanup_state='blocked' WHERE id=$1", [unseen]);
+
+    const read = await conversationWorkspaceChangesForViewer(db.pool, SPACE, CONVERSATION, OWNER);
+    expect(read?.entries.map(({ change }) => change.change_set_id).sort()).toEqual([...anchors].sort());
+    registerWorkspaceAttention();
+    const adapter = projectAttentionRegistry.list().find(entry => entry.areaKind === "workspaces")!;
+    expect((await adapter.listAttentionItems(db.pool, identity, PROJECT, { audience: "shared" })).map(item => item.blocking_refs[0]).sort())
+      .toEqual([...anchors].sort());
+  });
+
+  it("names the Run repairing a batch only to a reader of that Run", async ctx => {
+    if (!db.available) return ctx.skip();
+    const w = await workspace(), expected: Record<string, string | null> = {};
+    for (const access of ["visible", "hidden", "withheld", null] as const) {
+      const change = await batch(w, [await run()], "blocked"), repair = access && await run("running", CONVERSATION, access);
+      await db.pool.query(`INSERT INTO task_merges(id,space_id,workspace_id,change_set_id,workspace_location_id,basis,generation,attempt_id,source_commit,base_commit,target_ref,status,requested_by_user_id,resolution_run_id,detail_json,created_at,updated_at)
+        VALUES($1,$2,$3,$4,$5,'workspace_change',1,$6,$7,$7,'refs/heads/dev','resolving',$8,$9,'{}',now(),now())`,
+      [randomUUID(), SPACE, w, change, LOCATION, randomUUID(), "b".repeat(40), OWNER, repair]);
+      expected[change] = access === "visible" ? repair : null;
+    }
+    const read = await conversationWorkspaceChangesForViewer(db.pool, SPACE, CONVERSATION, OWNER);
+    expect(Object.fromEntries(read!.entries.map(({ change }) => [change.change_set_id, change.resolution_run_id ?? null]))).toEqual(expected);
   });
 
   it("returns a conversation batch only under the Runs bound to it, and its pending work once per conversation", async ctx => {

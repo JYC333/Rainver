@@ -1,18 +1,10 @@
-import { HttpError, type Queryable } from "../routeUtils/common.js";
+import { HttpError, type Queryable, intQuery } from "../routeUtils/common.js";
 import { optionalPointer, personReadEntry, pointerAt } from "../systemActions/personReadEntry.js";
 import { MemoryReadValidationError, PgMemoryReadRepository } from "./repository.js";
+import { nonEmptyString } from "../routeUtils/values.js";
 
 type Reader = Pick<PgMemoryReadRepository, "list" | "get" | "versions">;
 const deps = (db: Queryable): Reader => new PgMemoryReadRepository(db);
-
-/** As the route always parsed it: any non-empty string, untrimmed. */
-const optionalString = (value: unknown): string | null => typeof value === "string" && value.length > 0 ? value : null;
-
-function intQuery(value: string | undefined, fallback: number): number | null {
-  if (value === undefined || value === "") return fallback;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) ? parsed : null;
-}
 
 /**
  * The person's Memory, shared by its browser routes and the Web personal
@@ -29,16 +21,16 @@ export const memoryPersonReads = {
       if (offset === null || offset < 0) throw new HttpError(422, "offset must be non-negative");
       try {
         return await repository.list(identity.spaceId, identity.userId, {
-          scope: optionalString(q.scope),
-          namespace: optionalString(q.namespace),
-          memoryType: optionalString(q.type),
+          scope: nonEmptyString(q.scope),
+          namespace: nonEmptyString(q.namespace),
+          memoryType: nonEmptyString(q.type),
           status: q.status === undefined ? "active" : q.status,
-          projectId: optionalString(q.project_id),
-          agentId: optionalString(q.agent_id),
+          projectId: nonEmptyString(q.project_id),
+          agentId: nonEmptyString(q.agent_id),
           writtenBy: q.created_by === "agent" || q.created_by === "user" ? q.created_by : null,
-          since: optionalString(q.since),
-          sessionId: optionalString(q.session),
-          runId: optionalString(q.run),
+          since: nonEmptyString(q.since),
+          sessionId: nonEmptyString(q.session),
+          runId: nonEmptyString(q.run),
           limit,
           offset,
         });

@@ -1,4 +1,5 @@
 import type { Queryable } from "../routeUtils/common.js";
+import { optionalString } from "../routeUtils/values.js";
 
 /**
  * Assigns persistent two-level reference ids to every citation entry of a
@@ -33,7 +34,7 @@ export async function assignReportReferenceIds(
         position += 1;
         if (!ref || typeof ref !== "object" || Array.isArray(ref)) continue;
         const entry = ref as Record<string, unknown>;
-        const evidenceToken = text(entry.evidence_id);
+        const evidenceToken = optionalString(entry.evidence_id);
         if (evidenceToken) {
           const row = await lookupEvidence(db, spaceId, evidenceToken, evidenceCache);
           if (row) {
@@ -44,10 +45,10 @@ export async function assignReportReferenceIds(
           }
           continue;
         }
-        const sourceItemId = text(entry.source_item_id);
-        const objectId = text(entry.object_id);
-        const doi = text(entry.doi);
-        const arxiv = text(entry.arxiv_id);
+        const sourceItemId = optionalString(entry.source_item_id);
+        const objectId = optionalString(entry.object_id);
+        const doi = optionalString(entry.doi);
+        const arxiv = optionalString(entry.arxiv_id);
         const groupKey = sourceItemId ? `source:${sourceItemId}`
           : doi ? `doi:${doi.toLowerCase()}`
             : arxiv ? `arxiv:${arxiv.toLowerCase()}`
@@ -103,5 +104,3 @@ function letterSuffix(index: number): string {
   } while (value >= 0);
   return suffix;
 }
-
-function text(value: unknown): string | null { return typeof value === "string" && value.trim() ? value.trim() : null }

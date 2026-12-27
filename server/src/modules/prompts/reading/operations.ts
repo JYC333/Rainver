@@ -1,3 +1,4 @@
+import { readingGeneratedVersionReadable } from "./generationAuthority.js";
 import type {OperationActor,PromptOperationId,PromptOperationInput as In,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {FastifyInstance} from 'fastify';
 import type {ServerConfig} from '../../../config.js';
@@ -54,12 +55,12 @@ export function readingMethodOperationRegistrations(defs:ReadonlyMap<string,Regi
    const out=raw as {space_id:string;version_id?:string;case_id?:string;generation_id?:string;trial_id?:string;proposal_id?:string;asset_key?:string};
    if(out.space_id!==a.space_id)throw hidden();
    const p=who(a);
-   if(out.version_id){const version=(await db.query<{space_id:string|null;scope_type:string;scope_id:string|null}>('SELECT space_id,scope_type,scope_id FROM evolvable_asset_versions WHERE id=$1',[out.version_id])).rows[0];if(!version||!await canViewVersionScope(db,p,version))throw hidden();}
+   if(out.version_id){const version=(await db.query<{space_id:string|null;scope_type:string;scope_id:string|null}>('SELECT space_id,scope_type,scope_id FROM evolvable_asset_versions WHERE id=$1',[out.version_id])).rows[0];if(!version||!await canViewVersionScope(db,p,version,readingGeneratedVersionReadable))throw hidden();}
    if(out.case_id)await readReadingSample(db,p,out.case_id);
    if(out.generation_id)await readReadingGeneration(db,p,out.generation_id);
    if(out.trial_id&&!(await trialRuns(db,a,out.trial_id)).length)throw hidden();
    if(out.proposal_id)await assertProposalVisible(db,a,out.proposal_id);
-   if(out.asset_key)await new PromptRepository(db).getAsset(p,out.asset_key);
+   if(out.asset_key)await new PromptRepository(db, readingGeneratedVersionReadable).getAsset(p,out.asset_key);
   },
   classifyError:error=>evolutionAssetRefusal(error,'prompts'),
   async execute(db,raw,a){

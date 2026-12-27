@@ -1,7 +1,7 @@
 import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, boolean, integer, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
+import { projects } from "./coreSchemaTables.js";
 
 export const codePatchSnapshots = pgTable("code_patch_snapshots", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),

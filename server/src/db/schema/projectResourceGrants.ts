@@ -2,7 +2,7 @@ import { pgTable, index, uniqueIndex, check, foreignKey, varchar, integer, jsonb
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
+import { projects } from "./coreSchemaTables.js";
 
 /**
  * A person's explicit offer of one of their own connected resources to a Project (ADR 0039 §2): a Gmail mailbox for

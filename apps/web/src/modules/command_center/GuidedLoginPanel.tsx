@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Check, Copy, ExternalLink, Loader2 } from 'lucide-react'
-import { isOfficialLoginPrompt, loopbackLoginOf, loopbackReturnPath, normalizeLoginCode, type GuidedLoginFlow, type GuidedLoginOutcome, type GuidedLoginPrompt } from '@rainver/protocol'
+import { codeOfReturnPage, isOfficialLoginPrompt, looksLikeLoginAddress, loopbackLoginOf, loopbackReturnPath, normalizeLoginCode, type GuidedLoginFlow, type GuidedLoginOutcome, type GuidedLoginPrompt } from '@rainver/protocol'
 import { hostsApi } from '../../api/client'
 import { Button } from '../../components/ui/button'
 import { Input } from '../../components/ui/input'
@@ -13,7 +13,7 @@ import { newAgentWithRuntimePath } from './hostLinks'
 type End = { outcome: GuidedLoginOutcome | 'disconnected'; detail: string | null }
 
 /**
- * Codex and Claude Code sign-in with buttons. The vendor's program runs on
+ * Codex, Claude Code and Antigravity sign-in with buttons. The vendor's program runs on
  * the Host and keeps the credential there; this shows its official page, a
  * code to copy or the one code to bring back, and how it ended. Leaving
  * cancels the attempt. The terminal login stays one press away.
@@ -65,12 +65,14 @@ export default function GuidedLoginPanel({ hostId, hostName, runtimeKey, runtime
             // What was sent did not finish the login, which still waits: hand the field back.
             if (event.prompt.kind === 'authorize' && event.prompt.problem) {
               setSent(false)
-              setProblem(text.current(`guided_login.problem_${event.prompt.problem}`, { host: hostName }))
+              const addressNotCode = event.prompt.problem === 'address_mismatch' && event.prompt.loopback_url === null
+              setProblem(text.current(`guided_login.problem_${addressNotCode ? 'address_not_code' : event.prompt.problem}`, { host: hostName }))
             }
           }
           if (event.type === 'error') { setEnd({ outcome: 'disconnected', detail: null }); return }
           if (event.type === 'exit') {
-            setEnd({ outcome: event.outcome ?? 'failed', detail: event.detail ?? null })
+            // The program always says how it ended; an end without that is the Host going away.
+            setEnd({ outcome: event.outcome ?? 'disconnected', detail: event.detail ?? null })
             done.current(event.logged_in)
             return
           }
@@ -89,9 +91,11 @@ export default function GuidedLoginPanel({ hostId, hostName, runtimeKey, runtime
   }
 
   function cancel() {
-    // Closing the stream is what ends the program on the Host.
+    // Closing the stream is what ends the program on the Host. It may have stored a login just before,
+    // so this says only that the attempt stopped and has the copy's state read again.
     stream.current?.abort()
     setEnd({ outcome: 'cancelled', detail: null })
+    done.current(null)
   }
 
   async function copyCode(code: string) {
@@ -102,6 +106,22 @@ export default function GuidedLoginPanel({ hostId, hostName, runtimeKey, runtime
     } catch {
       setCopied('failed')
     }
+  }
+
+  /** An address goes only where this sign-in returns to and a code only to the program; neither is ever sent as the other. */
+  function finish(accepts_code: boolean) {
+    // The last page of this very sign-in may be brought back whole; the code in it is what counts.
+    const returned = codePage && codeOfReturnPage(runtimeKey, codePage, answer)
+    if (!returned && (!accepts_code || looksLikeLoginAddress(answer))) {
+      // Judged here by the rule the Host applies, so another address never leaves this page.
+      const waiting = loopback && loopbackLoginOf(loopback)
+      if (!waiting || !loopbackReturnPath(waiting, answer)) { setProblem(t(waiting ? 'guided_login.problem_address_mismatch' : 'guided_login.problem_address_not_code', names)); return }
+      void submit(() => hostsApi.loginCallback(hostId, runtimeKey, installation, answer.trim()))
+      return
+    }
+    const code = returned || normalizeLoginCode(answer)
+    if (!code) { setProblem(t('guided_login.problem_code_invalid')); return }
+    void submit(() => hostsApi.loginInput(hostId, runtimeKey, installation, code))
   }
 
   async function submit(send: () => Promise<unknown>) {
@@ -190,19 +210,10 @@ export default function GuidedLoginPanel({ hostId, hostName, runtimeKey, runtime
           {(prompt.accepts_code || prompt.loopback_port !== null) && (
             <form className="space-y-2" onSubmit={event => {
               event.preventDefault()
-              if (prompt.accepts_code) {
-                const code = normalizeLoginCode(answer)
-                if (!code) { setProblem(t('guided_login.problem_code_invalid')); return }
-                void submit(() => hostsApi.loginInput(hostId, runtimeKey, installation, code))
-                return
-              }
-              // Judged here by the rule the Host applies, so another address never leaves this page.
-              const waiting = loopback && loopbackLoginOf(loopback)
-              if (!waiting || !loopbackReturnPath(waiting, answer)) { setProblem(t('guided_login.problem_address_mismatch', names)); return }
-              void submit(() => hostsApi.loginCallback(hostId, runtimeKey, installation, answer.trim()))
+              finish(prompt.accepts_code)
             }}>
-              <label htmlFor={fieldId} className="block font-medium">{t(prompt.accepts_code ? 'guided_login.code_label' : 'guided_login.address_label')}</label>
-              {!prompt.accepts_code && <p className="text-muted-foreground">{t('guided_login.address_help', names)}</p>}
+              <label htmlFor={fieldId} className="block font-medium">{t(!prompt.accepts_code ? 'guided_login.address_label' : loopback ? 'guided_login.either_label' : 'guided_login.code_label')}</label>
+              {loopback && <p className="text-muted-foreground">{t(prompt.accepts_code ? 'guided_login.either_help' : 'guided_login.address_help', names)}</p>}
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Input id={fieldId} className="min-w-0 flex-1 font-mono" autoComplete="off" spellCheck={false} value={answer} disabled={sent}
                   onChange={event => { setAnswer(event.target.value); setProblem(null) }} />

@@ -1,5 +1,5 @@
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import { enforce } from "../policy/index.js";
+import { enforce } from "../policy/service.js";
 import { loadActionRegistry } from "../policy/actionRegistry.js";
 import type { SpaceUserIdentity } from "../routeUtils/common.js";
 

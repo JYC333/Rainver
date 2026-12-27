@@ -14,6 +14,44 @@ retains its reader-visible pagination and count. The Run gate and Artifact
 page use one writable browser snapshot because derived Artifact origin
 checks can lock and audit reads. The Assistant joins its launch transaction.
 
+Run reads apply the existing shared content and Room predicates in SQL before
+the domain gate. `runs/runAccessProjection.ts` supplies the comparison
+summary projection and the Provider IDs that a reader must hold before
+committing a reading-method authorization decision.
+
+`agents/modelOutputRelease.ts` supplies Retrieval and private transfers
+with the read-only derivative release check for a producing Run. It checks
+context taint, scoped Notes, and the producing Session's attribution and
+legacy receipts. `agents/retainedModelContext.ts` uses the same attribution
+markers when a Host runtime change clears retained model context under the
+Session row lock.
+
+Claim and dispatch share `runs/executionAuthorization.ts` for the
+Gmail, plugin, Room and ordinary execution checks. Repository claim keeps
+the backing Run transaction and takes Project, Room, plugin and Agent
+locks in their existing order before asking that policy.
+
+The immutable Gmail digest contract is read by `runs/gmailDigestContract.ts`.
+At claim and dispatch, the configured Run policy calls the same Gmail
+admission that guards mail release. Its consent, Room and Run audiences,
+and Project Agent admission are checked on the caller's database connection.
+The HTTP and standalone worker entries bind the policy in
+`composeServerRuntime(config)`.
+
+Work-document, Reader question and Knowledge extraction Runs recheck their owning domain's dispatch
+authority through the configured Run policy. Task execution and merge identity
+come from the frozen inputs in `runs/taskWorktreeContract.ts`.
+
+Material processing, native collection, briefing and reading-method Runs use
+the same composed policy for dispatch. Each domain owns its check. The
+orchestrator repeats the checks at the queued, bound and adapter boundaries
+in the existing order. The remote Host adapter also rechecks Source Runs
+before sending a command.
+
+Reading trials, Briefings, Source work and Room run controls use the composed
+cancellation command. It stops the canonical runtime process and settles the
+Run through the same orchestration service as the Run API.
+
 ## Logical input and output contracts
 
 The protocol defines three runtime-neutral contracts:
@@ -67,8 +105,10 @@ delivered. A
 `waiting_for_review`. The adapter completion path re-checks CLI Run state and
 does not overwrite that pause with a terminal result.
 
-`GET /api/v1/runs` batches remote Location lookups and loads each ModelProvider
-summary once per Space and provider in the list response.
+`GET /api/v1/runs` batches remote Location lookups and loads the ModelProvider
+summaries of the list in one read. `GET /api/v1/runs/details` reads several Runs'
+details in the statements of one
+([Run read model](../modules/client-server-protocol.md#run-read-model-runsrunreadmodelts-runtoout)).
 
 ## Trace Read Model
 
@@ -175,6 +215,14 @@ pause, cancel, or append directly to that task — and only while they remain an
 active Room member: `manager_user_id` is provenance, not authority (B8A), so
 removal from the Room ends the manager's reads of and controls over the Room
 tasks they started, in the list as well as the detail.
+
+Internal execution and provenance callers that already establish authority use
+`readRunRecord` in `runs/runRecordRead.ts`. It reads the Run in its Space,
+projects the Agent and version fields, and uses the same ledger summary as
+`PgUsageRepository.summarizeRunUsage`. Viewer-facing Run reads continue to apply
+content, Room and domain gates before returning their result. Reading Method
+generation reuses the internal Run projection for provenance and the shared
+latest-attempt read for its execution retry limit.
 
 Project Reading theme Runs additionally keep their complete frozen Source,
 original Snapshot/Artifact, audience and context/comparison dependency gate on
@@ -434,7 +482,7 @@ child run.
 
 ACP Agent Runs inside an AgentRunGroup expose authorized room tools through the
 same `SystemActionGateway`: `agent.delegate`, `agent.wait_for_results`,
-`agent.list_runs` and `agent.cancel_run`, each through the corresponding
+`agent.list_runs`, `agent.cancel_run` and `agent.message_run`, each through the corresponding
 snapshotted Run tool grant. They are available to every active room agent, not
 only the manager. Natural-language requests such as
 "ask two reviewers" should be handled by the current recipient agent calling
@@ -442,7 +490,9 @@ only the manager. Natural-language requests such as
 their answers. If the current agent needs sibling or delegated results before it
 can answer, it calls `agent.wait_for_results`; the run moves to
 `waiting_for_dependency`, releases the worker, and is requeued as the same run
-after all declared dependency runs are terminal. A wait on runs that are
+after all declared dependency runs are terminal. A person's message wakes it
+earlier for one read-only turn, after which it returns to the same wait
+([Rooms](../modules/rooms.md#a-message-for-a-coordinator-that-is-waiting)). A wait on runs that are
 themselves waiting, directly or through others, for the caller is refused
 (`dependency_cycle`) instead of parking both: a later recipient of the same
 message is parked behind the first at creation, so the first waiting on
@@ -557,10 +607,11 @@ summaries, and the live sandbox. Supported deterministic checks are
 records structural validation metadata and the engine verifies changed files
 and forbidden-path boundaries.
 
-Command execution and Git inspection use the typed `command_run` host frame,
-with one workspace identity and recipe argv. There is no shell or ambient
-environment inheritance. The built-in host adds an empty-root namespace with
-no network; a trusted host runs natively and retains native network access.
+Command execution and Git inspection use the typed `command_run` host frame:
+one workspace identity, any attachments, and a direct argv. There is no shell
+or ambient environment inheritance. When a host uses a namespace, and what the
+command can write and reach, is in the
+[verifier catalog](VERIFICATION_ENGINE.md#deterministic-verifier-catalog).
 The aggregate stdout/stderr budget is 256 KiB; overflow terminates the command
 and reports an error, so a partial changed-file list cannot pass verification.
 There is no application-server subprocess fallback.
@@ -601,8 +652,23 @@ Run in `waiting_for_quota` within its attempt and cost caps. Managed fail-fast
 work keeps its own failure path. The failed attempt and usage remain intact.
 The Run stays queued without a successor Job, releases its dispatch lock and
 conversation turn, and remains nonterminal to its parent. Recovery grants no
-new collaboration budget. Despite the `retry_same_route` label,
-[routing](ROUTING.md#scoring-and-retry) can select another Profile.
+new collaboration budget. Where the person allowed or named another account of the
+same CLI, the successor goes on there (`recovery.switched_account`), before another model is
+tried ([Conversation accounts](../modules/rooms.md#conversation-accounts)). Despite the
+`retry_same_route` label, [routing](ROUTING.md#scoring-and-retry) can select another Profile.
+
+<a id="interrupted-session"></a>
+The vendor session of an attempt interrupted by the usage limit, or by a
+[server restart](#interrupted-session-checkpoint), is recorded on the Run before it goes
+terminal (`recordParkedHostThreadSession` with `interrupted`,
+[`runInterruption.ts`](../../server/src/modules/runs/runInterruption.ts)),
+and the successor resumes it under the ordinary resume checks. A session the
+Run opened itself can be given up: when it is refused, gone or needs a model
+handoff, the Supervisor excludes it and queues one fresh attempt, beyond the
+default attempt budget but never beyond an explicit `max_attempts`. Choosing
+another model also gives it up. A session the Run had joined keeps the
+ordinary failure path. Recording is best-effort; without it the successor
+starts fresh.
 
 Matching [advance switch consent](../modules/runtime-adapters.md#quota-model-switch)
 enables `auto_continue` even without an eligible alternative. Otherwise a Task
@@ -623,24 +689,52 @@ is due now unless an unswitched retry has a future reset. The Run row lock
 serializes edits with admission. After admission the command returns 409 and
 directs the person to stop the active Run.
 
-The minute pass checks only enabled, due recoveries. `recovery` records refusal
-and intent times, next check, expiry and pause reason. Admission uses the fullest
+The minute pass checks enabled recoveries that are due, queued behind their
+conversation's turn, or older than the login's cached reading. `recovery` records refusal
+and intent times, next check, expiry and pause reason, the reading the marker
+was last judged against (`evaluated_at`), the reset the refusal itself named
+(`refusal_resets_at`), whether `resets_at` is only an estimate
+(`resets_estimated`) and whether another turn of the
+same conversation is under way (`turn_busy`). Admission uses the fullest
 unreset window, preferring later or unknown resets on ties. Cached displays keep
 the original reading and refusal-derived windows retain the refusal timestamp.
+A window is judged by its own clock (`host_runtime_usage.quota_json.window_checked_at`),
+not by the row's, which a finished Run moves by reporting one window.
 
 - With `switched_model`, the first check is due immediately. The quota check
-  passes only for a missing window, a refusal-derived reading or utilization
-  below the Space reserve line. A measured window at or above it still blocks.
-- Otherwise recovery needs a below-reserve reading newer than the refusal or
-  a recorded reset that has passed. A newer window at or above reserve
-  (including a later CLI refusal) with a future or unknown reset postpones
-  that bounded attempt.
+  passes only for a missing window or utilization below the Space reserve
+  line. A refusal is not held against the new model, nor is the reset it
+  named; the measured account window behind it still blocks at the line.
+- Otherwise recovery needs every account window below reserve and measured
+  (or reset) after the refusal, or a recorded reset that has passed. One
+  window's newer number proves nothing about the other. A window at or above
+  reserve blocks until its known reset, however old the number; one without a
+  known reset blocks only as newer evidence than the refusal.
 
-Unresolved quota checks back off at least fifteen minutes. Recovery pauses on
+The reset the refusal named (`refusal_resets_at`) is a floor no other window's
+reading lifts, and the time the marker looks again. The Supervisor copies the
+CLI's words onto the refused attempt before requeueing (`keepRefusalOnAttempt`),
+so older attempts without a `runtime_failure` keep that time too. A refusal that
+named none is taken to last five hours; that estimate never replaces a known
+reset unless the refusal came after it. The window that blocks replaces the
+marker's stored reset, so an older, later one does not outlast it; a window
+below reserve never becomes the wait. Other unresolved checks back off at least
+fifteen minutes.
+
+Only a due check may probe the Host. A reading newer than `evaluated_at` judges
+a marker before its check time, from the cache and recorded refusals alone. One
+Run whose check fails never keeps the rest of the pass from theirs.
+Recovery pauses on
 expiry, new user messages, Task edits, closure, blocks or review holds, paused,
 cancelled or failed groups, or loss of membership, Task read or Project write
-access. Admission rechecks retained-session eligibility for a switch, serializes by
-login and waits for a free account, conversation turn and dispatch lock. Only
+access. Admission rechecks retained-session eligibility for a switch and
+waits for a free conversation turn and dispatch lock. Other conversations on the
+same login never hold a recovery back: every recovered one resumes in the same
+pass, as people's own messages already run side by side. A recovery whose quota
+has recovered but whose own conversation is mid-turn records `turn_busy`. Every pass judges it again by the same rules, from the record:
+a window that filled up, a moved reserve line or a newer refusal returns it to
+waiting, and otherwise it resumes on the first pass that finds the turn free.
+A pause or a cancellation clears that state. Only
 then does it clear the marker and enqueue a fresh successor Job atomically
 under the Run lock. Dispatch still checks policy, Profile and fresh context
 authority. Generic execution, FIFO and reserve overrides cannot bypass the
@@ -681,8 +775,8 @@ reconcilers, because it owes no further domain settlement.
 Retries retain the task and bounded failure context. A requeued grouped or
 Room Run stays nonterminal. Only `failed`, `degraded` or `orphaned` Runs can
 reach a Supervisor decision. Early exits create no review hold.
-`canRetry` requires a [retryable code](../../server/src/modules/runs/retryPolicy.ts)
-or prepared quota recovery, within `max_attempts`, controller recovery and cost caps.
+`canRetry` requires a [retryable code](../../server/src/modules/runs/retryPolicy.ts),
+prepared quota recovery or a lost [interrupted session](#interrupted-session), within `max_attempts`, controller recovery and cost caps.
 If `!canRetry`, either [managed fail-fast](../../server/src/modules/policy/managedExecutionPolicy.ts)
 or interactive chat (`chat_turn.v1`) suffices to leave the Run terminal.
 
@@ -709,7 +803,7 @@ the Supervisor moves the Run to `waiting_for_review`; this does not resume
 execution or grant approval. A policy pause without that finalization remains
 ineligible. Failed settlement backs off to at most one hour, including after
 many failed passes.
-`runSettlement.ts` composes the durable completion steps. Host-thread outcome
+`composition/runSettlement.ts` composes the durable completion steps. Host-thread outcome
 and dispatch release are a required `host_thread` step for hard terminal Runs,
 shared by cancellation, adapter completion and recovery. Failed steps remain
 owed while completed steps are skipped on replay. A review hold does not mark
@@ -729,6 +823,9 @@ again leaves claim, session, identity, occupancy and `last_run_id` unchanged.
   when a newer Run already reported, a handoff rotated the session, or another
   turn holds the thread. A Room turn held for quota and re-admitted after the
   person's newer turn finished therefore never replaces that turn's session.
+  A Run stopped while it waited for quota, or ended by a server restart, reports
+  no session; the one recorded when its last launch was interrupted is its outcome, with its occupancy and
+  without an identity digest, so the next turn can continue it.
 - **Claim release** clears `dispatch_lock_id` only when it equals this Run's
   id on its own thread and the Run is hard terminal under that lock. Another
   Run's claim, an admission nonce, or the Run's claim while a Supervisor
@@ -776,7 +873,9 @@ asks the host daemon to terminate the process group, and the Run is marked
 `cancelled` only after the daemon confirms exit; otherwise it stays
 `cancelling` with a `cancel_confirmation_timeout` result. The cancel signals
 are the daemon's (ADR 0016). `RunExecutionControl` owns this protocol for user
-cancellation, explicit deadlines and lost-worker recovery. An empty local
+cancellation, explicit deadlines and lost-worker recovery; however many of them
+stop one launch at the same time, the Host is asked by [one stop](../modules/hosts.md)
+with one grace. An empty local
 process registry is not proof that a persisted Host launch exited. Persisted
 `cancelling` intent with no live job is re-enqueued through the canonical queue,
 so a request-process crash or an exhausted reconcile Job does not lose the stop
@@ -804,6 +903,15 @@ attempt's last matching numeric usage checkpoint. The failure event records
 `interrupted_usage` as `partial`, `recorded` or `unknown` when accounting is
 available. The [adapter](../modules/runtime-adapters.md) keeps the checkpoint
 separate from final usage and excludes provider-bound launches.
+<a id="interrupted-session-checkpoint"></a>
+Every CLI launch on a Host thread also saves which vendor session it is in, and
+its last reported occupancy, on its `adapter_started` step
+([`sessionCheckpoint.ts`](../../server/src/modules/runs/sessionCheckpoint.ts)),
+from its first prompt on: a restart takes away the result that normally names
+the session. After confirmed exit, recovery of a `running` Run records that
+session as [interrupted](#interrupted-session), so the next attempt resumes it.
+Only the Run's current launch can be recorded. A launch lost before its first
+prompt saved nothing, and its successor starts fresh.
 Confirmed controller loss uses `execution_controller_lost`, rather than the
 generic `orphaned` reason. The existing Supervisor grants up to three such
 recoveries when no explicit `max_attempts` is configured; these interruptions
@@ -1062,3 +1170,19 @@ excludes these shared admissions in both directions; a committed link appearing
 before shared admission is still caught by the post-fence recheck, never by
 late key acquisition. Linked transitions retain exclusive admission after all
 sorted request keys. No advisory wait, write retry or synthetic success is added.
+
+## Domain checks on Run reads
+
+`visibleRunRead.ts` applies the domain read checks after SQL visibility. It
+requires the corresponding Reading, theme or Note draft check for a Run
+carrying that domain, and a missing check is a read error. The Run repository
+uses this projection for its normal reads and adds usage to the rows that
+passed. A batch isolates each Run’s domain error from the other rows.
+
+Server composition in `composition/runReadAuthority.ts` supplies these three
+checks to the Run projection through the database read authority bound at the
+entry. The projection uses the authority of its current queryable. A normalized Run event reuses that projection
+on the caller's queryable and receives the same domain result without loading
+the Run write repository or attaching usage. Reading history uses its
+retained dependency checks independently of dispatch freshness. Theme history
+uses the same scope and version authorization as briefing reads.

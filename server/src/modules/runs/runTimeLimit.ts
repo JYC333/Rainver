@@ -1,6 +1,7 @@
 import type { RunAdapterResultEnvelope } from "@rainver/protocol";
 
 import { isVendorCliAdapter } from "../runtimeAdapters/specs.js";
+import { positiveNumber } from "../routeUtils/values.js";
 
 /**
  * A Run's explicitly set time limit.
@@ -36,8 +37,8 @@ export function explicitRunTimeLimit(
   const contract = contractSnapshot && typeof contractSnapshot === "object" && !Array.isArray(contractSnapshot)
     ? contractSnapshot as Record<string, unknown>
     : {};
-  const contractSeconds = positiveFinite(contract.max_duration_seconds);
-  const dispatchMs = positiveFinite(dispatchTimeoutMs);
+  const contractSeconds = positiveNumber(contract.max_duration_seconds);
+  const dispatchMs = positiveNumber(dispatchTimeoutMs);
   const contractMs = contractSeconds === null ? null : contractSeconds * 1000;
   if (contractMs === null && dispatchMs === null) return null;
   const fromDispatch = contractMs === null || (dispatchMs !== null && dispatchMs < contractMs);
@@ -159,8 +160,4 @@ function timedOutEnvelope(
       },
     },
   };
-}
-
-function positiveFinite(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }

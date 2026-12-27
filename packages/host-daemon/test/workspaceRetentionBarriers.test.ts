@@ -1,4 +1,4 @@
-import {copyFile,mkdtemp,readFile,realpath,rm,writeFile,chmod} from 'node:fs/promises';
+import {copyFile,mkdir,mkdtemp,open,readFile,readdir,realpath,rename,rm,stat,writeFile,chmod} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -8,7 +8,7 @@ import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import {saveConfig} from '../src/config.js';
 import {checkLocationRepository} from '../src/taskWorktree.js';
 import {executeWorkspaceCommand as execute,prepareExecutionWorkspace} from '../src/executionWorkspace.js';
-import {resetDurableDirectoriesForTest,setDurableIoForTest,syncExistingDurable,writeJsonDurable} from '../src/durableFile.js';
+import {resetDurableDirectoriesForTest,setDurableIoForTest,syncDurableHeld,syncExistingDurable,writeJsonDurable,writeJsonDurableHeld} from '../src/durableFile.js';
 import {admitMaterialization,keepRunHistory,legacyReleaseRequestDigest,recordHistoryKeepers,refOperationDigest,RunHistoryError} from '../src/workspaceRetention.js';
 import {readJson} from '../src/taskWorktree.js';
 import {workspaceWorktreeKey} from '../src/worktreeIdentity.js';
@@ -87,6 +87,48 @@ describe('durable directory chain',()=>{
   steps=observe();
   expect(await syncExistingDurable(path)).toBe(true);
   expect(steps).toEqual([['sync_file',path],['sync_dir',top],['sync_dir',configDir],['sync_dir',dir]]);
+ });
+
+ it.runIf(process.platform==='linux')('writes in a held directory with the same barriers, never into another one that took its path, and never over a record it was not to replace',async()=>{
+  resetDurableDirectoriesForTest();
+  const top=join(configDir,'held'),dir=join(top,'one'),away=join(top,'away'),record=join(dir,'r.json');await mkdir(dir,{recursive:true});
+  const handle=await open(dir,'r'),held={handle,path:dir},own=(await stat(dir)).ino,taken:Array<Awaited<ReturnType<typeof open>>>=[];
+  try{
+   const synced=async()=>{
+    const inodes:number[]=[];restore?.();
+    restore=setDurableIoForTest({async syncDirectory(path){inodes.push((await stat(path)).ino);}});
+    return inodes;
+   };
+   const above=[(await stat(top)).ino,(await stat(configDir)).ino],as=(replace:boolean)=>({replace,publishing:async(file:Awaited<ReturnType<typeof open>>)=>{taken.push(file);}});
+   let inodes=await synced();
+   await writeJsonDurableHeld(held,'r.json',{a:1},as(false));expect(inodes).toEqual([...above,own]);
+   await expect(writeJsonDurableHeld(held,'r.json',{a:2},as(false))).rejects.toMatchObject({code:'EEXIST'});
+   expect(await readFile(record,'utf8')).toBe('{"a":1}');
+   // Refused at the last moment, it is not replaced either.
+   await expect(writeJsonDurableHeld(held,'r.json',{a:2},{replace:true,async publishing(){throw new Error('not ours');}})).rejects.toThrow('not ours');
+   expect(await readFile(record,'utf8')).toBe('{"a":1}');
+   await writeJsonDurableHeld(held,'r.json',{a:2},as(true));
+   // Its file is handed over open, and is the one that has the name.
+   expect(taken).toHaveLength(3);expect((await taken[2]!.stat()).ino).toBe((await stat(record)).ino);
+   expect(await readFile(record,'utf8')).toBe('{"a":2}');expect(await readdir(dir)).toEqual(['r.json']);
+   resetDurableDirectoriesForTest();inodes=await synced();
+   const file=await open(record,'r');
+   try{
+    await syncDurableHeld(held,'r.json',file);expect(inodes).toEqual([...above,own]);
+    restore?.();restore=setDurableIoForTest({async syncFile(handle){expect(handle).toBe(file);throw new Error('EIO');}});
+    await expect(syncDurableHeld(held,'r.json',file)).rejects.toThrow('EIO');off();
+
+    await rename(dir,away);
+    for(const replaced of [false,true]){
+     if(replaced)await mkdir(dir);
+     await expect(writeJsonDurableHeld(held,'r.json',{a:3},as(true))).rejects.toThrow('durable_directory_changed');
+     await expect(syncDurableHeld(held,'r.json',file)).rejects.toThrow('durable_directory_changed');
+     expect((await readdir(top)).sort()).toEqual(replaced?['away','one']:['away']);
+    }
+   }finally{await file.close();}
+   expect(await readdir(dir)).toEqual([]);expect(await readFile(join(away,'r.json'),'utf8')).toBe('{"a":2}');
+  }finally{for(const file of [...taken,handle])await file.close();}
+  await expect(open(tmpdir(),'r').then(async outside=>{try{await writeJsonDurableHeld({handle:outside,path:tmpdir()},'r.json',{},{replace:false,async publishing(){}});}finally{await outside.close();}})).rejects.toThrow('durable_path_outside_config');
  });
 
  it('never writes or syncs outside the config directory',async()=>{

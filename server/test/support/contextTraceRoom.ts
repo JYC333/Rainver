@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../../src/modules/runs/jobSettlement.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ import { syncBuiltinPrompts } from "../../src/modules/prompts/builtins.js";
 import { updateSpaceRetrievalSettings } from "../../src/modules/retrieval/settings.js";
 import { RoomService } from "../../src/modules/rooms/service.js";
 import { registerAgentRunHandler } from "../../src/modules/runs/agentRunHandler.js";
-import { runsModule } from "../../src/modules/runs/index.js";
+import { runsModule } from "../../src/modules/runs/routeModule.js";
 import { ConversationExecutionContextService } from "../../src/modules/sessions/executionContextService.js";
 import { PgSessionRepository } from "../../src/modules/sessions/repository.js";
 import { ensureDefaultRuntimeProfile, seedAgentWithVersion, seedRoomManager, seedSpaceMember, seedSpaceOwnerProject } from "./domainSeeds.js";
@@ -167,8 +168,8 @@ export function useContextTraceRoom(db: TestDatabase) {
     app = buildModuleServer(config, [runsModule]);
 
     const handlers = new JobHandlerRegistry();
-    registerAgentRunHandler(handlers, config);
-    const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "context-trace-worker", ["agent_run"], 0);
+    registerAgentRunHandler(handlers, config, settleRunBehindJob);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), handlers, "context-trace-worker", ["agent_run"], 0);
     const rooms = new RoomService(config, db.pool);
 
     const execute = async (runId: string) => {

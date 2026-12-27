@@ -170,22 +170,24 @@ describe('ConversationRunControls', () => {
     expect(screen.queryByRole('button', { name: /^Stop/ })).not.toBeInTheDocument()
   })
 
+  const quotaResetAt = new Date(Date.now() + 2 * 3600_000).toISOString()
+  const quotaRefusedAt = new Date(Date.now() - 60_000).toISOString()
   const quotaRun = (automatic = true) => run({ status: 'queued', owner_user_id: 'owner', output_json: {
-    waiting_for_quota: { resets_at: '2026-10-22T00:00:00Z', recovery: {
-      auto_continue: automatic, refused_at: '2026-10-21T22:00:00Z', intent_at: '2026-10-21T22:00:00Z',
-      next_check_at: '2026-10-22T00:00:00Z', expires_at: '2026-10-28T22:00:00Z', pause_reason: automatic ? null : 'user',
+    waiting_for_quota: { resets_at: quotaResetAt, recovery: {
+      auto_continue: automatic, refused_at: quotaRefusedAt, intent_at: quotaRefusedAt,
+      next_check_at: quotaResetAt, expires_at: new Date(Date.now() + 7 * 86400_000).toISOString(), pause_reason: automatic ? null : 'user',
     } },
   } })
 
-  it('updates the quota reset time when the interface language changes', async () => {
+  it('updates the quota recheck time when the interface language changes', async () => {
     const view = render(<MemoryRouter><ConversationRunControls runId="run-1" run={quotaRun()} /></MemoryRouter>)
     const resetTime = (locale: string) => new Intl.DateTimeFormat(locale, {
       dateStyle: 'medium', timeStyle: 'short',
-    }).format(new Date('2026-10-22T00:00:00Z'))
+    }).format(new Date(quotaResetAt))
     try {
-      expect(screen.getByText(/Check after/)).toHaveTextContent(resetTime('en'))
+      expect(screen.getByText(/next check/)).toHaveTextContent(resetTime('en'))
       await act(async () => { await i18n.changeLanguage('zh-CN') })
-      expect(screen.getByText(/后检查/)).toHaveTextContent(`${resetTime('zh-CN')} 后检查`)
+      expect(screen.getByText(/复查/)).toHaveTextContent(`${resetTime('zh-CN')} 复查`)
     } finally {
       view.unmount()
       await i18n.changeLanguage('en')
@@ -380,6 +382,11 @@ describe('ConversationRunControls', () => {
     let view = show({ id: 'gmail-a', reason: 'Summarize my mail', consent_state: 'approvable', consent_target: { project_id: 'p1', project_name: 'Thesis', mailbox_email: 'me@gmail.example', purpose: 'on_demand_read' } })
     expect(await screen.findByText('Mailbox me@gmail.example · Project Thesis')).toBeVisible()
     expect(screen.getByRole('button', { name: 'Approve authorization' })).toBeVisible()
+    expect(screen.queryByText(/The Project also keeps what is organised/)).toBeNull()
+    view.unmount()
+    // Asked where others hear the answer: the one authorization says what the Project keeps, and that the mail stays closed.
+    view = show({ id: 'gmail-e', reason: 'Summarize my mail', consent_state: 'approvable', consent_target: { project_id: 'p1', project_name: 'Thesis', mailbox_email: 'me@gmail.example', purpose: 'project_results' } })
+    expect(await screen.findByText(/The Project also keeps what is organised.*cannot search or open the mail itself/)).toBeVisible()
     view.unmount()
     view = show({ id: 'gmail-b', reason: 'Old card', consent_state: 'superseded', consent_target: null })
     expect(await screen.findByText(/earlier per-turn consent/)).toBeVisible()

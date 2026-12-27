@@ -1,3 +1,4 @@
+import { fakeDbPool } from "./support/fakePool.js";
 import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +8,8 @@ import { buildModuleServer } from "./support/moduleServer.js";
 import { publicationsModule } from "../src/modules/publications/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 
-vi.mock("../src/db/pool.js", () => ({
+vi.mock("../src/db/pool.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/db/pool.js")>(),
   getDbPool: vi.fn(),
 }));
 
@@ -104,7 +106,7 @@ describe("publication read routes; commands are covered by publicationOperations
       }
       throw new Error(`Unexpected query: ${normalized}`);
     });
-    vi.mocked(getDbPool).mockReturnValue({ query } as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool({ query } as never));
     app = buildModuleServer(config(), [publicationsModule]);
 
     const response = await app.inject({
@@ -141,7 +143,7 @@ describe("publication read routes; commands are covered by publicationOperations
       }
       throw new Error(`Unexpected query: ${normalized}`);
     });
-    vi.mocked(getDbPool).mockReturnValue({ query } as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool({ query } as never));
     app = buildModuleServer(config(), [publicationsModule]);
 
     const response = await app.inject({
@@ -187,7 +189,7 @@ describe("publication read routes; commands are covered by publicationOperations
       }
       throw new Error(`Unexpected query: ${normalized}`);
     });
-    vi.mocked(getDbPool).mockReturnValue({ query } as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool({ query } as never));
     app = buildModuleServer(config(), [publicationsModule]);
 
     const response = await app.inject({ method: "GET", url: "/api/v1/publications?view=received" });
@@ -223,7 +225,7 @@ describe("publication read routes; commands are covered by publicationOperations
       }
       throw new Error(`Unexpected query: ${normalized}`);
     });
-    vi.mocked(getDbPool).mockReturnValue({ query } as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool({ query } as never));
     app = buildModuleServer(config(), [publicationsModule]);
 
     const response = await app.inject({

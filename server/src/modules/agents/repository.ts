@@ -1,6 +1,6 @@
-import { AgentSystemResourcesSchema, SPACE_RUNTIME_DEFAULT_CHANGED, SPACE_RUNTIME_DEFAULT_NOT_READY, type AgentInitialRuntime, type AgentSystemResources, type SpaceAgentRuntimeDefaultTarget } from "@rainver/protocol";
+import { AgentSystemResourcesSchema, SPACE_RUNTIME_DEFAULT_CHANGED, SPACE_RUNTIME_DEFAULT_NOT_READY, installationAccountId, type AgentInitialRuntime, type AgentSystemResources, type SpaceAgentRuntimeDefaultTarget } from "@rainver/protocol";
 import { declaredRoleSystemResources } from "../runtimeContext/roleSystemResources.js";
-import { roleSystemSkillPackage } from "../skills/builtinPackages.js";
+import { roleSystemSkillPackage } from "../skills/builtinSkillCatalog.js";
 import { systemDataPack } from "../dataPacks/catalog.js";
 import { randomUUID } from "node:crypto";
 import { AgentMutationError, basisChanged } from "./agentMutationError.js";
@@ -14,7 +14,7 @@ import {
   settingsRecord,
   type ScopedSettingsRead,
 } from "../settings/index.js";
-import { personalNoteAgent, type NoteGrant } from "./noteGrant.js";
+import { personalNoteAgent, type NoteGrant } from "./noteGrantContract.js";
 import { getAgentRuntimeDefinition } from "../runtimeAdapters/runtimeDefinitions.js";
 import { hostInstallationIds } from "../hosts/capabilities.js";
 import { PgHostRepository } from "../hosts/repository.js";
@@ -33,8 +33,8 @@ import {
   type WithAccessLevel,
 } from "../access/contentAccessTypes.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
-import { assertAgentOwner, canChangeAgent, canConfigureAssistant, canConfigureAgentResources } from "./agentAccess.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
+import { assertAgentOwner, canConfigureAssistant, canConfigureAgentResources, canConfigureLoadedAgent } from "./agentAccess.js";
 import { canReadProject } from "../projects/access.js";
 import { PgProjectAgentRepository } from "../projects/projectAgents.js";
 import {
@@ -43,9 +43,7 @@ import {
   DEFAULT_AGENT_RISK_LEVEL,
   DEFAULT_RUNTIME_CONFIG,
   agentOut,
-  recordValue,
-  stringOrNull,
-} from "./agentRepositoryHelpers.js";
+  } from "./agentRepositoryHelpers.js";
 import {
   RUNTIME_PROFILE_COLUMNS,
   assertBackendModeBinding,
@@ -72,6 +70,7 @@ export type {
   HostRuntimeProfileTarget,
 } from "./runtimeProfileAdmission.js";
 import { stableJsonStringify } from "../evolution/hash.js";
+import { optionalObject, stringOrNull } from "../routeUtils/values.js";
 
 interface QueryResult<Row> {
   rows: Row[];
@@ -402,7 +401,7 @@ function parseAssistantSettings(value: unknown): AssistantSettingsValue {
     default_context_toggles_json: booleanRecord(settings.default_context_toggles_json),
     default_project_id: stringOrNull(settings.default_project_id),
     proposal_style: enumStringOrNull(settings.proposal_style, ASSISTANT_PROPOSAL_STYLES, "proposal_style"),
-    model_preferences_json: recordValue(settings.model_preferences_json) ?? {},
+    model_preferences_json: optionalObject(settings.model_preferences_json) ?? {},
   };
 }
 
@@ -419,7 +418,7 @@ function assistantSettingsJson(value: AssistantSettingsValue): Record<string, un
 }
 
 function booleanRecord(value: unknown): Record<string, boolean> {
-  const record = recordValue(value) ?? {};
+  const record = optionalObject(value) ?? {};
   const output: Record<string, boolean> = {};
   for (const [key, item] of Object.entries(record)) {
     if (typeof item === "boolean") output[key] = item;
@@ -783,10 +782,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
     // is changing the Agent. An Assistant is configured by the one person
     // who configures it (the Space creator, or the Project owner), never by
     // any Project writer or Space admin.
-    if (agent.agent_kind === "system_assistant") {
-      return canConfigureAssistant(this.pool, { spaceId, userId }, { projectId: agent.project_id });
-    }
-    return canChangeAgent(this.pool, { spaceId, userId }, agentId);
+    return canConfigureLoadedAgent(this.pool, { spaceId, userId }, agentId, agent);
   }
 
   async listRuntimeProfiles(
@@ -1231,13 +1227,13 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       backendMode: row?.backend_mode ?? "runtime_native" as const,
       providerId: row?.model_provider_id ?? null,
       modelName: row?.model_name ?? null,
-      runtimeConfigJson: recordValue(row?.runtime_config_json),
+      runtimeConfigJson: optionalObject(row?.runtime_config_json),
       set: row !== null,
       executionHostId,
     };
     if (!provisioning) {
       // Rainver installs only its own default runtime; another one is whichever managed copy an administrator put there.
-      const managed = reported.filter((id) => id.startsWith("managed:") && id !== PENDING_INSTALLATION);
+      const managed = reported.filter((id) => id.startsWith("managed:") && !installationAccountId(id) && id !== PENDING_INSTALLATION);
       return managed.length === 1 ? { ...base, runtimeInstallation: managed[0]!, installation: "ready" }
         : { ...base, runtimeInstallation: null, installation: runtimeKey === "opencode" ? "preparing" : "not_installed" };
     }
@@ -1881,8 +1877,8 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
         ? enumStringOrNull(patch.proposal_style, ASSISTANT_PROPOSAL_STYLES, "proposal_style")
         : existing.proposal_style,
       model_preferences_json: Object.hasOwn(patch, "model_preferences_json")
-        ? recordValue(patch.model_preferences_json) ?? {}
-        : recordValue(existing.model_preferences_json) ?? {},
+        ? optionalObject(patch.model_preferences_json) ?? {}
+        : optionalObject(existing.model_preferences_json) ?? {},
     };
     const result = await new ScopedSettingsStore(this.pool).upsert(
       assistantSettingsDefinition(target),
@@ -2001,10 +1997,9 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       return assistant.system_prompt_withheld ? "summary" : "full";
     }
     await this.requireAgent(spaceId, agentId);
-    const decision = await contentDecisionFromDb(
+    const decision = await contentRowDecision(
       this.pool,
-      { spaceId, userId },
-      "agent",
+      { spaceId, userId }, "agent",
       agentId,
     );
     if (decision === "deny") throw new HttpError(404, "Agent not found");

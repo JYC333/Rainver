@@ -30,6 +30,7 @@ export interface InstanceOperationsPolicy {
   managed_host_egress_mode: ManagedHostEgressMode;
   managed_host_proxy_url: string | null;
   managed_host_no_proxy: string | null;
+  file_storage_default_quota_bytes: number;
 }
 
 export function instanceOperationsDefaults(config: ServerConfig): InstanceOperationsPolicy {
@@ -43,6 +44,7 @@ export function instanceOperationsDefaults(config: ServerConfig): InstanceOperat
     managed_host_egress_mode: "direct",
     managed_host_proxy_url: null,
     managed_host_no_proxy: null,
+    file_storage_default_quota_bytes: config.fileStorageDefaultQuotaBytes,
   };
 }
 
@@ -119,6 +121,12 @@ function descriptor(config: ServerConfig): ScopedSettingsDescriptor<InstanceOper
           : "direct",
         managed_host_proxy_url: nullableTrimmed(record.managed_host_proxy_url),
         managed_host_no_proxy: nullableTrimmed(record.managed_host_no_proxy),
+        file_storage_default_quota_bytes: integerInRange(
+          record.file_storage_default_quota_bytes,
+          defaults.file_storage_default_quota_bytes,
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ),
       };
       return { ...parsed, ...normalizeManagedHostEgress(parsed, false) };
     },

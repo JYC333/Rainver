@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { applyContentCreationContext, resolveContentCreationContext } from "../src/modules/access/creationContext.js";
 import { PgActivityConsolidationRepository } from "../src/modules/activity/consolidationRepository.js";
 import { PgArtifactRepository } from "../src/modules/artifacts/repository.js";

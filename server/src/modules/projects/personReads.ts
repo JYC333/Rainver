@@ -4,7 +4,7 @@ import { ProjectKernelService } from "./kernelService.js";
 import { ProjectOverviewService } from "./overviewService.js";
 import { namedOnly, personReadEntry, pointerAt, pointersOf, projectParam, type ReadPointer } from "../systemActions/personReadEntry.js";
 import { PgProjectRepository } from "./repository.js";
-import { briefCitations } from "../retrieval/objectSourceConnections.js";
+import { briefCitations } from "../retrieval/briefCitations.js";
 import { ProjectSourceBindingService } from "./projectSourceBindingService.js";
 import { ProjectAgentReadService } from "./projectAgents.js";
 import { projectReaders } from "./access.js";

@@ -10,6 +10,7 @@ import {
 import { acquireArxivRequestSlot } from "../connectors/arxivThrottle.js";
 import { BraveWebSearchConnectorHandler, OpenAlexConnectorHandler, SemanticScholarConnectorHandler } from "../connectors/academicJson.js";
 import { scanPublicationWindowStart } from "../connectors/monitoringWindow.js";
+import { objectValue } from "../../routeUtils/values.js";
 
 export interface SourceConnectorCapabilities {
   protocol: string;
@@ -262,7 +263,3 @@ sourceConnectorRegistry.register(new GenericFeedConnectorHandler("rss", "rss"));
 sourceConnectorRegistry.register(new GenericFeedConnectorHandler("atom", "atom"));
 sourceConnectorRegistry.register(new WebPageConnectorHandler());
 sourceConnectorRegistry.register(new GenericFeedConnectorHandler("custom_source", "rss"));
-
-function objectValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}

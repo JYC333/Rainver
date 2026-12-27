@@ -1,6 +1,6 @@
 import {pgTable,varchar,integer,jsonb,timestamp,date,index,unique,foreignKey,check} from 'drizzle-orm/pg-core';
 import {sql} from 'drizzle-orm';
-import {projects} from './projects.js';
+import { projects } from "./coreSchemaTables.js";
 /** Immutable ordered references; text stays in the authorized theme version. */
 export const projectReadingCompositions=pgTable('project_reading_compositions',{
  id:varchar({length:36}).primaryKey(),spaceId:varchar('space_id',{length:36}).notNull(),projectId:varchar('project_id',{length:36}).notNull(),

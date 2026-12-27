@@ -13,6 +13,7 @@
  */
 import { stripHtml } from "../contentParsing.js";
 import { GMAIL_READ_LIMITS } from "./gmailReadContract.js";
+import { isRecord } from "../../routeUtils/values.js";
 
 export interface GmailHeader { name?: unknown; value?: unknown }
 export interface GmailPart {
@@ -28,8 +29,6 @@ const HEX_ID = /^[0-9a-f]{1,64}$/;
 const MAX_HEADER_CHARS = 1000;
 const MAX_PARTS = 500;
 const MAX_DEPTH = 20;
-
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Control characters other than tab/newline are removed; CRLF becomes LF. */
 export function cleanText(value: string): string {

@@ -19,12 +19,12 @@ export interface CommandResult {
 }
 
 export class GitCommandError extends Error {
-  constructor(
-    readonly args: readonly string[],
-    readonly code: number,
-    message: string,
-  ) {
+  readonly args: readonly string[];
+  readonly code: number;
+  constructor(args: readonly string[], code: number, message: string) {
     super(message);
+    this.args = args;
+    this.code = code;
     this.name = "GitCommandError";
   }
 }

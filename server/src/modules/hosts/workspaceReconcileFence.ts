@@ -1,4 +1,4 @@
-import {refreshCleanupSummary} from './workspaceCleanup.js';
+import { refreshCleanupSummary } from "./workspaceCleanupSummary.js";
 import type {Queryable} from '../routeUtils/common.js';
 import type {ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.js';
 import {closedCheckpointHistorySql} from '../projectFolders/workspaceReleaseState.js';

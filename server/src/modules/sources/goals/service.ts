@@ -118,8 +118,6 @@ export class SourceGoalService {
  async resumeIn(outer:Queryable,identity:SpaceUserIdentity,id:string,versionId:string):Promise<{status:string;prepare?:boolean;activated?:boolean}>{
   return goalTransaction(outer,async db=>{
    await lockGoal(db,id);const g=await requireGoal(db,identity,id,true);
-   // A topic retired by the one-time upgrade keeps its items readable but never collects again: follow it anew.
-   if(g.compatibility_json?.retired_by_upgrade)throw sourceGoalError(409,'source_goal_stopped');
    if(g.compatibility_json?.execution_mode==='manual')throw sourceGoalError(409,'source_manual_requires_preview');
    if(await setLegacyGoalPaused(db,identity,id,false,this.config)){await db.query(`UPDATE source_goals SET status='running' WHERE id=$1`,[id]);return {status:'running'};}
    // A confirmed follow paused while still preparing (nothing active yet)

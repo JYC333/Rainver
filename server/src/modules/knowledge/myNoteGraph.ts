@@ -1,8 +1,11 @@
+import { isNoteListItem, noteAnchorId } from "@rainver/reader-document";
 import {
   NOTE_BLOCK_REFERENCE_NODE, NOTE_POINTER_NODE, NOTE_QUERY_NODE, NoteBlockReferenceSchema, NotePointerSchema,
   type MyNoteCitation, type MyNoteGraph, type MyNoteRow, type NotePointer,
 } from "@rainver/protocol";
+import { NOTE_HAS_REFERENCES_SQL } from "../../db/schema/noteCitationTokens.js";
 import { objectValue, type Queryable } from "../routeUtils/common.js";
+import { noteCitationCandidates } from "./noteCitationCandidates.js";
 
 function legacyPointer(raw: unknown, host: string, frontend?: string): NotePointer | null {
   if (typeof raw !== "string") return null;
@@ -24,12 +27,13 @@ function legacyPointer(raw: unknown, host: string, frontend?: string): NotePoint
 }
 
 export function notePointers(block: unknown, host: string, frontend?: string) {
-  const pointers: NotePointer[] = [];
-  function add(pointer: NotePointer | null) {
-    if (pointer) pointers.push(pointer);
-  }
-  function visit(value: unknown, previousHref?: unknown) {
+  const pointers: { pointer: NotePointer; block?: string }[] = [];
+  function visit(value: unknown, current: string | undefined, previousHref?: unknown) {
     const node = objectValue(value);
+    const anchor = (isNoteListItem(node.type) ? noteAnchorId(node) : null) ?? current;
+    function add(pointer: NotePointer | null) {
+      if (pointer) pointers.push({ pointer, block: anchor });
+    }
     if (node.type === NOTE_QUERY_NODE) return;
     if (node.type === NOTE_POINTER_NODE) {
       const parsed = NotePointerSchema.safeParse(node.attrs);
@@ -46,12 +50,12 @@ export function notePointers(block: unknown, host: string, frontend?: string) {
     }
     let previous: unknown;
     if (Array.isArray(node.content)) for (const child of node.content) {
-      visit(child, previous);
+      visit(child, anchor, previous);
       previous = child?.type === "text" && Array.isArray(child.marks)
         ? child.marks.find((mark: { type?: string }) => mark?.type === "link")?.attrs?.href : undefined;
     }
   }
-  visit(block);
+  visit(block, noteAnchorId(objectValue(block)) ?? undefined);
   return pointers.values();
 }
 
@@ -62,17 +66,11 @@ function citation(row: MyNoteRow, block?: string | null, version?: number | null
     path: "/spaces/" + encodeURIComponent(row.space_id) + "/knowledge/notes/" + encodeURIComponent(row.id) + hash };
 }
 
-/** Match ix_notes_citation_candidates. Encoded legacy URLs need exact decoding
- * in legacyPointer too. Treat entire runs longer than a Note ID (36)
- * as separators, including in old malformed pointer attributes. Never expose candidates or traverse unapproved bodies. */
+/** The Notes that may cite `root`, and with the ones it cites, what a reader must look up. `legacyPointer` decodes what the
+ * candidates only hint at. Never expose candidates or traverse unapproved bodies. */
 export async function citationCandidates(db: Queryable, root: MyNoteRow, spaces: string[], frontend?: string) {
-  const { rows } = await db.query<{ id: string }>(
-    `SELECT object_id AS id FROM notes
-      WHERE space_id=ANY($1::varchar[]) AND status <> 'deleted' AND regexp_split_to_array(
-        jsonb_path_query_array(content_json, '$.**.attrs.noteId')::text || ' ' ||
-        regexp_replace(jsonb_path_query_array(content_json, '$.**.attrs.href')::text, '%+', ' encoded_url ', 'g'),
-        '[^a-zA-Z0-9_-]+|[a-zA-Z0-9_-]{37,}') && ARRAY[$2::text, 'encoded_url']`, [spaces, root.id]);
-  const incoming = new Set(rows.map(row => row.id));
+  // `MyNoteGraphQuery` admits as root only what the index can hold.
+  const incoming = new Set((await noteCitationCandidates(db, spaces, root.id))!);
   const targets = new Set<string>();
   await visitBodies(db, [root], frontend, (_, pointer) => targets.add(pointer.noteId));
   return { incoming, ids: [...new Set([...incoming, ...targets])] };
@@ -96,15 +94,16 @@ async function visitBodies(db: Queryable, rows: MyNoteRow[], frontend: string | 
         spaceId: space, noteId: link.target, sourceBlockId: null, version: null,
       }, undefined, true);
     }
-    for (let start = 0; start < ids.length; start += 100) {
+    // Which of them have any is read from the index alone; only those bodies are opened.
+    const citing = await db.query<{ id: string }>(
+      `SELECT object_id AS id FROM notes WHERE space_id=$1 AND object_id=ANY($2::varchar[]) AND ${NOTE_HAS_REFERENCES_SQL}`, [space, ids]);
+    for (let start = 0; start < citing.rows.length; start += 100) {
       const docs = await db.query<{ id: string; blocks: unknown }>(
-        `SELECT object_id AS id, content_json->'content' AS blocks FROM notes
-          WHERE space_id=$1 AND object_id=ANY($2::varchar[])
-            AND (content_json @? '$.**.marks[*] ? (@.type == "link")'
-              OR content_json @? '$.** ? (@.type == "notePointer" || @.type == "noteBlockReference")')`, [space, ids.slice(start, start + 100)]);
+        `SELECT object_id AS id, content_json->'content' AS blocks FROM notes WHERE object_id=ANY($1::varchar[])`,
+        [citing.rows.slice(start, start + 100).map(({ id }) => id)]);
       for (const { id, blocks } of docs.rows) if (Array.isArray(blocks)) for (const block of blocks) {
-        for (const pointer of notePointers(block, space, frontend)) {
-          connect(notes.get(id)!, pointer, typeof block?.attrs?.blockId === "string" ? block.attrs.blockId : undefined);
+        for (const { pointer, block: source } of notePointers(block, space, frontend)) {
+          connect(notes.get(id)!, pointer, source);
         }
       }
     }

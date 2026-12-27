@@ -3,17 +3,22 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
-import { sessionsApi } from '../../api/client'
+import { allSpacesApi, sessionsApi } from '../../api/client'
 import type { Message, Session } from '../../types/api'
 import SessionsPage from './SessionsPage'
 
-let spaceId = 'space-a'
+let spaceId: string | null = 'space-a'
+const spaces = [
+  { id: 'space-a', name: 'Home', type: 'personal', role: 'owner' },
+  { id: 'space-b', name: 'Lab', type: 'team', role: 'member' },
+]
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
-vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: spaceId }) }))
+vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: spaceId, spaces }) }))
 vi.mock('../../components/ProjectFolderSelectors', () => ({ ProjectFolderSelectors: () => null }))
 vi.mock('../../api/client', () => ({
-  sessionsApi: { list: vi.fn(), get: vi.fn(), messages: vi.fn(), addMessage: vi.fn(), reflect: vi.fn() },
+  allSpacesApi: { list: vi.fn() },
+  sessionsApi: { list: vi.fn(), create: vi.fn(), get: vi.fn(), messages: vi.fn(), addMessage: vi.fn(), reflect: vi.fn() },
 }))
 
 beforeEach(() => {
@@ -44,7 +49,7 @@ it('clears the open session and resets pagination when switching spaces', async 
   rerender(<MemoryRouter><SessionsPage /></MemoryRouter>)
   expect(screen.queryByText('Message in space A')).not.toBeInTheDocument()
   expect(await screen.findByText('Space B session')).toBeInTheDocument()
-  expect(sessionsApi.list).toHaveBeenLastCalledWith({ offset: '0', limit: '50' })
+  expect(sessionsApi.list).toHaveBeenLastCalledWith({ offset: '0', limit: '50' }, expect.anything())
 })
 
 function renderTwoSessions() {
@@ -168,7 +173,7 @@ it('opens a deep-linked session under StrictMode', async () => {
   vi.mocked(sessionsApi.messages).mockResolvedValue([])
   render(<StrictMode><MemoryRouter initialEntries={['/sessions?open=linked']}><SessionsPage /></MemoryRouter></StrictMode>)
   expect(await screen.findByRole('heading', { name: /Linked session/ })).toBeVisible()
-  expect(sessionsApi.get).toHaveBeenCalledExactlyOnceWith('linked')
+  expect(sessionsApi.get).toHaveBeenCalledExactlyOnceWith('linked', { spaceId: 'space-a' })
 })
 
 it('keeps a failed next-page request available for retry', async () => {
@@ -183,7 +188,7 @@ it('keeps a failed next-page request available for retry', async () => {
   expect(sessionsApi.list).toHaveBeenCalledTimes(2)
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
   expect(await screen.findByText('Older session')).toBeVisible()
-  expect(sessionsApi.list).toHaveBeenLastCalledWith({ limit: '50', offset: '50' })
+  expect(sessionsApi.list).toHaveBeenLastCalledWith({ limit: '50', offset: '50' }, expect.anything())
 })
 
 it('can return to the previous page when a later page fails', async () => {
@@ -203,5 +208,40 @@ it('can return to the previous page when a later page fails', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Previous page' }))
   expect(await screen.findByText('Recent session')).toBeVisible()
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-  expect(sessionsApi.list).toHaveBeenLastCalledWith({ limit: '50', offset: '0' })
+  expect(sessionsApi.list).toHaveBeenLastCalledWith({ limit: '50', offset: '0' }, expect.anything())
+})
+
+it('lists the sessions of every Space and acts on each in its own', async () => {
+  spaceId = null
+  const row = (id: string, space_id: string) => ({ id, space_id, title: id, status: 'active', created_at: '2026-11-01T00:00:00Z' }) as Session
+  vi.mocked(allSpacesApi.list).mockResolvedValue({
+    items: [row('Mine', 'space-a'), row('Theirs', 'space-b')], total: 51, limit: 50, offset: 0, has_more: true,
+    spaces: [{ space_id: 'space-a', status: 'ok', total: 50 }, { space_id: 'space-b', status: 'ok', total: 1 }],
+  } as never)
+  vi.mocked(sessionsApi.get).mockResolvedValue(row('Theirs', 'space-b'))
+  vi.mocked(sessionsApi.messages).mockResolvedValue([])
+  vi.mocked(sessionsApi.reflect).mockResolvedValue({ session_id: 'Theirs', proposals_created: 0 } as never)
+  render(<MemoryRouter><SessionsPage /></MemoryRouter>)
+
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Open' }))[1]!)
+  await screen.findByRole('heading', { name: /Theirs/ })
+  expect(sessionsApi.get).toHaveBeenCalledWith('Theirs', { spaceId: 'space-b' })
+  fireEvent.click(screen.getByRole('button', { name: /reflect/i }))
+  await waitFor(() => expect(sessionsApi.reflect).toHaveBeenCalledWith('Theirs', undefined, { spaceId: 'space-b' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+  await waitFor(() => expect(allSpacesApi.list).toHaveBeenLastCalledWith('sessions', { limit: '50', offset: '50' }, expect.anything()))
+  expect(sessionsApi.list).not.toHaveBeenCalled()
+})
+
+it('creates a session over all Spaces only in the Space the person names', async () => {
+  spaceId = null
+  vi.mocked(allSpacesApi.list).mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0, has_more: false, spaces: [] } as never)
+  vi.mocked(sessionsApi.create).mockResolvedValue({} as Session)
+  render(<MemoryRouter><SessionsPage /></MemoryRouter>)
+  const create = screen.getByRole('button', { name: /Create/ })
+  expect(create).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Space' }))
+  fireEvent.click(screen.getByRole('option', { name: 'Lab' }))
+  fireEvent.click(create)
+  await waitFor(() => expect(sessionsApi.create).toHaveBeenCalledWith(expect.anything(), undefined, { spaceId: 'space-b' }))
 })

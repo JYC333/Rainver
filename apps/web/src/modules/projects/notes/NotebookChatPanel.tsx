@@ -2,11 +2,11 @@ import { spacePath } from '../../../core/navigation'
 import { useNoteDock } from '../../../components/editor/NoteDock'
 import { useConversationDraft } from '../../conversation/useConversationDraft'
 import { useAppTranslation } from '../../../i18n'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { projectNotebookChatApi, notesApi, sessionsApi, type ModelProviderOut } from '../../../api/client'
 import type { Message } from '../../../types/api'
-import { ConversationView } from '../../conversation/ConversationView'
+import { ConversationEntryView, ConversationView } from '../../conversation/ConversationView'
 import { Button } from '../../../components/ui/button'
 import { Select } from '../../../components/ui/select'
 import { errMsg } from '../../../lib/utils'
@@ -134,29 +134,36 @@ export function NotebookChatPanel({
     }
   }
 
+  // Typing changes none of these, so it leaves the messages as they are drawn.
+  const rows = useMemo(() => messages.map((message, index) => {
+    const id = message.id ?? `entry-${index}`
+    return <ConversationEntryView key={id} entry={{
+      id,
+      role: message.role === 'user' ? 'user' : 'assistant',
+      content: message.content,
+      error: message.error,
+      extra: message.review ? (
+        <p role="status" className="mt-2 rounded-md border border-border p-3 text-sm">
+          {t('conversation_ui.notebook.review')}
+        </p>
+      ) : message.notebookEdit ? (
+        <NotebookEditCard
+          edit={message.notebookEdit}
+          title={noteTitleById.get(message.notebookEdit.note_id) ?? t('conversation_ui.notebook.note')}
+          onUndone={onNotebookChanged}
+        />
+      ) : null,
+    }} />
+  }), [messages, noteTitleById, onNotebookChanged, t])
+
   return (
     <div className="flex h-full min-h-[24rem] flex-col gap-2">
       <p className="text-xs text-muted-foreground">{t('conversation_ui.notebook.help')}</p>
       <Select value={provider} onChange={setProvider} ariaLabel={t('conversation_ui.notebook.provider')} options={providers.map((p) => ({ value: p.id, label: p.name }))} />
       <div className="min-h-0 flex-1">
         <ConversationView
-          entries={messages.map((m, index) => ({
-            id: m.id ?? `entry-${index}`,
-            role: m.role === 'user' ? 'user' as const : 'assistant' as const,
-            content: m.content,
-            error: m.error,
-            extra: m.review ? (
-              <p role="status" className="mt-2 rounded-md border border-border p-3 text-sm">
-                {t('conversation_ui.notebook.review')}
-              </p>
-            ) : m.notebookEdit ? (
-              <NotebookEditCard
-                edit={m.notebookEdit}
-                title={noteTitleById.get(m.notebookEdit.note_id) ?? t('conversation_ui.notebook.note')}
-                onUndone={onNotebookChanged}
-              />
-            ) : null,
-          }))}
+          empty={messages.length === 0}
+          awaitingTurn={sending}
           projectId={projectId}
           sending={sending}
           loadingHistory={loadingHistory}
@@ -181,7 +188,9 @@ export function NotebookChatPanel({
           placeholder={t('conversation_ui.notebook.ask')}
           emptyTitle={t('conversation_ui.notebook.title')}
           emptyDescription={t('conversation_ui.notebook.help')}
-        />
+        >
+          {rows}
+        </ConversationView>
       </div>
     </div>
   )

@@ -45,7 +45,8 @@ There is no Area concept in this foundation.
   The JSON contains `plain_text` plus read-only Tiptap `content_json`.
   HTML uses `extraction_method="structured_html_v1"`; PDF uses
   `extraction_method="pdf_text_v1"` and is derived from a file-backed raw PDF
-  `source_raw_snapshot` artifact.
+  `source_raw_snapshot` artifact. Saving a PDF keeps only that original; its
+  text is extracted on [request](../modules/sources.md#pdf-text-on-request).
 - `ExtractedEvidence` is the citable context unit derived from source material, activity,
   artifacts, run events, files, logs, or documents.
 - Sources reader annotations and comments are Sources-owned records over reader

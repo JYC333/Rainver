@@ -1,5 +1,8 @@
+import { hasNoteTaskLink } from '@rainver/reader-document'
+import { isNoteListItem } from '@rainver/reader-document'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { Extension } from '@tiptap/core'
+import { Mapping } from '@tiptap/pm/transform'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 
 /**
@@ -27,6 +30,8 @@ const BLOCK_ID_TYPES = [
   'horizontalRule',
   'noteBlockReference',
   'noteQuery',
+  'readingExcerpt',
+  'taskList', 'table', 'image', 'details', 'blockMath', 'noteCallout', 'noteBookmark', 'noteAttachment',
 ]
 
 /**
@@ -40,7 +45,7 @@ export const BlockIdAttribute = Extension.create({
 
   addGlobalAttributes() {
     return [{
-      types: BLOCK_ID_TYPES,
+      types: [...BLOCK_ID_TYPES, 'listItem', 'taskItem'],
       attributes: {
         [BLOCK_ID_ATTR]: {
           default: null,
@@ -81,6 +86,14 @@ export function stripEmptyBlockIds<T>(doc: T): T {
     const attrs = value && typeof value === 'object' ? { ...(value as Record<string, unknown>) } : value
     if (attrs && typeof attrs === 'object' && (attrs as Record<string, unknown>)[BLOCK_ID_ATTR] == null) {
       delete (attrs as Record<string, unknown>)[BLOCK_ID_ATTR]
+    }
+    if (attrs && typeof attrs === 'object' && source.type === 'taskItem') {
+      const properties = attrs as Record<string, unknown>
+      if (properties.dueOn == null) delete properties.dueOn
+      if (hasNoteTaskLink(source)) {
+        delete properties.checked
+        delete properties.dueOn
+      }
     }
     if (attrs && typeof attrs === 'object' && Object.keys(attrs as Record<string, unknown>).length === 0) continue
     next[key] = attrs
@@ -151,35 +164,31 @@ export const BlockIds = Extension.create({
          * the `null` it had. Nothing anchors on those blocks yet, which is the
          * only reason it is acceptable.
          */
-        appendTransaction: (transactions, _oldState, newState) => {
+        appendTransaction: (transactions, oldState, newState) => {
           if (!transactions.some(transaction => transaction.docChanged)) return null
           // First pass: where each id is claimed, and whether that claimant has
           // any content. Deciding needs the whole document, so it cannot be
           // folded into a single walk.
           const claims = new Map<string, { pos: number; empty: boolean }>()
+          const mapping = new Mapping(transactions.flatMap(transaction => transaction.mapping.maps))
+          const previous = new Map<string, number>()
+          oldState.doc.descendants((node, pos, parent) => {
+            if ((parent === oldState.doc || isNoteListItem(node.type.name)) && typeof node.attrs[BLOCK_ID_ATTR] === 'string') {
+              const mapped = mapping.mapResult(pos)
+              if (!mapped.deleted && !previous.has(node.attrs[BLOCK_ID_ATTR])) previous.set(node.attrs[BLOCK_ID_ATTR], mapped.pos)
+            }
+          })
           const blocks: { pos: number; id: string | null; empty: boolean }[] = []
-          // `descendants`/`forEach` hand back the offset *inside* the parent;
-          // at the top level of a doc that is already the child's position, but
-          // only because the doc node itself is not counted. Resolving through
-          // `child(index)` and accumulating `nodeSize` is the arithmetic that
-          // stays correct. `setNodeMarkup` on a wrong position throws rather
-          // than misbehaving quietly.
-          let pos = 0
-          for (let index = 0; index < newState.doc.childCount; index += 1) {
-            const node = newState.doc.child(index)
-            const at = pos
-            pos += node.nodeSize
-            if (!BLOCK_ID_TYPES.includes(node.type.name)) continue
+          newState.doc.descendants((node, pos, parent) => {
+            if (!isNoteListItem(node.type.name) && (parent !== newState.doc || !BLOCK_ID_TYPES.includes(node.type.name))) return
             const raw = node.attrs[BLOCK_ID_ATTR]
             const id = typeof raw === 'string' && raw ? raw : null
-            const empty = node.content.size === 0
-            blocks.push({ pos: at, id, empty })
-            if (!id) continue
+            const empty = isNoteListItem(node.type.name) ? !node.firstChild?.content.size && node.childCount === 1 : !node.content.size
+            blocks.push({ pos, id, empty })
+            if (!id) return
             const held = claims.get(id)
-            // A non-empty claimant takes the id from an empty one; otherwise
-            // the earlier block keeps it.
-            if (!held || (held.empty && !empty)) claims.set(id, { pos: at, empty })
-          }
+            if (!held || (held.empty && !empty) || (held.empty === empty && previous.get(id) === pos)) claims.set(id, { pos, empty })
+          })
 
           const missing: { pos: number; id: string }[] = []
           const taken = new Set(claims.keys())
@@ -194,8 +203,8 @@ export const BlockIds = Extension.create({
           const transaction = newState.tr
           for (const entry of missing) {
             const node = newState.doc.nodeAt(entry.pos)
-            if (!node || !BLOCK_ID_TYPES.includes(node.type.name)) continue
-            // Only reached for top-level blocks; a nested paragraph keeps the
+            if (!node) continue
+            // Nested paragraphs keep the
             // attribute at its `null` default and is stripped on the way out.
             // `setNodeAttribute`, not `setNodeMarkup`: the latter rebuilds the
             // node and re-validates its content, so a document the reader can

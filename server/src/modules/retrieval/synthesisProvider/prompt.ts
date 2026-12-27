@@ -1,5 +1,6 @@
 import type { SynthesisResult } from "../index.js";
 import { SYNTHESIS_SNIPPET_MAX_CHARS, SYNTHESIS_TOTAL_TEXT_MAX_CHARS } from "./config.js";
+import { nonBlankStrings } from "../../routeUtils/values.js";
 
 /**
  * Prompt construction + response parsing for the Context Brief synthesizer. The
@@ -70,9 +71,9 @@ export function parseSynthesis(text: string): SynthesisResult | null {
   return {
     answer,
     citations: intArray(record.citations),
-    uncitedClaims: stringArray(record.uncited_claims),
-    contradictions: stringArray(record.contradictions),
-    missingTopics: stringArray(record.missing_topics),
+    uncitedClaims: nonBlankStrings(record.uncited_claims),
+    contradictions: nonBlankStrings(record.contradictions),
+    missingTopics: nonBlankStrings(record.missing_topics),
   };
 }
 
@@ -84,11 +85,6 @@ function intArray(value: unknown): number[] {
     if (Number.isInteger(n)) out.push(n);
   }
   return out;
-}
-
-function stringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
 }
 
 function extractJsonObject(text: string): string | null {

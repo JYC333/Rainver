@@ -6,6 +6,7 @@ import type {
   CanonicalToolDefinition,
 } from "@rainver/protocol";
 import * as protocol from "@rainver/protocol";
+import { mayStartOwnClone } from "./ownCloneAdmission.js";
 import { RoomRunControl } from "./roomRunControl.js";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool, type Pool } from "../../db/pool.js";
@@ -29,6 +30,8 @@ export interface AgentDelegationTarget {
   agent_id: string;
   name: string;
   role: string;
+  /** The calling Agent itself: delegating here starts an independent clone of it. */
+  own_clone?: true;
   capabilities_json?: Record<string, unknown> | null;
 }
 
@@ -68,9 +71,10 @@ export async function resolveAgentDelegationToolBinding(
     pool: sharedPool ?? null,
     toolDefinitions: [
       ...(targets.length > 0 ? [agentDelegateToolDefinition(targets)] : []),
-      agentWaitForResultsToolDefinition(targets, protocol),
+      agentWaitForResultsToolDefinition(targets.filter((target) => !target.own_clone), protocol),
       ...([
         ["agent.list_runs", "List active runs in this Room task instructed by the same person, including prior turns, workspace access and scheduling waits. Read this to check parallel execution or before cancelling; returns identifiers and status, never prompts or results.", protocol.AgentListRunsInputSchema],
+        ["agent.message_run", "Pass a new or changed requirement to one run you delegated while it is working, without stopping it. Use this when the person adds something for work already handed out. Write the requirement completely; the target does not see your conversation. Returns whether the running Agent received it. A run that has not started, is waiting or has ended cannot take it: cancel and delegate again, or continue it with a new delegation. Copy run_id from your delegation receipt or agent.list_runs.", protocol.AgentMessageRunInputSchema],
         ["agent.cancel_run", "Cancel exactly one listed Room run when the person asks to stop or replace its work. Can stop quota-held, queued, waiting or executing work from prior turns. Copy run_id from agent.list_runs. Does not cancel children automatically; list and cancel abandoned waiting coordinators and their children explicitly. A cancelling result is not confirmation that execution stopped.", protocol.AgentCancelRunInputSchema],
       ] as const).map(([name, description, schema]) => ({ name, description, input_schema: protocol.systemActionInputJsonSchema({ input_schema: schema }) })),
     ],
@@ -86,9 +90,10 @@ function agentDelegateToolDefinition(targets: readonly AgentDelegationTarget[]):
   return {
       name: AGENT_DELEGATE_TOOL,
       description: [
-        "Delegate work to another active member of this agent room.",
+        "Delegate work to another active member of this agent room, or to a clone of yourself when you are listed as a target.",
         "Use this when work is outside your role, would benefit from another specialist, should be split into parallel sub-tasks, or when the user asks you to ask, call, consult, assign, or get independent work from another agent.",
         "Do not simulate the target agent's result; the server will create an auditable child run.",
+        ...(targets.some((target) => target.own_clone) ? ["To hand off part of the work without another Agent, or to have it done with another model of your own CLI, target yourself: an independent clone starts with only the instruction you write, its own session and its own workspace. It uses the model the person set for your clones in this conversation unless you name one. Start one clone, for the work the person asked for now, and wait for it before the next. When a split into several at once would help, propose it to the person first; start them only when they asked for several or agreed, and pass their exact words as several_clones_quote."] : []),
         `Available targets: ${targets.map(targetLabel).join("; ")}`,
       ].join(" "),
       input_schema: {
@@ -98,13 +103,14 @@ function agentDelegateToolDefinition(targets: readonly AgentDelegationTarget[]):
           target_agent_id: {
             type: "string",
             enum: targets.map((target) => target.agent_id),
-            description: "The room member agent id to call.",
+            description: "The agent id to call: another room member, or your own id for a clone of yourself when it is listed.",
           },
           instruction: {
             type: "string",
             minLength: 1,
             description: [
               "The concrete task for the target agent.",
+              "Name only the files and sections this task needs, and state what you already learned from them. Do not list whole guides or directories to read first: all the target reads stays in its context and is paid for again at every later step. The project's own rules reach it without you.",
               "Refer to material the target can already read — files in the shared workspace, earlier results by run id — by path or reference instead of copying it in.",
               "For a follow-up review, give the previous review Run, the previous and current commit, the remaining findings, and changed files or document sections. Ask each reviewer to check that delta and follow any affected dependency; request a fresh full review when the scope changes or an independent reassessment is needed.",
               "Do not write hand-over files into the workspace or /tmp for this: a read-only target cannot see /tmp, and the workspace is the person's own.",
@@ -113,11 +119,11 @@ function agentDelegateToolDefinition(targets: readonly AgentDelegationTarget[]):
           },
           review: {
             ...(schema.properties as Record<string, Record<string, unknown>>).review,
-            description: "For a read-only code review, pass {} for an independent review or previous_run_id for this reviewer's completed Run in the same task. A follow-up may resume its session after server verification.",
+            description: "For a read-only code review, pass {} for an independent review or previous_run_id for this reviewer's completed Run, or its Run interrupted by a usage limit or server restart, in the same task, also from an earlier turn. A follow-up may resume its session after server verification.",
           },
           continuation: {
             ...(schema.properties as Record<string, Record<string, unknown>>).continuation,
-            description: "For the same write task, pass previous_run_id. Only this coordinator Run can resume the session. A later turn in the same open workspace batch can receive authorized saved progress.",
+            description: "For the same write task, pass previous_run_id, also when a usage limit or server restart interrupted that Run. A Run you delegated in an earlier turn also works while its workspace batch is open. The server resumes its session when it can, and otherwise passes on the saved progress.",
           },
           reason: {
             type: "string",
@@ -180,13 +186,13 @@ async function loadDelegationTargets(
   const db = pool ?? getDbPool(requiredDatabaseUrl(config));
   const group=await new PgAgentGroupRepository(db).getGroup(run.space_id,run.run_group_id!);
   if(group?.room_id){
-    const ids=await db.query<{agent_id:string}>(`SELECT agent_id FROM room_agent_members WHERE space_id=$1 AND room_id=$2 AND status='active' AND agent_id<>$3`,[run.space_id,group.room_id,run.agent_id]);
+    const ids=await db.query<{agent_id:string}>(`SELECT agent_id FROM room_agent_members WHERE space_id=$1 AND room_id=$2 AND status='active' AND (agent_id<>$3 OR $4) ORDER BY agent_id=$3`,[run.space_id,group.room_id,run.agent_id,mayStartOwnClone(run)]);
     const targets:AgentDelegationTarget[]=[];
     for(const row of ids.rows){
       const member=await new PgAgentGroupRepository(db).getMemberWithAgentStatus({space_id:run.space_id,group_id:group.id,agent_id:row.agent_id,user_id:group.manager_user_id});
       if(!member||member.agent_status!=='active')continue;
       const agent=(await db.query<{name:string}>('SELECT name FROM agents WHERE space_id=$1 AND id=$2',[run.space_id,row.agent_id])).rows[0];
-      targets.push({agent_id:row.agent_id,name:agent?.name||row.agent_id,role:member.role,capabilities_json:member.capabilities_json});
+      targets.push({agent_id:row.agent_id,name:agent?.name||row.agent_id,role:member.role,...(row.agent_id===run.agent_id?{own_clone:true as const}:{}),capabilities_json:member.capabilities_json});
     }
     return targets;
   }
@@ -220,7 +226,7 @@ export async function runAgentRoomToolCall(
   run: AgentRunRecord,
   authorizedPolicy?: Awaited<ReturnType<AgentGroupRunService["preflightSpawnChildRunPolicy"]>>,
 ): Promise<SystemActionDispatchResult> {
-  if (call.name === "agent.list_runs" || call.name === "agent.cancel_run") {
+  if (call.name === "agent.list_runs" || call.name === "agent.message_run" || call.name === "agent.cancel_run") {
     if (!binding.control) throw new Error("Room run controls unavailable");
     return binding.control.dispatch(call, run);
   }
@@ -329,6 +335,9 @@ export function agentDelegatePolicyInput(call: CanonicalToolCall, binding: Agent
     workspace_access: params.workspace_access,
     ...(params.review ? { review: params.review } : {}),
     ...(params.continuation ? { continuation: params.continuation } : {}),
+    ...(params.model ? { model: params.model } : {}),
+    ...(params.effort ? { effort: params.effort } : {}),
+    ...(params.several_clones_quote ? { several_clones_quote: params.several_clones_quote } : {}),
     tool_call_id: call.id,
   };
   return { params, identity, input };
@@ -530,6 +539,9 @@ function parseAgentDelegateArguments(
   workspace_access: "read" | "write";
   review?: { previous_run_id?: string };
   continuation?: { previous_run_id: string };
+  model?: string;
+  effort?: string;
+  several_clones_quote?: string;
 } {
   let raw: unknown;
   try {
@@ -541,7 +553,7 @@ function parseAgentDelegateArguments(
   const targetAgentId = stringValue(record.target_agent_id);
   if (!targetAgentId) throw new Error("target_agent_id is required.");
   if (!targets.some((target) => target.agent_id === targetAgentId)) {
-    throw new Error("target_agent_id must be an active room member and cannot be the current agent.");
+    throw new Error("target_agent_id must be one of the available targets.");
   }
   const instruction = stringValue(record.instruction);
   if (!instruction) throw new Error("instruction is required.");
@@ -554,6 +566,9 @@ function parseAgentDelegateArguments(
     workspace_access: record.workspace_access,
     ...(record.review ? { review: record.review } : {}),
     ...(record.continuation ? { continuation: record.continuation } : {}),
+    ...(record.model ? { model: record.model } : {}),
+    ...(record.effort ? { effort: record.effort } : {}),
+    ...(record.several_clones_quote ? { several_clones_quote: record.several_clones_quote } : {}),
   };
 }
 
@@ -680,6 +695,7 @@ function waitResultForRun(run: AgentRunRecord): Record<string, unknown> {
 
 function targetLabel(target: AgentDelegationTarget): string {
   const capabilityText = capabilitySummary(target.capabilities_json);
+  if (target.own_clone) return `yourself, as an independent clone (id: ${target.agent_id})`;
   return `${target.name} (${target.role}, id: ${target.agent_id})${capabilityText ? ` — ${capabilityText}` : ""}`;
 }
 

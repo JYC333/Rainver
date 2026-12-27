@@ -1,9 +1,10 @@
 import { runModelSelection } from "./runModelSelection.js";
-import { TurnOutputRefSchema, runNotice, type RunTurn } from "@rainver/protocol";
+import { TurnOutputRefSchema, runNotice, type RunTurn, type TurnReadingSubject } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { actionPreviewsForViewerChecked, loadProjectChatActionPreviews, sharedActionPreviews } from "../agents/projectChatActionPreviews.js";
 import { sharedHostConnectionRegistry } from "../hosts/connectionRegistry.js";
 import { readDelegationQueueWait } from "../agentGroups/delegationScheduling.js";
+import { attentionReplyReadSql, replyRevisionSql } from "../access/conversationReadSql.js";
 import { linkedOutputRefs, loadTurnOutputs } from "./turnOutputs.js";
 import {
   appendActionPreviewParts,
@@ -30,8 +31,10 @@ export async function loadRunTurn(
    * `viewerUserId` is who reads the turn: a card only one person may decide
    * (an owner-only draft, an Agent persona) is shown to that person alone,
    * never to another reader of the Run. Without a viewer only shared cards remain.
+   * `includeReadingSubject` also says which exact reading subject the viewer is
+   * shown; it costs an access check, so the streams, which poll, leave it out.
    */
-  input: { spaceId: string; runId: string; viewerUserId?: string | null; includeResultVersion?: boolean },
+  input: { spaceId: string; runId: string; viewerUserId?: string | null; includeResultVersion?: boolean; includeReadingSubject?: boolean },
   /** Whether a host has queued this Run's launch behind another writer of its directory. */
   waitingForWorkspace: (runId: string) => boolean = (runId) => sharedHostConnectionRegistry.isWaitingForWorkspace(runId),
   eventCursor = new TurnEventCursor(),
@@ -88,7 +91,8 @@ export async function loadRunTurn(
   // Observe chat completion before freezing the log watermark and reading the message:
   // a finalization committed during a long first replay is picked up on the next poll.
   const log = await eventCursor.read(db, input.spaceId, row.id, row.host_task_thread_id);
-  const reply = await loadReply(db, input.spaceId, input.runId, row.error_code);
+  const reader = input.includeReadingSubject ? input.viewerUserId ?? null : null;
+  const reply = await loadReply(db, input.spaceId, input.runId, row.error_code, reader);
   const projection = log.snapshot(reply?.content, reply?.outputRef);
 
   const statusState = chatReplyPending(row.status, row.error_code, chatCompleted, Boolean(row.is_chat_turn))
@@ -158,14 +162,22 @@ export async function loadRunTurn(
     ? await loadTurnOutputs(db, { spaceId: input.spaceId, runId: row.id, viewerUserId: input.viewerUserId!, refs: outputRefs })
     : [];
 
+  const ended = state === "done" || state === "failed";
+  const result = ended && row.result_attempt_id && row.result_ended_at
+    ? { attempt_id: row.result_attempt_id, revision: `${row.status}:${new Date(row.result_ended_at).toISOString()}` } : null;
+  // A reply this reader reads in its conversation is all there is to confirm, and
+  // only when the turn shows it; without one it is the Run's own result.
+  const readingSubject: TurnReadingSubject | null = !ended ? null
+    : reply?.readable ? reply.shown
+      : result && { kind: "run_result", schema_version: 1, run_id: row.id, ...result };
+
   return {
     schema_version: "run_turn.v1",
     run_id: row.id,
     model_selection: runModelSelection(row.model_override_json, row.status),
     state,
-    ...(input.includeResultVersion !== false && !reply && (state === "done" || state === "failed") && row.result_attempt_id && row.result_ended_at ? {
-      result_version: { attempt_id: row.result_attempt_id, revision: `${row.status}:${new Date(row.result_ended_at).toISOString()}` },
-    } : {}),
+    ...(input.includeResultVersion !== false && !reply && result ? { result_version: result } : {}),
+    ...(reader ? { reading_subject: readingSubject } : {}),
     source: withPreviews.source,
     parts: withPreviews.parts,
     blocked_on: blockedOn,
@@ -212,7 +224,7 @@ export class TurnEventCursor {
         const { rows } = await db.query<HostThreadEventRow & { raw_count: number }>(
           `WITH page AS (
              SELECT event_index,event_type,text,tool_call_id,tool_name,tool_input_summary,tool_kind,
-               tool_result_summary,tool_details_json,status,launch_id,
+               tool_result_summary,tool_details_json,status,launch_id,created_at,
                (event_type='tool_activity_finished' AND (status IS NULL OR status IN ('in_progress','pending'))
                 AND tool_call_id IS NOT NULL AND tool_result_summary IS NOT NULL) AS output_snapshot
              FROM host_thread_events ${where}
@@ -223,13 +235,13 @@ export class TurnEventCursor {
                                       tool_input_summary, tool_details_json)
            )
            SELECT event_index,event_type,text,tool_call_id,tool_name,tool_input_summary,tool_kind,tool_result_summary,
-             tool_details_json,status,launch_id,raw_count FROM ranked
+             tool_details_json,status,launch_id,created_at,raw_count FROM ranked
            WHERE NOT output_snapshot OR event_index IN (first_output,last_output) ORDER BY event_index`, params);
         this.host.append(rows);
         this.head = rows[0]?.raw_count === this.pageSize ? rows.at(-1)!.event_index : end;
       } else {
         const { rows } = await db.query<RunEventRow>(
-          `SELECT event_index,attempt_number,event_type,status,summary,error_code,error_message,metadata_json
+          `SELECT event_index,attempt_number,event_type,status,summary,error_code,error_message,metadata_json,created_at
             FROM run_events ${where}`, params);
         this.managed.append(rows);
         this.head = rows.length === this.pageSize ? rows.at(-1)!.event_index : end;
@@ -272,27 +284,51 @@ export async function loadChatCompletion(
   return status === "failed" ? "failed" : "succeeded";
 }
 
+interface TurnReply {
+  /** Absent when the stored text is not the Agent's own. */
+  content?: string;
+  outputRef?: string;
+  /** Whether `reader` reads this reply in its conversation. */
+  readable: boolean;
+  /** The exact reply whose text the turn shows `reader`; null when it shows none of it. */
+  shown: TurnReadingSubject | null;
+}
+
 /**
  * A managed Run's prose.
  *
  * `run_events` does not carry it: the text arrives as deltas on the live
  * stream and is never persisted there. What survives is the assistant message
  * the Run finalized into, which is this Run's reply by `messages.run_id`.
+ *
+ * With a `reader`, the statement that reads the text also says which version it
+ * is and whether they read it in its conversation. Someone who reads only the
+ * Run gets the text, as before, and learns nothing about the message.
  */
-async function loadReply(db: Queryable, spaceId: string, runId: string, errorCode: string | null): Promise<{ content?: string; outputRef?: string } | null> {
-  const result = await db.query<{ content: string; metadata_json: Record<string, unknown> | null }>(
-    `SELECT content, metadata_json FROM messages
-      WHERE space_id = $1 AND run_id = $2 AND role = 'assistant'
+async function loadReply(db: Queryable, spaceId: string, runId: string, errorCode: string | null, reader: string | null): Promise<TurnReply | null> {
+  const reading = reader === null ? "" : `,
+            ${replyRevisionSql("m", `(SELECT attempt.id FROM run_attempts attempt
+              WHERE attempt.space_id = m.space_id AND attempt.run_id = m.run_id ORDER BY attempt.attempt_number DESC LIMIT 1)`)} AS revision,
+            (${attentionReplyReadSql("m", "$3")}) AS readable`;
+  const result = await db.query<{ id: string; content: string; metadata_json: Record<string, unknown> | null; revision?: string; readable?: boolean }>(
+    `SELECT m.id, m.content, m.metadata_json${reading} FROM messages m
+      WHERE m.space_id = $1 AND m.run_id = $2 AND m.role = 'assistant'
       LIMIT 1`,
-    [spaceId, runId],
+    reader === null ? [spaceId, runId] : [spaceId, runId, reader],
   );
   const row = result.rows[0];
   if (!row) return null;
+  const readable = row.readable === true;
   // The server's own failure or pause text is a record, not something the Agent said:
   // the turn states it through its diagnostic and what it is blocked on.
-  if (runNotice({ role: "assistant", content: row.content, metadata_json: row.metadata_json }, errorCode)) return {};
+  if (runNotice({ role: "assistant", content: row.content, metadata_json: row.metadata_json }, errorCode)) return { readable, shown: null };
   const ref = TurnOutputRefSchema.safeParse(row.metadata_json?.output_ref);
-  return { content: row.content, outputRef: ref.success ? ref.data : undefined };
+  return {
+    content: row.content,
+    outputRef: ref.success ? ref.data : undefined,
+    readable,
+    shown: readable && row.content.trim() ? { kind: "message", schema_version: 1, message_id: row.id, revision: row.revision! } : null,
+  };
 }
 
 /**

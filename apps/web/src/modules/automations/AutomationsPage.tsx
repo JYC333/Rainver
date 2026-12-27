@@ -1,6 +1,12 @@
+import { phoneCompact } from '../../components/ui/phoneCompact'
 import { sourceWorkPath } from '../agent_work/workLinks'
 import { Textarea } from '../../components/ui/textarea'
 import { useState, useEffect, useId, useRef } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { WorkCenter, WorkFilterButtons, type WorkFilter } from './WorkCenter'
+import { CreateInSpace } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { Archive, Clock, Loader2, Pause, Play, Plus, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
 import { AUTOMATION_TARGET_TYPES, automationTargetDefinition, ScheduleSpecSchema, type JsonValue, type ScheduleSpec } from '@rainver/protocol'
@@ -17,7 +23,7 @@ import { Select } from '../../components/ui/select'
 import { Input } from '../../components/ui/input'
 import { Badge, StatusBadge } from '../../components/ui/badge'
 import { loadAllPages } from '../../lib/loadAllPages'
-import { errMsg } from '../../lib/utils'
+import { cn, errMsg } from '../../lib/utils'
 import { formatDateTime, formatNumber } from '../../i18n/format'
 import i18n, { useAppTranslation } from '../../i18n'
 import { scheduleRuleText } from '../../i18n/scheduleRuleText'
@@ -74,23 +80,29 @@ function spawnsRuns(target: AutomationTargetType): boolean {
 }
 
 function defaultName(target: AutomationTargetType): string {
-  if (target === 'knowledge_retrieval_maintenance') return 'Knowledge maintenance scan'
-  if (target === 'context_ops_review_cycle') return 'Context Review Cycle'
-  if (target === 'workflow') return 'Workflow automation'
-  return 'Automation'
+  if (target === 'knowledge_retrieval_maintenance') return i18n.t('management_ui.automations.page.default_name.knowledge')
+  if (target === 'context_ops_review_cycle') return i18n.t('management_ui.automations.page.default_name.context')
+  if (target === 'workflow') return i18n.t('management_ui.automations.page.default_name.workflow')
+  return i18n.t('management_ui.automations.page.default_name.other')
 }
 
-function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId }: {
+function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId, fixedProject, onClose }: {
+  /** Opened from outside, for the Space chosen there: it starts open and tells when it is done with. */
+  onClose?: () => void
   agents: AgentOut[]
   projects: Project[]
   workflowAssets: EvolvableAsset[]
   onAdded: (automation: AutomationOut) => void
   spaceId: string | null
+  /** The Project whose own page this is: everything made here is bound to it. */
+  fixedProject?: Project
 }) {
-  const [expanded, setExpanded] = useState(false)
+  const { t } = useAppTranslation()
+  const [expanded, setExpanded] = useState(Boolean(onClose))
   const [name, setName] = useState('')
   const [agentId, setAgentId] = useState('')
-  const [projectId, setProjectId] = useState('')
+  const [chosenProject, setProjectId] = useState('')
+  const projectId = fixedProject?.id ?? chosenProject
   const [targetType, setTargetType] = useState<AutomationTargetType>('agent_run')
   const [triggerType, setTriggerType] = useState<AutomationTriggerType>('schedule')
   const [cron, setCron] = useState('0 9 * * *')
@@ -113,14 +125,14 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
   useEffect(() => {
     if (!selectedWorkflowAsset) { setWorkflowVersions([]); setWorkflowVersionId(''); return }
     let active = true
-    void evolutionApi.assetVersions(selectedWorkflowAsset.id).then(versions => { if (active && inScope()) setWorkflowVersions(versions.filter(version => ['approved', 'candidate', 'testing'].includes(version.status))) }).catch(err => { if (active && inScope()) toast.error(errMsg(err)) })
+    void evolutionApi.assetVersions(selectedWorkflowAsset.id, { spaceId: spaceId ?? undefined }).then(versions => { if (active && inScope()) setWorkflowVersions(versions.filter(version => ['approved', 'candidate', 'testing'].includes(version.status))) }).catch(err => { if (active && inScope()) toast.error(errMsg(err)) })
     return () => { active = false }
-  }, [selectedWorkflowAsset, inScope])
+  }, [selectedWorkflowAsset, inScope, spaceId])
 
   function reset() {
     retry.current = null
     setName(''); setAgentId(''); setProjectId(''); setTargetType('agent_run'); setTriggerType('schedule')
-    setCron('0 9 * * *'); setTimezone(BROWSER_TZ); setPrompt(''); setCreatePacket(false); setIncludeMemoryMaintenance(true); setWorkflowAssetKey(''); setWorkflowVersionId(''); setWorkflowResolution('pin'); setWorkflowInputJson('{}'); setWorkflowVersions([]); setExpanded(false)
+    setCron('0 9 * * *'); setTimezone(BROWSER_TZ); setPrompt(''); setCreatePacket(false); setIncludeMemoryMaintenance(true); setWorkflowAssetKey(''); setWorkflowVersionId(''); setWorkflowResolution('pin'); setWorkflowInputJson('{}'); setWorkflowVersions([]); setExpanded(false); onClose?.()
   }
 
   function handleTargetChange(next: AutomationTargetType) {
@@ -190,7 +202,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
     try {
       const automation = await automationsApi.create(body, attempt.key, { spaceId })
       if (!inScope()) return
-      toast.success('Automation created')
+      toast.success(t('management_ui.automations.page.created'))
       reset()
       onAdded(automation)
     } catch (err) {
@@ -205,9 +217,9 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
 
   if (!expanded) {
     return (
-      <Button variant="outline" size="sm" onClick={() => setExpanded(true)} disabled={!spaceId}>
+      <Button variant="outline" size="sm" className={phoneCompact} onClick={() => setExpanded(true)} disabled={!spaceId}>
         <Plus className="size-3.5 mr-1.5" />
-        New automation
+        {t('management_ui.automations.page.new')}
       </Button>
     )
   }
@@ -216,21 +228,21 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
     <form onSubmit={handleSubmit}>
       <fieldset disabled={saving} className="space-y-3 p-4 border border-border rounded-lg bg-accent/30">
       <div className="space-y-1.5">
-        <label className={fieldLabel}>Agent</label>
+        <label className={fieldLabel}>{t('management_ui.automations.page.agent')}</label>
         <select aria-label="Agent" value={agentId} onChange={e => setAgentId(e.target.value)} className={selectCls}>
-          <option value="">Select an agent…</option>
+          <option value="">{t('management_ui.automations.page.select_agent')}</option>
           {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
         </select>
         {agents.length === 0 && (
-          <p className="text-xs text-muted-foreground">No agents yet — create one on the Agents page first.</p>
+          <p className="text-xs text-muted-foreground">{t('management_ui.automations.page.no_agents')}</p>
         )}
         {targetType !== 'agent_run' && (
-          <p className="text-xs text-muted-foreground">Workflow automation uses the selected agent for execution; maintenance targets use it for attribution only.</p>
+          <p className="text-xs text-muted-foreground">{t('management_ui.automations.page.agent_hint')}</p>
         )}
       </div>
 
       <div className="space-y-1.5">
-        <label className={fieldLabel}>Target</label>
+        <label className={fieldLabel}>{t('management_ui.automations.page.target')}</label>
         <Select
           ariaLabel="Target"
           overlay
@@ -239,21 +251,24 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
           onChange={value => handleTargetChange(value as AutomationTargetType)}
           options={[
             { value: 'agent_run', label: 'Agent work' },
-            { value: 'knowledge_retrieval_maintenance', label: 'Knowledge maintenance scan' },
-            { value: 'context_ops_review_cycle', label: 'Context Review Cycle' },
+            // Space-wide work has no Project to bind to.
+            ...(fixedProject ? [] : [
+              { value: 'knowledge_retrieval_maintenance', label: 'Knowledge maintenance scan' },
+              { value: 'context_ops_review_cycle', label: 'Context Review Cycle' },
+            ]),
             { value: 'workflow', label: 'Workflow' },
           ]}
         />
       </div>
 
-      {(targetType === 'agent_run' || targetType === 'workflow') && (
+      {!fixedProject && (targetType === 'agent_run' || targetType === 'workflow') && (
         <div className="space-y-1.5">
-          <label className={fieldLabel}>Project (optional)</label>
+          <label className={fieldLabel}>{t('management_ui.automations.page.project_optional')}</label>
           <select value={projectId} onChange={e => setProjectId(e.target.value)} className={selectCls}>
-            <option value="">No project</option>
+            <option value="">{t('management_ui.automations.page.no_project')}</option>
             {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
-          <p className="text-xs text-muted-foreground">Its work reads project evidence and memory, and their outputs are attributed to the project.</p>
+          <p className="text-xs text-muted-foreground">{t('management_ui.automations.page.project_hint')}</p>
         </div>
       )}
 
@@ -298,7 +313,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
       )}
 
       <div className="space-y-1.5">
-        <label className={fieldLabel}>Name</label>
+        <label className={fieldLabel}>{t('management_ui.automations.page.name')}</label>
         <Input
           value={name}
           onChange={e => setName(e.target.value)}
@@ -308,7 +323,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
       </div>
 
       <div className="space-y-1.5">
-        <label className={fieldLabel}>Trigger</label>
+        <label className={fieldLabel}>{t('management_ui.automations.page.trigger')}</label>
         <Select
           ariaLabel="Trigger"
           overlay
@@ -325,7 +340,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
       {triggerType === 'schedule' && (
         <>
           <div className="space-y-1.5">
-            <label className={fieldLabel}>Cron expression</label>
+            <label className={fieldLabel}>{t('management_ui.automations.page.cron')}</label>
             <Input value={cron} onChange={e => setCron(e.target.value)} placeholder="0 9 * * *" className="font-mono text-sm" />
             <div className="flex flex-wrap gap-1.5">
               {CRON_PRESETS.map(p => (
@@ -338,7 +353,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
             <p className="text-xs text-muted-foreground">min hour day month weekday — e.g. <span className="font-mono">0 9 * * 1-5</span></p>
           </div>
           <div className="space-y-1.5">
-            <label className={fieldLabel}>Timezone</label>
+            <label className={fieldLabel}>{t('management_ui.automations.page.timezone')}</label>
             <Input value={timezone} onChange={e => setTimezone(e.target.value)} placeholder="UTC" className="font-mono text-sm" />
           </div>
           {automationTargetDefinition(targetType)?.credential_grant_required ? (
@@ -357,7 +372,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
 
       {targetType === 'agent_run' ? (
         <div className="space-y-1.5">
-          <label className={fieldLabel}>Prompt (optional)</label>
+          <label className={fieldLabel}>{t('management_ui.automations.page.prompt_optional')}</label>
           <Textarea aria-label="Prompt (optional)" value={prompt} onChange={e => setPrompt(e.target.value)} rows={3}
             placeholder="What should the agent do each time?"
             className="min-h-0" />
@@ -388,19 +403,21 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
       )}
 
       <div className="flex gap-2">
-        <Button type="submit" size="sm" disabled={saving}>{saving ? <Loader2 className="size-3.5 animate-spin" /> : 'Create'}</Button>
-        <Button type="button" size="sm" variant="outline" onClick={reset}>Cancel</Button>
+        <Button type="submit" size="sm" className={phoneCompact} disabled={saving}>{saving ? <Loader2 className="size-3.5 animate-spin" /> : t('management_ui.automations.page.create')}</Button>
+        <Button type="button" size="sm" variant="outline" className={phoneCompact} onClick={reset}>{t('management_ui.automations.page.cancel')}</Button>
       </div>
       </fieldset>
     </form>
   )
 }
 
-function AutomationCard({ auto, agentName, project, writableProjects, onChanged }: {
+function AutomationCard({ auto, agentName, project, writableProjects, fixedProject, onChanged }: {
   auto: AutomationOut
   agentName: string
   project: Project | undefined
   writableProjects: Project[]
+  /** On the Project's own page the binding is what puts it there; it is changed on the Automations page. */
+  fixedProject: boolean
   onChanged: (updated: AutomationOut) => void
 }) {
   const { t } = useAppTranslation()
@@ -453,14 +470,14 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
   useEffect(() => {
     if (target !== 'workflow' || opsOnly) { setExecutions([]); return }
     let active = true
-    void automationsApi.workflowExecutions(auto.id).then(rows => { if (active) setExecutions(rows.slice(0, 5)) }).catch(() => { if (active) setExecutions([]) })
+    void automationsApi.workflowExecutions(auto.id, { spaceId: auto.space_id }).then(rows => { if (active) setExecutions(rows.slice(0, 5)) }).catch(() => { if (active) setExecutions([]) })
     return () => { active = false }
-  }, [auto.id, target, opsOnly])
+  }, [auto.id, auto.space_id, target, opsOnly])
 
   async function refreshAfterFire() {
     const revision = ++detailRevision.current
     try {
-      const updated = await automationsApi.get(auto.id)
+      const updated = await automationsApi.get(auto.id, { spaceId: auto.space_id })
       if (inScope() && revision === detailRevision.current) onChanged(updated)
     } catch (err) {
       if (inScope() && revision === detailRevision.current) toast.error(errMsg(err))
@@ -470,7 +487,7 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
   async function update(body: Parameters<typeof automationsApi.update>[1], ok: string) {
     setBusy('project_id' in body ? 'binding' : 'status')
     try {
-      const updated = await automationsApi.update(auto.id, body)
+      const updated = await automationsApi.update(auto.id, body, undefined, { spaceId: auto.space_id })
       if (!inScope()) return
       // A detail read started before this write can still describe the old row.
       detailRevision.current++
@@ -493,11 +510,11 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
           <Badge variant="muted" className="text-[10px]">
             {shortTargetLabel(target)}
           </Badge>
-          <Badge variant={isSchedule ? 'default' : 'muted'} className="text-[10px]">{auto.trigger_type}</Badge>
-          {projectName && <Badge variant="muted" className="text-[10px]">{projectName}</Badge>}
-          {auto.status === 'active' && <Badge variant="muted" className="text-[10px]">active</Badge>}
-          {auto.status === 'paused' && <Badge variant="muted" className="text-[10px]">paused</Badge>}
-          {archived && <Badge variant="muted" className="text-[10px]">archived</Badge>}
+          <Badge variant={isSchedule ? 'default' : 'muted'} className="text-[10px]">{t(`management_ui.automations.page.trigger_type.${isSchedule ? 'schedule' : 'manual'}`)}</Badge>
+          {projectName && !fixedProject && <Badge variant="muted" className="text-[10px]">{projectName}</Badge>}
+          {auto.status === 'active' && <Badge variant="muted" className="text-[10px]">{t('management_ui.automations.page.status.active')}</Badge>}
+          {auto.status === 'paused' && <Badge variant="muted" className="text-[10px]">{t('management_ui.automations.page.status.paused')}</Badge>}
+          {archived && <Badge variant="muted" className="text-[10px]">{t('management_ui.automations.page.status.archived')}</Badge>}
         </div>
         <span className="text-[10px] font-mono text-muted-foreground">{agentName}</span>
       </div>
@@ -507,12 +524,12 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
           {storedRule(auto.config_json)
             ? <p>{t('schedule_rule.label')}: <span className="text-foreground" data-testid="automation-schedule-rule">{scheduleRuleText(storedRule(auto.config_json)!, t)}</span></p>
             : <p>Cron: <span className="font-mono text-foreground">{cfgString(auto.config_json, 'cron') || '—'}</span> <span className="font-mono">({cfgString(auto.config_json, 'timezone') || 'UTC'})</span></p>}
-          <p>Next time: <span className="text-foreground">{formatDateTime(auto.next_run_at)}</span></p>
-          <p>Last fired: {formatDateTime(auto.last_fired_at)}</p>
+          <p>{t('management_ui.automations.page.next_time')} <span className="text-foreground">{formatDateTime(auto.next_run_at)}</span></p>
+          <p>{t('management_ui.automations.page.last_fired')} {formatDateTime(auto.last_fired_at)}</p>
         </div>
       )}
       {cfgString(auto.config_json, 'prompt') && (
-        <p className="text-xs mb-3 line-clamp-2"><span className="text-muted-foreground">Prompt: </span>{cfgString(auto.config_json, 'prompt')}</p>
+        <p className="text-xs mb-3 line-clamp-2"><span className="text-muted-foreground">{t('management_ui.automations.page.prompt')} </span>{cfgString(auto.config_json, 'prompt')}</p>
       )}
       {opsOnly && (
         <p className="text-xs mb-3 text-muted-foreground">
@@ -537,12 +554,12 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
       {project?.status === 'archived' && (
         <p className="text-xs mb-3 text-muted-foreground">{t('management_ui.automations.project_archived')}</p>
       )}
-      {canEditBinding && !archived && (
+      {canEditBinding && !fixedProject && !archived && (
         <div className="flex flex-wrap items-end gap-2 mb-3">
           <label className="min-w-48 flex-1 space-y-1">
-            <span className={fieldLabel}>Project binding</span>
+            <span className={fieldLabel}>{t('management_ui.automations.page.project_binding')}</span>
             <select disabled={!!busy} value={projectDraft} onChange={e => setProjectDraft(e.target.value)} className={selectCls}>
-              <option value="">No project</option>
+              <option value="">{t('management_ui.automations.page.no_project')}</option>
               {writableProjects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           </label>
@@ -550,9 +567,9 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
             size="sm"
             variant="outline"
             disabled={!!busy || projectDraft === (auto.project_id ?? '')}
-            onClick={() => update({ project_id: projectDraft || null }, projectDraft ? 'Project binding updated' : 'Project binding cleared')}
+            onClick={() => update({ project_id: projectDraft || null }, projectDraft ? t('management_ui.automations.page.binding_updated') : t('management_ui.automations.page.binding_cleared'))}
           >
-            {busy === 'binding' ? <Loader2 className="size-3.5 animate-spin" /> : 'Save'}
+            {busy === 'binding' ? <Loader2 className="size-3.5 animate-spin" /> : t('management_ui.automations.page.save')}
           </Button>
         </div>
       )}
@@ -560,22 +577,22 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
         <p className="text-xs mb-3 flex items-center gap-1.5 text-muted-foreground">
           <ShieldCheck className="size-3.5" />
           {target === 'workflow'
-            ? `Workflow ${cfgString(auto.config_json, 'workflow_asset_key') || '—'} · ${cfgString(auto.config_json, 'workflow_resolution') || 'pin'}${cfgString(auto.config_json, 'workflow_version_id') ? ' · fixed version' : ''}`
+            ? [t('management_ui.automations.page.detail.workflow', { key: cfgString(auto.config_json, 'workflow_asset_key') || '—' }), t(cfgString(auto.config_json, 'workflow_resolution') && cfgString(auto.config_json, 'workflow_resolution') !== 'pin' ? 'management_ui.automations.page.detail.follows' : 'management_ui.automations.page.detail.fixed')].join(' · ')
             : target === 'context_ops_review_cycle'
-            ? `Context Review Cycle report${cfgBool(auto.config_json, 'create_packets') ? ' + review packets' : ''} · memory ${cfgBoolDefault(auto.config_json, 'include_memory_maintenance', true) ? 'on' : 'off'}`
+            ? [t('management_ui.automations.page.detail.context'), cfgBool(auto.config_json, 'create_packets') && t('management_ui.automations.page.detail.packets'), t(cfgBoolDefault(auto.config_json, 'include_memory_maintenance', true) ? 'management_ui.automations.page.detail.memory_on' : 'management_ui.automations.page.detail.memory_off')].filter(Boolean).join(' · ')
             : target === 'information_digest'
             ? (auto.project_id ? t('management_ui.automations.digest_project') : t('management_ui.automations.digest_personal'))
             : target === 'autonomous_tick'
             ? t('management_ui.automations.autonomous')
-            : `Private report${cfgBool(auto.config_json, 'create_packet') ? ' + proposal packet' : ''}`}
+            : [t('management_ui.automations.page.detail.private_report'), cfgBool(auto.config_json, 'create_packet') && t('management_ui.automations.page.detail.proposal_packet')].filter(Boolean).join(' · ')}
         </p>
       )}
 
       {target === 'workflow' && (
         <div className="mb-3 rounded-md border border-border p-3">
-          <div className="flex items-center justify-between gap-2"><p className="text-xs font-medium">Recent workflow work</p><span className="text-[10px] text-muted-foreground">{executions.length} recent</span></div>
+          <div className="flex items-center justify-between gap-2"><p className="text-xs font-medium">{t('management_ui.automations.page.recent_workflow')}</p><span className="text-[10px] text-muted-foreground">{t('management_ui.automations.page.recent_count', { count: executions.length })}</span></div>
           {executions.length === 0 ? (
-            <p className="mt-2 text-xs text-muted-foreground">This workflow has not started yet.</p>
+            <p className="mt-2 text-xs text-muted-foreground">{t('management_ui.automations.page.workflow_not_started')}</p>
           ) : (
             <div className="mt-2 space-y-1.5">
               {executions.map(execution => (
@@ -587,7 +604,7 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
                   <StatusBadge status={execution.status} />
                   <span className="text-muted-foreground">{formatDateTime(execution.created_at)}</span>
                   {execution.root_run_id && (
-                    <SpaceLink to={sourceWorkPath(execution.root_run_id)} className="text-accent-foreground hover:underline">{t('work_ui.view_source')}</SpaceLink>
+                    <SpaceLink spaceId={auto.space_id} to={sourceWorkPath(execution.root_run_id)} className="text-accent-foreground hover:underline">{t('work_ui.view_source')}</SpaceLink>
                   )}
                 </div>
               ))}
@@ -598,7 +615,7 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
 
       {!archived && (
         <div className="flex gap-2">
-          {canRun && <Button size="sm" variant="outline" disabled={!!busy}
+          {canRun && <Button size="sm" variant="outline" className={phoneCompact} disabled={!!busy}
             onClick={async () => {
               const wait = new AbortController()
               fireWait.current = wait
@@ -611,7 +628,7 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
                 // a persona write on exactly that difference.
                 const result = await automationsApi.fire(auto.id, undefined, undefined, { spaceId: auto.space_id, signal: wait.signal })
                 if (wait.signal.aborted) return
-                if (result.skipped) toast.info(result.skip_reason ? `Skipped — ${result.skip_reason}` : 'Skipped')
+                if (result.skipped) toast.info(result.skip_reason ? t('management_ui.automations.page.skipped_reason', { reason: result.skip_reason }) : t('management_ui.automations.page.skipped'))
                 else toast.success(spawnsRuns(target) ? t('management_ui.automations.run_queued') : t('management_ui.automations.completed'))
                 void refreshAfterFire()
               } catch (err) {
@@ -626,19 +643,19 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
             <Play className="size-3.5 mr-1" /> {t('management_ui.automations.run_now')}
           </Button>}
           {canStop && auto.status === 'active' && (
-            <Button size="sm" variant="outline" disabled={!!busy}
-              onClick={() => update({ status: 'paused' }, 'Paused')}>
-              <Pause className="size-3.5 mr-1" /> Pause
+            <Button size="sm" variant="outline" className={phoneCompact} disabled={!!busy}
+              onClick={() => update({ status: 'paused' }, t('management_ui.automations.page.paused'))}>
+              <Pause className="size-3.5 mr-1" /> {t('management_ui.automations.page.pause')}
             </Button>
           )}
           {canConfigure && auto.status === 'paused' && (
-            <Button size="sm" variant="outline" disabled={!!busy}
-              onClick={() => update({ status: 'active' }, 'Resumed')}>
-              <Play className="size-3.5 mr-1" /> Resume
+            <Button size="sm" variant="outline" className={phoneCompact} disabled={!!busy}
+              onClick={() => update({ status: 'active' }, t('management_ui.automations.page.resumed'))}>
+              <Play className="size-3.5 mr-1" /> {t('management_ui.automations.page.resume')}
             </Button>
           )}
-          {canStop && <Button aria-label="Archive" size="sm" variant="outline" disabled={!!busy} className="text-destructive"
-            onClick={() => update({ status: 'archived' }, 'Archived')}>
+          {canStop && <Button aria-label={t('management_ui.automations.page.archive')} size="sm" variant="outline" disabled={!!busy} className={cn(phoneCompact, 'text-destructive')}
+            onClick={() => update({ status: 'archived' }, t('management_ui.automations.page.archived'))}>
             <Archive className="size-3.5" />
           </Button>}
         </div>
@@ -648,11 +665,80 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
 }
 
 export default function AutomationsPage() {
-  const { activeSpaceId, activeSpaceName } = useSpace()
-  return <SpaceAutomationsPage key={activeSpaceId ?? ''} spaceId={activeSpaceId} spaceName={activeSpaceName} />
+  const { activeSpaceId, activeSpaceName, userId } = useSpace()
+  if (!activeSpaceId) return <AllSpacesAutomations key={userId} />
+  return <SpaceAutomationsPage key={activeSpaceId} spaceId={activeSpaceId} spaceName={activeSpaceName} />
 }
 
-function SpaceAutomationsPage({ spaceId, spaceName }: { spaceId: string | null; spaceName?: string | null }) {
+/** One Project's automatic work, inside that Project. */
+export function ProjectAutomations({ spaceId, projectId }: { spaceId: string; projectId: string }) {
+  return <SpaceAutomationsPage key={`${spaceId}:${projectId}`} spaceId={spaceId} fixedProjectId={projectId} />
+}
+
+function AutomationsHeader({ spaceName }: { spaceName: string }) {
+  const { t } = useAppTranslation()
+  return <div className="flex items-center gap-4 pb-4 border-b border-border">
+    <div className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0" style={{ background: 'color-mix(in oklch, var(--primary) 12%, transparent)', border: '1px solid color-mix(in oklch, var(--primary) 35%, transparent)' }}>
+      <Clock className="size-5 text-accent-foreground" />
+    </div>
+    <div>
+      <h1 className="text-xl font-semibold tracking-tight">{t('management_ui.automations.page.title')}</h1>
+      <p className="text-sm text-muted-foreground">{t('management_ui.automations.page.intro')}</p>
+      <p className="text-xs text-muted-foreground">{t('management_ui.automations.page.viewing', { space: spaceName })}</p>
+    </div>
+  </div>
+}
+
+/**
+ * The automatic work of every Space the person is in. Each Space answers for
+ * itself, under its own name, so a slow or refusing one leaves the others; what
+ * is changed or run here is changed in the Space it is listed under.
+ */
+function AllSpacesAutomations() {
+  const { t } = useAppTranslation()
+  const { spaces, spacesLoading } = useSpace()
+  const label = useSpaceLabel()
+  const [filter, setFilter] = useState<WorkFilter>('all')
+  const [work, setWork] = useState<Record<string, number | null>>({})
+  const [tasks, setTasks] = useState<Record<string, number | null>>({})
+  const [addingIn, setAddingIn] = useState<string | null>(null)
+  const none = (counts: Record<string, number | null>) => !spacesLoading && spaces.every(space => counts[space.id] === 0)
+  return (
+    <div className="p-6 space-y-6 max-w-2xl">
+      <AutomationsHeader spaceName={t('space.all')} />
+      <Card className="space-y-4 p-4" aria-labelledby="work-center-title">
+        <div className="space-y-1">
+          <CardTitle id="work-center-title" className="text-base">{t('work_center.title')}</CardTitle>
+          <p className="text-sm text-muted-foreground">{t('work_center.intro')}</p>
+        </div>
+        <WorkFilterButtons filter={filter} onChange={setFilter} />
+        {none(work) && <p className="text-sm text-muted-foreground">{t(filter === 'all' ? 'work_center.empty' : 'work_center.empty_filtered')}</p>}
+        {spaces.map(space => <WorkCenter key={space.id} spaceId={space.id} projectId={null} projectName={null}
+          group={{ label: label(space.id) ?? space.name, filter, onItems: count => setWork(current => ({ ...current, [space.id]: count })) }} />)}
+      </Card>
+      <section className="space-y-4" aria-labelledby="all-agent-tasks">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <h2 id="all-agent-tasks" className="text-base font-semibold">{t('management_ui.automations.page.section')}</h2>
+            <p className="text-xs text-muted-foreground">{t('management_ui.automations.page.section_hint')}</p>
+          </div>
+          <CreateInSpace variant="outline" size="sm" className={phoneCompact} disabled={addingIn !== null} onChoose={space => setAddingIn(space.id)}>
+            <Plus className="size-3.5" />{t('management_ui.automations.page.new')}
+          </CreateInSpace>
+        </div>
+        {none(tasks) && !addingIn && <Card><p className="text-sm text-muted-foreground p-4">{t('management_ui.automations.page.empty')}</p></Card>}
+        {spaces.map(space => <SpaceAutomationsPage key={space.id} spaceId={space.id}
+          group={{ adding: addingIn === space.id, onDone: () => setAddingIn(null), onItems: count => setTasks(current => ({ ...current, [space.id]: count })) }} />)}
+      </section>
+    </div>
+  )
+}
+
+function SpaceAutomationsPage({ spaceId, spaceName, fixedProjectId, group }: {
+  spaceId: string; spaceName?: string | null; fixedProjectId?: string
+  /** One Space's Agent tasks and Workflows inside the page over all Spaces. */
+  group?: { adding: boolean; onDone: () => void; onItems: (count: number | null) => void }
+}) {
   const { t } = useAppTranslation()
   const [loadFailed, setLoadFailed] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
@@ -662,6 +748,9 @@ function SpaceAutomationsPage({ spaceId, spaceName }: { spaceId: string | null; 
   const [workflowAssets, setWorkflowAssets] = useState<EvolvableAsset[]>([])
   const [loading, setLoading] = useState(true)
   const headingId = useId()
+  // Opened from a Project (`?project=`): the center shows that Project's work first.
+  const [params, setParams] = useSearchParams()
+  const scopedProject = fixedProjectId ?? (group ? null : params.get('project'))
 
   function upsertAutomation(automation: AutomationOut) {
     setAutos(current => {
@@ -673,17 +762,12 @@ function SpaceAutomationsPage({ spaceId, spaceName }: { spaceId: string | null; 
 
   useEffect(() => {
     let current = true
-    if (!spaceId) {
-      setLoading(false)
-      return
-    }
-
     const controller = new AbortController()
     void Promise.all([
-      automationsApi.list(),
-      agentsApi.list(),
+      automationsApi.list(fixedProjectId ? { project_id: fixedProjectId } : {}, { spaceId, signal: controller.signal }),
+      agentsApi.list({}, { spaceId }),
       loadAllPages<Project>((limit, offset) => projectsApi.list({ limit, offset }, { spaceId, signal: controller.signal })),
-      evolutionApi.assets({ asset_type: 'workflow_template' }),
+      evolutionApi.assets({ asset_type: 'workflow_template' }, { spaceId, signal: controller.signal }),
     ]).then(([automations, availableAgents, availableProjects, assets]) => {
       if (!current) return
       setAutos(automations)
@@ -697,63 +781,87 @@ function SpaceAutomationsPage({ spaceId, spaceName }: { spaceId: string | null; 
     })
 
     return () => { current = false; controller.abort() }
-  }, [spaceId, loadAttempt])
+  }, [spaceId, loadAttempt, fixedProjectId])
 
   const agentName = (id: string) => agents.find(a => a.id === id)?.name ?? t('conversation_ui.preflight.unknown_agent')
   const activeProjects = projects.filter(project => project.status === 'active')
   const writableProjects = activeProjects.filter(project => project.current_user_can_write === true)
-  const visible = autos.filter(a => a.status !== 'archived')
+  // Opened from a Project, the list keeps to that Project's own Agent tasks and Workflows: nothing personal or of
+  // another Project shows in its view (the center above is scoped the same way).
+  const ownProject = fixedProjectId ? projects.find(project => project.id === fixedProjectId) : undefined
+  const canAdd = !fixedProjectId || (ownProject?.status === 'active' && ownProject.current_user_can_write === true)
+  const visible = autos.filter(a => a.status !== 'archived' && (!scopedProject || a.project_id === scopedProject))
+
+  const cards = visible.map(a => (
+    <AutomationCard
+      key={a.id}
+      auto={a}
+      agentName={agentName(a.agent_id)}
+      project={projects.find(project => project.id === a.project_id)}
+      writableProjects={writableProjects}
+      fixedProject={Boolean(fixedProjectId)}
+      onChanged={upsertAutomation}
+    />
+  ))
+  const shownCount = loading || loadFailed ? null : visible.length
+  const onItems = group?.onItems
+  useEffect(() => { onItems?.(shownCount) }, [shownCount]) // eslint-disable-line react-hooks/exhaustive-deps
+  const retry = () => {
+    setLoading(true)
+    setLoadFailed(false)
+    setLoadAttempt(attempt => attempt + 1)
+  }
+
+  if (group) {
+    if (shownCount === 0 && !group.adding) return null
+    return <section className="space-y-4">
+      <h3 className="text-sm"><SpaceBadge spaceId={spaceId} /></h3>
+      {loading ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" aria-hidden />{t('management_ui.automations.page.loading')}</p>
+        : loadFailed ? <div className="flex flex-wrap items-center gap-3">
+          <p role="alert" className="text-sm text-destructive">{t('management_ui.automations.load_failed')}</p>
+          <Button size="sm" variant="outline" className={phoneCompact} onClick={retry}>{t('pagination.retry')}</Button>
+        </div>
+        : <>
+          {group.adding && <AddAutomationForm agents={agents} projects={activeProjects} workflowAssets={workflowAssets} onAdded={upsertAutomation} spaceId={spaceId} onClose={group.onDone} />}
+          {cards}
+        </>}
+    </section>
+  }
 
   return (
-    <div className="p-6 space-y-6 max-w-2xl" id={headingId}>
-      <div className="flex items-center gap-4 pb-4 border-b border-border">
-        <div className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0" style={{ background: 'color-mix(in oklch, var(--primary) 12%, transparent)', border: '1px solid color-mix(in oklch, var(--primary) 35%, transparent)' }}>
-          <Clock className="size-5 text-accent-foreground" />
-        </div>
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Automations</h1>
-          <p className="text-sm text-muted-foreground">Run agents, workflows, Knowledge maintenance scans, and Context Review Cycles manually or on a schedule.</p>
-          <p className="text-xs text-muted-foreground">Viewing: {spaceName ?? 'No operational space name available'}</p>
-        </div>
-      </div>
+    <div className={fixedProjectId ? 'mx-auto max-w-3xl space-y-6 p-4 md:p-6' : 'p-6 space-y-6 max-w-2xl'} id={headingId}>
+      {fixedProjectId ? <h1 className="sr-only">{t('project_ui.tabs.automations')}</h1>
+        : <AutomationsHeader spaceName={spaceName ?? t('management_ui.automations.page.no_space_name')} />}
+
+      <WorkCenter spaceId={spaceId} projectId={scopedProject} projectName={projects.find(project => project.id === scopedProject)?.name ?? null}
+        onClearProject={fixedProjectId ? undefined : () => { const next = new URLSearchParams(params); next.delete('project'); setParams(next) }} />
 
       {loading ? (
         <div className="flex items-center justify-center py-12 text-muted-foreground">
-          <Loader2 className="size-5 animate-spin mr-2" /> Loading…
+          <Loader2 className="size-5 animate-spin mr-2" /> {t('management_ui.automations.page.loading')}
         </div>
       ) : loadFailed ? (
         <Card className="flex flex-wrap items-center gap-3 p-4">
           <p role="alert" className="text-sm text-destructive">{t('management_ui.automations.load_failed')}</p>
-          <Button size="sm" variant="outline" onClick={() => {
-            setLoading(true)
-            setLoadFailed(false)
-            setLoadAttempt(attempt => attempt + 1)
-          }}>{t('pagination.retry')}</Button>
+          <Button size="sm" variant="outline" onClick={retry}>{t('pagination.retry')}</Button>
         </Card>
       ) : (
-        <div className="space-y-4">
-          <AddAutomationForm agents={agents} projects={activeProjects} workflowAssets={workflowAssets} onAdded={upsertAutomation} spaceId={spaceId} />
+        <section className="space-y-4" aria-labelledby={`${headingId}-agent-tasks`}>
+          <div className="space-y-0.5">
+            <h2 id={`${headingId}-agent-tasks`} className="text-base font-semibold">{t('management_ui.automations.page.section')}</h2>
+            <p className="text-xs text-muted-foreground">{t(scopedProject ? 'management_ui.automations.page.project_scope_list' : 'management_ui.automations.page.section_hint')}</p>
+          </div>
+          {canAdd && <AddAutomationForm agents={agents} projects={activeProjects} workflowAssets={workflowAssets} onAdded={upsertAutomation} spaceId={spaceId} fixedProject={ownProject} />}
           {visible.length === 0 ? (
             <Card>
               <p className="text-sm text-muted-foreground p-4">
-                {spaceId
-                  ? 'No automations yet.'
-                  : 'Select an operational space to manage automations.'}
+                {t(scopedProject ? 'management_ui.automations.page.empty_project' : 'management_ui.automations.page.empty')}
               </p>
             </Card>
           ) : (
-            visible.map(a => (
-              <AutomationCard
-                key={a.id}
-                auto={a}
-                agentName={agentName(a.agent_id)}
-                project={projects.find(project => project.id === a.project_id)}
-                writableProjects={writableProjects}
-                onChanged={upsertAutomation}
-              />
-            ))
+            cards
           )}
-        </div>
+        </section>
       )}
     </div>
   )

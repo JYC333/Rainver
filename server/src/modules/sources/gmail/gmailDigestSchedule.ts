@@ -5,7 +5,7 @@
  * summary on any time rule (`delivery_schedule`) uses the shared
  * slot engine (`scheduler/scheduleSpec.ts`) in the rule's zone.
  */
-import { GMAIL_DIGEST_LIMITS, type ScheduleSpec } from "@rainver/protocol";
+import { GMAIL_DIGEST_LIMITS, type GmailApplicationFallbackCheck, type ScheduleSpec } from "@rainver/protocol";
 import { computeNextRunAt } from "../../automations/schedule.js";
 import { dailyScheduleSpec, describeScheduleSpec, nextScheduleSlot, normalizeScheduleSpec, parseScheduleSpec, previousScheduleSlot } from "../../scheduler/scheduleSpec.js";
 
@@ -41,7 +41,8 @@ export function nextGmailSummarySlot(row: Parameters<typeof gmailSummarySpec>[0]
   return spec ? nextScheduleSlot(spec, after) : null;
 }
 
-const canonical = (value: unknown): string => JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v)
+/** A stored or asked rule as text that does not depend on the order of its fields, to tell whether two are the same. */
+export const canonicalSchedule = (value: unknown): string => JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v)
   ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : v);
 
 /**
@@ -54,8 +55,8 @@ export function sameSummaryTiming(current: { local_time?: string | null; time_zo
   const stored = current.delivery_schedule as ScheduleSpec | null | undefined;
   if (!stored) return false;
   if (stored.kind === "interval" && requested.schedule.kind === "interval" && requested.schedule.anchor_at === undefined)
-    return canonical({ ...stored, anchor_at: undefined }) === canonical(requested.schedule);
-  return canonical(stored) === canonical(requested.schedule);
+    return canonicalSchedule({ ...stored, anchor_at: undefined }) === canonicalSchedule(requested.schedule);
+  return canonicalSchedule(stored) === canonicalSchedule(requested.schedule);
 }
 
 /** Plain description of a summary's timing (content-free). */
@@ -112,8 +113,46 @@ export function retryFloorAfterOwnerTiming(row: { retry_not_before: string | Dat
   if (!row.retry_not_before) return null;
   const floor = new Date(row.retry_not_before).getTime();
   if (floor <= now.getTime()) return null;
-  if (row.failure_count <= 0 || row.last_error_code === null || row.last_error_code === "gmail_application_mailbox_conflict") return new Date(floor).toISOString();
+  if (row.failure_count <= 0 || row.last_error_code === null) return new Date(floor).toISOString();
   const failedAt = floor - gmailDigestRetryDelayMs(row.failure_count);
   const cooled = Math.min(floor, failedAt + gmailDigestRetryDelayMs(1));
   return cooled > now.getTime() ? new Date(cooled).toISOString() : null;
+}
+
+/**
+ * The automation's confirmed catch-up check — daily at a time, or on any recurring time rule — or null for the default
+ * frequent checks. (The name stays from when only a daily time existed.)
+ */
+export type DailyCheck = { local_time: string; time_zone: string; schedule?: undefined } | { schedule: ScheduleSpec; local_time?: undefined; time_zone?: undefined };
+export function applicationDailyCheck(row: { local_time?: string | null; time_zone?: string | null; catch_up_schedule?: unknown }): DailyCheck | null {
+  if (row.catch_up_schedule !== undefined && row.catch_up_schedule !== null) {
+    try { return { schedule: parseScheduleSpec(row.catch_up_schedule) }; } catch { return null; }
+  }
+  return row.local_time && row.time_zone ? { local_time: row.local_time, time_zone: row.time_zone } : null;
+}
+
+/**
+ * The setting a card asks for: its daily time, its time rule (normalized now: a local start resolved, an interval
+ * anchored, a one-time check at a later time), or null for frequent checks. A rule without a further slot is refused.
+ */
+export function fallbackCheckSetting(check: GmailApplicationFallbackCheck, now = new Date(), current: DailyCheck | null = null): DailyCheck | null {
+  if (check.mode === "frequent") return null;
+  if (check.mode === "daily") return { local_time: check.local_time, time_zone: check.time_zone };
+  // The rule in force asked for again (an interval without its own start is anchored when first set): it is the same rule.
+  if (current?.schedule && canonicalSchedule(current.schedule) === canonicalSchedule(check.schedule)) return current;
+  if (current?.schedule?.kind === "interval" && check.schedule.kind === "interval" && check.schedule.anchor_at === undefined
+    && canonicalSchedule({ ...current.schedule, anchor_at: undefined }) === canonicalSchedule(check.schedule)) return current;
+  return { schedule: normalizeScheduleSpec(check.schedule, now) };
+}
+/** Card payload columns for a setting: a daily time, or a time rule (`catch_up_schedule`), or neither. */
+export function dailyCheckPayload(check: DailyCheck | null): { local_time: string | null; time_zone: string | null; catch_up_schedule?: ScheduleSpec } {
+  if (check?.schedule) return { local_time: null, time_zone: null, catch_up_schedule: check.schedule };
+  return { local_time: check?.local_time ?? null, time_zone: check?.time_zone ?? null };
+}
+export const sameDailyCheck = (a: DailyCheck | null, b: DailyCheck | null) =>
+  (a?.local_time ?? null) === (b?.local_time ?? null) && (a?.time_zone ?? null) === (b?.time_zone ?? null)
+  && canonicalSchedule(a?.schedule ?? null) === canonicalSchedule(b?.schedule ?? null);
+/** The check's next slot strictly after `after` (null: its rule has no further slot). */
+export function nextCatchUpSlot(check: DailyCheck, after: Date): Date | null {
+  return check.schedule ? nextScheduleSlot(check.schedule, after) : nextGmailDigestSlot(check.local_time, check.time_zone, after);
 }

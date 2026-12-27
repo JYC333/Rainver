@@ -1,3 +1,5 @@
+import { objectValue } from "../routeUtils/values.js";
+
 export interface InterestProfileSettings {
   coverage_half_life_days: number;
   new_topic_occurrence_threshold: number;
@@ -47,7 +49,7 @@ const RANGES: Record<keyof InterestProfileSettings, readonly [number, number]> =
 };
 
 export function resolveInterestProfileSettings(value: unknown): InterestProfileSettings {
-  const input = recordValue(value);
+  const input = objectValue(value);
   const resolved = { ...DEFAULT_INTEREST_PROFILE_SETTINGS };
   for (const key of Object.keys(RANGES) as Array<keyof InterestProfileSettings>) {
     const candidate = input[key];
@@ -80,8 +82,4 @@ export function validateInterestProfileSettings(settings: InterestProfileSetting
   if (settings.warm_min_read_items < settings.warming_min_read_items) {
     throw new Error("warm_min_read_items cannot be below warming_min_read_items");
   }
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

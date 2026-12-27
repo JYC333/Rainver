@@ -1,3 +1,4 @@
+import { fakeDbPool } from "./support/fakePool.js";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
@@ -10,7 +11,8 @@ import { __setAuthIdentityForTests, __setAuthRepositoryForTests } from "../src/m
 import { __setContentCreationContextResolverForTests } from "../src/modules/access/creationContext.js";
 import { AgentRuntimeProfileCreateBodySchema } from "@rainver/protocol";
 
-vi.mock("../src/db/pool.js", () => ({
+vi.mock("../src/db/pool.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/db/pool.js")>(),
   getDbPool: vi.fn(),
 }));
 // Direct-chat workspace restore below: the host dispatch preparation and the
@@ -114,7 +116,7 @@ describe("agents CRUD routes", () => {
 
   it("lists agents with the public response shape", async () => {
     const query = vi.fn(async () => ({ rows: [], rowCount: 0 }));
-    vi.mocked(getDbPool).mockReturnValue({ query } as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool({ query } as never));
     app = buildModuleServer(config(), [agentsModule, agentRolesModule]);
 
     const res = await app.inject({
@@ -169,7 +171,7 @@ describe("agents CRUD routes", () => {
       }
       return { rows: [], rowCount: 0 };
     });
-    vi.mocked(getDbPool).mockReturnValue({ query } as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool({ query } as never));
     app = buildModuleServer(config(), [agentsModule, agentRolesModule]);
 
     const res = await app.inject({

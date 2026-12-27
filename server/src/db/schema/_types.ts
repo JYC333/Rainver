@@ -1,4 +1,5 @@
-import { customType, pgEnum } from "drizzle-orm/pg-core";
+import { getTableColumns } from "drizzle-orm";
+import { customType, pgEnum, type AnyPgColumn, type PgTable } from "drizzle-orm/pg-core";
 
 export const retrievalObjectType = pgEnum("retrieval_object_type", [
   "knowledge_item",
@@ -32,3 +33,13 @@ export const pgVector = customType<{ data: number[] }>({
     return "vector";
   },
 });
+
+// Columns of another table, read only when Drizzle resolves constraints. The
+// table's SQL name is part of the type, so wiring the wrong table fails to
+// compile (see coreSchemaTables.ts).
+export type TableRef<Table extends string, Columns extends string> =
+  () => Readonly<Record<Columns, AnyPgColumn<{ tableName: Table }>>>;
+
+/** The SQL type of each column of a table, by its database name. */
+export const columnSqlTypes = (table: PgTable): Map<string, string> =>
+  new Map(Object.values(getTableColumns(table)).map((column) => [column.name, column.getSQLType()]));

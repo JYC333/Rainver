@@ -1,4 +1,4 @@
-import { objectSourceConnections } from "../../retrieval/objectSourceConnections.js";
+import { objectSourceConnections } from "../../retrieval/objectLineageRead.js";
 import type { BriefingCoverage, BriefingDeltaClass } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
 import {

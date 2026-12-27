@@ -17,7 +17,8 @@ import { syncExistingDurable, writeJsonDurable } from "./durableFile.js";
  * receipt left `in_progress` by an earlier process is `interrupted` — the
  * effect may be half done and nobody can say what it changed — except for an
  * effect that is safe to finish by running it again (archiving an Agent's
- * profiles moves only what is still there). A repeat whose fingerprint
+ * profiles moves only what is still there; an account change states the end
+ * state it wants). A repeat whose fingerprint
  * differs is `mismatch` and runs nothing; a command that cannot be recorded
  * is `refused` and runs nothing.
  *
@@ -32,10 +33,12 @@ import { syncExistingDurable, writeJsonDurable } from "./durableFile.js";
  */
 
 /** Effects a later process may complete by running them again. */
-const REPEATABLE = new Set<HostCommandInnerFrame["type"]>(["agent_profiles_reset"]);
-const RESULT_TYPES = new Set<HostDaemonFrame["type"]>(["tool_result", "ordinary_tool_result", "ordinary_account_result", "managed_workspace_result", "workspace_register_result"]);
+const REPEATABLE = new Set<HostCommandInnerFrame["type"]>(["agent_profiles_reset", "native_account"]);
+const RESULT_TYPES = new Set<HostDaemonFrame["type"]>(["tool_result", "ordinary_tool_result", "ordinary_account_result", "managed_workspace_result", "workspace_register_result", "command_result"]);
 /** Settled receipts are kept this long; the control plane stops repeating a command well before. */
 const RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** A verification result holds the command's output and counts for half an hour; nobody asks after that. */
+const VERIFICATION_RETENTION_MS = 24 * 60 * 60 * 1000;
 /** Attempts at the final `done` write before the outcome is answered `unrecorded`. */
 const DONE_WRITE_ATTEMPTS = 3;
 const DONE_WRITE_BACKOFF_MS = 25;
@@ -187,9 +190,12 @@ export async function pruneSettledReceipts(now = Date.now()): Promise<number> {
     if (!/^[a-f0-9]{64}\.json$/u.test(name)) continue;
     const path = join(hostCommandsDir(), name);
     const info = await stat(path).catch(() => null);
-    if (!info || now - info.mtimeMs < RECEIPT_RETENTION_MS) continue;
+    if (!info || now - info.mtimeMs < VERIFICATION_RETENTION_MS) continue;
     const receipt = JSON.parse(await readFile(path, "utf8").catch(() => "{}")) as Partial<Receipt>;
-    if (receipt.status === "in_progress") continue;
+    if (receipt.type === "command_run") {
+      // One whose daemon stopped is never asked for again either: its candidate is replaced.
+      if (running.has(receipt.command_id ?? "")) continue;
+    } else if (receipt.status === "in_progress" || now - info.mtimeMs < RECEIPT_RETENTION_MS) continue;
     await rm(path, { force: true });
     removed += 1;
   }

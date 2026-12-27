@@ -5,20 +5,23 @@ import { get as httpGet } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  isOfficialLoginUrl, loopbackLoginOf, loopbackReturnPath, normalizeLoginCode,
+  codeOfReturnPage, endsOnCodePage, isOfficialLoginUrl, looksLikeLoginAddress, loopbackLoginOf, loopbackReturnPath, normalizeLoginCode,
   type GuidedLoginFlow, type GuidedLoginOutcome, type GuidedLoginProblem, type GuidedLoginPrompt, type LoopbackLogin,
 } from "@rainver/protocol";
+import { ANTIGRAVITY_RUNTIME } from "./antigravityLogin.js";
 import { sanitizeFailure } from "./ambientRedaction.js";
+import { settleProcessGroup } from "./processGroup.js";
 
 /**
- * Codex and Claude Code sign-in without a terminal.
+ * Codex, Claude Code and Antigravity sign-in without a terminal.
  *
  * The vendor's own program does the whole exchange and writes its credential
  * where it always does; this module reads only its progress. Codex speaks
  * `account/login/start` on its app-server. Claude Code's `auth login` prints
  * the page that ends in a code on a plain pipe, and hands its browser the one
  * that ends on a loopback port of this machine; `BROWSER` points at a script
- * that records that second link instead of opening a window here.
+ * that records that second link instead of opening a window here. Antigravity
+ * prints a Google link that ends on a page of its own showing a code.
  *
  * Links, codes and program output are never logged. A failure's text crosses
  * only after `safeLoginDetail`.
@@ -33,10 +36,14 @@ const LOOPBACK_LINK_WAIT_MS = 1_500;
 /** How long the program may take over the code or address the person brought back, so neither side waits in silence. */
 const ANSWER_TIMEOUT_MS = 90_000;
 const CALLBACK_TIMEOUT_MS = 15_000;
+/** How long Claude Code may take to say whether it has `auth login`. */
+const SUPPORT_TIMEOUT_MS = 15_000;
+/** After this a stopped program is killed; a little later its end is no longer waited for. */
+const KILL_AFTER_MS = 2_000;
 const OUTPUT_LIMIT = 64 * 1024;
 
-interface GuidedLoginTimings { session: number; start: number; answer: number }
-const TIMINGS: GuidedLoginTimings = { session: SESSION_TIMEOUT_MS, start: START_TIMEOUT_MS, answer: ANSWER_TIMEOUT_MS };
+interface GuidedLoginTimings { session: number; start: number; answer: number; support: number }
+const TIMINGS: GuidedLoginTimings = { session: SESSION_TIMEOUT_MS, start: START_TIMEOUT_MS, answer: ANSWER_TIMEOUT_MS, support: SUPPORT_TIMEOUT_MS };
 let timings = TIMINGS;
 /** Exported for tests. */
 export function __setGuidedLoginTimingsForTests(next: Partial<GuidedLoginTimings> | null): void {
@@ -46,15 +53,16 @@ export function __setGuidedLoginTimingsForTests(next: Partial<GuidedLoginTimings
 export interface GuidedLoginInput {
   runtimeKey: string;
   flow: GuidedLoginFlow;
-  /** The vendor CLI itself, before any subcommand. */
+  /** The vendor CLI itself, before any subcommand; for Antigravity its whole login command. */
   entry: { command: string; args: string[] };
   /** Already stripped of vendor credential variables, with this copy's HOME. */
   env: Record<string, string>;
   home: string;
   prompt(prompt: GuidedLoginPrompt): void;
-  /** Re-reads this copy's own login after the vendor said it finished. */
-  verify(): Promise<boolean | null>;
-  done(result: { outcome: GuidedLoginOutcome; loggedIn: boolean | null; detail: string | null }): void;
+  /** Re-reads this copy's own login. `finished`: the vendor's program said it succeeded; false after a cancel. */
+  verify(finished: boolean): Promise<boolean | null>;
+  /** `stopped` resolves once no process of this login is left; it may still be ending when the outcome is known. */
+  done(result: { outcome: GuidedLoginOutcome; loggedIn: boolean | null; detail: string | null; stopped?: Promise<void> }): void;
 }
 
 export interface GuidedLoginSession {
@@ -84,6 +92,7 @@ function failureOutcome(text: string): GuidedLoginOutcome {
 /** The shared life of one attempt: one end, two deadlines, and a child that never outlives it. */
 function createAttempt(input: GuidedLoginInput, child: ChildProcess, cleanup: () => void = () => {}) {
   let ended = false;
+  let cancelling = false;
   let prompted = false;
   let answerTimer: ReturnType<typeof setTimeout> | undefined;
   const stop = () => {
@@ -94,18 +103,21 @@ function createAttempt(input: GuidedLoginInput, child: ChildProcess, cleanup: ()
       try {
         if (child.pid && child.exitCode === null && child.signalCode === null) process.kill(-child.pid, "SIGKILL");
       } catch { /* already gone */ }
-    }, 2_000);
+    }, KILL_AFTER_MS);
     hard.unref?.();
   };
-  const end = (outcome: GuidedLoginOutcome, detail: string | null = null, loggedIn: boolean | null = null) => {
+  const exited = new Promise<void>((resolve) => { child.once("close", () => resolve()); child.once("error", () => resolve()); });
+  const clearTimers = () => { clearTimeout(startTimer); clearTimeout(sessionTimer); clearTimeout(answerTimer); };
+  const finish = (outcome: GuidedLoginOutcome, detail: string | null, loggedIn: boolean | null) => {
     if (ended) return;
     ended = true;
-    clearTimeout(startTimer);
-    clearTimeout(sessionTimer);
-    clearTimeout(answerTimer);
+    clearTimers();
     stop();
     cleanup();
-    input.done({ outcome, loggedIn, detail });
+    input.done({ outcome, loggedIn, detail, stopped: settleProcessGroup(child, () => {}, { graceMs: KILL_AFTER_MS }) });
+  };
+  const end = (outcome: GuidedLoginOutcome, detail: string | null = null, loggedIn: boolean | null = null) => {
+    if (!cancelling) finish(outcome, detail, loggedIn);
   };
   const startTimer = setTimeout(() => { if (!prompted) end("unavailable", "The official login did not start in time."); }, timings.start);
   const sessionTimer = setTimeout(() => end("timed_out"), timings.session);
@@ -116,17 +128,30 @@ function createAttempt(input: GuidedLoginInput, child: ChildProcess, cleanup: ()
   child.on("error", (error) => end("unavailable", safeLoginDetail(error.message)));
   let verifying = false;
   return {
-    get ended() { return ended; },
+    get ended() { return ended || cancelling; },
     get verifying() { return verifying; },
     end,
+    /**
+     * The person left. The program may have stored a login just before, so it is
+     * stopped first and the Host then looks. One already being confirmed is
+     * reported as what it is.
+     */
+    async cancel() {
+      if (ended || cancelling || verifying) return;
+      cancelling = true;
+      clearTimers();
+      stop();
+      await Promise.race([exited, new Promise<void>((resolve) => { setTimeout(resolve, KILL_AFTER_MS + 500).unref?.(); })]);
+      finish("cancelled", null, await input.verify(false).catch(() => null));
+    },
     prompt(prompt: GuidedLoginPrompt) {
-      if (ended) return;
+      if (ended || cancelling) return;
       prompted = true;
       input.prompt(prompt);
     },
     /** The person answered; the program now has its own, shorter time to act on it. */
     answered() {
-      if (ended) return;
+      if (ended || cancelling) return;
       clearTimeout(answerTimer);
       answerTimer = setTimeout(() => { if (!verifying) end("failed", "The official login did not answer in time."); }, timings.answer);
       answerTimer.unref?.();
@@ -135,9 +160,9 @@ function createAttempt(input: GuidedLoginInput, child: ChildProcess, cleanup: ()
     reopened() { clearTimeout(answerTimer); },
     /** The vendor says it finished; the Host decides whether this copy is signed in. */
     async verify() {
-      if (ended || verifying) return;
+      if (ended || cancelling || verifying) return;
       verifying = true;
-      const loggedIn = await input.verify().catch(() => null);
+      const loggedIn = await input.verify(true).catch(() => null);
       end(loggedIn === true ? "completed" : "not_verified", null, loggedIn);
     },
   };
@@ -197,6 +222,9 @@ function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
+/** What a Codex without `app-server` says: the word is unknown, or was taken for a prompt that needs a terminal. */
+const CODEX_HAS_NO_APP_SERVER = /unrecognized subcommand|unexpected argument|not a (?:terminal|tty)/i;
+
 function openCodexLogin(input: GuidedLoginInput): GuidedLoginSession {
   const child = spawn(input.entry.command, [...input.entry.args, ...CODEX_LOGIN_ARGS], {
     cwd: input.home, env: input.env, stdio: ["pipe", "pipe", "pipe"], detached: true,
@@ -213,7 +241,9 @@ function openCodexLogin(input: GuidedLoginInput): GuidedLoginSession {
     if (authorizeUrl && loopback) attempt.prompt({ kind: "authorize", url: null, accepts_code: false, loopback_url: authorizeUrl, loopback_port: loopback.port, ...(problem && { problem }) });
   };
   const returned = createReturnAddress(attempt, show);
-  child.stderr?.resume();
+  let complaint = "";
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (chunk: string) => { complaint = (complaint + chunk).slice(-OUTPUT_LIMIT); });
   child.stdout?.setEncoding("utf8");
   child.stdout?.on("data", (chunk: string) => {
     buffer += chunk;
@@ -265,8 +295,9 @@ function openCodexLogin(input: GuidedLoginInput): GuidedLoginSession {
         continue;
       }
       if (message.id === 3) {
-        if (record(result?.account)) void attempt.verify();
-        else attempt.end("not_verified", null, false);
+        // Only an explicit null says nobody is signed in; any other answer leaves it to the copy's own files.
+        if (result?.account === null) attempt.end("not_verified", null, false);
+        else void attempt.verify();
         continue;
       }
       if (message.method === "account/login/completed") {
@@ -281,15 +312,20 @@ function openCodexLogin(input: GuidedLoginInput): GuidedLoginSession {
       }
     }
   });
-  // Codex exits on its own only when it cannot serve app-server at all.
-  child.on("close", () => { if (!attempt.verifying) attempt.end(loginId ? "failed" : "unsupported"); });
+  // Codex exits on its own only when it cannot serve app-server; whether this version lacks it or merely failed is in what it said.
+  child.on("close", () => {
+    if (attempt.verifying) return;
+    if (loginId) attempt.end("failed");
+    else if (CODEX_HAS_NO_APP_SERVER.test(complaint)) attempt.end("unsupported");
+    else attempt.end("unavailable", safeLoginDetail(complaint));
+  });
   send({ id: 1, method: "initialize", params: { clientInfo: { name: "rainver", title: "Rainver", version: "1" }, capabilities: { experimentalApi: true } } });
   return {
     write() { /* a device code is entered on the vendor's page, never here */ },
     callback(url) { returned(loopback, url); },
     close() {
       if (loginId) send({ id: 4, method: "account/login/cancel", params: { loginId } });
-      attempt.end("cancelled");
+      void attempt.cancel();
     },
   };
 }
@@ -299,20 +335,54 @@ function openCodexLogin(input: GuidedLoginInput): GuidedLoginSession {
 /**
  * Whether this copy has `claude auth login`. An older one treats the words as
  * a prompt, which would spend the account's usage, so it is asked through
- * `--help` first and never run blind.
+ * `--help` first and never run blind. Only its own answer means it has none: a
+ * program that did not start, finish or answer rejects with what it said.
  */
 function hasAuthLogin(input: GuidedLoginInput): Promise<boolean> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const child = spawn(input.entry.command, [...input.entry.args, "auth", "login", "--help"], {
-      cwd: input.home, env: input.env, stdio: ["ignore", "pipe", "ignore"], timeout: 15_000,
+      cwd: input.home, env: input.env, stdio: ["ignore", "pipe", "pipe"],
     });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("The official program did not answer in time."));
+    }, timings.support);
+    timer.unref?.();
     let output = "";
+    let complaint = "";
     child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => { output = (output + chunk).slice(0, OUTPUT_LIMIT); });
-    child.on("error", () => resolve(false));
-    child.on("close", (code) => resolve(code === 0 && /\bauth login\b/.test(output) && output.includes("--claudeai")));
+    child.stderr.on("data", (chunk: string) => { complaint = (complaint + chunk).slice(-OUTPUT_LIMIT); });
+    child.on("error", (error) => { clearTimeout(timer); reject(error); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0 && output.trim()) resolve(/\bauth login\b/.test(output) && output.includes("--claudeai"));
+      else if (/unknown (?:command|option)/i.test(complaint)) resolve(false);
+      else reject(new Error(complaint));
+    });
   });
 }
+
+const CLAUDE_AUTHORIZE_PATHS = new Set(["/oauth/authorize", "/cai/oauth/authorize"]);
+
+/**
+ * Whether a printed link is the official page that ends by showing a code.
+ * Older versions name the official code page in `redirect_uri`; newer ones
+ * (2.1.341 on) print a short link that names no return address at all. A link
+ * that names any other address is not offered.
+ */
+function isClaudeCodePage(raw: string): boolean {
+  if (!isOfficialLoginUrl("claude_code", raw)) return false;
+  const page = new URL(raw);
+  if (!CLAUDE_AUTHORIZE_PATHS.has(page.pathname) || page.search.length < 2) return false;
+  const named = page.searchParams.getAll("redirect_uri");
+  if (named.length === 0) return true;
+  return named.length === 1 && isOfficialLoginUrl("claude_code", named[0]!) && new URL(named[0]!).pathname === "/oauth/code/callback";
+}
+
+/** A code it could not read at all leaves it waiting on the same line; a code the vendor refused is `Login failed: …` and an exit. */
+const CLAUDE_CODE_UNREADABLE = /^\s*(?:Paste code here[^\n>]*>\s*)*(?:Invalid code|That looks like a verification code|That doesn.t look like the full code)/m;
 
 function openClaudeLogin(input: GuidedLoginInput): GuidedLoginSession {
   const scratch = mkdtempSync(join(tmpdir(), "rainver-login-"));
@@ -327,6 +397,7 @@ function openClaudeLogin(input: GuidedLoginInput): GuidedLoginSession {
   let loopback: LoopbackLogin | null = null;
   let output = "";
   let codeSent = false;
+  let sinceCode = "";
   let held: ReturnType<typeof setTimeout> | null = null;
   const poll = setInterval(() => {
     void readFile(recorded, "utf8").then((url) => {
@@ -351,8 +422,8 @@ function openClaudeLogin(input: GuidedLoginInput): GuidedLoginSession {
   const returned = createReturnAddress(attempt, show);
   const read = (chunk: string) => {
     output = (output + chunk).slice(-OUTPUT_LIMIT);
-    // A code it could not read at all leaves it waiting on the same line.
-    if (codeSent && /^\s*Invalid code/m.test(chunk)) {
+    if (codeSent) sinceCode = (sinceCode + chunk).slice(-OUTPUT_LIMIT);
+    if (codeSent && CLAUDE_CODE_UNREADABLE.test(sinceCode)) {
       codeSent = false;
       attempt.reopened();
       show("code_invalid");
@@ -360,7 +431,7 @@ function openClaudeLogin(input: GuidedLoginInput): GuidedLoginSession {
     if (codeUrl) return;
     // Only a link followed by whitespace is whole; the rest of it may be in the next chunk.
     for (const [url] of output.matchAll(/https:\/\/\S+(?=\s)/g)) {
-      if (!isOfficialLoginUrl(input.runtimeKey, url) || !url.includes("redirect_uri=") || loopbackLoginOf(url)) continue;
+      if (!isClaudeCodePage(url)) continue;
       codeUrl = url;
       if (loopbackUrl) show();
       else held = setTimeout(() => show(), LOOPBACK_LINK_WAIT_MS);
@@ -374,20 +445,74 @@ function openClaudeLogin(input: GuidedLoginInput): GuidedLoginSession {
   child.on("close", (code) => {
     if (attempt.ended) return;
     if (code === 0) { void attempt.verify(); return; }
-    const said = output.match(/(?:Login failed|Error)[^\n]*/i)?.[0] ?? "";
+    const said = output.match(/(?:Login failed|Couldn.t log in|Error)[^\n]*/i)?.[0] ?? "";
     attempt.end(codeUrl || loopbackUrl ? failureOutcome(said) : "unavailable", safeLoginDetail(said));
   });
   return {
     write(data) {
+      if (codeSent) return;
+      // An address is judged as one, whichever field it was entered in; the program never receives it as a code.
+      if (looksLikeLoginAddress(data)) { returned(loopback, data); return; }
       const code = normalizeLoginCode(data);
-      if (codeSent || !codeUrl) return;
+      if (!codeUrl) return;
       if (!code) { show("code_invalid"); return; }
       codeSent = true;
+      sinceCode = "";
       attempt.answered();
       child.stdin?.write(`${code}\n`);
     },
     callback(url) { returned(loopback, url); },
-    close() { attempt.end("cancelled"); },
+    close() { void attempt.cancel(); },
+  };
+}
+
+// --- Antigravity -------------------------------------------------------------
+
+/** `entry` is the whole login command here: `agy acp --login`, or `agy login --no-browser` for the newer kind of session. */
+function openAntigravityLogin(input: GuidedLoginInput): GuidedLoginSession {
+  const child = spawn(input.entry.command, input.entry.args, {
+    cwd: input.home, env: { ...input.env, NO_COLOR: "1" }, stdio: ["pipe", "pipe", "pipe"], detached: true,
+  });
+  const attempt = createAttempt(input, child);
+  let codeUrl: string | null = null;
+  let codeSent = false;
+  let output = "";
+  const show = (problem?: GuidedLoginProblem) => {
+    attempt.prompt({ kind: "authorize", url: codeUrl, accepts_code: true, loopback_url: null, loopback_port: null, ...(problem && { problem }) });
+  };
+  const read = (chunk: string) => {
+    output = (output + chunk).slice(-OUTPUT_LIMIT);
+    if (codeUrl) return;
+    for (const [url] of output.matchAll(/https:\/\/\S+(?=\s)/g)) {
+      if (!endsOnCodePage(input.runtimeKey, url)) continue;
+      codeUrl = url;
+      show();
+      return;
+    }
+  };
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.setEncoding("utf8");
+  child.stdout?.on("data", read);
+  child.stderr?.on("data", read);
+  child.on("close", (code) => {
+    if (attempt.ended) return;
+    if (code === 0) { void attempt.verify(); return; }
+    const said = output.match(/(?:couldn.t log in|Error)[^\n]*/i)?.[0] ?? "";
+    attempt.end(codeUrl ? failureOutcome(said) : "unavailable", safeLoginDetail(said));
+  });
+  return {
+    write(data) {
+      if (!codeUrl || codeSent || attempt.ended) return;
+      const address = looksLikeLoginAddress(data);
+      // The program takes any address for a code, so only this sign-in's own is read, and only its code passed on.
+      const code = address ? codeOfReturnPage(input.runtimeKey, codeUrl, data) : normalizeLoginCode(data);
+      if (!code) { show(address ? "address_mismatch" : "code_invalid"); return; }
+      codeSent = true;
+      attempt.answered();
+      child.stdin?.write(`${code}\n`);
+    },
+    callback() { if (codeUrl && !codeSent) show("address_mismatch"); },
+    close() { void attempt.cancel(); },
   };
 }
 
@@ -398,6 +523,7 @@ export function openGuidedLogin(input: GuidedLoginInput): GuidedLoginSession {
   let closed = false;
   const prepare = input.runtimeKey === "claude_code"
     ? hasAuthLogin(input)
+    : input.runtimeKey === ANTIGRAVITY_RUNTIME ? Promise.resolve(true)
     // Codex refuses to start against a state directory that does not exist.
     : mkdir(join(input.home, ".codex"), { recursive: true, mode: 0o700 }).then(() => true);
   void prepare.then((supported) => {
@@ -407,7 +533,8 @@ export function openGuidedLogin(input: GuidedLoginInput): GuidedLoginSession {
       input.done({ outcome: "unsupported", loggedIn: null, detail: null });
       return;
     }
-    live = input.runtimeKey === "claude_code" ? openClaudeLogin(input) : openCodexLogin(input);
+    live = input.runtimeKey === "claude_code" ? openClaudeLogin(input)
+      : input.runtimeKey === ANTIGRAVITY_RUNTIME ? openAntigravityLogin(input) : openCodexLogin(input);
   }).catch((error: unknown) => {
     if (closed) return;
     closed = true;

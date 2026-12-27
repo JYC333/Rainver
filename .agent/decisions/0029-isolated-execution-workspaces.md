@@ -54,6 +54,13 @@ other bindings. Host receipts keep each launch's saved version, including no-op
 takeovers. Runtime exit and the existing recovery Job use one checkpoint
 lifecycle, and only a durable save admits dependent children. Stale Jobs and
 callbacks are fenced by launch/recovery identity and cannot report a newer save.
+The batch base is established from its first proven launch, including any
+initial sync or materialization rebuild. A later launch can start after the
+Host saved leftovers from the previous attempt. Its own checkpoint start
+does not replace the batch base. If the first report was lost, the Host can
+recover the first start from its durable receipt for that Run, workspace
+generation and Location. An unproven start stops checkpoint recovery or
+integration. Saved bases and bases established by explicit rebase are retained.
 Reuse / Dependency Check: this extends existing bindings, Jobs, Task leases and
 Git settlement rather than introducing an orchestrator, Agent loop or queue.
 
@@ -148,6 +155,14 @@ subject to dependencies, Host capacity and existing quota/budget gates.
 - `workspace.change.complete`: change_set_id, expected_revision, summary and
   native action (`prepare`, `checkpoint`, `publish`, `reconcile`). Publish carries
   Agent verification for the exact saved version. Returns an admission receipt.
+  A person's `background:true` request names no action. The integration Job
+  replays, verifies and publishes it without a model Run when the Host and the
+  declared command checks allow; Agent attestation is not evidence there.
+  After a save the server may already run those checks in a disposable candidate,
+  only where the same person already published an automatic merge that passed
+  exactly these checks on that Location and Host. That run publishes nothing and grants no authority; the click reuses
+  only server-observed passes for the identical subject. The
+  original conversation Agent takes over when intervention is needed.
 - `workspace.change.get`: change_set_id. Returns current revision, actual progress
   and the visible original conversation/Agent for an explicit user follow-up.
 - `workspace.integration.retry`: integration_id and expected_revision.
@@ -273,10 +288,15 @@ its primary Location (`projectFolders/delegatedWorkspacePlacement.ts`):
   Host's exclusive worktree lease (every writer of that worktree key, including
   later conversation turns) plus these server checks under the conversation
   workspace's advisory lock. Each independent write has its own vendor session.
-  An explicit `continuation.previous_run_id` may request the same writer's
-  completed native session in this coordinator Run. A saved checkpoint in the
+  An explicit `continuation.previous_run_id`, or an admitted match on the same
+  Task, may request the same writer's
+  native session, from this coordinator Run or an earlier, ended turn of the
+  same coordinator on the visible message path, once that Run completed, or (when named)
+  ended after a subscription limit or a server restart interrupted its last launch. A saved checkpoint in the
   same open batch, matching Agent identity, audience, runtime and a known
-  context within a quarter of its window qualify the session. Host placement
+  context within a quarter of its window qualify the session. An interrupted
+  Run's session need not be known to hold the Agent identity: the new Run
+  sends it again. Host placement
   rechecks the actual worktree and its generation. An ineligible session starts
   fresh, with a bounded report and saved commit when authorized. The child may
   save (Git commit or `checkpoint`) but `prepare`/`publish`/`reconcile`,
@@ -308,9 +328,10 @@ its primary Location (`projectFolders/delegatedWorkspacePlacement.ts`):
   the Host refuses the stale basis instead. A separate follow-up Run can request
   the earlier reviewer's vendor session through `review.previous_run_id`. The
   new Run captures its own frozen review reference and the Host verifies that commit at
-  launch. Session reuse requires the same coordinator Run, reviewer version,
-  audience, pinned runtime and workspace generation, with a settled, verified
-  prior Run and a live session whose known context is at most a quarter of its
+  launch. Session reuse requires the same coordinator Run or an eligible earlier
+  turn of it (as for writers), reviewer version,
+  audience, pinned runtime and workspace generation, with a settled (completed,
+  or interrupted as above), verified prior Run and a live session whose known context is at most a quarter of its
   window. Otherwise the follow-up starts fresh. Expected and observed stay apart:
   the review is `verified` only when the Host's read-only basis report (sent
   only for a review it verified and started) names exactly the expected

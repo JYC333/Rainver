@@ -3,7 +3,7 @@ import i18n from '../../i18n'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ambientSessionsApi } from '../../api/client'
 import type { AmbientSyncReport, WorkspaceLocation } from '../../types/api'
 import { AmbientSessionImportPanel } from './AmbientSessionImportPanel'
@@ -34,6 +34,9 @@ const report = (overrides: Partial<AmbientSyncReport>): AmbientSyncReport => ({
   records_unchanged: 0, records_conflicted: 0, marked_gone: 0, usage_events: 0, usage_failures: 0, malformed_sessions: 0,
   failed_sessions: 0, partial_sessions: 0, error: null, ...overrides,
 })
+
+// An answer one case did not use must not reach the next one.
+beforeEach(() => { vi.resetAllMocks() })
 
 async function importNow(answer: AmbientSyncReport) {
   vi.mocked(toast.success).mockClear()
@@ -200,7 +203,10 @@ it('does not let an older folder refresh replace newly saved private consent', a
   vi.mocked(ambientSessionsApi.sync).mockResolvedValueOnce(report({}))
   render(<AmbientSessionImportPanel location={location} />)
 
-  await user.click(await screen.findByRole('button', { name: 'Refresh' }))
+  // The button is there, disabled, while the folder is first read.
+  const refresh = await screen.findByRole('button', { name: 'Refresh' })
+  await waitFor(() => expect(refresh).toBeEnabled())
+  await user.click(refresh)
   const visibility = screen.getByRole('button', { name: /^Who can read it/ })
   await user.click(visibility)
   await user.click(await screen.findByRole('option', { name: /^Only me/ }))

@@ -1,6 +1,6 @@
 import { RunToolChannel } from "../src/runToolChannel.js";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, readFile, readdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, readFile, readdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -27,9 +27,8 @@ import {
   runDirForTests,
   setEgressProxy,
   substituteAcpInput,
-  substituteStructuredInputResources,
 } from "../src/execution.js";
-import { acquireLocationLeases, cancelLeaseWaits, isLeaseBusy, releaseLocationLeases } from "../src/locationLease.js";
+import { acquireLocationLeases, isLeaseBusy, releaseLocationLeases } from "../src/locationLease.js";
 
 let configDir: string;
 let workspaceDir: string;
@@ -250,6 +249,19 @@ describe("handleLaunch", () => {
     ], {}, new Set(["location-builtin"]), workspaceDir)).toThrow(/shared workspace root/);
   });
 
+  it("gives an input in a mounted Location below the mount, once it is known to be in the directory there", async () => {
+    const directory = await realpath(attachedWorkspaceDir), path = join(workspaceDir, "not-here");
+    await mkdir(join(directory, "sub"));
+    await writeFile(join(directory, "sub", "in"), "");
+    await symlink(join(directory, "sub"), join(directory, "alias"));
+    await symlink(workspaceDir, join(directory, "out"));
+    const resolved = (relative_path: string) => resolveInputResourcePaths([
+      { input_id: "part", workspace_location_id: "mounted", relative_path, name: "in", media_type: "text/plain", size_bytes: 0 },
+    ], { mounted: { path, directory } }, new Set(["mounted"])).part;
+    expect(["sub/in", "alias/in", "sub/missing", "."].map(resolved)).toEqual([join(path, "sub/in"), join(path, "sub/in"), join(path, "sub/missing"), path]);
+    for (const outside of ["../in", "out", path]) expect(() => resolved(outside)).toThrow(/escapes/);
+  });
+
   it("rewrites only server-issued resource links in structured JSON", () => {
     const input = JSON.stringify({
       prompt: [
@@ -257,10 +269,10 @@ describe("handleLaunch", () => {
         { type: "text", text: "rainver:conversation-input:part-1 must stay text" },
       ],
     }) + "\n";
-    const output = substituteStructuredInputResources(input, { "part-1": join(attachedWorkspaceDir, "README.md") });
+    const output = substituteAcpInput(input, {}, { "part-1": join(attachedWorkspaceDir, "README.md") });
     expect(JSON.parse(output).prompt[0].uri).toBe(pathToFileURL(join(attachedWorkspaceDir, "README.md")).href);
     expect(JSON.parse(output).prompt[1].text).toContain("rainver:conversation-input:part-1");
-    expect(substituteStructuredInputResources("not JSON", { "part-1": "/tmp/file" })).toBe("not JSON");
+    expect(substituteAcpInput("not JSON", {}, { "part-1": "/tmp/file" })).toBe("not JSON");
   });
 
   it("replaces the ACP cwd field without mutating an attached snapshot", () => {
@@ -555,7 +567,7 @@ describe("handleLaunch", () => {
         workspace_access: [{
           workspace_location_id: "location-builtin",
           workspace_relative_path: "../outside",
-          access_mode: "read",
+          access_mode: "write",
         }],
         argv: ["sh", "-c", "echo should-not-run"],
       },
@@ -573,7 +585,7 @@ describe("handleLaunch", () => {
       {
         run_id: "run-attached-missing",
         launch_id: "launch-14",workspace_location_id: "folder-1",
-        workspace_access: [{ workspace_location_id: "location-missing", access_mode: "read" }],
+        workspace_access: [{ workspace_location_id: "location-missing", access_mode: "write" }],
         argv: ["sh", "-c", "echo should-not-run"],
       },
       send,
@@ -1361,19 +1373,36 @@ describe("Location lease", () => {
   });
 
   it("lets readers behind a writer that stopped waiting take the Location the other readers hold", async () => {
-    const events: string[] = [];
+    const events: string[] = [], stopping = new AbortController();
     await acquireLocationLeases([], { runId: "r1", launchId: "r1" }, () => {}, ["loc-c"]);
-    const writer = acquireLocationLeases(["loc-c"], { runId: "w1", launchId: "w1" }, () => events.push("w1:waiting"));
+    const writer = acquireLocationLeases(["loc-c"], { runId: "w1", launchId: "w1", stopped: stopping.signal }, () => events.push("w1:waiting"));
     const reader = acquireLocationLeases([], { runId: "r2", launchId: "r2" }, () => events.push("r2:waiting"), ["loc-c"])
       .then((outcome) => { events.push(`r2:${outcome}`); });
     await Promise.resolve();
-    expect(cancelLeaseWaits("w1")).toBe(true);
+    stopping.abort();
     expect(await writer).toBe("cancelled");
     await reader;
     expect(events).toEqual(["w1:waiting", "r2:waiting", "r2:acquired"]);
     releaseLocationLeases(["loc-c"], "r1");
     releaseLocationLeases(["loc-c"], "r2");
     expect(isLeaseBusy("loc-c")).toBe(false);
+  });
+
+  it("neither waits nor is given a lease once it is stopped, also one it was just handed", async () => {
+    const queued = vi.fn(), stopping = new AbortController(), attempt = { runId: "w2", launchId: "w2", stopped: stopping.signal };
+    await acquireLocationLeases(["loc-d"], { runId: "w1", launchId: "w1" }, () => {});
+    const handed = acquireLocationLeases(["loc-d"], attempt, queued);
+    releaseLocationLeases(["loc-d"], "w1");
+    stopping.abort();
+    expect(await handed).toBe("cancelled");
+    expect(isLeaseBusy("loc-d")).toBe(false);
+    // Free or not, nothing is asked for any more.
+    expect(await acquireLocationLeases(["loc-d"], attempt, queued)).toBe("cancelled");
+    await acquireLocationLeases(["loc-d"], { runId: "w3", launchId: "w3" }, () => {});
+    expect(await acquireLocationLeases(["loc-d"], attempt, queued)).toBe("cancelled");
+    expect(queued).toHaveBeenCalledTimes(1);
+    releaseLocationLeases(["loc-d"], "w3");
+    expect(isLeaseBusy("loc-d")).toBe(false);
   });
 
   it("takes mixed reader and writer leases in one sorted order so two launches cannot deadlock", async () => {
@@ -1548,36 +1577,37 @@ describe("Location lease", () => {
     expect(reader.frames[0]).toMatchObject({type:"complete",exit_code:1,error:expect.stringMatching(/Read-only workspace unavailable/)});
   });
 
+  /** A Run in the Location, and another that waits for it. */
+  async function runningAndQueued(name: string, seconds: string) {
+    const running = collectSend(), queued = collectSend();
+    const attempt = (which: string, argv: string[]) => ({ run_id: `${name}-${which}`, launch_id: `${name}-${which}-1`, workspace_location_id: "folder-1", argv });
+    await handleLaunch(attempt("running", ["sh", "-c", `sleep ${seconds}`]), running.send, () => {});
+    const launch = handleLaunch(attempt("queued", ["true"]), queued.send, () => {});
+    await waitFor(() => frameIndex(queued.frames, "waiting_for_workspace") >= 0);
+    return { running, queued, launch };
+  }
+
   it("stops only the named attempt when a terminate carries its launch id", async () => {
-    const running = collectSend();
-    await handleLaunch(
-      { run_id: "attempts", launch_id: "attempt-1", workspace_location_id: "folder-1", argv: ["sh", "-c", "sleep 0.4"] },
-      running.send,
-      () => {},
-    );
-    // A pre-upgrade launch may already be queued beside its predecessor.
-    // New launches refuse that overlap, but exact cancellation must still work.
-    let waiting = false;
-    const queuedLaunch = acquireLocationLeases(['folder-1'], { runId: 'attempts', launchId: 'attempt-2' }, () => { waiting = true; });
-    await waitFor(() => waiting);
-    handleTerminate({ run_id: "attempts", launch_id: "attempt-2", force: true });
-    expect(await queuedLaunch).toBe('cancelled');
-    // The running attempt was not the one named.
+    const { running, queued, launch } = await runningAndQueued("named", "0.4");
+    // An attempt of either that is over, whose stop comes late.
+    for (const run_id of ["named-running", "named-queued"]) {
+      const answered = collectSend();
+      handleTerminate({ run_id, launch_id: `${run_id}-0`, force: true }, () => {}, answered.send);
+      expect(await answered.complete()).toMatchObject({ launch_id: `${run_id}-0`, error: expect.stringContaining("no longer present") });
+    }
     expect(await running.complete()).toMatchObject({ exit_code: 0 });
+    await launch;
+    expect(await queued.complete()).toMatchObject({ exit_code: 0 });
   });
 
-  it("stops every attempt, queued and running, when a terminate names none", async () => {
-    const running = collectSend();
-    await handleLaunch(
-      { run_id: "all-attempts", launch_id: "all-1", workspace_location_id: "folder-1", argv: ["sh", "-c", "sleep 5"] },
-      running.send,
-      () => {},
-    );
-    let waiting = false;
-    const queuedLaunch = acquireLocationLeases(['folder-1'], { runId: 'all-attempts', launchId: 'all-2' }, () => { waiting = true; });
-    await waitFor(() => waiting);
-    handleTerminate({ run_id: "all-attempts", force: true });
-    expect(await queuedLaunch).toBe('cancelled');
+  it("stops the attempt of a Run, queued or running, when a terminate names none", async () => {
+    const { running, queued, launch } = await runningAndQueued("unnamed", "5");
+    handleTerminate({ run_id: "unnamed-queued", force: true });
+    await launch;
+    expect(await queued.complete()).toMatchObject({ exit_code: 1, error: expect.stringContaining("stopped while it waited") });
+    expect(frameIndex(queued.frames, "launched")).toBe(-1);
+    expect(frameIndex(running.frames, "complete")).toBe(-1);
+    handleTerminate({ run_id: "unnamed-running", force: true });
     expect((await running.complete()).exit_code).not.toBe(0);
   });
 

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { SourceRecipeDefinition } from "@rainver/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig, type ServerConfig } from "../src/config.js";
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { PgCustomSourceHandlerRepository } from "../src/modules/sources/customSources/customSourceHandlerRepository.js";
 import { HttpError } from "../src/modules/routeUtils/common.js";
@@ -48,11 +49,11 @@ describe("sourceRecipeCreateFlow", () => {
     // space/user chain. Do not load a hand-maintained schema copy.
     await seedCustomSourceWorld(db.pool, IDENTITY);
     artifactStorageRoot = await mkdtemp(join(tmpdir(), "source-recipe-create-flow-artifacts-"));
-    config = {
+    config = runtimeConfig({
       ...loadConfig({}),
       databaseUrl: db.connectionUri,
       artifactStorageRoot,
-    };
+    });
     createService = new SourceRecipeCreateService(db.pool, config, fixtureServerGuard);
     dryRunService = new SourceRecipeDryRunService(db.pool, config, fixtureServerGuard);
   });
@@ -516,7 +517,7 @@ describe("sourceRecipeDryRun", () => {
       { cascade: true },
     );
     await seedCustomSourceWorld(db.pool, IDENTITY);
-    config = { ...loadConfig({}), databaseUrl: db.connectionUri };
+    config = runtimeConfig({ ...loadConfig({}), databaseUrl: db.connectionUri });
     service = new SourceRecipeDryRunService(db.pool, config, fixtureServerGuard);
   });
 

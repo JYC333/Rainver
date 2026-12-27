@@ -126,6 +126,13 @@ export const hostsApi = {
     hostCommand<RuntimeInstallResult>('POST', `${hostPath(hostId)}/installations/${encodeURIComponent(runtimeKey)}/own/update`, {}, 'Own CLI update', key),
   uninstallRuntime: (hostId: string, runtimeKey: string, installation: string, key?: string) =>
     hostCommand<RuntimeInstallResult>('DELETE', `${hostPath(hostId)}/installations/${encodeURIComponent(runtimeKey)}/${encodeURIComponent(installation)}`, undefined, 'Removal', key),
+  /** Adds a named account beside a copy's own login. The Host keeps its login; nothing here carries one. */
+  addNativeAccount: (hostId: string, runtimeKey: string, installation: string, label: string, key?: string) =>
+    hostCommand<RuntimeInstallResult>('POST', `${hostPath(hostId)}/installations/${encodeURIComponent(runtimeKey)}/${encodeURIComponent(installation)}/accounts`, { label }, 'Adding the account', key),
+  updateNativeAccount: (hostId: string, runtimeKey: string, installation: string, change: { label?: string; disabled?: boolean }, key?: string) =>
+    hostCommand<RuntimeInstallResult>('PATCH', `${hostPath(hostId)}/installations/${encodeURIComponent(runtimeKey)}/${encodeURIComponent(installation)}/account`, change, 'Account change', key),
+  removeNativeAccount: (hostId: string, runtimeKey: string, installation: string, key?: string) =>
+    hostCommand<RuntimeInstallResult>('DELETE', `${hostPath(hostId)}/installations/${encodeURIComponent(runtimeKey)}/${encodeURIComponent(installation)}/account`, undefined, 'Account removal', key),
   /** Undoes the last upgrade of a managed copy, promoting the version the host kept behind it. */
   rollbackRuntime: (hostId: string, runtimeKey: string, key?: string) =>
     hostCommand<RuntimeInstallResult>('POST', `${hostPath(hostId)}/installations/${encodeURIComponent(runtimeKey)}/rollback`, {}, 'Rollback', key),

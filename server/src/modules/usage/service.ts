@@ -9,6 +9,7 @@ import {
   type UsageQueryFilters,
 } from "./repository.js";
 import type { UsageAttribution, UsageObservation } from "./types.js";
+import { optionalString } from "../routeUtils/values.js";
 
 export interface UsageIdentity {
   spaceId: string;
@@ -174,16 +175,16 @@ export class UsageService {
       includeImported: input.includeImported,
       accuracy: allowedAccuracy(input.accuracy),
       executionChannel: allowedExecutionChannel(input.executionChannel),
-      providerId: nonEmpty(input.providerId),
-      model: nonEmpty(input.model),
-      task: nonEmpty(input.task),
+      providerId: optionalString(input.providerId),
+      model: optionalString(input.model),
+      task: optionalString(input.task),
       subjectType: allowedLooseKey(input.subjectType),
-      subjectId: nonEmpty(input.subjectId),
-      sessionId: nonEmpty(input.sessionId),
-      externalSessionId: nonEmpty(input.externalSessionId),
-      sessionPath: nonEmpty(input.sessionPath),
+      subjectId: optionalString(input.subjectId),
+      sessionId: optionalString(input.sessionId),
+      externalSessionId: optionalString(input.externalSessionId),
+      sessionPath: optionalString(input.sessionPath),
       dimensionKey: allowedDimensionKey(input.dimensionKey),
-      dimensionValue: nonEmpty(input.dimensionValue),
+      dimensionValue: optionalString(input.dimensionValue),
       groupBy: allowedGroupBy(input.groupBy),
       limit: input.limit,
       offset: input.offset,
@@ -297,7 +298,7 @@ function allowedExecutionChannel(value: string | null | undefined): string | nul
 }
 
 function allowedGroupBy(value: string | null | undefined): string {
-  const normalized = nonEmpty(value) ?? "provider";
+  const normalized = optionalString(value) ?? "provider";
   if (normalized.startsWith("dimension:")) {
     const key = normalized.slice("dimension:".length);
     if (isSafeDimensionKey(key)) return normalized;
@@ -317,21 +318,15 @@ function allowedGroupBy(value: string | null | undefined): string {
 }
 
 function allowedDimensionKey(value: string | null | undefined): string | null {
-  const normalized = nonEmpty(value);
+  const normalized = optionalString(value);
   return normalized && isSafeDimensionKey(normalized) ? normalized : null;
 }
 
 function allowedLooseKey(value: string | null | undefined): string | null {
-  const normalized = nonEmpty(value);
+  const normalized = optionalString(value);
   return normalized && /^[A-Za-z0-9_.:-]{1,64}$/.test(normalized) ? normalized : null;
 }
 
 function isSafeDimensionKey(value: string): boolean {
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(value);
-}
-
-function nonEmpty(value: string | null | undefined): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
 }

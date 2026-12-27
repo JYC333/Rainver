@@ -8,10 +8,12 @@ import type {
 import type { Queryable } from "./repository.js";
 import { PgMemoryReadRepository } from "./repository.js";
 import { MemoryMaintenanceService } from "./maintenance.js";
+import { queryableState } from "../../db/transactionState.js";
 import {
   createMemoryMaintenanceProposalPacket,
   persistMemoryMaintenanceReportArtifact,
 } from "./maintenanceArtifacts.js";
+import { objectValue } from "../routeUtils/values.js";
 
 interface MemoryMaintenanceJobRow {
   id: string;
@@ -97,8 +99,9 @@ export async function runMemoryMaintenanceJobOnce(
       WHERE id = $1 AND space_id = $2`,
     [row.id, row.space_id],
   );
-  const options = normalizeJobScanOptions(record(row.scan_options_json));
-  const savepointCreated = await createJobRunSavepoint(db);
+  const options = normalizeJobScanOptions(objectValue(row.scan_options_json));
+  const savepointCreated = queryableState(db) === "transaction";
+  if (savepointCreated) await db.query("SAVEPOINT memory_maintenance_job_run");
   try {
     const scan = await new MemoryMaintenanceService(db).scan({
       spaceId: row.space_id,
@@ -267,15 +270,6 @@ async function markJobFailed(
   return jobFromRow(result.rows[0]!);
 }
 
-async function createJobRunSavepoint(db: Queryable): Promise<boolean> {
-  try {
-    await db.query("SAVEPOINT memory_maintenance_job_run");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function loadVisibleJob(
   db: Queryable,
   input: {
@@ -313,7 +307,7 @@ type NormalizedJobScanOptions = Required<Pick<
 };
 
 function normalizeJobScanOptions(value: unknown): NormalizedJobScanOptions {
-  const input = record(value);
+  const input = objectValue(value);
   return {
     persist_report: input.persist_report !== false,
     create_packet: input.create_packet === true,
@@ -334,7 +328,7 @@ function jobFromRow(row: MemoryMaintenanceJobRow): MemoryMaintenanceJob {
     owner_user_id: row.owner_user_id,
     status: row.status,
     review_scope: row.review_scope,
-    scan_options: record(row.scan_options_json),
+    scan_options: objectValue(row.scan_options_json),
     cursor: row.cursor,
     total_scanned: intValue(row.total_scanned),
     total_findings: intValue(row.total_findings),
@@ -359,12 +353,6 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
 
 function intValue(value: number | string): number {
   return typeof value === "number" ? Math.max(0, Math.trunc(value)) : Math.max(0, Math.trunc(Number(value) || 0));
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }
 
 function asIso(value: Date | string): string {

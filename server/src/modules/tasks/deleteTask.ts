@@ -2,8 +2,7 @@ import {TaskControlError} from './controlErrors.js';
 import type { Pool } from "../../db/pool.js";
 import { resolveUserActorId } from "../../db/actorResolver.js";
 import { HttpError, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
-import { contentReadSql, contentAccessLevelSql } from "../access/contentAccessSql.js";
-import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { contentFullReadSql } from "../access/contentAccessSql.js";
 import { assertProjectWriterForMutation, lockActiveProjectForMutation } from "../projects/access.js";
 import { HARD_TERMINAL_RUN_STATUSES } from "../runs/orchestrationResults.js";
 import { appendProjectWorkEvent } from "../projectWork/eventWriter.js";
@@ -17,8 +16,7 @@ export async function deleteTask(pool: Pool, identity: SpaceUserIdentity, taskId
   return withQueryableTransaction(transaction??pool, async db => {
     const read = async (lock: boolean) => (await db.query<{id: string; project_id: string | null; deleted_at: unknown}>(
       `SELECT t.id,t.project_id,t.deleted_at FROM tasks t WHERE t.space_id=$1 AND t.id=$2
-       AND ${contentReadSql("task", "t", "$3")}
-       AND ${contentAccessLevelSql({definition:contentResourceDefinition("task")!,alias:"t",userExpr:"$3"})}='full'
+       AND ${contentFullReadSql("task", "t", "$3")}
        ${lock ? "FOR UPDATE OF t" : ""}`, [identity.spaceId,taskId,identity.userId])).rows[0];
     const observed = await read(false);
     if (!observed || origin && observed.project_id !== origin.projectId) throw new HttpError(404,"Task not found");

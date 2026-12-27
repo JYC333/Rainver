@@ -936,16 +936,16 @@ describe("Project Corpus academic enrichment (real Postgres)", () => {
     const now = new Date().toISOString();
     await db.pool.query(
       `INSERT INTO source_item_user_states (
-         id, space_id, source_item_id, user_id, library_status, read_status, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,'new','unread',$5,$5)`,
+         id, space_id, source_item_id, user_id, read_status, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,'unread',$5,$5)`,
       [randomUUID(), SPACE, sourceItemId, OWNER, now],
     );
 
-    const libraryState = await db.pool.query<{ read_status: string; library_status: string }>(
-      `SELECT read_status, library_status FROM source_item_user_states WHERE source_item_id = $1`,
+    const libraryState = await db.pool.query<{ read_status: string }>(
+      `SELECT read_status FROM source_item_user_states WHERE source_item_id = $1`,
       [sourceItemId],
     );
-    expect(libraryState.rows[0]).toMatchObject({ read_status: "unread", library_status: "new" });
+    expect(libraryState.rows[0]).toMatchObject({ read_status: "unread" });
 
     const corpusItem = await db.pool.query<{ read_status: string; triage_status: string }>(
       `SELECT read_status, triage_status FROM project_corpus_items WHERE id = $1`,

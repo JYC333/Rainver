@@ -51,6 +51,13 @@ export type PinnedFetch = (
 ) => Promise<Response>;
 
 /**
+ * `RequestInit` names the dispatcher of the undici that `@types/node` describes, not the installed one. The two only have
+ * to work together at run time: Node 24 and 26 both accept a dispatcher of undici 7; 26 refuses one of undici 6, and 24
+ * one of undici 8. `fetch.test.ts` sends through the real pair.
+ */
+type DispatchedRequestInit = Omit<RequestInit, "dispatcher"> & { dispatcher: unknown };
+
+/**
  * Shared Node/undici transport for an address the guard has already approved.
  *
  * `globalThis.fetch` reads `dispatcher` from its init, so pinning needs no
@@ -66,7 +73,7 @@ export type PinnedFetch = (
  * the Agent's idle timeout. Do not remove it as tidying.
  */
 export const undiciPinnedFetch: PinnedFetch = (url, init, pinned) => {
-  const request: RequestInit & { dispatcher?: unknown } = {
+  const request: DispatchedRequestInit = {
     method: init.method,
     headers: init.headers,
     signal: init.signal,
@@ -74,7 +81,7 @@ export const undiciPinnedFetch: PinnedFetch = (url, init, pinned) => {
     ...(init.body ? { body: init.body } : {}),
     dispatcher: new Agent({ connect: { lookup: pinnedAddressLookup(pinned) }, pipelining: 0 }),
   };
-  return globalThis.fetch(url, request);
+  return globalThis.fetch(url, request as RequestInit);
 };
 
 /**
@@ -92,7 +99,7 @@ export function createUndiciProxyFetch(proxyUrl: string): { fetch: PinnedFetch; 
   const agent = new ProxyAgent({ uri: parsed.toString(), pipelining: 0 });
   return {
     fetch: (url, init) => {
-      const request: RequestInit & { dispatcher?: unknown } = {
+      const request: DispatchedRequestInit = {
         method: init.method,
         headers: init.headers,
         signal: init.signal,
@@ -100,7 +107,7 @@ export function createUndiciProxyFetch(proxyUrl: string): { fetch: PinnedFetch; 
         ...(init.body ? { body: init.body } : {}),
         dispatcher: agent,
       };
-      return globalThis.fetch(url, request);
+      return globalThis.fetch(url, request as RequestInit);
     },
     close: () => agent.close(),
   };

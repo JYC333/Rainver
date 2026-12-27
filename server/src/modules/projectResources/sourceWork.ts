@@ -18,13 +18,11 @@
  *   so revoking, expiry, narrowing or leaving stops the next run without anyone else's authority.
  */
 import type { ProjectResourceExceeded, ProjectResourceRequestProposalPayload } from "@rainver/protocol";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { canWriteProject } from "../projects/access.js";
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { assertSourceConnectionManageable } from "../sources/sourceConnectionAccess.js";
-import {
-  EXCEEDED_TEXT, checkGrantedRun, exceededBy, grantById, grantExpired, liveGrantOf, recordGrantEvent, recordGrantedRunStarted, reserveGrantedRun, resourceState, type GrantRow, type UseRow,
-} from "./grants.js";
+import { EXCEEDED_TEXT, checkGrantedRun, exceededBy, grantById, grantExpired, liveGrantOf, recordGrantEvent, recordGrantedRunStarted, reserveGrantedRun, resourceState, type GrantRow, type UseRow } from "./grantAuthority.js";
 
 export type SourceWorkPurpose = "project_monitoring" | "processing_rule";
 export const SOURCE_WORK_SUBJECT = { project_monitoring: "project_monitoring", processing_rule: "source_processing_rule" } as const;
@@ -81,7 +79,7 @@ export async function sourceWorkAuthority(db: Queryable, identity: SpaceUserIden
     refusal = error;
   }
   if (!target.projectId || (input.projectId && input.projectId !== target.projectId) || target.ownerUserId === identity.userId || !await canWriteProject(db, identity.spaceId, target.projectId, identity.userId)) throw refusal;
-  if (await contentDecisionFromDb(db, identity, "source_connection", target.connectionId, { includeOversight: false }) !== "full") throw refusal;
+  if (await contentRowDecision(db, identity, "source_connection", target.connectionId, { includeOversight: false }) !== "full") throw refusal;
   const subjectKind = SOURCE_WORK_SUBJECT[input.purpose];
   const request = { requesterUserId: identity.userId, purpose: input.purpose, taskId: null, outputs: input.outputs, channelIds: [input.channelId] } as const;
   const use = input.subjectId ? await activeSourceWorkUse(db, subjectKind, input.subjectId, target.connectionId) : null;
@@ -121,7 +119,7 @@ export async function sourceWorkManager(db: Queryable, identity: SpaceUserIdenti
     if (!(error instanceof HttpError) || ![403, 404].includes(error.statusCode)) throw error;
   }
   if (!target.projectId || target.ownerUserId === identity.userId || !await canWriteProject(db, identity.spaceId, target.projectId, identity.userId)
-    || await contentDecisionFromDb(db, identity, "source_connection", target.connectionId, { includeOversight: false }) !== "full") return async () => false;
+    || await contentRowDecision(db, identity, "source_connection", target.connectionId, { includeOversight: false }) !== "full") return async () => false;
   const grant = await liveGrantOf(db, { spaceId: identity.spaceId, projectId: target.projectId, kind: "source_connection", resourceId: target.connectionId });
   const state = await resourceState(db, { spaceId: identity.spaceId, projectId: target.projectId, kind: "source_connection", resourceId: target.connectionId });
   if (!grant || !state?.live || state.ownerUserId !== grant.owner_user_id || state.generation !== grant.resource_generation) return async () => false;
@@ -280,6 +278,7 @@ const REQUEST_ACTION: Record<ProjectResourceRequestProposalPayload["operation"][
   "project_monitoring.propose": "project.monitoring.propose", "project_monitoring.details": "project.monitoring.details.update",
   "project_monitoring.resume": "project.monitoring.state.update", "source_processing_rule.create": "source.processing.rule.create",
   "source_processing_rule.update": "source.processing.rule.update", "source_goal.bind": "source.goal.follow", "gmail_application_update.create": "source.gmail.application_updates.project_create",
+  "gmail_application_update.change": "source.gmail.application_updates.project_change",
 };
 
 /**

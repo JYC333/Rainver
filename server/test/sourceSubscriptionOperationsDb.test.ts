@@ -6,7 +6,7 @@ import {seedSpaceOwnerProject,seedSpaceMember} from './support/domainSeeds.js';
 import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {waitForLockWaiter} from './support/lockWait.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {PgInterestProfileRepository} from '../src/modules/interestProfile/repository.js';
 import {SourceChannelService} from '../src/modules/sources/channels/sourceChannelService.js';

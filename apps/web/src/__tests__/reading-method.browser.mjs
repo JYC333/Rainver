@@ -28,7 +28,7 @@ async function fixture(page){
   if(path.includes('/reading-preference'))return json({show_in_my_reading:false})
   if(path==='/me')return json({id:'method-user',name:'Tester',default_space_id:space,instance_role:'member'})
   if(path==='/me/spaces')return json([{id:space,name:'Synthetic Space',type:'personal',role:'owner'}])
-  if(path==='/plugins/effective')return json({plugins:{}})
+  if(path==='/me/plugins/effective')return json({ spaces: [] })
   if(path==='/prompts/reading-method/entry')return json({can_manage:true,project_id:project})
   if(path==='/prompts/reading-method'&&method==='GET')return state.error?route.fulfill({status:503,json:{detail:'Synthetic retryable failure'}}):json({...state,item_id:url.searchParams.get('item_id'),project_id:url.searchParams.get('project_id')??(url.searchParams.has('item_id')?state.source_project_id:null),project_name:(url.searchParams.get('project_id')??(url.searchParams.has('item_id')?state.source_project_id:null))?state.project_name:null,result_provenance:url.searchParams.has('item_id')?state.result_provenance:null})
   if(path==='/actions/reading_method.generation.start'){

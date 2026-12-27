@@ -8,9 +8,10 @@ import { agentsApi } from '../../../api/client'
 import { clearTabResidue } from '../../../lib/sessionResidue'
 
 vi.mock('../../../api/client', () => ({ agentsApi: { listMine: vi.fn() } }))
-const space = vi.hoisted(() => ({ preferredSpaceId: 'home' as string | null }))
+const home = vi.hoisted(() => ({ id: 'home', name: 'Personal', type: 'personal' }))
+const space = vi.hoisted(() => ({ spaces: [] as Array<{ id: string; name: string; type: string }> }))
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ userId: 'u1', activeSpaceId: null, preferredSpaceId: space.preferredSpaceId }),
+  useSpace: () => ({ userId: 'u1', activeSpaceId: null, spaces: space.spaces }),
 }))
 
 const base: MyAgent = {
@@ -22,11 +23,11 @@ const entry = (patch: Partial<MyAgent>): MyAgent => ({ ...base, ...patch })
 /** Stands in for the server's digest of the whole list: equal exactly when the lists are. */
 const revisionOf = (all: MyAgent[]) => all.map(item => `${item.agent_id}:${item.name}:${item.access}:${item.management}`).join('|') || 'empty'
 const page = (items: MyAgent[]): Page => ({ items, total: items.length, limit: 50, offset: 0, revision: revisionOf(items) })
-const renderPage = () => render(<MemoryRouter><MyAgentsPage /></MemoryRouter>)
+const renderPage = (at = '/my-agents') => render(<MemoryRouter initialEntries={[at]}><MyAgentsPage /></MemoryRouter>)
 const card = async (name: string) => (await screen.findByText(name)).closest('[data-testid="my-agent-card"]') as HTMLElement
 
 describe('MyAgentsPage', () => {
-  beforeEach(() => { vi.mocked(agentsApi.listMine).mockReset(); space.preferredSpaceId = 'home' })
+  beforeEach(() => { vi.mocked(agentsApi.listMine).mockReset(); space.spaces = [home] })
 
   it('lists Agents by Space and opens each in its own Space, offering only what the person may do', async () => {
     vi.mocked(agentsApi.listMine).mockResolvedValue(page([
@@ -129,12 +130,27 @@ describe('MyAgentsPage', () => {
     expect(screen.getByRole('link', { name: 'Roles' })).toHaveAttribute('href', '/spaces/home/agents/roles')
     unmount()
     // A person with no active Space (or before their Spaces load): an empty list, and no link that lands on Home.
-    space.preferredSpaceId = null
+    space.spaces = []
     renderPage()
     expect(await screen.findByText(/No agents/)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'New agent' })).toBeNull()
     expect(screen.queryByRole('link', { name: 'Roles' })).toBeNull()
     expect(screen.getByText('New agent').closest('[aria-disabled="true"]')).not.toBeNull()
+  })
+
+  it('narrows to the Space in the address, and over all Spaces asks which one a new Agent belongs to', async () => {
+    space.spaces = [home, { id: 'team', name: 'Personal', type: 'team' }]
+    vi.mocked(agentsApi.listMine).mockResolvedValue(page([entry({}), entry({ agent_id: 'b', space_id: 'team', space_name: 'Personal' })]))
+    const { unmount } = renderPage()
+    // Two Spaces of one name stay apart.
+    expect(await screen.findByRole('region', { name: 'Personal · Personal Space' })).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Personal · Team Space' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'New agent' })).toHaveAttribute('href', '/choose-space?to=%2Fagents%2Fnew')
+    unmount()
+    vi.mocked(agentsApi.listMine).mockResolvedValue(page([]))
+    renderPage('/my-agents?space=team&manage=manageable&source=plugin')
+    await waitFor(() => expect(agentsApi.listMine).toHaveBeenLastCalledWith({ manage: 'manageable', source: 'plugin', space: 'team', limit: 50, offset: 0 }))
+    expect(screen.getByRole('link', { name: 'New agent' })).toHaveAttribute('href', '/spaces/team/agents/new')
   })
 
   it('never shows a plugin source on a Room-only entry', async () => {

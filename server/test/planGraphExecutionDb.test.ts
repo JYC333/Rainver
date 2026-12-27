@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, inject, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgPlanRepository } from "../src/modules/plans/repository.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";

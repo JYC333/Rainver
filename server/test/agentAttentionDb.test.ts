@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentAttentionQuerySchema, AgentAttentionPageSchema, AgentAttentionViewResultSchema, type WorkspaceIntegrationNotice } from "@rainver/protocol";
 import { useTestDatabase } from "./support/testDatabase.js";
-import { seedAttentionRun } from "./support/agentAttentionSeeds.js";
-import { seedSpaceOwnerProject, seedSpaceMember, seedRun, seedServerHost } from "./support/domainSeeds.js";
+import { seedAttentionRun, seedFailedTurns, seedReplies } from "./support/agentAttentionSeeds.js";
+import { seedConversationMessages, seedSpaceOwnerProject, seedSpaceMember, seedRun, seedServerHost } from "./support/domainSeeds.js";
 import { conversationIntegrationSummaries, integrationSessionKey } from "../src/modules/projectFolders/workspaceIntegrationSummary.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { resetTables } from "./support/resetTables.js";
-import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
+import { AgentAttentionRepository, type RunFact } from "../src/modules/agentAttention/repository.js";
 import { loadWorks, changeReadState, recordViews } from "../src/modules/agentAttention/readStateService.js";
 import { boundWork } from "../src/modules/agentAttention/readModel.js";
 import { readAttentionSnapshot } from "../src/modules/agentAttention/snapshot.js";
@@ -137,6 +137,7 @@ describe('visibility, grouping and HTTP contracts',()=>{
     await db.pool.query(`INSERT INTO sessions(id,space_id,room_id,project_id,title,status,created_at,updated_at)
       VALUES($1,$2,$3,$4,'Private thread','active',now(),now())`,[session,space,room,project]);
     await db.pool.query(`UPDATE runs SET session_id=$2,project_id=$3 WHERE id=$1`,[id,session,project]);
+    await seedReplies(db.pool,[id]);
     expect((await page({scope:'all_visible'})).items).toHaveLength(0);
     await db.pool.query(`INSERT INTO room_user_members(id,space_id,room_id,user_id,role,status,created_at,updated_at)
       VALUES($1,$2,$3,$4,'owner','active',now(),now())`,[randomUUID(),space,room,user]);
@@ -275,7 +276,7 @@ describe('question causality and exact reading',()=>{
     const earlier=new Date(Date.parse(now)-60_000).toISOString();
     const a=await run('succeeded',earlier),b=await run(),session=randomUUID();
     await db.pool.query(`INSERT INTO sessions(id,space_id,user_id,status,created_at,updated_at) VALUES($1,$2,$3,'active',now(),now())`,[session,space,user]);
-    await db.pool.query(`UPDATE runs SET session_id=$1 WHERE id=ANY($2::varchar[])`,[session,[a,b]]);
+    await seedFailedTurns(db.pool,{space,session,user,runs:[a,b]});
     const item=(await page()).items[0]!;expect(item.read_states).toHaveLength(2);
     const older=item.read_states.find(r=>r.subject.kind==='run_result'&&r.subject.run_id===a)!;
     await changeReadState(db.pool,user,{identity:item.identity,space_id:space,subject:older.subject,state_version:0,action:'read'});
@@ -286,7 +287,7 @@ describe('question causality and exact reading',()=>{
     const earlier=new Date(Date.parse(now)-60_000).toISOString(),later=new Date(Date.parse(now)+60_000).toISOString();
     const a=await run('succeeded',earlier),b=await run(),session=randomUUID();
     await db.pool.query(`INSERT INTO sessions(id,space_id,user_id,status,created_at,updated_at) VALUES($1,$2,$3,'active',now(),now())`,[session,space,user]);
-    await db.pool.query(`UPDATE runs SET session_id=$1 WHERE id=ANY($2::varchar[])`,[session,[a,b]]);
+    await seedFailedTurns(db.pool,{space,session,user,runs:[a,b]});
     const item=(await page()).items[0]!;
     const subjectOf=(work:typeof item,id:string)=>work.read_states.find(r=>r.subject.kind==='run_result'&&r.subject.run_id===id)!;
     // Reading only the newest reply is enough: the older one was never written, yet it is no longer unread.
@@ -297,7 +298,7 @@ describe('question causality and exact reading',()=>{
     await changeReadState(db.pool,user,{identity:item.identity,space_id:space,subject:subjectOf(item,a).subject,state_version:0,action:'unread'});
     next=(await page()).items[0]!;expect(next.unread).toBe(true);expect(subjectOf(next,a)).toMatchObject({unread:true,manual_unread:true});
     // A result newer than the latest confirmed read stays unread.
-    const c=await run('succeeded',later);await db.pool.query(`UPDATE runs SET session_id=$1 WHERE id=$2`,[session,c]);
+    const c=await run('succeeded',later);await seedFailedTurns(db.pool,{space,session,user,runs:[c]});
     next=(await page()).items[0]!;expect(subjectOf(next,c).unread).toBe(true);expect(subjectOf(next,b).unread).toBe(false);
   });
 });
@@ -310,9 +311,9 @@ describe('read cursor across surfaces',()=>{
     await db.pool.query(`UPDATE runs SET session_id=$1 WHERE id=ANY($2::varchar[])`,[session,runIds]);
     return session;
   }
-  let depth=0;
-  const ownReply=(session:string,at:string,who=user)=>db.pool.query(`INSERT INTO messages(id,space_id,session_id,user_id,role,content,metadata_json,path_depth,branch_path,created_at)
-    VALUES($1,$2,$3,$4,'user','Thanks','{}',$6,'/',$5)`,[randomUUID(),space,session,who,at,++depth]);
+  const failedTurns=async(...runs:string[])=>{const session=await sessionWith(...runs);await seedFailedTurns(db.pool,{space,session,user,runs});return session;};
+  const ownReply=(session:string,at:string,who=user)=>seedConversationMessages(db.pool,{space,session,
+    messages:[{id:randomUUID(),role:'user',userId:who,content:'Thanks',metadata:{},createdAt:at}]});
   const resultOf=(item:Awaited<ReturnType<typeof page>>['items'][number],id:string)=>item.read_states.find(r=>r.subject.kind==='run_result'&&r.subject.run_id===id)!;
   async function postMergeNotice(session: string, runId: string, change: string, outcome: WorkspaceIntegrationNotice['outcome']) {
     const details: WorkspaceIntegrationNotice = {
@@ -348,8 +349,10 @@ describe('read cursor across surfaces',()=>{
   it('keeps an exact legacy merge result read when switching to the already posted conversation notice',async()=>{
     const merged=await run(), session=await sessionWith(merged), change=randomUUID();
     const notice=await postMergeNotice(session,merged,change,'integrated');
-    const before=(await page()).items[0]!;
-    await changeReadState(db.pool,user,{identity:before.identity,space_id:space,subject:resultOf(before,merged).subject,state_version:0,action:'read'});
+    // As it was read when the Run's own result still stood in for its notice.
+    const version=(await loadRunTurn(db.pool,{spaceId:space,runId:merged,viewerUserId:user}))!.result_version!;
+    await new AgentAttentionRepository(db.pool).writeReads(user,[{identity:{kind:'session',source_id:session},space_id:space,
+      subject:{kind:'run_result',schema_version:1,run_id:merged,...version},state_version:0,action:'read'}]);
     await db.pool.query(`UPDATE runs SET trigger_origin='continuation',
       contract_snapshot_json=jsonb_build_object('workspace_merge_change_set_id',$2::text) WHERE id=$1`,[merged,change]);
     expect((await page()).items[0]).toMatchObject({unread:false,group:'idle',read_states:[{
@@ -358,23 +361,23 @@ describe('read cursor across surfaces',()=>{
   });
   it('the person’s own reply reads the results before it on any surface, not the ones after',async()=>{
     const earlier=new Date(Date.parse(now)-minute).toISOString(),later=new Date(Date.parse(now)+minute).toISOString(),latest=new Date(Date.parse(now)+2*minute).toISOString();
-    const a=await run('succeeded',earlier),b=await run(),session=await sessionWith(a,b);
+    const a=await run('succeeded',earlier),b=await run(),session=await failedTurns(a,b);
     expect((await page()).items[0]!.unread).toBe(true);
     await ownReply(session,later);
     let item=(await page()).items[0]!;expect(item.unread).toBe(false);expect(item.group).toBe('idle');
     expect(resultOf(item,a)).toMatchObject({unread:false,read_at:null,state_version:0});
-    const c=await run('succeeded',latest);await db.pool.query(`UPDATE runs SET session_id=$1 WHERE id=$2`,[session,c]);
+    const c=await run('succeeded',latest);await seedFailedTurns(db.pool,{space,session,user,runs:[c]});
     item=(await page()).items[0]!;expect(item.unread).toBe(true);expect(resultOf(item,c).unread).toBe(true);expect(resultOf(item,b).unread).toBe(false);
   });
   it('another person’s reply and a reply before the result read nothing',async()=>{
     const other=randomUUID();await seedSpaceOwnerProject(db.pool,{space:randomUUID(),owner:other,project:randomUUID()});
-    const a=await run(),session=await sessionWith(a);
+    const a=await run(),session=await failedTurns(a);
     await ownReply(session,new Date(Date.parse(now)+minute).toISOString(),other);
-    await ownReply(session,new Date(Date.parse(now)-minute).toISOString());
+    await ownReply(session,new Date(Date.parse(now)-minute/2).toISOString());
     expect((await page()).items[0]!.unread).toBe(true);
   });
   it('a manual unread survives an earlier own reply and yields to a later one',async()=>{
-    const a=await run('succeeded',new Date(Date.parse(now)-2*minute).toISOString()),session=await sessionWith(a);
+    const a=await run('succeeded',new Date(Date.parse(now)-2*minute).toISOString()),session=await failedTurns(a);
     const item=(await page()).items[0]!;
     await ownReply(session,new Date(Date.parse(now)-minute).toISOString());
     expect((await page()).items[0]!.unread).toBe(false);
@@ -414,11 +417,7 @@ describe('read cursor across surfaces',()=>{
     const earlier = new Date(Date.parse(now) - 60_000).toISOString();
     const older = await run('failed', earlier);
     const latest = await run('failed', now);
-    for (const [id, at] of [[older, earlier], [latest, now]]) {
-      await db.pool.query("UPDATE run_attempts SET ended_at=$2 WHERE run_id=$1", [id, at]);
-      await db.pool.query("UPDATE runs SET ended_at=$2 WHERE id=$1", [id, at]);
-    }
-    const session = await sessionWith(older, latest);
+    const session = await failedTurns(older, latest);
     const version = (await loadRunTurn(db.pool, { spaceId: space, runId: latest, viewerUserId: user }))?.result_version;
     expect(version).toBeDefined();
     const report = { space_id: space, session_id: session, message_ids: [], run_results: [{ ...version!, run_id: latest }] };
@@ -510,6 +509,7 @@ describe('retention boundaries and query plans',()=>{
     await db.pool.query(`INSERT INTO sessions(id,space_id,user_id,status,created_at,updated_at)
       VALUES($1,$2,$3,'active',now(),now())`,[session,space,user]);
     await db.pool.query('UPDATE runs SET session_id=$2 WHERE id=$1',[a,session]);
+    await seedReplies(db.pool,[a]);
     await db.pool.query(`INSERT INTO agent_attention_baselines(user_id,enabled_at) VALUES($1,$2)`,[user,now]);
     expect((await page()).items.map(i=>i.identity.source_id)).toContain(session);
     expect((await page()).items.map(i=>i.identity.source_id)).not.toContain(b);
@@ -561,6 +561,8 @@ describe('bounded subjects and durable source revisions',()=>{
       FROM runs CROSS JOIN generate_series(1,104) g WHERE id=$1`,[id]);
     await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,ended_at,created_at,updated_at)
       SELECT gen_random_uuid(),space_id,id,1,status,ended_at,created_at,updated_at FROM runs WHERE session_id=$1 AND id<>$2`,[session,id]);
+    const turns=(await db.pool.query<{id:string}>('SELECT id FROM runs WHERE session_id=$1',[session])).rows.map(row=>row.id);
+    await seedFailedTurns(db.pool,{space,session,user,runs:turns});
     const full=(await loadWorks(db.pool,user))[0]!;const first=boundWork(full);expect(first.visible_run_count).toBe(105);
     expect(first.runs).toHaveLength(100);expect(first.read_states).toHaveLength(100);
     const second=boundWork(full,first.runs_next_cursor!);expect(second.runs).toHaveLength(5);expect(second.read_states).toHaveLength(5);
@@ -813,9 +815,10 @@ describe('read-receipt lock budget and workspace summary query bounds', () => {
     expect(afterLockTags.filter((t) => t.startsWith("targetRunIds."))).toHaveLength(0);
     expect(afterLockTags.filter((t) => t === "readStates")).toHaveLength(1);
     expect(afterLockTags.filter((t) => t === "writeRead")).toHaveLength(1);
-    // Discovery runs targetRunIds once before lock and once after lock, without redundant readStates lookups.
+    // Discovery and confirmation under the locks read ids only. The facts are read once, after the last lock.
     expect(beforeLockTags.filter((t) => t === "targetRunIds.seed")).toHaveLength(2);
-    expect(beforeLockTags.filter((t) => t === "facts.runs")).toHaveLength(2);
+    expect(beforeLockTags.filter((t) => t === "facts.runs")).toHaveLength(1);
+    expect(beforeLockTags.indexOf("facts.runs")).toBeGreaterThan(beforeLockTags.lastIndexOf("lockGrants"));
     expect(beforeLockTags.filter((t) => t === "readStates")).toHaveLength(0);
 
     expect(beforeLockTags.filter(t => t === "lockGrants")).toHaveLength(1);
@@ -1067,5 +1070,56 @@ describe('read-receipt lock budget and workspace summary query bounds', () => {
     visit(planNode!);
     expect(workspaceRunLoops.length).toBeGreaterThan(0);
     expect(Math.max(...workspaceRunLoops)).toBeLessThanOrEqual(1);
+  });
+});
+
+/** Copies of one seeded Run, inserted in one statement. */
+async function copies(count: number) {
+  const seed = await seedAttentionRun(db.pool, { space, owner: user });
+  await db.pool.query(`INSERT INTO runs(id,space_id,agent_id,agent_version_id,run_type,trigger_origin,status,mode,runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,visibility,created_at,updated_at,execution_kind,ended_at)
+    SELECT gen_random_uuid(),space_id,agent_id,agent_version_id,run_type,trigger_origin,'succeeded',mode,runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,visibility,now(),now(),execution_kind,now()
+    FROM runs CROSS JOIN generate_series(1,$2::int) WHERE id=$1`, [seed, count - 1]);
+}
+const databaseOrder = async () => (await db.pool.query<{ id: string }>('SELECT id FROM runs ORDER BY id')).rows.map(run => run.id);
+const readFacts = async (previousRuns?: readonly RunFact[]) =>
+  (await new AgentAttentionRepository(db.pool).facts(user, undefined, 'display', { previousRuns })).runs;
+
+describe('Agent Attention Run facts', () => {
+  it('returns every Run in order and replaces only what changed, was added or was removed', async () => {
+    await copies(6);
+    const cold = await readFacts();
+    expect(cold.map(run => run.id)).toEqual(await databaseOrder());
+
+    // Nothing changed: the one row returned carries the order alone.
+    const same = await readFacts(cold);
+    expect(same).toHaveLength(6);
+    same.forEach((run, index) => expect(run).toBe(cold[index]));
+
+    // The changed row is neither first nor last, and one held Run is gone.
+    await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1", [cold[3]!.id]);
+    await db.pool.query('DELETE FROM runs WHERE id=$1', [cold[1]!.id]);
+    const added = await seedAttentionRun(db.pool, { space, owner: user });
+    const next = await readFacts(cold);
+    expect(next.map(run => run.id)).toEqual(await databaseOrder());
+    expect(next.find(run => run.id === cold[3]!.id)).toMatchObject({ status: 'failed' });
+    expect(next.filter(run => !cold.includes(run)).map(run => run.id).sort()).toEqual([cold[3]!.id, added].sort());
+
+    await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+    expect(await readFacts(next)).toEqual([]);
+    expect(await readFacts()).toEqual([]);
+  });
+
+  it('does not write a copy of the whole order for every Run of a cold read', async () => {
+    await copies(3000);
+    await db.pool.query('ANALYZE');
+    const issued: { sql: string; params: unknown[] }[] = [];
+    const capturing = { query: (sql: string, params: unknown[]) => { issued.push({ sql, params }); return db.pool.query(sql, params); } } as unknown as Queryable;
+    const { runs } = await new AgentAttentionRepository(capturing).facts(user);
+    expect(runs.map(run => run.id)).toEqual(await databaseOrder());
+    const facts = issued.find(query => query.sql.includes('AS fact_ids'))!;
+    const plan = await db.pool.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${facts.sql}`, facts.params);
+    // One order is about 120 kB here, and 3,000 copies of it about 350 MB. The
+    // facts themselves may spill; 32 MB is far above them and far below that.
+    expect(plan.rows[0]['QUERY PLAN'][0].Plan['Temp Written Blocks'] * 8192).toBeLessThan(32 * 1024 * 1024);
   });
 });

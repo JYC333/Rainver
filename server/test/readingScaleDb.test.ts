@@ -16,7 +16,7 @@ describe('reading at subscription scale',()=>{
     await db.pool.query(`INSERT INTO information_digests(id,space_id,digest_type,owner_user_id,digest_date,period_start_utc,period_end_utc,generated_at,created_at,updated_at) VALUES($1,$2,'personal',$3,'2026-01-01','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z','2026-01-02T01:00:00Z',now(),now())`,[digest,space,owner]);
     let captured:{sql:string;values:readonly unknown[]}|undefined;
     const service=new ReadingService({query:async <Row>(sql:string,values?:readonly unknown[])=>{
-      if(sql.includes('WITH anchor AS')) captured={sql,values:values??[]};
+      if(sql.includes('scoped AS MATERIALIZED')) captured={sql,values:values??[]};
       const result=await db.pool.query(sql,[...(values??[])]);
       return {rows:result.rows as Row[],rowCount:result.rowCount};
     }});

@@ -6,6 +6,7 @@ import { createAcpReadRecovery } from "../runtimeAdapters/acpReadRecovery.js";
 import { createAcpToolCallLifecycle } from "../runtimeAdapters/acpToolCallLifecycle.js";
 import { normalizeToolName } from "../runtimeAdapters/toolName.js";
 import { createPrivateToolCallFilter } from "../runtimeAdapters/privateToolCalls.js";
+import { objectValue, optionalString } from "../routeUtils/values.js";
 
 export function normalizeVendorEvents(
   runtimeKey: string,
@@ -53,15 +54,15 @@ export function createVendorEventNormalizer(runtimeKey: string): {
     // vendor-specific.
     if (!isAcpRuntimeAdapter(runtimeKey) || event.method !== "session/update") return [];
 
-    const update = recordValue(recordValue(event.params).update);
-    const updateType = stringValue(update.sessionUpdate);
-    const suppliedCallId = stringValue(update.toolCallId ?? update.tool_call_id);
-    const toolName = normalizeToolName(stringValue(update.title ?? update.name));
+    const update = objectValue(objectValue(event.params).update);
+    const updateType = optionalString(update.sessionUpdate);
+    const suppliedCallId = optionalString(update.toolCallId ?? update.tool_call_id);
+    const toolName = normalizeToolName(optionalString(update.title ?? update.name));
     if (updateType === "compaction_update" && update.status === "completed") {
-      const params = recordValue(event.params);
+      const params = objectValue(event.params);
       if (params._rainverChildSession === true) return [];
-      const compactionId = stringValue(update.compactionId);
-      const key = `${stringValue(params.sessionId) ?? ""}:${compactionId ?? ""}`;
+      const compactionId = optionalString(update.compactionId);
+      const key = `${optionalString(params.sessionId) ?? ""}:${compactionId ?? ""}`;
       if (compactionId && compacted.has(key)) return [];
       if (compactionId && compacted.size < 256) compacted.add(key);
       return [runtimeEvent("provider_compacted", occurredAt, null, "Provider compacted its session context.", {
@@ -69,7 +70,7 @@ export function createVendorEventNormalizer(runtimeKey: string): {
       })];
     }
     if (updateType === "tool_call") {
-      const status = stringValue(update.status);
+      const status = optionalString(update.status);
       const lifecycle = toolCalls.started({
         callId: suppliedCallId,
         name: toolName,
@@ -84,7 +85,7 @@ export function createVendorEventNormalizer(runtimeKey: string): {
       ];
     }
     if (updateType === "tool_call_update") {
-      const status = stringValue(update.status);
+      const status = optionalString(update.status);
       const lifecycle = toolCalls.updated({ callId: suppliedCallId, name: toolName, status });
       const inferredStart = lifecycle.missingStart
         ? startEvents(occurredAt, lifecycle.callId, toolName)
@@ -143,14 +144,4 @@ function runtimeEvent(
     summary,
     metadata_json: metadata as RuntimeSemanticEvent["metadata_json"],
   };
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

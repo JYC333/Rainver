@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { describe, expect, it } from "vitest";
 import { PgActivityConsolidationRepository } from "../src/modules/activity/consolidationRepository.js";
 import { PgActivityRepository } from "../src/modules/activity/repository.js";
@@ -76,6 +77,7 @@ function sourcesConfig(): ServerConfig {
     backupEnabled: false,
     backupIntervalHours: 24,
     backupRetentionCount: 7,
+    fileStorageDefaultQuotaBytes: 1024 * 1024 * 1024,
     backupIncludeLogs: false,
     backupOnStartup: true,
     backupRoot: "/tmp/backups",
@@ -89,11 +91,15 @@ function sourcesConfig(): ServerConfig {
 
 
 class FakeDb implements Queryable {
-  constructor(private readonly handler: (sql: string, params: readonly unknown[]) => unknown[]) {}
+  constructor(private readonly handler: (sql: string, params: readonly unknown[]) => unknown[]) {
+    composeDatabaseReadPort(this);
+  }
 
   async query<Row = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) {
     const retrievalResult = handleSourceRetrievalTestSql<Row>(sql, params);
     if (retrievalResult) return retrievalResult;
+    // It stands for a client inside a transaction, where a best-effort step runs behind a savepoint.
+    if (/^(?:RELEASE |ROLLBACK TO )?SAVEPOINT /.test(sql)) return { rows: [] as Row[], rowCount: null };
     if (sql.includes("FROM scheduler_tasks")) {
       return { rows: [] as Row[], rowCount: 0 };
     }
@@ -394,7 +400,6 @@ describe("Leaf domain repository behavior", () => {
     });
 
     await new PgSourcesRepository(db, sourcesConfig()).listItems(identity, {
-      libraryStatus: null,
       readStatus: null,
       contentState: null,
       connectionId: null,
@@ -424,7 +429,6 @@ describe("Leaf domain repository behavior", () => {
     });
 
     await new PgSourcesRepository(db, sourcesConfig()).listItems(identity, {
-      libraryStatus: null,
       readStatus: null,
       contentState: null,
       connectionId: null,
@@ -678,8 +682,10 @@ describe("Leaf domain repository behavior", () => {
     const calls: Array<{ sql: string; params: readonly unknown[] }> = [];
     const db = new FakeDb((sql, params) => {
       calls.push({ sql, params });
+      if (sql.includes("WITH raw AS")) return []; // No saved PDF (`currentPdfOriginal`).
       if (sql.includes("FROM source_items")) return [sourceItemRow({ content_state: "metadata_only" })];
       if (sql.includes("UPDATE source_items")) return [];
+      if (sql.includes("UPDATE extraction_jobs")) return [];
       if (sql.includes("FROM extraction_jobs")) return [];
       if (sql.includes("INSERT INTO extraction_jobs")) return [extractionJobRow()];
       throw new Error(`unexpected SQL: ${sql}`);
@@ -698,8 +704,10 @@ describe("Leaf domain repository behavior", () => {
     const calls: Array<{ sql: string; params: readonly unknown[] }> = [];
     const db = new FakeDb((sql, params) => {
       calls.push({ sql, params });
+      if (sql.includes("WITH raw AS")) return []; // No saved PDF (`currentPdfOriginal`).
       if (sql.includes("FROM source_items")) return [sourceItemRow({ content_state: "metadata_only" })];
       if (sql.includes("UPDATE source_items")) return [];
+      if (sql.includes("UPDATE extraction_jobs")) return [];
       if (sql.includes("FROM extraction_jobs")) return [{ id: "job-active" }];
       throw new Error(`unexpected SQL: ${sql}`);
     });
@@ -839,11 +847,9 @@ describe("Leaf domain repository behavior", () => {
 
     const itemSelect = calls.find((call) => call.sql.includes("FROM source_items si"));
     expect(itemSelect?.sql).toContain("si.owner_user_id = $3");
-    expect(itemSelect?.sql).toContain("FROM content_access_grants content_grant");
-    expect(itemSelect?.sql).toContain("FROM space_memberships content_member");
-    expect(itemSelect?.sql).toContain("FROM source_channel_user_subscriptions live_subscription");
-    expect(itemSelect?.sql).toContain("live_subscription.status = 'subscribed'");
-    expect(itemSelect?.sql).toContain("FROM source_channel_subscription_windows delivered_window");
+    expect(itemSelect?.sql).toContain("access_grants($3, 'source_item')");
+    expect(itemSelect?.sql).toContain("access_spaces($3)");
+    expect(itemSelect?.sql).toContain("access_item_connection($3");
   });
 
   it("rejects claim source refs without a source connection", async () => {
@@ -871,8 +877,8 @@ describe("Leaf domain repository behavior", () => {
     // how the gap stays invisible.
     const gated = (sql: string, params: readonly unknown[]) => {
       expect(sql).toContain("so.visibility = 'space_shared'");
-      expect(sql).toContain("content_access_grants");
-      expect(sql).toContain("space_memberships");
+      expect(sql).toContain("access_grants(");
+      expect(sql).toContain("access_spaces($2)");
       expect(sql).toContain("so.owner_user_id = $2");
       expect(params).toEqual(["space-1", "user-1"]);
     };
@@ -916,7 +922,7 @@ describe("Leaf domain repository behavior", () => {
         expect(sql).toContain("JOIN space_objects to_so");
         expect(sql).toContain("from_so.visibility = 'space_shared'");
         expect(sql).toContain("to_so.visibility = 'space_shared'");
-        expect(sql).toContain("content_access_grants");
+        expect(sql).toContain("access_grants(");
         expect(sql).toContain("from_so.owner_user_id = $2");
         expect(sql).toContain("to_so.owner_user_id = $2");
         expect(sql).toContain("from_so.deleted_at IS NULL");
@@ -953,7 +959,7 @@ describe("Leaf domain repository behavior", () => {
         expect(sql).toContain("to_so.visibility = 'space_shared'");
         expect(sql).toContain("source_claim_so.visibility = 'space_shared'");
         expect(sql).toContain("source_so.visibility = 'space_shared'");
-        expect(sql).toContain("content_access_grants");
+        expect(sql).toContain("access_grants(");
         expect(sql).toContain("r.source_claim_id IS NULL OR");
         expect(sql).toContain("r.source_object_id IS NULL OR");
         expect(params).toEqual(["space-1", "user-1", "claim-1"]);
@@ -1009,12 +1015,8 @@ describe("Leaf domain repository behavior", () => {
       const norm = sql.replace(/\s+/g, " ");
       if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
       if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
-      if (norm.startsWith("SELECT 1 FROM provenance_links pl")) {
-        expect(norm).toContain("pl.evidence_json ? 'reader_artifact_id' LIMIT 1");
-        expect(params).toEqual(["space-1", ["note-1"]]);
-        return [{ present: 1 }];
-      }
       if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) {
+        expect(norm).toContain("pl.evidence_json ? 'reader_artifact_id'");
         expect(params).toEqual(["space-1", ["note-1"], "user-1"]);
         return [];
       }
@@ -1057,12 +1059,12 @@ describe("Leaf domain repository behavior", () => {
       const norm = sql.replace(/\s+/g, " ");
       if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
       if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
-      if (norm.startsWith("SELECT 1 FROM provenance_links pl")) return [];
+      if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) return [];
       if (norm.includes("FROM notes n")) return [noteRow()];
       // The one write check reads the object's own visibility and owner before
       // any update: readable is not writable.
-      if (norm.includes("SELECT so.visibility, so.owner_user_id, so.primary_project_id")) {
-        return [{ visibility: "space_shared", owner_user_id: null, primary_project_id: null, effective_access_level: "full" }];
+      if (norm.includes("SELECT so.id, so.visibility, so.owner_user_id, so.primary_project_id")) {
+        return [{ id: "note-1", visibility: "space_shared", owner_user_id: null, primary_project_id: null, effective_access_level: "full" }];
       }
       if (sql.includes("UPDATE space_objects")) {
         updateCount += 1;
@@ -1085,10 +1087,10 @@ describe("Leaf domain repository behavior", () => {
       const norm = sql.replace(/\s+/g, " ");
       if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
       if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
-      if (norm.startsWith("SELECT 1 FROM provenance_links pl")) return [];
+      if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) return [];
       if (norm.includes("FROM notes n")) return [noteRow()];
-      if (norm.includes("SELECT so.visibility, so.owner_user_id, so.primary_project_id")) {
-        return [{ visibility: "space_shared", owner_user_id: null, primary_project_id: null, effective_access_level: "full" }];
+      if (norm.includes("SELECT so.id, so.visibility, so.owner_user_id, so.primary_project_id")) {
+        return [{ id: "note-1", visibility: "space_shared", owner_user_id: null, primary_project_id: null, effective_access_level: "full" }];
       }
       if (sql.includes("UPDATE space_objects")) return [];
       if (sql.includes("SELECT id FROM note_collections")) {
@@ -1127,7 +1129,8 @@ describe("Leaf domain repository behavior", () => {
         expect(params.slice(1, 4)).toEqual(["space-1", "collection-1", "note-1"]);
         return [];
       }
-      // Reading the note back audits cross-person reads (ADR 0013 decision 18).
+      if (norm.startsWith("SELECT version FROM notes WHERE object_id=$1")) return [{ version: 1 }];
+      // Editing another person's Note is on their access log (ADR 0013 decision 18).
       if (sql.includes("INSERT INTO content_access_logs")) return [];
       // Every note update also drops marginalia bindings that no longer hold.
       // This test is about collection membership carrying the current space, so

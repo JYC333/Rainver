@@ -1,4 +1,4 @@
-import type { RoomMessageRoute, RoomMessageRoutingSegment } from '../agent_groups/RoomMessageComposer'
+import type { RoomMessageRoute, RoomMessageRoutingSegment } from '../agent_groups/roomMessageDraft'
 import { withPastedText } from './ConversationDraftEditor'
 
 /**

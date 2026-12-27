@@ -1,4 +1,5 @@
-import {workspaceStateRefusal} from './workspaceActionRules.js';
+import {requestQuarantineReview} from '../hosts/workspaceQuarantine.js';
+import { workspaceStateRefusal } from "./workspaceStateRefusal.js";
 import {reconcileCheckpointObligations} from './workspaceCheckpointRecovery.js';
 import {workspaceRecoveryBlocker} from './workspaceRecoveryDiagnostics.js';
 import {wakeJobWorkers} from '../jobs/wakeSignal.js';
@@ -7,15 +8,17 @@ import {randomUUID} from 'node:crypto';
 import {WorkspaceRetentionUpdateInputSchema,WorkspaceRetentionSchema,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {OperationBusinessError,OperationRefusal,hidden} from '../systemActions/operations/errors.js';
+import {OperationBusinessError,OperationPreparationNeeded,OperationRefusal,hidden} from '../systemActions/operations/errors.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
-import {authorizedWorkspaceChange} from './workspaceOperations.js';
+import { authorizedWorkspaceChange } from "./workspaceChangeAuthority.js";
 import type {ExecutionWorkspaceRow} from './executionWorkspaces.js';
-import {enqueueWorkspaceCleanup,refreshCleanupSummary,replaceableSourceCleanup,type WorkspaceCleanupResource} from '../hosts/workspaceCleanup.js';
+import { enqueueWorkspaceCleanup, replaceableSourceCleanup, type WorkspaceCleanupResource } from "../hosts/workspaceCleanup.js";
+import { refreshCleanupSummary } from "../hosts/workspaceCleanupSummary.js";
+import type {WorkspaceSourceCheck} from '../hosts/workspaceSourceCheck.js';
 import {assessWorkspaceRetention,hostReleasesRefs,recordRetention} from '../hosts/workspaceRetention.js';
 
 const conflict=()=>new OperationBusinessError('operation_conflict',409,'workspaces');
-type Row=ExecutionWorkspaceRow&{cleanup_json:Record<string,WorkspaceCleanupResource>;retention_json:Record<string,unknown>;inventory_json:Record<string,unknown>|null;host_reclaim:number|null};
+type Row=ExecutionWorkspaceRow&{materialization_epoch:number;cleanup_json:Record<string,WorkspaceCleanupResource>;retention_json:Record<string,unknown>;inventory_json:Record<string,unknown>|null;host_reclaim:number|null};
 
 /**
  * People manage source retention through the existing Run/conversation card.
@@ -23,7 +26,8 @@ type Row=ExecutionWorkspaceRow&{cleanup_json:Record<string,WorkspaceCleanupResou
  * transaction; Host Git work happens in that Job, which re-proves everything.
  * It can never release unmerged, blocked or kept-without-merging work.
  */
-export function workspaceRetentionRegistration(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>):OperationRegistration{
+export function workspaceRetentionRegistration(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,
+ confirmSource:(changeSetId:string)=>Promise<WorkspaceSourceCheck|undefined>=async()=>undefined):OperationRegistration{
  async function subject(db:Queryable,raw:unknown,actor:Parameters<OperationRegistration['execute']>[2],lock=false){
   const input=WorkspaceRetentionUpdateInputSchema.parse(raw);
   if((actor.run_id||actor.principal.kind!=='user')&&!['recover','retry'].includes(input.action))throw hidden();
@@ -33,6 +37,8 @@ export function workspaceRetentionRegistration(definitions:ReadonlyMap<string,Re
  return {
   definition:definitions.get('workspace.retention.update')!,
   async afterCommit(){wakeJobWorkers();},
+  /** Only `acknowledge_missing` asks: the Host looks for the branch now, outside the command's transaction. */
+  async prepare(raw){return confirmSource((raw as {change_set_id:string}).change_set_id);},
   async resolve(db,raw,actor){const {c}=await subject(db,raw,actor);return {authority:`workspace:${c.workspace_id}`,targets:{workspace_id:c.workspace_id,change_set_id:c.id},resourceType:'project',resourceId:c.project_id};},
   async authorize(db,raw,actor){await subject(db,raw,actor,true);},
   async authorizeResult(db,raw,actor){
@@ -43,7 +49,7 @@ export function workspaceRetentionRegistration(definitions:ReadonlyMap<string,Re
    if(!change)throw hidden();
    await authorizedWorkspaceChange(db,change.id,actor,false,true,true,true);
   },
-  async execute(db,raw,actor){
+  async execute(db,raw,actor,invocation){
    const {input,c}=await subject(db,raw,actor,true);
    const w=(await db.query<Row>(`SELECT w.*,(h.capabilities_json->'execution_workspaces'->>'reclaim')::int AS host_reclaim FROM execution_workspaces w JOIN hosts h ON h.id=w.execution_host_id WHERE w.id=$1 FOR UPDATE OF w`,[c.workspace_id])).rows[0];
    if(!w)throw hidden();
@@ -57,7 +63,10 @@ export function workspaceRetentionRegistration(definitions:ReadonlyMap<string,Re
    const state=typeof w.retention_json.state==='string'?w.retention_json.state:null;
    const source=w.cleanup_json[`source-g${w.generation}`];
    const user=actor.on_behalf_of_user_id!;
-   if(input.action==='recover'){
+   if(input.action==='restore_quarantine'||input.action==='cleanup_quarantine'){
+    if(c.generation!==w.generation||c.revision!==input.expected_revision||!input.quarantine_token||
+      !await requestQuarantineReview(db,w,user,c.id,c.revision,input.action,input.quarantine_token))throw conflict();
+   }else if(input.action==='recover'){
     if(c.generation!==w.generation)throw workspaceStateRefusal('workspace_discard_source_moved');
     // Recovery does not mint a discard, publication, new launch or arbitrary
     // checkpoint grant. Retired owners can prove only terminal unlaunched debt.
@@ -105,8 +114,14 @@ export function workspaceRetentionRegistration(definitions:ReadonlyMap<string,Re
     // The branch was removed outside Rainver and no exact adoption proof exists.
     // Close the unfinished records explicitly as kept-without-merging: never
     // merged/no_changes, evidence and audit kept, nothing deleted on the Host.
+    // The record alone never closes unmerged work: the Host confirms it first.
+    const seen=invocation?.prepared as WorkspaceSourceCheck|undefined;
+    if(seen?.present)throw new OperationRefusal(409,'workspaces','The branch is still there, so nothing was closed. The workspace status was refreshed.',{code:'workspace_branch_present',recovery_action:'workspace.change.get'});
     const assessment=await assessWorkspaceRetention(db,w.id);
     if(assessment.state!=='missing'||assessment.reason!=='branch_missing')throw conflict();
+    if(invocation?.mayPrepare)throw new OperationPreparationNeeded();
+    if(!seen||seen.workspace_id!==w.id||seen.generation!==w.generation||seen.materialization_epoch!==w.materialization_epoch)
+     throw new OperationRefusal(409,'workspaces','The Host could not confirm that the branch is gone, so nothing was closed. Try again when the Host is online.',{code:'workspace_branch_unconfirmed',recovery_action:'workspace.change.get'});
     const closed=(await db.query<{id:string}>(`UPDATE workspace_change_sets c SET state='abandoned',revision=revision+1,
       verification_json=verification_json||jsonb_build_object('abandon_reason','branch_missing_acknowledged','missing_acknowledged',true,'missing_acknowledged_by',$2::text,'blocked_bindings_retained',true),updated_at=now()
      WHERE c.workspace_id=$1 AND c.state IN ('open','ready','blocked')

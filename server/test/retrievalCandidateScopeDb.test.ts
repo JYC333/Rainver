@@ -7,7 +7,7 @@ import { knowledgeRetrievalRegistry } from "../src/modules/knowledge/retrievalAd
 import { insertKnowledgeItem } from "./support/knowledgeFixtures.js";
 import { RetrievalEmbeddingBackfillService, type RetrievalEmbedder } from "../src/modules/retrieval/embedding/service.js";
 import { EMBED_DIMENSIONS } from "../src/modules/retrieval/embedding/config.js";
-import type { Queryable } from "../src/modules/routeUtils/common.js";
+import { withQueryableTransaction, type Queryable } from "../src/modules/routeUtils/common.js";
 
 // A caller's candidate scope is applied inside each arm's SQL candidate query
 // and before each graph hop's limit, so stronger out-of-scope matches cannot
@@ -173,17 +173,18 @@ describe("Retrieval candidate scope (real Postgres)", () => {
     expect((await db.pool.query(`SELECT 1 FROM retrieval_chunks WHERE space_id = $1 AND embedding IS NULL`, [SPACE])).rowCount).toBe(0);
 
     const vectorSql: { sql: string; params: readonly unknown[] }[] = [];
-    const recording = {
-      query: (sql, params) => {
-        if (sql.includes("WITH nearest")) vectorSql.push({ sql, params: params ?? [] });
-        return db.pool.query(sql, params as unknown[]);
-      },
-    } as Queryable;
-    const vectorSearch = (candidateScope?: RetrievalCandidateScope) =>
-      new RetrievalSearchService(recording, knowledgeRetrievalRegistry, { queryEmbedder: { async embedQuery() { return direction(1); } } }).search({
+    const vectorSearch = (candidateScope?: RetrievalCandidateScope) => withQueryableTransaction(db.pool, (tx) => {
+      const recording = {
+        query: (sql, params) => {
+          if (sql.includes("WITH nearest")) vectorSql.push({ sql, params: params ?? [] });
+          return tx.query(sql, params);
+        },
+      } as Queryable;
+      return new RetrievalSearchService(recording, knowledgeRetrievalRegistry, { queryEmbedder: { async embedQuery() { return direction(1); } } }).search({
         spaceId: SPACE, viewerUserId: VIEWER, objectTypes: ["knowledge_item"], query: "qqqzzz no lexical overlap", maxResults: 3,
         ...(candidateScope ? { candidateScope } : {}),
       });
+    });
 
     // Unscoped: one window, and the out-of-scope pages fill every slot.
     const open = await vectorSearch();

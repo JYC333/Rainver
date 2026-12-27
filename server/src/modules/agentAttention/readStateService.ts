@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { AgentAttentionReadRequest, AgentAttentionReadState, AgentAttentionViewRequest, AgentAttentionViewResult, AgentWorkIdentity } from "@rainver/protocol";
 import { withQueryableTransaction } from "../routeUtils/common.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
-import { AgentAttentionRepository, subjectId, type StoredRead, type WorkTarget } from "./repository.js";
+import { AgentAttentionRepository, type StoredRead, type WorkTarget } from "./repository.js";
+import { subjectId } from "./subjectIdentity.js";
 import { projectWorks, workKey, readState } from "./readModel.js";
 
 const storedReadKey = (row: Pick<StoredRead, "space_id" | "work_kind" | "work_source_id" | "read_subject_kind" | "read_subject_id">) =>

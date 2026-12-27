@@ -1,4 +1,4 @@
-import { registerOperationAdapterRoutes } from "../projects/monitoring/operationRoutes.js";
+import { registerOperationAdapterRoutes } from "../systemActions/sessionOperationAdapters.js";
 import { AmbientHistoryCursorSchema } from "@rainver/protocol";
 import type { FastifyInstance } from "fastify";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";

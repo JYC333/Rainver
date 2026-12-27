@@ -6,7 +6,7 @@ import type {RetrievalRegistry} from './registry.js';
 import {readSpaceRetrievalSettings} from './settings.js';
 import {loadSourcePolicySnapshots,sourceEgressPoliciesForSnapshots} from './sourcePolicy.js';
 import {retrievalEgressAllowed,type RetrievalSendAuthority,type RetrievalSendCandidate,type RetrievalEgressDestination} from './egress/egressPolicy.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 
 const sendRef=(c:RetrievalSendCandidate)=>({object_type:c.objectType,object_id:c.objectId,...c.summaryPublication});
 

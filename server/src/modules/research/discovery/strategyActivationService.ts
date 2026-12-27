@@ -131,7 +131,7 @@ export class ResearchStrategyActivationService {
       [identity.spaceId, channels, now],
     );
     // Each activated Channel collects on its own rule through its channel topic, keeping a due time already set.
-    for (const channelId of channels) await syncChannelCollectionSchedule(this.db, channelId, { keepNextRunAt: true, nextRunAt: now, resume: true });
+    for (const channelId of channels) await syncChannelCollectionSchedule(this.db, channelId, { keepNextRunAt: true, nextRunAt: now });
     await this.db.query(
       `UPDATE project_source_bindings SET status='active',updated_at=$4
         WHERE space_id=$1 AND project_id=$2 AND source_channel_id=ANY($3::text[])`,

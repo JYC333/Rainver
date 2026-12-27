@@ -1,3 +1,4 @@
+import { publicToAgentsNoteSql } from "../access/noteAgentPrivacy.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { SOURCE_LINEAGE_PROVENANCE_TYPES } from "../retrieval/sourcePolicy.js";
@@ -105,7 +106,7 @@ export async function notebookBaselineAdmissible(db: Queryable, spaceId: string,
     `SELECT EXISTS (SELECT 1 FROM provenance_links pl
                      WHERE pl.space_id=so.space_id AND pl.target_type='note' AND pl.target_id=so.id
                        AND pl.source_type=ANY($3::varchar[])) AS derived
-       FROM space_objects so WHERE so.space_id=$1 AND so.id=$2 AND so.deleted_at IS NULL`,
+       FROM space_objects so WHERE so.space_id=$1 AND so.id=$2 AND so.deleted_at IS NULL AND ${publicToAgentsNoteSql("so.space_id","so.id")}`,
     [spaceId, noteId, [...SOURCE_LINEAGE_PROVENANCE_TYPES]],
   );
   return result.rows[0]?.derived === false;

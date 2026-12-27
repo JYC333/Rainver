@@ -182,8 +182,8 @@ describe("block ids on notes that have none (real Postgres)", () => {
     const updated = await repository.updateNote(identity, note.id, {
       content_json: legacy,
       expect_version: loaded.version,
-    }) as { content_json: unknown };
-    expect(blockIds(updated.content_json).every(id => typeof id === "string")).toBe(true);
+    });
+    expect(blockIds(updated.stored?.content_json).every(id => typeof id === "string")).toBe(true);
 
     // The stored revision stays as it was written. Do not backfill it.
     // History is evidence.

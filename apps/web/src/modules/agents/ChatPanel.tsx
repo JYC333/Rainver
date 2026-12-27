@@ -1,12 +1,19 @@
+import { directSource, PREVIEW_MESSAGES, type OpeningDirect } from '../conversation/openingHistory'
+import {
+  conversationPageTicket, invalidateConversationPages, isConversationAccessRefusal,
+  isCurrentConversationPageTicket, messageFingerprint, readConversationPage, storeConversationPage,
+} from '../../lib/conversationPageCache'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { runtimeChoiceOptions } from '../conversation/runtimeChoiceLabels'
 import { fitDirectChatViewport } from '../conversation/mobile/useMobileConversation'
 import { spacePath } from '../../core/navigation'
-import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
+import { mergeAbortSignals, untilAborted } from '../../lib/mergeAbortSignals'
 import { useConversationSettings } from '../conversation/useConversationSettings'
 import { useAttentionViewing } from '../agent_work/AgentAttentionProvider'
 import { useLocalActivityReporter } from '../agent_work/useLocalActivity'
 import { ConversationScope, useConversationScope } from '../conversation/ConversationScope'
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useRefusedRuns, useShownRuns } from '../runs/shownRuns'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { ConversationLink as Link } from '../conversation/ConversationScope'
 import { agentsApi, hostsApi, runsApi, sessionsApi } from '../../api/client'
@@ -31,9 +38,8 @@ import {
 } from '../conversation/ConversationSessionConfig'
 import { isTransientCatalogReadFailure, useBoundedModelListRecovery } from '../conversation/useModelListRecovery'
 import { runFailureText, turnFailureNote } from '../conversation/runFailureText'
-import { failedSettlement, messageOutputRef, readBackTurnState, refusedReplySettlement, settledTurn } from '../conversation/settledTurn'
-import { GmailSummaryShare } from '../sources/gmail/GmailSummaryShare'
-import { ActionPreviewCards } from '../conversation/ActionPreviewCard'
+import { brokenSettlement, failedSettlement, messageOutputRef, readBackTurnState, refusedReplySettlement, settledTurn } from '../conversation/settledTurn'
+import { useLocalClock } from '../../lib/useLocalDay'
 import { errMsg } from '../../lib/utils'
 import { useAppTranslation } from '../../i18n'
 import { useSpace } from '../../contexts/SpaceContext'
@@ -44,7 +50,7 @@ import type { ConversationInputPart } from '@rainver/protocol'
 import { ConversationGitContext } from '../conversation/ConversationGitContext'
 import { withPastedText } from '../conversation/ConversationDraftEditor'
 import { useConversationDraft, type VersionedConversationDraft } from '../conversation/useConversationDraft'
-import { ConversationRunControls } from '../conversation/ConversationRunControls'
+import { ChatTranscript, type ChatFrame, type ChatMessage } from './ChatTranscript'
 import {isWorkspaceIntegrationNotice} from '../conversation/WorkspaceIntegrationNotice'
 import {usePeriodicRefresh} from '../../hooks/usePeriodicRefresh'
 
@@ -108,27 +114,19 @@ function replyExtras(reply: Message): Pick<ChatMessage, 'actionPreviews' | 'arti
 
 const isStreamPlaceholderId = (id: string) => id.startsWith(STREAM_PLACEHOLDER_PREFIX) || id.startsWith(RETRY_STREAM_PLACEHOLDER_PREFIX)
 
-interface ChatMessage {
-  id?: string
-  role: string
-  content: string
-  error?: boolean
-  /** The live turn, while the Agent is working on this reply. */
-  turn?: RunTurn | null
-  actionPreviews?: ChatActionPreview[]
-  artifactRefs?: string[]
-  runId?: string
-  outputRef?: string
-  runIds?: string[]
-  inputParts?: ConversationInputPart[]
-  gmailResult?: boolean
-  systemMessage?:RoomMessage
-  /**
-   * The key of the submission this entry belongs to, while the server has not
-   * confirmed it. Sending the same submission again replaces these entries.
-   */
-  submission?: string
+/**
+ * What the panel may show of a message now. Once the Run is refused, whoever on the page was, its turn and state go; a
+ * message the conversation saved keeps its words, which are the conversation's to give, and one made of the turn alone goes.
+ */
+function readable(message: ChatMessage): ChatMessage[] {
+  if (!message.access?.aborted) return [message]
+  if (!message.id || isStreamPlaceholderId(message.id)) return []
+  const kept = withheld.get(message) ?? { ...message, turn: null, error: undefined, access: undefined }
+  withheld.set(message, kept)
+  return [kept]
 }
+/** An ended access stays ended: one object for as long as the message is held, so later frames do not draw its row again. */
+const withheld = new WeakMap<ChatMessage, ChatMessage>()
 
 type ChatRequestBody = Parameters<typeof agentsApi.chat>[1]
 
@@ -161,10 +159,13 @@ export default function ChatPanel(props: Parameters<typeof ChatPanelContent>[0])
   if (destination.requested !== props.initialSessionId) {
     setDestination({ requested: props.initialSessionId, accepted: undefined, epoch: destination.epoch + (props.initialSessionId === destination.accepted ? 0 : 1) })
   }
+  // Told through a ref: a parent that passes another function on each render gives the transcript no new command.
+  const tellSession = useRef(props.onSessionChange)
+  tellSession.current = props.onSessionChange
   const sessionChanged = useCallback((sessionId: string) => {
     setDestination(current => ({ ...current, accepted: sessionId }))
-    props.onSessionChange?.(sessionId)
-  }, [props.onSessionChange])
+    tellSession.current?.(sessionId)
+  }, [])
   const actionRole = spaces.find(space => space.id === props.agent.space_id)?.role ?? 'member'
   return <ConversationScope key={`${props.agent.space_id}:${props.agent.id}:${destination.epoch}:${userId}:${actionRole}`} spaceId={props.agent.space_id} actionUserId={userId} actionRole={actionRole}>
     <ChatPanelContent {...props} onSessionChange={sessionChanged} />
@@ -172,6 +173,7 @@ export default function ChatPanel(props: Parameters<typeof ChatPanelContent>[0])
 }
 
 function ChatPanelContent({
+  openingHistory,
   agent,
   initialDraft,
   initialSessionId,
@@ -181,6 +183,7 @@ function ChatPanelContent({
   onReadError,
   pendingControls,
 }: {
+  openingHistory?: OpeningDirect
   agent: AgentOut
   onMessagesDisplayed?: (ids: string[]) => void
   onReadError?: (error: unknown) => void
@@ -191,11 +194,16 @@ function ChatPanelContent({
   pendingControls?: ReactNode
 }) {
   const scope = useConversationScope()
+  const shownRuns = useShownRuns(scope)
   const { userId } = useSpace()
   const { t } = useAppTranslation()
-  const [messages, setMessages] = useState<ChatMessage[]>([])
-  /** Read back on opening: Runs of person messages whose turn failed with no reply. */
-  const [unrepliedFailedTurns, setUnrepliedFailedTurns] = useState<RunTurn[]>([])
+  const [heldMessages, setMessages] = useState<ChatMessage[]>([])
+  /** Read back on opening: Runs of person messages whose turn failed with no reply, and the access each was read under. */
+  const [heldFailedTurns, setUnrepliedFailedTurns] = useState<{ turn: RunTurn; access: AbortSignal }[]>([])
+  // Everything below, what is reported as read and what holds the composer included, stands on what may be shown now.
+  const refusedRuns = useRefusedRuns(shownRuns)
+  const messages = useMemo(() => heldMessages.flatMap(readable), [heldMessages, refusedRuns]) // eslint-disable-line react-hooks/exhaustive-deps -- a refusal ends an access held in a message
+  const unrepliedFailedTurns = useMemo(() => heldFailedTurns.flatMap(({ turn, access }) => access.aborted ? [] : [turn]), [heldFailedTurns, refusedRuns]) // eslint-disable-line react-hooks/exhaustive-deps -- likewise
   const [sessionId, setSessionId] = useState<string | undefined>(initialSessionId ?? undefined)
   const draftDestination = `direct:${agent.id}:${projectId ?? ''}:${sessionId ?? 'new'}`
   const {
@@ -222,15 +230,17 @@ function ChatPanelContent({
   const [savingSettings, setSavingSettings] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(Boolean(initialSessionId))
   // A streaming placeholder has a client-only id; the stored reply reports itself once it arrives.
-  useAttentionViewing(agent.space_id, sessionId, {
+  useAttentionViewing(agent.space_id, sessionId, useMemo(() => ({
     messages: messages.flatMap(message => message.id && !isStreamPlaceholderId(message.id) ? [{ id: message.id, content: message.content }] : []),
     results: [...unrepliedFailedTurns, ...messages.flatMap(message => message.turn ? [message.turn] : [])]
       .flatMap(turn => turn.result_version ? [{ run_id: turn.run_id, ...turn.result_version }] : []),
     ready: !loadingHistory,
-  })
+  }), [messages, unrepliedFailedTurns, loadingHistory]))
+  // The end is on screen first and what is above it follows, as in a Room (`ConversationSurface`).
+  const wholeHistory = useDeferredValue(!loadingHistory, false) && !loadingHistory
   useEffect(() => {
-    if (!loadingHistory) onMessagesDisplayed?.(messages.flatMap(message => message.id ? [message.id] : []))
-  }, [loadingHistory, messages, onMessagesDisplayed])
+    if (wholeHistory) onMessagesDisplayed?.(messages.flatMap(message => message.id ? [message.id] : []))
+  }, [wholeHistory, messages, onMessagesDisplayed])
   const readErrorRef = useRef(onReadError)
   readErrorRef.current = onReadError
   const [backendOptions, setBackendOptions] = useState<ConversationBackendOption[]>([])
@@ -424,17 +434,56 @@ function ChatPanelContent({
       return
     }
     let cancelled = false
+    shownRuns.reopen()
     setLoadingHistory(true)
     setUnrepliedFailedTurns([])
-    sessionsApi.messages(id, scope)
+    const key = openingHistory && scope.actionUserId && scope.spaceId && scope.actionRole ? {
+      userId: scope.actionUserId, spaceId: scope.spaceId, role: scope.actionRole,
+      roomId: directSource(agent.id), conversationId: id, readOnly: false,
+    } : undefined
+    const ticket = conversationPageTicket()
+    const opening = key && openingHistory?.(key)
+    let finished = false
+    let refused = false
+    const refuse = (error: unknown) => {
+      if (cancelled || refused || !key || !isConversationAccessRefusal(error)) return
+      refused = true
+      invalidateConversationPages(key)
+      setMessages([])
+      // Its Runs are refused with it: whatever else is on the panel, such as a decision card, ends too.
+      shownRuns.refuse()
+      readErrorRef.current?.(error)
+    }
+    if (key && opening?.probe) {
+      // Display only text until the authoritative read restores interactive
+      // cards, turn state, read receipts and permission to send.
+      opening.probe.then(rows => {
+        if (cancelled || refused || finished || !isCurrentConversationPageTicket(ticket)) return
+        const cached = readConversationPage(key)
+        if (!cached) return
+        if (rows.length !== 1 || rows[0]?.session_id !== id || cached.newest !== messageFingerprint(rows[0])) {
+          invalidateConversationPages(key)
+          return
+        }
+        // System notices and tool results need their complete presentation.
+        const tail = cached.items.slice(-PREVIEW_MESSAGES)
+        if (tail.every(m => m.role === 'user' || m.role === 'assistant')) {
+          setMessages(tail.map(({ id, role, content }) => ({ id, role, content })))
+        }
+      }).catch(refuse)
+    }
+    const page = opening?.page ?? sessionsApi.messages(id, scope)
+    page
       .then(async (rows: Message[]) => {
-        if (cancelled) return
+        if (cancelled || refused || scope.signal?.aborted || ticket.epoch !== sessionEpoch()) return
+        finished = true
+        if (key) storeConversationPage(key, { items: rows, hasOlder: false }, ticket)
         // Turns are read for the tail only. The fold is a reading affordance
         // for what a person is looking at when the page opens, and every
         // reply is one `loadRunTurn` — a long conversation would otherwise
         // fan out one uncapped request per reply on every reload.
         const foldFrom = Math.max(0, rows.length - HISTORY_TURN_READS)
-        const history: ChatMessage[] = rows.map(m => ({
+        const history: ChatMessage[] = rows.map((m, index) => ({
           id: m.id,
           role: m.role,
           content: m.content,
@@ -443,15 +492,20 @@ function ChatPanelContent({
           ...replyExtras(m),
           runId: m.run_id ?? undefined,
           runIds: uniqueRunIds(m.run_id, m.metadata_json?.retry_run_ids),
+          turnReading: index >= foldFrom && m.role === 'assistant' && Boolean(m.run_id && shownRuns.access(m.run_id)),
         }))
         setSessionId(id)
         setMessages(history)
         // Saved prose is already readable. Sending still waits for the live
         // decision state, including paused turns that have a saved reply.
+        const turns = new Map<string | undefined, Pick<ChatMessage, 'access' | 'turn'>>()
         const replies = Promise.all(history.slice(foldFrom).map(async message => {
-          if (message.role !== 'assistant' || !message.runId) return null
-          const turn = await runsApi.turn(message.runId, scope).catch(() => null)
-          return turn ? [message.id, settledTurn(turn, readBackTurnState(turn.state, turn.blocked_on), message.content, message.outputRef)] as const : null
+          const runId = message.role === 'assistant' ? message.runId : undefined
+          const access = runId ? shownRuns.access(runId) : null
+          if (!runId || !access) return
+          await untilAborted([scope.signal, access], signal => runsApi.turn(runId, { ...scope, signal }), turn => {
+            turns.set(message.id, { access, turn: settledTurn(turn, readBackTurnState(turn.state, turn.blocked_on), message.content, message.outputRef) })
+          }).catch(() => undefined)
         }))
         // A person's message with no reply yet: its turn may still be running,
         // and nothing else on this page would show it or its reply. What the
@@ -459,38 +513,50 @@ function ChatPanelContent({
         // a failed turn wrote no reply and keeps its existing presentation,
         // and anything else is followed. A read that only broke is followed
         // too — the stream reads the turn again — while a refused one is not
-        // this viewer's to follow.
-        const pending = Promise.all(unrepliedRunIds(rows).slice(0, HISTORY_TURN_READS).map(runId =>
-          runsApi.turn(runId, scope)
-            .then(turn => ({ runId, turn: turn as RunTurn | null }))
-            .catch(error => isTurnStreamInterruption(error) ? { runId, turn: null } : null),
-        ))
-        const [readReplies, pendingRuns] = await Promise.all([replies, pending])
-        const candidates = pendingRuns.flatMap(target => target ? [target] : [])
+        // this viewer's to follow, for this panel or any control on it; nor
+        // is one any of those was refused while the others were being read.
+        const unreplied = unrepliedRunIds(rows).slice(0, HISTORY_TURN_READS)
+        const pendingRuns = new Map<string, { runId: string; access: AbortSignal; turn: RunTurn | null }>()
+        const pending = Promise.all(unreplied.map(async runId => {
+          const access = shownRuns.access(runId)
+          if (!access) return
+          const found = (turn: RunTurn | null) => { pendingRuns.set(runId, { runId, access, turn }) }
+          await shownRuns.ask(runId, scope, within => runsApi.turn(runId, within), found)
+            .catch(error => { if (isTurnStreamInterruption(error)) found(null) })
+        }))
+        await Promise.all([replies, pending])
+        const candidates = unreplied.flatMap(runId => { const target = pendingRuns.get(runId); return target && !target.access.aborted ? [target] : [] })
         const unsettled = candidates.filter(target => target.turn?.state !== 'failed')
-        if (cancelled) return
-        const turns = new Map(readReplies.flatMap(reply => reply ? [reply] : []))
-        if (turns.size) setMessages(current => current.map(message =>
-          turns.has(message.id) ? { ...message, turn: turns.get(message.id) } : message))
+        if (cancelled || refused) return
+        setMessages(current => current.map(message =>
+          message.turnReading || turns.has(message.id) ? { ...message, turnReading: false, ...turns.get(message.id) } : message))
         // A failed turn without a reply has nothing to show it but its Run's
         // controls, which say why a completed Run is not retried.
-        setUnrepliedFailedTurns(candidates.flatMap(target => target.turn?.state === 'failed' ? [target.turn] : []))
+        setUnrepliedFailedTurns(candidates.flatMap(target => target.turn?.state === 'failed' ? [{ turn: target.turn, access: target.access }] : []))
         // Oldest first, so their replies arrive in the order they were asked
         // for. Each call takes the composer before it returns, so there is no
         // render in between in which a second turn could be sent.
         for (const target of unsettled.reverse()) {
-          void followRunRef.current(target.runId, id, target.turn)
+          void followRunRef.current(target.runId, id, target)
             .catch(error => { if (!scope.signal?.aborted) toast.error(errMsg(error)) })
         }
       })
       .catch(e => {
-        if (!cancelled) { toast.error(errMsg(e)); readErrorRef.current?.(e) }
+        if (cancelled || refused) return
+        if (key && !finished) setMessages([])
+        finished = true
+        refuse(e)
+        if (!refused) {
+          if (isConversationAccessRefusal(e)) shownRuns.refuse()
+          toast.error(errMsg(e))
+          readErrorRef.current?.(e)
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingHistory(false)
       })
     return () => { cancelled = true }
-  }, [initialSessionId, scope])
+  }, [initialSessionId, scope, openingHistory, agent.id, shownRuns])
 
   const noticeSession=useRef(sessionId)
   noticeSession.current=sessionId
@@ -547,7 +613,7 @@ function ChatPanelContent({
     setSending(held)
   }, [])
   /** Runs being followed into a reply here, so one Run is never followed twice. */
-  const followedRuns = useRef(new Map<string, AbortSignal | undefined>())
+  const followedRuns = useRef(new Map<string, AbortSignal>())
   /**
    * The key of every send whose outcome this client did not learn — the
    * request got no answer, or a 5xx — by request fingerprint. Sending the
@@ -581,18 +647,6 @@ function ChatPanelContent({
     if (consecutive === INTERRUPTION_NOTICE_AFTER && !scope.signal?.aborted) toast.error(t('conversation_ui.surface.refresh_unavailable'))
   }, [scope, t])
   // A turn waiting for its directory is still running, not waiting on a person.
-  // A turn's state is held on the reply, but its Run's controls sit under the
-  // person's message: they are matched by Run ID, so a completed Run whose reply
-  // was not delivered says why it is not retried.
-  const failedTurnRunIds = new Set([
-    ...unrepliedFailedTurns.map(turn => turn.run_id),
-    ...messages.flatMap(message => {
-      // A failure with nothing streamed settles without a turn and is marked as an error.
-      const failed = message.role !== 'user' && (message.turn ? message.turn.state === 'failed' : message.error === true)
-      const runId = message.turn?.run_id ?? message.runId
-      return failed && runId ? [runId] : []
-    }),
-  ])
   const awaitingDecision = messages.some(message => message.turn?.state === 'blocked'
     && message.turn.blocked_on !== 'workspace' && message.turn.blocked_on !== 'quota')
 
@@ -662,22 +716,38 @@ function ChatPanelContent({
     let streamedContent = ''
     let acceptedSettings = false
     let acceptedRunId: string | undefined
+    /**
+     * The Run this submission started is followed only while the page may read it. Once it is refused, by this follow or
+     * anything else here, the follow ends; the message was accepted and stands. Nothing of this touches the command itself.
+     */
+    let access: AbortSignal | null | undefined
+    const follow = new AbortController()
+    const endFollow = () => follow.abort()
+    const readingRun = (runId: string) => {
+      if (access !== undefined) return
+      access = shownRuns.access(runId)
+      if (access) access.addEventListener('abort', endFollow, { once: true })
+      else endFollow()
+    }
     const submission = beginSubmission({
       ...submittedDraft,
       textVersion: submittedDraft.value === text ? submittedDraft.textVersion : -1,
       pasteVersion: submittedDraft.pastedText === paste ? submittedDraft.pasteVersion : -1,
     }, parts)
     try {
-      const res = await agentsApi.chat(
+      // Shown in the step that finds the Run still this page's: what settles later is not, whatever message it names.
+      await untilAborted([follow.signal], () => agentsApi.chat(
         agent.id,
         body,
         { ...scope,
+          signal: mergeAbortSignals(scope.signal, follow.signal),
           spaceId: agent.space_id,
           idempotencyKey,
-          onInterrupted: interrupted,
+          onInterrupted: consecutive => { if (!follow.signal.aborted) interrupted(consecutive) },
           onAccepted: accepted => {
             // The server recorded this submission: its key is spent.
             acceptedRunId = accepted.run_id
+            readingRun(accepted.run_id)
             setAwaitingReceipt(false)
             activity.confirm({ sessionId: accepted.session_id, runIds: [accepted.run_id] })
             answered()
@@ -703,7 +773,8 @@ function ChatPanelContent({
             })
           },
           onTurn: turn => {
-            if (scope.signal?.aborted) return
+            readingRun(turn.run_id)
+            if (scope.signal?.aborted || follow.signal.aborted) return
             // A quota hold releases the server conversation turn. Keep its
             // stream for eventual completion while allowing a new instruction.
             // Each turn holds the composer for itself alone, so an older
@@ -719,69 +790,78 @@ function ChatPanelContent({
             setMessages(current => {
               const index = current.findIndex(item => item.id === streamingMessageId)
               const entry: ChatMessage = {
-                id: streamingMessageId, role: 'assistant', content: streamedContent, turn,
+                id: streamingMessageId, role: 'assistant', content: streamedContent, turn, access: access ?? undefined,
               }
               if (index < 0) return [...current, entry]
               return current.map((item, itemIndex) => itemIndex === index ? entry : item)
             })
           },
         },
-      )
-      if (scope.signal?.aborted) return
-      if (beforeFirstSend && !acceptedSettings) {
-        setSavedSessionConfig(body.session_config ?? [])
-        setProjectDraft(false)
-      }
-      setSessionId(res.session_id)
-      setRestoreWorkspace(false)
-      onSessionChange?.(res.session_id)
-      if (res.ok) {
-        setMessages(current => {
-          const streamed = current.find(item => item.id === streamingMessageId)
-          // Done on the server with no saved reply found: what was streamed stays.
-          const reply = res.reply ?? streamedContent
-          const completed: ChatMessage = {
-            id: res.assistant_message?.id,
-            role: 'assistant',
-            content: reply,
-            turn: settledTurn(streamed?.turn, 'done', reply, res.assistant_message?.output_ref),
-            outputRef: res.assistant_message?.output_ref,
-            actionPreviews: res.action_previews,
-            artifactRefs: res.assistant_message?.artifact_refs,
-            gmailResult: res.assistant_message?.gmail_result,
-            runId: res.run_id,
-            runIds: [res.run_id],
-          }
-          return streamed
-            ? current.map(item => item.id === streamingMessageId ? completed : item)
-            : [...current, completed]
-        })
-      } else {
-        const saved = res.assistant_message?.content || res.reply
-        const note = runFailureText(t, res.error_code, res.error)
-        setMessages(current => {
-          const streamed = current.find(item => item.id === streamingMessageId)
-          const failed: ChatMessage = {
-            id: res.assistant_message?.id,
-            role: 'assistant',
-            // The steps stay on a failure, as much as on a success — when
-            // something went wrong they are the explanation.
-            ...(saved
-              ? { content: saved, error: true, turn: settledTurn(streamed?.turn, 'failed', saved, res.assistant_message?.output_ref) }
-              : failedSettlement(streamed?.turn, streamedContent, note)),
-            outputRef: res.assistant_message?.output_ref,
-            actionPreviews: res.action_previews,
-            artifactRefs: res.assistant_message?.artifact_refs,
-            runId: res.run_id,
-            runIds: [res.run_id],
-          }
-          return streamed
-            ? current.map(item => item.id === streamingMessageId ? failed : item)
-            : [...current, failed]
-        })
-      }
+      ), res => {
+        if (scope.signal?.aborted) return
+        if (beforeFirstSend && !acceptedSettings) {
+          setSavedSessionConfig(body.session_config ?? [])
+          setProjectDraft(false)
+        }
+        setSessionId(res.session_id)
+        setRestoreWorkspace(false)
+        onSessionChange?.(res.session_id)
+        if (res.ok) {
+          setMessages(current => {
+            const streamed = current.find(item => item.id === streamingMessageId)
+            // Done on the server with no saved reply found: what was streamed stays.
+            const reply = res.reply ?? streamedContent
+            const completed: ChatMessage = {
+              id: res.assistant_message?.id,
+              role: 'assistant',
+              content: reply,
+              turn: settledTurn(streamed?.turn, 'done', reply, res.assistant_message?.output_ref),
+              outputRef: res.assistant_message?.output_ref,
+              actionPreviews: res.action_previews,
+              artifactRefs: res.assistant_message?.artifact_refs,
+              gmailResult: res.assistant_message?.gmail_result,
+              runId: res.run_id,
+              runIds: [res.run_id],
+              access: access ?? undefined,
+            }
+            return streamed
+              ? current.map(item => item.id === streamingMessageId ? completed : item)
+              : [...current, completed]
+          })
+        } else {
+          const saved = res.assistant_message?.content || res.reply
+          const note = runFailureText(t, res.error_code, res.error)
+          setMessages(current => {
+            const streamed = current.find(item => item.id === streamingMessageId)
+            const failed: ChatMessage = {
+              id: res.assistant_message?.id,
+              role: 'assistant',
+              // The steps stay on a failure, as much as on a success — when
+              // something went wrong they are the explanation.
+              ...(saved
+                ? { content: saved, error: true, turn: settledTurn(streamed?.turn, 'failed', saved, res.assistant_message?.output_ref) }
+                : failedSettlement(streamed?.turn, streamedContent, note)),
+              outputRef: res.assistant_message?.output_ref,
+              actionPreviews: res.action_previews,
+              artifactRefs: res.assistant_message?.artifact_refs,
+              runId: res.run_id,
+              runIds: [res.run_id],
+              access: access ?? undefined,
+            }
+            return streamed
+              ? current.map(item => item.id === streamingMessageId ? failed : item)
+              : [...current, failed]
+          })
+        }
+      })
     } catch (e) {
       if (scope.signal?.aborted) return
+      if (follow.signal.aborted) {
+        // The controls under the person's message say that the rest is withheld.
+        setMessages(current => current.filter(item => item.id !== streamingMessageId))
+        setRestoreWorkspace(false)
+        return
+      }
       if (e instanceof TurnReplyRefusedError) {
         // The turn finished on the server; only its saved reply was refused to
         // this reader. It stays finished — shown as failed, the person would
@@ -794,6 +874,7 @@ function ChatPanelContent({
           : item))
         return
       }
+      if (acceptedRunId && isConversationAccessRefusal(e)) shownRuns.refuse([acceptedRunId])
       // Refused before anything was recorded: the next attempt is a new
       // submission. Otherwise the outcome is unknown and the key is kept.
       const unconfirmed = acceptedRunId === undefined && isCommandOutcomeUnknown(e)
@@ -816,15 +897,8 @@ function ChatPanelContent({
         const streamed = current.find(item => item.id === streamingMessageId)
         const failed: ChatMessage = {
           role: 'assistant',
-          content: streamedContent ? `${streamedContent}\n\n${note}` : note,
-          error: true,
-          // The third way a turn settles, and the same rule: what the Agent
-          // did before the break is what explains the break.
-          turn: settledTurn(
-            streamed?.turn,
-            'failed',
-            streamedContent ? `${streamedContent}\n\n${note}` : note,
-          ),
+          ...brokenSettlement(e, streamed?.turn, streamedContent, note),
+          ...(isConversationAccessRefusal(e) ? {} : { access: access ?? undefined }),
           ...(unconfirmed ? { submission: idempotencyKey } : {}),
         }
         return streamed
@@ -832,12 +906,13 @@ function ChatPanelContent({
           : [...current, failed]
       })
     } finally {
+      access?.removeEventListener('abort', endFollow)
       activity.end()
       if (!acceptedRunId) setAwaitingReceipt(false)
       submission.finish()
       holdTurn(hold, null)
     }
-  }, [reportActivity, agent.id, agent.space_id, awaitingDecision, backend, beforeFirstSend, beginSubmission, holdTurn, inputParts, interrupted, loadingBackends, loadingHistory, onSessionChange, projectId, restoreWorkspace, selectedBackendOption?.usable, sessionConfig, sessionId, scope, savingSettings, syncUnconfirmed, t])
+  }, [reportActivity, agent.id, agent.space_id, awaitingDecision, backend, beforeFirstSend, beginSubmission, holdTurn, inputParts, interrupted, loadingBackends, loadingHistory, onSessionChange, projectId, restoreWorkspace, selectedBackendOption?.usable, sessionConfig, sessionId, scope, savingSettings, shownRuns, syncUnconfirmed, t])
   /** Sends the unconfirmed first message again exactly as it was, under its key; the composer keeps its draft. */
   const resendFirstMessage = useCallback(() => {
     const request = [...unconfirmedSubmissions.current.values()].find(entry => entry.firstMessage)?.request
@@ -854,13 +929,20 @@ function ChatPanelContent({
    * stream drops: the Run keeps going on the server either way. How the turn
    * ended is the server's word alone. Reading the saved reply afterwards is a
    * separate step, and a failure there never makes a finished turn failed.
+   *
+   * It lasts as long as the page's access to the Run, that of `read` when its
+   * turn was read already. A refusal of anything else on the page ends it at
+   * once: the placeholder goes, the composer is free, and no frame, ending or
+   * reply that still arrives is shown.
    */
-  const followRun = useCallback(async (runId: string, replySessionId: string, initial: RunTurn | null = null) => {
-    // One follow per Run in this request lifetime: an effect replayed in
+  const followRun = useCallback(async (runId: string, replySessionId: string, read?: { turn: RunTurn | null; access: AbortSignal }) => {
+    const access = read ? read.access : shownRuns.access(runId)
+    const initial = read?.turn ?? null
+    // One follow per access to a Run: an effect replayed in
     // development, or a retry that names a Run already being followed, must
     // not add a second placeholder and a second stream.
-    if (followedRuns.current.has(runId) && followedRuns.current.get(runId) === scope.signal) return
-    followedRuns.current.set(runId, scope.signal)
+    if (!access || access.aborted || followedRuns.current.get(runId) === access) return
+    followedRuns.current.set(runId, access)
     const hold = `follow:${runId}`
     holdTurn(hold, holdsWhile(initial))
     const streamingMessageId = `${RETRY_STREAM_PLACEHOLDER_PREFIX}${crypto.randomUUID()}`
@@ -880,48 +962,54 @@ function ChatPanelContent({
       content: turnText(initial),
       runId,
       turn: initial,
+      access,
     }])
     try {
-      const settled = await runsApi.followTurn(runId, { ...scope,
-        spaceId: agent.space_id,
-        onInterrupted: interrupted,
-        onTurn: turn => {
-          if (scope.signal?.aborted) return
-          streamedTurn = turn
-          holdTurn(hold, holdsWhile(turn))
-          setMessages(current => current.map(message => message.id === streamingMessageId
-            ? { ...message, content: turnText(turn), turn }
-            : message))
-        },
-      })
-      if (scope.signal?.aborted) return
-      settledResult = settled
-      const finalTurn = (streamedTurn ?? settled) as RunTurn | null
-      const reply = turnMayHaveReply(settled)
-        ? await readTurnReply(() => sessionsApi.messages(replySessionId, scope, { replyToRun: runId }), runId, scope.signal, settled.state === 'failed' ? 'failed' : 'done')
-        : null
-      if (scope.signal?.aborted) return
-      const failed = settled.state === 'failed'
-      if (failed && !reply) {
-        // With no saved reply, keep the streamed steps and the reason it failed.
-        settle(message => ({ ...message, ...failedSettlement(finalTurn, message.content, turnFailureNote(t, settled)) }))
-        return
-      }
-      settle(message => {
-        // Finished, with neither a saved reply nor anything streamed: there is nothing to show.
-        if (!reply && !message.content) return null
-        const content = reply?.content ?? message.content
-        return {
-          ...message,
-          id: reply?.id,
-          content,
-          error: failed,
-          turn: settledTurn(finalTurn, failed ? 'failed' : 'done', content, reply ? messageOutputRef(reply.metadata_json) : null),
-          ...(reply ? replyExtras(reply) : {}),
+      // The turn and its saved reply are one read of the Run, shown in the step that finds it still this page's.
+      await untilAborted([scope.signal, access], async signal => {
+        const settled = await runsApi.followTurn(runId, { ...scope,
+          signal,
+          spaceId: agent.space_id,
+          onInterrupted: consecutive => { if (!signal.aborted) interrupted(consecutive) },
+          onTurn: turn => {
+            if (signal.aborted) return
+            streamedTurn = turn
+            holdTurn(hold, holdsWhile(turn))
+            setMessages(current => current.map(message => message.id === streamingMessageId
+              ? { ...message, content: turnText(turn), turn }
+              : message))
+          },
+        })
+        signal.throwIfAborted()
+        settledResult = settled
+        return { settled, reply: turnMayHaveReply(settled)
+          ? await readTurnReply(() => sessionsApi.messages(replySessionId, { ...scope, signal }, { replyToRun: runId }), runId, signal, settled.state === 'failed' ? 'failed' : 'done')
+          : null }
+      }, ({ settled, reply }) => {
+        const finalTurn = (streamedTurn ?? settled) as RunTurn | null
+        const failed = settled.state === 'failed'
+        if (failed && !reply) {
+          // With no saved reply, keep the streamed steps and the reason it failed.
+          settle(message => ({ ...message, ...failedSettlement(finalTurn, message.content, turnFailureNote(t, settled)) }))
+          return
         }
+        settle(message => {
+          // Finished, with neither a saved reply nor anything streamed: there is nothing to show.
+          if (!reply && !message.content) return null
+          const content = reply?.content ?? message.content
+          return {
+            ...message,
+            id: reply?.id,
+            content,
+            error: failed,
+            turn: settledTurn(finalTurn, failed ? 'failed' : 'done', content, reply ? messageOutputRef(reply.metadata_json) : null),
+            ...(reply ? replyExtras(reply) : {}),
+          }
+        })
       })
     } catch (error) {
       if (scope.signal?.aborted) return
+      if (access.aborted) { settle(() => null); return }
       if (error instanceof TurnReplyRefusedError) {
         // Finished on the server; only the read of its reply was refused.
         toast.error(errMsg(error))
@@ -932,14 +1020,20 @@ function ChatPanelContent({
         })
         return
       }
+      // Refused the turn, this viewer has no Run here either: its controls end with the words taken away. The note is
+      // not the Run's, so it stays.
+      const refusedTurn = isConversationAccessRefusal(error)
+      if (refusedTurn) shownRuns.refuse([runId])
       const note = errMsg(error)
-      settle(message => ({ ...message, content: message.content ? `${message.content}\n\n${note}` : note, error: true, turn: settledTurn(streamedTurn, 'failed', note) }))
+      settle(message => ({ ...message, ...(refusedTurn ? { access: undefined } : {}), ...brokenSettlement(error, streamedTurn, message.content, note) }))
       throw error
     } finally {
-      if (followedRuns.current.get(runId) === scope.signal) followedRuns.current.delete(runId)
-      holdTurn(hold, null)
+      if (followedRuns.current.get(runId) === access) {
+        followedRuns.current.delete(runId)
+        holdTurn(hold, null)
+      }
     }
-  }, [agent.space_id, holdTurn, interrupted, scope, t])
+  }, [agent.space_id, holdTurn, interrupted, scope, shownRuns, t])
   // Read by the history load, which must not run again when this changes.
   const followRunRef = useRef(followRun)
   followRunRef.current = followRun
@@ -965,6 +1059,11 @@ function ChatPanelContent({
       : message))
     await followRun(retried.run_id, retried.session_id)
   }, [agent.id, agent.space_id, followRun, onSessionChange, scope])
+
+  const clock = useLocalClock()
+  const transcriptFrame = useMemo<ChatFrame>(() => ({
+    spaceId: agent.space_id, projectId, viewerUserId: userId, clock, runControls: !loadingHistory, onRetry: retryRun,
+  }), [agent.space_id, projectId, userId, clock, loadingHistory, retryRun])
 
   // Auto-send a draft carried from Home's assistant entry (the user already hit "Open").
   useEffect(() => {
@@ -1082,43 +1181,8 @@ function ChatPanelContent({
       )}
       <ConversationView
         pendingControls={pendingControls}
-        entries={messages.map((m, index) => {
-          const runIds = m.role === 'user' ? (m.runIds ?? (m.runId ? [m.runId] : []))
-            // A blocked reply whose own message is not loaded still offers its decision.
-            : m.turn?.state === 'blocked' && !messages.some(other => other.role === 'user' && (other.runIds ?? [other.runId]).includes(m.turn!.run_id)) ? [m.turn.run_id] : []
-          return {
-            id: m.id ?? `entry-${index}`,
-            role: m.role === 'user' ? 'user' as const : 'assistant' as const,
-            content: m.content,
-            systemMessage:m.systemMessage,
-            runId: m.runId,
-            outputRef: m.outputRef,
-            inputParts: m.inputParts,
-            turn: m.turn ?? null,
-            error: m.error,
-            extra: (
-              <>
-                <ActionPreviewCards previews={m.actionPreviews ?? []} viewerUserId={userId} />
-                {m.gmailResult && m.id && projectId && (
-                  <GmailSummaryShare spaceId={agent.space_id} projectId={projectId} messageId={m.id} content={m.content} />
-                )}
-                {m.artifactRefs?.length ? <div className="mt-2 flex flex-wrap gap-3 text-[11px]">
-                  {m.artifactRefs?.map((artifactId, index) => <Link key={artifactId} className="text-accent-foreground hover:underline" to={`/artifacts/${artifactId}`}>{t('conversation_ui.chat.produced_artifact', { index: index + 1 })}</Link>)}
-                </div> : null}
-              </>
-            ),
-            // Only the newest Run of a message can be retried: an earlier one
-            // was already replaced by a retry, and running it again would
-            // repeat an instruction that has since been carried out.
-            runControls: !loadingHistory && runIds.length > 0 ? runIds.map(runId => <ConversationRunControls
-              key={runId}
-              runId={runId}
-              projectId={projectId}
-              onRetry={m.role === 'user' && runId === runIds.at(-1) ? retryRun : undefined}
-              turnFailed={runId === runIds.at(-1) && failedTurnRunIds.has(runId)}
-            />) : undefined,
-          }
-        })}
+        empty={messages.length === 0}
+        awaitingTurn={sending && !messages.at(-1)?.turn}
         sending={sending}
         awaitingReceipt={awaitingReceipt}
         loadingHistory={loadingHistory}
@@ -1230,7 +1294,9 @@ function ChatPanelContent({
         projectId={projectId}
         inputFileSources={directInputFileSources}
         inputCapabilities={selectedBackendOption?.prompt_capabilities}
-      />
+      >
+        <ChatTranscript messages={messages} last={wholeHistory ? undefined : PREVIEW_MESSAGES} unrepliedFailedTurns={unrepliedFailedTurns} frame={transcriptFrame} />
+      </ConversationView>
     </div>
   )
 }

@@ -124,7 +124,7 @@ async function fixtures(page, state) {
     if (state.delay && path === '/me/information-center/items') await new Promise(resolve => setTimeout(resolve, state.delay))
     if (path === '/me') data = { id: me, name: 'Jamie', email: `${me}@example.test`, default_space_id: home, instance_role: 'user', is_instance_admin: false }
     else if (path === '/me/spaces') data = [{ id: home, name: 'Personal', type: 'personal', role: 'owner' }, { id: team, name: 'Lab team', type: 'team', role: 'member' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/me/agent-attention/snapshot') data = { type: 'attention.snapshot', seq: 1, version: 'ic', unread_count: 0, page: { items: [], total: 0, limit: 100, offset: 0 }, notices: [] }
     else if (path === '/me/agent-attention/stream') return route.fulfill({ status: 503, body: '' })
     else if (path === '/me/information-center/follows') { state.followsQueries.push(url.search); data = { follows: follows.filter(f => inScope(url, f.space.id, f.project?.id ?? null)), unavailable_spaces: [] } }
@@ -137,6 +137,7 @@ async function fixtures(page, state) {
     else if (path === '/me/information-center/relations') data = { relations: [follows[0].relations[0]] }
     else if (path === '/me/information-center/similar') data = { matches: [{ goal_id: 'g-mem', space_id: home, title: follows[0].title, score: 0.62, status: 'active', scope: 'personal', project_id: null, can_manage: true }] }
     else if (path === '/projects/p-notes') data = { id: 'p-notes', space_id: home, name: 'Rainver design notes', status: 'active', current_user_can_read: true, current_user_can_write: true, owner_user_id: me }
+    else if (path === '/projects/p-notes/folders') data = { items: [], total: 0, limit: 200, offset: 0 }
     else if (path === '/projects/p-notes/overview') data = { project: { id: 'p-notes', name: 'Rainver design notes', status: 'active' }, brief: null, attention: [] }
     else if (path === '/sources/goals') data = { goals: [] }
     // The Project frame's mainline Room (every Project has one, ADR 0018).
@@ -239,7 +240,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
         await page.getByRole('button', { name: t.more }).click()
         await page.getByRole('dialog').getByRole('link', { name: t.nav, exact: true }).click()
       } else {
-        await page.getByRole('navigation').getByRole('link', { name: t.nav, exact: true }).click()
+        await page.getByRole('navigation', { name: locale === 'en' ? 'Global navigation' : '全局导航', exact: true }).getByRole('link', { name: t.nav, exact: true }).click()
       }
       await page.waitForURL(/\/information$/)
       await page.getByRole('heading', { level: 1, name: t.title }).last().waitFor()
@@ -410,7 +411,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.keyboard.press('Escape')
 
       // The Project side: the supply section in its parent reading overview, read through the Project's Space.
-      await page.goto(`${baseUrl}/spaces/${home}/projects/p-notes/sources`)
+      await page.goto(`${baseUrl}/spaces/${home}/projects/p-notes/sources?tab=overview`)
       await light()
       const section = page.getByRole('region', { name: t.supplied })
       await section.waitFor()
@@ -429,6 +430,8 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await capture(page, `project-materials-supply-${locale}-${theme}-${width}`)
 
       // The Project's Information tab: the same views and in-place details, every read restricted to this Project on the server.
+      // On a phone the views are one step back, in the Materials list.
+      if (width < 768) await page.getByRole('link', { name: locale === 'zh-CN' ? '全部资料' : 'All materials', exact: true }).click()
       await page.getByRole('tab', { name: t.projectInformation, exact: true }).click()
       await page.waitForURL(/tab=information/)
       await page.getByRole('link', { name: t.openAll }).waitFor()
@@ -471,7 +474,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.ok(state.libraryQueries.at(-1).includes('project_id=p-notes'), JSON.stringify(state.libraryQueries))
       assert.match(page.url(), /\/projects\/p-notes\/sources\?tab=information.*info=library/)
       // The library's default search merges kept copies with what is readable now, scoped to this Project by the server.
-      await page.getByRole('searchbox', { name: t.search }).or(page.getByRole('textbox', { name: t.search })).fill('memory')
+      await page.getByRole('searchbox', { name: t.search, exact: true }).or(page.getByRole('textbox', { name: t.search, exact: true })).fill('memory')
       await page.getByRole('search').getByRole('button', { name: t.search }).click()
       await page.getByText(t.merged, { exact: false }).waitFor()
       await page.getByText('Memory design review (uploaded PDF)').waitFor()
@@ -490,7 +493,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.goto(`${baseUrl}/spaces/${home}/projects/p-notes/sources?tab=library`)
       await light()
       await page.getByText('Kept: hierarchical episodic memory').waitFor()
-      assert.equal(await page.getByRole('tab', { name: t.projectInformation, exact: true }).getAttribute('aria-selected'), 'true')
+      assert.equal(await page.getByRole('tab', { name: t.projectInformation, exact: true, includeHidden: true }).getAttribute('aria-selected'), 'true')
 
       assert.deepEqual(state.spaceHeaders, [], 'Person-scoped reads never carry a browsed Space')
       // Browsing writes nothing but the person's own recommendation feedback, settings and showing records.

@@ -1,3 +1,4 @@
+import { asNoteAgentReader } from '../access/noteAgentPrivacy.js';
 import {safeInputErrors} from '../systemActions/inputErrors.js';
 import { systemActionInputJsonSchema } from '@rainver/protocol';
 import type { OperationActor, OperationResponse, RegisteredSystemActionDefinition as SystemActionDefinition, CanonicalToolCall } from '@rainver/protocol';
@@ -60,7 +61,10 @@ export async function dispatchRunOperation(
     catch (error) {
       if ((await loadActionRegistry(config)).get(definition.policy_action)?.record_failure_mode === 'fail_closed') throw error;
     }
-    result = await invoke(actor, input);
+    const noteId = (parsed.data as { note_id?: unknown } | null)?.note_id;
+    const explicitNote = definition.id === "knowledge.note.update" && typeof noteId === "string"
+      ? { spaceId: run.space_id, id: noteId, runId: run.id } : undefined;
+    result = await asNoteAgentReader({ explicitNote }, () => invoke(actor, input));
   } catch (error) {
     const safe = error instanceof OperationError ? error : new OperationError('operation_internal_error', 500);
     result = {http_status: safe.httpStatus, request_id: call.id, replayed: false, policy_decision_record_id: null, body: safe.body(call.id)};

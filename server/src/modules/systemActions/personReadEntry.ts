@@ -4,6 +4,7 @@ import type { ServerConfig } from "../../config.js";
 import { sendRouteError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { resolveContentResourceType } from "../ontology/entities.js";
 import type { RowPassage } from "./rowTextPassage.js";
+import { nonEmptyString, optionalObject } from "../routeUtils/values.js";
 
 /** The path params and query values exactly as the browser route receives them. */
 export interface PersonReadInput {
@@ -472,12 +473,9 @@ export interface PersonReadEntry<Deps = unknown, Identity extends { userId: stri
 /** The canonical B11 key of an entity type (`inquiry_thread` is gated as `space_object`), or the type itself. */
 export const canonicalResourceType = (type: string) => resolveContentResourceType(type) ?? type;
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
-
 /** The pointer at `key` of a row, or null when the row has none. */
 export function pointerAt(type: string, row: unknown, key = "id"): ReadPointer | null {
-  const id = text(record(row)?.[key]);
+  const id = nonEmptyString(optionalObject(row)?.[key]);
   return id ? { resource_type: canonicalResourceType(type), id } : null;
 }
 
@@ -486,13 +484,13 @@ export function pointerAt(type: string, row: unknown, key = "id"): ReadPointer |
  * is empty (null or absent). A value that is not an id cannot be attributed.
  */
 export function optionalPointer(type: string, row: unknown, key: string): Array<ReadPointer | null> {
-  const value = record(row)?.[key];
+  const value = optionalObject(row)?.[key];
   return value === null || value === undefined ? [] : [pointerAt(type, row, key)];
 }
 
 /** Pointers of every element of the array at `key`; a single null when the row has no such array. */
 export function pointersOf(type: string, row: unknown, key: string, idKey = "id"): Array<ReadPointer | null> {
-  const items = record(row)?.[key];
+  const items = optionalObject(row)?.[key];
   return Array.isArray(items) ? items.map(item => pointerAt(type, item, idKey)) : [null];
 }
 

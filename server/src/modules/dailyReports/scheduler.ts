@@ -7,7 +7,7 @@ import {enforce} from "../policy/service.js";
 import {loadActionRegistry} from "../policy/actionRegistry.js";
 import { wakeJobWorkers } from "../jobs/wakeSignal.js";
 import { addLocalDays, isValidTimezone, reportDateForSlot } from "../scheduler/localDay.js";
-import { canonical } from "../systemActions/operations/repository.js";
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import { DAILY_REPORT_RULE_DAYS, PgDailyReportSettingsRepository, type DailyReportSettingRow } from "./repository.js";
 
 export async function scanDailyReportsAndEnqueue(config: ServerConfig): Promise<number> {
@@ -71,6 +71,12 @@ export async function scanDailyReportsAndEnqueue(config: ServerConfig): Promise<
         }
         await tx.query('RELEASE SAVEPOINT daily_schedule_admission');
         await lockedRepo.advanceNextRun(setting, slotUtc, outcome);
+        // A slot every day of which was refused is a failure of the report (ADR 0040 run record and routing).
+        if (outcome.status === 'refused') {
+          const { workRunFinished } = await import('../access/workRuns.js');
+          await workRunFinished(tx, { spaceId: setting.space_id, category: 'daily_capture_report', itemId: setting.id, trigger: 'scheduled',
+            runKey: `daily_report_slot:${setting.id}:${slotUtc}`, outcome: 'failed', failureCode: 'daily_report_refused' });
+        }
         return queued;
       });
       if(queued){wakeJobWorkers();count += 1;}

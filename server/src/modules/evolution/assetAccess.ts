@@ -2,7 +2,7 @@ import { EvolutionAssetRefusal } from "./assetRefusal.js";
 import { HttpError, objectValue, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { assertProjectWriter, canWriteProject } from "../projects/access.js";
 import { isSpaceOwnerOrAdmin } from "../access/roles.js";
-import { canChangeAgent, canConfigureAssistant } from "../agents/agentAccess.js";
+import { canConfigureLoadedAgent } from "../agents/agentAccess.js";
 import { sha256, sha256Json } from "./hash.js";
 
 export interface EvolvableAssetAccessRow {
@@ -210,6 +210,8 @@ export async function canViewScopedRef(
   return false;
 }
 
+export type ReadGeneratedVersion = (db: Queryable, identity: SpaceUserIdentity, content: unknown) => Promise<boolean>;
+
 /**
  * Whether the caller may see one version row: a built-in version is shared by
  * every Space, anything else only inside its own Space and scope.
@@ -218,8 +220,12 @@ export async function canViewVersionScope(
   db: Queryable,
   identity: SpaceUserIdentity,
   row: { space_id: string | null; scope_type: string; scope_id: string | null; content_json?:unknown;status?:string },
+  readGeneratedVersion: ReadGeneratedVersion | undefined,
 ): Promise<boolean> {
-  if (!['approved','deprecated'].includes(row.status??'') && (row.content_json as {reading_generation?:unknown}|null)?.reading_generation && !await (await import('../prompts/reading/generationAuthority.js')).readingGeneratedVersionReadable(db,identity,row.content_json)) return false;
+  if (!["approved", "deprecated"].includes(row.status ?? "") && (row.content_json as { reading_generation?: unknown } | null)?.reading_generation) {
+    if (!readGeneratedVersion) throw new Error("Generated prompt read authority is required");
+    if (!await readGeneratedVersion(db, identity, row.content_json)) return false;
+  }
   if (row.space_id === null) return row.scope_type === "system";
   if (row.space_id !== identity.spaceId) return false;
   return canViewScopedRef(db, identity, row.scope_type, row.scope_id);
@@ -298,9 +304,7 @@ async function canManageAgentScope(
   // Agent-scope versions and pins are what that Agent's prompts and
   // workflows resolve to at run time: managing them is configuring the
   // Agent, decided by the same person — never by Space role alone.
-  return row.agent_kind === "system_assistant"
-    ? canConfigureAssistant(db, identity, { projectId: row.project_id })
-    : canChangeAgent(db, identity, agentId);
+  return canConfigureLoadedAgent(db, identity, agentId, row);
 }
 
 async function assertSpaceOwnerOrAdmin(db: Queryable, identity: SpaceUserIdentity, message: string): Promise<void> {

@@ -5,7 +5,7 @@ import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { executeRemoteHostCliAdapter, NO_PROVIDER_BINDINGS, RemoteWsCliCommandExecutor } from "../src/modules/runs/remoteHostCliAdapter.js";
 import { AcpRuntimeAdapter } from "../src/modules/runtimeAdapters/acpRuntimeAdapter.js";
 import type { AgentRunRecord } from "../src/modules/runs/repository.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { LocalCliProcessRegistry } from "../src/modules/runs/localCliExecution.js";
 
 // A launch whose frame was never handed to a Host connection is `not_sent`, so

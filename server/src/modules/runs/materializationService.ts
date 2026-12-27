@@ -15,7 +15,7 @@ import { loadActionRegistry } from "../policy/actionRegistry.js";
 import { enforce, type EnforceResult } from "../policy/service.js";
 import { PostRunFinalizationService, RunSettlementPendingError } from "./finalizationService.js";
 import { RunFinalizationBusyError } from "./finalizationErrors.js";
-import { runSettlement } from "./runSettlement.js";
+import { runExecutionPolicy } from "./executionPolicyRuntime.js";
 import { redactEvidenceText, sanitizeEvidenceJson } from "./evidenceRedaction.js";
 import {
   PgRunRepository,
@@ -38,6 +38,7 @@ import { inheritContentAccessGrants } from "../access/contentAccessInheritance.j
 import { runOutputResult } from "./orchestrationResults.js";
 import { hasSensitivePluginRead, outputVisibilityForTaint, parseRunContextTaint } from "./contextTaint.js";
 import type { ContentVisibility } from "../access/contentAccessTypes.js";
+import { arrayValue, booleanOrNull, nonBlankString, objectValue } from '../routeUtils/values.js';
 
 interface RunMaterializationResult {
   items: RunMaterializationItemSummary[];
@@ -86,7 +87,7 @@ export class RunMaterializationService {
       new EvolutionSolidifier(new EvolutionRepository(db)),
       new EvolutionSignalEmitter(db),
       new PgUsageRepository(db),
-      runSettlement(config, db),
+      runExecutionPolicy(config).settlement(db),
       new PgRunSupervisor(db, new EvolutionSignalEmitter(db)),
     ),
     policyEnforcer?: MaterializationPolicyEnforcer,
@@ -126,7 +127,7 @@ export class RunMaterializationService {
     // Model output is data, never authority to materialize files/proposals/delegation.
     const privateDeepReading=!!(input.run.contract_snapshot_json as {workflow_input_json?:{deep_read?:unknown}}|null)?.workflow_input_json?.deep_read;
     if(generationOf(input.run)||privateDeepReading){
-      const output=recordValue(input.adapterResult.output_json);
+      const output=objectValue(input.adapterResult.output_json);
       const attempted=[input.adapterResult.produced_artifact_paths,input.adapterResult.exchange_artifact_paths,output.artifacts,output.proposed_changes,output.activities].some(value=>arrayValue(value).length>0);
       return {items:[],errors:attempted?[privateDeepReading?'Private deep reading publishes only through source.material.submit; no extra artifacts, proposals or activities':'Reading method generation cannot materialize artifacts, proposals or activities']:[]};
     }
@@ -156,8 +157,8 @@ export class RunMaterializationService {
       });
       collect(item, items, errors);
       if (
-        booleanValue(recordValue(entry).declared)
-        && stringValue(recordValue(entry).output_name) === "conversation_capture"
+        booleanOrNull(objectValue(entry).declared)
+        && nonBlankString(objectValue(entry).output_name) === "conversation_capture"
         && runDeclaresOutput(input.run, "conversation_capture")
       ) {
         const captured = await this.persistConversationCaptureProposals({
@@ -171,7 +172,7 @@ export class RunMaterializationService {
       }
     }
 
-    const output = recordValue(input.adapterResult.output_json);
+    const output = objectValue(input.adapterResult.output_json);
     for (const [index, artifact] of arrayValue(output.artifacts).entries()) {
       const item = await this.persistOutputArtifact({
         run: input.run,
@@ -275,7 +276,7 @@ export class RunMaterializationService {
       const root = resolve(input.exchangeOutputCwd);
       const path = resolve(root, sourcePath);
       if (!isInside(path, root)) throw new Error("conversation capture path escapes Run Exchange");
-      const packet = recordValue(JSON.parse(await readFile(path, "utf8")));
+      const packet = objectValue(JSON.parse(await readFile(path, "utf8")));
       const proposals = arrayValue(packet.proposed_changes);
       const results: RunMaterializationItemSummary[] = [];
       for (const [index, proposal] of proposals.entries()) {
@@ -330,25 +331,25 @@ export class RunMaterializationService {
       await mkdir(dirname(absoluteTarget), { recursive: true });
       await copyFile(absoluteSource, absoluteTarget);
       const bytes = await readFile(absoluteTarget);
-      const entryRecord = recordValue(input.entry);
+      const entryRecord = objectValue(input.entry);
       const metadata = {
         source: input.source ?? "produced_artifact_paths",
         source_path: relative(sandboxRoot, absoluteSource),
         size_bytes: info.size,
         sha256: createHash("sha256").update(bytes).digest("hex"),
-        output_name: stringValue(entryRecord.output_name),
-        declared: booleanValue(entryRecord.declared),
+        output_name: nonBlankString(entryRecord.output_name),
+        declared: booleanOrNull(entryRecord.declared),
       };
       let artifactId: string;
       try {
         artifactId = await this.insertArtifact({
           run: input.run,
-          artifactType: stringValue(entryRecord.artifact_type) ?? "adapter_file",
-          title: stringValue(entryRecord.title) ?? basename(sourcePath),
+          artifactType: nonBlankString(entryRecord.artifact_type) ?? "adapter_file",
+          title: nonBlankString(entryRecord.title) ?? basename(sourcePath),
           content: null,
           storagePath: relativePath,
-          mimeType: stringValue(entryRecord.mime_type) ?? "application/octet-stream",
-          preview: booleanValue(entryRecord.preview) ?? false,
+          mimeType: nonBlankString(entryRecord.mime_type) ?? "application/octet-stream",
+          preview: booleanOrNull(entryRecord.preview) ?? false,
           metadata,
         });
       } catch (error) {
@@ -375,23 +376,23 @@ export class RunMaterializationService {
     label: string;
   }): Promise<RunMaterializationItemSummary> {
     try {
-      const spec = recordValue(input.artifact);
+      const spec = objectValue(input.artifact);
       const content = artifactContentValue(spec.content);
       if (content === null) throw new Error("output artifact content is required");
       const artifactId = await this.insertArtifact({
         run: input.run,
-        artifactType: stringValue(spec.artifact_type) ?? "adapter_output",
-        title: stringValue(spec.title) ?? `Adapter artifact (${input.runtimeKey})`,
+        artifactType: nonBlankString(spec.artifact_type) ?? "adapter_output",
+        title: nonBlankString(spec.title) ?? `Adapter artifact (${input.runtimeKey})`,
         content,
         storagePath: null,
-        mimeType: stringValue(spec.mime_type) ?? "text/plain; charset=utf-8",
-        preview: booleanValue(spec.preview) ?? input.run.mode === "dry_run",
-        visibility: normalizeArtifactVisibility(stringValue(spec.visibility)),
-        projectFolderId: stringValue(spec.project_folder_id) ?? input.run.project_folder_id,
+        mimeType: nonBlankString(spec.mime_type) ?? "text/plain; charset=utf-8",
+        preview: booleanOrNull(spec.preview) ?? input.run.mode === "dry_run",
+        visibility: normalizeArtifactVisibility(nonBlankString(spec.visibility)),
+        projectFolderId: nonBlankString(spec.project_folder_id) ?? input.run.project_folder_id,
         metadata: {
           source: "adapter_output",
           runtime_key: input.runtimeKey,
-          ...recordValue(spec.metadata_json),
+          ...objectValue(spec.metadata_json),
         },
       });
       return {
@@ -401,8 +402,8 @@ export class RunMaterializationService {
         metadata_json: {
           label: input.label,
           operation: "artifact.persist",
-          artifact_type: stringValue(spec.artifact_type) ?? "adapter_output",
-          title: stringValue(spec.title) ?? `Adapter artifact (${input.runtimeKey})`,
+          artifact_type: nonBlankString(spec.artifact_type) ?? "adapter_output",
+          title: nonBlankString(spec.title) ?? `Adapter artifact (${input.runtimeKey})`,
         },
       };
     } catch (error) {
@@ -418,8 +419,8 @@ export class RunMaterializationService {
     proposalStatus: "pending" | "staged";
   }): Promise<RunMaterializationItemSummary> {
     try {
-      const spec = recordValue(input.proposal);
-      const proposalType = stringValue(spec.proposal_type) ?? stringValue(spec.type);
+      const spec = objectValue(input.proposal);
+      const proposalType = nonBlankString(spec.proposal_type) ?? nonBlankString(spec.type);
       if (!proposalType) throw new Error("proposal_type is required");
       if (!SUPPORTED_PROPOSAL_TYPES.has(proposalType)) {
         throw new Error(`unsupported proposal_type ${JSON.stringify(proposalType)}`);
@@ -433,10 +434,10 @@ export class RunMaterializationService {
       if (STRUCTURED_PACKET_PROPOSAL_TYPES.has(proposalType)) {
         await validateClaimObjectProposalPacket(proposalType, payload);
       }
-      const requestedVisibility = normalizeVisibility(stringValue(spec.visibility));
+      const requestedVisibility = normalizeVisibility(nonBlankString(spec.visibility));
       let proposalVisibility = requestedVisibility;
-      let projectId = stringValue(spec.project_id)
-        ?? stringValue(payload.project_id)
+      let projectId = nonBlankString(spec.project_id)
+        ?? nonBlankString(payload.project_id)
         ?? input.run.project_id;
       if (proposalType === "memory_create") {
         const placement = memoryLearningPlacement(input.run, requestedVisibility);
@@ -468,7 +469,7 @@ export class RunMaterializationService {
           run_id: input.run.id,
           context: {
             proposal_type: proposalType,
-            project_folder_id: stringValue(spec.project_folder_id) ?? input.run.project_folder_id,
+            project_folder_id: nonBlankString(spec.project_folder_id) ?? input.run.project_folder_id,
             runtime_key: input.runtimeKey,
           },
           metadata_json: {
@@ -484,18 +485,18 @@ export class RunMaterializationService {
         const proposalId = await this.insertProposal({
           run: input.run,
           proposalType,
-          title: stringValue(spec.title) ?? stringValue(spec.proposed_title) ?? titleForProposal(proposalType),
-          summary: stringValue(spec.summary),
+          title: nonBlankString(spec.title) ?? nonBlankString(spec.proposed_title) ?? titleForProposal(proposalType),
+          summary: nonBlankString(spec.summary),
           payload,
-          rationale: stringValue(spec.rationale) ?? `Proposed by run output (${input.runtimeKey}).`,
-          riskLevel: normalizeRisk(stringValue(spec.risk_level), proposalType),
-          urgency: normalizeUrgency(stringValue(spec.urgency)),
-          preview: booleanValue(spec.preview) ?? input.run.mode === "dry_run",
+          rationale: nonBlankString(spec.rationale) ?? `Proposed by run output (${input.runtimeKey}).`,
+          riskLevel: normalizeRisk(nonBlankString(spec.risk_level), proposalType),
+          urgency: normalizeUrgency(nonBlankString(spec.urgency)),
+          preview: booleanOrNull(spec.preview) ?? input.run.mode === "dry_run",
           visibility: proposalVisibility,
           requestedVisibility,
           projectFolderId: proposalType.startsWith("memory_")
             ? null
-            : stringValue(spec.project_folder_id) ?? input.run.project_folder_id,
+            : nonBlankString(spec.project_folder_id) ?? input.run.project_folder_id,
           projectId,
           status: input.proposalStatus,
         },tx);
@@ -738,26 +739,12 @@ function materializationError(
   };
 }
 
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
 /**
  * Persist structured-output `content` as text. A string is stored as given.
  * An object is serialized. The artifact API and renderers read one shape.
  */
 function artifactContentValue(value: unknown): string | null {
-  const text = stringValue(value);
+  const text = nonBlankString(value);
   if (text !== null) return text;
   if (value === null || typeof value !== "object") return null;
   try {
@@ -768,23 +755,19 @@ function artifactContentValue(value: unknown): string | null {
   }
 }
 
-function booleanValue(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null;
-}
-
 function producedPath(entry: unknown): string | null {
   if (typeof entry === "string" && entry.trim()) return entry.trim();
-  const record = recordValue(entry);
+  const record = objectValue(entry);
   return (
-    stringValue(record.path) ??
-    stringValue(record.relative_path) ??
-    stringValue(record.file_path)
+    nonBlankString(record.path) ??
+    nonBlankString(record.relative_path) ??
+    nonBlankString(record.file_path)
   );
 }
 
 function runDeclaresOutput(run: RunRecord, outputName: string): boolean {
-  return arrayValue(recordValue(run.contract_snapshot_json).required_outputs_json)
-    .some((output) => stringValue(recordValue(output).name) === outputName);
+  return arrayValue(objectValue(run.contract_snapshot_json).required_outputs_json)
+    .some((output) => nonBlankString(objectValue(output).name) === outputName);
 }
 
 function proposalPayload(
@@ -793,8 +776,8 @@ function proposalPayload(
   run: RunRecord,
   requireStructuredPayload = false,
 ): Record<string, unknown> {
-  const explicit = recordValue(spec.payload_json);
-  const alternate = recordValue(spec.payload);
+  const explicit = objectValue(spec.payload_json);
+  const alternate = objectValue(spec.payload);
   const payload = Object.keys(explicit).length > 0
     ? { ...explicit }
     : Object.keys(alternate).length > 0
@@ -805,9 +788,9 @@ function proposalPayload(
   if (!payload) {
     throw new Error(`${proposalType} requires structured payload_json or payload`);
   }
-  payload.source_run_id = stringValue(payload.source_run_id) ?? run.id;
-  payload.created_by_run_id = stringValue(payload.created_by_run_id) ?? run.id;
-  payload.proposal_type = stringValue(payload.proposal_type) ?? proposalType;
+  payload.source_run_id = nonBlankString(payload.source_run_id) ?? run.id;
+  payload.created_by_run_id = nonBlankString(payload.created_by_run_id) ?? run.id;
+  payload.proposal_type = nonBlankString(payload.proposal_type) ?? proposalType;
   if (run.project_id && payload.project_id === undefined) payload.project_id = run.project_id;
   return payload;
 }
@@ -854,7 +837,7 @@ function stripProposalEnvelope(spec: Record<string, unknown>): Record<string, un
 }
 
 function validateCodePatchPayload(payload: Record<string, unknown>): void {
-  const patch = recordValue(payload.patch);
+  const patch = objectValue(payload.patch);
   const operations = patch.operations;
   if (!Array.isArray(operations) || operations.length === 0) {
     throw new Error("code_patch proposal requires patch.operations");

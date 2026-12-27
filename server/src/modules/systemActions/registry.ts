@@ -1,4 +1,4 @@
-import { pluginOperations } from "../plugins/operationRegistry.js";
+import { pluginOperations } from "../plugins/registry.js";
 import type { ServerConfig } from "../../config.js";
 import type { RegisteredSystemActionDefinition as SystemActionDefinition, SystemActionId } from "@rainver/protocol";
 import * as protocol from "@rainver/protocol";

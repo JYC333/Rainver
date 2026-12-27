@@ -2,8 +2,7 @@ import { pgTable, index, unique, check, foreignKey, varchar, text, integer, bool
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
-import { sourceConnections, sourceItems } from "./sources.js";
+import { projects, sourceConnections, sourceItems } from "./coreSchemaTables.js";
 import { sourceChannels } from "./sourceChannels.js";
 
 export const projectSourceBindings = pgTable("project_source_bindings", {

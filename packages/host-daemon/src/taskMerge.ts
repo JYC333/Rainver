@@ -7,13 +7,12 @@ import { lstat, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { constants } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
 import { runGit, runLocationGit } from "@rainver/folder-read";
 import { configDir } from "./config.js";
 import { captureWorkspaceTree } from "./gitDiff.js";
 import { commitOfRef, resolveMainBranch } from "./mainBranch.js";
-import { releaseLocationLeases, tryAcquireLease, isLeaseBusy } from "./locationLease.js";
-import { writeMergeCommit } from "./publicationChain.js";
+import { freezePublicationChain, writeMergeCommit } from "./publicationChain.js";
+import { hasUnresolvedMarkers, rebaseCommits, replayCommits } from "./nativeRebase.js";
 import {
   addTaskWorktree,
   checkLocationRepository,
@@ -33,7 +32,8 @@ import {
   taskLeaseKey,
   validTaskWorktreeIds,
   withTaskHeld,
-  isTaskWorktreeInUse,
+  isTaskBusy,
+  tryHoldTask,
   worktreesBase,
   WORKTREE_TIMEOUT_MS,
   writeCommit,
@@ -106,6 +106,13 @@ interface MergeRecord {
   updated_at: string;
   /** A frozen chain plan's published commit (the chain tip, or the merge commit), fixed once so a repeated finish publishes the same one. */
   publication_commit?: string;
+  /** The batch's own commits replayed onto `onto_commit`: what a rebase plan publishes. The candidate is their final tree. */
+  replayed?: ReplayedChain;
+}
+
+interface ReplayedChain {
+  chain_tip: string;
+  chain_length: number;
 }
 
 /**
@@ -149,6 +156,7 @@ interface TaskMergeStepResult {
   task_commit: string | null;
   conflicted_files: string[];
   error: string | null;
+  publication?: { strategy: "rebase" } & ReplayedChain;
 }
 
 interface TaskMergeAbortResult {
@@ -233,7 +241,14 @@ function storedMergeRecord(value: Record<string, unknown> | null): MergeRecord |
     author: { name: identity.name, email: identity.email }, message, updated_at,
     ...(value.verification_prepared===true?{verification_prepared:true}:{}),
     ...(typeof value.publication_commit==='string'&&COMMIT_ID.test(value.publication_commit)?{publication_commit:value.publication_commit}:{}),
+    ...(isReplayedChain(value.replayed)?{replayed:value.replayed}:{}),
   };
+}
+
+function isReplayedChain(value: unknown): value is ReplayedChain {
+  const chain = value as Partial<ReplayedChain> | null | undefined;
+  return Boolean(chain && typeof chain.chain_tip === "string" && COMMIT_ID.test(chain.chain_tip)
+    && Number.isInteger(chain.chain_length) && chain.chain_length! > 0);
 }
 
 function isConflictEntry(value: unknown): value is ConflictEntry {
@@ -393,7 +408,7 @@ async function worktreeAt(repo: LocationRepository, locationId: string, taskId: 
   const base = await worktreesBase(locationId, false);
   if (!base) return { path: "", entry: null };
   const path = join(base, taskId);
-  return { path, entry: await ownEntry(repo, path) };
+  return { path, entry: ownEntry(repo, path) };
 }
 
 async function usableRepository(locationRoot: string | null): Promise<LocationRepository> {
@@ -409,6 +424,7 @@ function rebasedAnswer(record: MergeRecord, taskCommit: string): TaskMergeStepRe
   return {
     ok: true, outcome: "rebased", main_branch: record.main_branch, onto_commit: record.onto_commit,
     task_commit: taskCommit, conflicted_files: [], error: null,
+    ...(record.replayed ? { publication: { strategy: "rebase" as const, ...record.replayed } } : {}),
   };
 }
 
@@ -438,7 +454,12 @@ async function commitRebased(
   tree: string,
   expectedTip: string,
 ): Promise<TaskMergeStepResult> {
-  const commit = await writeCommit(repo.root, tree, record.onto_commit, record.author, record.message);
+  // A replayed chain is the candidate's second parent, so it stays reachable for
+  // as long as the candidate does and is released with it. The candidate itself
+  // is never what a chain plan publishes.
+  const commit = record.replayed
+    ? await writeMergeCommit(repo.root, tree, record.onto_commit, record.replayed.chain_tip, record.author, record.message)
+    : await writeCommit(repo.root, tree, record.onto_commit, record.author, record.message);
   await writeMergeRecord(locationId, taskId, { ...record, pending_task_commit: commit });
   await moveBranch(repo.root, taskBranchRef(taskId), commit, expectedTip, "rainver: the Task on the main branch");
   return settleRebased(repo, locationId, taskId, path, record, commit);
@@ -575,14 +596,62 @@ async function rewriteConflict(repo: LocationRepository, taskId: string, path: s
 // Frames
 
 /**
+ * A rebase plan's candidate content, computed in the object store: the batch's
+ * own commits replayed onto the target tip exactly as a native rebase replays
+ * them (nativeRebase.ts), checked by the same chain rules. No worktree moves.
+ */
+async function replayBatch(root: string, repo: LocationRepository, input: { base: string; source: string; onto: string; targetRef: string; author: GitIdentity }):
+Promise<{ kind: "chain"; chain: ReplayedChain } | { kind: "conflict"; files: string[]; commit: string } | { kind: "empty" }> {
+  const commits = await rebaseCommits(repo.root, input.base, input.source, input.onto);
+  const { replayed, stop } = await replayCommits(root, repo.root, commits, input.onto, input.author);
+  if (stop) return { kind: "conflict", files: stop.conflicted, commit: stop.commit };
+  if (replayed === input.onto) return { kind: "empty" };
+  const chain = await freezePublicationChain(repo.root, "rebase", input.onto, replayed, input.targetRef);
+  // A saved checkpoint can hold a half-finished resolution.
+  if (await hasUnresolvedMarkers(root, input.onto, replayed, [])) throw new Error("native_candidate_has_unresolved_changes");
+  return { kind: "chain", chain: { chain_tip: chain.tip, chain_length: chain.commits.length } };
+}
+
+/** The target holds the batch, or the batch changes nothing. `delta`: also when its whole change was applied there by other commits. */
+async function batchAlreadyThere(root: string, base: string, tip: string, target: string, delta: boolean): Promise<boolean> {
+  return await isAncestor(root, tip, target) || await treeOf(root, tip) === await treeOf(root, base)
+    || delta && await workspaceDeltaAlreadyApplied(root, base, tip, target);
+}
+
+/**
+ * What preparing this saved batch with a rebase plan would answer now, by the
+ * same rules (`replayBatch`). Reads commits and writes unreferenced objects
+ * only: no ref, merge record, worktree or lease, so it may run beside an
+ * active Run, whose unsaved files it neither sees nor touches.
+ */
+export async function previewTaskMerge(input: { locationRoot: string | null; sourceCommit: string; baseCommit: string; targetRef: string; author: GitIdentity }): Promise<TaskMergeStepResult & { stopped_commit?: string }> {
+  try {
+    await requireMergeGit();
+    const repo = await usableRepository(input.locationRoot);
+    const target = await commitOfRef(repo.root, input.targetRef);
+    if (!target) return stepError("integration_target_missing");
+    const branch = input.targetRef.replace(/^refs\/heads\//, "");
+    if (await batchAlreadyThere(repo.root, input.baseCommit, input.sourceCommit, target, true)) return noChanges(branch, target);
+    const outcome = await replayBatch(repo.root, repo, { base: input.baseCommit, source: input.sourceCommit, onto: target, targetRef: input.targetRef, author: input.author });
+    if (outcome.kind === "empty") return noChanges(branch, target);
+    return outcome.kind === "chain" ? { ...noChanges(branch, target), outcome: "rebased" }
+      : { ...noChanges(branch, target), outcome: "conflict", conflicted_files: boundedFiles(outcome.files), stopped_commit: outcome.commit };
+  } catch (error) {
+    return stepError(errorText(error));
+  }
+}
+
+/**
  * `task_merge_prepare`. Idempotent per `merge_id`: while this merge's
  * conflict is open it answers `conflict` again; already rebased onto the main
  * branch's current tip it answers `rebased` again; after the main branch moved
  * it squashes and merges again. Another merge's record is dropped (the
  * control plane runs one merge per Task, so an older one is abandoned) after
- * putting its squashed commit back.
+ * putting its squashed commit back. With `rebase` the candidate carries the
+ * batch's replayed commits instead of the squash merge, and the answer names
+ * that chain; a conflict there is answered without a resolution worktree.
  */
-export async function prepareTaskMerge(input: MergeTarget & { author: GitIdentity; message: string }): Promise<TaskMergeStepResult> {
+export async function prepareTaskMerge(input: MergeTarget & { author: GitIdentity; message: string; rebase?: boolean }): Promise<TaskMergeStepResult> {
   if (!validTarget(input)) return stepError("The Location, Task or merge id cannot name a Task worktree.");
   const { locationId, taskId, mergeId } = input;
   const outcome = await withTaskHeld(taskLeaseKey(locationId, taskId), async (): Promise<TaskMergeStepResult> => {
@@ -615,6 +684,7 @@ export async function prepareTaskMerge(input: MergeTarget & { author: GitIdentit
       }
       const ref = taskBranchRef(taskId);
       if (record?.state === "rebased" && record.onto_commit === main.commit && record.task_commit
+        && Boolean(record.replayed) === Boolean(input.rebase)
         && await commitOfRef(repo.root, ref) === record.task_commit) {
         return rebasedAnswer(record, record.task_commit);
       }
@@ -651,13 +721,21 @@ export async function prepareTaskMerge(input: MergeTarget & { author: GitIdentit
         return stepError(`The Task branch shares no history with ${main.branch}.`);
       }
       const tipTree = await treeOf(repo.root, tip);
-      if (await isAncestor(repo.root, tip, main.commit) || tipTree === await treeOf(repo.root, mergeBase)) {
+      if (await batchAlreadyThere(repo.root, mergeBase, tip, main.commit, Boolean(input.baseCommit))) {
         await removeMergeRecord(locationId, taskId);
         return noChanges(main.branch, main.commit);
       }
-      if(input.baseCommit&&await workspaceDeltaAlreadyApplied(repo.root,mergeBase,tip,main.commit)){
-        await removeMergeRecord(locationId,taskId);
-        return noChanges(main.branch,main.commit);
+      let replayed: ReplayedChain | undefined;
+      if (input.rebase) {
+        if (!input.targetRef || !input.sourceCommit || !input.baseCommit) return stepError("integration_rebase_input_missing");
+        const outcome = await replayBatch(ready.path, repo, { base: mergeBase, source: tip, onto: main.commit, targetRef: input.targetRef, author: input.author });
+        if (outcome.kind !== "chain") {
+          // Resolving a replay belongs to an Agent session; nothing is left to continue here.
+          await removeMergeRecord(locationId, taskId);
+          return outcome.kind === "empty" ? noChanges(main.branch, main.commit)
+            : { ...noChanges(main.branch, main.commit), outcome: "conflict", conflicted_files: boundedFiles(outcome.files) };
+        }
+        replayed = outcome.chain;
       }
       const squash = await writeCommit(repo.root, tipTree, mergeBase, input.author, input.message);
       await moveBranch(repo.root, ref, squash, tip, "rainver: squash the Task for its merge");
@@ -666,8 +744,10 @@ export async function prepareTaskMerge(input: MergeTarget & { author: GitIdentit
         merge_id: mergeId, state: "preparing", main_branch: main.branch, onto_commit: main.commit, squash_commit: squash,
         task_commit: null, pending_task_commit: null, merged_tree: null, conflicts: [],
         author: input.author, message: input.message, updated_at: "",
+        ...(replayed ? { replayed } : {}),
       };
       await writeMergeRecord(locationId, taskId, preparing);
+      if (replayed) return commitRebased(repo, locationId, taskId, ready.path, preparing, await treeOf(repo.root, replayed.chain_tip), squash);
       // An explicit baseline may include a user's uncommitted snapshot. A
       // synthetic target with that same parent applies only baseline→source,
       // while the published candidate remains a child of the real target.
@@ -907,7 +987,7 @@ export async function publishWorkspaceCommit(repo:LocationRepository, locationId
    const owned=await worktreeAt(repo,locationId,parentKey);
    if(owned.entry){
     publicationLease=taskLeaseKey(locationId,parentKey);
-    if(isLeaseBusy(publicationLease)||isTaskWorktreeInUse(publicationLease))return finishError(TASK_BUSY);
+    if(isTaskBusy(publicationLease))return finishError(TASK_BUSY);
     targetRoot=owned.path;
    }
   }
@@ -924,8 +1004,8 @@ export async function publishWorkspaceCommit(repo:LocationRepository, locationId
       if (targetRoot !== recovery.root || ontoCommit !== recovery.onto || taskCommit !== recovery.task || (mainTip !== ontoCommit && mainTip !== taskCommit)) {
         return finishError("integration_local_recovery_required");
       }
-      const holder = `merge-recovery:${randomUUID()}`;
-      if (!tryAcquireLease(publicationLease, holder)) return finishError("location_busy");
+      const release = tryHoldTask(publicationLease);
+      if (!release) return finishError("location_busy");
       try {
         const head = await runLocationGit(["symbolic-ref", "-q", "HEAD"], targetRoot);
         if (head.code !== 0 || head.stdout.trim() !== mainRef || await mainIsBusy(repo, mainBranch, true)) return finishError("integration_local_recovery_required");
@@ -933,7 +1013,7 @@ export async function publishWorkspaceCommit(repo:LocationRepository, locationId
         await recoverLocalPublication(journalPath, recovery, mainTip === taskCommit);
         if (mainTip === taskCommit) return merged(taskCommit);
       } finally {
-        releaseLocationLeases([publicationLease], holder);
+        release();
       }
       mainTip = await commitOfRef(repo.root, mainRef);
     }
@@ -947,8 +1027,8 @@ export async function publishWorkspaceCommit(repo:LocationRepository, locationId
     const checkoutHoldsMain = holders.length > 0;
     if (await mainIsBusy(repo, mainBranch, checkoutHoldsMain)) return waiting([]);
     if (checkoutHoldsMain) {
-      const holder = `merge:${randomUUID()}`;
-      if (!tryAcquireLease(publicationLease, holder)) return finishError("location_busy");
+      const release = tryHoldTask(publicationLease);
+      if (!release) return finishError("location_busy");
       try {
         const head = await runLocationGit(["symbolic-ref", "-q", "HEAD"], targetRoot);
         if (head.code !== 0 || head.stdout.trim() !== mainRef || await commitOfRef(targetRoot, "HEAD") !== ontoCommit) return moved();
@@ -974,7 +1054,7 @@ export async function publishWorkspaceCommit(repo:LocationRepository, locationId
         if (await commitOfRef(repo.root, mainRef) !== taskCommit) return finishError("the fast-forward did not leave the main branch at the Task commit");
         await local?.finish();
       } finally {
-        releaseLocationLeases([publicationLease], holder);
+        release();
       }
     } else {
       const update = await runLocationGit(["update-ref", "-m", `rainver: merge Task ${taskId}`, mainRef, taskCommit, ontoCommit], targetRoot);
@@ -1178,7 +1258,11 @@ export async function preserveMergeCandidate(input:MergeTarget & {author:GitIden
   if(!tree)throw new Error('integration_evidence_capture_failed');
   const commit=tree===await treeOf(repo.root,tip)?tip:await writeCommit(repo.root,tree,tip,input.author,'Preserved integration candidate');
   await gitOrThrow(['update-ref',`refs/rainver/recovery/${input.mergeId}`,commit],repo.root);
-  if(commit!==tip)await moveBranch(repo.root,taskBranchRef(input.taskId),commit,tip,'rainver: preserve integration evidence');
+  if(commit!==tip){
+   await moveBranch(repo.root,taskBranchRef(input.taskId),commit,tip,'rainver: preserve integration evidence');
+   // The index follows, as after any capture; else cleanup reads the preserved files as unsaved edits and never removes them.
+   if(entry)await gitOrThrow(['read-tree',commit],path);
+  }
   return commit;
  });
  return result??null;

@@ -2,7 +2,7 @@ import {discoverMonitorParent,type MonitorParent,SourceMonitorScopeConflict} fro
 import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {SourceChannelService,SourceChannelMutationError} from './channels/sourceChannelService.js';
-import {SourceGoalSchedulingConflict} from './goals/compatibility.js';
+import {SourceGoalSchedulingConflict} from './goals/scheduleOwnership.js';
 import {HttpError} from '../routeUtils/common.js';
 import {hidden,OperationBusinessError} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';

@@ -6,17 +6,17 @@ import { join } from 'node:path';
 import { beforeAll, beforeEach, afterEach, describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import type { PluginDb, PluginOperationId, RainverPlugin, PluginOperationManifest } from '@rainver/protocol';
-import { PluginHost } from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { provisionPluginRoles, withPluginDb } from '../src/modules/plugins/operationDb.js';
 import { operationTransaction } from '../src/db/operationTransaction.js';
 import { withTransaction } from '../src/db/tx.js';
 import { withQueryableTransaction } from '../src/modules/routeUtils/common.js';
 import { getDbPool } from '../src/db/pool.js';
-import { loadConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import { useTestDatabase } from './support/testDatabase.js';
 import { seedSpaceOwnerProject, seedRun } from './support/domainSeeds.js';
 import { buildModuleServer } from './support/moduleServer.js';
-import { runsModule } from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { PgRunToolIdentityRepository } from '../src/modules/runs/runToolIdentityRepository.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
@@ -148,7 +148,7 @@ beforeEach(async () => {
     SERVER_DATABASE_URL: db.connectionUri
   });
   app = buildModuleServer(config, [systemActionsModule, runsModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   await app.ready();
   await pluginRepository.upsertInstall(db.pool, {
     pluginId: pid,
@@ -210,7 +210,7 @@ describe('manifest plugin through real P1 HTTP and Agent consumers', () => {
         }
       };
       const target = buildModuleServer(cfg, [systemActionsModule]);
-      expect(() => new PluginHost(variant === 'collision' ? [bad, {...plugin}] : [bad]).activate(target, cfg)).toThrow();
+      expect(() => createPluginHost(variant === 'collision' ? [bad, {...plugin}] : [bad]).activate(target, cfg)).toThrow();
       await target.close();
     }
   });

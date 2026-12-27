@@ -5,8 +5,10 @@ import { calendarApi } from '../../api/calendar'
 import { Button } from '../../components/ui/button'
 import { DatePicker } from '../../components/ui/date-picker'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../components/ui/dialog'
+import { Select } from '../../components/ui/select'
 import { Input } from '../../components/ui/input'
 import { Textarea } from '../../components/ui/textarea'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { useAppTranslation } from '../../i18n'
 import { scheduleFields, scheduleFromFields, timedLastDay } from './calendarDates'
 
@@ -16,18 +18,27 @@ export type EditorTarget =
   | { event: CalendarEvent; schedule: Schedule }
   | { event?: undefined; schedule: Schedule }
 
-export function CalendarEditor({ spaceId, target, canWrite, timeZone, onClose, onChanged, onRefused }: {
-  spaceId: string
+export function CalendarEditor({ spaces, named, target, canWrite, timeZone, onClose, onChanged, onRefused }: {
+  /** The calendars a new event may go to. */
+  spaces: { id: string; name: string; type: string }[]
+  /** Whether the page shows several calendars, so the event's own must be said, or asked for. */
+  named: boolean
   target: EditorTarget
   canWrite: boolean
   timeZone: string
   onClose: () => void
   onChanged: () => void
-  onRefused: (checkEventId: string | null) => void
+  onRefused: (spaceId: string, checkEventId: string | null) => void
 }) {
   const { t } = useAppTranslation()
   const id = useId()
   const { event, schedule: original } = target
+  // An event stays in its calendar; a new one goes to the only one there is, or to the one chosen here.
+  const [chosen, setChosen] = useState(spaces.length === 1 ? spaces[0]!.id : '')
+  const spaceId = event?.space_id ?? chosen
+  const shownSpace = spaces.find(item => item.id === spaceId)
+  const spaceLabel = useSpaceLabel()
+  const shownIn = spaceLabel(spaceId) ?? shownSpace?.name
   const [title, setTitle] = useState(event?.title ?? '')
   const [description, setDescription] = useState(event?.description ?? '')
   const [allDay, setAllDay] = useState(original.kind === 'all_day')
@@ -48,7 +59,7 @@ export function CalendarEditor({ spaceId, target, canWrite, timeZone, onClose, o
   }
 
   async function mutate(fields?: OperationInput<'calendar.event.create'>) {
-    if (!canWrite || inFlight.current) return
+    if (!canWrite || !spaceId || inFlight.current) return
     const payload = JSON.stringify(fields ?? null)
     if (attempt.current?.payload !== payload) attempt.current = { payload, key: crypto.randomUUID() }
     const { key } = attempt.current
@@ -76,7 +87,7 @@ export function CalendarEditor({ spaceId, target, canWrite, timeZone, onClose, o
       onChanged()
     } catch (failure) {
       if (failure instanceof ApiRequestError && [401, 403, 404].includes(failure.status)) {
-        onRefused(failure.status === 404 ? event?.id ?? null : null)
+        onRefused(spaceId, failure.status === 404 ? event?.id ?? null : null)
       } else {
         setError(t('calendar_ui.save_failed'))
       }
@@ -90,6 +101,10 @@ export function CalendarEditor({ spaceId, target, canWrite, timeZone, onClose, o
     e.preventDefault()
     if (removing) return
     const schedule = scheduleFromFields(allDay, start, end, original)
+    if (!spaceId) {
+      setError(t('calendar_ui.choose_calendar'))
+      return
+    }
     if (!title.trim() || !schedule) {
       setError(t('calendar_ui.invalid_fields'))
       return
@@ -106,6 +121,14 @@ export function CalendarEditor({ spaceId, target, canWrite, timeZone, onClose, o
         </DialogHeader>
         <form onSubmit={submit}>
           <fieldset disabled={busy || !canWrite || removing} className="grid min-w-0 gap-3">
+            {named && <div className="grid gap-1.5 text-sm">
+              <span>{t('calendar_ui.calendar')}</span>
+              {event || spaces.length === 1
+                ? <p className="break-words text-muted-foreground">{shownIn}</p>
+                : <Select value={chosen} ariaLabel={t('calendar_ui.calendar')}
+                    options={[{ value: '', label: t('calendar_ui.choose_calendar'), disabled: true }, ...spaces.map(item => ({ value: item.id, label: spaceLabel(item.id) ?? item.name }))]} onChange={setChosen} />}
+              {!event && shownSpace?.type === 'household' && <p className="text-xs text-muted-foreground">{t('calendar_ui.shared_space', { name: shownIn })}</p>}
+            </div>}
             <label className="grid gap-1.5 text-sm" htmlFor={`${id}-title`}>
               {t('calendar_ui.event_title')}
               <Input id={`${id}-title`} required maxLength={256} value={title} onChange={e => setTitle(e.target.value)} />

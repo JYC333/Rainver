@@ -1,3 +1,4 @@
+import { phoneCompact } from '../../components/ui/phoneCompact'
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { notesApi } from '../../api/client'
@@ -73,11 +74,11 @@ function References({ path, spaceId, read }: {
 
   return <section className="min-w-0 space-y-2">
     <div className="flex flex-wrap gap-2">
-      <Button size="sm" variant="outline" aria-expanded={open} onClick={() => {
+      <Button size="sm" variant="outline" className={phoneCompact} aria-expanded={open} onClick={() => {
         setRows(null)
         setOpen(!open)
       }}>{t('knowledge_ui.inline_link.object_backlinks')}</Button>
-      <Button size="sm" variant="ghost" onClick={() => {
+      <Button size="sm" variant="ghost" className={phoneCompact} onClick={() => {
         const href = new URL(spacePath(spaceId, path), window.location.origin).href
         void copyText(href).then(ok => ok ? toast.success(t('reading.copied')) : toast.error(t('reading.copyFailed')))
       }}>{t('knowledge_ui.inline_link.copy_object_link')}</Button>

@@ -7,6 +7,7 @@ const OBJECT_PROFILE_KEY_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 const RELATION_CREATE_STATUSES = new Set(["candidate", "active"]);
 import { assertLinkTypeAllowed } from "./validation.js";
 import { hasDeclaration } from "./linkTypes.js";
+import { objectProfileConfigViolation } from "@rainver/protocol";
 
 /**
  * Ontology-owned reads and proposal writes: object profiles, their relation
@@ -135,7 +136,7 @@ function objectProfileConfigInput(value: unknown, field: string): Record<string,
     throw new HttpError(422, `${field} must be JSON serializable`);
   }
   if (serialized.length > 16_000) throw new HttpError(422, `${field} is too large`);
-  const violation = objectProfileConfigViolation(record, field, 0);
+  const violation = objectProfileConfigViolation(record, field);
   if (violation) throw new HttpError(422, violation);
   return record;
 }
@@ -189,38 +190,9 @@ function objectProfileProposedContent(operation: string, values: Record<string, 
   return `${operation}: ${target ?? "object kind"}`;
 }
 
-function objectProfileConfigViolation(value: unknown, path: string, depth: number): string | null {
-  if (depth > 8) return `${path} is too deeply nested`;
-  if (Array.isArray(value)) {
-    if (value.length > 200) return `${path} has too many array entries`;
-    for (let index = 0; index < value.length; index += 1) {
-      const violation = objectProfileConfigViolation(value[index], `${path}[${index}]`, depth + 1);
-      if (violation) return violation;
-    }
-    return null;
-  }
-  if (!value || typeof value !== "object") return null;
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (unsafeObjectProfileConfigKey(key)) {
-      return `${path}.${key} is not allowed in object schema config`;
-    }
-    const violation = objectProfileConfigViolation(entry, `${path}.${key}`, depth + 1);
-    if (violation) return violation;
-  }
-  return null;
-}
 // Base types are the Retrievable entity types — the registry is the source
 // (B12G), not a second copy of the list.
 const OBJECT_PROFILE_BASE_TYPES = new Set<string>(retrievableEntityTypes());
-
-function unsafeObjectProfileConfigKey(key: string): boolean {
-  const normalized = key
-    .trim()
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .toLowerCase();
-  const tokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
-  return tokens.some((token) => UNSAFE_OBJECT_PROFILE_CONFIG_KEY_TOKENS.has(token));
-}
 
 function dateIso(value: unknown): string | null {
   if (!value) return null;
@@ -277,25 +249,6 @@ function objectProfileManifestOut(
     })),
   };
 }
-const UNSAFE_OBJECT_PROFILE_CONFIG_KEY_TOKENS = new Set([
-  "script",
-  "scripts",
-  "shell",
-  "command",
-  "commands",
-  "sql",
-  "query_sql",
-  "regex",
-  "regexp",
-  "pattern",
-  "patterns",
-  "provider_tool",
-  "provider_tools",
-  "tool",
-  "tools",
-  "executable",
-]);
-
 export class PgOntologyRepository {
   constructor(
     private readonly db: Queryable,

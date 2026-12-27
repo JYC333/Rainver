@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lockSourceRetrievalRelease } from '../sources/retrievalReleaseLocks.js';
-import { canonical } from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import { HttpError, type Queryable, withQueryableTransaction } from "../routeUtils/common.js";
 import { InterestProfileService } from "../interestProfile/service.js";
 import { DEFAULT_INTEREST_PROFILE_SETTINGS } from "../interestProfile/settings.js";

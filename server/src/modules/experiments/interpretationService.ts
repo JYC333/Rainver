@@ -13,7 +13,7 @@ import {
 import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation } from "../projects/access.js";
 import { InquirySignalService } from "../inquiry/signalService.js";
 import { ExperimentDefinitionService } from "./definitionService.js";
-import { stringArray } from "./common.js";
+import { trimmedStrings } from '../routeUtils/values.js';
 
 const VERDICTS = new Set(["supports", "contradicts", "inconclusive"]);
 
@@ -84,7 +84,7 @@ export class ExperimentInterpretationService {
     return withQueryableTransaction(this.db, async (db) => {
       await lockActiveProjectForMutation(db, identity.spaceId, projectId);
       await new ExperimentDefinitionService(db).requireDefinition(identity.spaceId, projectId, definitionId, identity.userId, db);
-      const runIds = [...new Set(stringArray(body.run_ids))];
+      const runIds = [...new Set(trimmedStrings(body.run_ids))];
       if (runIds.length === 0) throw new ExperimentMutationError(422, "run_ids must contain at least one Experiment Run");
       const referencedRuns = await db.query<{ id: string }>(
         `SELECT r.id FROM experiment_runs r

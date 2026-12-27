@@ -9,7 +9,7 @@ import type {
 import { operationAt } from './operations'
 import type { RequestOptions } from './transport'
 import { get } from './transport'
-import type { OfficialPluginEffectiveResponse } from '@rainver/protocol'
+import type { OfficialPluginSpacesEffectiveResponse } from '@rainver/protocol'
 
 export const instanceOperationsApi = {
   get: () => get<InstanceOperationsSettings>('/system/instance-settings'),
@@ -30,14 +30,14 @@ export const deploymentApi = {
 
 // ── Official Optional Modules (plugins) ───────────────────────────────────
 // GET /api/v1/plugins       — list all descriptors + effective state
-// GET /api/v1/plugins/effective — effective map for frontend overlay
+// GET /api/v1/me/plugins/effective — effective map of each of the person's Spaces, for the frontend overlay
 // GET /api/v1/plugins/:id   — single plugin
 // POST /api/v1/plugins/:id/enable   — enable
 // POST /api/v1/plugins/:id/disable  — disable
 // PATCH /api/v1/plugins/:id/settings — patch settings
 export const pluginsApi = {
   list: (options:RequestOptions={}) => get<{ items: import('@rainver/protocol').OfficialPluginListItem[] }>('/plugins',options),
-  effective: (options:RequestOptions={}) => get<OfficialPluginEffectiveResponse>('/plugins/effective',options),
+  effectiveBySpace: () => get<OfficialPluginSpacesEffectiveResponse>('/me/plugins/effective', { includeSpaceContext: false }),
   get: (pluginId: string) => get<unknown>(`/plugins/${encodeURIComponent(pluginId)}`),
   enable: (pluginId: string, body: { settings?: Record<string, unknown> } = {}, key: string = crypto.randomUUID(), options: RequestOptions = {}) =>
     operationAt<unknown>('POST', `/plugins/${encodeURIComponent(pluginId)}/enable`, body, key, options),

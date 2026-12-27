@@ -1,5 +1,8 @@
 import type {ConversationBackendIdentity} from '@rainver/protocol';
-import {rebindConversationRuntime} from '../hosts/conversationRuntimeBindings.js';
+import {rebindConversationRuntime} from '../hosts/conversationAccountBinding.js';
+import {markContextReset} from '../sessions/accountChoice.js';
+import {saveConversationContinuity} from '../rooms/conversationContinuity.js';
+import type {CliAccountChoiceSave,ConversationAccountModel,IdleSummarySave,RuntimeSessionConfigSelection} from '@rainver/protocol';
 import {explicitFreeOffer,retainExplicitFreeModel,switchConversationModelSource} from '../sessions/conversationModelSource.js';
 import {isPersonActingDirectly} from '../systemActions/operations/personAdmission.js';
 import {noteGrantForTurn,changeNoteGrant, type NoteGrant} from './noteGrant.js';
@@ -10,8 +13,8 @@ import {AGENT_OPERATION_SCHEMAS,type AgentInitialRuntime,type AgentSystemResourc
 import type {ServerConfig} from '../../config.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {OperationBusinessError,OperationError,hidden,markedRefusal} from '../systemActions/operations/errors.js';
-import {assertProjectWriter,lockProjectAudience,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
+import {OperationBusinessError,hidden,markedRefusal} from '../systemActions/operations/errors.js';
+import {lockProjectAudience,assertProjectWriterForMutation} from '../projects/access.js';
 import {isSpaceOwnerOrAdmin} from '../access/roles.js';
 import {PgRunRepository,RunCreateValidationError} from '../runs/repository.js';
 import {RunBudgetExceededError,RunBudgetSourceReferenceError} from '../runs/budgetEnforcement.js';
@@ -20,7 +23,7 @@ import {PgSessionRepository} from '../sessions/repository.js';
 import {directChatMayReadSensitive} from '../runs/sensitiveRuntimeProfile.js';
 import {PgConversationBackendRepository,ConversationBackendError} from '../sessions/conversationBackendRepository.js';
 import {PgConversationRuntimeSessionRepository} from '../sessions/conversationRuntimeSessionRepository.js';
-import {ConversationSessionConfigError,savedModelRuntime,validateSessionConfig} from '../sessions/sessionConfig.js';
+import {ConversationSessionConfigError,reconcileSavedSessionConfig,savableConfigOptions,savedModelRuntime,validateSessionConfig} from '../sessions/sessionConfig.js';
 import {saveConversationAutoContinue,saveConversationModelSwitch} from '../sessions/conversationQuotaPolicy.js';
 import {PgHostThreadRepository} from '../hosts/threadRepository.js';
 import {PgAgentChatRepository,PgAgentRepository} from './repository.js';
@@ -31,6 +34,7 @@ import {applyAgentIdentityPatch,configPatch,hasConfigPatch,optionalArrayBody,opt
 import {instantiateAgentRole} from '../agentRoles/instantiate.js';
 import {pluginOfAgentRole} from '../plugins/agentRoleAdmission.js';
 import {lockOperationPluginScope} from '../plugins/operationEnablement.js';
+import { lockProjectPlacement } from '../projects/operationPlacement.js';
 
 type Id=keyof typeof AGENT_OPERATION_SCHEMAS;
 type Input=Record<string,unknown>&{agent_id?:string;project_id?:string|null;profile_id?:string;version_id?:string;session_id?:string;role_id?:string};
@@ -42,12 +46,6 @@ const DEFINITION_FIELDS=['name','description','role_instruction','status'];
 
 class ResetContextConflict extends OperationBusinessError {constructor(){super('operation_conflict',409,'agents');}}
 
-async function lockProjectPlacement(db:Queryable,a:OperationActor,projectId:string|null|undefined){
- if(!projectId)return;
- await assertProjectWriter(db,a.space_id,projectId,a.on_behalf_of_user_id!,{allowArchived:true});
- try{await lockActiveProjectForMutation(db,a.space_id,projectId);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'agents');throw e;}
- await assertProjectWriterForMutation(db,a.space_id,projectId,a.on_behalf_of_user_id!);
-}
 /** Agent row first, then the caller's change authority under that lock. */
 async function lockAgent(db:Queryable,a:OperationActor,agentId:string){
  const row=(await db.query<{id:string;agent_kind:string;project_id:string|null;status:string}>('SELECT id,agent_kind,project_id,status FROM agents WHERE space_id=$1 AND id=$2 FOR UPDATE',[a.space_id,agentId])).rows[0];
@@ -74,14 +72,14 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
   },
   async authorize(db,raw,a){const i=raw as Input,p=person(a),repo=new PgAgentRepository(db);
    switch(id){
-    case 'agent.create':await lockProjectPlacement(db,a,i.project_id);return;
+    case 'agent.create':await lockProjectPlacement(db,a,i.project_id,'agents');return;
     case 'agent.role.instantiate':{
      // A plugin's Role takes bind's order: the plugin scope (shared), then the Project, then its
      // binding (`findSpec`), and is re-read after them, so a disable or unbind either commits
      // first and the Role is gone, or waits until this Agent exists.
      const plugin=pluginOfAgentRole(typeof i.role_id==='string'?i.role_id:null);
      if(plugin&&i.project_id)await lockOperationPluginScope(db,plugin,a.space_id,p.userId,config);
-     await lockProjectPlacement(db,a,i.project_id);return;
+     await lockProjectPlacement(db,a,i.project_id,'agents');return;
     }
     case 'agent.runtime_default.set':{
      const role=(await db.query<{role:string}>("SELECT role FROM space_memberships WHERE space_id=$1 AND user_id=$2 AND status='active' FOR SHARE",[a.space_id,p.userId])).rows[0]?.role;
@@ -113,7 +111,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
     case 'agent.version.restore':
      await lockAgent(db,a,i.agent_id!);if(!await canChangeAgent(db,p,i.agent_id!))throw hidden();return;
     case 'agent.run.create':
-     await lockProjectPlacement(db,a,i.project_id);await assertVisibleAgent(db,a,i.agent_id!);return;
+     await lockProjectPlacement(db,a,i.project_id,'agents');await assertVisibleAgent(db,a,i.agent_id!);return;
     case 'agent.chat.reset_context':
      if(!await new PgAgentChatRepository(db).getAgentForChat(a.space_id,p.userId,i.agent_id!))throw hidden();
      if(i.session_id){
@@ -127,7 +125,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
      if(a.principal.kind==='agent'){
       if(i.allow_quota_auto_continue!==undefined)throw hidden();
       // Which account or Provider pays is the person's own confirmation.
-      if(i.adopt_backend!==undefined||i.model_source!==undefined)throw hidden();
+      if(i.adopt_backend!==undefined||i.model_source!==undefined||i.account_choice!==undefined||i.account_model!==undefined||i.idle_summary!==undefined)throw hidden();
       const run=(await db.query<{session_id:string|null}>(`SELECT session_id FROM runs WHERE id=$1 AND space_id=$2`,[a.run_id,a.space_id])).rows[0];
       if(!run?.session_id || run.session_id!==i.session_id || a.effective_origin!=='manual')throw hidden();
      }
@@ -150,7 +148,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
        requested:{runtime_profile_id:selection.runtime_profile_id}
       });
       const existing=await backends.sessionConfig(a.space_id,session.id,i.agent_id!);
-      validateSessionConfig(selection.session_config,backend.session_config_options??[],{existing,nativeRuntimeKey:savedModelRuntime(backend)});
+      validateSessionConfig(selection.session_config,savableConfigOptions(backend),{existing,nativeRuntimeKey:savedModelRuntime(backend)});
      }
      return;
     }
@@ -231,10 +229,35 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
      return {id:profile.id,space_id:a.space_id,agent_id:agentId,profile_id:profile.id};
     }
     case 'conversation.session_config.save':{
-     const b=raw as {adopt_backend?:ConversationBackendIdentity;model_source?:{source:'native_free'|'service';model:string;provider_id?:string};session_id:string;runtime_profile_id:string;session_config:never[];allow_quota_model_switch?:boolean;allow_quota_auto_continue?:boolean};
+     const b=raw as {adopt_backend?:ConversationBackendIdentity;model_source?:{source:'native_free'|'service';model:string;provider_id?:string};session_id:string;runtime_profile_id:string;session_config:never[];allow_quota_model_switch?:boolean;allow_quota_auto_continue?:boolean;account_choice?:CliAccountChoiceSave;account_model?:ConversationAccountModel;idle_summary?:IdleSummarySave;clone_config?:RuntimeSessionConfigSelection[]|null};
      const receipt={id:b.session_id,space_id:a.space_id,agent_id:agentId,session_id:b.session_id};
      if(b.allow_quota_auto_continue!==undefined){
       await saveConversationAutoContinue(db,a.space_id,b.session_id,p.userId,b.allow_quota_auto_continue);
+      return receipt;
+     }
+     if(b.account_choice||b.idle_summary){
+      await saveConversationContinuity(db,{spaceId:a.space_id,sessionId:b.session_id,agentId},p.userId,b);
+      return receipt;
+     }
+     if(b.account_model){
+      // Together or not at all: the model is checked on the account the conversation has just moved to.
+      await saveConversationContinuity(db,{spaceId:a.space_id,sessionId:b.session_id,agentId},p.userId,{account_choice:{choice:{mode:'fixed',account:b.account_model.account}}});
+      const backends=new PgConversationBackendRepository(db,config);
+      const backend=await backends.resolveBinding({space_id:a.space_id,user_id:p.userId,session_id:b.session_id,agent_id:agentId,requested:null});
+      const options=backend.session_config_options??[],model=options.find(option=>option.category==='model'&&option.type==='select');
+      if(!model)throw new AgentMutationError(422,'This account does not list its models now. Refresh and choose again');
+      const [chosen]=validateSessionConfig([{id:model.id,type:model.type,category:model.category,value:b.account_model.model}],options);
+      const kept=reconcileSavedSessionConfig(await backends.sessionConfig(a.space_id,b.session_id,agentId),options).selections.filter(item=>item.category!=='model');
+      await backends.saveSessionConfig(a.space_id,b.session_id,agentId,[...kept,chosen!]);
+      return receipt;
+     }
+     if(b.clone_config!==undefined){
+      const backends=new PgConversationBackendRepository(db,config);
+      if(b.clone_config){
+       const backend=await backends.resolveBinding({space_id:a.space_id,user_id:p.userId,session_id:b.session_id,agent_id:agentId,requested:null,usePinnedRuntime:true,forNextTurn:true});
+       validateSessionConfig(b.clone_config,backend.session_config_options??[]);
+      }
+      await backends.saveCloneConfig(a.space_id,b.session_id,agentId,b.clone_config);
       return receipt;
      }
      if(b.adopt_backend){
@@ -249,12 +272,12 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
      const backend=await backends.resolveBinding({space_id:a.space_id,user_id:p.userId,session_id:b.session_id,agent_id:agentId,requested:{runtime_profile_id:b.runtime_profile_id}});
      if(backend.provider_access==='denied')throw new ConversationBackendError('You cannot change this conversation\'s model settings while its model service is not available to you. Switch to another service in Conversation settings, or ask for access.',409);
      const existing=await backends.sessionConfig(a.space_id,b.session_id,agentId);
-     const validated=validateSessionConfig(b.session_config,backend.session_config_options??[],{existing,nativeRuntimeKey:savedModelRuntime(backend)});
+     const validated=validateSessionConfig(b.session_config,savableConfigOptions(backend),{existing,nativeRuntimeKey:savedModelRuntime(backend)});
      const offer=await explicitFreeOffer(db,{spaceId:a.space_id,sessionId:b.session_id,agentId});
      const selections=offer?retainExplicitFreeModel(validated,existing,offer.models):validated;
      await backends.saveSessionConfig(a.space_id,b.session_id,agentId,selections);
      if(b.allow_quota_model_switch!==undefined){
-      if(b.allow_quota_model_switch&&!backend.session_config_options?.some(option=>option.category==='model'&&option.type==='select'&&option.options.length>1))throw new AgentMutationError(422,'This CLI does not advertise alternative models');
+      if(b.allow_quota_model_switch&&!savableConfigOptions(backend).some(option=>option.category==='model'&&option.type==='select'&&option.options.length>1))throw new AgentMutationError(422,'This CLI does not advertise alternative models');
       await saveConversationModelSwitch(db,a.space_id,b.session_id,agentId,p.userId,b.runtime_profile_id,backend.runtime_key,b.allow_quota_model_switch);
      }
      return receipt;
@@ -286,6 +309,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
       if(thread.dispatch_lock_id)throw new ResetContextConflict();
       const updated=await threads.resetConversationAgent(thread.id);
       if(!updated)throw hidden();
+      await markContextReset(db,{spaceId:a.space_id,sessionId:session.id,agentId});
       return {id:updated.id,space_id:a.space_id,agent_id:agentId,session_reset:true as const,thread_id:updated.id,workspace_mode:updated.workspace_mode};
      }
      const thread=(await db.query<{id:string;dispatch_lock_id:string|null;host_owner_user_id:string|null}>(

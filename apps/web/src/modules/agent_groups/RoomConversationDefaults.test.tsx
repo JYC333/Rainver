@@ -29,5 +29,21 @@ it.each(['foreign Host','offline Host','missing profile','withdrawn model'])('su
  fireEvent.click(screen.getByRole('option',{name:'Choose when initializing'}))
  fireEvent.click(screen.getByRole('button',{name:'Save Room defaults'}))
  await waitFor(()=>expect(saved).toHaveBeenCalledTimes(2))
- expect(roomsApi.saveConversationDefaults).toHaveBeenLastCalledWith('room',[{...y,runtime_profile_id:null,session_config:[]}],7,{spaceId:'space'})
+ expect(roomsApi.saveConversationDefaults).toHaveBeenLastCalledWith('room',[{...y,runtime_profile_id:null,session_config:[],clone_config:null}],7,{spaceId:'space'})
+})
+
+it('saves the model clones use in new conversations, and "same as itself" clears it',async()=>{
+ vi.mocked(roomsApi.conversationDefaults).mockResolvedValue({revision:7,defaults:[y],agents:[{agent_id:'y',options:[{runtime_profile_id:'profile-y',name:'Y CLI',runtime_key:'claude_code',usable:true,session_config_options:[{id:'model',name:'Model',type:'select',category:'model',current_value:'a',options:[{value:'a'},{value:'b'}]}]}]}]} as never)
+ const saved=vi.fn().mockResolvedValue(undefined)
+ render(<RoomConversationDefaults detail={{...detail,agent_members:[detail.agent_members[1]!]}} onChanged={saved}/>)
+ for(const [choice,clone_config] of [['b',model('b')],['Same as itself',null]] as const){
+  fireEvent.click(screen.getByRole('button',{name:'Edit defaults'}))
+  fireEvent.click(await screen.findByRole('button',{name:'Model for clones of Y'}))
+  if(choice!=='b')fireEvent.click(screen.getByRole('option',{name:'b'})),fireEvent.click(screen.getByRole('button',{name:'Model for clones of Y'}))
+  fireEvent.click(screen.getByRole('option',{name:choice}))
+  await waitFor(()=>expect(screen.getByRole<HTMLButtonElement>('button',{name:'Model for clones of Y'}).disabled).toBe(false))
+  fireEvent.click(screen.getByRole('button',{name:'Save Room defaults'}))
+  await waitFor(()=>expect(roomsApi.saveConversationDefaults).toHaveBeenLastCalledWith('room',[{...y,clone_config}],7,{spaceId:'space'}))
+  await waitFor(()=>expect(screen.queryByRole('button',{name:'Save Room defaults'})).toBeNull())
+ }
 })

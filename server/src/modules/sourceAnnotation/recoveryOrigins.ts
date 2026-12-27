@@ -1,4 +1,5 @@
 import type { Queryable } from "../routeUtils/common.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 /** The operational alert kind of a Source annotation recovery notice (`SourceAnnotationRecoveryNotifier`). */
 export const RECOVERY_ALERT_KIND = "source_annotation_recovery";
@@ -14,8 +15,6 @@ const STORED_PREFIX = `operational_alert:${RECOVERY_DEDUPE_PREFIX}`;
  */
 export const recoveryAttribution = (unconnectedCount: number) => ({ unconnected_items: unconnectedCount });
 
-const record = (value: unknown): Record<string, unknown> | null =>
-  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const sortedUnique = (values: Iterable<string>) => [...new Set(values)].sort();
 
 /**
@@ -44,12 +43,12 @@ export async function annotationRecoveryOrigins(
     [spaceId, sortedUnique(activityIds), RECOVERY_ALERT_KIND, STORED_PREFIX]);
   if (!rows.length) return out;
   const parsed = rows.map(row => {
-    const payload = record(row.payload_json);
+    const payload = optionalObject(row.payload_json);
     const ids = payload?.connection_ids;
     const formal = row.activity_type === "operational_alert" && row.source_trust === "internal_system"
       && payload?.pointer_type === "operational_alert" && payload.alert_kind === RECOVERY_ALERT_KIND
       && !!row.user_id && !!row.aggregate_key?.startsWith(`${STORED_PREFIX}${row.user_id}:`)
-      && record(payload.attribution)?.unconnected_items === 0
+      && optionalObject(payload.attribution)?.unconnected_items === 0
       && Array.isArray(ids) && ids.length > 0 && ids.every(id => typeof id === "string" && !!id);
     return { id: row.id, connections: formal ? sortedUnique(ids as string[]) : null };
   });

@@ -1,6 +1,8 @@
+import { requireReadingRunAuthority } from "../../runtimeContext/readingReadLocks.js";
+import { readRunRecord } from "../../runs/runRecordRead.js";
 import {lockActivePerson} from '../../access/activePerson.js';
 import {lockProjectAudience} from '../../projects/access.js';
-import {OperationalAlertService} from '../../notifications/index.js';
+import { OperationalAlertService } from "../../notifications/operationalAlerts.js";
 import {prepareThemeOriginals} from './themePreparation.js';
 import {latestBusinessTime,validBusinessTime,safeBusinessCursor} from './watermark.js';
 import {preflightGoalSource} from './preflight.js';
@@ -9,12 +11,13 @@ import {retainCollectedItems,retainSafely} from '../../informationCenter/library
 import {queueCollectionAlertsSafely} from '../../informationCenter/alerts/queue.js';
 import {queueGoalFollowUpExtraction} from './followUpExtraction.js';
 import {applyTopicJudgment} from './topicJudgment.js';
-import {BASELINE_MAX_PAGES,upstreamContinuation,canEnrichGoalItem} from './selection.js';
+import {BASELINE_MAX_PAGES,upstreamContinuation,goalItemsToWrite} from './selection.js';
 import {trustedSearchMetadataOrigins} from './validation.js';
 import {CustomSourceHandlerOutputSchema,SourcePolicyEnvelopeSchema} from '@rainver/protocol';
 import type {ServerConfig} from '../../../config.js';
-import {HttpError,withDbTransaction,type Pool,type Queryable} from '../../routeUtils/common.js';
-import {CustomSourceMaterializationService} from '../customSources/customSourceMaterializer.js';
+import {withTransaction} from '../../../db/tx.js';
+import {HttpError,type Pool,type Queryable} from '../../routeUtils/common.js';
+import {CustomSourceMaterializationService,type StoredSnapshotPdfs} from '../customSources/customSourceMaterializer.js';
 import {PgCustomSourceHandlerRepository} from '../customSources/customSourceHandlerRepository.js';
 import {requireGoal,activeGoalIntent,requireGoalSource,goalSourceFingerprint,type GoalRow} from './access.js';
 import type {GoalExecutionResult} from './service.js';
@@ -22,11 +25,19 @@ import type {GoalBindingRow} from './worker.js';
 import {lockGoal} from './transaction.js';
 /** The canonical Source materializer is the only item writer. The business
  * cursor commits with accepted material; no retry rewrites successful history. */
-export async function materializeGoalBatch(db:Pool,config:ServerConfig,g:GoalRow,b:GoalBindingRow,token:string,runId:string,run:GoalExecutionResult,history=false,settle?:(tx:Queryable,stats:{newItems:number;observedItems:number})=>Promise<void>){
+export async function materializeGoalBatch(db:Pool,config:ServerConfig,g:GoalRow,b:GoalBindingRow,token:string,runId:string,run:GoalExecutionResult,history=false,settle?:(tx:Queryable,stats:{newItems:number;observedItems:number;unreadable:number})=>Promise<void>){
  const identity={spaceId:g.space_id,userId:g.owner_user_id};const output=CustomSourceHandlerOutputSchema.parse(run.output);
- return withDbTransaction(db,async tx=>{
+ // Collected PDFs are stored before the transaction that places them; what it does not place is given back.
+ const knownItems=(q:Queryable)=>q.query<{id:string;source_external_id:string;source_uri:string|null;content_state:string;excerpt:string|null}>(`SELECT id,source_external_id,source_uri,content_state,excerpt FROM source_items WHERE space_id=$1 AND connection_id=$2 AND (source_external_id=ANY($3::varchar[]) OR source_uri=ANY($4::text[]))`,[g.space_id,b.spec_json.source_connection_id,output.items.map(i=>i.external_id),output.items.map(i=>i.source_uri)]);
+ // A saved link can later acquire readable content; never overwrite a body
+ // already saved or let repeated link-only samples rewrite reading history.
+ const toWrite=(known:Awaited<ReturnType<typeof knownItems>>)=>({...output,items:goalItemsToWrite(output.items,known.rows,b.spec_json.implementation.kind==='agent_search'&&!g.project_id)});
+ const store=output.items.some(i=>i.snapshots.length)?new CustomSourceMaterializationService(db,config,(await new PgCustomSourceHandlerRepository(db,config).getEffectiveSettings(identity)).runner):null;
+ let storedPdfs:StoredSnapshotPdfs=new Map();
+ if(store)storedPdfs=await store.storeSnapshotPdfs({run:{spaceId:g.space_id,sourceConnectionId:b.spec_json.source_connection_id},policyEnvelope:SourcePolicyEnvelopeSchema.parse(run.envelope),sandboxFilesRoot:run.filesRoot,output:toWrite(await knownItems(db))});
+ try{return await withTransaction(db,async tx=>{
   const native=(await tx.query<{id:string}>(`SELECT result_json->>'native_run_id' AS id FROM source_goal_runs WHERE id=$1 AND space_id=$2`,[runId,g.space_id])).rows[0];
-  if(native?.id){const nativeRun=await new (await import('../../runs/repository.js')).PgRunRepository(tx).getRun(g.space_id,native.id);if(!nativeRun)throw new HttpError(409,'Native reading Run missing');await (await import('../../runtimeContext/index.js')).lockReadingRunAuthority(tx,nativeRun);await (await import('../../prompts/reading/dispatch.js')).assertReadingRunDispatch(tx,nativeRun);}
+  if(native?.id){const nativeRun=await readRunRecord(tx, g.space_id,native.id);if(!nativeRun)throw new HttpError(409,'Native reading Run missing');await requireReadingRunAuthority(config)(tx,nativeRun);await (await import('../../prompts/reading/dispatch.js')).assertReadingRunDispatch(tx,nativeRun);}
   // A valid lease is not execution authority. The commit holds the Goal closure
   // in canonical order — Project audience, active person, Goal (`lockGoal`), binding, then the Source's
   // read authority — and re-verifies under it, so a pause/delete, Project writer
@@ -41,18 +52,16 @@ export async function materializeGoalBatch(db:Pool,config:ServerConfig,g:GoalRow
   const assertLease=async()=>{if(!(await tx.query(`SELECT id FROM source_goal_bindings WHERE id=$1 AND goal_id=$4 AND space_id=$5 AND lease_token=$2 AND revision=$3 AND lease_until>clock_timestamp()`,[b.id,token,b.revision,g.id,g.space_id])).rows.length)throw new HttpError(409,'Execution lease changed');};
   await assertLease();
   await (await import('../../runtimeContext/index.js')).lockSourceConnectionAuthority(tx,g.space_id,b.spec_json.source_connection_id,g.owner_user_id);
+  // The work decision under the commit's own locks (ADR 0040), for every path that lands a batch (a collection, an
+  // Agent search finishing later): a Project archived, a pause or a lost basis since the work started writes nothing, and
+  // is told apart from a lost Source authority (checked next), so it pauses and revokes nothing.
+  const refusedWrite=await (await import('../../access/workSubjects.js')).workCapabilityRefusal(tx,'source_goal',g.space_id,g.id,'write');if(refusedWrite)throw refusedWrite;
   const goal=await requireGoal(tx,identity,g.id,true);if(goal.status!=='running' || goal.active_version_id!==g.active_version_id)throw new Error('source_authority_revoked');
   const live=b.spec_json.implementation.kind==='agent_search'?await preflightGoalSource(tx,config,identity,await activeGoalIntent(tx,goal),b.spec_json):await requireGoalSource(tx,config,identity,await activeGoalIntent(tx,goal),b.spec_json);if(b.fixture_json?.authority_sha256 && b.fixture_json.authority_sha256!==goalSourceFingerprint(live))throw new Error('source_authority_revoked');
-  const known=await tx.query<{id:string;source_external_id:string;source_uri:string|null;content_state:string;excerpt:string|null}>(`SELECT id,source_external_id,source_uri,content_state,excerpt FROM source_items WHERE space_id=$1 AND connection_id=$2 AND (source_external_id=ANY($3::varchar[]) OR source_uri=ANY($4::text[]))`,[g.space_id,live.id,output.items.map(i=>i.external_id),output.items.map(i=>i.source_uri)]);
-  const ids=new Set(known.rows.map(i=>i.source_external_id));const urls=new Set(known.rows.map(i=>i.source_uri));const fresh={...output,items:output.items.filter(i=>{
-   if(!ids.has(i.external_id)&&!urls.has(i.source_uri))return true;
-   // A saved link can later acquire readable content; never overwrite a body
-   // already saved or let repeated link-only samples rewrite reading history.
-   const existing=known.rows.find(row=>row.source_external_id===i.external_id||row.source_uri===i.source_uri);
-   return b.spec_json.implementation.kind==='agent_search'&&!g.project_id&&canEnrichGoalItem(existing,i);
-  })};
+  const known=await knownItems(tx);
+  const fresh=toWrite(known);
   const settings=await new PgCustomSourceHandlerRepository(tx,config).getEffectiveSettings(identity);
-  const result=await new CustomSourceMaterializationService(tx,config,settings.runner).materialize({run:{runId,spaceId:g.space_id,sourceConnectionId:live.id,handlerVersionId:g.active_version_id!,goal:{projectId:g.project_id,...(b.spec_json.implementation.kind==='agent_search'?{resultProvenance:'agent_provided_unverified' as const}:{}),id:g.id,bindingId:b.id,bindingRevision:b.revision,implementationSha256:b.spec_json.implementation.kind==='isolated'?b.spec_json.implementation.sha256:null}},policyEnvelope:SourcePolicyEnvelopeSchema.parse(run.envelope),sandboxFilesRoot:run.filesRoot,rawOutputJson:fresh,recordHandlerRun:false,sourceKind:'source_goal',metadataOnlyOrigins:trustedSearchMetadataOrigins(live.connector_key,b.spec_json.implementation,fresh)});
+  const result=await new CustomSourceMaterializationService(tx,config,settings.runner).materialize({run:{runId,spaceId:g.space_id,sourceConnectionId:live.id,handlerVersionId:g.active_version_id!,goal:{projectId:g.project_id,...(b.spec_json.implementation.kind==='agent_search'?{resultProvenance:'agent_provided_unverified' as const}:{}),id:g.id,bindingId:b.id,bindingRevision:b.revision,implementationSha256:b.spec_json.implementation.kind==='isolated'?b.spec_json.implementation.sha256:null}},policyEnvelope:SourcePolicyEnvelopeSchema.parse(run.envelope),sandboxFilesRoot:run.filesRoot,rawOutputJson:fresh,recordHandlerRun:false,sourceKind:'source_goal',storedPdfs,metadataOnlyOrigins:trustedSearchMetadataOrigins(live.connector_key,b.spec_json.implementation,fresh)});
   if(result.status!=='succeeded')throw new Error('source_materialization_failed');
   // Items already stored for this connection were not rewritten above but still
   // belong to this goal's result; record membership for both in this transaction.
@@ -100,11 +109,11 @@ export async function materializeGoalBatch(db:Pool,config:ServerConfig,g:GoalRow
   const cursor=pendingPage?{...rest,...(validBusinessTime(b.cursor_json.watermark)?{watermark:b.cursor_json.watermark}:{}),pending_watermark:watermark,...windowCursor}:{...rest,...(watermark===null?{}:{watermark}),...windowCursor};
   if(run.cursor.unrecoverable_remainder===true)await tx.query(`UPDATE source_goal_bindings SET gaps_json=gaps_json || $2::jsonb WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(gaps_json) gap WHERE gap->>'reason'='source_recipe_truncated' AND gap->>'revision'=$3)`,[b.id,JSON.stringify([{from:{watermark:b.cursor_json.watermark??null},at:new Date().toISOString(),status:'unrecoverable',reason:'source_recipe_truncated',recoverable:false,revision:String(b.revision)}]),String(b.revision)]);
   if(!history)await tx.query(`UPDATE source_goal_bindings SET cursor_json=$3,status='active',failures=0,fixture_json=COALESCE(fixture_json,'{}'::jsonb)-'collection_error',last_success_at=now(),retry_at=NULL,updated_at=now() WHERE id=$1 AND lease_token=$2`,[b.id,token,cursor]);
-  if(!history)await prepareThemeOriginals(tx,config,identity,g.id,memberIds,runId);
+  const unreadable=history?0:await prepareThemeOriginals(tx,config,identity,g.id,memberIds,runId);
   // Lease must still be live at the final commit decision, not only admission.
   // The binding lock prevents replacement/renewal until this transaction ends.
   await assertLease();
-  if(settle)await settle(tx,{newItems,observedItems:result.itemIds.length});
-  return {...result,goal_items_new:newItems,cursor:history?b.cursor_json:cursor};
- });
+  if(settle)await settle(tx,{newItems,observedItems:result.itemIds.length,unreadable});
+  return {...result,goal_items_new:newItems,...(unreadable?{originals_not_readable:unreadable}:{}),cursor:history?b.cursor_json:cursor};
+ });}finally{await store?.giveBack(storedPdfs.values());}
 }

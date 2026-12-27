@@ -1,10 +1,11 @@
+import { holdPublicAgentNote } from "../access/noteAgentPrivacy.js";
 import { AffiliationDateSchema, affiliationDatesInOrder } from "@rainver/protocol";
 import {discoverKnowledgeProposalAuthority,lockKnowledgeProposalAuthority} from './proposalAuthority.js';
 import { checkLinkTypeAllowed } from "../ontology/validation.js";
 import { hasDeclaration } from "../ontology/linkTypes.js";
 import { buildSpaceObjectInsert } from "../../db/spaceObjectWriter.js";
 import { objectStatusScalarSql } from "../../db/objectStatusSql.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID  } from "node:crypto";
 import type {
   ProposalApplyContext,
   ProposalApplyResult,
@@ -13,6 +14,7 @@ import {
   writeProvenanceLinks,
   type Queryable,
 } from "../memory/memoryApplyProvenance.js";
+import { bestEffortStep } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { RetrievalProjectionService } from "../retrieval/index.js";
 import { enqueueRetrievalEmbeddingBackfillWithQueue } from "../retrieval/embedding/job.js";
@@ -29,8 +31,11 @@ import {
 } from "./retrievalObjectTypes.js";
 import { allowedObjectProfileKeys } from "../ontology/objectProfileSubtypeKeys.js";
 import { isContentOwner } from "../access/contentAccessPolicy.js";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { isProvenanceSourceType, retrievableEntityTypes } from "../ontology/entities.js";
+import { optionalObject, optionalString, stringArray } from "../routeUtils/values.js";
+import { hashClaimText, titleFromClaimText } from "./claimText.js";
+import { objectProfileConfigViolation } from "@rainver/protocol";
 
 // The retrieval projection is a derived index. A projection failure must not
 // roll back an accepted canonical Knowledge mutation, but the reindex runs
@@ -39,7 +44,7 @@ import { isProvenanceSourceType, retrievableEntityTypes } from "../ontology/enti
 // projection work and let the canonical apply commit.
 async function reindexWithinApply(
   context: ProposalApplyContext,
-  run: (projection: RetrievalProjectionService) => Promise<void>,
+  run: (projection: RetrievalProjectionService) => Promise<unknown>,
 ): Promise<void> {
   const db = context.db;
   await db.query("SAVEPOINT retrieval_reindex");
@@ -69,27 +74,17 @@ async function reindexWithinApply(
 async function enqueueKnowledgeRetrievalEmbeddingBackfill(
   context: ProposalApplyContext,
 ): Promise<void> {
-  let savepointStarted = false;
-  try {
-    await context.db.query("SAVEPOINT retrieval_embedding_enqueue");
-    savepointStarted = true;
-    await enqueueRetrievalEmbeddingBackfillWithQueue(new PgJobQueueRepository(context.db), {
+  await bestEffortStep(context.db, "retrieval_embedding_enqueue", () =>
+    enqueueRetrievalEmbeddingBackfillWithQueue(new PgJobQueueRepository(context.db), {
       spaceId: context.proposal.space_id,
       userId: context.userId,
       trigger: "knowledge_proposal_apply",
       proposalId: context.proposal.id,
-    });
-    await context.db.query("RELEASE SAVEPOINT retrieval_embedding_enqueue");
-    savepointStarted = false;
-  } catch (error) {
-    if (savepointStarted) {
-      await context.db.query("ROLLBACK TO SAVEPOINT retrieval_embedding_enqueue").catch(() => undefined);
-      await context.db.query("RELEASE SAVEPOINT retrieval_embedding_enqueue").catch(() => undefined);
-    }
+    }), (error) => {
     process.stderr.write(
       `[knowledge.retrieval] embedding backfill enqueue failed during proposal apply: ${String((error as Error)?.message ?? error)}\n`,
     );
-  }
+  });
 }
 
 interface ProposalApplierRegistrar {
@@ -347,25 +342,6 @@ const VALID_OBJECT_PROFILE_BASE_TYPES = new Set<string>(retrievableEntityTypes()
 const CREATE_OBJECT_PROFILE_STATUSES = new Set(["draft", "active"]);
 const OBJECT_PROFILE_RELATION_HINT_DIRECTIONS = new Set(["from", "to", "either"]);
 const OBJECT_PROFILE_KEY_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
-const UNSAFE_OBJECT_PROFILE_CONFIG_KEY_TOKENS = new Set([
-  "script",
-  "scripts",
-  "shell",
-  "command",
-  "commands",
-  "sql",
-  "query_sql",
-  "regex",
-  "regexp",
-  "pattern",
-  "patterns",
-  "provider_tool",
-  "provider_tools",
-  "tool",
-  "tools",
-  "executable",
-]);
-
 // One owner of the `provenance_links.source_type` list. Do not keep a
 // second copy that drops unrecognized entries: a divergence then loses
 // provenance without an error.
@@ -533,8 +509,8 @@ async function applyKnowledgeCreateProposal(
   const projectId = optionalString(payload.project_id);
   const projectFolderId = optionalString(payload.project_folder_id);
   const contentJson = optionalObject(payload.content_json);
-  const aliases = toStringArray(payload.aliases);
-  const tags = toStringArray(payload.tags);
+  const aliases = stringArray(payload.aliases);
+  const tags = stringArray(payload.tags);
   const confidence = parseConfidence(payload.confidence);
   const sourceRefs = provenanceEntriesFromPayload(payload.source_refs);
   const sourceRunId = optionalString(payload.source_run_id);
@@ -545,6 +521,10 @@ async function applyKnowledgeCreateProposal(
   // flow; a proposal authored any other way (agent tool call, manual API
   // use) simply has none.
   const pinnedSourceRef = optionalObject(payload.pinned_source_ref);
+  if (pinnedSourceRef?.kind === "note_revision" && (typeof pinnedSourceRef.note_id !== "string" ||
+      !await holdPublicAgentNote(context.db, context.proposal.space_id, pinnedSourceRef.note_id))) {
+    throw new KnowledgeApplyValidationError("The source Note is no longer available for Knowledge promotion");
+  }
 
   const now = new Date().toISOString();
   const plainText = derivePlainText({ title, content, contentJson });
@@ -665,12 +645,16 @@ async function applyKnowledgeUpdateProposal(
     ? parseConfidence(payload.confidence)
     : current.confidence;
   const aliases = hasPayloadKey(payload, "aliases")
-    ? toStringArray(payload.aliases)
-    : parseJsonArray(current.aliases_json);
-  const tags = hasPayloadKey(payload, "tags") ? toStringArray(payload.tags) : parseJsonArray(current.tags_json);
+    ? stringArray(payload.aliases)
+    : stringArray(current.aliases_json);
+  const tags = hasPayloadKey(payload, "tags") ? stringArray(payload.tags) : stringArray(current.tags_json);
   const sourceRefs = provenanceEntriesFromPayload(payload.source_refs);
   const slug = optionalString(payload.slug) ?? current.slug;
   const pinnedSourceRef = optionalObject(payload.pinned_source_ref);
+  if (pinnedSourceRef?.kind === "note_revision" && (typeof pinnedSourceRef.note_id !== "string" ||
+      !await holdPublicAgentNote(context.db, context.proposal.space_id, pinnedSourceRef.note_id))) {
+    throw new KnowledgeApplyValidationError("The source Note is no longer available for Knowledge promotion");
+  }
   const now = new Date().toISOString();
 
   const itemId = randomUUID();
@@ -760,10 +744,10 @@ async function applyKnowledgeUpdateProposal(
     entries: sourceRefs,
   });
 
-  await reindexWithinApply(context, async (projection) => {
-    await projection.deleteProjectionForObject(context.proposal.space_id, "knowledge_item", current.id);
-    await projection.reindex(context.proposal.space_id, "knowledge_item", updateTargetId);
-  });
+  // The version it replaces is no longer active, so this drops it.
+  await reindexWithinApply(context, (projection) => projection.reindexTogether(context.proposal.space_id, [
+    { objectType: "knowledge_item", objectId: current.id }, { objectType: "knowledge_item", objectId: updateTargetId },
+  ]));
 
   const row = await getKnowledgeItemById(context.db, context.proposal.space_id, itemId);
   return {
@@ -1215,10 +1199,8 @@ async function applyObjectRelationCreateProposal(
     ],
   );
 
-  await reindexWithinApply(context, async (projection) => {
-    await reindexSpaceObject(projection, context.proposal.space_id, fromObject);
-    await reindexSpaceObject(projection, context.proposal.space_id, toObject);
-  });
+  await reindexWithinApply(context, (projection) =>
+    projection.reindexTogether(context.proposal.space_id, retrievalRefs(fromObject, toObject)));
 
   const row = await getObjectRelationById(context.db, context.proposal.space_id, relationId);
   return {
@@ -1254,10 +1236,8 @@ async function applyObjectRelationDeleteProposal(
     [relationId, context.proposal.space_id, now, JSON.stringify(metadata)],
   );
 
-  await reindexWithinApply(context, async (projection) => {
-    await reindexSpaceObject(projection, context.proposal.space_id, fromObject);
-    await reindexSpaceObject(projection, context.proposal.space_id, toObject);
-  });
+  await reindexWithinApply(context, (projection) =>
+    projection.reindexTogether(context.proposal.space_id, retrievalRefs(fromObject, toObject)));
 
   const row = await getObjectRelationById(context.db, context.proposal.space_id, relationId);
   return {
@@ -1490,10 +1470,9 @@ async function requireKnowledgeItem(
     throw new KnowledgeApplyValidationError("target Knowledge item is not active");
   }
   const humanOwnerId = proposalHumanOwnerId(proposal);
-  const canRead = humanOwnerId !== null && (await contentDecisionFromDb(
+  const canRead = humanOwnerId !== null && (await contentRowDecision(
     db,
-    { spaceId: proposal.space_id, userId: humanOwnerId },
-    "space_object",
+    { spaceId: proposal.space_id, userId: humanOwnerId }, "space_object",
     row.id,
   )) !== "deny";
   if (!canRead || !isContentOwner(row, humanOwnerId)) {
@@ -1867,18 +1846,9 @@ async function assertNoActiveObjectRelation(
   if (result.rows[0]) throw new KnowledgeApplyValidationError("active Object relation already exists");
 }
 
-async function reindexSpaceObject(
-  projection: RetrievalProjectionService,
-  spaceId: string,
-  object: SpaceObjectRow,
-): Promise<void> {
-  const objectType = retrievalObjectTypeForSpaceObject(object.object_type);
-  if (!objectType) return;
-  await projection.reindex(spaceId, objectType, object.id);
-}
-
-function retrievalObjectTypeForSpaceObject(objectType: string) {
-  return isKnowledgeRetrievalObjectType(objectType) ? objectType : null;
+/** Those of the objects that are indexed here. */
+function retrievalRefs(...objects: SpaceObjectRow[]) {
+  return objects.flatMap(({ object_type: objectType, id: objectId }) => isKnowledgeRetrievalObjectType(objectType) ? [{ objectType, objectId }] : []);
 }
 
 async function getKnowledgeRowsOrThrow<Row extends { id: string }>(
@@ -1957,7 +1927,7 @@ function serializeKnowledgeItem(row: KnowledgeItemRow): Record<string, unknown> 
     redirect_to_item_id: row.redirect_to_item_id,
     knowledge_kind: row.knowledge_kind,
     slug: row.slug,
-    aliases: parseJsonArray(row.aliases_json),
+    aliases: stringArray(row.aliases_json),
     title: row.title,
     content: row.content,
     content_json: row.content_json,
@@ -1969,7 +1939,7 @@ function serializeKnowledgeItem(row: KnowledgeItemRow): Record<string, unknown> 
     visibility: row.visibility,
     verification_status: row.verification_status,
     reflection_status: row.reflection_status,
-    tags: parseJsonArray(row.tags_json),
+    tags: stringArray(row.tags_json),
     confidence: row.confidence,
     owner_user_id: row.owner_user_id,
     created_by_user_id: row.created_by_user_id,
@@ -2116,10 +2086,9 @@ async function proposalCanReadSpaceObject(
   objectId: string,
 ): Promise<boolean> {
   if (!proposal.created_by_user_id) return false;
-  return (await contentDecisionFromDb(
+  return (await contentRowDecision(
     db,
-    { spaceId: proposal.space_id, userId: proposal.created_by_user_id },
-    "space_object",
+    { spaceId: proposal.space_id, userId: proposal.created_by_user_id }, "space_object",
     objectId,
   )) !== "deny";
 }
@@ -2182,18 +2151,6 @@ function expectObjectProfileActivationStatus(value: unknown, currentStatus: stri
   return status;
 }
 
-function optionalString(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim();
-  return normalized ? normalized : null;
-}
-
-function optionalObject(value: unknown): Record<string, unknown> | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
-  return null;
-}
-
 function objectRecord(value: unknown): Record<string, unknown> {
   return optionalObject(value) ?? {};
 }
@@ -2203,7 +2160,8 @@ function objectProfileConfig(value: unknown, field: string): Record<string, unkn
     throw new KnowledgeApplyValidationError(`${field} must be a JSON object`);
   }
   const record = objectRecord(value);
-  assertObjectProfileConfigSafe(record, field, 0);
+  const violation = objectProfileConfigViolation(record, field);
+  if (violation) throw new KnowledgeApplyValidationError(violation);
   const serialized = JSON.stringify(record);
   if (serialized.length > 16_000) {
     throw new KnowledgeApplyValidationError(`${field} is too large`);
@@ -2318,31 +2276,6 @@ async function replaceObjectProfileRelationHints(
   await insertObjectProfileRelationHints(db, spaceId, objectProfileId, hints, now);
 }
 
-function assertObjectProfileConfigSafe(value: unknown, path: string, depth: number): void {
-  if (depth > 8) throw new KnowledgeApplyValidationError(`${path} is too deeply nested`);
-  if (Array.isArray(value)) {
-    if (value.length > 200) throw new KnowledgeApplyValidationError(`${path} has too many array entries`);
-    value.forEach((entry, index) => assertObjectProfileConfigSafe(entry, `${path}[${index}]`, depth + 1));
-    return;
-  }
-  if (!value || typeof value !== "object") return;
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (unsafeObjectProfileConfigKey(key)) {
-      throw new KnowledgeApplyValidationError(`${path}.${key} is not allowed in object schema config`);
-    }
-    assertObjectProfileConfigSafe(entry, `${path}.${key}`, depth + 1);
-  }
-}
-
-function unsafeObjectProfileConfigKey(key: string): boolean {
-  const normalized = key
-    .trim()
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .toLowerCase();
-  const tokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
-  return tokens.some((token) => UNSAFE_OBJECT_PROFILE_CONFIG_KEY_TOKENS.has(token));
-}
-
 function objectProfileApplyResult(row: SpaceObjectProfileRow): Record<string, unknown> {
   return {
     object_profile: serializeObjectProfile(row),
@@ -2425,17 +2358,6 @@ function hasPayloadKey(payload: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(payload, key);
 }
 
-function toStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((entry): entry is string => typeof entry === "string");
-}
-
-function parseJsonArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === "string")
-    : [];
-}
-
 function parseConfidence(value: unknown): number | null {
   if (value == null) return null;
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -2516,16 +2438,6 @@ function normalizeDate(value: unknown): string | null {
   if (typeof value === "string") return value;
   if (value instanceof Date) return value.toISOString();
   return new Date(value as string | number | Date).toISOString();
-}
-
-function titleFromClaimText(text: string): string {
-  const compact = text.replace(/\s+/g, " ").trim();
-  return compact.length <= 120 ? compact : `${compact.slice(0, 117)}...`;
-}
-
-function hashClaimText(text: string): string {
-  const normalized = text.replace(/\s+/g, " ").trim().toLowerCase();
-  return createHash("sha256").update(normalized).digest("hex");
 }
 
 class KnowledgeApplyValidationError extends Error {

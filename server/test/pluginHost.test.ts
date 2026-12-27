@@ -7,7 +7,7 @@ import type {
   PluginHostContext,
 } from "@rainver/protocol";
 import { loadConfig } from "../src/config.js";
-import { PluginHost } from "../src/modules/plugins/host/index.js";
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { ProposalApplierRegistry } from "../src/modules/proposals/applierRegistry.js";
 import { createLifecycleProbe, jobId, proposalType } from "./fixtures/pluginOperation/lifecycleRuntime.js";
@@ -15,7 +15,7 @@ import { createLifecycleProbe, jobId, proposalType } from "./fixtures/pluginOper
 describe("PluginHost", () => {
   it("activates an operation package synchronously and exposes its lifecycle contributions", async () => {
     const app = Fastify({ logger: false });
-    const host = new PluginHost([createLifecycleProbe()]);
+    const host = createPluginHost([createLifecycleProbe()]);
     host.activate(app, loadConfig({}));
     await app.ready();
 
@@ -32,7 +32,7 @@ describe("PluginHost", () => {
 
   it("refuses a package without an operation manifest before activating it: no raw route, DB or job port exists", () => {
     const activate = vi.fn(() => ({ activated: true as const }));
-    const host = new PluginHost([{ id: "legacy_plugin", version: "0.1.0", activate }]);
+    const host = createPluginHost([{ id: "legacy_plugin", version: "0.1.0", activate }]);
     expect(() => host.activate(Fastify({ logger: false }), loadConfig({}))).toThrow(
       "plugin legacy_plugin is not an operation package",
     );
@@ -49,7 +49,7 @@ describe("PluginHost", () => {
       ) => PluginActivationResult,
     };
 
-    const host = new PluginHost([plugin]);
+    const host = createPluginHost([plugin]);
     expect(() => host.activate(app, loadConfig({}))).toThrow(
       `plugin ${plugin.id} activate() must register synchronously`,
     );

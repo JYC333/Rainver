@@ -27,25 +27,21 @@
  *
  * Lock order as every Gmail writer: person → owner mutex → connection → digest → sync row.
  */
-import { type GmailApplicationCatchUp, type GmailApplicationFallbackCheck, type GmailDigestProposalPayload, type ScheduleSpec } from "@rainver/protocol";
-import { describeScheduleSpec, nextScheduleSlot, normalizeScheduleSpec, parseScheduleSpec } from "../../scheduler/scheduleSpec.js";
-import type { Pool } from "../../../db/pool.js";
-import { withTransaction } from "../../../db/tx.js";
+import { type GmailApplicationCatchUp, type GmailDigestProposalPayload } from "@rainver/protocol";
 import { lockActivePerson } from "../../access/activePerson.js";
 import { assertProjectReadableLocked } from "../../projects/access.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { hidden, OperationError } from "../../systemActions/operations/errors.js";
-import { gmailLockedNow, lockGmailOwner } from "./gmailConnections.js";
-import { nextGmailDigestSlot, validGmailDigestTimeZone } from "./gmailDigestSchedule.js";
-import { GMAIL_SYNC_LIMITS } from "./gmailSyncContract.js";
+import { gmailLockedNow, lockGmailOwner } from "./gmailOwnerLock.js";
+import { applicationDailyCheck, nextCatchUpSlot, sameDailyCheck, validGmailDigestTimeZone, type DailyCheck } from "./gmailDigestSchedule.js";
+export { applicationDailyCheck, dailyCheckPayload, fallbackCheckSetting, nextCatchUpSlot, sameDailyCheck, type DailyCheck } from "./gmailDigestSchedule.js";
+import { dailyCheckText } from "./gmailCardText.js";
 import { requestGmailMailboxSync } from "./gmailSyncRequests.js";
 
 /** The first check after switching from frequent checks looks back this far (those were covered by frequent checks). */
 export const GMAIL_CATCH_UP_FIRST_LOOKBACK_MS = 24 * 3_600_000;
 /** Each window starts this much before the previous one ended: clock skew and Gmail's whole-second `after:`. */
 export const GMAIL_CATCH_UP_OVERLAP_MS = 10 * 60_000;
-/** A slot that cannot start because the owner's own recovery scan runs is tried again after this. */
-const RECOVERY_BUSY_RETRY_MS = 5 * 60_000;
 
 export interface CatchUpRow {
   id: string; status: string; kind: string; local_time: string | null; time_zone: string | null; catch_up_schedule?: unknown;
@@ -53,50 +49,11 @@ export interface CatchUpRow {
   catch_up_started_at: string | Date | null; catch_up_last_at: string | Date | null; catch_up_last_found: number; catch_up_partial: boolean;
 }
 
-const ms = (value: string | Date | null) => value === null ? null : new Date(value).getTime();
+export const ms = (value: string | Date | null) => value === null ? null : new Date(value).getTime();
 const isoOrNull = (value: string | Date | null) => value === null ? null : new Date(value).toISOString();
 
-const canonical = (value: unknown): string => JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v)
-  ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : v);
-/**
- * The automation's confirmed catch-up check — daily at a time, or on any recurring time rule — or null for the default
- * frequent checks. (The name stays from when only a daily time existed.)
- */
-export type DailyCheck = { local_time: string; time_zone: string; schedule?: undefined } | { schedule: ScheduleSpec; local_time?: undefined; time_zone?: undefined };
-export function applicationDailyCheck(row: { local_time?: string | null; time_zone?: string | null; catch_up_schedule?: unknown }): DailyCheck | null {
-  if (row.catch_up_schedule !== undefined && row.catch_up_schedule !== null) {
-    try { return { schedule: parseScheduleSpec(row.catch_up_schedule) }; } catch { return null; }
-  }
-  return row.local_time && row.time_zone ? { local_time: row.local_time, time_zone: row.time_zone } : null;
-}
-
-/**
- * The setting a card asks for: its daily time, its time rule (normalized now: a local start resolved, an interval
- * anchored, a one-time check at a later time), or null for frequent checks. A rule without a further slot is refused.
- */
-export function fallbackCheckSetting(check: GmailApplicationFallbackCheck, now = new Date(), current: DailyCheck | null = null): DailyCheck | null {
-  if (check.mode === "frequent") return null;
-  if (check.mode === "daily") return { local_time: check.local_time, time_zone: check.time_zone };
-  // The rule in force asked for again (an interval without its own start is anchored when first set): it is the same rule.
-  if (current?.schedule && canonical(current.schedule) === canonical(check.schedule)) return current;
-  if (current?.schedule?.kind === "interval" && check.schedule.kind === "interval" && check.schedule.anchor_at === undefined
-    && canonical({ ...current.schedule, anchor_at: undefined }) === canonical(check.schedule)) return current;
-  return { schedule: normalizeScheduleSpec(check.schedule, now) };
-}
-/** Card payload columns for a setting: a daily time, or a time rule (`catch_up_schedule`), or neither. */
-export function dailyCheckPayload(check: DailyCheck | null): { local_time: string | null; time_zone: string | null; catch_up_schedule?: ScheduleSpec } {
-  if (check?.schedule) return { local_time: null, time_zone: null, catch_up_schedule: check.schedule };
-  return { local_time: check?.local_time ?? null, time_zone: check?.time_zone ?? null };
-}
-export const sameDailyCheck = (a: DailyCheck | null, b: DailyCheck | null) =>
-  (a?.local_time ?? null) === (b?.local_time ?? null) && (a?.time_zone ?? null) === (b?.time_zone ?? null)
-  && canonical(a?.schedule ?? null) === canonical(b?.schedule ?? null);
-/** The check's next slot strictly after `after` (null: its rule has no further slot). */
-export function nextCatchUpSlot(check: DailyCheck, after: Date): Date | null {
-  return check.schedule ? nextScheduleSlot(check.schedule, after) : nextGmailDigestSlot(check.local_time, check.time_zone, after);
-}
 /** Whether the stored check can still be evaluated (a known time zone; a readable rule). */
-function checkUsable(check: DailyCheck | null): check is DailyCheck {
+export function checkUsable(check: DailyCheck | null): check is DailyCheck {
   return !!check && (check.schedule ? true : validGmailDigestTimeZone(check.time_zone));
 }
 
@@ -156,86 +113,32 @@ export function applicationCatchUpStatus(row: CatchUpRow): GmailApplicationCatch
   };
 }
 
-/** Plain text of the setting for cards, guidance and status (`check` null: frequent). */
-export function dailyCheckText(check: DailyCheck | null): string {
-  if (check?.schedule) return describeScheduleSpec(check.schedule);
-  return check ? `once a day at ${check.local_time} (${check.time_zone})` : "every few minutes (about every 3 minutes, or 5 while Google's push works)";
-}
-
-/**
- * What a card says the setting does — the actual behaviour, also without a working push. It does not depend on whether
- * this instance receives pushes at all, so a card redrawn later says the same.
- */
-export function fallbackCheckCardText(check: DailyCheck | null): string {
-  if (!check) return " New mail is picked up when Google's push reports it and by a check of the mailbox every few minutes (about every 3 minutes, or 5 while push works), which also catches anything a push missed.";
-  const last = check.schedule && (check.schedule.kind === "once" || ("ends_at" in check.schedule && !!check.schedule.ends_at))
-    ? " After its last catch-up check no further one runs and the checks every few minutes do not come back by themselves (a new card sets a schedule again): new mail is still picked up on push; while push fails, by Rainver's retry about every hour; without push on this Rainver, only by the mailbox's own sync about once a day." : "";
-  return ` New mail is still picked up when Google's push reports it (normally within minutes; never promised as real time). Instead of a mailbox check every few minutes, Rainver looks ${dailyCheckText(check)} for mail missed since the previous catch-up check (overlapping by a few minutes, at most ${GMAIL_SYNC_LIMITS.recoveryMaxDays} days back and up to ${GMAIL_SYNC_LIMITS.catchUpPageSize * GMAIL_SYNC_LIMITS.catchUpPagesPerCheck} messages per check; more is reported as incomplete) and processes it the same way, without duplicates. Without a working push (not available on this Rainver, or failing), new mail can wait until that catch-up check; while push fails Rainver retries setting it up about every hour, and each retry also picks up new mail. Other Gmail rules of this mailbox keep their own checks. Mail received while the automation is paused is not checked.${last}`;
-}
-
-/** The card that changes only the schedule (shown only to the owner): what changes, what does not, and when. */
-export function scheduleOnlyCardSummary(input: { mailbox_email: string; from: DailyCheck | null; to: DailyCheck | null; paused: boolean }): string {
-  return `Mailbox ${input.mailbox_email}: change only how the automatic application updates of this Project look for missed mail — from ${dailyCheckText(input.from)} to ${dailyCheckText(input.to)}.${fallbackCheckCardText(input.to)} Everything else stays as it is: the Gmail permission, the facts it may record, the Agent and model, where results go${input.paused ? ", and its pause: it stays paused, and resuming is a separate step that checks mail from the resume on" : ", and it keeps running"}. Until you accept, it keeps its current schedule; declining changes nothing.`;
-}
-
 // ---------------------------------------------------------------------------
 // Heartbeat: start each due daily check
 // ---------------------------------------------------------------------------
 
-/**
- * Starts the due daily checks: each active automation whose slot passed gets one dated scan of its own window and a sync
- * request. A slot passed while the server was down starts now, reaching back to the last finished check. A previous check
- * still running absorbs this slot (its successor's window starts where it ends); one of the owner's recovery scans makes
- * the slot wait. A lost consent or connection moves only the slot: the automation's own start ends it as before.
- */
-export async function startDueApplicationCatchUps(pool: Pool, limit = 20): Promise<number> {
-  const due = (await pool.query<{ id: string; space_id: string; owner_user_id: string; gmail_connection_id: string }>(
-    `SELECT id,space_id,owner_user_id,gmail_connection_id FROM gmail_digests
-      WHERE kind='application' AND status='active' AND catch_up_next_at<=now() ORDER BY catch_up_next_at,id LIMIT $1`, [limit])).rows;
-  let started = 0;
-  for (const head of due) {
-    if (await withTransaction(pool, (tx) => startCatchUp(tx, head))) started += 1;
-  }
-  return started;
-}
+/** One catch-up check's run key: the rule and the instant the check started (the same at its start and its finish). */
+export const catchUpRunKey = (digestId: string, startedAt: string | Date) => `gmail_catch_up:${digestId}:${new Date(startedAt).getTime()}`;
 
-async function startCatchUp(db: Queryable, head: { id: string; space_id: string; owner_user_id: string; gmail_connection_id: string }): Promise<boolean> {
-  let personActive = true;
-  try { await lockActivePerson(db, head.space_id, head.owner_user_id); } catch { personActive = false; }
-  await lockGmailOwner(db, { spaceId: head.space_id, userId: head.owner_user_id });
-  const connection = (await db.query<{ status: string }>(`SELECT status FROM gmail_connections WHERE id=$1 FOR SHARE`, [head.gmail_connection_id])).rows[0];
-  const row = (await db.query<CatchUpRow & { space_id: string; owner_user_id: string; grant_id: string | null; project_id: string; gmail_connection_id: string; mail_recovery_after: string | Date | null }>(
-    `SELECT * FROM gmail_digests WHERE id=$1 FOR UPDATE`, [head.id])).rows[0];
-  if (!row || row.status !== "active" || row.kind !== "application" || row.catch_up_next_at === null) return false;
-  const nowMs = new Date(await gmailLockedNow(db)).getTime();
-  if (ms(row.catch_up_next_at)! > nowMs) return false;
-  const check = applicationDailyCheck(row);
-  if (!checkUsable(check)) {
-    await db.query(`UPDATE gmail_digests SET catch_up_next_at=NULL,catch_up_started_at=NULL,updated_at=now() WHERE id=$1`, [row.id]);
-    return false;
-  }
-  // A rule that has no further slot (its end passed) stops after this check.
-  const next = nextCatchUpSlot(check, new Date(nowMs))?.toISOString() ?? null;
-  const { applicationDigestConsentLive } = await import("./gmailDigests.js");
-  if (!personActive || connection?.status !== "active" || !await applicationDigestConsentLive(db, row, true)) {
-    await db.query(`UPDATE gmail_digests SET catch_up_next_at=$2,updated_at=now() WHERE id=$1`, [row.id, next]);
-    return false;
-  }
-  if (row.mail_recovery_after !== null) {
-    // The previous daily check still runs: this slot's mail is in the next window, which starts where that one ends; a
-    // rule's last slot has no next window, so it waits for that check. The owner's own recovery scan runs: this check
-    // waits for it rather than replacing it.
-    await db.query(`UPDATE gmail_digests SET catch_up_next_at=$2,updated_at=now() WHERE id=$1`,
-      [row.id, row.catch_up_started_at !== null && next !== null ? next : new Date(nowMs + RECOVERY_BUSY_RETRY_MS).toISOString()]);
-    return false;
-  }
-  const coverage = ms(row.covered_until)!;
-  const from = Math.max(coverage, (ms(row.catch_up_checked_until) ?? coverage) - GMAIL_CATCH_UP_OVERLAP_MS);
-  await db.query(`UPDATE gmail_digests SET mail_recovery_after=$2,mail_recovery_message_ids=NULL,catch_up_started_at=$3,catch_up_next_at=$4,
-      catch_up_last_found=0,catch_up_partial=false,updated_at=$3 WHERE id=$1`,
-    [row.id, new Date(from).toISOString(), new Date(nowMs).toISOString(), next]);
-  await requestGmailMailboxSync(db, row.gmail_connection_id, "monitor");
-  return true;
+/**
+ * Ends a missed-mail check that was stopped before it finished (a pause, an end, a wait on its mailbox or authorization,
+ * a new version, a disconnect): every started check run of these rules (all rules: null) whose start is
+ * no longer the rule's running check (`catch_up_started_at` cleared or moved on) ends unanswered — never left running,
+ * never counted as a success. Run where a stop clears the check, and by the heartbeat as a backstop for any other stop.
+ */
+export async function closeStoppedCatchUpRuns(db: Queryable, digestIds: string[] | null = null): Promise<number> {
+  const { recordSafely } = await import("../../access/workRuns.js");
+  let closed = 0;
+  await recordSafely(db, async () => {
+    closed = (await db.query(`UPDATE work_run_records r SET stage='finished',outcome='unverified',finished_at=clock_timestamp()
+       FROM gmail_digests d
+      WHERE r.space_id=d.space_id AND r.category='gmail_application_update' AND r.item_id=d.id AND r.stage='started'
+        AND r.run_key LIKE 'gmail_catch_up:%' AND ($1::varchar[] IS NULL OR d.id=ANY($1::varchar[]))
+        AND (d.catch_up_started_at IS NULL
+          OR r.run_key<>'gmail_catch_up:'||d.id||':'||floor(extract(epoch FROM d.catch_up_started_at)*1000)::bigint::text)`,
+    [digestIds])).rowCount ?? 0;
+  });
+  return closed;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +160,7 @@ export async function applyApplicationScheduleCard(input: {
   if (!input.ownerCardDecision || !proposal.owner_user_id || proposal.owner_user_id !== userId || proposal.visibility !== "private") throw hidden();
   const { applyConflict } = await import("./gmailApplicationSharedConversation.js");
   const { canWriteProject } = await import("../../projects/access.js");
-  const { applicationDigestConsentLive } = await import("./gmailDigests.js");
+  const { applicationDigestConsentLive } = await import("./gmailDigestRunAdmission.js");
   if (!payload.replaces_digest_id || payload.replaces_fallback_check === undefined) throw new OperationError("operation_conflict", 409);
   const check = applicationDailyCheck(payload);
   if (check && !checkUsable(check)) throw new OperationError("operation_conflict", 409);
@@ -265,7 +168,7 @@ export async function applyApplicationScheduleCard(input: {
   const spaceId = proposal.space_id;
   try { await assertProjectReadableLocked(db, spaceId, payload.project_id, userId); } catch { throw new OperationError("operation_conflict", 409); }
   if (!await canWriteProject(db, spaceId, payload.project_id, userId))
-    throw await applyConflict("gmail_digest_applications_unavailable", "You can no longer edit this Project's applications, so this card cannot change its automation.");
+    throw applyConflict("gmail_digest_applications_unavailable", "You can no longer edit this Project's applications, so this card cannot change its automation.");
   try { await lockActivePerson(db, spaceId, userId); } catch { throw hidden(); }
   await lockGmailOwner(db, { spaceId, userId });
   const connection = (await db.query<{ status: string; agent_read_enabled: boolean; generation: number }>(
@@ -273,7 +176,7 @@ export async function applyApplicationScheduleCard(input: {
     [payload.connection_id, spaceId, userId])).rows[0];
   if (!connection) throw hidden();
   if (connection.status !== "active" || !connection.agent_read_enabled || connection.generation !== payload.connection_generation)
-    throw await applyConflict("gmail_digest_connection_changed", "The Gmail authorization on this card is no longer valid. Check the connection under Connectors → Gmail, then request a new card.");
+    throw applyConflict("gmail_digest_connection_changed", "The Gmail authorization on this card is no longer valid. Check the connection under Connectors → Gmail, then request a new card.");
   const row = (await db.query<CatchUpRow & { space_id: string; owner_user_id: string; grant_id: string | null; project_id: string; gmail_connection_id: string; proposal_id: string; schedule_revision: number }>(
     `SELECT * FROM gmail_digests WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 AND gmail_connection_id=$4 AND project_id=$5 AND kind='application' FOR UPDATE`,
     [payload.replaces_digest_id, spaceId, userId, payload.connection_id, payload.project_id])).rows[0];
@@ -281,9 +184,9 @@ export async function applyApplicationScheduleCard(input: {
   // Its schedule and that schedule's revision as drafted: after A → B → A an older card drafted at A is still outdated.
   if (!row || row.status === "ended" || row.proposal_id !== payload.replaces_proposal_id || !sameDailyCheck(applicationDailyCheck(row), drafted)
       || payload.replaces_schedule_revision !== row.schedule_revision)
-    throw await applyConflict("gmail_digest_changed", "The automation this card changes was ended or changed since it was drafted. Ask for a new card in conversation.");
+    throw applyConflict("gmail_digest_changed", "The automation this card changes was ended or changed since it was drafted. Ask for a new card in conversation.");
   if (!await applicationDigestConsentLive(db, row, true))
-    throw await applyConflict("gmail_digest_consent_ended", "This automation's Gmail permission has ended, so its schedule cannot be changed. Ask for a new card to set it up again.");
+    throw applyConflict("gmail_digest_consent_ended", "This automation's Gmail permission has ended, so its schedule cannot be changed. Ask for a new card to set it up again.");
   await applyApplicationSchedule(db, row, check, new Date(await gmailLockedNow(db)).getTime());
   return { result_type: "gmail_digest", result: { digest_id: row.id, connection_id: payload.connection_id } };
 }
@@ -306,6 +209,7 @@ export async function applyApplicationSchedule(db: Queryable, row: Pick<CatchUpR
       schedule_revision=schedule_revision+1,updated_at=$7 WHERE id=$1`,
     [row.id, check?.local_time ?? null, check?.time_zone ?? null, columns.catch_up_next_at, columns.catch_up_checked_until, columns.keepRunning,
       new Date(nowMs).toISOString(), check?.schedule ? JSON.stringify(check.schedule) : null]);
+  await closeStoppedCatchUpRuns(db, [row.id]);
   if (!check && row.status === "active") {
     await db.query(`UPDATE gmail_mailbox_sync_states SET next_poll_at=LEAST(next_poll_at,clock_timestamp()),updated_at=clock_timestamp() WHERE gmail_connection_id=$1`, [row.gmail_connection_id]);
     await requestGmailMailboxSync(db, row.gmail_connection_id, "monitor");

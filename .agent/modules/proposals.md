@@ -94,12 +94,21 @@ The public proposal review/apply surface is owned by the server:
   read model/visibility rule.
 - The server owns the external accept/reject/egress-approval HTTP routes and the
   proposal-apply transaction boundary for registered appliers.
+- Appliers receive the original server configuration so registered runtime bindings remain available. Internal policy audit for an atomic apply or patch preparation uses the separately supplied `auditTransaction`.
 - The server runs the `proposal.apply` policy gate before dispatching through its
   `ProposalApplierRegistry`. The gate enforces a proposal row's
   `required_approver_role` before applying the normal risk/role matrix.
-- `createDefaultProposalApplierRegistry` (`proposals/applierRegistry.ts`)
+- `createDefaultProposalApplierRegistry` (`composition/proposalAppliers.ts`)
   assembles the registry from each domain's `register*ProposalAppliers`. The
-  currently registered appliers are: `memory_create`, `memory_update`,
+  applier registry owns dispatch and payload validation. Memory registers its
+  canonical appliers from `memory/proposalApplier.ts`, including the embedding
+  backfill on the same transaction. HTTP and the standalone Jobs worker bind
+  their config through `composeServerRuntime(config)`; embedded callers do
+  the same before using `PgProposalApplyService.fromConfig`. Each service
+  construction uses the current plugin contributions and operation decision
+  hooks. Both Room and in-turn decisions resolve continuations through the
+  same registry assembled in `composition/proposalContinuations.ts`.
+  The currently registered appliers are: `memory_create`, `memory_update`,
   `memory_archive`, `knowledge_create`, `knowledge_update`,
   `knowledge_archive`, `follow_up_task`, `claim_create`, `claim_update`,
   `claim_archive`, `object_relation_create`, `object_relation_delete`,
@@ -117,7 +126,8 @@ The public proposal review/apply surface is owned by the server:
   `evolution_bundle_rollback`, `research_query_strategy_activation`,
   `research_history_extend`, `project_brief_publish`,
   `project_information_monitoring_details`,
-  `project_information_monitoring_activation`, and `egress_review`.
+  `project_information_monitoring_activation`, `file_share`
+  ([Files](files.md#agents)), and `egress_review`.
   Unregistered proposal types fail closed until
   their owning domain registers an applier.
   Migration `0004_remove_capability_layer` supersedes pending legacy capability
@@ -363,6 +373,9 @@ current rejected-state reach and reviewer authority. Advisory Evolution signals
 run after commit; rejection performs no applier effects or external IO. The
 public operation does not use the Bundle-only rejection override.
 
+`/proposals` lists every Space's reviews (`GET /me/lists/proposals`, exact total) in
+the one-Space order; each decision is sent to the Proposal's own Space. The list
+inside a Space is unchanged.
 The review list keeps the Project, status, type, urgency, expiry and page offset
 in its URL. After opening a Proposal from the list, browser Back returns to the
 previous list URL. The detail page's **Proposals** link reuses the saved list
@@ -373,3 +386,8 @@ archive and `memory_maintenance_packet` types together to the paged list API.
 Proposal detail scopes reads to the current Proposal, Space and signed-in session.
 After acceptance, rejection or egress consent succeeds, a failed refresh shows the
 saved-change notice. Retry reads the current Proposal via GET before offering further decisions.
+
+Proposal appliers that need a structured refusal can import
+`ProposalApplyHttpError` from `proposals/applyErrors.ts`. The Gmail card
+handlers and the canonical decision path use the same error class and detail
+payload, with no dependency from those refusals on the apply service.

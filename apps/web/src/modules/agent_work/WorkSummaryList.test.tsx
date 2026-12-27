@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import i18n from '../../i18n'
 import { work, workRun } from './fixtures.test-support'
@@ -13,12 +13,13 @@ it('lists each work once with its state, what it needs and where it lives', () =
   const { container } = render(<WorkSummaryList empty="Nothing" onOpen={open} spaceName={() => 'Team'} items={[
     work({ work_key: 'a', title: 'Ship it', project_name: 'Launch', group: 'needs_you', reasons: [decision], visible_run_count: 12,
       runs: [workRun({ run_id: 'held' }), workRun({ run_id: 'retry', retry_superseded: true })], operations: [{ kind: 'open_task', space_id: 'space-b', task_id: 'task-1' }] }),
-    work({ work_key: 'b', title: 'Agent work', group: 'working', runs: [workRun({ run_id: 'lone', agent_name: 'Builder' })] }),
+    work({ work_key: 'b', title: 'Agent work', group: 'working', activity: 'executing', runs: [workRun({ run_id: 'lone', agent_name: 'Builder' })] }),
   ]} />)
   const rows = screen.getAllByRole('button')
   expect(rows).toHaveLength(2)
-  expect(rows[0]).toHaveTextContent(/Ship it.*Needs you.*Team · Launch.*Your decision is needed/)
-  expect(rows[1]).toHaveTextContent(/Work by Builder.*Working/)
+  expect(rows[0]).toHaveTextContent(/Ship it.*Needs action.*Team · Launch.*Your decision is needed/)
+  expect(rows[1]).toHaveTextContent(/Work by Builder/)
+  expect(within(rows[1]!).getByRole('status', { name: 'Conversation running' })).toBeInTheDocument()
   expect(container.textContent).not.toMatch(/\bRuns?\b|held|lone|retry|12/)
   fireEvent.click(rows[0]!)
   expect(open).toHaveBeenLastCalledWith('space-b', '/tasks/task-1')

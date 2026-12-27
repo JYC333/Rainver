@@ -1,5 +1,5 @@
 import { RESEARCH_STAGES } from "./researchStages.js";
-import type { ProviderStructuredOutput } from "../providers/invocation/invocation.js";
+import type { ProviderStructuredOutput } from "../providers/invocation/structuredOutput.js";
 import { randomUUID } from "node:crypto";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import { objectValue, optionalString, withQueryableTransaction } from "../routeUtils/common.js";

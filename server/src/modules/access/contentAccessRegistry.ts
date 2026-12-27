@@ -14,7 +14,11 @@ export interface ContentResourceDefinition {
   activePredicate?: (alias: string) => string;
   /** Rows only their owner may read; see the entity declaration. */
   ownerOnlyPredicate?: (alias: string) => string;
+  /** Rows no content gate shows to anybody; see the entity declaration. */
+  withheldPredicate?: (alias: string) => string;
   publishable: boolean;
+  /** Its owner registers a `ContentPolicyGuard`; without one nobody gets through. */
+  guarded: boolean;
 }
 
 // Derived from the ontology entity registry (ADR 0012 decision 6). Do not
@@ -42,7 +46,9 @@ function definitions(): readonly ContentResourceDefinition[] {
         ...(declaration.projectShare ? { projectShare: declaration.projectShare } : {}),
         ...(declaration.activePredicate ? { activePredicate: declaration.activePredicate } : {}),
         ...(declaration.ownerOnlyPredicate ? { ownerOnlyPredicate: declaration.ownerOnlyPredicate } : {}),
+        ...(declaration.withheldPredicate ? { withheldPredicate: declaration.withheldPredicate } : {}),
         publishable: declaration.publishable,
+        guarded: declaration.guarded === true,
       };
     });
 }

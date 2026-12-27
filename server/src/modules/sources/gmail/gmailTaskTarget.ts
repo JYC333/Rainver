@@ -13,7 +13,8 @@
  */
 import type { GmailDigestKind, GmailTaskCandidate } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
-import { applicationDailyCheck, dailyCheckText } from "./gmailApplicationCatchUp.js";
+import { applicationDailyCheck } from "./gmailApplicationCatchUp.js";
+import { dailyCheckText } from "./gmailCardText.js";
 import { summaryRuleText } from "./gmailDigestSchedule.js";
 import type { DigestRow } from "./gmailDigests.js";
 import { GMAIL_DIGEST_OWED_SQL } from "./gmailMonitoringHealth.js";
@@ -56,6 +57,8 @@ export async function resolveGmailTaskTarget(db: Queryable, scope: {
   const all = (await db.query<DigestRow & { owed: boolean; shown_live: boolean }>(
     `SELECT d.*,${GMAIL_DIGEST_OWED_SQL} AS owed,${SHOWN_LIVE_SQL} AS shown_live FROM gmail_digests d
       WHERE d.space_id=$1 AND d.owner_user_id=$2 AND d.gmail_connection_id=$3 AND d.project_id=$4 AND d.kind=$5
+        -- The owner's card addresses their personal tasks only: a Project rule on their offer is the Project's (ADR 0040 §1).
+        AND d.ownership='personal'
         AND (${SHOWN_LIVE_SQL} OR ${GMAIL_DIGEST_OWED_SQL} OR d.id=$6)
       ORDER BY d.created_at,d.id`,
     [scope.spaceId, scope.owner, scope.connectionId, scope.projectId, scope.kind, input.digest_id ?? ""])).rows;

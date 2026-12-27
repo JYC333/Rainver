@@ -12,6 +12,7 @@ import {
 } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "./repository.js";
 import type { JobEventRecord, JobRecord } from "./repository.js";
+import { jobsOfWithheldRuns } from "./withheldJobs.js";
 import { jobHandlersPersonRead } from "./personReads.js";
 import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
@@ -95,7 +96,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         limit,
         offset,
       });
-      return reply.send({ items: items.map(jobToOut), total, limit, offset });
+      const withheld = await jobsOfWithheldRuns(dbPool(context.config), items.map((job) => job.id));
+      return reply.send({ items: items.map((job) => jobToOut(job, withheld.has(job.id))), total, limit, offset });
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -113,7 +115,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       if (!job || jobNotFoundForSpace(job, identity.spaceId, identity.userId)) {
         return reply.code(404).send({ detail: "Job not found" });
       }
-      const out = jobToOut(job);
+      const out = jobToOut(job, (await jobsOfWithheldRuns(dbPool(context.config), [job.id])).has(job.id));
       if (job.job_type === PROJECT_SUMMARY_BRIEF_JOB && job.status === "completed") {
         const { releaseProjectSummaryBrief } = await import("../projects/summaryBriefOperation.js");
         const result = await releaseProjectSummaryBrief(dbPool(context.config), identity, job.result_json);
@@ -136,7 +138,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         return reply.code(404).send({ detail: "Job not found" });
       }
       const events = await queue().getEvents(job.id);
-      const hideDiagnostics = hasPrivateJobDiagnostics(job.job_type);
+      const hideDiagnostics = hasPrivateJobDiagnostics(job.job_type) || (await jobsOfWithheldRuns(dbPool(context.config), [job.id])).has(job.id);
       return reply.send(events.map(event => jobEventToOut(event, hideDiagnostics)));
     } catch (error) {
       return sendRouteError(reply, error);
@@ -157,9 +159,9 @@ export function jobNotFoundForSpace(
   return job.space_id !== spaceId || job.user_id !== userId;
 }
 
-export function jobToOut(job: JobRecord): JobOut {
-  const hideDiagnostics = hasPrivateJobDiagnostics(job.job_type);
-  const hideResult = JOB_TYPES_WITH_PRIVATE_RESULTS_AND_DIAGNOSTICS.has(job.job_type)
+export function jobToOut(job: JobRecord, ofWithheldRun = false): JobOut {
+  const hideDiagnostics = ofWithheldRun || hasPrivateJobDiagnostics(job.job_type);
+  const hideResult = ofWithheldRun || JOB_TYPES_WITH_PRIVATE_RESULTS_AND_DIAGNOSTICS.has(job.job_type)
     || JOB_TYPES_WITH_DOMAIN_RESULT_READS.has(job.job_type);
   return {
     id: job.id,

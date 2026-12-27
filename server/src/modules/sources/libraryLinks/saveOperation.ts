@@ -31,7 +31,7 @@ import { PgSourcesRepository } from "../repository.js";
 import { SourceObjectRefusal } from "../sourceObjectErrors.js";
 import { SourceRetentionRefusal } from "../sourceConsent.js";
 import { normalizeUrl } from "../sourceRepositoryMappers.js";
-import { sourceVerdict } from "../../agents/personalModelSources.js";
+import { sourceVerdict } from "../../agents/sourceSpaceEgress.js";
 import { linkContent, linkReaderPath, loadManualLink } from "./linkState.js";
 import { assertLibraryLinkWriter, libraryLinkReader, messageHasLink, messageHasText } from "./turn.js";
 

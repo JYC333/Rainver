@@ -6,7 +6,7 @@ import { recordValue } from "./runRepositoryHelpers.js";
 
 type RunCommand = "execute" | "stop" | "resume" | "abandon" | "finalize" | "steer";
 
-type RunReader = Pick<PgRunRepository, "getVisibleRun">;
+type RunReader = Pick<PgRunRepository, "getVisibleRun" | "getFollowedRun">;
 
 /**
  * The one rule for a command on a Run: the Run is visible to the caller, and
@@ -19,7 +19,9 @@ export async function authorizeRunCommand(
   runId: string,
   command: RunCommand,
 ): Promise<VisibleRunRecord> {
-  const run = await runs.getVisibleRun(identity.spaceId, identity.userId, runId);
+  // What a person asked about a PDF is no Run they can look at, but one they can stop.
+  const run = command === "stop" ? await runs.getFollowedRun(identity.spaceId, identity.userId, runId, { toRead: false })
+    : await runs.getVisibleRun(identity.spaceId, identity.userId, runId);
   if (!run) throw new HttpError(404, "Run not found in this space");
   assertCommandStanding(run, identity, command);
   return run;

@@ -1,10 +1,24 @@
 import {createHash} from 'node:crypto';
-import type {PluginOperationManifest, PluginToolPin} from '@rainver/protocol';
+import type {PluginOperationManifest} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
-import {gmailAgentReadAvailable} from '../sources/gmail/gmailAgentReadAvailability.js';
-import {GMAIL_AGENT_READ_PURPOSE, gmailAgentReadConsentTarget, liveGmailAgentReadConsents, lockGmailConsentConnection} from '../sources/gmail/gmailAgentReadGrants.js';
-import {GMAIL_DIGEST_CONSENT_ID, gmailDigestReadAvailable, liveGmailDigestConsents} from '../sources/gmail/gmailDigests.js';
-import {HttpError} from '../routeUtils/common.js';
+import { requireDatabaseReadAuthority } from "../../db/readAuthority.js";
+import { coreDataToolConsentDescriptor, coreDataToolDescriptor, type CoreDataToolDescriptor } from "./coreDataToolDescriptors.js";
+
+export function coreDataTools(db: Queryable): readonly CoreDataTool[] {
+  return requireDatabaseReadAuthority(db).coreDataTools;
+}
+
+export function coreDataTool(db: Queryable, actionId: string): CoreDataTool | undefined {
+  if (!coreDataToolDescriptor(actionId)) return undefined;
+  const tool = coreDataTools(db).find(tool => tool.pin.action_id === actionId);
+  if (!tool) throw new Error("Core data tool has not been composed for this entry");
+  return tool;
+}
+
+export function coreDataToolByConsentId(db: Queryable, consentId: string): CoreDataTool | undefined {
+  const descriptor = coreDataToolConsentDescriptor(consentId);
+  return descriptor && coreDataTool(db, descriptor.pin.action_id);
+}
 
 /**
  * Core Agent tools that reach personal or sensitive data (ADR 0032). They are
@@ -31,18 +45,7 @@ import {HttpError} from '../routeUtils/common.js';
  * digest read only its scheduled Run (`scheduled`, ADR 0033 phase B), whose
  * consent is given on the owner's confirmation card, never requested.
  */
-export interface CoreDataTool {
-  /** `plugin_data_grants.plugin_id` and the taint's `plugin_id`. */
-  consentId: string;
-  name: string;
-  pin: PluginToolPin;
-  /** The one ADR 0030 scenario whose Runs this tool's consent admits. */
-  origin: 'manual' | 'scheduled';
-  /**
-   * Bound to the consent's Project instead of to an isolated launch and an owner-only audience: no isolation
-   * proof is required, and a shared audience is admitted only while every reader reads that Project.
-   */
-  projectBound: true;
+export interface CoreDataTool extends CoreDataToolDescriptor {
   /** Whether the person may be offered the tool in this conversation now (snapshot and call time). */
   available(db: Queryable, input: {spaceId: string; userId: string; sessionId: string | null; runId?: string | null}): Promise<boolean>;
   /** The owner's live consents that admit this Run (optionally one bound resource), oldest first. */
@@ -52,6 +55,12 @@ export interface CoreDataTool {
    * purpose); refuses when the conversation or resource cannot carry one.
    */
   consentTarget(db: Queryable, input: {spaceId: string; ownerUserId: string; runId: string; bindingId: string | null; lock?: boolean}): Promise<{projectId: string; bindingId: string; generation: number; purpose: string}>;
+  /** The purpose a requested consent is stored under when the request asked for more than reading; `afterConsent` writes the rest. */
+  readPurpose?: string;
+  /** What else the approved request covers, in the approval's transaction; `create` writes another Project consent of the same binding. */
+  afterConsent?(db: Queryable, input: {spaceId: string; ownerUserId: string; projectId: string; bindingId: string; purpose: string}, create: (purpose: string) => Promise<string>): Promise<void>;
+  /** Ends what only stood beside a consent of this owner's that is gone; asked after one is ended and before one is written. */
+  endOrphans?(db: Queryable, input: {spaceId: string; ownerUserId: string}): Promise<void>;
   /**
    * Takes the bound resource's row `FOR SHARE`, whatever its state, and decides nothing: an approval takes it
    * after the Run and before the request row, the order the resource's closing writers keep (resource
@@ -60,58 +69,8 @@ export interface CoreDataTool {
   lockBinding(db: Queryable, input: {spaceId: string; ownerUserId: string; bindingId: string}): Promise<void>;
 }
 
-const TOOLS: readonly CoreDataTool[] = Object.freeze([{
-  consentId: 'core:gmail',
-  name: 'Gmail',
-  pin: {action_id: 'source.gmail.mail.read', action_version: 1, data_class: 'sensitive', side_effects: 'none', gate_class: null},
-  origin: 'manual',
-  projectBound: true,
-  available: gmailAgentReadAvailable,
-  consentTarget: async (db, input) => {
-    const target = await gmailAgentReadConsentTarget(db, {spaceId: input.spaceId, ownerUserId: input.ownerUserId, runId: input.runId, connectionId: input.bindingId, lock: input.lock});
-    return {projectId: target.projectId, bindingId: target.connectionId, generation: target.generation, purpose: GMAIL_AGENT_READ_PURPOSE};
-  },
-  lockBinding: (db, input) => lockGmailConsentConnection(db, {spaceId: input.spaceId, ownerUserId: input.ownerUserId, connectionId: input.bindingId}),
-  consents: (db, input) => liveGmailAgentReadConsents(db, {spaceId: input.spaceId, ownerUserId: input.ownerUserId, runId: input.runId, connectionId: input.bindingId, lock: input.lock}),
-}, {
-  consentId: GMAIL_DIGEST_CONSENT_ID,
-  name: 'Gmail digest',
-  pin: {action_id: 'source.gmail.digest.read', action_version: 1, data_class: 'sensitive', side_effects: 'none', gate_class: null},
-  origin: 'scheduled',
-  projectBound: true,
-  available: gmailDigestReadAvailable,
-  // Given only on the owner's digest confirmation card (`gmail_digest_create`); never requested from a Run.
-  consentTarget: async () => { throw new HttpError(409, 'A digest is confirmed on its own card in the conversation it delivers to'); },
-  lockBinding: (db, input) => lockGmailConsentConnection(db, {spaceId: input.spaceId, ownerUserId: input.ownerUserId, connectionId: input.bindingId}),
-  consents: (db, input) => liveGmailDigestConsents(db, {spaceId: input.spaceId, ownerUserId: input.ownerUserId, runId: input.runId, lock: input.lock}),
-}]);
-
-/** Every core data tool, for a caller asking whether any is offered in a conversation. */
-export function coreDataTools(): readonly CoreDataTool[] {
-  return TOOLS;
-}
-
-export function coreDataTool(actionId: string): CoreDataTool | undefined {
-  return TOOLS.find(tool => tool.pin.action_id === actionId);
-}
-
-export function coreDataToolByConsentId(consentId: string): CoreDataTool | undefined {
-  return TOOLS.find(tool => tool.consentId === consentId);
-}
-
-/** Consent ids of the Project-bound core tools: their reads stay in the Project and require no isolated launch. */
-export function projectBoundConsentIds(): string[] {
-  return TOOLS.filter(tool => tool.projectBound).map(tool => tool.consentId);
-}
-
-/** Whether a frozen pin is a Project-bound core tool's (not a plugin's sensitive tool). */
-export function projectBoundPin(actionId: string, pin: unknown): boolean {
-  const tool = coreDataTool(actionId);
-  return !!tool?.projectBound && !!pin && typeof pin === 'object' && (pin as {data_class?: unknown}).data_class === tool.pin.data_class;
-}
-
 /** The pin a consent freezes, as the one-operation "manifest" ADR 0030's expansion reads. */
-export function coreDataToolManifest(tool: CoreDataTool): PluginOperationManifest {
+export function coreDataToolManifest(tool: CoreDataToolDescriptor): PluginOperationManifest {
   return {
     id: tool.consentId, version: String(tool.pin.action_version), name: tool.name,
     operations: [{id: tool.pin.action_id, version: tool.pin.action_version, kind: 'query', data_class: tool.pin.data_class, side_effects: tool.pin.side_effects, gate_class: tool.pin.gate_class}],
@@ -119,6 +78,6 @@ export function coreDataToolManifest(tool: CoreDataTool): PluginOperationManifes
 }
 
 /** Contract identity of a core tool: changes exactly when its pin changes, so a changed tool needs re-consent. */
-export function coreDataToolIdentity(tool: CoreDataTool): string {
+export function coreDataToolIdentity(tool: CoreDataToolDescriptor): string {
   return createHash('sha256').update(JSON.stringify(tool.pin)).digest('hex');
 }

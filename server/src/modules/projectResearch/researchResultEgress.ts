@@ -2,10 +2,10 @@ import {assertResearchArtifactReadable} from './reportAccess.js';
 import {researchInputLineageRefs} from './researchInputLineage.js';
 import { HttpError,objectValue,type Queryable } from "../routeUtils/common.js";
 import type { RunRecord } from "../runs/repository.js";
-import { assertReadingRunEgress } from "../sources/index.js";
+import { assertReadingConnectionEgress } from "../sources/readingMethods/connectionEgress.js";
 import { loadSourceConnectionIdsForTargets,sourceConnectionIdsFromMetadata } from "../retrieval/sourcePolicy.js";
-import { lineageConnectionIds } from "../retrieval/objectSourceConnections.js";
-import { researchReportSources } from "./researchReportSources.js";
+import { lineageConnectionIds } from "../retrieval/objectLineageRead.js";
+import { researchReportSources } from "./researchReportCitations.js";
 /** A person's read entitlement is not permission to copy Sources into a model.
  * Resolve original provenance and use the Run's fixed destination owner gate. */
 export async function assertResearchResultRunEgress(db:Queryable,run:RunRecord,operationId:string):Promise<void>{
@@ -25,7 +25,7 @@ export async function assertResearchResultRunEgress(db:Queryable,run:RunRecord,o
  }
  // Input Notes and Artifacts answer with their whole lineage, resolved once for every origin (refused when unverifiable).
  for(const id of await lineageConnectionIds(db,run.space_id,lineageRefs))connections.add(id);
- for(const connection of [...connections].sort())await assertReadingRunEgress(db,run,connection);
+ for(const connection of [...connections].sort())await assertReadingConnectionEgress(db,run,connection);
 }
 /** One proven origin's Sources, and the input Notes/Artifacts whose whole lineage answers too; the Run's egress gate is applied once to the union. */
 async function collectOperationSources(db:Queryable,run:RunRecord,operationId:string,operation:{progress_json:unknown;research_call_json:unknown},connections:Set<string>,lineageRefs:Array<{resource_type:string;id:string}>):Promise<void>{

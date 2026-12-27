@@ -23,6 +23,16 @@ export function nativeSourceText(t: Translate, copy: NativeSourceCopy | null): {
   }
   const { installation } = copy
   const values = { host: copy.hostName, runtime: copy.runtimeName, count: installation.native_model_count ?? 0 }
+  if (installation.native_account) {
+    const { label, disabled, identity_mismatch, identity_unconfirmed } = installation.native_account
+    const state = disabled ? 'disabled' : identity_mismatch ? 'mismatch' : identity_unconfirmed ? 'unconfirmed' : installation.logged_in ? 'signed_in' : installation.logged_in === false ? 'signed_out' : null
+    const usable = state === 'signed_in' || state === null
+    return {
+      label: t(`native_accounts.source_${state ?? 'signed_in'}`, { ...values, name: label }),
+      hint: t(usable ? 'native_accounts.source_hint' : state === 'signed_out' ? 'model_source.native_signed_out_hint' : 'native_accounts.source_blocked_hint', values),
+      tone: usable ? 'ok' : 'signed_out',
+    }
+  }
   if (installation.login_unshareable) {
     return {
       label: t('model_source.native_free_label', values),

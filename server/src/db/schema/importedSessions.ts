@@ -15,10 +15,8 @@ import {
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
-import { projectFolders } from "./projectFolders.js";
+import { projectFolders, projects, workspaceLocations } from "./coreSchemaTables.js";
 import { hosts } from "./hosts.js";
-import { workspaceLocations } from "./workspaceLocations.js";
 
 /**
  * Sessions a person had with their own coding CLI in a folder, outside

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Pool } from "pg";
 import { PgKnowledgeRepository } from "../src/modules/knowledge/repository.js";
-import { projectFoldersModule } from "../src/modules/projectFolders/index.js";
+import { projectFoldersModule } from "../src/modules/projectFolders/routeModule.js";
 import { __setProjectFolderIdentityForTests } from "../src/modules/projectFolders/routes.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { loadConfig } from "../src/config.js";
@@ -641,6 +641,26 @@ describe("Project Folder database invariants", () => {
       );
       await expect(repo.getTree({ spaceId: SPACE, userId: "dededede-dede-4ded-8ded-dededededede" }, PROJECT, folderId))
         .rejects.toMatchObject({ statusCode: 403, responseBody: { code: "host_not_owned" } });
+      // Searching a Folder is reading its directories: the same machine-owner rule, asked of the same Host read.
+      await expect(repo.searchFiles({ spaceId: SPACE, userId: "dededede-dede-4ded-8ded-dededededede" }, PROJECT, folderId, "plan"))
+        .rejects.toMatchObject({ statusCode: 403, responseBody: { code: "host_not_owned" } });
+      expect(request).toHaveBeenCalledTimes(4);
+      request.mockResolvedValueOnce({ ok: true, kind: "tree", result: { name: "repo", path: ".", type: "dir", children: [
+        { name: "docs", path: "docs", type: "dir" }, { name: "plan.md", path: "plan.md", type: "file", size: 3 }] } } as FolderReadResult)
+        .mockResolvedValueOnce({ ok: true, kind: "tree", result: { name: "docs", path: "docs", type: "dir", children: [
+          { name: "launch-plan.md", path: "docs/launch-plan.md", type: "file", size: 4 }] } } as FolderReadResult);
+      await expect(repo.searchFiles(identity, PROJECT, folderId, "PLAN")).resolves.toEqual({ incomplete: false, items: [
+        { path: "plan.md", name: "plan.md", size: 3 }, { path: "docs/launch-plan.md", name: "launch-plan.md", size: 4 }] });
+      // The reader leaves while the machine is still answering: that one read is cancelled and no other is sent.
+      const gone = new AbortController();
+      const sent = request.mock.calls.length;
+      request.mockImplementationOnce((_hostId, _frame, signal) => new Promise((_, reject) => {
+        signal!.addEventListener("abort", () => reject(new Error("folder read cancelled")), { once: true });
+        gone.abort(new Error("reader left"));
+      }));
+      await expect(repo.searchFiles(identity, PROJECT, folderId, "PLAN", gone.signal)).rejects.toThrow();
+      expect(request.mock.calls.length).toBe(sent + 1);
+      expect(request.mock.calls.at(-1)![2]!.aborted).toBe(true);
       request.mockResolvedValueOnce({ ok: false, error: "path_forbidden", message: "blocked" });
       await expect(repo.getFile(identity, PROJECT, folderId, "README.md"))
         .rejects.toMatchObject({ statusCode: 403, responseBody: { code: "path_forbidden" } });

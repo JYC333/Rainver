@@ -5,9 +5,10 @@ import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
 import {discoverMonitorParent,lockMonitorParent,SourceMonitorScopeConflict} from '../sources/sourceMonitorParent.js';
 import {SourceBackfillMutationError} from '../sources/sourceBackfillErrors.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from './access.js';
+import {assertProjectWriter,assertProjectWriterForMutation} from './access.js';
 import {ProjectSourceProposalService} from './projectSourceProposalService.js';
 import {ProjectSourceMutationError} from './projectSourceMutationError.js';
+import { lockActiveProjectForOperation } from './operationPlacement.js';
 type Input={project_id:string;binding_id:string};
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 async function discover(db:Queryable,i:Input,a:OperationActor){
@@ -19,7 +20,7 @@ export function projectSourceProposalRegistrations(definitions:ReadonlyMap<strin
  async resolve(db,raw,a){const i=raw as Input,closure=await discover(db,i,a);return {authority:`project:${i.project_id}`,targets:{project_id:i.project_id,binding_id:i.binding_id,source_channel_id:closure.binding.source_channel_id,source_connection_id:closure.parent.id},resourceType:'source_backfill_plan',resourceId:null,closure};},
  async authorize(db,raw,a,scope){const i=raw as Input,before=(scope as typeof scope&{closure:Awaited<ReturnType<typeof discover>>}).closure,p=person(a);
   await assertProjectWriter(db,a.space_id,i.project_id,p.userId,{allowArchived:true});
-  for(const id of [...new Set([i.project_id,before.parent.project_id].filter((v):v is string=>!!v))].sort()){try{await lockActiveProjectForMutation(db,a.space_id,id);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'projects');throw e;}await assertProjectWriterForMutation(db,a.space_id,id,p.userId);}
+  for(const id of [...new Set([i.project_id,before.parent.project_id].filter((v):v is string=>!!v))].sort()){await lockActiveProjectForOperation(db,a.space_id,id,'projects');await assertProjectWriterForMutation(db,a.space_id,id,p.userId);}
   await lockMonitorParent(db,p,before.parent);
   // The expected Source parent is already locked. Recheck the channel under
   // that parent without discovering or acquiring a different parent lock late.

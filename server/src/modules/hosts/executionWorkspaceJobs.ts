@@ -1,3 +1,4 @@
+import {advanceRegression,REGRESSION_JOB} from './workspaceRegression.js';
 import {configureWorkspaceRetention} from './workspaceRetention.js';
 import {registerWorkspaceBranchAlignJob} from '../projectFolders/workspaceBranchAlign.js';
 import {deferIfSourceReleasePending} from './workspaceSourceFence.js';
@@ -5,10 +6,15 @@ import {processNativeWorkspaceRequest} from './workspaceNativeIntegration.js';
 import {freezeSubmittedWorkspaceCommit} from '../projectFolders/workspaceCommitSubmission.js';
 import {workspaceCheckpointRunSettledSql} from '../projectFolders/workspacePolicy.js';
 import {workspaceLocationFrame} from './workspaceLocation.js';
-import {enqueueWorkspaceIntegration} from './workspaceIntegrations.js';
-import {enqueueWorkspaceCleanup,registerWorkspaceCleanupJobs} from './workspaceCleanup.js';
+import {enqueueWorkspaceIntegration} from './workspaceIntegrationQueue.js';
+import {advanceQuarantineReview} from './workspaceQuarantine.js';
+import {enqueueWorkspaceCleanup,advanceWorkspaceCleanup} from './workspaceCleanup.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {checkpointWorkspaceRun} from './workspaceCheckpoints.js';
+import {MERGE_CHECK_JOB} from '../projectFolders/workspaceMergeCheck.js';
+import {advanceMergeCheck} from './workspaceMergeCheckJob.js';
+import {PREVERIFICATION_JOB} from '../projectFolders/workspacePreverification.js';
+import {advancePreverification} from './workspacePreverificationJob.js';
 export {checkpointWorkspaceRun} from './workspaceCheckpoints.js';
 import {AgentGroupRunLifecycleProjector} from '../agentGroups/lifecycleProjector.js';
 import {randomUUID} from 'node:crypto';
@@ -96,8 +102,12 @@ export async function completeExecutionWorkspace(db:Queryable,config:ServerConfi
 export function registerExecutionWorkspaceJobs(registry:JobHandlerRegistry,config:ServerConfig,hosts=sharedHostConnectionRegistry){
  if(!config.databaseUrl)return;
  const db=getDbPool(config.databaseUrl);
- configureWorkspaceRetention(config);
- registerWorkspaceCleanupJobs(registry,db,hosts,config.workspaceRoot);
+ registry.registerWorkerSetup(() => configureWorkspaceRetention(config));
+ registry.register('execution_workspace_cleanup',async job=>{
+  if(!job.user_id)throw new Error('workspace_cleanup_actor_missing');
+  if(job.payload.resource_key==='quarantine_review')return advanceQuarantineReview(db,String(job.payload.workspace_id),String(job.payload.operation_id),job.user_id,hosts,config.workspaceRoot);
+  return advanceWorkspaceCleanup(db,String(job.payload.workspace_id),String(job.payload.resource_key),String(job.payload.operation_id),job.user_id,hosts,config.workspaceRoot);
+ });
  registerWorkspaceBranchAlignJob(registry,db,config,hosts);
  registry.register('execution_workspace_parent_reconcile',async job=>{
   const run=await new PgRunRepository(db).getRun(job.space_id,String(job.payload.run_id));
@@ -119,6 +129,9 @@ export function registerExecutionWorkspaceJobs(registry:JobHandlerRegistry,confi
   if(parent)await new AgentGroupRunLifecycleProjector(db,config).queueDelegatedChildren(parent);
   return {checkpointed:true};
  });
+ registry.register(REGRESSION_JOB,(job,signal)=>advanceRegression(db,config,job,hosts,signal));
+ registry.register(PREVERIFICATION_JOB,job=>advancePreverification(db,config,job,hosts));
+ registry.register(MERGE_CHECK_JOB,job=>advanceMergeCheck(db,config,job,hosts));
  registry.register('execution_workspace_complete',job=>completeExecutionWorkspace(db,config,hosts,job));
  registry.register('execution_workspace_native_integrate',async job=>{await processNativeWorkspaceRequest(db,config,String(job.payload.change_set_id),job.space_id,String(job.payload.request_id),hosts);return {processed:true};});
 }

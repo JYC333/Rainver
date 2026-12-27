@@ -23,6 +23,7 @@ import type { ServerConfig } from "../../../config.js";
 import { getDbPool } from "../../../db/pool.js";
 import { lockActivePerson } from "../../access/activePerson.js";
 import { canReadProject } from "../../projects/access.js";
+import { projectReadAccessSql } from "../../access/contentAccessSql.js";
 import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import type { RunRecord } from "../../runs/repository.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
@@ -75,7 +76,7 @@ export function explainGmailMailbox(status: GmailMailboxSyncStatus): string {
       : status.last_error_code === "gmail_connection_inactive" ? "Nothing is monitored on this mailbox: its owner disconnected it. Reconnecting under Connectors → Gmail restores on-demand reads; nothing that ended restarts by itself."
       : status.last_error_code !== null && GMAIL_OPERATOR_CODES.has(status.last_error_code) ? `Nothing is monitored on this mailbox now.${operator}`
       : owed > 0
-      ? `The mailbox is connected, but nothing is monitored on it now: ${owed === 1 ? "an automatic application update" : `${owed} automatic application updates`} ended when Google refused the earlier connection, and reconnecting does not restart ${owed === 1 ? "it" : "them"}. To resume a shared rule on a mailbox offered to its Project, recover it with schedule.update in that Project's conversation; otherwise confirm a new card there. Reading mail on request works meanwhile.`
+      ? `The mailbox is connected, but nothing is monitored on it now: ${owed === 1 ? "an automatic application update" : `${owed} automatic application updates`} ended when Google refused the earlier connection, and reconnecting does not restart ${owed === 1 ? "it" : "them"}. Only you set each up again: in its Project's conversation, schedule.update with its id drafts your card to confirm. Reading mail on request works meanwhile.`
       : "Nothing is monitored on this mailbox: no active new-mail monitor or application update. That is not a fault.";
     case "stopped": return (status.last_error_code === "gmail_reauth_required" ? "Stopped. Google no longer accepts this mailbox's connection." : "Stopped. The owner disconnected this mailbox.") + " The owner reconnects it under Connectors → Gmail. Application updates that ended with it need a new card.";
     case "starting": return `Just started. ${last}${failed}${limit}${next} Whether it is real-time is known after the first check.`;
@@ -128,6 +129,8 @@ export function explainSharedMonitoring(monitoring: GmailSharedMonitoring | null
 }
 
 /** What the conversation tool lists at most per section; past that `truncated` names the section. */
+/** The most Projects whose shared rules one Space-wide read lists; past it the read says it was truncated. */
+const GMAIL_SCOPE_PROJECTS = 200;
 export const GMAIL_STATUS_LIMITS = Object.freeze({ mailboxes: 20, applicationUpdates: 20, projectAutomations: GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX });
 export type GmailStatusSection = "mailboxes" | "application_updates" | "project_automations";
 type MailboxEntry = NonNullable<GmailMonitoringStatusResult["mailboxes"]>[number];
@@ -167,10 +170,16 @@ export async function readGmailMonitoringState(db: Queryable, config: ServerConf
     } else {
       try { await lockActivePerson(tx, spaceId, subject.person); } catch { return null; }
       person = subject.person;
-      turn = subject.projectId && await canReadProject(tx, spaceId, subject.projectId, person) ? { projectId: subject.projectId } : null;
+      // An explicit Project the person does not read (left, deleted, never a member) answers nothing — never their
+      // Space-wide state in its place.
+      if (subject.projectId && !await canReadProject(tx, spaceId, subject.projectId, person)) return null;
+      turn = subject.projectId ? { projectId: subject.projectId } : null;
       alone = true;
     }
     if (!person) return null;
+    // The Agent answering a Run: what it may offer to do is the person's decision intersected with that Agent (ADR 0040 §1).
+    const agentId = typeof subject === "string"
+      ? (await tx.query<{ agent_id: string | null }>(`SELECT agent_id FROM runs WHERE id=$1 AND space_id=$2`, [subject, spaceId])).rows[0]?.agent_id ?? null : null;
     const truncated: GmailStatusSection[] = [];
     // Every connection of the person in this Space, also one only read on demand or for summaries (no cursor row): its
     // authorization can fail too, and saying nothing about it would read as "fine".
@@ -202,6 +211,7 @@ export async function readGmailMonitoringState(db: Queryable, config: ServerConf
               (d.status='ended' AND ${gmailDigestReplacedSql(alone ? "owner" : "shared")}) AS replaced
          FROM gmail_digests d JOIN gmail_connections c ON c.id=d.gmail_connection_id JOIN projects p ON p.id=d.project_id
         WHERE d.space_id=$1 AND d.owner_user_id=$2 AND ($3::varchar IS NULL OR d.project_id=$3) AND d.kind='application'
+          AND ${projectReadAccessSql("d.space_id", "d.project_id", "$2")}
           AND ($4::boolean OR d.notice_session_id IS NOT NULL)
           AND (d.status<>'ended' OR d.ended_at>now()-make_interval(days=>$5))
         ORDER BY (d.status='ended'),d.created_at DESC,d.id LIMIT $6`,
@@ -232,38 +242,52 @@ export async function readGmailMonitoringState(db: Queryable, config: ServerConf
       });
     }
     const others: UpdateStatus[] = [];
-    if (turn) {
-      const scope = { spaceId, userId: person, projectId: turn.projectId, excludeOwnerUserId: person };
+    // The Projects whose shared rules are listed: the turn's own; for the person's Space-wide view (no Project), every
+    // Project they read now — each read through that Project's own read rule, so leaving one removes its rules at once.
+    // A private non-Project Run lists none (its audience is the person's own work).
+    const scopes: { projectId: string; name: string | null }[] = turn ? [{ projectId: turn.projectId, name: null }]
+      : typeof subject !== "string" && !subject.projectId ? (await tx.query<{ id: string; name: string }>(
+        `SELECT p.id,p.name FROM projects p WHERE p.space_id=$1 AND p.deleted_at IS NULL AND ${projectReadAccessSql("p.space_id", "p.id", "$2")}
+          AND EXISTS (SELECT 1 FROM gmail_digests d WHERE d.space_id=p.space_id AND d.project_id=p.id AND d.kind='application')
+          ORDER BY p.id LIMIT $3`, [spaceId, person, GMAIL_SCOPE_PROJECTS + 1])).rows.map((row) => ({ projectId: row.id, name: row.name })) : [];
+    // More Projects than one read covers: said, never silently left out.
+    if (scopes.length > GMAIL_SCOPE_PROJECTS) { scopes.length = GMAIL_SCOPE_PROJECTS; truncated.push("project_automations"); }
+    // The person's own rules are above; the Project's rules on their mailbox are listed once, there.
+    const listed = new Set(updates.map((rule) => rule.digest_id));
+    let cut = false;
+    for (const scopeOf of scopes) {
+      const roomLeft = limits.projectAutomations - others.length;
+      if (roomLeft <= 0) { cut = true; break; }
+      const scope = { spaceId, userId: person, projectId: scopeOf.projectId, excludeOwnerUserId: person };
+      const named = scopeOf.name !== null ? { project_name: scopeOf.name.slice(0, 512) } : {};
       // Live ones first; shared automations that stopped stay visible as ended, so "none" is never said of one that
       // needs its owner. Together they keep to one bound.
-      const live = await listProjectApplicationAutomations(tx, config, { ...scope, limit: limits.projectAutomations + 1 }) ?? [];
-      const room = Math.max(0, limits.projectAutomations - live.length);
-      const ended = await listProjectEndedApplicationAutomations(tx, { ...scope, limit: room + 1 }) ?? [];
-      if (live.length > limits.projectAutomations || ended.length > room) truncated.push("project_automations");
-      for (const row of live.slice(0, limits.projectAutomations)) others.push({
-        digest_id: row.digest_id, owner_name: row.owner_name, status: row.status, results_to: "shared", monitoring: row.monitoring,
-        processing: row.last_run?.status === "running", last_completed_at: row.last_delivered_at, failure_count: row.failure_count,
-        last_error_code: row.last_error_code, retry_at: row.retry_at, explanation: explainSharedMonitoring(row.monitoring, row),
-      });
+      const live = (await listProjectApplicationAutomations(tx, config, { ...scope, agentId, limit: roomLeft + 1 }) ?? []).filter((row) => !listed.has(row.digest_id));
+      const room = Math.max(0, roomLeft - live.length);
+      const ended = (await listProjectEndedApplicationAutomations(tx, { ...scope, limit: room + 1 }) ?? []).filter((row) => !listed.has(row.digest_id));
+      if (live.length > roomLeft || ended.length > room) cut = true;
+      for (const row of live.slice(0, roomLeft)) {
+        listed.add(row.digest_id);
+        others.push({
+          digest_id: row.digest_id, owner_name: row.owner_name, status: row.status, results_to: "shared", monitoring: row.monitoring, ...named,
+          processing: row.last_run?.status === "running", last_completed_at: row.last_delivered_at, failure_count: row.failure_count,
+          last_error_code: row.last_error_code, retry_at: row.retry_at, explanation: explainSharedMonitoring(row.monitoring, row),
+        });
+      }
       for (const row of ended.slice(0, room)) {
+        listed.add(row.digest_id);
         const cause: GmailEndedCause = row.action === "stopped" ? "stopped" : "authorization_lost";
         // No time, count or round: that it ended, whose it was, why, and what its owner has to do.
-        others.push({ digest_id: row.digest_id, owner_name: row.owner_name, status: "ended", ended_cause: cause, results_to: "shared", monitoring: null,
+        others.push({ digest_id: row.digest_id, owner_name: row.owner_name, status: "ended", ended_cause: cause, results_to: "shared", monitoring: null, ...named,
           processing: false, last_completed_at: null, failure_count: 0, last_error_code: row.reason, retry_at: null,
-          explanation: explainEndedRule(cause, row.action === "owner_new_card", true) });
+          explanation: row.ownership === "project"
+            ? row.reason === "gmail_mailbox_forgotten"
+              ? "This Project rule ended when its mailbox's owner removed the mailbox from Rainver; its results stay with the Project and nothing restarts it. A Project editor can set up a new rule on another offered mailbox."
+              : "This Project rule was stopped by a Project editor; its results stay with the Project and nothing restarts it. A Project editor can set up a new rule."
+            : explainEndedRule(cause, row.action === "owner_new_card", true) });
       }
     }
-    if (turn) {
-      const candidates = [...updates, ...others].filter((rule) => rule.results_to === "shared" && rule.ended_cause === "authorization_lost");
-      if (candidates.length) {
-        const { coveredGmailRecoveries } = await import("../../projectResources/gmailApplicationUse.js");
-        const covered = await coveredGmailRecoveries(tx, spaceId, turn.projectId, person, candidates.map((rule) => rule.digest_id));
-        for (const rule of candidates) if (covered.has(rule.digest_id)) {
-          rule.can_recover = true;
-          rule.explanation = "This rule ended. The current Project offer covers you. Call schedule.update with this id and the requested schedule to restore it in its original shared conversation. No new owner approval is needed. Access is checked again when you act.";
-        }
-      }
-    }
+    if (cut && !truncated.includes("project_automations")) truncated.push("project_automations");
     // The fault history is the owner's: only where nobody else reads.
     const faults = alone ? await listGmailConnectionFaults(tx, connections, 5) : new Map<string, GmailConnectionFault[]>();
     const mailboxes = !alone ? undefined : connections.flatMap((id): (MailboxEntry & { connection_id: string })[] => {
@@ -316,10 +340,10 @@ export function explainEndedRule(cause: GmailEndedCause, mailboxConnected: boole
   if (cause === "replaced") return "Ended and replaced by a newer automation for this Project, which is listed on its own. Nothing is owed for this one.";
   if (cause === "stopped") return "Ended, and nothing is owed: its owner stopped it, disconnected the mailbox, turned Agent reads off or withdrew the permission (also after an earlier Google refusal), or no longer has access to this Project. Nothing restarts it by itself; it starts again only when set up as a new automation.";
   if (!mailboxConnected) return shared
-    ? "Ended: Google no longer accepts the mailbox. Nothing is updated from it until its owner reconnects it and confirms a new card (or offers the reconnected mailbox to this Project so schedule.update can recover it); reconnecting alone restarts nothing."
+    ? "Ended: Google no longer accepts the mailbox. Nothing is updated from it until its owner reconnects it and confirms a new card; reconnecting alone restarts nothing, and nobody else can set it up again."
     : "Ended: Google no longer accepts the mailbox. Nothing is updated from it until its owner reconnects it and confirms a new card.";
   return shared
-    ? "Ended when Google refused the earlier connection of the mailbox. The mailbox is connected again, which does not restart it by itself: a Project writer covered by an active Project offer for this reconnected mailbox can recover it with schedule.update (without a new owner card); otherwise schedule.update sends a private approval request to the mailbox owner, or the owner confirms a new card in this Project's conversation."
+    ? "Ended when Google refused the earlier connection of the mailbox. The mailbox is connected again, which does not restart it: only its owner sets it up again, on their own card in this Project's conversation. Someone who edits this Project may instead set up a new Project rule on a mailbox offered to it."
     : "Ended when Google refused the earlier connection of the mailbox. The mailbox is connected again, but that does not restart it: its owner confirms a new card in this Project's conversation.";
 }
 
@@ -343,7 +367,7 @@ function unmonitoredMailbox(row: UnmonitoredRow, history?: { last_success_at: st
   const code = row.status === "reauth_required" ? "gmail_reauth_required" : row.status !== "active" ? "gmail_connection_inactive"
     : row.open_fault_code && /^gmail_[a-z_]{1,58}$/.test(row.open_fault_code) ? row.open_fault_code : null;
   const owed = row.reauth_ended;
-  const newCard = owed > 0 ? ` ${owed === 1 ? "An automatic application update" : `${owed} automatic application updates`} ended with the earlier authorization and ${owed === 1 ? "is" : "are"} not restarted by reconnecting alone (recover a shared rule under a live Project offer with schedule.update, or confirm a new card from the owner).` : "";
+  const newCard = owed > 0 ? ` ${owed === 1 ? "An automatic application update" : `${owed} automatic application updates`} ended with the earlier authorization and ${owed === 1 ? "is" : "are"} not restarted by reconnecting alone: the owner sets each up again on their own card (schedule.update with its id in its Project's conversation).` : "";
   const paused = row.paused_monitors > 0
     ? ` ${row.paused_monitors === 1 ? "A new-mail monitor is" : `${row.paused_monitors} new-mail monitors are`} paused by the owner: ${row.paused_monitors === 1 ? "it checks" : "they check"} nothing until resumed under Connectors → Gmail${code === "gmail_reauth_required" || code === "gmail_connection_inactive" ? ", after reconnecting" : ""}.` : "";
   const was = history ? ` It was monitored before${history.last_success_at ? `; its last successful check was ${history.last_success_at}` : ""}.` : "";
@@ -373,11 +397,11 @@ function nextStep(found: { alone: boolean; project: boolean; mailboxes: number; 
   if (found.project) parts.push("For shared new mail and daily checks call project.resource_grant.list with {}. Only a current matching pending request awaits approval. A missing personal mailbox or rule says nothing about shared Gmail. Use one shared application rule with fallback_check, never a personal reminder for this work.");
   if (found.alone && !found.mailboxes && !found.project) parts.push("This person has no Gmail mailbox connected in this Space.");
   if (found.unmonitored) parts.push("A mailbox with monitored false is not checked for new mail now (read only on demand or for summaries, or its monitoring ended or is paused): never call it monitored, real-time or scheduled, and its last_success_at is history. Its last_error_code and faults still say whether its authorization works and what its owner or the operator has to do.");
-  if (!found.alone) parts.push("Others read this conversation, so this covers this Project's application updates whose results are shared with it, without mailbox address, message counts or mailbox times. The person's own mailboxes, new-mail monitors, private application updates and those details are shown to them alone in an owner-only status panel under your reply in this conversation, where they can also pause, resume or delete their monitors; you do not see it. Tell them to look there, never to move to a private conversation, and never guess what it shows.");
+  if (!found.alone) parts.push("Others read this conversation, so this covers this Project's application updates whose results are shared with it, without mailbox address, message counts or mailbox times. The person's own mailboxes, new-mail monitors, private application updates and those details are shown to them alone in an owner-only status panel under your reply in this conversation, where they can also pause, resume or delete their monitors; you do not see it. Mention the panel only for personal monitoring questions. Never guess what it shows.");
   if (!found.updates && !found.others && found.project) parts.push("No application updates are visible here. Another member's private automation is not shown. For a new rule on an offered mailbox check scope and use source.gmail.application_updates.project_create.");
-  if (found.others) parts.push("For another member's shared rule, editors change timing, pause, resume or run it with schedule.* (no card), and recover an authorization_lost rule after reconnect with schedule.update (direct under a live Project offer, else private owner request).");
-  if (found.updates) parts.push("To change missed-mail checks to any time rule, use schedule.update (in place when live; recovers authorization_lost shared rules under a live Project offer; else drafts the owner's card) or source.gmail.application_updates.propose with fallback_check. Never pause it for that; a paused rule stays paused.");
-  if (found.updates || found.others) parts.push("ended_cause: authorization_lost needs reconnect first if stopped, then schedule.update under a live Project offer or owner approval/new card (reconnect alone restarts nothing); stopped and replaced owe nothing.");
+  if (found.others) parts.push("A Project rule listed here is changed (timing, pause, resume, run) with schedule.* by those who may manage this Project's rules (no card). Another member's own rule, live or ended, is changed and set up again only by that member: say so instead of trying.");
+  if (found.updates) parts.push("To change missed-mail checks to any time rule, use schedule.update (in place when live; for the person's own ended authorization_lost rule it drafts their card) or source.gmail.application_updates.propose with fallback_check. Never pause it for that; a paused rule stays paused.");
+  if (found.updates || found.others) parts.push("ended_cause: authorization_lost needs its owner to reconnect first if the mailbox is stopped, then the owner's own new card (schedule.update with its id in the owner's turn); reconnecting alone restarts nothing and nobody else can set it up again; stopped and replaced owe nothing.");
   if (found.faults) parts.push("faults is the mailbox's own history, kept after it recovered: name each with its time, what it stopped, how it ended (automatic = a later attempt succeeded by itself; reconnected = the owner signed in again) and its next_step. A fault without an entry was not observed: do not guess an older cause.");
   if (found.truncated) parts.push("truncated names sections with more entries than this answer lists: say that more exist, and use monitoring.status.list with categories gmail_mailbox or gmail_application_update to page through them.");
   parts.push("last_completed_at is the last finished processing round, not proof that an application changed. Checking this read no mail and needs no Gmail permission. For a stopped mailbox or a rule paused for a reason, its owner reconnects under Connectors → Gmail or confirms a new card. For any other monitoring, schedule or automatic follow-up (Project monitoring, Automations, Sources, reminders), call monitoring.status.list.");

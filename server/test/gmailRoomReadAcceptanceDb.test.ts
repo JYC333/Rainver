@@ -1,6 +1,6 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { runTool as callRunTool } from "./support/runTool.js";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,7 +14,7 @@ import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { JobWorker } from "../src/modules/jobs/worker.js";
 import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
 import { PluginDataGrantRepository } from "../src/modules/plugins/dataGrantRepository.js";
-import { PluginHost } from "../src/modules/plugins/host/index.js";
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { migrateOperationPlugin } from "../src/modules/plugins/operationMigrations.js";
 import { pluginServiceFor } from "../src/modules/plugins/service.js";
 import { policyModule } from "../src/modules/policy/index.js";
@@ -23,18 +23,18 @@ import { RoomService } from "../src/modules/rooms/service.js";
 import { RuntimeContextPolicyRepository } from "../src/modules/policy/runtimeContextPolicyRepository.js";
 import { syncBuiltinPrompts } from "../src/modules/prompts/builtins.js";
 import { registerAgentRunHandler } from "../src/modules/runs/agentRunHandler.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { sensitiveConversationReads } from "../src/modules/runs/contextTaint.js";
 import { ConversationExecutionContextService } from "../src/modules/sessions/executionContextService.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
-import { sourcesModule } from "../src/modules/sources/index.js";
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import { assertGmailAgentReadUrl } from "../src/modules/sources/gmail/gmailAgentReadContract.js";
 import { assertGmailDigestReadUrl } from "../src/modules/sources/gmail/gmailDigestReads.js";
 import { assertGmailSyncUrl } from "../src/modules/sources/gmail/gmailSyncContract.js";
 import { __setGmailSyncGuardForTests, syncGmailMailbox } from "../src/modules/sources/gmail/gmailMailboxSync.js";
-import { startDueGmailDigests } from "../src/modules/sources/gmail/gmailDigests.js";
+import { runGmailDigestHeartbeat as startDueGmailDigests } from "../src/modules/scheduler/gmailDigestHeartbeat.js";
 import { __setGmailOAuthGuardForTests } from "../src/modules/sources/gmail/gmailOAuthTransport.js";
 import { __setGmailProfileGuardForTests } from "../src/modules/sources/gmail/gmailOAuthFlow.js";
 import { __setGmailReadGuardForTests } from "../src/modules/sources/gmail/gmailMailReads.js";
@@ -134,9 +134,10 @@ beforeEach(async () => {
     GMAIL_OAUTH_REDIRECT_URI: "http://localhost:3000/api/v1/sources/gmail/oauth/callback",
   });
   // The Host with a logged-in CLI installation (no model channel needed or used).
+  // Nothing beats for it here, and the first case can outlast the 45 s stale window on a loaded machine.
   await db.pool.query(`INSERT INTO machines (id,owner_user_id,display_name,device_kind,created_at,updated_at) VALUES ($1,NULL,'Server','server',now(),now())`, [hostId]);
   await db.pool.query(`INSERT INTO hosts (id,owner_user_id,machine_id,name,kind,environment_kind,status,capabilities_json,last_heartbeat_at,created_at,updated_at)
-    VALUES ($1,NULL,$1,'Server','server','server','online',$2::jsonb,now(),now(),now())`, [hostId, JSON.stringify({
+    VALUES ($1,NULL,$1,'Server','server','server','online',$2::jsonb,now()+interval '1 day',now(),now())`, [hostId, JSON.stringify({
     execution_workspaces: { version: 2 }, runtimes: [], versions: {},
     installations: { claude_code: [{ id: "managed:1.0.0", version: "1.0.0", logged_in: true, health_check_protocol: "acp", options: { config_options: [] } }] },
   })]);
@@ -258,8 +259,8 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
   async function roomQueue(onTurn: (frame: Record<string, any>, prompt: SyntheticAcpPrompt) => Promise<SyntheticAcpAnswer>, options: { room?: "mainline" | "limited" } = {}) {
     const { room, conversationId } = await roomConversation(options);
     const handlers = new JobHandlerRegistry();
-    registerAgentRunHandler(handlers, config);
-    const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "gmail-room-read", ["agent_run", "authorization_request_reconcile"], 0);
+    registerAgentRunHandler(handlers, config, settleRunBehindJob);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), handlers, "gmail-room-read", ["agent_run", "authorization_request_reconcile"], 0);
     const launched: string[] = [];
     host = new SyntheticAcpHost(sharedHostConnectionRegistry, hostId, async (prompt: SyntheticAcpPrompt): Promise<SyntheticAcpAnswer> => {
       launched.push(prompt.runId);
@@ -277,7 +278,7 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
     /** A second `agent_run` job for the same Run, the way a redelivery or a recovery sweep adds one. */
     const duplicateJob = async (runId: string) => {
       const run = (await db.pool.query(`SELECT space_id,agent_id,project_folder_id,instructed_by_user_id FROM runs WHERE id=$1`, [runId])).rows[0];
-      await new PgJobQueueRepository(db.pool).enqueue({ job_type: "agent_run", space_id: run.space_id, user_id: run.instructed_by_user_id,
+      await new PgJobQueueRepository(db.pool, settleRunBehindJob).enqueue({ job_type: "agent_run", space_id: run.space_id, user_id: run.instructed_by_user_id,
         agent_id: run.agent_id, project_folder_id: run.project_folder_id, payload: { run_id: runId } });
     };
     return { room, conversationId, launched, worker, execute, runJobs, duplicateJob };
@@ -366,7 +367,7 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
     )).rows[0]!.connected_at.toISOString();
     const setProject = (enabled: boolean) => app!.inject({
       method: "PUT", url: `/api/v1/me/connectors/gmail/${connectionId}/projects`,
-      payload: { connected_at: connectedAt, share_with_project_members: true, allow: enabled ? [project] : [], revoke: enabled ? [] : [project] },
+      payload: { connected_at: connectedAt, share_project_results: true, allow: enabled ? [project] : [], revoke: enabled ? [] : [project] },
     });
     const allowedFromSettings = await setProject(true);
     expect(allowedFromSettings.statusCode, allowedFromSettings.body).toBe(204);
@@ -395,7 +396,7 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
   it("resumes application progress and correspondence in the original shared conversation after Gmail consent is renewed", async () => {
     const plugin = BUILT_IN_PLUGINS.find(item => item.id === "phd_application")!;
     await migrateOperationPlugin(db.pool, plugin);
-    new PluginHost([plugin]).activate(app!, config);
+    createPluginHost([plugin]).activate(app!, config);
     await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, plugin.id, space, spaceOwner, {}));
     as(spaceOwner);
     const bound = await userCall("official_plugin.project_binding.bind", { plugin_id: plugin.id, project_id: project });
@@ -741,8 +742,8 @@ describe("ADR 0033 phase B: a Gmail digest set up and delivered in a Room conver
     await connectGmail();
     const { room, conversationId } = await roomConversation();
     const handlers = new JobHandlerRegistry();
-    registerAgentRunHandler(handlers, config);
-    const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "gmail-room-digest", ["agent_run", "authorization_request_reconcile"], 0);
+    registerAgentRunHandler(handlers, config, settleRunBehindJob);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), handlers, "gmail-room-digest", ["agent_run", "authorization_request_reconcile"], 0);
     let phase: "setup" | "digest" | "later" = "setup";
     const seen: { frames: Record<string, any>[]; tools: Record<string, string[]>; drafted?: { status: number; body: Record<string, any> };
       pages: { status: number; body: Record<string, any> }[]; remember?: { status: number; body: Record<string, any> }; task?: { status: number; body: Record<string, any> } } = { frames: [], tools: {}, pages: [] };
@@ -878,8 +879,8 @@ describe("Room and mainline Gmail digests: one audience rule from start to settl
     const connectionId = await connectGmail();
     const { room, conversationId } = await roomConversation(options);
     const handlers = new JobHandlerRegistry();
-    registerAgentRunHandler(handlers, config);
-    const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "gmail-room-digest-audience", ["agent_run", "authorization_request_reconcile"], 0);
+    registerAgentRunHandler(handlers, config, settleRunBehindJob);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), handlers, "gmail-room-digest-audience", ["agent_run", "authorization_request_reconcile"], 0);
     const state = { script: { mode: "digest" } as Script, launched: [] as string[], tools: [] as string[][], drafted: [] as Call[], pages: [] as Call[] };
     host = new SyntheticAcpHost(sharedHostConnectionRegistry, hostId, async (prompt: SyntheticAcpPrompt): Promise<SyntheticAcpAnswer> => {
       const frame = host!.launchFrames.get(prompt.runId) as Record<string, any>;
@@ -1162,68 +1163,6 @@ describe("Room and mainline Gmail digests: one audience rule from start to settl
     expect(await h.replies(delivery.run_id)).toEqual([{ content: DIGEST_REPLY, session_id: h.conversationId }]);
   });
 
-  it("upgrade (0040) in a Room: a pending consent card expires and its Run ends, an in-flight delivery fails unsent, and the paused digest is confirmed again only in its own conversation, in place with its history", async () => {
-    const h = await digestRoom({ room: "limited" });
-    const digest = await h.confirm(h.conversationId, DAILY);
-    // A pending in-conversation consent card, in a second conversation of the same Room.
-    const second = await roomConversation({ room: h.room });
-    h.state.script = { mode: "ask_mail" };
-    const asked = await new RoomService(config, db.pool).sendMessage({ spaceId: space, userId: owner }, h.room, second.conversationId, { content: REQUEST });
-    const askRun = asked.run_ids[0]!;
-    expect((await h.execute(askRun, ["waiting_for_review", ...ENDED])).status).toBe("waiting_for_review");
-    const [card] = await new AuthorizationRequestService(db.pool, config).listForRun({ spaceId: space, userId: owner }, askRun);
-    expect(card).toMatchObject({ status: "pending" });
-    h.state.script = { mode: "digest" };
-    // An in-flight delivery, queued and not yet claimed.
-    await h.due(digest.id);
-    expect(await startDueGmailDigests(db.pool, config, 20)).toBe(1);
-    const inFlight = await h.latestDelivery(digest.id);
-    google.calls = [];
-
-    const statements = readFileSync(join(import.meta.dirname, "./fixtures/preSquash/0040_gmail_project_scope_reconfirm.sql"), "utf8")
-      .split("--> statement-breakpoint").map((part) => part.trim()).filter(Boolean);
-    for (const statement of statements) await db.pool.query(statement);
-
-    expect((await db.pool.query(`SELECT status FROM authorization_requests WHERE id=$1`, [card!.id])).rows[0].status).toBe("expired");
-    expect(await h.latestDelivery(digest.id)).toMatchObject({ id: inFlight.id, status: "failed", error_code: "gmail_digest_unavailable" });
-    expect(await h.digestRow(digest.id)).toMatchObject({ status: "paused", last_error_code: "gmail_digest_reconfirm_required", session_id: h.conversationId });
-    // The reconcile job ends the waiting Run; the in-flight Run is refused at its claim. Neither reads or replies.
-    for (let job = 0; job < 12 && await h.worker.processOne(); job += 1) { /* the queued jobs: the reconcile and the in-flight claim */ }
-    expect(["cancelled", "failed"]).toContain((await db.pool.query(`SELECT status FROM runs WHERE id=$1`, [askRun])).rows[0].status);
-    expect((await db.pool.query(`SELECT status,started_at FROM runs WHERE id=$1`, [inFlight.run_id])).rows[0]).toEqual({ status: "failed", started_at: null });
-    expect(h.state.launched).not.toContain(inFlight.run_id);
-    expect(mailGets()).toEqual([]);
-    expect(await h.replies(inFlight.run_id)).toEqual([]);
-    expect(await h.digestRow(digest.id)).toMatchObject({ status: "paused", last_error_code: "gmail_digest_reconfirm_required" });
-
-    // Another conversation of the Project cannot take it over: drafting there without naming one asks which is meant
-    // (the paused one delivers elsewhere, so it is only counted, never described here), and a card from there that names
-    // none adds an independent digest without ending the paused digest or its history.
-    const elsewhere = await h.draft(second.conversationId, DAILY);
-    expect(JSON.stringify(elsewhere.body)).toContain("gmail_digest_target_ambiguous");
-    expect(JSON.stringify(elsewhere.body)).toContain('"not_listed_elsewhere":1');
-    expect(JSON.stringify(elsewhere.body)).not.toContain(digest.id);
-    const original = (await db.pool.query(`SELECT id FROM proposals WHERE id=$1`, [digest.proposal_id])).rows[0].id;
-    const foreignCard = randomUUID();
-    await db.pool.query(`INSERT INTO proposals SELECT (jsonb_populate_record(NULL::proposals, to_jsonb(p) || jsonb_build_object('id',$2::text,'status','pending',
-        'action_idempotency_key',NULL,'payload_json',jsonb_set(p.payload_json,'{session_id}',to_jsonb($3::text))))).* FROM proposals p WHERE p.id=$1`,
-      [original, foreignCard, second.conversationId]);
-    expect((await h.accept(foreignCard)).statusCode).toBe(200);
-    expect(await h.digestRow(digest.id)).toMatchObject({ status: "paused", last_error_code: "gmail_digest_reconfirm_required", session_id: h.conversationId });
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digests WHERE space_id=$1`, [space])).rows[0].n).toBe(2);
-
-    // In its own conversation the owner confirms it again, naming it: the same digest resumes with its history and delivers there.
-    const again = await h.confirm(h.conversationId, { ...DAILY, digest_id: digest.id });
-    expect(again).toMatchObject({ id: digest.id, status: "active", last_error_code: null, session_id: h.conversationId });
-    expect(again.grant_id).not.toBe(digest.grant_id);
-    await h.due(digest.id);
-    expect(await startDueGmailDigests(db.pool, config, 20)).toBe(1);
-    const resumed = await h.latestDelivery(digest.id);
-    expect(ENDED.slice(0, 2)).toContain((await h.execute(resumed.run_id)).status);
-    expect(await h.replies(resumed.run_id)).toEqual([{ content: DIGEST_REPLY, session_id: h.conversationId }]);
-    expect((await db.pool.query(`SELECT status FROM gmail_digest_deliveries WHERE digest_id=$1 ORDER BY created_at`, [digest.id])).rows.map((row) => row.status))
-      .toEqual(["failed", "delivered"]);
-  });
   it("ADR 0035 §3: a Room digest's confirmed model is applied strictly: when the live session does not offer it the turn reads and delivers nothing, never on the runtime's default", async () => {
     const h = await digestRoom({ room: "limited" });
     // The owner's turn binds the conversation's Agent; then the conversation saves a full model id that the live
@@ -1268,8 +1207,8 @@ describe("Gmail new-mail monitors set up, confirmed and checked in place in a Pr
   async function monitorRoom(options: { room?: "mainline" | "limited"; members?: string[] } = {}) {
     const { room, conversationId } = await roomConversation(options);
     const handlers = new JobHandlerRegistry();
-    registerAgentRunHandler(handlers, config);
-    const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "gmail-room-monitor", ["agent_run"], 0);
+    registerAgentRunHandler(handlers, config, settleRunBehindJob);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), handlers, "gmail-room-monitor", ["agent_run"], 0);
     const state = { steps: [] as Step[], calls: [] as Call[], tools: [] as string[][] };
     host = new SyntheticAcpHost(sharedHostConnectionRegistry, hostId, async (prompt: SyntheticAcpPrompt): Promise<SyntheticAcpAnswer> => {
       const frame = host!.launchFrames.get(prompt.runId) as Record<string, any>;

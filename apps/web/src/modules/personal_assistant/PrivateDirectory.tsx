@@ -8,6 +8,8 @@ import { personalAssistantApi } from '../../api/personalAssistant'
 import { useSpace } from '../../contexts/SpaceContext'
 import { Button } from '../../components/ui/button'
 import { useAppTranslation } from '../../i18n'
+import { StatusIndicator } from '../conversation/ConversationStatus'
+import { conversationFacts } from '../agent_work/conversationFacts'
 
 type Directory = Awaited<ReturnType<typeof personalAssistantApi.threads>> & {
   created?: PersonalAssistantThread[]
@@ -78,9 +80,11 @@ export function ProjectPrivateChats({ projectId }: { projectId: string }) {
   if (!rows.length) return null
   return <div className="max-h-32 shrink-0 overflow-y-auto border-b border-border p-2">
     <p className="text-xs font-medium">{t('personal_assistant.title')} · {t('personal_assistant.only_you')}</p>
-    {rows.map(row => row && <Button key={row.session_id} variant="ghost" size="sm" onClick={() => {
+    {rows.map(row => row && <Button key={row.session_id} variant="ghost" size="sm" className="max-md:min-h-[44px]" onClick={() => {
       requested.current = { userId, sessionId: row.session_id }
       navigate('/agent-work')
-    }}>{row.primary ? t('personal_assistant.primary_thread') : t('personal_assistant.private_thread', { number: data.items.length - data.items.indexOf(row) })}{row.busy && ' · ' + t('personal_assistant.working')}</Button>)}
+    }}>{row.primary ? t('personal_assistant.primary_thread') : t('personal_assistant.private_thread', { number: data.items.length - data.items.indexOf(row) })}
+      {/* Private threads are outside every shared projection; their own directory says only that one is busy. */}
+      <StatusIndicator facts={conversationFacts(null, row.busy)} /></Button>)}
   </div>
 }

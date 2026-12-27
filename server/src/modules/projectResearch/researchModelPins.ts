@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { ResearchCallSchema, type ResearchCall } from "@rainver/protocol";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import type { ReadPointer } from "../systemActions/personReadEntry.js";
-import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
-import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
-import { grantGenerationSql, itemGenerationSql, ownContentGenerationSql } from "../agents/directContentRoots.js";
-import { researchArtifactOriginSql } from "./researchArtifactAccess.js";
-import { researchArtifactDependencyIds } from "./researchArtifactClosure.js";
+import { contentFullReadSql } from "../access/contentAccessSql.js";
+import { grantGenerationSql, itemGenerationSql, ownContentGenerationSql } from "../access/contentGenerationSql.js";
+import { researchArtifactOriginSql } from "../access/researchArtifactOriginSql.js";
+import { researchArtifactDependencyIds, researchOutputs } from "./researchArtifactClosure.js";
 import { researchReportSources, researchReportSourcesHeld } from "./researchReportSources.js";
+import { stringArray } from "../routeUtils/values.js";
 
 /**
  * What the unsupervised Research gate of one output (`assertResearchArtifactReadable` without oversight, through
@@ -25,17 +25,7 @@ interface ResearchGateReads {
 }
 
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
-const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 const NO_OVERSIGHT = { includeOversight: false };
-
-/** The Research outputs among these Artifacts: those a research call produced (`researchArtifactOriginSql`). */
-async function researchOutputs(db: Queryable, spaceId: string, ids: readonly string[]): Promise<string[]> {
-  const wanted = sorted(ids.filter(id => typeof id === "string" && id));
-  if (!wanted.length) return [];
-  return (await db.query<{ id: string }>(
-    `SELECT DISTINCT a.id FROM artifacts a JOIN project_operations op ON op.research_call_json IS NOT NULL AND ${researchArtifactOriginSql("a", "op")}
-      WHERE a.space_id=$1 AND a.id=ANY($2::varchar[]) ORDER BY a.id`, [spaceId, wanted])).rows.map(row => row.id);
-}
 
 /**
  * {@link ResearchGateReads} of one Research output, as `userId` reads now (the Tasks owning a Project-less input), or
@@ -54,8 +44,8 @@ async function researchGateReads(db: Queryable, spaceId: string, userId: string,
     if (!parsed.success) return null;
     const progress = row.progress_json ?? {};
     calls.push({
-      id: row.id, project_id: row.project_id, call: parsed.data, items: sorted(strings(progress.source_item_ids)),
-      channels: sorted([...strings(parsed.data.scope.source_channel_ids), ...strings(progress.channel_ids)]),
+      id: row.id, project_id: row.project_id, call: parsed.data, items: sorted(stringArray(progress.source_item_ids)),
+      channels: sorted([...stringArray(parsed.data.scope.source_channel_ids), ...stringArray(progress.channel_ids)]),
     });
   }
   const refs = (...types: string[]) => calls.flatMap(({ call }) => call.input_refs.filter(ref => types.includes(ref.type)).map(ref => ref.id));
@@ -67,8 +57,7 @@ async function researchGateReads(db: Queryable, spaceId: string, userId: string,
        JOIN artifacts a ON a.space_id=$1 AND a.id=wanted.artifact_id AND a.project_id IS NULL
        JOIN task_artifacts ta ON ta.space_id=a.space_id AND ta.artifact_id=a.id
        JOIN tasks t ON t.space_id=ta.space_id AND t.id=ta.task_id AND t.project_id=wanted.project_id AND t.deleted_at IS NULL
-      WHERE ${contentReadSql("task", "t", "$3", NO_OVERSIGHT)}
-        AND ${contentAccessLevelSql({ definition: contentResourceDefinition("task")!, alias: "t", userExpr: "$3", ...NO_OVERSIGHT })}='full'
+      WHERE ${contentFullReadSql("task", "t", "$3", NO_OVERSIGHT)}
       ORDER BY 1, 2, 3`,
     [spaceId, inputs.map(entry => entry.artifact), userId, inputs.map(entry => entry.project)])).rows : [];
   return {
@@ -208,8 +197,8 @@ export async function researchSourceHolds(
   const items = new Set<string>(), channels = new Set<string>(), evidence = new Set<string>();
   for (const row of rows) {
     const progress = record(row.progress_json), scope = record(record(row.research_call_json).scope);
-    for (const id of strings(progress.source_item_ids)) items.add(id);
-    for (const id of [...strings(scope.source_channel_ids), ...strings(progress.channel_ids)]) channels.add(id);
+    for (const id of stringArray(progress.source_item_ids)) items.add(id);
+    for (const id of [...stringArray(scope.source_channel_ids), ...stringArray(progress.channel_ids)]) channels.add(id);
   }
   for (const cited of (await researchReportSources(db, spaceId, rows.map(row => row.id))).values()) {
     for (const id of cited.items) items.add(id);
@@ -226,7 +215,7 @@ export async function researchSourceHolds(
   // every connection on the way.
   const snapshots = new Set<string>();
   if (evidence.size) {
-    const { objectSourceLineage } = await import("../retrieval/objectSourceConnections.js");
+    const { objectSourceLineage } = await import("../retrieval/objectLineageRead.js");
     for (const found of (await objectSourceLineage(db, spaceId, sorted(evidence).map(id => ({ resource_type: "extracted_evidence", id })))).values()) {
       for (const ref of found?.refs ?? []) {
         if (ref.resource_type === "source_item") items.add(ref.id);

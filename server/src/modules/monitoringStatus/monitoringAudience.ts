@@ -1,3 +1,6 @@
+import type { OperationActor } from "@rainver/protocol";
+import { assertDirectInstructionActor } from "../systemActions/operations/actor.js";
+import { hidden, OperationRefusal } from "../systemActions/operations/errors.js";
 /**
  * Who `monitoring.status.list` answers, and for whom it may speak, decided from the stored Run alone.
  *
@@ -16,9 +19,9 @@
  */
 import type { Queryable } from "../routeUtils/common.js";
 import { lockActivePerson } from "../access/activePerson.js";
-import { runAudience, scenarioOrigin, UNKNOWN_AUDIENCE } from "../plugins/dataAccess.js";
-import { canReadProject } from "../projects/access.js";
+import { scenarioOrigin } from "../plugins/scenarioOrigin.js";
 import { personAloneConversation } from "../access/personAloneConversation.js";
+import { sharedProjectConversation } from "../access/sharedProjectConversation.js";
 import { effectiveRunTrigger } from "../systemActions/effectiveRunTrigger.js";
 
 export interface MonitoringTurn {
@@ -27,6 +30,16 @@ export interface MonitoringTurn {
   /** The conversation's Project, when it has one the person reads. */
   projectId: string | null;
   audience: "private" | "project_shared";
+  /**
+   * `project`: an explicit one-Project read (`monitoring.status.mine` with `project_id`): only that Project's items, read
+   * and bounded within it, whoever else reads it — never the person's other work.
+   */
+  scope?: "project";
+}
+
+/** The Project a read is confined to (a shared conversation's, or an explicit one-Project read), else null. */
+export function scopedProjectId(turn: MonitoringTurn): string | null {
+  return turn.audience === "project_shared" || turn.scope === "project" ? turn.projectId : null;
 }
 
 interface StoredRun {
@@ -45,15 +58,17 @@ export async function monitoringTurn(db: Queryable, runId: string, spaceId: stri
   if (scenarioOrigin(run, effective.origin) !== "manual" || effective.instructedByUserId !== person) return null;
   const alone = await personAloneConversation(db, run, person);
   if (alone) return { person, spaceId, projectId: alone.projectId, audience: "private" };
-  // Shared: an active conversation of a Project the person reads, every reader of which reads it too.
-  const session = run.session_id === null ? null : (await db.query<{ project_id: string | null; status: string }>(
-    `SELECT project_id,status FROM sessions WHERE id=$1 AND space_id=$2`, [run.session_id, spaceId])).rows[0];
-  if (run.session_id !== null && (!session || session.status !== "active")) return null;
-  if (run.project_id && session?.project_id && run.project_id !== session.project_id) return null;
-  const projectId = run.project_id ?? session?.project_id ?? null;
-  if (!projectId || !await canReadProject(db, spaceId, projectId, person)) return null;
-  const readers = await runAudience(db, { spaceId, visibility: run.visibility, ownerUserId: run.owner_user_id, sessionId: run.session_id, runId: run.id });
-  if (readers.includes(UNKNOWN_AUDIENCE) || !readers.includes(person)) return null;
-  for (const reader of readers) if (!await canReadProject(db, spaceId, projectId, reader)) return null;
-  return { person, spaceId, projectId, audience: "project_shared" };
+  const shared = await sharedProjectConversation(db, run, person);
+  return shared && { person, spaceId, projectId: shared.projectId, audience: "project_shared" };
+}
+
+/** The person's own direct turn, and what its conversation lets it address. */
+export async function scheduleControlTurn(db: Queryable, actor: OperationActor): Promise<MonitoringTurn> {
+  if (actor.principal.kind !== "agent" || !actor.run_id || !actor.on_behalf_of_user_id) throw hidden();
+  await assertDirectInstructionActor(db, actor);
+  const turn = await monitoringTurn(db, actor.run_id, actor.space_id);
+  if (!turn || turn.person !== actor.on_behalf_of_user_id) {
+    throw new OperationRefusal(409, "schedules", "Schedules are changed only in the person's own turn of their own conversation or of a Project conversation whose readers all read the Project. This turn is not that (someone outside the Project reads it, it was not their own message, or the conversation ended).", { code: "schedule_own_turn_required" });
+  }
+  return turn;
 }

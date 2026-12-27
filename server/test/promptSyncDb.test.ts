@@ -1,3 +1,4 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
@@ -45,7 +46,7 @@ beforeEach(async () => {
 const identity: SpaceUserIdentity = { spaceId: SPACE, userId: OWNER };
 
 function evolvableRepo(): EvolvableAssetRepository {
-  return new EvolvableAssetRepository(db.pool);
+  return new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
 }
 
 let tempCatalogRoot: string | undefined;
@@ -283,7 +284,7 @@ describe("syncBuiltinPrompts (real Postgres)", () => {
 
     // The baseline is release content: a Space owner cannot move it, and the
     // next sync would not be undoing anyone's choice.
-    const repo = new PromptRepository(db.pool);
+    const repo = new PromptRepository(db.pool, readingGeneratedVersionReadable);
     await expect(repo.rollbackDeployment(identity, assetKey, { scope_type: "system", label: "production" }))
       .rejects.toMatchObject({ statusCode: 403 });
 
@@ -294,7 +295,7 @@ describe("syncBuiltinPrompts (real Postgres)", () => {
     const resolved = await resolvePrompt(db.pool, { spaceId: SPACE, userId: OWNER, assetKey });
     expect(resolved.resolution_trace[0]).toContain("production:system");
     expect(resolved.rendered_text).toBe("rollback v2");
-    const staged = await resolvePrompt(db.pool, { spaceId: SPACE, userId: OWNER, assetKey, label: "staging" });
+    const staged = await resolvePrompt(db.pool, { spaceId: SPACE, userId: OWNER, assetKey, label: "staging" }, readingGeneratedVersionReadable);
     expect(staged.rendered_text).toBe("rollback v1");
   });
   it("points the system baseline only at a built-in version, never at a Space's version with the same content", async () => {
@@ -308,7 +309,7 @@ describe("syncBuiltinPrompts (real Postgres)", () => {
     tempCatalogRoot = undefined;
 
     // A Space admin drafts the content the next release ships.
-    const draft = await new PromptRepository(db.pool).createVersion(identity, assetKey, { content_json: v2Content });
+    const draft = await new PromptRepository(db.pool, readingGeneratedVersionReadable).createVersion(identity, assetKey, { content_json: v2Content });
     // The same shape `listVersions` serves: `content`, never the raw `content_json`.
     expect(draft).toMatchObject({ content: v2Content, content_hash: expect.any(String) });
     expect(draft).not.toHaveProperty("content_json");
@@ -404,7 +405,7 @@ describe("resolvePrompt (real Postgres)", () => {
       display_name: "Generic Shadow",
     });
 
-    const repo = new PromptRepository(db.pool);
+    const repo = new PromptRepository(db.pool, readingGeneratedVersionReadable);
     const asset = await repo.getAsset(identity, "retrieval.query_rewrite");
     expect(asset).toMatchObject({ asset_key: "retrieval.query_rewrite", space_id: null, prompt_type: "retrieval_query" });
 
@@ -446,7 +447,7 @@ describe("resolvePrompt (real Postgres)", () => {
       [randomUUID(), SPACE, now],
     );
 
-    const repo = new PromptRepository(db.pool);
+    const repo = new PromptRepository(db.pool, readingGeneratedVersionReadable);
     const asset = await repo.getAsset(identity, "retrieval.query_rewrite");
     expect(asset).toMatchObject({ asset_key: "retrieval.query_rewrite", space_id: null, prompt_type: "retrieval_query" });
   });
@@ -457,7 +458,7 @@ describe("prompt list surfaces a built-in synced by syncBuiltinPrompts (real Pos
     if (!db.available) return;
     await syncBuiltinPrompts(db.pool, REAL_CATALOG_ROOT);
 
-    const repo = new PromptRepository(db.pool);
+    const repo = new PromptRepository(db.pool, readingGeneratedVersionReadable);
     const list = await repo.listAssets(identity, { promptType: "retrieval_query" });
     expect(list.map((a) => a.asset_key)).toEqual(
       expect.arrayContaining([

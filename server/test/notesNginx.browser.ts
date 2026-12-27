@@ -1,4 +1,7 @@
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { open } from "node:fs/promises";
+import { Zip, ZipDeflate, ZipPassThrough } from "fflate";
+import { mkdtempSync, openAsBlob, readdirSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,6 +24,7 @@ type Page = Awaited<ReturnType<typeof fixture.signIn>>;
 let ports: { port: number; apiPort: number };
 let nginx: Awaited<ReturnType<typeof startNotesNginx>>;
 let fixture: Awaited<ReturnType<typeof startNotesApp>>;
+let home: string | undefined;
 async function release(options: { dist: string; previous?: string; policy?: "before" }) {
   await nginx?.close();
   nginx = await startNotesNginx({ ...ports, ...options });
@@ -29,9 +33,13 @@ beforeAll(async () => {
   if (!db.available) return;
   ports = { port: await findPort(), apiPort: await findPort() };
   await release({ dist, previous });
-  fixture = await startNotesApp(db, ports.apiPort, { origin: nginx.origin, close: () => nginx.close() });
+  home = mkdtempSync(join(tmpdir(), "rainver-notes-nginx-"));
+  fixture = await startNotesApp(db, ports.apiPort, { origin: nginx.origin, close: () => nginx.close() }, { home });
 });
-afterAll(async () => { await fixture?.close(); });
+afterAll(async () => {
+  await fixture?.close();
+  if (home) rmSync(home, { recursive: true, force: true });
+});
 
 const privateNote = (title: string, text: string) => createPrivateNote(fixture, title, text);
 
@@ -94,6 +102,68 @@ it("sends the static security headers on every response and WebAssembly only to 
   expect(api.headers.get("content-security-policy") ?? "").not.toContain("unsafe-eval");
 });
 
+it("compresses static files for a proxy that adds Via, and never an API answer", async () => {
+  const headers = { "accept-encoding": "gzip", via: "1.1 front-proxy" };
+  const script = "/assets/" + readdirSync(join(dist, "assets")).find((name) => name.startsWith("app-") && name.endsWith(".js"))!;
+  for (const path of [script, "/index.html"]) expect((await fetch(nginx.origin + path, { headers })).headers.get("content-encoding"), path).toBe("gzip");
+  const release = await fetch(nginx.origin + "/version.json", { headers });
+  expect(release.headers.get("cache-control")).toBe("no-store");
+  const api = await fetch(nginx.origin + "/api/v1/me", { headers });
+  expect([api.status, api.headers.get("content-encoding")]).toEqual([401, null]);
+});
+
+it("streams a large Markdown migration through production nginx", async () => {
+  const mebibyte = 1024 * 1024;
+  const path = join(home!, "large-import.zip");
+  const file = await open(path, "wx", 0o600);
+  const pending: Uint8Array[] = [];
+  const zip = new Zip((error, bytes) => {
+    if (error) throw error;
+    pending.push(bytes);
+  });
+  async function flush() {
+    for (const chunk of pending) await file.writeFile(chunk);
+    pending.length = 0;
+  }
+  try {
+    const stored = Buffer.alloc(5 * mebibyte);
+    const sample = randomBytes(2048);
+    const compressed = Buffer.alloc(106_000, sample);
+    for (let index = 0; index < 5000; index++) {
+      const member = index < 2000 ? new ZipPassThrough(`Migration/${index}.md`) :
+        index < 2040 ? new ZipPassThrough(`files/${index}.bin`) : new ZipDeflate(`files/${index}.txt`);
+      zip.add(member);
+      member.push(index < 2000 ? Buffer.from(`# Migration note ${index}`) : index < 2040 ? stored : compressed, true);
+      await flush();
+    }
+    zip.end();
+    await flush();
+  } finally {
+    zip.terminate();
+    await file.close();
+  }
+  const archive = await openAsBlob(path, { type: "application/zip" });
+  expect(archive.size).toBeGreaterThan(200 * mebibyte);
+  expect(archive.size).toBeLessThan(224 * mebibyte);
+  const page = await fixture.signIn(fixture.ownerEmail, fixture.globalNotes, 390);
+  try {
+    const headers = { Cookie: (await page.context().cookies(nginx.origin)).map(({ name, value }) => name + "=" + value).join("; "),
+      Origin: nginx.origin, "X-Rainver-Space-Id": fixture.otherSpace };
+    const form = new FormData();
+    form.append("file", archive, "migration.zip");
+    const started = performance.now();
+    const response = await fetch(nginx.origin + "/api/v1/knowledge/notes/markdown/preview", { method: "POST", headers, body: form });
+    const result = await response.text();
+    expect(response.ok, result.slice(0, 500)).toBe(true);
+    expect(JSON.parse(result).preview).toMatchObject({ new_notes: 2000, attachments: 0 });
+    expect(JSON.parse(result).preview.skipped).toHaveLength(3000);
+    console.log(`Markdown migration preview via nginx: ${(archive.size / mebibyte).toFixed(1)} MiB uploaded, 499.3 MiB declared, 5000 entries in ${(performance.now() - started).toFixed(0)} ms`);
+  } finally {
+    await page.close();
+    rmSync(path, { force: true });
+  }
+}, 120_000);
+
 it("turns on offline Notes, stores an edit in SQLite and reads it after a browser restart without a network", async () => {
   const note = await privateNote("Production policy note", "Before offline");
   // A real browser exit needs a profile on disk.
@@ -153,6 +223,9 @@ it.skipIf(!previous)("recovers a device that failed under the old policy by upda
   const context = page.context();
   try {
     await page.evaluate("navigator.serviceWorker.ready");
+    // The first visit is not under the service worker, so an update would take over at once instead of waiting.
+    await page.reload();
+    expect(await page.evaluate("Boolean(navigator.serviceWorker.controller)")).toBe(true);
     let settings = await openSettings(page);
     await settings.getByRole("button", { name: "Trust this device" }).click();
     await settings.getByRole("alert").waitFor();

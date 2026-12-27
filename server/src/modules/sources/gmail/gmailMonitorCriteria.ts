@@ -61,7 +61,7 @@ export function normalizedGmailMonitorCriteria(criteria: GmailMonitorCriteria): 
 export async function identicalGmailMonitor(db: Queryable, input: { spaceId: string; ownerUserId: string; connectionId: string; criteria: GmailMonitorCriteria; lock?: boolean }) {
   const wanted = JSON.stringify(normalizedGmailMonitorCriteria(input.criteria));
   const rows = (await db.query<{ id: string; status: "active" | "paused"; criteria: unknown }>(
-    `SELECT id,status,criteria FROM gmail_monitor_rules WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3 AND status<>'retired'
+    `SELECT id,status,criteria FROM gmail_monitor_rules WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3
       ORDER BY (status='active') DESC,created_at,id${input.lock ? " FOR UPDATE" : ""}`,
     [input.spaceId, input.ownerUserId, input.connectionId])).rows;
   return rows.find((row) => {

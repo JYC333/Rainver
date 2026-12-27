@@ -1,178 +1,136 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { RUN_TERMINAL_STATUS_VALUES, type AgentAttentionReason, type AgentAttentionRun, type AgentWorkItem, type WorkspaceIntegrationStatus } from '@rainver/protocol'
-import { useOptionalAgentWorkList } from './useAgentWorkList'
+import type { AgentAttentionReason, AgentAttentionRun, AgentWorkItem } from '@rainver/protocol'
+import type { WindowQuery } from './attentionWindows'
+import type { WorkMarks } from './conversationFacts'
 import { failureKind } from './attentionStore'
+import { reasonSession } from './pageConversations'
+import { useAttentionEvidence, useOptionalAgentWorkList } from './useAgentWorkList'
 
-/** What one conversation row shows; every flag comes from the authorized attention projection. */
-export type SessionMark = { needs: boolean; unread: boolean; working: boolean; integration?: WorkspaceIntegrationStatus }
 /** Distinct works, so a Task replying in several conversations counts once. */
 export type NodeCounts = { needs: number; unread: number }
 export type DirectoryBucket = { kind: 'project'; projectId: string } | { kind: 'direct' }
 
+/** What the directory needs of one Space beyond each row's status, which every list reads from `conversationStatusStore.ts`. */
 export type SpaceAttention = {
-  sessions: Map<string, SessionMark>
   /** Session-owned works, so opening that conversation keeps its reasons, reading and controls. */
-  sessionWork: Map<string, AgentWorkItem>
-  /** Projected Runs of each conversation, for exact command feedback and the directory running check. */
-  sessionRuns: Map<string, AgentAttentionRun[]>
+  sessionWork: ReadonlyMap<string, AgentWorkItem>
+  /** Projected Runs of each conversation, for exact command feedback. */
+  sessionRuns: ReadonlyMap<string, AgentAttentionRun[]>
   /** Reasons that belong to each conversation (its questions, its Runs' decisions). */
-  sessionReasons: Map<string, AgentAttentionReason[]>
-  /** The reasons that made a conversation need action. */
-  needReasons: Map<string, AgentAttentionReason[]>
-  /**
-   * Conversations marked by a needs-you work whose Runs and reasons continue on
-   * later pages: a reason not read here may still need the person, so answering
-   * every listed one never withdraws the server's Needs action.
-   */
-  needsPaged: Set<string>
+  sessionReasons: ReadonlyMap<string, AgentAttentionReason[]>
   /** Whether this window lists a Run of this Space (any work, any conversation). */
   listsRun: (runId: string) => boolean
+  /** Of the whole Space without a bucket. */
   counts: (bucket?: DirectoryBucket) => NodeCounts
-  /**
-   * Whether a directory row's `is_running`, read together with the Runs it rests
-   * on and their status versions (`runs`), is already answered by the
-   * projection: each of those Runs is listed at a higher status version (a
-   * later server state) that is not running, and no projected Run of the
-   * conversation is running. The server orders the two reads, never their
-   * arrival: a projection of the same or an earlier version (a failed Run since
-   * requeued under its id, a review hold since resumed), a missing version (an
-   * unreadable Run, an older server or client path) or a Run not yet listed
-   * leaves the directory's answer in place.
-   */
-  runningAnswered: (sessionId: string, runs: readonly RunVersion[] | null | undefined) => boolean
 }
-/** A Run and the database-owned status version it had in one read. */
-export type RunVersion = { run_id: string; status_version: number }
 
-const TERMINAL = new Set<string>(RUN_TERMINAL_STATUS_VALUES)
-/** The directory's `is_running` counts neither ended Runs nor Runs held for review. */
-const notRunning = (status: string) => TERMINAL.has(status) || status === 'waiting_for_review'
+const SPACE = 'space', DIRECT = 'direct'
+const projectNode = (id: string) => `project:${id}`
+const nodeOf = (bucket?: DirectoryBucket) => !bucket ? SPACE : bucket.kind === 'direct' ? DIRECT : projectNode(bucket.projectId)
 
-const bucketKey = (bucket: DirectoryBucket) => bucket.kind === 'direct' ? 'direct' : `project:${bucket.projectId}`
+/** One Space while its works are gone through. */
+class SpaceWorks implements SpaceAttention {
+  readonly sessionWork = new Map<string, AgentWorkItem>()
+  readonly sessionRuns = new Map<string, AgentAttentionRun[]>()
+  readonly sessionReasons = new Map<string, AgentAttentionReason[]>()
+  private readonly listed = new Set<string>()
+  /** The node that lists each conversation, as far as a work here says; empty when none does. */
+  private readonly places = new Map<string, string>()
+  private readonly nodes = new Map<string, NodeCounts>()
 
-/** Sessions an item speaks for: its own, its reasons' and its unread replies. */
-function itemSessions(item: AgentWorkItem) {
-  const own = item.identity.kind === 'session' ? [item.identity.source_id] : []
-  const asked = item.reasons.flatMap(reason => reason.kind === 'awaiting_answer' ? [reason.session_id] : [])
-  return { own, asked, unread: item.unread ? item.unread_session_ids ?? own : [] }
+  list(item: AgentWorkItem) {
+    const own = item.identity.kind === 'session' ? item.identity.source_id : undefined
+    const push = <T>(target: Map<string, T[]>, key: string, value: T) => { const values = target.get(key); if (values) values.push(value); else target.set(key, [value]) }
+    if (own) {
+      this.sessionWork.set(own, item)
+      const open = item.operations.find(operation => operation.kind === 'open_session')
+      if (open?.kind === 'open_session') this.places.set(own, !open.room_id ? DIRECT : item.project_id ? projectNode(item.project_id) : '')
+    }
+    for (const run of item.runs) {
+      this.listed.add(run.run_id)
+      const session = run.session_id ?? own
+      if (!session) continue
+      if (!this.sessionRuns.get(session)?.some(known => known.run_id === run.run_id)) push(this.sessionRuns, session, run)
+      // Outside a Room, a conversation the viewer can read is one of their direct chats.
+      if (!run.session_id || this.places.has(session)) continue
+      if (!run.room_id) this.places.set(session, DIRECT)
+      else if (item.project_id) this.places.set(session, projectNode(item.project_id))
+    }
+    for (const reason of item.reasons) {
+      const session = reasonSession(item, reason)
+      if (session) push(this.sessionReasons, session, reason)
+    }
+  }
+  /**
+   * A work counts once for its Space, for its own Project or direct chat, and
+   * wherever a conversation is listed that it marks. A Task or Run without
+   * either belongs to the Space alone.
+   */
+  count(item: AgentWorkItem, marks: WorkMarks) {
+    const own = item.identity.kind === 'session' ? item.identity.source_id : undefined
+    const home = (own ? this.places.get(own) : undefined) ?? (item.project_id ? projectNode(item.project_id) : own ? DIRECT : '')
+    for (const kind of ['needs', 'unread'] as const) {
+      const sessions = marks[kind]
+      if (!sessions) continue
+      for (const node of new Set([SPACE, home, ...sessions.map(id => this.places.get(id))])) {
+        if (!node) continue
+        const counts = this.nodes.get(node) ?? { needs: 0, unread: 0 }
+        counts[kind]++
+        this.nodes.set(node, counts)
+      }
+    }
+  }
+  listsRun = (runId: string) => this.listed.has(runId)
+  counts = (bucket?: DirectoryBucket) => this.nodes.get(nodeOf(bucket)) ?? { needs: 0, unread: 0 }
 }
 
 /**
- * Per-Space conversation status from one all_visible attention window. A
- * needs-you work marks the conversations its questions are in (or its own);
- * a Task waiting on someone has no conversation to mark and appears in For me.
- * Counts are distinct work keys and disjoint: unread excludes works needing action.
+ * Every Space's works, Runs, reasons and counts, from one window gone through
+ * once. Counts are distinct works. Needs action and unread are independent, as
+ * in the personal count: a work that owes an answer and holds an unread reply
+ * is in both.
  */
-export function summarizeSpaceAttention(items: readonly AgentWorkItem[], spaceId: string): SpaceAttention {
-  const sessions = new Map<string, SessionMark>()
-  const sessionWork = new Map<string, AgentWorkItem>()
-  const sessionRuns = new Map<string, Map<string, AgentAttentionRun>>()
-  const sessionReasons = new Map<string, AgentAttentionReason[]>()
-  const needReasons = new Map<string, AgentAttentionReason[]>()
-  const needsPaged = new Set<string>()
-  /** Every Run this Space's works list, with its projected status and status version. */
-  const runState = new Map<string, { status: string; version: number | undefined }>()
-  const push = <T>(target: Map<string, T[]>, key: string, value: T) => target.set(key, [...target.get(key) ?? [], value])
-  const needs = new Map<string, Set<string>>()
-  const unread = new Map<string, Set<string>>()
-  const add = (target: Map<string, Set<string>>, key: string, work: string) => {
-    const set = target.get(key) ?? new Set<string>()
-    set.add(work)
-    target.set(key, set)
-  }
-  const mark = (id: string, change: Partial<SessionMark>) => {
-    const current = sessions.get(id) ?? { needs: false, unread: false, working: false }
-    sessions.set(id, {
-      needs: current.needs || Boolean(change.needs), unread: current.unread || Boolean(change.unread),
-      working: current.working || Boolean(change.working), integration: current.integration ?? change.integration,
-    })
-  }
+export function summarizeAttention(items: readonly AgentWorkItem[], marks: (item: AgentWorkItem) => WorkMarks): (spaceId: string) => SpaceAttention {
+  const spaces = new Map<string, SpaceWorks>()
   for (const item of items) {
-    if (item.space_id !== spaceId) continue
-    const { own, asked, unread: unreadSessions } = itemSessions(item)
-    if (item.identity.kind === 'session') sessionWork.set(item.identity.source_id, item)
-    const needsYou = item.group === 'needs_you'
-    for (const id of needsYou ? (asked.length ? asked : own) : []) {
-      mark(id, { needs: true })
-      if (item.runs_next_cursor) needsPaged.add(id)
-    }
-    if (needsYou) {
-      if (asked.length) for (const reason of item.reasons) { if (reason.kind === 'awaiting_answer') push(needReasons, reason.session_id, reason) }
-      else for (const id of own) for (const reason of item.reasons) push(needReasons, id, reason)
-    }
-    const runSession = new Map<string, string>()
-    for (const run of item.runs) {
-      runState.set(run.run_id, { status: run.status, version: run.status_version })
-      const id = run.session_id ?? own[0]
-      if (!id) continue
-      runSession.set(run.run_id, id)
-      const runs = sessionRuns.get(id) ?? new Map<string, AgentAttentionRun>()
-      runs.set(run.run_id, run)
-      sessionRuns.set(id, runs)
-    }
-    for (const reason of item.reasons) {
-      const id = reason.kind === 'awaiting_answer' ? reason.session_id : 'run_id' in reason ? runSession.get(reason.run_id) : undefined
-      if (id) push(sessionReasons, id, reason)
-    }
-    for (const id of unreadSessions) mark(id, { unread: true })
-    if (item.group === 'working') for (const id of own) mark(id, { working: true })
-    for (const id of own) if (item.workspace_integration_status) mark(id, { integration: item.workspace_integration_status })
-    const open = item.operations.find(operation => operation.kind === 'open_session')
-    const bucket: DirectoryBucket = open?.kind === 'open_session' && !open.room_id || !item.project_id ? { kind: 'direct' } : { kind: 'project', projectId: item.project_id }
-    for (const key of ['space', bucketKey(bucket)]) {
-      if (needsYou) add(needs, key, item.work_key)
-      else if (item.unread) add(unread, key, item.work_key)
-    }
+    let space = spaces.get(item.space_id)
+    if (!space) spaces.set(item.space_id, space = new SpaceWorks())
+    space.list(item)
   }
-  const runsBySession = new Map([...sessionRuns].map(([id, runs]) => [id, [...runs.values()]]))
-  return {
-    sessions, sessionWork, sessionRuns: runsBySession, sessionReasons, needReasons, needsPaged,
-    listsRun: runId => runState.has(runId),
-    counts: bucket => {
-      const key = bucket ? bucketKey(bucket) : 'space'
-      return { needs: needs.get(key)?.size ?? 0, unread: unread.get(key)?.size ?? 0 }
-    },
-    runningAnswered: (sessionId, runs) => {
-      if (!runs?.length || runsBySession.get(sessionId)?.some(run => !notRunning(run.status))) return false
-      return runs.every(({ run_id, status_version }) => {
-        const seen = runState.get(run_id)
-        // Even an ended status can be older than the read (a failed Run requeued under the same
-        // id), and a hold for review can be resumed: only a later version of the Run answers.
-        // An equal version that disagrees, or no version, keeps the directory's answer.
-        return seen?.version !== undefined && seen.version > status_version && notRunning(seen.status)
-      })
-    },
-  }
+  for (const item of items) spaces.get(item.space_id)!.count(item, marks(item))
+  return spaceId => spaces.get(spaceId) ?? new SpaceWorks()
 }
 
-const EMPTY: AgentWorkItem[] = []
+/** Everything the viewer can see that is current, as outlines: rows bring their own content. */
+const DIRECTORY: WindowQuery = { scope: 'all_visible', view: 'current', limit: 100, outline: true }
 /**
  * One all_visible window from the Shell's attention store, mounted only while
  * the directory is shown. It reuses the store's authorization, SSE invalidation
- * and filtered-read costs; every page is loaded so no row loses its status.
+ * and filtered-read costs, and its numbers are the ones its rows and the
+ * personal count are made of, at the same moment (`AttentionStore.everyWork`).
+ * Most accounts fit in one page of outlines; a server without them, or a longer
+ * window, is read on to its end.
  */
 export function useDirectoryAttention(enabled: boolean) {
-  const { page, loading, error, refresh } = useOptionalAgentWorkList({ scope: 'all_visible', view: 'current', limit: 100 }, enabled)
+  const { page, loading, error, refresh } = useOptionalAgentWorkList(DIRECTORY, enabled)
   // Each cursor is requested once: a page that returns the cursor it was asked for has made no progress.
   const requested = useRef<string | null>(null)
   useEffect(() => {
     const cursor = page?.next_cursor ?? null
-    if (!cursor) { requested.current = null; return }
-    if (enabled && !loading && !error && cursor !== requested.current) {
+    // A failed read is retried by the store and rereads the pages; its last cursor may then be due again.
+    if (!cursor || error) { requested.current = null; return }
+    if (enabled && !loading && cursor !== requested.current) {
       requested.current = cursor
       void refresh(cursor)
     }
   }, [enabled, page?.next_cursor, loading, error, refresh])
-  const items = !enabled || error ? EMPTY : page?.items ?? EMPTY
-  const bySpace = useMemo(() => {
-    const cache = new Map<string, SpaceAttention>()
-    return (spaceId: string) => {
-      let value = cache.get(spaceId)
-      if (!value) cache.set(spaceId, value = summarizeSpaceAttention(items, spaceId))
-      return value
-    }
-  }, [items])
-  return { bySpace, error, loading: loading || Boolean(page?.next_cursor && !error && page.next_cursor !== requested.current) }
+  const { store, revision } = useAttentionEvidence()
+  // A refusal takes the numbers with it; any other failure keeps the last ones until the store's next try succeeds.
+  const bySpace = useMemo(() => summarizeAttention(store && enabled && error !== 'denied' ? store.everyWork(page, DIRECTORY) : [], item => store!.marks(item)),
+    [store, enabled, page, error, revision]) // eslint-disable-line react-hooks/exhaustive-deps -- `revision` is what the store's own content changes by
+  // Why the numbers may not be right: `unavailable` where nothing of the window can stand for them.
+  const status = !enabled || !error ? null : error !== 'denied' && page ? 'stale' as const : 'unavailable' as const
+  return { bySpace, status }
 }
 
 export type PagedNode<T> = {
@@ -184,7 +142,7 @@ export type PagedNode<T> = {
 export type PageRequest = { offset: number; limit: number }
 /** `list_version`: the server's digest of the whole list a page was cut from (rows and order). */
 export type PageResult<T> = { items: T[]; total: number; list_version?: string | null }
-type Prefix<T> = { items: T[]; total: number; version: string | null }
+export type Prefix<T> = { items: T[]; total: number; version: string | null }
 
 /** Whole-prefix rereads attempted before a level reports that it kept changing. */
 const ATTEMPTS = 3
@@ -235,11 +193,18 @@ async function extendPrefix<T extends { id: string }>(
 export async function readWholeList<T extends { id: string }>(
   load: (page: PageRequest, signal: AbortSignal) => Promise<PageResult<T>>, size: number, signal: AbortSignal,
 ): Promise<T[] | null> {
-  for (let attempt = 0; attempt < ATTEMPTS && !signal.aborted; attempt++) {
-    const whole = await extendPrefix(load, null, Infinity, size, signal)
-    if (whole) return whole.items
+  return (await readPrefix(load, null, Infinity, size, signal))?.items ?? null
+}
+
+export async function readPrefix<T extends { id: string }>(
+  load: (page: PageRequest, signal: AbortSignal) => Promise<PageResult<T>>,
+  base: Prefix<T> | null, want: number, size: number, signal: AbortSignal,
+) {
+  let next = base && !signal.aborted ? await extendPrefix(load, base, want, size, signal) : null
+  for (let attempt = 0; !next && attempt < ATTEMPTS && !signal.aborted; attempt++) {
+    next = await extendPrefix(load, null, want, size, signal)
   }
-  return null
+  return next
 }
 
 /**
@@ -272,10 +237,7 @@ export function usePagedNode<T extends { id: string }>(
     const base = committed.current
     const want = mode === 'more' ? (base?.items.length ?? 0) + size : Math.max(size, base?.items.length ?? 0)
     void (async () => {
-      let next = mode === 'more' && base ? await extendPrefix(loadRef.current, base, want, size, controller.signal) : null
-      for (let attempt = 0; !next && attempt < ATTEMPTS && !controller.signal.aborted; attempt++) {
-        next = await extendPrefix(loadRef.current, null, want, size, controller.signal)
-      }
+      const next = await readPrefix(loadRef.current, mode === 'more' ? base : null, want, size, controller.signal)
       if (controller.signal.aborted) return
       request.current = null
       if (!next) { setState(value => ({ ...value, loading: false, error: 'changed' })); return }

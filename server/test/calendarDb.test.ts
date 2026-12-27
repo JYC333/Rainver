@@ -9,7 +9,7 @@ import { runActor } from "../src/modules/systemActions/operations/actor.js";
 import { operationRuntime } from "../src/modules/systemActions/operations/runtime.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { seedCalendarRun } from "./support/calendarRun.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { calendarModule } from "../src/modules/calendar/index.js";
 import { CalendarService } from "../src/modules/calendar/service.js";

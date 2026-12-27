@@ -1,34 +1,36 @@
 import {TopicMaterialFeedback} from '../../sources/topics/TopicMaterialFeedback'
-import {useLayoutEffect,useRef,useState} from 'react'
+import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {useSearchParams} from 'react-router-dom'
 import type {SourceGoalDetail} from '@rainver/protocol'
-import {notesApi,projectReadingApi,projectsApi} from '../../../api/client'
+import {notesApi,projectReadingApi} from '../../../api/client'
 import {ApiRequestError} from '../../../api/transport'
 import {useAppTranslation} from '../../../i18n'
 import {Button} from '../../../components/ui/button'
 import {Select} from '../../../components/ui/select'
 import {ReadingItemCard,nextReadingStatus} from '../../library/ReadingItemCard'
+import {DeleteItem,useRefreshAfterDeletion} from '../../library/ItemDeletion'
 import {useReading} from '../../library/useReading'
-import {useReadingAction,useReadingResource} from './useReadingResource'
+import {useReadingAction} from './useReadingResource'
 import {Badge} from '../../../components/ui/badge'
 import {formatDateTime} from '../../../i18n/format'
 import {ProjectSupplySection} from '../../information_center/ProjectSupplySection'
 import {MATERIAL_ORIGINS,visibleReasons,type MaterialOrigin,type VisibleReason} from './materialOrigin'
 import {DeepReadRequest} from './DeepReadRequest'
 import {ReadingFeedback} from './ReadingFeedback'
-import {projectReaderHref} from '../../library/readingLinks'
+import {projectReadingHref} from '../../library/readingLinks'
 import {topicTitle} from '../../sources/topics/topicTitle'
 import type {ReadingItem} from '@rainver/protocol'
 const isConflict=(error:unknown)=>error instanceof ApiRequestError&&(error.payload?.error as {metadata?:{reason?:string}}|undefined)?.metadata?.reason==='project_material_unavailable'
-/** `readParam` names the address parameter of the read filter (default `view`), for a host page that uses `view` itself. */
-export function ProjectMaterials({space,project,user,goals,readParam='view',onDeepStarted}:{space:string;project:string;user:string;goals:SourceGoalDetail['goal'][];readParam?:string;onDeepStarted?:()=>void}){
+/** `canWrite` is the page's answer to whether the person may change the Project. `readParam` names the address parameter of the read filter (default `view`), for a host page that uses `view` itself.
+ * `added` counts what was added to the Project meanwhile; the list is read again when it grows. */
+export function ProjectMaterials({space,project,user,goals,canWrite,readParam='view',added=0,onDeepStarted}:{space:string;project:string;user:string;goals:SourceGoalDetail['goal'][];canWrite:boolean;readParam?:string;added?:number;onDeepStarted?:()=>void}){
  const {t}=useAppTranslation();const [params,setParams]=useSearchParams();const [deep,setDeep]=useState<string|null>(null);const action=useReadingAction();const view=params.get(readParam)==='read'?'read':params.get(readParam)==='pending'?'pending':'all',topic=params.get('topic')??'',favorite=params.get('favorite')==='only'
  const originParam=params.get('origin'),origin=(MATERIAL_ORIGINS as readonly string[]).includes(originParam??'')?originParam as MaterialOrigin:undefined
  const feed=useReading(space,project,view,'',30,topic?{id:topic,selection:'all'}:undefined,'newest',favorite?'only':undefined,origin)
- const capability=useReadingResource(`${space}:${project}:write`,signal=>projectsApi.get(project,{spaceId:space,signal}))
- const canWrite=capability.data?.current_user_can_write===true
  const latestFeed=useRef(feed)
  useLayoutEffect(()=>{latestFeed.current=feed},[feed])
+ useEffect(()=>{if(added)void latestFeed.current.refresh({retainOnTransientFailure:true})},[added])
+ useRefreshAfterDeletion(()=>latestFeed.current.refresh({retainOnTransientFailure:true}))
  // Person-triggered note: one key per prepared selection, so a retry after a lost answer never writes twice. Only references
  // are kept (each row's copy ids); the server re-checks them in the write and writes title, address and why itself.
  const [chosen,setChosen]=useState<ReadonlyMap<string,readonly string[]>>(()=>new Map())
@@ -77,7 +79,7 @@ export function ProjectMaterials({space,project,user,goals,readParam='view',onDe
  {origin==='supply'&&<ProjectSupplySection space={space} project={project} showMaterialsLink={false}/>}
  {canWrite&&(chosen.size>0||noteState)&&<div className="flex flex-wrap items-center gap-2" data-note-bar><Button size="sm" variant="outline" disabled={noteState==='saving'||!chosen.size} onClick={()=>void saveNote()}>{t('projectReading.note.save',{count:chosen.size})}</Button>{noteState==='saved'&&<p role="status" className="text-sm text-muted-foreground">{t('projectReading.note.saved')}</p>}{noteState==='failed'&&<p role="alert" className="text-sm text-destructive">{t('projectReading.note.failed')}</p>}{noteState==='stale'&&<p role="alert" className="text-sm text-destructive">{t('projectReading.note.stale')}</p>}</div>}<ReadingFeedback error={feed.error??action.error} loading={feed.loading} retry={action.busy?undefined:()=>revalidate(feed.retry)}/>
  {!feed.loading&&feed.page?.items.length===0&&<p className="text-sm">{t('projectReading.noMaterials')}</p>}
- <ul className="space-y-3">{feed.page?.items.map(item=><li key={item.key}><ReadingItemCard item={item} href={`${projectReaderHref(project,item.source_item_id,back)}&original=1`} visibleBecause={<WhyHere reasons={visibleReasons(item,project)} label={t('projectReading.why.label')} text={reasonText}/>} busy={feed.busy||action.busy} onStateChange={field=>void feed.change(item.source_item_id,{[field]:field==='dismissed'?!item.dismissed:nextReadingStatus(item.read_status)})} topicId={topic||undefined} extraDetails={topic&&goals.some(g=>g.id===topic&&g.owner_user_id===user)&&<TopicMaterialFeedback key={`${space}:${user}:${topic}:${item.key}`} spaceId={space} goalId={topic} item={item} onSaved={()=>latestFeed.current.refresh({retainOnTransientFailure:true})}/>} extraActions={<>{canWrite&&shareable(item)&&<Button size="sm" variant="ghost" aria-pressed={chosen.has(item.key)} disabled={noteState==='saving'} onClick={()=>toggleNote(item)}>{t(chosen.has(item.key)?'projectReading.note.remove':'projectReading.note.add')}</Button>}{item.access_level==='full'&&<><Button size="sm" variant="ghost" aria-pressed={!!item.favorite} disabled={action.busy||feed.loading} onClick={()=>void setFavorite(item.source_item_id,!item.favorite)}>{t(item.favorite?'projectReading.unfavorite':'projectReading.favorite')}</Button><Button size="sm" variant="outline" disabled={action.busy} onClick={()=>setDeep(item.source_item_id)}>{t('projectReading.request')}</Button></>}</>}/></li>)}</ul>
+ <ul className="space-y-3">{feed.page?.items.map(item=><li key={item.key}><ReadingItemCard item={item} href={projectReadingHref(project,item,back)} visibleBecause={<WhyHere reasons={visibleReasons(item,project)} label={t('projectReading.why.label')} text={reasonText}/>} busy={feed.busy||action.busy} onStateChange={field=>void feed.change(item.source_item_id,{...(item.topic_change?{topic_change_id:item.topic_change.id}:{}),[field]:field==='dismissed'?!item.dismissed:nextReadingStatus(item.read_status)})} topicId={topic||undefined} lastAction={<DeleteItem id={item.source_item_id} title={item.title} spaceId={space} deletion={item.deletion}/>} extraDetails={topic&&goals.some(g=>g.id===topic&&g.owner_user_id===user)&&<TopicMaterialFeedback key={`${space}:${user}:${topic}:${item.key}`} spaceId={space} goalId={topic} item={item} onSaved={()=>latestFeed.current.refresh({retainOnTransientFailure:true})}/>} extraActions={<>{canWrite&&shareable(item)&&<Button size="sm" variant="ghost" aria-pressed={chosen.has(item.key)} disabled={noteState==='saving'} onClick={()=>toggleNote(item)}>{t(chosen.has(item.key)?'projectReading.note.remove':'projectReading.note.add')}</Button>}{item.access_level==='full'&&<><Button size="sm" variant="ghost" aria-pressed={!!item.favorite} disabled={action.busy||feed.loading} onClick={()=>void setFavorite(item.source_item_id,!item.favorite)}>{t(item.favorite?'projectReading.unfavorite':'projectReading.favorite')}</Button><Button size="sm" variant="outline" disabled={action.busy} onClick={()=>setDeep(item.source_item_id)}>{t('projectReading.request')}</Button></>}</>}/></li>)}</ul>
  {feed.page?.next_cursor&&<Button variant="outline" disabled={feed.loading} onClick={()=>void feed.more()}>{t('reading.moreVersions')}</Button>}
  {deep&&<DeepReadRequest space={space} project={project} user={user} item={deep} onClose={()=>setDeep(null)} onStarted={()=>{setDeep(null);if(onDeepStarted)onDeepStarted();else change('tab','deep')}}/>}
  </section>

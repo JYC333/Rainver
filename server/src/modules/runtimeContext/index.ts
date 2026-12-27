@@ -87,15 +87,7 @@ export {
 } from "./contextTrace.js";
 export { SealedPayloadCipher } from "./sealedPayloadCrypto.js";
 export { WorkContextService } from "./workContextService.js";
-import type { ServerModule } from "../../gateway/routeRegistry.js";
-import { registerRoutes } from "./routes.js";
-
-export const runtimeContextModule: ServerModule = {
-  name: "runtime_context",
-  registerRoutes,
-};
-
-export {lockContentReadAuthority,lockReadingRunAuthority,lockSourceConnectionAuthority} from './gateway.js';
+export {lockContentReadAuthority,lockSourceConnectionAuthority} from './gateway.js';
 
 export {lockSourceReadingReferences} from './gateway.js';
 

@@ -1,7 +1,6 @@
 import type { GmailDigest } from '@rainver/protocol'
 
 const failureLabels = new Map([
-  ['gmail_application_mailbox_conflict', 'application_mailbox_conflict'],
   ['gmail_reauth_required', 'reauth_required'],
   ['gmail_digest_consent_ended', 'consent_ended'],
   ['gmail_digest_read_limit', 'read_limit'],
@@ -22,7 +21,7 @@ export function gmailDigestFailureLabel({ kind, last_error_code: code }: Pick<Gm
 }
 
 /** Reasons whose own words already say what to do. */
-const SELF_EXPLAINING = new Set(['reauth_required', 'application_mailbox_conflict', 'runtime_changed', 'launch_reconfirm_required', 'agent_removed', 'model_unavailable'])
+const SELF_EXPLAINING = new Set(['reauth_required', 'runtime_changed', 'launch_reconfirm_required', 'agent_removed', 'model_unavailable'])
 
 /** Why an application rule needs its owner, as a translation key, and whether the general next step has to be added. */
 export function gmailDigestReason({ last_error_code, attention }: Pick<GmailDigest, 'last_error_code' | 'attention'>): { text: string | null; nextStep: boolean } {

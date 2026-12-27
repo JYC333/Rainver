@@ -1,13 +1,14 @@
 import type {OperationActor} from '@rainver/protocol';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {hidden,OperationError} from '../systemActions/operations/errors.js';
 import type {Queryable} from '../routeUtils/common.js';
-import {assertProjectReadableLocked,assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
+import {assertProjectReadableLocked,assertProjectWriter,assertProjectWriterForMutation} from '../projects/access.js';
 import {assertThreadReadable,readableThreadIds} from './threadAccess.js';
 import {ProjectCorpusRepository} from '../projects/corpusRepository.js';
 import {assertLinkableNote} from './threadCreationAccess.js';
 import {readableCandidateIds} from './signalService.js';
 import {referenceReadableSql} from './problemReferences.js';
+import { lockActiveProjectForOperation } from '../projects/operationPlacement.js';
 export const inquiryPerson=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 export type InquiryInput={project_id:string;thread_id?:string;from_thread_id?:string;to_thread_id?:string;parent_thread_id?:string|null;note_object_id?:string;relation_id?:string;candidate_id?:string;target_candidate_id?:string;packet_id?:string;corpus_item_id?:string;task_id?:string;input_refs?:Array<{type:string;id:string}>;output_refs?:Array<{type:string;id:string}>};
 export async function discoverInquiry(db:Queryable,i:InquiryInput,a:OperationActor,operation:string){
@@ -44,7 +45,7 @@ export async function authorizeInquiry(db:Queryable,i:InquiryInput,a:OperationAc
  if(!personal)await assertProjectWriter(db,a.space_id,i.project_id,person.userId,{allowArchived:true});
  const projects=[...new Set([i.project_id,...before.roots.map(r=>r.primary_project_id),...before.evidence.map(e=>e.project_id),...before.sources.flatMap(s=>[s.project_id,s.parent_project_id]),...before.snapshots.flatMap(s=>[s.project_id,s.parent_project_id])].filter((v):v is string=>!!v))].sort();
  for(const project of projects){
-  if(project===i.project_id){if(personal)await assertProjectReadableLocked(db,a.space_id,project,person.userId);else{try{await lockActiveProjectForMutation(db,a.space_id,project);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'inquiry');throw e;}await assertProjectWriterForMutation(db,a.space_id,project,person.userId);}}
+  if(project===i.project_id){if(personal)await assertProjectReadableLocked(db,a.space_id,project,person.userId);else{await lockActiveProjectForOperation(db,a.space_id,project,'inquiry');await assertProjectWriterForMutation(db,a.space_id,project,person.userId);}}
   else await db.query('SELECT id FROM projects WHERE id=$1 AND space_id=$2 FOR SHARE',[project,a.space_id]);
  }
  await db.query('SELECT id FROM project_members WHERE space_id=$1 AND project_id=ANY($2::varchar[]) AND user_id=$3 ORDER BY id FOR SHARE',[a.space_id,projects,person.userId]);

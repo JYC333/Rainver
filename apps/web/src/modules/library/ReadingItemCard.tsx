@@ -1,12 +1,15 @@
 import type {ReactNode} from 'react'
 import type {ReadingItem} from '@rainver/protocol'
 import {ReadingCard} from './ReadingCard'
+import {readerApi} from '../../api/client'
+import {FileCover} from '../../components/file/FileCover'
 import {ReadingStatusBadge} from './ReadingStatusBadge'
 import {AgentSearchProvenance} from './AgentSearchProvenance'
 import {TopicLinkSummary} from '../sources/topics/TopicLinkSummary'
 import {Badge} from '../../components/ui/badge'
 import {Button} from '../../components/ui/button'
 import {SpaceLink} from '../../core/spaceNav'
+import {useSpace} from '../../contexts/SpaceContext'
 import {useAppTranslation} from '../../i18n'
 import {formatCalendarDay,formatDateTime} from '../../i18n/format'
 
@@ -15,10 +18,12 @@ export function nextReadingStatus(status: ReadingItem['read_status']) {
   return status === 'read' || status === 'discussed' ? 'unread' : 'read'
 }
 
-export function ReadingItemCard({item,href,compact=false,topicId,busy,onOpen,onPreview,onStateChange,extraDetails,extraActions,visibleBecause}:{item:ReadingItem;href:string;compact?:boolean;topicId?:string;busy:boolean;onOpen?:()=>void;onPreview?:()=>void;onStateChange:(field:'read_status'|'dismissed')=>void;extraDetails?:ReactNode;extraActions?:ReactNode;
+export function ReadingItemCard({item,href,compact=false,topicId,busy,onOpen,onPreview,onStateChange,extraDetails,extraActions,lastAction,visibleBecause}:{item:ReadingItem;href:string;compact?:boolean;topicId?:string;busy:boolean;onOpen?:()=>void;onPreview?:()=>void;onStateChange:(field:'read_status'|'dismissed')=>void;extraDetails?:ReactNode;extraActions?:ReactNode;
+ /** Shown after all others: deleting the item. */ lastAction?:ReactNode;
  /** A Project list's own "why it is here" line, shown with the metadata. */ visibleBecause?:ReactNode}){
  const {t}=useAppTranslation()
- return <ReadingCard compact={compact} progress={item.reading_progress}
+ const {activeSpaceId}=useSpace()
+ return <ReadingCard compact={compact} progress={item.reading_progress} cover={item.cover_snapshot_id&&<FileCover className={compact?'w-7':'w-12'} address={readerApi.originalCoverAddress(item.source_item_id,item.cover_snapshot_id,activeSpaceId??undefined)}/>}
  title={item.access_level==='full'?<SpaceLink data-reader-link className="hover:underline" to={href} onClick={onOpen}>{item.title}</SpaceLink>:item.title}
         summary={item.summary ?? item.contributions.find(reason => reason.summary)?.summary ?? null}
         metadata={<>{visibleBecause}<AgentSearchProvenance value={item.result_provenance}/><ReadingStatusBadge item={item} topic={topicId}/>{item.dismissed && <Badge variant="muted">{t('reading.setAside')}</Badge>}{item.contributions.length === 0 && <Badge variant="outline">{t('reading.materialOnly')}</Badge>}{item.topic_change&&<Badge variant="outline">{t('reading.topicChange')}</Badge>}{item.occurred_at&&<span className="basis-full whitespace-nowrap sm:basis-auto">{t('reading.published')}: {formatDateTime(item.occurred_at)}</span>}</>}
@@ -37,5 +42,6 @@ export function ReadingItemCard({item,href,compact=false,topicId,busy,onOpen,onP
   {extraActions}
   <Button size="sm" variant="ghost" disabled={busy} onClick={()=>onStateChange('read_status')}>{t(nextReadingStatus(item.read_status)==='unread'?'reading.restore':'reading.markRead')}</Button>
   <Button size="sm" variant="ghost" disabled={busy} onClick={()=>onStateChange('dismissed')}>{t(item.dismissed?'reading.restoreQueue':'reading.dismiss')}</Button>
+  {lastAction}
  </>}/>
 }

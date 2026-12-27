@@ -1,6 +1,9 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
+import { saturateLockConnections } from './support/lockSaturation.js';
 import {withTransaction} from '../src/db/tx.js';
 import {sessionActor} from '../src/modules/systemActions/operations/actor.js';
-import {reserve,record,requestScope,fingerprint} from '../src/modules/systemActions/operations/repository.js';
+import { reserve, record, requestScope } from "../src/modules/systemActions/operations/repository.js";
+import { fingerprint } from "../src/modules/systemActions/operations/requestIdentity.js";
 import { PgSchedulerTaskStore } from '../src/modules/scheduler/taskStore.js';
 import { monitoringFixture } from './support/monitoringFixture.js';
 import { buildSourceSchedulerTasks } from '../src/modules/scheduler/sourceTasks.js';
@@ -87,7 +90,7 @@ describe('Project bounded manual information monitoring', () => {
     expect(await monitoringChannel(db.pool, space, channel)).toBe(false);
     const reused = await propose();
     expect(reused.proposal!.id).toBe(result.proposal!.id);
-    const apply = new PgProposalApplyService(config());
+    const apply = new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
     await expect(apply.accept(String(result.proposal!.id), identity)).rejects.toThrow(/Backfill approval/);
     const plan = (await service().state(identity, project)).draft!.backfill_plan_id!;
     expect(await new SourceBackfillExecutionService(db.pool).executeNext(space, plan)).toBeNull();
@@ -439,7 +442,7 @@ describe('Project bounded manual information monitoring', () => {
       fetch_frequency: 'manual',
       connection_status: 'paused'
     });
-    const apply = new PgProposalApplyService(config());
+    const apply = new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
     await expect(apply.accept(String(setup.binding_proposal!.id), identity)).rejects.toThrow(/activation/);
     await apply.accept(String(setup.source_proposal!.id), identity);
     await apply.accept(String(setup.binding_proposal!.id), identity);
@@ -551,7 +554,7 @@ describe('Project bounded manual information monitoring', () => {
     }, {
       proposalKind: 'details'
     })).rejects.toThrow(/scope/);
-    await new PgProposalApplyService(config()).accept(String(draft.proposal!.id), identity);
+    await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(String(draft.proposal!.id), identity);
     expect((await service().state(identity, project)).active?.config.language).toBe('中文');
     expect((await db.pool.query(`SELECT id FROM source_backfill_plans WHERE space_id=$1`, [space])).rows).toHaveLength(1);
   });
@@ -639,7 +642,7 @@ describe('Project bounded manual information monitoring', () => {
     }, {
       proposalKind: 'details'
     });
-    await expect(new PgProposalApplyService(config()).accept(String(detail.proposal!.id), member)).rejects.toMatchObject({
+    await expect(new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(String(detail.proposal!.id), member)).rejects.toMatchObject({
       statusCode: 403
     });
     await service().details(member, project, {
@@ -659,7 +662,7 @@ describe('Project bounded manual information monitoring', () => {
     });
     expect(revised.dependencies).toHaveLength(0);
     expect(revised.version?.backfill_plan_id).toBe(active.backfill_plan_id);
-    await new PgProposalApplyService(config()).accept(String(revised.proposal!.id), identity);
+    await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(String(revised.proposal!.id), identity);
     expect((await service().state(identity, project)).active?.config.objective).toBe('Reliable multi-agent systems');
     expect((await db.pool.query(`SELECT id FROM source_backfill_plans WHERE space_id=$1`, [space])).rows).toHaveLength(1);
   });
@@ -925,6 +928,30 @@ describe('Project bounded manual information monitoring', () => {
     expect(locked.acquired).toBe(true);
     expect((await service().state(identity, project)).latest_run?.status).toBe('active');
   });
+  it('leaves a collection open while no lock connection is free for its page, then fetches that page once', async () => {
+    const version = await accept();
+    __setArxivThrottleForTests({ minIntervalMs: 0 });
+    const operation = await service().start(identity, project, {
+      version_id: version.id, config_hash: version.config_hash, kind: 'initial', idempotency_key: 'lock-capacity'
+    });
+    const http = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('<feed xmlns="http://www.w3.org/2005/Atom"></feed>', {
+      headers: { 'content-type': 'application/atom+xml' }
+    }));
+    const segment = async () => (await db.pool.query(`SELECT status,extraction_job_id FROM source_backfill_segments WHERE plan_id=$1 ORDER BY seq LIMIT 1`, [version.backfill_plan_id])).rows[0];
+    const free = await saturateLockConnections(db.pool, 'nested');
+    let dispatched: string;
+    try {
+      await expect(executeMonitoringOperation(db.pool, config(), space, operation.id, publicAddressGuard)).rejects.toMatchObject({ name: 'JobDeferredError' });
+      expect((await db.pool.query('SELECT status FROM project_operations WHERE id=$1', [operation.id])).rows[0].status).toBe('active');
+      expect(http).not.toHaveBeenCalled();
+      dispatched = (await segment()).extraction_job_id;
+      expect(dispatched).toBeTruthy();
+    } finally { await free(); }
+    await executeMonitoringOperation(db.pool, config(), space, operation.id, publicAddressGuard);
+    expect(http).toHaveBeenCalledTimes(1);
+    expect(await segment()).toEqual({ status: 'succeeded', extraction_job_id: dispatched });
+    expect((await db.pool.query('SELECT status FROM project_operations WHERE id=$1', [operation.id])).rows[0].status).toBe('completed');
+  });
   it.each(['paused', 'source_changed', 'permission_changed', 'operation_inactive'])('retains the original offset when %s denies the next HTTP send', async denial => {
     const version = await accept({
       ...scope(),
@@ -1070,7 +1097,7 @@ describe('Project confirmed daily monitoring', () => {
     const secondSource=await new SourceChannelService(db.pool,config()).create(identity,{provider_key:'arxiv',name:'Other monitor',source_name:'Other monitor',query:{search_query:'all:other'},project_id:second,visibility:'space_shared',fetch_frequency:'manual',status:'active',capture_policy:'reference_only',config:{daily_inbox_briefing:false},_force_create:true});
     await new ProjectSourceBindingService(db.pool).createBinding(identity,{project_id:second,source_channel_id:secondSource.id,standing_comparison_enabled:false});
     const proposed=await service().propose(identity,second,{config:{...dailyScope(),source_channel_id:secondSource.id},expected_active_version_id:null,idempotency_key:'second-monitor'});
-    const apply=new PgProposalApplyService(config());
+    const apply=new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
     for(const dep of proposed.dependencies??[])await apply.accept(String(dep.id),identity);
     await apply.accept(String(proposed.proposal!.id),identity);
     const ordinary=await new SourceChannelService(db.pool,config()).create(identity,{provider_key:'arxiv',name:'Ordinary source',source_name:'Ordinary source',query:{search_query:'all:ordinary'},fetch_frequency:'daily',status:'active',capture_policy:'reference_only',config:{daily_inbox_briefing:false},_force_create:true});
@@ -1164,7 +1191,7 @@ describe('Project confirmed daily monitoring', () => {
   it('confirmation alone installs one owned schedule and one existing Digest without sending requests', async () => {
     const draft = await propose(dailyScope());
     expect((await db.pool.query(`SELECT id FROM scheduler_tasks WHERE task_type='project_information_monitoring'`)).rows).toHaveLength(0);
-    const apply = new PgProposalApplyService(config());
+    const apply = new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
     for (const dep of draft.dependencies ?? []) await apply.accept(String(dep.id), identity);
     await apply.accept(String(draft.proposal!.id), identity);
     const state = await service().state(identity, project);
@@ -1250,8 +1277,8 @@ describe('Project confirmed daily monitoring', () => {
       idempotency_key: 'daily-conflict',
       config: dailyScope()
     });
-    for (const dep of draft.dependencies ?? []) await new PgProposalApplyService(config()).accept(String(dep.id), identity);
-    await expect(new PgProposalApplyService(config()).accept(String(draft.proposal!.id), identity)).rejects.toThrow('monitoring_digest_owner_conflict');
+    for (const dep of draft.dependencies ?? []) await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(String(dep.id), identity);
+    await expect(new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(String(draft.proposal!.id), identity)).rejects.toThrow('monitoring_digest_owner_conflict');
     expect((await service().state(identity, project)).active?.id).toBe(active.id);
     expect((await db.pool.query(`SELECT config_json->>'cron' AS cron FROM automations WHERE owner_user_id=$1`, [other])).rows[0].cron).toBe('30 6 * * *');
   });
@@ -1322,8 +1349,8 @@ describe('Project confirmed daily monitoring', () => {
         timezone: 'Pacific/Kiritimati'
       }
     });
-    for (const dep of proposed.dependencies ?? []) await new PgProposalApplyService(config()).accept(String(dep.id), identity);
-    await new PgProposalApplyService(config()).accept(String(proposed.proposal!.id), identity);
+    for (const dep of proposed.dependencies ?? []) await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(String(dep.id), identity);
+    await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(String(proposed.proposal!.id), identity);
     const next = (await service().state(identity, project)).active!;
     await service().setPaused(identity, project, next.id, false);
     const second = await service().start(identity, project, {
@@ -1514,7 +1541,7 @@ describe('Project monitoring exact coverage on the authoritative propose and app
   expect(again).toMatchObject({reused:'pending',proposal:{id:a.proposal!.id}});
   expect(again.dependencies?.map(d=>String(d.id))).toEqual(a.dependencies?.map(d=>String(d.id)));
   // Approve, then pause: the same request through the Agent tool path reuses it and does not resume or reschedule.
-  const apply=new PgProposalApplyService(config());
+  const apply=new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
   for(const dep of a.dependencies??[])await apply.accept(String(dep.id),identity);
   await apply.accept(String(a.proposal!.id),identity);
   const active=(await service().state(identity,project)).active!;

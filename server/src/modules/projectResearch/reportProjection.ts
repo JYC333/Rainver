@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { normalizeReaderText } from "../reader/repository.js";
+import { stringArray } from "../routeUtils/values.js";
 
 type Node = { type: string; attrs?: Record<string, unknown>; content?: Node[]; text?: string };
 
@@ -32,7 +33,7 @@ export function buildResearchReportReaderProjection(report: Record<string, unkno
     paragraph([authors.join(", "), typeof item.year === "number" ? String(item.year) : "", string(item.relevance)].filter(Boolean).join(" · "));
     paragraph(item.summary); refs(item.references);
   }
-  heading(2, "Limitations"); for (const item of strings(report.limitations)) paragraph(item);
+  heading(2, "Limitations"); for (const item of stringArray(report.limitations)) paragraph(item);
   heading(2, "Research ideas");
   for (const item of records(report.ideas)) {
     heading(3, string(item.title, "Untitled idea")); paragraph(`Problem: ${string(item.problem)}`);
@@ -115,5 +116,4 @@ function citationLabel(token: string, labels: Map<string, string>): string | nul
 }
 
 function records(value: unknown): Record<string, unknown>[] { return Array.isArray(value) ? value.filter((v): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v))) : []; }
-function strings(value: unknown): string[] { return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []; }
 function string(value: unknown, fallback = ""): string { return typeof value === "string" ? value : fallback; }

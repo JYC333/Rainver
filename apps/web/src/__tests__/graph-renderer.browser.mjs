@@ -33,7 +33,7 @@ test('production graph loads the renderer for data and draws each interactive la
       let data
       if (path === '/me') data = { id: 'graph-owner', name: 'Graph owner', default_space_id: space.id, instance_role: 'member' }
       else if (path === '/me/spaces') data = [space]
-      else if (path === '/plugins/effective') data = { plugins: {} }
+      else if (path === '/me/plugins/effective') data = { spaces: [] }
       else if (path === '/graph/projection') data = {
         nodes: populated ? nodes : [], edges: populated ? [{ id: 'e1', source: 'n1', target: 'n2', kind: 'related' }] : [],
         view: { mode: 'global', generatedAt: '2026-11-01T12:00:00.000Z' },

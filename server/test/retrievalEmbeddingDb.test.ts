@@ -13,7 +13,8 @@ import {
   type RetrievalEmbedder,
   type RetrievalEmbeddingAuditEvent,
 } from "../src/modules/retrieval/embedding/service.js";
-import { EMBED_DIMENSIONS, EMBED_MAX_ATTEMPTS, RETRIEVAL_EMBEDDING_JOB } from "../src/modules/retrieval/embedding/config.js";
+import { RetrievalEmbeddingStore } from "../src/modules/retrieval/embeddingStore.js";
+import { EMBED_CLAIM_TTL_MS, EMBED_DIMENSIONS, EMBED_MAX_ATTEMPTS, RETRIEVAL_EMBEDDING_JOB } from "../src/modules/retrieval/embedding/config.js";
 import { enqueueRetrievalEmbeddingBackfillWithQueue, registerRetrievalEmbeddingHandler } from "../src/modules/retrieval/embedding/job.js";
 import { ProviderEmbedder } from "../src/modules/retrieval/embedding/providerEmbedder.js";
 import { insertKnowledgeItem } from "./support/knowledgeFixtures.js";
@@ -211,6 +212,58 @@ describe("Retrieval embedding backfill (real Postgres + pgvector)", () => {
       .backfillSpace(SPACE, { batchLimit: 100 });
     expect(retry).toMatchObject({ scanned: before, embedded: before });
     expect(await pendingCount()).toBe(0);
+  });
+
+  it.each([
+    ["reading the policy of the chunks' sources", /FROM source_connections[\s\S]*ANY/],
+    ["setting aside what may not leave", /SET embedding_blocked_generation = md5/],
+  ])("releases claimed chunks also when %s fails, before anything is sent", async (_what, failing) => {
+    await db.pool.query("UPDATE retrieval_objects SET source_connection_ids_json = $1::jsonb WHERE object_id = 'embed-1'", [JSON.stringify([randomUUID()])]);
+    let failed = false;
+    const breaking = { query: async (sql: string, params?: unknown[]) => {
+      if (failing.test(sql)) { failed = true; throw new Error("connection lost"); }
+      return db.pool.query(sql, params);
+    } };
+    const embed = vi.fn(fakeEmbedder(EMBED_DIMENSIONS).embed);
+    await expect(new RetrievalEmbeddingBackfillService(breaking as never, { embed }).backfillSpace(SPACE)).rejects.toThrow("connection lost");
+    expect(failed).toBe(true);
+    expect(embed).not.toHaveBeenCalled();
+    const { rows: [held] } = await db.pool.query("SELECT count(*)::int AS claimed, max(embedding_attempts) AS attempts FROM retrieval_chunks WHERE embedding_claim_id IS NOT NULL");
+    expect(held).toEqual({ claimed: 0, attempts: null });
+  });
+
+  it("gives up on the one chunk that ends every worker, and embeds all those claimed with it", async () => {
+    for (let index = 0; index < 30; index += 1) {
+      await insertKnowledgeItem(db.pool, { id: `crash-${index}`, spaceId: SPACE, title: `Item ${index}`, content: index === 11 ? "Fatal words" : `Words ${index}`, slug: `crash-${index}` });
+    }
+    await new RetrievalProjectionService(db.pool, knowledgeRetrievalRegistry).reindexAll(SPACE);
+    const total = await pendingCount(SPACE);
+    const batches: string[][] = [];
+    const store = new RetrievalEmbeddingStore(db.pool);
+    const policy = { frame: "f", connectionDigests: {} };
+    let crashes = 0, calls = 0;
+    for (; calls < 100; calls += 1) {
+      const claimId = randomUUID();
+      const claimed = await store.claimPendingChunks(SPACE, 64, claimId, new Date(Date.now() - EMBED_CLAIM_TTL_MS), EMBED_MAX_ATTEMPTS, policy);
+      if (claimed.length === 0) break;
+      batches.push(claimed.map(chunk => chunk.plain_text));
+      if (claimed.some(chunk => chunk.plain_text.includes("Fatal words"))) {
+        // The worker ends here, without a word; its claim runs out later.
+        crashes += 1;
+        await db.pool.query("UPDATE retrieval_chunks SET embedding_claimed_at = now() - interval '16 minutes' WHERE embedding_claim_id = $1", [claimId]);
+        // Work that arrives meanwhile is not made to wait behind it.
+        continue;
+      }
+      for (const chunk of claimed) await store.writeEmbedding(chunk.id, SPACE, new Array<number>(EMBED_DIMENSIONS).fill(0.1), "m", EMBED_DIMENSIONS, claimId);
+    }
+    expect(calls).toBeLessThan(30);
+    expect(crashes).toBe(EMBED_MAX_ATTEMPTS + 1);
+    expect(batches[0]).toHaveLength(total);
+    const { rows } = await db.pool.query("SELECT plain_text FROM retrieval_chunks WHERE embedding IS NULL");
+    expect(rows).toEqual([{ plain_text: expect.stringContaining("Fatal words") }]);
+    // It was alone when it was given up, and nobody waits for it any more.
+    expect(batches.filter(batch => batch.length === 1 && batch[0]!.includes("Fatal words")).length).toBeGreaterThanOrEqual(1);
+    expect(await store.claimsEnd(SPACE, EMBED_CLAIM_TTL_MS, EMBED_MAX_ATTEMPTS, null, true)).toBeNull();
   });
 
   it("withholds only the chunk whose source may not leave, not the rest of its batch", async () => {

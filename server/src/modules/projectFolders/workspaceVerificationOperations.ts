@@ -5,7 +5,7 @@ import {ProjectFolderExecutionConfigRepository} from '../projectFolderExecutionC
 import {PgRunRepository} from '../runs/repository.js';
 import type {ExecutionWorkspaceRow} from './executionWorkspaces.js';
 import {workspaceVerificationFolder} from './workspaceVerificationFolder.js';
-import {authorizedWorkspaceChange} from './workspaceOperations.js';
+import { authorizedWorkspaceChange } from "./workspaceChangeAuthority.js";
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,hidden} from '../systemActions/operations/errors.js';
 

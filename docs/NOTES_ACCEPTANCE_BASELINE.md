@@ -27,7 +27,7 @@
 
 ## 复跑索引
 
-在仓库根使用 Node 24 和已安装的工作区依赖。浏览器命令使用本地构建和 Chromium，路由拦截模拟 API，夹具不需要真实登录。Chrome 路径可用 `CHROMIUM_EXECUTABLE` 指定。环境准备和共享 PG 前置条件见 [COMMANDS](../.agent/COMMANDS.md)。
+在仓库根使用 Node 26 和已安装的工作区依赖。浏览器命令使用本地构建和 Chromium，路由拦截模拟 API，夹具不需要真实登录。Chrome 路径可用 `CHROMIUM_EXECUTABLE` 指定。环境准备和共享 PG 前置条件见 [COMMANDS](../.agent/COMMANDS.md)。
 
 ```bash
 pnpm --filter @rainver/protocol --filter @rainver/reader-document build

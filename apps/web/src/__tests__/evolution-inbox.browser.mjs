@@ -27,7 +27,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       let data
       if (path === '/me') data = { id: 'owner', name: 'Bundle owner', email: 'owner@test.invalid', default_space_id: space, instance_role: 'admin', is_instance_admin: true }
       else if (path === '/me/spaces') data = [{ id: space, name: 'Review Space', type: 'personal', role: 'owner' }]
-      else if (path === '/plugins/effective') data = { plugins: {} }
+      else if (path === '/me/plugins/effective') data = { spaces: [] }
       else if (path === '/evolution/bundles') data = [bundle]
       else if (path === `/evolution/bundles/${bundle.id}/decide`) { decisions++; data = { ...bundle, decision: { id: 'intent', status: state, job_id: 'job', error: null, member_ids: ['proposal-0'] } } }
       else if (path === `/evolution/bundles/${bundle.id}`) data = { ...bundle, decision: { id: 'intent', status: state, job_id: 'job', error: null, member_ids: ['proposal-0'] } }

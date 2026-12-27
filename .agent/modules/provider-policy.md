@@ -128,7 +128,14 @@ The task chain and Provider fallback share the entry spend decision.
 resolves each target's network settings and credentials in process. API key
 candidates come from enabled pool members outside cooldown. When allowed,
 `providerTargets` resolves the primary Provider's `fallback_provider_ids`
-in order as needed, skipping targets it cannot resolve. `single_attempt`
+in order as needed, skipping targets it cannot resolve. A chat or messages
+call uses at most one managed subscription per vendor, whether the task chain, a
+fallback list or the caller's own Provider names it
+(`oneSubscriptionPerVendor`). The account is fixed after its owner check and
+before its sign-in is read, so one whose sign-in cannot be renewed, or whose
+send egress policy then denies, still counts; a second account is refused
+without its sign-in being read or renewed. Other Providers are still reached,
+and with none left the first account's own failure is the answer. `single_attempt`
 prevents retries and fallback. Metering failures and permanent invocation
 failures can also stop the chain early.
 
@@ -625,8 +632,9 @@ an undeclared Provider is external. A Run's model override or a runtime's own
 configuration cannot change the classification: the declaration and the
 endpoint are the Provider's, and a cloud model chosen at run time is judged as
 such. Every judgement uses the model the call will actually run: for a Run,
-`effectiveRunProviderModel` (`runs/remoteProviderBinding.ts`) — the frozen
-Runtime Profile's model, then the Run's override, then the Provider default,
+`effectiveRunProviderModel` (`runs/remoteProviderBinding.ts`) — the model a
+work-document Agent Run was queued on ([project-work-docs](project-work-docs.md)),
+else the frozen Runtime Profile's model, then the Run's override, then the Provider default,
 then its first listed model, the order the binding uses — never the default
 alone. A proxy lease issued for a destination judged local carries that model
 (`pinned_model`), and the provider proxy refuses a request naming any other
@@ -752,7 +760,7 @@ never changes dispatch, native login, Host quota probes, Room admission or what
 other Room members see. `providers/planUsage/links.ts` keeps the choice per
 person and Space in the existing `space_user` scoped settings row
 (`usage.cli_plan_links`, keyed by Host + runtime + installation, with the
-copy's generation when linked); no key copy or Host/CLI/browser credential
+copy's generation and managed continuity marker when linked). No key copy or Host/CLI/browser credential
 channel is added, and the links never reach the Host.
 `provider.plan_usage.link.set` / `.link.delete`
 (`PUT`/`DELETE /api/v1/providers/plan-usage/links/:hostId/:runtimeKey/:installation`)
@@ -766,25 +774,40 @@ connection in this Space (else the hidden 404; another vendor's plan is 422).
 `linked` (a listed connection), `unlinked`, or `unavailable` (the chosen
 connection was deleted, disabled, its grant revoked or moved to another vendor;
 its id is withheld). Copies no longer reported by their Host, or on a Host the
-person no longer manages (revoked, which is final), are not listed. A link
-holds only for the copy it was made on: the Host's heartbeat writer rotates a
-copy's generation in `host_cli_copy_generations` (`hosts/managedCliCopies.ts`,
-under the Host row lock) whenever a complete report brings back a copy the
-previous complete report lacked, so a reinstall, uninstall-then-reinstall or a managed
-rollback to an earlier version id reads `unlinked` with no intervening read or
-write. A cold Host hello before runtime discovery preserves the last probed
-copy ids for links until the next complete inventory. Repeated reports,
-liveness, offline, reports without capabilities and
-other copies' changes leave it alone; a link write records the generation
-under the same lock and also drops stale entries. Only linkable copy ids take
+person no longer manages (revoked, which is final), are not listed. The Host's heartbeat writer rotates
+a copy's generation in `host_cli_copy_generations` under the Host row lock when
+a complete report brings back a copy the previous complete report lacked.
+A cold hello before discovery preserves the last probed ids. A Host looks only
+for the runtimes the server names, so the server loads the enabled registry
+agents before it listens ([Hosts](hosts.md)): a restart never makes a complete
+report omit a copy that is still installed. Repeated reports,
+liveness, offline and reports without capabilities leave them alone.
+
+An own copy requires the exact generation. For a managed package, both Usage
+and conversation quota resolve the original choice against the current
+installation. A version change requires one unambiguous successor on that Host
+and runtime and an unbroken chain of successful managed package upgrade or
+rollback commands since linking. Each frozen prior version must lead to the
+actual installation in the command result. This also recovers surviving
+pre-upgrade settings on read, without rewriting settings. Removal, fresh
+installation, uncertain command outcomes, an observed gap in managed inventory
+or a reported change of login state or account set invalidate continuity. A
+login state that could not be read (`logged_in: null`) is no change: the last
+known state stays the baseline.
+A person can explicitly replace or clear the original choice on the successor.
+An unrelated write preserves the origin while an upgrade report awaits its
+command receipt. The Host never receives a billing source.
+
+Only linkable copy ids take
 part (what the link write accepts: runtime and installation trimmed, 1–64
 characters), once per runtime + installation, in the before/after snapshots,
 the list and the locked read alike; other ids in a report (duplicate, empty,
 padded, over-long) stay in the Host's stored capabilities for every other use
 but are never listed, linked or given a generation, so they cannot fail the
 heartbeat. Host ownership never changes
-(a re-pair is a new Host id). Limit: a reinstall that completes between two
-reports, the copy present in both, is indistinguishable from no change.
+(a re-pair is a new Host id). A change outside Rainver that leaves
+neither a command record nor a detectable inventory or account change cannot
+be distinguished from an unchanged copy. A deleted link cannot be recovered.
 Links are never inferred and an unlinked copy shows no quota (never zero).
 The Usage page edits links in the API section's "CLI quota sources" card (with
 a Providers setup hint when no MiniMax plan connection exists), lists the linked
@@ -815,8 +838,9 @@ A Provider-bound Agent yields a source only when that Provider is one of the
 viewer's own usable connections of a linkable vendor in this Space (the list
 above); someone else's connection, another vendor, or a disabled, deleted,
 out-of-grant or moved connection yields nothing, never a substitute plan. A
-native Agent yields a source only through the viewer's own link on the very
-copy it ran on (generation-checked, above): `available` when linked,
+native Agent yields a source only through the viewer's own link on its
+copy (including verified managed version continuity, above) — the copy its newest Run
+used or, before its first Run here, the one its accounts entry names: `available` when linked,
 `unavailable` (id withheld) when the linked connection is gone, and for an
 unlinked MiniMax Code copy the viewer manages an `unlinked` hint pointing to
 the Usage page. Sources are grouped by connection across Agents with their
@@ -836,8 +860,14 @@ The composer's Usage control (`ConversationUsage.tsx`) reads each available
 connection once when the conversation opens, through the same
 `provider.plan_usage.refresh` command in the conversation's Space
 (`readPlanUsage`, `conversationPlanUsage.ts`), and shows its 5-hour/weekly
-used percentage and reset as an account row next to native logins; the ring
-uses the highest current window. Concurrent requests share one; a reading up
+used percentage and reset; the ring uses the highest current window. A plan is
+an account of its own: one card per connection, naming every Agent that spends
+it, whether through a linked CLI or a model service. A CLI linked to it with no
+quota reader of its own (`agent_accounts[].can_refresh` false) and nothing to
+choose or solve (one account, no problem) has no card beside it: its Agents are
+named with the CLI, and its long-conversation settings move to the plan's card.
+Otherwise the CLI keeps its card and names the plan there. A missing or lost
+link is said on the CLI's own card. Concurrent requests share one; a reading up
 to five minutes old is reused on re-entry and "Refresh plan" reuses one under
 15 seconds old, so the five-minute quota re-read, reopening or repeated clicks
 do not reach the vendor again (the server's busy refusal still guards other

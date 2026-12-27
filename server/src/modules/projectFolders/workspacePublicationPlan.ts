@@ -11,7 +11,7 @@ const conflict=()=>new OperationBusinessError('operation_conflict',409,'workspac
 /** A 409 naming the publication refusal so callers can distinguish it from a stale revision. */
 export const publicationConflict=(code:string)=>{const e=new OperationBusinessError('operation_conflict',409,'workspaces'),body=e.body.bind(e);e.body=id=>{const r=body(id);r.error.metadata={code};return r;};return e;};
 /** Frozen identity of an integration's publication; every rewrite of its detail keeps these top-level keys (never searched for in older details). */
-export const FROZEN_PUBLICATION_KEYS=['publication_plan','publication','replayed_from'] as const;
+export const FROZEN_PUBLICATION_KEYS=['publication_plan','publication','replayed_from','conversation_checks'] as const;
 export function frozenPublicationDetail(detail:Record<string,unknown>|undefined|null):Record<string,unknown>{
  return Object.fromEntries(FROZEN_PUBLICATION_KEYS.filter(k=>detail?.[k]!==undefined).map(k=>[k,detail![k]]));
 }

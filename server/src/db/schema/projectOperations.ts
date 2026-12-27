@@ -1,10 +1,8 @@
 import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, integer, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
+import { artifacts, projects, runs } from "./coreSchemaTables.js";
 import { users } from "./auth.js";
-import { runs } from "./runs.js";
-import { artifacts } from "./artifacts.js";
 import { inquiryThreadSteps } from "./inquiry.js";
 import { workflowExecutions } from "./automations.js";
 

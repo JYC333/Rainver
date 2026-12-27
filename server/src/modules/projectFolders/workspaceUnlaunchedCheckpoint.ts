@@ -6,7 +6,7 @@ import {sharedHostConnectionRegistry,type HostConnectionRegistry} from '../hosts
 import {workspaceLocationFrame} from '../hosts/workspaceLocation.js';
 import {confirmCheckpointExit} from './workspaceCheckpointRecovery.js';
 import {PgRunRepository} from '../runs/repository.js';
-import {workspaceReference,type ExecutionWorkspaceRow} from './executionWorkspaces.js';
+import {workspaceReference,type ExecutionWorkspaceRow} from './workspaceContract.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
 
 /** Recover only a terminal binding with no recorded launch, against a saved
@@ -35,7 +35,7 @@ export async function recoverUnlaunchedWorkspaceCheckpoint(db:Queryable,runId:st
   if(!exit.confirmed)return false;
   const inspected=await hosts.requestTaskBranch(w.execution_host_id,'execution_workspace_command',{
    workspace,
-   action:'inspect',run_id:runId,operation_id:randomUUID(),...(expected?{expected_commit:expected}:{}),retain_branch:true});
+   action:'inspect',run_id:runId,operation_id:randomUUID(),...(expected?{expected_commit:expected,resolve_duplicate:true as const}:{}),retain_branch:true});
   if(!inspected.ok||inspected.launch_info)return false;
  const absent=binding.no_materialized_launch&&!expected&&inspected.inventory?.branch===false&&inspected.inventory.worktree===false
    &&inspected.inventory.registration===false&&inspected.inventory.run_record===false

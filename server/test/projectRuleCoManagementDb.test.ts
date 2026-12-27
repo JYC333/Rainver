@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { monitoringFixture } from './support/monitoringFixture.js';
@@ -202,7 +203,7 @@ describe('Taking a Project rule over from its shared conversation (ADR 0039 ยง1โ
     'SELECT responsible_user_id,status,agent_id,trigger_config_json FROM source_post_processing_rules WHERE id=$1', [id])).rows[0]!;
   const card = async (id: string) => (await db.pool.query<{ status: string; owner_user_id: string; summary: string; payload_json: Record<string, any> }>(
     'SELECT status,owner_user_id,summary,payload_json FROM proposals WHERE id=$1', [id])).rows[0]!;
-  const ownerApproves = (requestId: string) => new PgProposalApplyService(config()).accept(requestId, identity, { ownerCardDecision: true });
+  const ownerApproves = (requestId: string) => new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(requestId, identity, { ownerCardDecision: true });
   async function asRule() {
     await members();
     await offerSource({ purposes: ['processing_rule'], member_scope: 'selected', member_user_ids: [a, b], outputs: ['mark_items'] });

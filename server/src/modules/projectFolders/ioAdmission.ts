@@ -9,7 +9,7 @@ import {resolveLocationWithHost} from './workspaceLocations.js';
 import {enforce} from '../policy/service.js';
 import {loadActionRegistry} from '../policy/actionRegistry.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {FolderIoRefusal,type FolderIoFrozen,type FolderIoIntent,type FolderIoKind} from './ioIntentRepository.js';
 
 export const folderIoKind=(operation:string):FolderIoKind=>({'project.folder.create':'create','project.folder.scan':'scan','project.folder.draft.save':'save_draft','project.folder.revision.restore':'restore_revision'} as Record<string,FolderIoKind>)[operation]!;

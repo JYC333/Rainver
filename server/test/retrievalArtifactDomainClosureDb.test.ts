@@ -23,7 +23,7 @@ import {inquiryRetrievalRegistry} from '../src/modules/inquiry/retrievalAdapter.
 import {InquiryThreadService} from '../src/modules/inquiry/threadService.js';
 import {ContentAccessService} from '../src/modules/contentAccess/service.js';
 import {contentDecisionFromDb} from '../src/modules/access/contentAccessQuery.js';
-import {assertArtifactReadable} from '../src/modules/reader/repository.js';
+import { assertArtifactReadable } from "../src/modules/reader/documentAccess.js";
 import {AskSpaceService} from '../src/modules/askSpace/service.js';
 import {releaseAskResult} from '../src/modules/askSpace/requestResult.js';
 import {projectRetrievalRegistry} from '../src/modules/projects/retrievalAdapter.js';

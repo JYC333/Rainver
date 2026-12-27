@@ -1,3 +1,4 @@
+import { isProposalDurablyLinked } from "../../proposals/operationLink.js";
 import { isPolicyAuditRecoveryActive } from '../../policy/auditWriter.js';
 import { randomUUID } from "node:crypto";
 import type { Queryable } from '../../routeUtils/common.js';
@@ -8,11 +9,12 @@ import type { ProposalApplierRegistry } from '../../proposals/applierRegistry.js
 import { PgProposalApplyService } from '../../proposals/applyService.js';
 import type { ProposalDecisionHooks } from '../../proposals/decisionHooks.js';
 import type { ProposalApplyResult } from '../../proposals/applierRegistry.js';
-import { contentDecisionFromDb } from '../../access/contentAccessQuery.js';
+import { contentRowDecision } from "../../access/contentRowAccess.js";
 import { enforce } from '../../policy/service.js';
 import { loadActionRegistry } from '../../policy/actionRegistry.js';
 import { sessionActor, assertCurrentActor, assertOperationGrant } from './actor.js';
-import { reserve, reconcile, canonical, fingerprint, requestScope, type RequestRow } from './repository.js';
+import { reserve, reconcile, requestScope, type RequestRow } from "./repository.js";
+import { canonical, fingerprint } from "./requestIdentity.js";
 import { OperationError, OperationBusinessError, hidden, policyDenied } from './errors.js';
 import type { OperationRegistration,ResolvedOperation } from './types.js';
 import { registeredPolicyRequest } from './registrationSteps.js';
@@ -35,10 +37,6 @@ interface FrozenRequest {
 /** The only accept result type produced solely through a linked operation request: this hook's
  * own failure body. `plugin_proposal` is not origin evidence — Proposals the removed legacy host appliers accepted carry it too. */
 const OPERATION_LINKED_RESULT_TYPES: ReadonlySet<string> = new Set(['operation_failure']);
-/** `proposals.operation_request_linked`: set when an approval request is recorded, outlives its retention. */
-export async function durablyLinked(db: Queryable, id: string, spaceId: string): Promise<boolean> {
-  return (await db.query<{linked: boolean}>('SELECT operation_request_linked AS linked FROM proposals WHERE id=$1 AND space_id=$2', [id, spaceId])).rows[0]?.linked === true;
-}
 function scope(row: LinkedRequest): string[] {
   return [row.space_id, row.principal_kind, row.principal_id, row.on_behalf, row.authority_scope_id, row.operation_id, row.idempotency_key];
 }
@@ -69,11 +67,11 @@ export function operationProposalDecisionHooks(config: ServerConfig, registratio
       // Retention pruned the request (only after it was terminal): its frozen version, preconditions
       // and requester are gone, so a new decision key can neither apply nor reject it. The durable
       // origin marker, not the request row, decides; unlinked (legacy) Proposals decide normally.
-      if (!candidate) return !(await durablyLinked(db, id, identity.spaceId));
+      if (!candidate) return !(await isProposalDurablyLinked(db, id, identity.spaceId));
       if (candidate.space_id !== identity.spaceId) throw hidden();
       // Current decision authority before exposing or changing linked outcome metadata.
       await assertCurrentActor(db, sessionActor(identity));
-      if ((await contentDecisionFromDb(db, identity, 'proposal', id, {
+      if ((await contentRowDecision(db, identity, 'proposal', id, {
         includeOversight: false
       })) === 'deny') throw hidden();
       // External transaction owners must wrap their full commit/rollback lifecycle,
@@ -186,7 +184,7 @@ export function operationProposalDecisionHooks(config: ServerConfig, registratio
         // type is extra fail-closed evidence. Unlinked (legacy) receipts keep their replay.
         if (stored.resultType && OPERATION_LINKED_RESULT_TYPES.has(stored.resultType)) throw new OperationError('operation_result_unavailable', 410);
         const proposal = (await db.query<{proposal_type: string}>('SELECT proposal_type FROM proposals WHERE id=$1 AND space_id=$2', [id, identity.spaceId])).rows[0];
-        if (await durablyLinked(db, id, identity.spaceId) || proposal && [...registrations.values()].some(item => item.approval?.proposalType === proposal.proposal_type)) throw new OperationError('operation_result_unavailable', 410);
+        if (await isProposalDurablyLinked(db, id, identity.spaceId) || proposal && [...registrations.values()].some(item => item.approval?.proposalType === proposal.proposal_type)) throw new OperationError('operation_result_unavailable', 410);
         return;
       }
       const item = registrations.get(row.operation_id), frozen = row.frozen_json as FrozenRequest;

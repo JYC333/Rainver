@@ -1,13 +1,6 @@
 import type { Queryable } from "../../routeUtils/common.js";
-import {
-  applyResearchStatePatch,
-  researchStage,
-  researchState,
-  advanceOperation as advanceResearchOperation,
-  refreshOperation,
-  type ResearchOperationState,
-  type ResearchStepOverride,
-} from "../operationProjection.js";
+import { applyResearchStatePatch, advanceOperation as advanceResearchOperation, refreshOperation, type ResearchOperationState, type ResearchStepOverride } from "../operationProjection.js";
+import { researchStage, researchState } from "../operationState.js";
 
 interface ResearchOperationProjection {
   id: string;

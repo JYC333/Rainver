@@ -81,6 +81,8 @@ export const ProjectResourceGrantSchema = z.object({
   can_use: z.boolean(), unavailable_reason: z.string().nullable(),
   tasks_in_use: z.number().int(), runs_last_day: z.number().int(),
   execution_label: z.string().max(400).nullable(),
+  /** Gmail: the Agent the owner allowed to process the original mail (every task on the offer runs only with it). */
+  execution_agent_id: id.nullable().optional(),
 }).strict();
 export type ProjectResourceGrant = z.infer<typeof ProjectResourceGrantSchema>;
 
@@ -94,6 +96,11 @@ export const ProjectResourceOptionSchema = z.object({
   resource_kind: ProjectResourceKindSchema, resource_id: id, label: z.string().max(200), purposes: z.array(ProjectResourcePurposeSchema),
   available: z.boolean(), reason: z.string().nullable(), granted_grant_id: id.nullable(),
   channels: z.array(z.object({ id, label: z.string().max(200) })).max(50),
+  /**
+   * Gmail: the owner's Agents (of this Project, or its Assistant) that can process the original mail of tasks on this offer
+   * now, each with the model it would run; an offer may name one (`execution_agent_id`), else the first is used.
+   */
+  execution_choices: z.array(z.object({ agent_id: id, label: z.string().max(400) }).strict()).max(50).optional(),
 }).strict();
 export type ProjectResourceOption = z.infer<typeof ProjectResourceOptionSchema>;
 
@@ -115,7 +122,7 @@ export const ProjectResourceGrantListInputSchema = z.object({ project_id: id, in
 export const ProjectResourceGrantListOutputSchema = z.object({
   /** Content-free routing help for the direct Agent turn only. A read delegation cannot start an automation. */
   project_gmail: z.object({
-    project_id: id, delegated_read: z.boolean(), shared_updates: z.boolean(), has_offer: z.boolean(), next_step: z.string().max(1000),
+    project_id: id, delegated_read: z.boolean(), shared_updates: z.boolean(), push_configured: z.boolean(), has_offer: z.boolean(), next_step: z.string().max(1000),
   }).strict().optional(),
   grants: z.array(ProjectResourceGrantSchema), options: z.array(ProjectResourceOptionSchema),
   events: z.array(ProjectResourceGrantEventSchema), requests: z.array(ProjectResourceRequestSchema), can_write: z.boolean(),
@@ -130,6 +137,11 @@ export const ProjectResourceGrantSaveInputSchema = ProjectResourceGrantLimitsSch
   project_id: id, resource_kind: ProjectResourceKindSchema, resource_id: id,
   /** An edit of the live grant names it and the revision it was drafted against. */
   grant_id: id.optional(), expected_revision: z.number().int().min(0).optional(),
+  /**
+   * Gmail: the one Agent (from the option's `execution_choices`) allowed to process the original mail, with the model it
+   * runs now. Omitted: a new offer uses the first available; an edit keeps the Agent and model it has.
+   */
+  execution_agent_id: id.optional(),
 }).strict();
 export const ProjectResourceGrantSaveOutputSchema = z.object({ grant: ProjectResourceGrantSchema, created: z.boolean() }).strict();
 export const ProjectResourceGrantRevokeInputSchema = z.object({ project_id: id, grant_id: id }).strict();
@@ -178,10 +190,19 @@ export const ProjectResourceOperationSchema = z.discriminatedUnion("kind", [
     kind: z.literal("gmail_application_update.create"),
     effects: z.array(GmailApplicationUpdateEffectSchema).min(1).max(9),
     fallback_check: GmailApplicationFallbackCheckSchema.nullable(),
-    notice_session_id: id,
+    /** Where its structured results are posted; null: nowhere (results are recorded in the Project all the same). */
+    notice_session_id: id.nullable(),
     include_sent: z.boolean(),
-    /** When replacing an ended shared application update whose earlier Gmail authorization was lost, its id. */
-    rebuilds_digest_id: id.optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("gmail_application_update.change"),
+    /**
+     * An editor's change of one Project rule beyond its offer (ADR 0040 §6): exactly these facts and sent-mail coverage,
+     * applied once, only to the rule version it was asked about (`expected_version`): a later change wins and nothing is applied.
+     */
+    digest_id: id, expected_version: id,
+    effects: z.array(GmailApplicationUpdateEffectSchema).min(1).max(9),
+    include_sent: z.boolean(),
   }).strict(),
   z.object({
     kind: z.literal("project_monitoring.propose"),
@@ -227,6 +248,13 @@ export const ProjectResourceRequestProposalPayloadSchema = z.object({
   project_id: id, resource_kind: ProjectResourceKindSchema, resource_id: id, resource_generation: z.number().int().min(0),
   purpose: ProjectResourcePurposeSchema, grant_id: id.nullable(), requested_by_user_id: id, board_task_id: id.nullable(),
   exceeded: z.array(ProjectResourceExceededSchema).min(1), operation: ProjectResourceOperationSchema,
+  /**
+   * The offer's revision when the request was made (`grant_id` set): an approval lands only on that same offer as it was —
+   * revoked, expired, narrowed or otherwise changed since, nothing is applied and the requester asks again. Required for
+   * a Gmail mailbox with `grant_id` (one without is never created, listed as waiting or approved); a Source request does
+   * not record it, since narrowing a live Source offer leaves an approved request approved (ADR 0039 §2).
+   */
+  grant_revision: z.number().int().min(0).optional(),
 }).strict();
 export type ProjectResourceRequestProposalPayload = z.infer<typeof ProjectResourceRequestProposalPayloadSchema>;
 
@@ -249,6 +277,22 @@ export const GmailProjectApplicationCreateOutputSchema = z.object({
 }).strict();
 export type GmailProjectApplicationCreateOutput = z.infer<typeof GmailProjectApplicationCreateOutputSchema>;
 
+/**
+ * An editor changes which facts one Project rule records, or whether it also covers sent mail (ADR 0040 §6). Within the
+ * offer it stands on, the rule's new version applies at once; beyond it, only the difference goes to the mailbox owner and
+ * the current version keeps running until they approve. Schedule, pause and stop have their own commands.
+ */
+export const GmailProjectApplicationChangeInputSchema = z.object({
+  project_id: id, digest_id: id,
+  effects: z.array(GmailApplicationUpdateEffectSchema).min(1).max(9).optional().describe("Which facts it records from now on; omit to keep them."),
+  include_sent: z.boolean().optional().describe("Also cover sent mail from now on (the offer must allow it to apply at once); omit to keep it."),
+}).strict();
+export const GmailProjectApplicationChangeOutputSchema = z.object({
+  state: z.enum(["changed", "unchanged", "requested"]), project_id: id, digest_id: id, request_id: id.nullable(),
+  exceeded: z.array(ProjectResourceExceededSchema), explanation: z.string().max(1200),
+}).strict();
+export type GmailProjectApplicationChangeOutput = z.infer<typeof GmailProjectApplicationChangeOutputSchema>;
+
 export const PROJECT_RESOURCE_OPERATION_SCHEMAS = {
   "project.resource_grant.list": { input: ProjectResourceGrantListInputSchema, output: ProjectResourceGrantListOutputSchema },
   "project.resource_grant.save": { input: ProjectResourceGrantSaveInputSchema, output: ProjectResourceGrantSaveOutputSchema },
@@ -256,4 +300,5 @@ export const PROJECT_RESOURCE_OPERATION_SCHEMAS = {
   "project.resource_grant.propose": { input: ProjectResourceGrantProposeInputSchema, output: ProjectResourceGrantProposeOutputSchema },
   "project.resource_grant.propose_revoke": { input: ProjectResourceGrantProposeRevokeInputSchema, output: ProjectResourceGrantProposeRevokeOutputSchema },
   "source.gmail.application_updates.project_create": { input: GmailProjectApplicationCreateInputSchema, output: GmailProjectApplicationCreateOutputSchema },
+  "source.gmail.application_updates.project_change": { input: GmailProjectApplicationChangeInputSchema, output: GmailProjectApplicationChangeOutputSchema },
 } as const;

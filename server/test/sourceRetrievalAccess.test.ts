@@ -73,9 +73,9 @@ describe("source retrieval access revalidation", () => {
 
     expect(result.get("item-1")?.title).toBe("Readable source");
     expect(db.calls[0]?.params).toEqual(["space-1", ["item-1"], "viewer-1"]);
-    expect(db.calls[0]?.sql).toContain("content_access_grants");
-    expect(db.calls[0]?.sql).toContain("source_channel_user_subscriptions");
-    expect(db.calls[0]?.sql).toContain("space_memberships");
+    expect(db.calls[0]?.sql).toContain("access_grants(");
+    expect(db.calls[0]?.sql).toContain("access_item_connection($3");
+    expect(db.calls[0]?.sql).toContain("access_spaces($3)");
     expect(db.calls[0]?.sql).toContain("= 'full'");
   });
 

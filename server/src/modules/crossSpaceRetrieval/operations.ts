@@ -2,8 +2,8 @@ import {CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS,type OperationInput,type Registe
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {hidden, markedRefusal} from '../systemActions/operations/errors.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
-import {SpaceCommandError} from '../spaces/writers.js';
-import {CrossSpaceRetrievalService,lockEgressNotificationManager, updateEgressNotificationSetting} from './service.js';
+import {SpaceCommandError} from '../spaces/roleLock.js';
+import {CrossSpaceRetrievalService,lockEgressNotificationManager, updateEgressNotificationSetting} from './requestService.js';
 
 export function egressNotificationRegistration(definitions: ReadonlyMap<string, RegisteredSystemActionDefinition>): OperationRegistration {
   return {

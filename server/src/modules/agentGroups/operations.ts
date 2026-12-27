@@ -4,7 +4,7 @@ import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import {AgentGroupRunService,type CreateAgentGroupInput,type SendAgentGroupMessageInput} from './service.js';
 import {AgentGroupRefusal,HostDispatchRefusal} from './hostDispatchErrors.js';
-import {enqueueAgentGroupResumeWake} from './resumeWakeJob.js';
+import { enqueueAgentGroupResumeWake } from "./resumeWakeRequest.js";
 
 type Id=keyof typeof AGENT_GROUP_OPERATION_SCHEMAS;
 type Input=Record<string,unknown>&{group_id?:string;space_id?:string;status?:'active'|'paused'|'cancelled'};

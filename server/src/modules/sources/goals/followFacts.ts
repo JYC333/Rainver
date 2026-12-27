@@ -1,7 +1,7 @@
 import type {SourceGoalBindingSpec} from '@rainver/protocol';
 import {goalSourcePreferenceSql} from './sourcePreferences.js';
 import type {Queryable} from '../../routeUtils/common.js';
-import {goalCollectionReadableSql,goalItemReadableSql} from './itemVisibility.js';
+import {goalCollectionReadableSql,goalItemReadableSql,goalItemReferenceReadableSql} from './itemVisibility.js';
 import {GOAL_MEMBERSHIP_SQL} from './membership.js';
 import {channelTopicSql} from '../sourceConnectionScheduler.js';
 
@@ -22,8 +22,8 @@ export type ChannelCollectionFacts = {
  /** The latest finished scan; `created` counts the items it linked to this Channel that the viewer may read. */
  latest:{status:'succeeded'|'failed';ended_at:string;error:string|null;created:number}|null;
  last_success_at:string|null;
- /** Why the last due slot queued nothing (`channelTopics.ts`), and why the topic is held paused (`schedule_hold`). */
- blocked_reason:string|null;blocked_at:string|null;hold_reason:string|null;
+ /** Why the last due slot queued nothing (`channelTopics.ts`). */
+ blocked_reason:string|null;blocked_at:string|null;
  /** The topic's own Source is excluded for it (sourcePreferences.ts): its due slots queue no scan. */
  excluded?:boolean;
 };
@@ -54,14 +54,14 @@ export async function goalFollowFacts(db: Queryable, space: string, inputs: { id
     ) b),'[]') AS bindings,
     COALESCE((SELECT jsonb_agg(latest) FROM (
           SELECT DISTINCT ON (s.binding_id) s.binding_id,s.status,COALESCE(s.ended_at,s.started_at) AS ended_at,s.result_json->>'error' AS error,(SELECT count(*)::int
-          FROM source_goal_items gi JOIN source_items item ON item.id=gi.source_item_id AND item.space_id=gi.space_id
+          FROM source_goal_items gi
           WHERE gi.goal_id=s.goal_id AND gi.first_goal_run_id=s.id
-          AND ${goalItemReadableSql('item','$3')}
+          AND ${goalItemReferenceReadableSql('gi','$3')}
           AND NOT(gi.source_connection_id=ANY(g.denied)))
           AS created,(SELECT count(*)::int
-          FROM source_goal_item_changes c JOIN source_items item ON item.id=c.source_item_id AND item.space_id=c.space_id
+          FROM source_goal_item_changes c
           WHERE c.goal_id=s.goal_id AND c.goal_run_id=s.id AND c.delivered_at IS NOT NULL
-          AND ${goalItemReadableSql('item','$3',true)}
+          AND ${goalItemReferenceReadableSql('c','$3',true)}
           AND ${goalCollectionReadableSql('c','$3')}
           AND NOT(c.binding_id IN (SELECT id
           FROM source_goal_bindings
@@ -90,13 +90,12 @@ export async function goalFollowFacts(db: Queryable, space: string, inputs: { id
              'created',(SELECT count(*)::int FROM source_channel_item_links link JOIN source_items item ON item.id=link.source_item_id AND item.space_id=link.space_id
                WHERE link.source_channel_id=ch.id AND link.space_id=ch.space_id AND link.status='active' AND item.connection_id=sc.id
                  AND link.matched_at>=COALESCE(j.started_at,j.created_at) AND link.matched_at<=COALESCE(j.completed_at,now())
-                 AND ${goalItemReadableSql('item','$3')}))
+                 AND ${goalItemReferenceReadableSql('link','$3')}))
             FROM extraction_jobs j WHERE j.space_id=ch.space_id AND j.job_type='connection_scan' AND j.metadata_json->>'source_channel_id'=ch.id AND j.status IN ('succeeded','failed')
             ORDER BY COALESCE(j.completed_at,j.started_at,j.created_at) DESC,j.id DESC LIMIT 1),
           'last_success_at',(SELECT max(COALESCE(j.completed_at,j.created_at)) FROM extraction_jobs j WHERE j.space_id=ch.space_id AND j.job_type='connection_scan' AND j.metadata_json->>'source_channel_id'=ch.id AND j.status='succeeded'),
           'blocked_reason',(SELECT t.metadata_json->>'blocked_reason' FROM scheduler_tasks t WHERE t.task_type='source_goal_tick' AND t.task_key=topic.id),
           'blocked_at',(SELECT t.last_run_at FROM scheduler_tasks t WHERE t.task_type='source_goal_tick' AND t.task_key=topic.id),
-          'hold_reason',topic.compatibility_json->'schedule_hold'->>'reason',
           'excluded',${goalSourcePreferenceSql('topic.id','sc.id')}='excluded')
        FROM source_goals topic JOIN source_channels ch ON ch.id=topic.legacy_channel_id AND ch.space_id=topic.space_id
        JOIN source_connections sc ON sc.id=ch.source_connection_id AND sc.space_id=ch.space_id
@@ -113,9 +112,9 @@ export async function goalFollowFacts(db: Queryable, space: string, inputs: { id
           count(*) FILTER(WHERE delivery_kind='evidenced_change')::int evidenced_change,
           count(*) FILTER(WHERE delivery_kind='unknown_freshness')::int unknown_freshness,
           (SELECT count(*)::int
-          FROM source_goal_item_changes c JOIN source_items changed_item ON changed_item.id=c.source_item_id AND changed_item.space_id=c.space_id
+          FROM source_goal_item_changes c
           WHERE c.goal_id=g.id AND c.space_id=g.space_id AND c.delivery_kind='evidenced_change'
-          AND ${goalItemReadableSql('changed_item','$3',true)}
+          AND ${goalItemReferenceReadableSql('c','$3',true)}
           AND ${goalCollectionReadableSql('c','$3')}
           AND NOT(c.binding_id IN (SELECT id
           FROM source_goal_bindings

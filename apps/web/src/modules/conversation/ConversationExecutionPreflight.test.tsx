@@ -158,7 +158,7 @@ it('links a standard Agent’s runtime to that Agent even if it manages a Room',
 it('uses the selected Files Folder with a runtime that defaults to a managed workspace', async () => {
   const response=draftResponse([{workspace_location_id:'loc',project_folder_id:'folder',folder_name:'Source',execution_host_id:'host-1',display_path:'/code',execution_ready:true}])
   vi.mocked(sessionsApi.executionContext).mockResolvedValue(response)
-  panel({preferredProjectFolderId:'folder'});await environment()
+  panel();await environment()
   await waitFor(()=>expect(screen.getByRole('button',{name:'Working folder'})).toHaveTextContent('Source'))
   fireEvent.click(screen.getByRole('button',{name:'Confirm execution context'}))
   await waitFor(()=>expect(sessionsApi.initializeExecution).toHaveBeenCalledOnce())
@@ -203,6 +203,24 @@ it('shows offline recovery and clears protected state after a refused refresh',a
   expect(ready).toHaveBeenLastCalledWith(false)
   fireEvent(window,new Event('focus'))
   expect(await screen.findByText('Working folder')).toBeVisible()
+})
+it('uses the Room its surface read, and reads it again only when the conversation names an Agent that Room lacks', async () => {
+  vi.mocked(sessionsApi.executionContext).mockResolvedValue(initializedResponse() as never)
+  const held = panel(); await openSettings()
+  expect(await screen.findByText('Project Agent')).toBeVisible()
+  expect(roomsApi.get).not.toHaveBeenCalled()
+  held.unmount()
+
+  const newer = initializedResponse() as ConversationExecutionPreflightResponse
+  newer.summary.participant_agent_ids = ['agent-1', 'agent-2']
+  newer.available_participant_agents = [{ agent_id: 'agent-1', retained_thread: false }, { agent_id: 'agent-2', retained_thread: false }]
+  vi.mocked(sessionsApi.executionContext).mockResolvedValue(newer)
+  vi.mocked(roomsApi.get).mockResolvedValue({
+    ...detail, agent_members: [...detail.agent_members, { agent_id: 'agent-2', agent_name: 'Added Agent', role: 'member' }],
+  } as RoomDetail)
+  panel(); await openSettings()
+  expect(await screen.findByText('Added Agent')).toBeVisible()
+  expect(roomsApi.get).toHaveBeenCalledOnce()
 })
 it.each([true,false])('blocks writes for active run %s or worker identity',async active=>{
   const response=initializedResponse();response.summary.dispatch_locked=active

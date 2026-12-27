@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { ensureDefaultRuntimeProfile } from "./support/domainSeeds.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgProjectRepository } from "../src/modules/projects/repository.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { RunMaterializationService } from "../src/modules/runs/materializationService.js";

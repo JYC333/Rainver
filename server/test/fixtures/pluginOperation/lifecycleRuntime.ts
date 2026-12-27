@@ -15,7 +15,9 @@ export interface LegacyResourceConsumer {
   create(): Promise<{ dispose(): Promise<void> | void }>;
   registered?(dispose: () => Promise<void>): void;
 }
-export function createLifecycleProbe(observe: (value: string) => void = () => {}, legacy?: LegacyResourceConsumer): RainverPlugin {
+/** `settled` says when a Job's handler has settled, for the case that registers a resource only then. */
+export function createLifecycleProbe(observe: (value: string) => void = () => {}, legacy?: LegacyResourceConsumer,
+  settled: () => Promise<void> = async () => {}): RainverPlugin {
   const manifest=probeManifest;
   const write = async (raw: unknown, ctx: PluginOperationContext) => {
     const args = input.parse(raw);
@@ -80,7 +82,7 @@ export function createLifecycleProbe(observe: (value: string) => void = () => {}
         } else if (args.legacy) {
           // The same order under the bounded contract breaks it: the registration after the handler settled is refused.
           void (async () => {
-            await new Promise(resolve => setTimeout(resolve, 20));
+            await settled();
             try { call.onDispose(() => observe('after-return')); observe('after-return-registered'); } catch (error) { observe(`after-return-refused:${(error as Error).name}`); }
           })();
         }

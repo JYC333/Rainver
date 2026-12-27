@@ -1,4 +1,4 @@
-import { HttpError, type Queryable } from "../routeUtils/common.js";
+import { HttpError, type Queryable, intQuery } from "../routeUtils/common.js";
 import { personReadEntry, type PersonReadInput } from "../systemActions/personReadEntry.js";
 import { PgProposalRepository, type ProposalListFilters } from "./repository.js";
 import { proposalModel } from "./proposalModelProjection.js";
@@ -12,12 +12,6 @@ function boolQuery(value: string | undefined): boolean | null {
   if (["1", "true", "yes", "on"].includes(normalized)) return true;
   if (["0", "false", "no", "off"].includes(normalized)) return false;
   return null;
-}
-
-function intQuery(value: string | undefined, fallback: number): number | null {
-  if (value === undefined || value === "") return fallback;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) ? parsed : null;
 }
 
 function resolveStatus(raw: string | undefined): string | null {

@@ -1,3 +1,4 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -7,7 +8,7 @@ import * as poolModule from "../src/db/pool.js";
 import { runBuiltInSeeds } from "../src/db/seeds.js";
 import { loadConfig } from "../src/config.js";
 import { buildModuleServer } from "./support/moduleServer.js";
-import { evolutionModule } from "../src/modules/evolution/index.js";
+import { createEvolutionModule } from "../src/modules/evolution/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import {
   EVOLUTION_PLAN_REVIEW_SCHEMA,
@@ -137,7 +138,7 @@ describe("EvolutionRepository core", () => {
     const poolSpy = vi.spyOn(poolModule, "getDbPool").mockReturnValue(db.pool);
     let app: FastifyInstance | undefined;
     try {
-      app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [evolutionModule]);
+      app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [createEvolutionModule(readingGeneratedVersionReadable)]);
       const response = await app.inject({
         method: "GET",
         url: "/api/v1/evolution/strategies?status=active&limit=100",
@@ -172,7 +173,7 @@ describe("EvolutionRepository core", () => {
     const poolSpy = vi.spyOn(poolModule, "getDbPool").mockReturnValue(db.pool);
     let app: FastifyInstance | undefined;
     try {
-      app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [evolutionModule], {
+      app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [createEvolutionModule(readingGeneratedVersionReadable)], {
         logger: false,
       });
       const response = await app.inject({

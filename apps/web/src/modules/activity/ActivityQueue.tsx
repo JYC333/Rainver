@@ -3,7 +3,10 @@ import { useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { FolderKanban, Newspaper, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { activityApi, projectsApi } from '../../api/client'
+import type { AllSpacesSource } from '@rainver/protocol'
+import { activityApi, allSpacesApi, projectsApi } from '../../api/client'
+import { PartialSpacesNotice } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg } from '../../lib/utils'
 import type { ActivityInboxRecord, ActivityStatus, Project } from '../../types/api'
@@ -33,13 +36,14 @@ interface ActivityQueueProps {
 /**
  * The raw-review queue: filters, records, and the review/archive actions on
  * them. There is exactly one of these per Space, and this is its one
- * implementation — the Space Inbox and a Project's Raw material page are two
- * mountings of it, not two queues. A second implementation would be free to
+ * implementation — the Inbox of one Space or of all, and a Project's Raw
+ * material page, are mountings of it, not separate queues. Over all Spaces
+ * (no active Space) each record is opened, reviewed and archived in its own. A second implementation would be free to
  * drift on what "reviewed" does, which is the whole content of the pipeline.
  */
 export function ActivityQueue({ projectId }: ActivityQueueProps) {
   const { t } = useAppTranslation()
-  const { activeSpaceId } = useSpace()
+  const { activeSpaceId, userId } = useSpace()
   const [searchParams, setSearchParams] = useSearchParams()
   // Pinned wins over the URL: a Project's page cannot be pointed at another
   // Project's material by editing the address bar.
@@ -55,30 +59,30 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
   const [projectNames, setProjectNames] = useState<Map<string, string>>(() => new Map())
   const [position, setPosition] = useState({ filterKey: '', offset: 0 })
   const [revision, refresh] = useState(0)
-  const [result, setResult] = useState<{ key: string; rows: ActivityInboxRecord[]; hasMore: boolean; failed?: boolean }>()
-  const filterKey = JSON.stringify([activeSpaceId, filter, projectFilter])
+  const [result, setResult] = useState<{ key: string; rows: ActivityInboxRecord[]; hasMore: boolean; failed?: boolean; spaces?: AllSpacesSource[] }>()
+  const filterKey = JSON.stringify([userId, activeSpaceId, filter, projectFilter])
   const offset = filterKey === position.filterKey ? position.offset : 0
   const requestKey = JSON.stringify([filterKey, offset, revision])
   const current = result?.key === requestKey ? result : undefined
   const records = current?.rows ?? []
-  const loading = Boolean(activeSpaceId && !current)
+  const loading = !current
   const reload = () => refresh(value => value + 1)
+  const projectSpaces = activeSpaceId ?? [...new Set(records.flatMap(record => record.project_id && record.space_id ? [record.space_id] : []))].sort().join(' ')
 
   useEffect(() => {
-    if (!activeSpaceId) return
     const controller = new AbortController()
-    void activityApi.list({
-      status: filter === 'all' ? undefined : filter,
-      project_id: projectFilter || undefined,
-      limit: PAGE_SIZE + 1,
-      offset,
-    }, { spaceId: activeSpaceId, signal: controller.signal }).then(items => {
+    const params = { status: filter === 'all' ? undefined : filter, project_id: projectFilter || undefined, offset }
+    void (activeSpaceId
+      ? activityApi.list({ ...params, limit: PAGE_SIZE + 1 }, { spaceId: activeSpaceId, signal: controller.signal })
+        .then(items => ({ items: items.slice(0, PAGE_SIZE), has_more: items.length > PAGE_SIZE, spaces: undefined }))
+      : allSpacesApi.list<ActivityInboxRecord>('activity', { ...params, limit: PAGE_SIZE }, { signal: controller.signal })
+    ).then(page => {
       if (controller.signal.aborted) return
-      if (items.length === 0 && offset > 0) {
+      if (page.items.length === 0 && offset > 0) {
         setPosition({ filterKey, offset: offset - PAGE_SIZE })
         return
       }
-      setResult({ key: requestKey, rows: items.slice(0, PAGE_SIZE), hasMore: items.length > PAGE_SIZE })
+      setResult({ key: requestKey, rows: page.items, hasMore: page.has_more, spaces: page.spaces })
     }).catch(error => {
       if (controller.signal.aborted) return
       setResult({ key: requestKey, rows: [], hasMore: false, failed: true })
@@ -89,19 +93,19 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
 
   useEffect(() => {
     // Pinned to one Project, every row carries the same name and none is shown.
-    if (!activeSpaceId || pinned) {
+    if (pinned || !projectSpaces) {
       setProjectNames(new Map())
       return
     }
     let cancelled = false
-    projectsApi.list({ limit: 200 })
+    for (const spaceId of projectSpaces.split(' ')) projectsApi.list({ limit: 200 }, { spaceId })
       .then(page => {
-        if (!cancelled) setProjectNames(new Map(page.items.map((p: Project) => [p.id, p.name])))
+        if (!cancelled) setProjectNames(names => new Map([...names, ...page.items.map((p: Project) => [p.id, p.name] as const)]))
       })
       // Advisory: without names the records still read, they just lose the tag.
       .catch(() => {})
     return () => { cancelled = true }
-  }, [activeSpaceId, pinned])
+  }, [projectSpaces, pinned])
 
   function filterByProject(id: string) {
     setSearchParams(p => { p.set('project_id', id); return p })
@@ -111,20 +115,20 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
     setSearchParams(p => { p.delete('project_id'); return p })
   }
 
-  async function doReview(id: string) {
+  async function doReview({ id, space_id }: ActivityInboxRecord) {
     setBusy(id)
     try {
-      await activityApi.review(id)
+      await activityApi.review(id, undefined, { spaceId: space_id })
       toast.success(t('activity_ui.queue.marked_reviewed'))
       reload()
     } catch (e) { toast.error(errMsg(e)) }
     finally { setBusy(null) }
   }
 
-  async function doArchive(id: string) {
+  async function doArchive({ id, space_id }: ActivityInboxRecord) {
     setBusy(id)
     try {
-      await activityApi.archive(id)
+      await activityApi.archive(id, undefined, { spaceId: space_id })
       toast.success(t('activity_ui.queue.archived_toast'))
       reload()
     } catch (e) { toast.error(errMsg(e)) }
@@ -156,22 +160,19 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
         <Card><p className="text-muted-foreground text-center py-10 text-sm">{t('activity_ui.queue.loading')}</p></Card>
       )}
 
+      <PartialSpacesNotice sources={current?.spaces} onRetry={reload} />
+
       {current?.failed && (
         <Button size="sm" variant="outline" onClick={reload}>{t('pagination.retry')}</Button>
       )}
 
       {!loading && !current?.failed && records.length === 0 && (
-        !activeSpaceId ? (
-          <EmptyState
-            title={t('activity_ui.queue.no_space_title')}
-            description={t('activity_ui.queue.no_space_description')}
-          />
-        ) : filter === 'raw' ? (
+        filter === 'raw' ? (
           <EmptyState
             title={t('activity_ui.queue.no_captures_title')}
             description={pinned
               ? t('activity_ui.queue.no_captures_project')
-              : t('activity_ui.queue.no_captures_space')}
+              : t(activeSpaceId ? 'activity_ui.queue.no_captures_space' : 'activity_ui.queue.no_captures_all')}
             action={pinned ? undefined : (
               <Button variant="outline" asChild>
                 <Link to="/capture">{t('activity_ui.queue.open_capture')}</Link>
@@ -203,7 +204,7 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 mb-3">
               <div>
                 <span className="font-medium text-sm">
-                  <Link to={destination.path} className="text-accent-foreground hover:underline">
+                  <Link spaceId={r.space_id} to={destination.path} className="text-accent-foreground hover:underline">
                     {text.title ?? text.content.slice(0, 80)}
                   </Link>
                 </span>
@@ -240,7 +241,7 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
                     <Button
                       size="sm" variant="secondary"
                       disabled={busy === r.id}
-                      onClick={() => doReview(r.id)}
+                      onClick={() => doReview(r)}
                     >
                       {t('activity_ui.queue.mark_reviewed')}
                     </Button>
@@ -250,7 +251,7 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
                     disabled={busy === r.id}
                     asChild
                   >
-                    <Link to={destination.path}>
+                    <Link spaceId={r.space_id} to={destination.path}>
                       {destination.label === 'activity_ui.queue.open_digest' && <Newspaper className="size-3.5 mr-1" />}
                       {t(destination.label)}
                     </Link>
@@ -258,7 +259,7 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
                   <Button
                     size="sm" variant="ghost"
                     disabled={busy === r.id}
-                    onClick={() => doArchive(r.id)}
+                    onClick={() => doArchive(r)}
                   >
                     {t('activity_ui.queue.archive')}
                   </Button>
@@ -268,6 +269,7 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
 
             <div className="flex gap-1.5 flex-wrap mb-2">
               <ActivityRecordBadges record={r} pointers={pointers} />
+              {!activeSpaceId && <SpaceBadge spaceId={r.space_id} />}
               <ScopeBadge visibility={r.visibility} omitShared />
               {/* Which Project owns this. A capture made inside a Project lands
                   in the Space's raw queue by design. Do not omit the tag. The

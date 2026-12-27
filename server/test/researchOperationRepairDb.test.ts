@@ -14,7 +14,7 @@ import {reconcileResearchCall} from '../src/modules/projectResearch/researchProb
 import {ResearchProblemResultService} from '../src/modules/projectResearch/researchProblemResults.js';
 import {InquiryProblemEngineService} from '../src/modules/inquiry/problemEngineService.js';
 import {ProjectOperationService} from '../src/modules/projects/projectOperationService.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {projectsModule} from '../src/modules/projects/index.js';
 import {projectResearchModule} from '../src/modules/projectResearch/index.js';
 import {buildModuleServer} from './support/moduleServer.js';

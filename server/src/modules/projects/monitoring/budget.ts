@@ -1,12 +1,36 @@
 import { monitoringRelevanceInstruction } from './repository.js';
 import { MonitoringAdmissionError, checkMonitoringPermission } from './admission.js';
 import { admitSourceWorkRun } from '../../projectResources/sourceWork.js';
+import { canWriteProject } from '../access.js';
 import { fingerprintOf } from '../projectOperationIdempotency.js';
-import { assertProjectWriter } from '../access.js';
 import { randomUUID } from 'node:crypto';
 import { PROJECT_MONITORING_OUTPUTS, ProjectMonitoringConfigSchema } from '@rainver/protocol';
 import { withQueryableTransaction, type Queryable } from '../../routeUtils/common.js';
 import { digestPeriod } from '../../informationDigest/digestPeriod.js';
+/**
+ * A Project monitoring's execution basis now (ADR 0040), read live at every dispatch and again at the seal: its Project
+ * active, the monitoring not paused, and its responsible person now (who last set it up or turned it on — its schedule's
+ * person, ADR 0039 §1) still writing this Project and standing on the Source as its manager or within its owner's offer.
+ * Who started this collection is provenance only: a handover mid-run continues as the new person, and no one else's
+ * private right — the starter's, a manager's or a departed person's — stands in. Returns the person the work runs as;
+ * refuses with `MonitoringAdmissionError`.
+ */
+export async function monitoringExecutionBasis(db: Queryable, input: { spaceId: string; projectId: string; channelId: string; monitoringId: string }): Promise<string> {
+  if (!(await db.query(`SELECT 1 FROM projects WHERE id=$1 AND space_id=$2 AND status='active' AND deleted_at IS NULL`, [input.projectId, input.spaceId])).rows.length)
+    throw new MonitoringAdmissionError('project_inactive');
+  const monitoring = (await db.query<{ paused: number; user_id: string | null }>(
+    `SELECT m.paused,t.user_id FROM project_information_monitorings m
+       LEFT JOIN scheduler_tasks t ON t.space_id=m.space_id AND t.task_type='project_information_monitoring' AND t.task_key=m.id
+      WHERE m.id=$1 AND m.space_id=$2 AND m.project_id=$3`, [input.monitoringId, input.spaceId, input.projectId])).rows[0];
+  if (!monitoring) throw new MonitoringAdmissionError('operation_inactive');
+  if (monitoring.paused) throw new MonitoringAdmissionError('paused');
+  if (!monitoring.user_id || !await canWriteProject(db, input.spaceId, input.projectId, monitoring.user_id)) throw new MonitoringAdmissionError('permission_changed');
+  const userId = monitoring.user_id;
+  await checkMonitoringPermission(() => admitSourceWorkRun(db, { spaceId: input.spaceId, userId }, {
+    channelId: input.channelId, projectId: input.projectId, purpose: 'project_monitoring', subjectId: input.monitoringId, outputs: PROJECT_MONITORING_OUTPUTS }));
+  return userId;
+}
+
 export type MonitoringDimension = 'candidates' | 'pages' | 'source_requests' | 'model_runs';
 /** A pending/declined draft must not take control of an existing manual Source. */
 export function monitoringChannelControlClause(spaceExpr: string, channelExpr: string): string {
@@ -79,15 +103,15 @@ export async function consumeMonitoringBudgets(db: Queryable, spaceId: string, o
     if (!op || op.status !== 'active') throw new MonitoringAdmissionError('operation_inactive');
     if (op.progress_json.dispatch_until && Date.now() >= Date.parse(String(op.progress_json.dispatch_until))) throw new MonitoringAdmissionError('window_closed');
     if (op.progress_json.budget_period_end && Date.now() >= Date.parse(String(op.progress_json.budget_period_end))) throw new MonitoringAdmissionError('window_closed');
-    await checkMonitoringPermission(() => assertProjectWriter(tx, spaceId, projectId, op.created_by_user_id));
     const frozen = await tx.query<{
       source_connection_id: string;
       source_channel_id: string;
     }>(`SELECT sc.id AS source_connection_id,v.source_channel_id FROM project_information_monitoring_versions v LEFT JOIN source_search_specs ss ON ss.source_channel_id=v.source_channel_id AND ss.space_id=v.space_id JOIN source_channels ch ON ch.id=v.source_channel_id AND ch.space_id=v.space_id JOIN source_connections sc ON sc.id=ch.source_connection_id AND sc.space_id=ch.space_id WHERE v.id=$1 AND v.space_id=$2 AND COALESCE(ss.query_fingerprint,ch.query_fingerprint)=v.query_fingerprint AND ss.research_query_attempt_id IS NULL AND ch.status='active' AND ch.fetch_frequency='manual' AND sc.status='active' AND sc.capture_policy='reference_only' AND (COALESCE(v.config_json->>'incremental_strategy','new_items')<>'page_changes' OR sc.policy_json->>'retention_policy' IN ('full_text','full_snapshot')) AND EXISTS(SELECT 1 FROM project_source_bindings b WHERE b.project_id=v.project_id AND b.space_id=v.space_id AND b.source_channel_id=v.source_channel_id AND b.status='active' AND b.standing_comparison_enabled=false)`, [op.progress_json.version_id, spaceId]);
     if (!frozen.rows[0]) throw new MonitoringAdmissionError('source_changed');
-    // Every dispatch reads the Source as the person this collection runs as: its manager, or within its owner's offer.
-    await checkMonitoringPermission(() => admitSourceWorkRun(tx, { spaceId, userId: op.created_by_user_id }, {
-      channelId: frozen.rows[0]!.source_channel_id, projectId, purpose: 'project_monitoring', subjectId: String(op.progress_json.monitoring_id), outputs: PROJECT_MONITORING_OUTPUTS }));
+    // Every dispatch stands on the work's own basis, read live (ADR 0040): the Source's owner, who still reads this Project,
+    // still manages that Source (their own resource authorization). Who started the operation (`created_by_user_id`) is
+    // provenance: their leaving stops nothing, and no manager's or departed person's private right stands in.
+    await monitoringExecutionBasis(tx, { spaceId, projectId, channelId: frozen.rows[0]!.source_channel_id, monitoringId: String(op.progress_json.monitoring_id) });
     const cfg = ProjectMonitoringConfigSchema.parse(op.progress_json.config);
     const latest = await tx.query<{
       config_json: unknown;

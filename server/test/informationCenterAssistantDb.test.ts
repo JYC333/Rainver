@@ -398,8 +398,14 @@ describe("Information Center Assistant tools", () => {
     expect((await db.pool.query("SELECT count(*)::int n FROM source_goals")).rows[0].n).toBe(1);
     expect((await db.pool.query("SELECT count(*)::int n FROM scheduler_tasks WHERE task_type='source_goal_tick'")).rows[0].n).toBe(1);
     expect(await task()).toEqual([{ status: "paused", task_status: "paused" }]);
+    const sourceAudits = async () => (await db.pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM policy_decision_records WHERE action='source.connection.manage' AND resource_id=$1 AND actor_id=$2 AND decision='allow' AND metadata_json->>'operation_outcome' IS NULL",
+      [made.connection.id, OWNER],
+    )).rows[0]!.n;
+    const beforeResume = await sourceAudits();
     expect(await result(t, "schedule.set_status", { category: "source_goal", id: goalId, status: "active" })).toMatchObject({ status: "active" });
     expect(await task()).toEqual([{ status: "running", task_status: "active" }]);
+    expect(await sourceAudits()).toBe(beforeResume + 1);
     // The frequency changes through the existing schedule tool, not a card (a slower rule needs no new confirmation;
     // the approved limit stays).
     const updated = await result(t, "schedule.update", { category: "source_goal", id: goalId, schedule: { kind: "interval", every_minutes: 180 } });

@@ -1,6 +1,7 @@
 import type { Queryable } from "../routeUtils/common.js";
 import { objectValue } from "../routeUtils/common.js";
 import { defaultExtractionProfileRegistry } from "../extractionProfiles/registry.js";
+import { nonBlankStrings } from "../routeUtils/values.js";
 
 interface ProjectScreeningCriteria {
   include_keywords: string[];
@@ -10,12 +11,6 @@ interface ProjectScreeningCriteria {
   date_range_end: string | null;
   source_restrictions: string[];
   required_evidence_fields: string[];
-}
-
-function strings(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
 }
 
 export async function availableProjectDomainCriteria(
@@ -73,12 +68,12 @@ export async function loadProjectScreeningCriteria(
   const rawDomain = objectValue(row.domain_criteria_json);
   const allowed = new Set(available);
   return {
-    include_keywords: strings(row.include_keywords_json),
-    exclude_keywords: strings(row.exclude_keywords_json),
+    include_keywords: nonBlankStrings(row.include_keywords_json),
+    exclude_keywords: nonBlankStrings(row.exclude_keywords_json),
     domain_criteria: Object.fromEntries(
       Object.entries(rawDomain)
         .filter(([key]) => allowed.has(key))
-        .map(([key, value]) => [key, strings(value)]),
+        .map(([key, value]) => [key, nonBlankStrings(value)]),
     ),
     date_range_start: typeof row.date_range_start === "string"
       ? row.date_range_start.slice(0, 10)
@@ -86,8 +81,8 @@ export async function loadProjectScreeningCriteria(
     date_range_end: typeof row.date_range_end === "string"
       ? row.date_range_end.slice(0, 10)
       : row.date_range_end instanceof Date ? row.date_range_end.toISOString().slice(0, 10) : null,
-    source_restrictions: strings(row.source_restrictions_json),
-    required_evidence_fields: strings(row.required_evidence_fields_json),
+    source_restrictions: nonBlankStrings(row.source_restrictions_json),
+    required_evidence_fields: nonBlankStrings(row.required_evidence_fields_json),
   };
 }
 

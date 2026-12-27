@@ -59,8 +59,8 @@ describe("content access", () => {
   it("builds one SQL predicate for membership, scope, owner, sharing, grants, and oversight", () => {
     const definition = contentResourceDefinition("artifact")!;
     const predicate = contentAccessSql({ definition, alias: "a", userExpr: "$2" });
-    expect(predicate).toContain("space_memberships content_member");
-    expect(predicate).toContain("content_member.status = 'active'");
+    // What each relation holds is the database function's (`migrations/0056_access_rule_functions.sql`).
+    expect(predicate).toContain("access_spaces($2)");
     // The SQL builder also rejects malformed persisted values, keeping its
     // result fail-closed like decideContentAccess.
     expect(predicate).toContain("a.visibility IN ('private', 'space_shared', 'selected_users')");
@@ -68,16 +68,14 @@ describe("content access", () => {
     expect(predicate).toContain("a.visibility = 'space_shared'");
     expect(predicate).toContain("a.visibility = 'selected_users'");
     expect(predicate).toContain("a.owner_user_id = $2");
-    expect(predicate).toContain("content_access_grants content_grant");
-    expect(predicate).toContain("project_members content_project_member");
-    expect(predicate).toContain("project_folders folder_access_folder");
+    expect(predicate).toContain("access_grants($2, 'artifact')");
+    expect(predicate).toContain("access_projects($2)");
+    expect(predicate).toContain("project_folders read_folder");
     // The oversight branch is a documented exception (Space owner/admin, only
     // when the Space's oversight_mode <> 'none'), not an unconditional admin
-    // bypass — see contentOversightEligibleSql. Assert its exact shape instead
-    // of asserting "admin" is absent from the predicate.
-    expect(predicate).toContain("spaces content_oversight_space");
-    expect(predicate).toContain("content_oversight_space.oversight_mode <> 'none'");
-    expect(predicate).toContain("content_oversight_member.role IN ('owner', 'admin')");
+    // bypass: it is asked of `access_overseen_spaces` alone.
+    expect(predicate).toContain("access_overseen_spaces($2)");
+    expect(predicate).not.toContain("admin");
     expect(contentAccessLevelSql({ definition, alias: "a", userExpr: "$2" })).toContain("ELSE 'summary' END");
   });
 
@@ -87,10 +85,8 @@ describe("content access", () => {
     // published artifact.
     const definition = contentResourceDefinition("artifact")!;
     const predicate = contentAccessSql({ definition, alias: "a", userExpr: "$2", includeOversight: false });
-    expect(predicate).not.toContain("content_oversight_space");
-    expect(predicate).not.toContain("content_oversight_member");
+    expect(predicate).not.toContain("access_overseen_spaces");
     const levelSql = contentAccessLevelSql({ definition, alias: "a", userExpr: "$2", includeOversight: false });
-    expect(levelSql).not.toContain("content_oversight_level_space");
-    expect(levelSql).not.toContain("content_oversight_level_member");
+    expect(levelSql).not.toContain("access_overseen_spaces");
   });
 });

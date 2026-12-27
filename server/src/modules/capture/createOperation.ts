@@ -1,5 +1,5 @@
 import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} from '@rainver/protocol';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {resolveContentCreationContext} from '../access/creationContext.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
@@ -28,14 +28,14 @@ export function captureCreateRegistration(defs:ReadonlyMap<string,RegisteredSyst
    const creation=await resolveContentCreationContext(db,{userId:a.on_behalf_of_user_id!,requestSpaceId:a.space_id,projectId:p});
    if(creation.spaceId!==a.space_id)throw new OperationError('operation_conflict',409);
    if(p)await assertProjectWriterForMutation(db,a.space_id,p,a.on_behalf_of_user_id!);
-   for(const ref of refs)if(await contentDecisionFromDb(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'space_object',ref.object_id,{includeOversight:false})!=='full')throw hidden();
+   for(const ref of refs)if(await contentRowDecision(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'space_object',ref.object_id,{includeOversight:false})!=='full')throw hidden();
   },
   async authorizeResult(db,raw,a){
    const out=raw as {space_id:string;activity_id:string;note_id:string|null};
    if(out.space_id!==a.space_id)throw hidden();
    const person={spaceId:a.space_id,userId:a.on_behalf_of_user_id!};
-   if(await contentDecisionFromDb(db,person,'activity',out.activity_id,{includeOversight:false})!=='full')throw hidden();
-   if(out.note_id&&await contentDecisionFromDb(db,person,'space_object',out.note_id,{includeOversight:false})!=='full')throw hidden();
+   if(await contentRowDecision(db,person,'activity',out.activity_id,{includeOversight:false})!=='full')throw hidden();
+   if(out.note_id&&await contentRowDecision(db,person,'space_object',out.note_id,{includeOversight:false})!=='full')throw hidden();
   },
   async execute(db,raw,a){const i=raw as Input;return new CaptureService(db).captureWithin(db,{userId:a.on_behalf_of_user_id!,requestSpaceId:a.space_id,destination:i.destination,text:i.text,projectId:project(i),targetId:i.target_id});},
   classifyError:error=>error instanceof HttpError?markedRefusal(error,'capture'):undefined,

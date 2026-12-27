@@ -6,11 +6,11 @@ import {seedSpaceOwnerProject,seedSpaceMember,seedRun} from './support/domainSee
 import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {waitForLockWaiter} from './support/lockWait.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {knowledgeModule} from '../src/modules/knowledge/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {PgKnowledgeRepository} from '../src/modules/knowledge/repository.js';
 import {operationRuntime} from '../src/modules/systemActions/operations/runtime.js';
 import {runActor} from '../src/modules/systemActions/operations/actor.js';
@@ -66,6 +66,16 @@ it('bounds manual URL titles without changing the saved address', async () => {
     {title, source_uri: 'https://example.test/titled', canonical_uri: 'https://example.test/titled'},
     {title: url.slice(0, 1024), source_uri: url, canonical_uri: url},
   ]);
+});
+
+it('shares an address added to a Project unless the person keeps it private, and names no visibility elsewhere', async () => {
+  for (const [path, visibility] of [['shared', undefined], ['mine', 'private']] as const) {
+    const saved = await call('source.item.save_url', {url: `https://example.test/${path}`, project_id: project, ...(visibility ? {visibility} : {})});
+    expect(saved.statusCode, saved.body).toBe(201);
+  }
+  expect(await rows('SELECT canonical_uri,visibility FROM source_items WHERE project_id=$1 ORDER BY canonical_uri DESC', [project])).toEqual([
+    {canonical_uri: 'https://example.test/shared', visibility: 'space_shared'}, {canonical_uri: 'https://example.test/mine', visibility: 'private'}]);
+  expect((await call('source.item.save_url', {url: 'https://example.test/personal', visibility: 'space_shared'})).statusCode).toBe(422);
 });
 
 it('saves a context-free URL once into Personal across REST/generic replay, with an identity-only receipt',async()=>{
@@ -128,12 +138,12 @@ it('routes the retained actions URL by product: queue writes one Job intent, tri
   expect((await call('source.item.queue',{source_item_id:item,action:'archive_snapshot'},key)).json()).toEqual(queued.json());
   expect((await call('source.item.queue',{source_item_id:item,action:'queue_content'},key)).statusCode).toBe(422);
   expect(await rows('SELECT job_type FROM extraction_jobs WHERE source_item_id=$1',[item])).toEqual([{job_type:'snapshot'}]);
-  const triaged=await rest('POST',`/api/v1/sources/items/${item}/actions`,{action:'mark_selected'});expect(triaged.statusCode,triaged.body).toBe(200);
-  expect(await rows('SELECT library_status FROM source_item_user_states WHERE source_item_id=$1',[item])).toEqual([{library_status:'selected'}]);
+  const triaged=await rest('POST',`/api/v1/sources/items/${item}/actions`,{action:'mark_discussed'});expect(triaged.statusCode,triaged.body).toBe(200);
+  expect(await rows('SELECT read_status FROM source_item_user_states WHERE source_item_id=$1',[item])).toEqual([{read_status:'discussed'}]);
   // Admission is recorded per invocation under the deciding product's policy (queue, replay, refused reuse, triage).
   expect((await rows("SELECT action FROM policy_decision_records WHERE resource_id=$1 ORDER BY created_at",[item])).map(r=>r.action)).toEqual(['source.item_create','source.item_create','source.item_create','source.item_update']);
   expect((await rest('POST',`/api/v1/sources/items/${item}/actions`,{action:'delete_everything'})).statusCode).toBe(422);
-  expect((await rest('POST',`/api/v1/sources/items/${item}/actions`,{action:'mark_selected',source_item_id:randomUUID()})).statusCode).toBe(422);
+  expect((await rest('POST',`/api/v1/sources/items/${item}/actions`,{action:'mark_discussed',source_item_id:randomUUID()})).statusCode).toBe(422);
 });
 
 it('reassigns a saved URL Source and refuses non-manual items with a cached owner refusal',async()=>{
@@ -149,11 +159,11 @@ it('reassigns a saved URL Source and refuses non-manual items with a cached owne
 
 it('hides items without current reach, rechecks reach on replay and never answers a foreign Space',async()=>{
   const item=await seedItem(),key=randomUUID();
-  expect((await call('source.item.triage',{source_item_id:item,action:'read_later'},key)).statusCode).toBe(200);
+  expect((await call('source.item.triage',{source_item_id:item,action:'mark_discussed'},key)).statusCode).toBe(200);
   const peer=randomUUID();await seedSpaceMember(db.pool,{space,user:peer});as(peer);
-  const denied=await call('source.item.triage',{source_item_id:item,action:'read_later'});expect(denied.statusCode).toBe(404);expect(denied.body).not.toContain('PRIVATE');
+  const denied=await call('source.item.triage',{source_item_id:item,action:'mark_discussed'});expect(denied.statusCode).toBe(404);expect(denied.body).not.toContain('PRIVATE');
   as(owner);await db.pool.query('UPDATE source_items SET owner_user_id=$2 WHERE id=$1',[item,peer]);
-  expect((await call('source.item.triage',{source_item_id:item,action:'read_later'},key)).statusCode).toBe(404);
+  expect((await call('source.item.triage',{source_item_id:item,action:'mark_discussed'},key)).statusCode).toBe(404);
   const foreign={space:randomUUID(),owner:randomUUID(),project:randomUUID()};await seedSpaceOwnerProject(db.pool,foreign);as(foreign.owner,foreign.space);
   expect((await call('source.item.queue',{source_item_id:item,action:'queue_content'})).statusCode).toBe(404);
   expect(await rows('SELECT id FROM extraction_jobs')).toEqual([]);
@@ -190,7 +200,7 @@ it.each(['extracted_evidence','operation_idempotency','policy_decision_records']
 
 it('a real granted Agent Run cannot reach any human Source object or Note link command',async()=>{
   const item=await seedItem(),run=randomUUID();await seedRun(db.pool,{id:run,space,owner,agent:randomUUID(),version:randomUUID()});
-  const commands=[['source.item.save_url',{url:'https://example.test/agent'}],['source.item.update',{source_item_id:item,connection_id:null}],['source.item.queue',{source_item_id:item,action:'queue_content'}],['source.item.triage',{source_item_id:item,action:'mark_selected'}],['source.evidence.create',{source_item_id:item,title:'x'}],['source.evidence.update',{evidence_id:item,status:'archived'}],['source.evidence.link',{evidence_id:item,target_type:'space',target_id:space}],['knowledge.note.link.create',{note_id:item,target_type:'source',target_id:item}],['knowledge.note.link.delete',{note_id:item,link_id:item}],['knowledge.note.jot',{text:'x',project_id:project}]] as const;
+  const commands=[['source.item.save_url',{url:'https://example.test/agent'}],['source.item.update',{source_item_id:item,connection_id:null}],['source.item.queue',{source_item_id:item,action:'queue_content'}],['source.item.triage',{source_item_id:item,action:'mark_discussed'}],['source.item.remove',{source_item_id:item}],['source.item.restore',{source_item_id:item}],['source.evidence.create',{source_item_id:item,title:'x'}],['source.evidence.update',{evidence_id:item,status:'archived'}],['source.evidence.link',{evidence_id:item,target_type:'space',target_id:space}],['knowledge.note.link.create',{note_id:item,target_type:'source',target_id:item}],['knowledge.note.link.delete',{note_id:item,link_id:item}],['knowledge.note.jot',{text:'x',project_id:project}]] as const;
   await db.pool.query("UPDATE runs SET status='running',instructed_by_user_id=$2,permission_snapshot_json=$3::jsonb WHERE id=$1",[run,owner,JSON.stringify({tool_grants:commands.map(([action_id])=>({action_id}))})]);
   const actor=await runActor(db.pool,(await new PgRunRepository(db.pool).getRun(space,run))!);
   const runtime=await operationRuntime(loadConfig({SERVER_DATABASE_URL:db.connectionUri}));

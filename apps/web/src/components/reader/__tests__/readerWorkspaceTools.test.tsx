@@ -1,4 +1,6 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react'
+import type { ReactElement } from 'react'
+import { MemoryRouter } from 'react-router-dom'
 import { forwardRef, useImperativeHandle } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReaderAnnotation, ReaderDocumentPayload } from '../../../types/api'
@@ -26,6 +28,8 @@ vi.mock('../../editor/ReadOnlyTiptapReader', () => ({
 }))
 
 import { ReaderWorkspace } from '../ReaderWorkspace'
+
+const render = (ui: ReactElement) => renderBare(ui, { wrapper: ({ children }) => <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>{children}</MemoryRouter> })
 
 const doc = (id = 'item-1') => ({
   document_type: 'source_item', document_id: id, space_id: 'space-1', project_id: null, title: 'Article',

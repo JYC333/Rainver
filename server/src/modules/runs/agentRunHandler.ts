@@ -11,7 +11,7 @@ import {
   type JobHandlerRegistry,
 } from "../jobs/handlerRegistry.js";
 import type { JobHandlerResult } from "../jobs/handlerRegistry.js";
-import { PgJobQueueRepository } from "../jobs/repository.js";
+import { PgJobQueueRepository, type RunJobSettlement } from "../jobs/repository.js";
 import { currentAgentRunJobSql, RUN_CANCELLATION_RECONCILE_JOB } from "../jobs/agentRunGeneration.js";
 import { finalizeChatTurn } from "./chatTurnFinalizer.js";
 import { refreshScopedResume } from "../agents/scopedNoteContext.js";
@@ -25,37 +25,39 @@ import {
 } from "../deployment/drainAdmission.js";
 import { effectiveRunTrigger } from "../systemActions/effectiveRunTrigger.js";
 import { enqueueRunTerminalReconcilers } from "./runTerminalReconcilers.js";
-import { executionTaskId, taskMergeIdOf } from "./remoteHostCliAdapter.js";
+import { executionTaskId, taskMergeIdOf } from "./taskWorktreeContract.js";
 import { runInProgressSql } from "../tasks/executionRuns.js";
 import { owedSettleSql } from "../hosts/taskBranchRequests.js";
 import { UNDER_WAY_MERGE_STATUSES } from "../hosts/taskMerges.js";
 import type { RunRecord } from "./runRepositoryTypes.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { finalizedForPostRun, requireFinalizedForPostRun } from "./finalizationOutcome.js";
+import { nonBlankString, objectValue, positiveNumber } from "../routeUtils/values.js";
 
 export function registerAgentRunHandler(
   registry: JobHandlerRegistry,
   config: ServerConfig,
+  settleRun: RunJobSettlement,
 ): void {
   if (!config.databaseUrl) return;
 
   const { repository, orchestration, materializer } = buildRunOrchestration(config);
-  const cancellationJobs = PgJobQueueRepository.fromConfig(config);
+  const cancellationJobs = PgJobQueueRepository.fromConfig(config, settleRun);
 
   registry.register("agent_run", async (job) =>
     handleAgentRun(job, orchestration, materializer, repository, config));
   registry.register("authorization_request_reconcile", async (job) =>
     reconcileAuthorizationRequest(job, orchestration, repository, config));
   registry.register(RUN_CANCELLATION_RECONCILE_JOB, async job => {
-    const runId = stringValue(job.payload.run_id);
+    const runId = nonBlankString(job.payload.run_id);
     if (!runId) throw new Error("Run cancellation reconciliation requires run_id");
     try {
       const run = await repository.getRun(job.space_id, runId);
       if (run?.status !== "cancelling") return {run_id: runId, status: run?.status ?? "unknown"};
-      const request = recordValue(run.error_json);
+      const request = objectValue(run.error_json);
       const result = await orchestration.cancelRun({
         run_id: runId, space_id: job.space_id,
-        requested_by_user_id: stringValue(request.requested_by_user_id), reason: stringValue(request.error_text),
+        requested_by_user_id: nonBlankString(request.requested_by_user_id), reason: nonBlankString(request.error_text),
       }, launchId => cancellationJobs.reclaimConfirmedStoppedAgentRun({ spaceId: job.space_id, runId, launchId }));
       if (result.status !== "cancelling") return result;
     } catch (error) {
@@ -71,8 +73,8 @@ async function reconcileAuthorizationRequest(
   repository: PgRunRepository,
   config: ServerConfig,
 ): Promise<JobHandlerResult> {
-  const requestId = stringValue(job.payload.authorization_request_id);
-  const runId = stringValue(job.payload.run_id);
+  const requestId = nonBlankString(job.payload.authorization_request_id);
+  const runId = nonBlankString(job.payload.run_id);
   if (!requestId || !runId || !config.databaseUrl) {
     throw new Error("authorization_request_reconcile requires authorization_request_id and run_id");
   }
@@ -163,7 +165,7 @@ export async function handleAgentRun(
   repository: PgRunRepository,
   config: ServerConfig,
 ): Promise<JobHandlerResult> {
-  const runId = stringValue(job.payload.run_id);
+  const runId = nonBlankString(job.payload.run_id);
   if (!runId) {
     throw new Error(
       "agent_run payload requires run_id under the server runs authority; " +
@@ -233,10 +235,10 @@ export async function handleAgentRun(
       // timeout_ms. The vendor session to resume comes from the Run, above,
       // so a retry keeps it.
       adapter_config: {
-        ...recordValue(job.payload.adapter_config),
+        ...objectValue(job.payload.adapter_config),
         ...(thread_id ? { remote_resume_session_id: hostThread.resume_session_id } : {}),
       },
-      timeout_ms: numberValue(job.payload.timeout_ms),
+      timeout_ms: positiveNumber(job.payload.timeout_ms),
     });
   } catch (error) {
     if (error instanceof JobDeferredError) throw error;
@@ -280,7 +282,7 @@ export async function handleAgentRun(
               space_id: job.space_id,
               user_id: job.user_id,
               run_id: runId,
-              workflow_input_json: recordValue(contract.rows[0]?.workflow_input_json),
+              workflow_input_json: objectValue(contract.rows[0]?.workflow_input_json),
             });
           }
         }
@@ -317,7 +319,7 @@ export async function handleAgentRun(
       space_id: job.space_id,
       user_id: job.user_id,
       run_id: runId,
-      workflow_input_json: recordValue(contract.rows[0]?.workflow_input_json),
+      workflow_input_json: objectValue(contract.rows[0]?.workflow_input_json),
     });
   }
   return result;
@@ -388,14 +390,6 @@ export async function taskRunAhead(db: Queryable, run: RunRecord): Promise<boole
 }
 
 
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
-function numberValue(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-}
-
 function isTerminalRun(status: string): boolean {
   return [
     "succeeded",
@@ -404,10 +398,4 @@ function isTerminalRun(status: string): boolean {
     "cancelled",
     "orphaned",
   ].includes(status);
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
 }

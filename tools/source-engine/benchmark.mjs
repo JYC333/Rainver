@@ -1,4 +1,4 @@
-/** Repro: Node 24 benchmark.mjs /absolute/temp-root [--install]
+/** Repro: Node 26 benchmark.mjs /absolute/temp-root [--install]
  * Installs are deliberately outside the checkout; no browser/service/product integration.
  * Output is JSON with full lockfiles, install measurements and three independent processes per case.
  */
@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = resolve(process.argv[2] ?? '/tmp/rainver-source-engine');
-if (process.versions.node.split('.')[0] !== '24') throw new Error('Use the same Node 24 for every case');
+if (process.versions.node.split('.')[0] !== '26') throw new Error('Use the same Node 26 for every case');
 const versions = { basic: '@crawlee/basic@3.18.2', cheerio: '@crawlee/cheerio@3.18.2' };
 const installs = {};
 for (const [name, dependency] of Object.entries(versions)) {

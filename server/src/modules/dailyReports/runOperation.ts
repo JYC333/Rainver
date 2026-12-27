@@ -1,5 +1,5 @@
 import type {RegisteredSystemActionDefinition} from '@rainver/protocol';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import type {Queryable} from '../routeUtils/common.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';

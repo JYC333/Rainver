@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { composeServerRuntime } from "../src/composition/runtime.js";
+import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
+import { registerPluginProposalContributor } from "../src/modules/plugins/proposalContributions.js";
 import { loadConfig } from "../src/config.js";
 import type { ApplyProposal } from "../src/modules/memory/memoryApplyRepository.js";
-import { UnknownProposalApplierError, createDefaultProposalApplierRegistry } from "../src/modules/proposals/applierRegistry.js";
+import { UnknownProposalApplierError } from "../src/modules/proposals/applierRegistry.js";
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { validateProposalPayload } from "../src/modules/proposals/payloadSchemas.js";
 
 function proposal(overrides: Partial<ApplyProposal> = {}): ApplyProposal {
@@ -31,6 +35,32 @@ function proposal(overrides: Partial<ApplyProposal> = {}): ApplyProposal {
 }
 
 describe("proposal applier registry", () => {
+  it("uses the current plugin contribution only for its composed configuration", () => {
+    const config = loadConfig({});
+    const independentConfig = loadConfig({});
+    expect(() => PgProposalApplyService.fromConfig(config)).toThrow("Proposal runtime is not composed");
+    composeServerRuntime(config);
+    composeServerRuntime(independentConfig);
+
+    const pluginType = "plugin.fixture.proposal";
+    const unregister = registerPluginProposalContributor(config, {
+      applyProposalAppliers(registry) {
+        registry.register(pluginType, async () => ({ result_type: "plugin_proposal", result: {} }));
+      },
+    });
+
+    try {
+      const types = PgProposalApplyService.fromConfig(config).supportedProposalTypes();
+      expect(types).toContain("memory_create");
+      expect(types).toContain(pluginType);
+      expect(PgProposalApplyService.fromConfig(independentConfig).supportedProposalTypes()).not.toContain(pluginType);
+    } finally {
+      unregister();
+    }
+
+    expect(PgProposalApplyService.fromConfig(config).supportedProposalTypes()).not.toContain(pluginType);
+  });
+
   it("registers the code_patch proposal applier", () => {
     expect(createDefaultProposalApplierRegistry().registeredTypes()).toContain("code_patch");
   });

@@ -2,7 +2,8 @@ import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { JobDeferredError, type JobHandlerRegistry, type JobHandlerResult } from "../jobs/handlerRegistry.js";
 import { RoomDiscussionService } from "./discussionService.js";
-import { isTransientDatabaseError, ROOM_QUEUED_MESSAGE_RELEASE_JOB } from "./messageQueue.js";
+import { isTransientDatabaseError } from "../../db/postgresErrors.js";
+import { ROOM_QUEUED_MESSAGE_RELEASE_JOB } from "./messageQueueStore.js";
 
 const TURN_BUSY_RETRY_DELAY_MS = 30_000;
 

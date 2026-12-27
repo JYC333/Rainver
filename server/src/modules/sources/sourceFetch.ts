@@ -1,5 +1,6 @@
 import { extname } from "node:path";
 import { decodeTruncatedUtf8 } from "@rainver/outbound-guard";
+import { hasPdfHeader } from "../files/contentTypes.js";
 import { HttpError } from "../routeUtils/common.js";
 import { fetchGuarded, type OutboundGuard } from "./outboundUrlSafety.js";
 
@@ -14,6 +15,15 @@ export interface SourceFetchResult {
   isPdf: boolean;
   text: string | null;
   bytes: Uint8Array | null;
+}
+
+/**
+ * The body was cut at the limit and is a PDF by its first bytes. An error like
+ * any other body over the limit, but one that somebody who asked for the
+ * address can answer with a download of its own.
+ */
+export class LargePdfError extends HttpError {
+  constructor(message: string, readonly finalUrl: string) { super(413, message); this.name = "LargePdfError"; }
 }
 
 export interface SourceFetchOptions {
@@ -67,7 +77,10 @@ export async function fetchSource(url: string, options: SourceFetchOptions): Pro
       bytes: null,
     };
   }
-  if (result.truncated) throw maxSizeError(options.maxDownloadBytes);
+  if (result.truncated) {
+    const refusal = maxSizeError(options.maxDownloadBytes);
+    throw hasPdfHeader(result.bytes) ? new LargePdfError(refusal.message, result.url) : refusal;
+  }
 
   const bytes = result.bytes;
   const isPdf = isPdfContent(contentType, result.url, bytes);

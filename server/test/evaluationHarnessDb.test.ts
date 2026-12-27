@@ -1,3 +1,6 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
+import { assertReadingPromotion } from "../src/modules/prompts/reading/workspace.js";
+import { lockReadingRunAuthority } from "../src/composition/readingReadLocks.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -87,7 +90,7 @@ beforeEach(async () => {
 const identity: SpaceUserIdentity = { spaceId: SPACE, userId: OWNER };
 
 function assetRepo(): EvolvableAssetRepository {
-  return new EvolvableAssetRepository(db.pool);
+  return new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
 }
 
 function evaluationRepo(): EvolvableAssetEvaluationRepository {
@@ -124,7 +127,7 @@ async function applyProposal(proposalId: string): Promise<Record<string, unknown
     userId: OWNER,
   };
   const registry = new ProposalApplierRegistry();
-  registerEvolvableAssetPromotionProposalApplier(registry);
+  registerEvolvableAssetPromotionProposalApplier(registry, assertReadingPromotion, lockReadingRunAuthority);
   const applied = await registry.apply(context);
   return applied.result as Record<string, unknown>;
 }
@@ -149,7 +152,7 @@ async function createApprovedBaseline(): Promise<{ assetId: string; baselineId: 
   const proposal = await evaluationRepo().createPromotionProposal(identity, asset.id as string, baseline.id as string, {
     target_scope_type: "space",
     target_scope_id: SPACE,
-  });
+  }, assertReadingPromotion);
   await applyProposal(proposal.proposal_id as string);
 
   const candidate = await assetRepo().createVersion(identity, asset.id as string, {
@@ -267,7 +270,7 @@ describe("evaluation harness (real Postgres and job worker)", () => {
       target_scope_type: "space",
       target_scope_id: SPACE,
       hard_gate: true,
-    });
+    }, assertReadingPromotion);
     const stored = await db.pool.query<{ payload_json: Record<string, unknown> }>(`SELECT payload_json FROM proposals WHERE id = $1`, [proposal.proposal_id]);
     expect(stored.rows[0]?.payload_json).toMatchObject({
       evaluation_policy: { mode: "hard_gate", hard_gate: true },

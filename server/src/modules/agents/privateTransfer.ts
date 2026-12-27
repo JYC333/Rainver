@@ -7,13 +7,14 @@ import { projectReadAccessSql } from "../access/contentAccessSql.js";
 import { lockProjectAudience } from "../projects/access.js";
 import { conversationAudienceSummary } from "../rooms/conversationAudience.js";
 import { PgRoomRepository } from "../rooms/repository.js";
-import { hasQueuedRoomMessage, lockRoomConversationQueue } from "../rooms/messageQueue.js";
+import { hasQueuedRoomMessage, lockRoomConversationQueue } from "../rooms/messageQueueState.js";
 import { RoomMutationError } from "../rooms/roomMutationError.js";
 import { conversationTurnTaken, PgConversationRuntimeSessionRepository } from "../sessions/conversationRuntimeSessionRepository.js";
 import { RoomService } from "../rooms/service.js";
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import { visibleRoomTranscriptSql } from "../sessions/messagePath.js";
-import { historyRecordWithheld, messageOutputRef, personalHistoryWithheld, releasableModelOutputRuns } from "./personalModelSources.js";
+import { historyRecordWithheld, messageOutputRef, personalHistoryWithheld } from "./personalModelSources.js";
+import { releasableModelOutputRuns } from "./modelOutputRelease.js";
 import { hidden, OperationError } from "../systemActions/operations/errors.js";
 
 const conflict = () => new OperationError("operation_conflict",409,false,"sessions");

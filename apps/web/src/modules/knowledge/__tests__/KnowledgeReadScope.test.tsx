@@ -1,21 +1,23 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createMemoryRouter, RouterProvider } from 'react-router-dom'
+import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom'
 import type { ReactNode } from 'react'
 import KnowledgeDetailPage from '../KnowledgeDetailPage'
 import KnowledgePage from '../KnowledgePage'
 import SourcesPage from '../SourcesPage'
-import { knowledgeApi, knowledgeSourcesApi } from '../../../api/client'
+import { allSpacesApi, knowledgeApi, knowledgeSourcesApi } from '../../../api/client'
 import type { KnowledgeItem, KnowledgeItemSummary, KnowledgeRelation, KnowledgeSourceSummary, Page } from '../../../types/api'
 
-const scope = vi.hoisted(() => ({ activeSpaceId: 'space-a', activeSpaceName: 'Space A', userId: 'owner' }))
+const scope = vi.hoisted(() => ({ activeSpaceId: 'space-a' as string | null, activeSpaceName: 'Space A', userId: 'owner',
+  spaces: [{ id: 'space-a', name: 'Research', type: 'personal', role: 'owner' }, { id: 'space-b', name: 'Research', type: 'team', role: 'member' }] }))
 vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => scope }))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 vi.mock('../../../core/spaceNav', () => ({
-  SpaceLink: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
+  SpaceLink: ({ to, children, spaceId }: { to: string; children: ReactNode; spaceId?: string }) => <a href={spaceId ? `/spaces/${spaceId}${to}` : to}>{children}</a>,
 }))
 vi.mock('../../../api/client', () => ({
-  knowledgeApi: { list: vi.fn(), search: vi.fn(), get: vi.fn(), relations: vi.fn(), proposeArchive: vi.fn() },
+  allSpacesApi: { list: vi.fn() },
+  knowledgeApi: { list: vi.fn(), search: vi.fn(), feedback: vi.fn(), get: vi.fn(), relations: vi.fn(), proposeArchive: vi.fn() },
   knowledgeSourcesApi: { list: vi.fn() },
 }))
 vi.mock('../../focusAreas/FocusAreaField', () => ({ FocusAreaField: () => null }))
@@ -54,7 +56,7 @@ describe('Knowledge read scope', () => {
   it('refreshes results when the same search is submitted again', async () => {
     vi.mocked(knowledgeApi.list).mockResolvedValue({ items: [], total: 0, limit: 80, offset: 0 })
     vi.mocked(knowledgeApi.search).mockResolvedValue({ items: [], total: 0 } as never)
-    render(<KnowledgePage />)
+    render(<MemoryRouter><KnowledgePage /></MemoryRouter>)
     const input = screen.getByPlaceholderText('Search title or content...')
     const search = screen.getByRole('button', { name: 'Search' })
     fireEvent.change(input, { target: { value: 'deploy' } })
@@ -64,7 +66,7 @@ describe('Knowledge read scope', () => {
     fireEvent.change(input, { target: { value: 'deploy  ' } })
     fireEvent.click(search)
     await waitFor(() => expect(knowledgeApi.search).toHaveBeenCalledTimes(2))
-    expect(knowledgeApi.search).toHaveBeenLastCalledWith({ query: 'deploy', object_types: ['knowledge_item'] })
+    expect(knowledgeApi.search).toHaveBeenLastCalledWith({ query: 'deploy', object_types: ['knowledge_item'] }, { spaceId: 'space-a' })
     await screen.findByText('Showing 0 of 0 total.')
   })
 
@@ -82,7 +84,7 @@ describe('Knowledge read scope', () => {
       }
       return { items: matches.slice(offset, offset + limit), total: matches.length, limit, offset }
     })
-    render(<KnowledgePage />)
+    render(<MemoryRouter><KnowledgePage /></MemoryRouter>)
     await screen.findByText('Wiki entry 1')
     fireEvent.click(screen.getByRole('button', { name: 'status' }))
     fireEvent.click(screen.getByRole('option', { name: 'All statuses' }))
@@ -93,10 +95,10 @@ describe('Knowledge read scope', () => {
     await screen.findByText('Wiki entry 81')
     expect(screen.getByText('Wiki entry 82')).toBeInTheDocument()
     expect(screen.queryByText('Wiki entry 1')).not.toBeInTheDocument()
-    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'all', offset: 80, limit: 80 }))
+    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'all', offset: 80, limit: 80 }), { spaceId: 'space-a' })
     fireEvent.click(screen.getByRole('button', { name: 'Reset' }))
     await screen.findByText('Wiki entry 1')
-    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'active', offset: 0 }))
+    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'active', offset: 0 }), { spaceId: 'space-a' })
   })
 
   it('resets paging when a filter changes and ignores the earlier pending page', async () => {
@@ -105,13 +107,13 @@ describe('Knowledge read scope', () => {
       .mockResolvedValueOnce({ items: [wikiItem('1', 'Active entry')], total: 81, limit: 80, offset: 0 })
       .mockReturnValueOnce(oldPage.promise)
       .mockResolvedValueOnce({ items: [wikiItem('a', 'Archived entry')], total: 1, limit: 80, offset: 0 })
-    render(<KnowledgePage />)
+    render(<MemoryRouter><KnowledgePage /></MemoryRouter>)
     fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
-    await waitFor(() => expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 80 })))
+    await waitFor(() => expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 80 }), { spaceId: 'space-a' }))
     fireEvent.click(screen.getByRole('button', { name: 'status' }))
     fireEvent.click(screen.getByRole('option', { name: 'archived' }))
     await screen.findByText('Archived entry')
-    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'archived', offset: 0 }))
+    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'archived', offset: 0 }), { spaceId: 'space-a' })
     await act(async () => oldPage.resolve({ items: [wikiItem('81', 'Earlier entry')], total: 81, limit: 80, offset: 80 }))
     expect(screen.getByText('Archived entry')).toBeInTheDocument()
     expect(screen.queryByText('Earlier entry')).not.toBeInTheDocument()
@@ -121,7 +123,7 @@ describe('Knowledge read scope', () => {
   it('shows a Wiki load failure and retries the same list', async () => {
     vi.mocked(knowledgeApi.list).mockRejectedValueOnce(new Error('Service unavailable'))
       .mockResolvedValueOnce({ items: [wikiItem('new', 'Recovered Wiki entry')], total: 1, limit: 80, offset: 0 })
-    render(<KnowledgePage />)
+    render(<MemoryRouter><KnowledgePage /></MemoryRouter>)
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Service unavailable')
     expect(screen.queryByText('No active knowledge items yet.')).not.toBeInTheDocument()
@@ -134,9 +136,9 @@ describe('Knowledge read scope', () => {
     const earlier = pending<Awaited<ReturnType<typeof knowledgeApi.list>>>()
     vi.mocked(knowledgeApi.list).mockReturnValueOnce(earlier.promise)
       .mockResolvedValueOnce({ items: [wikiItem('new', 'Current Wiki entry')], total: 1, limit: 80, offset: 0 })
-    const view = render(<KnowledgePage />)
+    const view = render(<MemoryRouter><KnowledgePage /></MemoryRouter>)
     scope.activeSpaceId = 'space-b'
-    view.rerender(<KnowledgePage />)
+    view.rerender(<MemoryRouter><KnowledgePage /></MemoryRouter>)
     expect(await screen.findByText('Current Wiki entry')).toBeInTheDocument()
 
     await act(async () => earlier.resolve({ items: [wikiItem('old', 'Earlier Wiki entry')], total: 1, limit: 80, offset: 0 }))
@@ -239,7 +241,7 @@ describe('Knowledge read scope', () => {
     expect(await screen.findByText('Older source')).toBeInTheDocument()
     expect(screen.getByText('2 / 2')).toBeInTheDocument()
     expect(next).toHaveFocus()
-    expect(knowledgeSourcesApi.list).toHaveBeenLastCalledWith({ limit: 100, offset: 100 })
+    expect(knowledgeSourcesApi.list).toHaveBeenLastCalledWith({ limit: 100, offset: 100 }, { spaceId: 'space-a' })
   })
 
   it('distinguishes an unavailable source list from an empty one', async () => {
@@ -247,5 +249,44 @@ describe('Knowledge read scope', () => {
     render(<SourcesPage />)
     expect(await screen.findByText('Sources unavailable: Service unavailable')).toBeInTheDocument()
     expect(screen.queryByText('No sources yet')).not.toBeInTheDocument()
+  })
+})
+
+describe('Knowledge over all Spaces', () => {
+  const page = (items: unknown[], total: number, offset = 0) => ({ items, total, limit: 80, offset, has_more: offset + items.length < total,
+    spaces: [{ space_id: 'space-a', status: 'ok', total: 1 }, { space_id: 'space-b', status: 'ok', total: 1 }] }) as never
+  beforeEach(() => { scope.activeSpaceId = null })
+
+  it('pages every Space’s Wiki items, keeps the filters of the address and opens each in its own Space', async () => {
+    vi.mocked(allSpacesApi.list).mockImplementation(async (_list, params) => params?.offset
+      ? page([{ ...wikiItem('z', 'Last entry'), space_id: 'space-a' }], 81, 80)
+      : page([{ ...wikiItem('b', 'Team entry'), space_id: 'space-b' }], 81))
+    render(<MemoryRouter initialEntries={['/?status=archived&kind=decision']}><KnowledgePage /></MemoryRouter>)
+    expect((await screen.findByText('Team entry')).closest('a')).toHaveAttribute('href', '/spaces/space-b/knowledge/wiki/b')
+    expect(screen.getByTitle('Space: Research · Team Space')).toBeInTheDocument()
+    expect(allSpacesApi.list).toHaveBeenLastCalledWith('knowledge_items', expect.objectContaining({ status: 'archived', knowledge_kind: 'decision', offset: 0 }))
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+    expect(await screen.findByText('Last entry')).toBeInTheDocument()
+    expect(knowledgeApi.list).not.toHaveBeenCalled()
+  })
+
+  it('searches each Space in its own right and names one that could not answer', async () => {
+    vi.mocked(allSpacesApi.list).mockResolvedValue(page([], 0))
+    vi.mocked(knowledgeApi.search).mockImplementation(async (_query, options) => {
+      if (options?.spaceId === 'space-b') throw new Error('down')
+      return { items: [{ object_type: 'knowledge_item', object_id: 'hit', title: 'Hit', score: 1, matched_fields: [], evidence: { kind: 'text' } }], total: 1 } as never
+    })
+    render(<MemoryRouter initialEntries={['/?q=deploy']}><KnowledgePage /></MemoryRouter>)
+    expect((await screen.findByText('Hit')).closest('a')).toHaveAttribute('href', '/spaces/space-a/knowledge/wiki/hit')
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not search Research · Team Space.')
+  })
+
+  it('pages every Space’s sources', async () => {
+    vi.mocked(allSpacesApi.list).mockResolvedValue(page([{ id: 's', title: 'Team source', space_id: 'space-b' }], 101))
+    render(<SourcesPage />)
+    expect(await screen.findByText('Team source')).toBeInTheDocument()
+    expect(screen.getByTitle('Space: Research · Team Space')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+    await waitFor(() => expect(allSpacesApi.list).toHaveBeenLastCalledWith('knowledge_sources', { limit: 100, offset: 100 }))
   })
 })

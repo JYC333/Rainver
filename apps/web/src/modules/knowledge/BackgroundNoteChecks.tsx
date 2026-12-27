@@ -57,7 +57,8 @@ export function BackgroundNoteChecks({ children }: { children: ReactNode }) {
 
 export function useNoteAccessRefresh(source: string | null, id: string, active: boolean, check: Check) {
   const register = useContext(BackgroundEditors)
-  usePeriodicRefresh(check, 30_000, Boolean(source) && (active || !register))
+  const checkAlone = useCallback((signal: AbortSignal) => check(signal), [check])
+  usePeriodicRefresh(checkAlone, 30_000, Boolean(source) && (active || !register))
   useLayoutEffect(() => {
     if (!source || active || !register) return
     const controller = new AbortController()

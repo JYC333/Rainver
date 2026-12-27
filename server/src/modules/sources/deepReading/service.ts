@@ -1,4 +1,5 @@
-import {lockSpaceRole} from '../../spaces/writers.js';
+import { cancelComposedRun } from "../../runs/executionPolicyRuntime.js";
+import {lockSpaceRole} from '../../spaces/roleLock.js';
 import {lockReadingMutation} from '../readingMutationAccess.js';
 import {SourceItemUserStateStore} from '../readingState.js';
 import {withQueryableTransaction,type Queryable} from '../../routeUtils/common.js';
@@ -9,7 +10,9 @@ import {PROJECT_DEEP_READING_LIMITS,ProjectDeepReadRequestSchema} from '@rainver
 import type {ServerConfig} from '../../../config.js';
 import {HttpError,type Pool,type SpaceUserIdentity} from '../../routeUtils/common.js';
 import {readingProjectContext} from '../readingMethods/context.js';
-import {MaterialItemProcessingService,materialItemContext} from '../materialProcessing/items.js';
+import {MaterialItemProcessingService} from '../materialProcessing/items.js';
+import {materialItemContext,requireProcessingItem} from '../materialProcessing/itemAuthority.js';
+import {SavedPdfTextNeeded,ensureCurrentPdfText} from '../pdfText.js';
 import {projectMaterialRowsSql} from '../readingMaterial.js';
 import {sourceItemFullContentReadClause,sourceDerivedArtifactReadableClause} from '../sourceItemAccess.js';
 import {DeepReadPurposeUnavailable,deepReadOf,assertDeepReadingAccess} from './contract.js';
@@ -40,20 +43,30 @@ export async function favoriteList(db:Pool,identity:SpaceUserIdentity,projectId:
  const rows=(await db.query(`SELECT i.id AS item_id,i.title,i.source_uri FROM source_item_user_states s JOIN source_items i ON i.id=s.source_item_id AND i.space_id=s.space_id WHERE s.space_id=$1 AND s.user_id=$2 AND s.favorite AND i.deleted_at IS NULL AND ${sourceItemFullContentReadClause('i','$2')} AND (EXISTS(SELECT 1 FROM (${projectMaterialRowsSql('$1','$3','$2')}) membership WHERE membership.source_item_id=i.id) OR EXISTS(SELECT 1 FROM source_goal_items gi JOIN source_goals g ON g.id=gi.goal_id AND g.space_id=gi.space_id WHERE gi.space_id=i.space_id AND gi.source_item_id=i.id AND g.project_id=$3 AND g.status<>'deleted' AND gi.selection_status<>'not_selected' AND ${goalCollectionReadableSql('gi','$2','gi.associated_at')})) ORDER BY s.updated_at DESC,i.id LIMIT 26 OFFSET $4`,[identity.spaceId,identity.userId,projectId,offset])).rows;
  return {items:rows.slice(0,25),next_offset:rows.length>25&&offset+25<=10000?offset+25:null};
 }
-export async function startDeepReadingIn(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string,raw:unknown){
+export async function startDeepReadingIn(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string,raw:unknown,mayPrepareText=false){
  const input=ProjectDeepReadRequestSchema.parse(raw);
  await lockReadingMutation(db,identity,itemId,projectId,true);
  if(input.following&&!(await db.query("SELECT id FROM source_goals WHERE space_id=$1 AND project_id=$2 AND id=$3 AND active_version_id=$4 AND status='running'",[identity.spaceId,projectId,input.following.goal_id,input.following.version_id])).rows.length)throw new HttpError(409,'Select an active confirmed Following purpose',{code:'deep_read_purpose_changed'});
  await readingProjectContext(db,identity,projectId);
  try {
-  return await MaterialItemProcessingService.startIn(db,identity,itemId,{...input,investigation:true,deep_read:{project_id:projectId,following:input.following,rerun:!!input.rerun_of,rerun_of:input.rerun_of,retry_of:input.retry_of}});
+  return await MaterialItemProcessingService.startIn(db,identity,itemId,{...input,mayPrepareText,investigation:true,deep_read:{project_id:projectId,following:input.following,rerun:!!input.rerun_of,rerun_of:input.rerun_of,retry_of:input.retry_of}});
  } catch (error) {
   if (error instanceof DeepReadPurposeUnavailable) throw new HttpError(409,error.message,{code:'deep_read_purpose_changed'});
   throw error;
  }
 }
-export async function startDeepReading(db:Pool,_config:ServerConfig,identity:SpaceUserIdentity,projectId:string,itemId:string,raw:unknown){
- return withQueryableTransaction(db,tx=>startDeepReadingIn(tx,identity,projectId,itemId,raw));
+/** For a start already admitted in full (`SavedPdfTextNeeded`): the text of the PDF this material currently is, taken from
+ * the saved file. What cannot be prepared is refused by the start that follows, by name. */
+export async function prepareDeepReading(db:Pool,config:ServerConfig,identity:SpaceUserIdentity,itemId:string){
+ try{await ensureCurrentPdfText(db,config,{identity,itemId,source:'deep_reading'});}
+ catch(error){if(!(error instanceof HttpError)||error.statusCode>=500)throw error;}
+}
+export async function startDeepReading(db:Pool,config:ServerConfig,identity:SpaceUserIdentity,projectId:string,itemId:string,raw:unknown){
+ const start=(mayPrepareText:boolean)=>withQueryableTransaction(db,tx=>startDeepReadingIn(tx,identity,projectId,itemId,raw,mayPrepareText));
+ try{return await start(true);}
+ catch(error){if(!(error instanceof SavedPdfTextNeeded))throw error;}
+ await prepareDeepReading(db,config,identity,itemId);
+ return start(false);
 }
 export async function readDeepOperations(db:Pool,identity:SpaceUserIdentity,projectId:string,id?:string,offset=0){
  await readingProjectContext(db,identity,projectId);
@@ -97,8 +110,7 @@ export async function requestDeepReadingCancel(db:Queryable,identity:SpaceUserId
  * by the existing cancelling-Run sweep and the material terminal reconciler. */
 export async function finishDeepReadingCancel(db:Pool,config:ServerConfig,identity:SpaceUserIdentity,projectId:string,id:string){
  const {run}=await ownedDeepReading(db,identity,projectId,id);
- const {buildRunOrchestration}=await import('../../runs/orchestrationFactory.js');
- await buildRunOrchestration(config).orchestration.cancelRun({run_id:run.id,space_id:identity.spaceId,requested_by_user_id:identity.userId,reason:'Private deep reading cancelled by owner'});
+ await cancelComposedRun(config, {run_id:run.id,space_id:identity.spaceId,requested_by_user_id:identity.userId,reason:'Private deep reading cancelled by owner'});
  const current=(await new PgRunRepository(db).getRun(identity.spaceId,run.id))!;
  if(['succeeded','degraded','failed','cancelled','orphaned'].includes(current.status))await new MaterialItemProcessingService(db,config).reconcileTerminal(current.id);
  return {id,status:current.status};
@@ -111,7 +123,7 @@ export async function cancelDeepReading(db:Pool,config:ServerConfig,identity:Spa
 /** Explicit choices for one authorized material, not private per-member activity. */
 export async function deepReadingPurposes(db:Pool,identity:SpaceUserIdentity,projectId:string,itemId:string,exact?:{goal_id:string;version_id:string;connection_id:string}){
  await readingProjectContext(db,identity,projectId);
- const {requireProcessingItem}=await import('../materialProcessing/items.js');const {item}=await requireProcessingItem(db,identity,itemId,false);
+ const {item}=await requireProcessingItem(db,identity,itemId,false);
  if(item.project_id&&item.project_id!==projectId)throw new HttpError(404,'Project material not found');
  const rows=(await db.query<{goal_id:string;version_id:string;connection_id:string;label:string}>(`SELECT DISTINCT g.id AS goal_id,g.active_version_id AS version_id,i.source_connection_id AS connection_id,left(COALESCE(g.compatibility_json->>'display_title',g.intent_json->>'intent',''),200) AS label FROM source_goals g JOIN source_goal_items i ON i.goal_id=g.id AND i.space_id=g.space_id WHERE g.space_id=$1 AND g.project_id=$2 AND g.status='running' AND g.active_version_id IS NOT NULL AND i.source_item_id=$3 AND i.selection_status<>'not_selected' AND ($4::varchar IS NULL OR (g.id=$4 AND g.active_version_id=$5 AND i.source_connection_id=$6)) ORDER BY g.id,i.source_connection_id LIMIT 101`,[identity.spaceId,projectId,itemId,exact?.goal_id??null,exact?.version_id??null,exact?.connection_id??null])).rows;
  const {deepReadingContext}=await import('./contract.js');const choices=[];

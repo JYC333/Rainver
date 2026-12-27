@@ -1,6 +1,6 @@
 import type {OperationActor} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {OperationError,hidden} from '../systemActions/operations/errors.js';
 import {assertProjectReadable,assertProjectReadableLocked} from '../projects/access.js';
 import {discoverInquiry,authorizeInquiry} from '../inquiry/operationAdmission.js';

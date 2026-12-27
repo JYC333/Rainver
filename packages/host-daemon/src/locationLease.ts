@@ -50,8 +50,19 @@ interface LocationLease {
   queue: Waiter[];
 }
 
-interface Attempt {
+/** Who asks for leases: one attempt to launch a Run, or anything else that holds some. */
+export interface LeaseAttempt {
   runId: string;
+  launchId: string;
+  /**
+   * Aborted when this attempt is stopped, by whoever began it and for as long
+   * as it lasts. A wait under way ends then, and none begins after it, however
+   * often the attempt gives its leases back and asks for others.
+   */
+  stopped?: AbortSignal;
+}
+
+interface Attempt {
   launchId: string;
   /** Every lease this attempt asks for, held or not yet. */
   ids: readonly string[];
@@ -72,7 +83,7 @@ export function leaseOwnedByRun(key:string,runId:string):boolean {
     &&launchOwners.get([...lease.holders][0]!)===runId;
 }
 
-/** What `acquireLocationLeases` answers: every lease is held, or the wait was cancelled and none is. */
+/** What `acquireLocationLeases` answers: every lease is held, or the attempt was stopped or its wait cancelled and none is. */
 type LeaseOutcome = "acquired" | "cancelled";
 
 /**
@@ -83,14 +94,18 @@ type LeaseOutcome = "acquired" | "cancelled";
  */
 export async function acquireLocationLeases(
   locationIds: readonly string[],
-  attempt: { runId: string; launchId: string },
+  attempt: LeaseAttempt,
   onQueued: () => void,
   /** Of these, the ones taken shared (a reader); one also listed exclusive is exclusive. */
   sharedIds: readonly string[] = [],
 ): Promise<LeaseOutcome> {
+  const { stopped } = attempt;
+  if (stopped?.aborted) return "cancelled";
   const exclusive = new Set(locationIds);
   const ids = [...new Set([...locationIds, ...sharedIds])].sort();
-  const state: Attempt = { ...attempt, ids, cancelled: false, cancelWait: null };
+  const state: Attempt = { launchId: attempt.launchId, ids, cancelled: false, cancelWait: null };
+  const stop = () => cancelWaiting(state);
+  stopped?.addEventListener("abort", stop);
   acquiring.set(attempt.launchId, state);
   launchOwners.set(attempt.launchId,attempt.runId);
   const held: string[] = [];
@@ -122,6 +137,7 @@ export async function acquireLocationLeases(
     }
     return "acquired";
   } finally {
+    stopped?.removeEventListener("abort", stop);
     acquiring.delete(attempt.launchId);
     if(![...leases.values()].some(lease=>lease.holders.has(attempt.launchId)))launchOwners.delete(attempt.launchId);
   }
@@ -215,8 +231,24 @@ export function tryShareLease(key: string, holderId: string): boolean {
   return true;
 }
 
+/**
+ * The lease of the worktree itself, beside the one of its Task or workspace
+ * (`taskLeaseKey`). A Run holds that one until it is over; this one only says
+ * whether the worktree is being worked in or changed. Host commands share it
+ * for as long as they run. Whatever makes, replaces or removes the worktree
+ * takes it exclusively: a launch while it prepares, not while its Run runs, so
+ * a command can run beside the Run. Who has it and waits for another lease
+ * would have a command wait for that too, so it is taken last: it sorts behind
+ * every other key.
+ */
+export function worktreeLeaseKey(taskKey: string): string {
+  return `${WORKTREE_LEASE}${taskKey}`;
+}
+const WORKTREE_LEASE = "worktree:";
+
 /** The Location a lease key belongs to: its own id, or one of its Task / workspace worktrees. */
 export function leaseKeyLocation(key: string): string | null {
+  if (key.startsWith(WORKTREE_LEASE)) return leaseKeyLocation(key.slice(WORKTREE_LEASE.length));
   const parts = key.split(":");
   if (parts.length === 1) return key;
   return (parts[0] === "task" || parts[0] === "workspace") && parts[1] ? parts[1] : null;
@@ -247,18 +279,14 @@ function locationActive(locationId: string): boolean {
   return (locationUses.get(locationId) ?? 0) > 0;
 }
 
-export function locationGated(locationId: string): boolean {
-  return gates.has(locationId);
-}
-
 /**
  * Gates every named Location and takes each extra key (canonical path and
  * git-directory keys) exclusively, or does nothing and answers null when any
- * of them is busy or `busy()` says so. The returned function releases them.
+ * of them is busy. The returned function releases them.
  */
-export function tryGateLocations(locationIds: readonly string[], keys: readonly string[], holder: string, busy: () => boolean = () => false): (() => void) | null {
+export function tryGateLocations(locationIds: readonly string[], keys: readonly string[], holder: string): (() => void) | null {
   const ids = [...new Set(locationIds)];
-  if (ids.some((id) => gates.has(id) || locationActive(id)) || keys.some(isLeaseBusy) || busy()) return null;
+  if (ids.some((id) => gates.has(id) || locationActive(id)) || keys.some(isLeaseBusy)) return null;
   const opened: Gate[] = [];
   for (const id of ids) {
     let release!: () => void;
@@ -332,33 +360,18 @@ export function releaseLocationLeases(locationIds: readonly string[], launchId: 
   if(![...leases.values()].some(lease=>lease.holders.has(launchId))&&!acquiring.has(launchId))launchOwners.delete(launchId);
 }
 
-/**
- * Stops launch attempts of a Run that are still waiting for their Locations:
- * the one named by `launchId`, or every attempt of the Run when the stop does
- * not say which. Returns whether any was found; an attempt that already holds
- * its leases is stopped through its process.
- */
-export function cancelLeaseWaits(runId: string, launchId?: string): boolean {
-  let found = false;
-  for (const attempt of acquiring.values()) {
-    if (attempt.runId !== runId || (launchId && attempt.launchId !== launchId)) continue;
-    attempt.cancelled = true;
-    attempt.cancelWait?.();
-    found = true;
-  }
-  return found;
+/** Ends an attempt's wait, also one just granted that it does not know of yet: it then gives back what it was given. */
+function cancelWaiting(attempt: Attempt): void {
+  attempt.cancelled = true;
+  attempt.cancelWait?.();
 }
 
-/** Stops every waiting attempt, for a host whose registration was revoked. */
+/** Ends every wait under way, whoever waits, for a host whose registration was revoked. */
 export function cancelAllLeaseWaits(): void {
-  for (const attempt of acquiring.values()) {
-    attempt.cancelled = true;
-    attempt.cancelWait?.();
-  }
+  for (const attempt of acquiring.values()) cancelWaiting(attempt);
 }
 
-/** Whether any launch is waiting for a Location; a restart must not drop it. */
-export function hasLeaseWaiters(runId?: string, launchId?: string): boolean {
-  return runId === undefined ? acquiring.size > 0
-    : [...acquiring.values()].some(attempt => attempt.runId === runId && (launchId === undefined || attempt.launchId === launchId));
+/** Whether anything is waiting for a lease; a restart must not drop it. */
+export function hasLeaseWaiters(): boolean {
+  return acquiring.size > 0;
 }

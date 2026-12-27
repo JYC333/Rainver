@@ -4,7 +4,7 @@ import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { importedSessionsModule } from "../src/modules/importedSessions/index.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { hostsModule } from "../src/modules/hosts/index.js";
-import { roomsModule } from "../src/modules/rooms/index.js";
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { sharedHostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import { wakeHostCommandsForHost } from "../src/modules/hosts/hostCommandWorker.js";
 import { hostCommandHarness } from "./support/hostCommandHarness.js";

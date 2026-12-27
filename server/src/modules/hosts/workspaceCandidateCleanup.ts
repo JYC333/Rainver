@@ -3,7 +3,8 @@ import {withQueryableTransaction,type Queryable} from '../routeUtils/common.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import type {ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.js';
-import {refreshCleanupSummary,type WorkspaceCleanupResource} from './workspaceCleanup.js';
+import { type WorkspaceCleanupResource } from "./workspaceCleanup.js";
+import { refreshCleanupSummary } from "./workspaceCleanupSummary.js";
 
 /** A moved source fence is a refusal, not evidence of candidate disposal. */
 export async function renewCandidateCleanup(db:Queryable,w:ExecutionWorkspaceRow,key:string,r:WorkspaceCleanupResource,next:WorkspaceCleanupResource,userId:string){
@@ -25,11 +26,12 @@ export async function renewCandidateCleanup(db:Queryable,w:ExecutionWorkspaceRow
      WHERE depth<64 AND jsonb_typeof(detail_json->'previous_detail')='object'
    ) SELECT DISTINCT id FROM history WHERE attempt_id=$2 OR (depth<64 AND detail_json->>'previous_attempt'=$2)`,[w.id,r.workspace.integration_id,r.attempt_merge_id??null])).rows;
    if(live)throw new JobDeferredError('workspace_candidate_settlement_unproven',30000);
-   if(owners.length!==1){
+   // A candidate checked before any click has no merge; `live` above covers one that adopted it.
+   if(owners.length!==1&&!((r.preverification||r.regression)&&!owners.length)){
     await tx.query('UPDATE execution_workspaces SET cleanup_json=jsonb_set(cleanup_json,ARRAY[$2],$3::jsonb,true) WHERE id=$1',[w.id,key,JSON.stringify({...next,state:'blocked',attempts:Math.max(next.attempts,8),error:'workspace_candidate_owner_unproven',next_retry_at:null})]);
     await refreshCleanupSummary(tx,w.id);return {blocked:true};
    }
-   const renewed={...next,attempt_merge_id:owners[0]!.id,workspace:{...r.workspace,materialization_epoch:current.materialization_epoch},operation_id:randomUUID(),cleanup_sent:false,state:'pending',attempts:0,error:null,next_retry_at:null};
+   const renewed={...next,...(owners[0]?{attempt_merge_id:owners[0].id}:{}),workspace:{...r.workspace,materialization_epoch:current.materialization_epoch},operation_id:randomUUID(),cleanup_sent:false,state:'pending',attempts:0,error:null,next_retry_at:null};
    delete renewed.cleanup_request;
    await tx.query('UPDATE execution_workspaces SET cleanup_json=jsonb_set(cleanup_json,ARRAY[$2],$3::jsonb,true) WHERE id=$1',[w.id,key,JSON.stringify(renewed)]);
    await refreshCleanupSummary(tx,w.id);

@@ -1,3 +1,5 @@
+import { runAsWork } from "../../db/admission.js";
+
 /**
  * Run recovery has one owner and never occupies a business job lane. Passes
  * never overlap: the next is scheduled only after the previous settles. A pass
@@ -28,7 +30,7 @@ export class RunRecoveryLoop {
         : null;
       watchdog?.unref?.();
       try {
-        await this.recover();
+        await runAsWork("job", this.recover);
         this.lastCompletedAt = new Date();
       } catch (error) {
         this.reportError(error);

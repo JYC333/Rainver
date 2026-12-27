@@ -5,7 +5,7 @@ import { useTestDatabase } from './support/testDatabase.js';
 import { resetTables } from './support/resetTables.js';
 import { seedSpaceOwnerProject, seedSpaceMember } from './support/domainSeeds.js';
 import { buildModuleServer } from './support/moduleServer.js';
-import { readerModule } from '../src/modules/reader/index.js';
+import { readerModule } from "../src/modules/reader/routeModule.js";
 import { loadConfig } from '../src/config.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
 import { PgAnnotationRepository, PgCommentRepository, PgReaderActionRepository } from '../src/modules/reader/repository.js';

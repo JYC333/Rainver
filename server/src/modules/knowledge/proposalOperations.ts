@@ -2,7 +2,7 @@ import {KNOWLEDGE_PROPOSAL_SCHEMAS,type OperationActor,type RegisteredSystemActi
 import type {OperationRegistration,ResolvedOperation} from '../systemActions/operations/types.js';
 import {hidden} from '../systemActions/operations/errors.js';
 import {classifyProposalRefusal,proposalWriter} from './proposalRefusal.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {discoverKnowledgeProposalAuthority,lockKnowledgeProposalAuthority} from './proposalAuthority.js';
 import {PgKnowledgeRepository} from './repository.js';
 type Input=Record<string,any>;
@@ -13,7 +13,7 @@ export function knowledgeProposalRegistrations(defs:ReadonlyMap<string,Registere
  normalizeInput(raw){const i=raw as Input;return id==='knowledge.item.propose_create'||id==='knowledge.claim.propose_create'?{...i,visibility:i.project_id?'space_shared':'private'}:i;},...(id==='knowledge.item.propose_create'||id==='knowledge.claim.propose_create'?{userContentCreation:true as const}:{}),
  async resolve(db,raw,a){const i=raw as Input,bound=await discoverKnowledgeProposalAuthority(db,i,a);return {authority:bound.target?`knowledge_proposal:${bound.target}`:`space:${a.space_id}`,targets:bound,resourceType:'proposal',resourceId:null,bound} as Scope;},
  async authorize(db,raw,a,s){await lockKnowledgeProposalAuthority(db,raw as Input,a,(s as Scope).bound);},
- async authorizeResult(db,raw,a){const out=raw as {id:string;space_id:string};if(out.space_id!==a.space_id||await contentDecisionFromDb(db,person(a),'proposal',out.id,{includeOversight:false})!=='full')throw hidden();},
+ async authorizeResult(db,raw,a){const out=raw as {id:string;space_id:string};if(out.space_id!==a.space_id||await contentRowDecision(db,person(a),'proposal',out.id,{includeOversight:false})!=='full')throw hidden();},
  classifyError:classifyProposalRefusal,
  async execute(db,raw,a){return proposalWriter(async()=>{const i=raw as Input,{item_id: _item,claim_id: _claim,relation_id: _relation,...body}=i,r=new PgKnowledgeRepository(db),p=person(a);let out:{id:unknown};
   if(id==='knowledge.item.propose_create')out=await r.proposeCreate(p,body);

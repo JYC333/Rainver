@@ -1,7 +1,9 @@
+import { installationText } from '../../lib/installationText'
 import { QuotaProgress, hostTiming, useQuotaClock, useResetCacheRead } from './QuotaProgress'
+import AccountVerification from './AccountVerification'
 import { waitsForClaudeRun } from './claudeUsage'
 import { useEffect, useRef, useState } from 'react'
-import { subscriptionBillingName, type SubscriptionQuotaPool, type SubscriptionQuotaUnsupportedConnection } from '@rainver/protocol'
+import { ACCOUNT_VERIFICATION_REQUIRED, subscriptionBillingName, type SubscriptionQuotaPool, type SubscriptionQuotaUnsupportedConnection } from '@rainver/protocol'
 import { Loader2, RefreshCw } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 import { ApiRequestError, hostsApi } from '../../api/client'
@@ -135,7 +137,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange, p
         if (!valid()) return false
         try {
           const row = await hostsApi.refreshUsage(connection.host_id, connection.runtime_key, connection.installation, undefined, { force })
-          if (valid() && row.quota.error) setFailures(previous => ({ ...previous, [key]: row.quota.error! }))
+          if (valid() && row.quota.error && row.quota.error !== ACCOUNT_VERIFICATION_REQUIRED) setFailures(previous => ({ ...previous, [key]: row.quota.error! }))
         } catch (error) {
           if (!valid()) return false
           if (accessLost(error)) {
@@ -234,11 +236,12 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange, p
           <p className="text-xs text-muted-foreground">{t('subscription_usage.checked', { time: formatDateTime(window.checked_at) })}</p>
         </div>
       }) : <p className="text-sm text-muted-foreground">{t('subscription_usage.no_measurement')}</p>}</div>
-      <details><summary className="cursor-pointer text-sm">{t('subscription_usage.connections', { count: pool.connections.length })}</summary>
+      <details open={pool.connections.some(connection => connection.error === ACCOUNT_VERIFICATION_REQUIRED) || undefined}><summary className="cursor-pointer text-sm">{t('subscription_usage.connections', { count: pool.connections.length })}</summary>
         <ul className="mt-3 space-y-3">{pool.connections.map(connection => <li key={`${connection.host_id}:${connection.runtime_key}:${connection.installation}`} className="space-y-1 text-xs">
           <div className="flex flex-wrap items-center gap-2"><Button asChild variant="ghost" size="sm" className="h-auto min-w-0 whitespace-normal px-0 text-left"><SpaceLink to={`/command-center?host=${encodeURIComponent(connection.host_id)}&runtime=${encodeURIComponent(connection.runtime_key)}&installation=${encodeURIComponent(connection.installation)}`}>
-            {connection.host_name} · {connection.runtime_name} · {connection.installation}</SpaceLink></Button><Badge variant="outline">{t(connection.online ? 'subscription_usage.online' : 'subscription_usage.offline')}</Badge></div>
-          {connection.error && <p className="break-words text-muted-foreground">{waitsForClaudeRun(connection.error) ? t('subscription_usage.claude_waiting') : connection.error === 'not_logged_in' ? t('subscription_usage.not_logged_in') : connection.error}</p>}
+            {connection.host_name} · {connection.runtime_name} · {installationText(connection.installation, connection.account_label)}</SpaceLink></Button><Badge variant="outline">{t(connection.online ? 'subscription_usage.online' : 'subscription_usage.offline')}</Badge></div>
+          {connection.error === ACCOUNT_VERIFICATION_REQUIRED ? <><p className="text-warning">{t('subscription_usage.verification_needed')}</p><AccountVerification url={connection.verification_url} /></>
+          : connection.error && <p className="break-words text-muted-foreground">{waitsForClaudeRun(connection.error) ? t('subscription_usage.claude_waiting') : connection.error === 'not_logged_in' ? t('subscription_usage.not_logged_in') : connection.error}</p>}
           {connection.checked_at && <p className="text-muted-foreground">{t('subscription_usage.checked', { time: formatDateTime(connection.checked_at) })}</p>}
         </li>)}</ul>
       </details>
@@ -249,7 +252,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange, p
       <p className="mt-1 text-xs text-muted-foreground">{t('subscription_usage.unsupported_description')}</p>
       <ul className="mt-3 space-y-2">{unsupported.map(connection => <li key={connectionKey(connection)} className="flex flex-wrap items-center gap-2 text-xs">
         <Button asChild variant="ghost" size="sm" className="h-auto min-w-0 whitespace-normal px-0 text-left"><SpaceLink to={`/command-center?host=${encodeURIComponent(connection.host_id)}&runtime=${encodeURIComponent(connection.runtime_key)}&installation=${encodeURIComponent(connection.installation)}`}>
-          {connection.host_name} · {connection.runtime_name} · {connection.installation}</SpaceLink></Button>
+          {connection.host_name} · {connection.runtime_name} · {installationText(connection.installation, connection.account_label)}</SpaceLink></Button>
         {(() => {
           const key = connectionKey(connection)
           if (!(key in planLinks)) return <Badge variant="outline">{t('subscription_usage.unsupported_badge')}</Badge>

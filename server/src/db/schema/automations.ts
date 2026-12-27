@@ -1,12 +1,8 @@
 import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, jsonb, timestamp, integer, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { agents } from "./agents.js";
+import { agents, evolvableAssetVersions, projectFolders, projects, runs } from "./coreSchemaTables.js";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { projectFolders } from "./projectFolders.js";
-import { projects } from "./projects.js";
-import { runs } from "./runs.js";
-import { evolvableAssetVersions } from "./evolvableAssets.js";
 
 export const automations = pgTable("automations", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),

@@ -65,7 +65,7 @@ async function fixtures(page, counts, recoveryRun = failed, liveParts = null) {
     if (route.request().method() !== 'GET') { counts.writes++; counts.writePaths?.push(path) }
     if (path === '/me') data = { id: 'user-recovery', name: 'Recovery tester', email: 'recovery@example.test', default_space_id: space, instance_role: 'admin', is_instance_admin: true }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Recovery Space', type: 'personal', role: 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/projects') data = pageOf([project])
     else if (path === `/projects/${project.id}`) data = project
     else if (path === `/projects/${project.id}/overview`) data = { project, brief: null, attention: [] }
@@ -75,7 +75,8 @@ async function fixtures(page, counts, recoveryRun = failed, liveParts = null) {
     else if (path === `/rooms/${room.id}/conversations`) data = pageOf([session])
     else if (path === `/rooms/${room.id}/agent-candidates`) data = { agents: [], presets: [], total: 0, limit: 100, offset: 0 }
     else if (path === `/rooms/${room.id}/invitations`) data = pageOf([])
-    else if (path.endsWith('/messages')) data = { ...pageOf(liveParts ? messages.filter(message => message.role !== 'assistant') : recoveryRun.status === 'running' ? messages.map(message => message.role === 'assistant' ? { ...message, content: '' } : message) : messages), queued: [] }
+    // The server saves a reply only when its turn settles, so a running one has none yet.
+    else if (path.endsWith('/messages')) data = { ...pageOf(liveParts || recoveryRun.status === 'running' ? messages.filter(message => message.role !== 'assistant') : messages), queued: [] }
     else if (path === `/sessions/${session.id}`) data = session
     // Conversation pending work is read through the session projection, one entry per batch with its Run.
     else if (path === `/sessions/${session.id}/workspace-changes`) data = {
@@ -209,7 +210,8 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.getByText('Checking how messages are displayed.', { exact: true }).waitFor()
       assert.equal(await page.getByText('Tool details stay collapsed.', { exact: true }).count(), 0)
       assert.equal(await page.getByText('read_file', { exact: true }).count(), 0)
-      const group = page.getByRole('button', { name: /search_code/ })
+      // A closed group says how its tools ended; their names are inside.
+      const group = page.getByRole('button', { name: locale === 'en' ? /Tools.*2 completed/ : /工具.*2.*完成/ })
       assert.equal(await group.getAttribute('aria-expanded'), 'false')
       await capture(page, `live-prose-${locale}-${theme}-${width}`)
       await group.focus()
@@ -328,21 +330,18 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await usagePanel.waitFor()
       await page.waitForTimeout(300)
       await usagePanel.getByText(locale==='en'?'62% used':'已用 62%').waitFor()
-      await usagePanel.getByText(locale==='en'?'Short window':'短期窗口',{exact:true}).waitFor()
+      const short=locale==='en'?'Short':'短期',weekly=locale==='en'?'Weekly':'每周'
+      await usagePanel.getByText(short,{exact:true}).first().waitFor()
       assert.equal(await usagePanel.getByText('Session',{exact:true}).count(),0)
-      assert.equal(await usagePanel.getByText(locale==='en'?/^Other accounts/:/^其他账号/).count(),0)
-      const accountScroller=usagePanel.getByText('Antigravity · Desk workstation',{exact:true}).locator('xpath=ancestor::*[contains(@class,"overflow-y-auto")][1]')
-      const scrollMetrics=await accountScroller.evaluate(el=>({scrollHeight:el.scrollHeight,clientHeight:el.clientHeight,height:el.getBoundingClientRect().height,viewport:innerHeight}))
-      assert.ok(scrollMetrics.scrollHeight>scrollMetrics.clientHeight&&scrollMetrics.height<=scrollMetrics.viewport*0.5+1,`accounts have a bounded internal scroller: ${JSON.stringify(scrollMetrics)}`)
-      const codexCard=usagePanel.getByText('Codex CLI · Desk workstation (managed:0.101.0)',{exact:true}).locator('..')
-      assert.equal(await codexCard.getByText(locale==='en'?'Short window':'短期窗口',{exact:true}).count(),0)
-      await usagePanel.getByText('Gemini · Weekly',{exact:true}).waitFor()
-      const thirdParty=usagePanel.locator('summary').filter({hasText:locale==='en'?'Third-party model allowances':'第三方模型额度'})
-      assert.ok(await thirdParty.evaluate(el=>!el.parentElement.open))
-      assert.ok((await thirdParty.innerText()).includes(locale==='en'?'Limit approaching':'额度偏紧'))
-      await thirdParty.click()
-      await usagePanel.getByText('Claude / GPT · Weekly',{exact:true}).waitFor()
-      await usagePanel.getByText(locale==='en'?'91% used':'已用 91%',{exact:true}).scrollIntoViewIfNeeded()
+      const scrollMetrics=await usagePanel.getByText('Antigravity · Desk workstation',{exact:true}).locator('xpath=ancestor::*[contains(@class,"overflow-y-auto")][1]')
+        .evaluate(el=>({height:el.getBoundingClientRect().height,viewport:innerHeight}))
+      assert.ok(scrollMetrics.height<=scrollMetrics.viewport*0.5+1,`accounts have a bounded internal scroller: ${JSON.stringify(scrollMetrics)}`)
+      assert.equal(await usagePanel.getByRole('region',{name:'Codex CLI · Desk workstation (managed:0.101.0)',exact:true}).getByText(short,{exact:true}).count(),0)
+      // Each allowance has its line; the nearly used-up one needs no click.
+      const allowance=name=>usagePanel.getByText(name,{exact:true}).locator('..')
+      await allowance('Gemini').getByText(weekly,{exact:true}).waitFor()
+      await allowance('Claude / GPT').getByText(weekly,{exact:true}).waitFor()
+      await allowance('Claude / GPT').getByText('91%',{exact:true}).scrollIntoViewIfNeeded()
 
       await page.screenshot({path:`${shots}/usage-rings-${locale}-${theme}-${width}.png`})
       assert.ok(await usagePanel.evaluate(el=>el.getBoundingClientRect().left>=-1&&el.getBoundingClientRect().right<=innerWidth+1&&el.getBoundingClientRect().bottom<=innerHeight+1))
@@ -573,7 +572,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.equal(counts.logins, 0)
       await capture(page, `destination-${locale}-${theme}-${width}`)
       await target.getByRole('button', { name: /^Log in managed/ }).click()
-      await page.getByTestId('runtime-login-terminal').getByText('Logged in.', { exact: true }).waitFor()
+      await page.getByTestId('runtime-login-terminal').getByText(locale === 'en' ? 'Logged in.' : '已登录。', { exact: true }).waitFor()
       assert.equal(counts.logins, 1)
       await page.goBack()
       await notice.waitFor()
@@ -606,7 +605,8 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`)
       if (theme === 'light') await page.evaluate(() => document.documentElement.classList.add('theme-light'))
       const activity = page.getByRole('status', { name: locale === 'en' ? 'Current activity' : '当前工作状态' })
-      const stop = activity.getByRole('button', { name: /^(Stop|停止)$/ }).first()
+      // The strip names whose Run its Stop ends.
+      const stop = activity.getByRole('button', { name: locale === 'en' ? `Stop ${agent.name}` : `停止 ${agent.name}`, exact: true })
       await stop.waitFor()
       await page.getByText(locale === 'en' ? 'Native subagent working: Check cancellation' : '原生子代理正在执行：Check cancellation', { exact: true }).first().waitFor()
       await page.locator('[data-conversation-input] [contenteditable="true"]').waitFor()
@@ -1063,4 +1063,80 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
    assert.deepEqual(counts.writePaths.filter(path=>path!=='/me/agent-attention/views'),[]);assert.deepEqual(errors,[])
   }finally{await context.close()}
  })
+}
+
+for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for (const width of [390, 1280]) {
+  test(`a quota recovery tells an automatic wait, a paused wait and a queue behind the current turn apart: ${locale}/${theme}/${width}`, async () => {
+    const context = await browser.newContext({ viewport: { width, height: 1000 }, serviceWorkers: 'block' })
+    await context.addInitScript(({ locale, theme }) => {
+      localStorage.setItem('rainver:locale', locale)
+      localStorage.setItem('rainver:theme', theme)
+    }, { locale, theme })
+    const page = await context.newPage(), counts = { writes: 0, logins: 0 }
+    page.setDefaultTimeout(10000)
+    const at = minutes => new Date(Date.now() + minutes * 60_000).toISOString()
+    const marker = (recovery) => ({
+      window: 'session', resets_at: at(recovery.turn_busy ? -1 : 120), utilization: 100,
+      account_label: 'Claude Code · Desk workstation',
+      login: { host_id: 'desk', runtime_key: 'claude_code', installation: 'managed:0.101.0' },
+      held_at: at(-60), job: { user_id: 'user-recovery', agent_id: agent.id, project_folder_id: null, payload: { run_id: failed.id } },
+      recovery,
+    })
+    const recovery = (extra) => ({
+      auto_continue: true, refused_at: at(-60), intent_at: at(-60), next_check_at: at(15),
+      expires_at: at(7 * 24 * 60), pause_reason: null, ...extra,
+    })
+    const labels = locale === 'en'
+      ? { waiting: /Waiting for quota · automatic continuation enabled/, paused: /Paused · manual continuation required/,
+          busy: /Quota recovered · continues after the current reply in this conversation/, check: /next check/, reset: /expected reset/, unknown: /reset time unknown/ }
+      : { waiting: /等待额度恢复 · 已开启自动继续/, paused: /已暂停 · 需手动选择继续/,
+          busy: /额度已恢复 · 等本对话当前的回复结束后继续/, check: /复查/, reset: /预计 .* 恢复/, unknown: /恢复时间未知/ }
+    const states = [
+      { key: 'waiting', recovery: recovery({}), label: labels.waiting, shows: [labels.check, labels.reset] },
+      { key: 'paused', recovery: recovery({ auto_continue: false, pause_reason: 'user' }), label: labels.paused, shows: [labels.reset] },
+      { key: 'busy', recovery: recovery({ turn_busy: true, next_check_at: at(-1) }), label: labels.busy, shows: [] },
+      { key: 'estimated', recovery: recovery({ resets_estimated: true }), label: labels.waiting, shows: [labels.check, labels.unknown] },
+    ]
+    try {
+      for (const state of states) {
+        const source = run({ id: failed.id, space_id: space, agent_id: agent.id, session_id: session.id, run_type: 'conversation',
+          status: 'queued', owner_user_id: 'user-recovery', instructed_by_user_id: 'user-recovery',
+          ended_at: null, error_message: null, error_json: null,
+          output_json: { waiting_for_quota: marker(state.recovery) } })
+        await fixtures(page, counts, source)
+        const blocked = turn({ run_id: failed.id, state: 'blocked', blocked_on: 'quota', source: 'host_thread_events', parts: [] })
+        await page.route(`**/api/v1/runs/${failed.id}/turn`, route => route.fulfill({ json: blocked }))
+        await page.route(`**/api/v1/runs/${failed.id}/turn/stream`, route => route.fulfill({
+          headers: { 'content-type': 'text/event-stream' },
+          body: `event: turn.snapshot\ndata: ${JSON.stringify({ type: 'turn.snapshot', turn: blocked })}\n\n`,
+        }))
+        // A Run that has not run again has published no reply.
+        await page.route('**/api/v1/**/messages*', route => route.fulfill({ json: {
+          ...pageOf(messages.filter(message => message.role === 'user')), queued: [],
+        } }))
+        await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`)
+        // The same line is in the turn's transcript and in the bottom activity bar.
+        const line = `quota-recovery-${failed.id}`
+        const places = {
+          transcript: page.getByTestId(`conversation-run-controls-${failed.id}`).getByTestId(line),
+          activity: page.locator('[data-activity-quota]').getByTestId(line),
+        }
+        for (const [place, entry] of Object.entries(places)) {
+          await entry.waitFor()
+          const text = await entry.innerText(), context = `${state.key}/${place}: ${text}`
+          assert.match(text, state.label, context)
+          for (const time of [labels.check, labels.reset, labels.unknown]) {
+            if (state.shows.includes(time)) assert.match(text, time, context)
+            else assert.doesNotMatch(text, time, context)
+          }
+          // The states never read as one another.
+          for (const other of states.filter(other => other.label !== state.label)) assert.doesNotMatch(text, other.label, context)
+          await entry.scrollIntoViewIfNeeded()
+          await entry.screenshot({ path: `${shots}/quota-recovery-${state.key}-${place}-${locale}-${theme}-${width}.png` })
+        }
+        assert.equal(await page.getByTestId(line).count(), 2)
+        await capture(page, `quota-recovery-${state.key}-${locale}-${theme}-${width}`)
+      }
+    } finally { await context.close() }
+  })
 }

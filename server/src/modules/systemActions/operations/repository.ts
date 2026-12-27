@@ -1,23 +1,9 @@
 import {lockRunProposalAttachment} from './proposalTransitions.js';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from "node:crypto";
 import type { OperationActor, OperationOutcome } from '@rainver/protocol';
 import type { Queryable } from '../../routeUtils/common.js';
 import { OperationError } from './errors.js';
-export function canonical(value: unknown): string {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`).join(',')}}`;
-  throw new OperationError('operation_invalid_input', 422);
-}
-export function fingerprint(version: number, input: unknown, targets: unknown): string {
-  return createHash('sha256').update(canonical({
-    encoding: 1,
-    version,
-    input,
-    targets
-  })).digest('hex');
-}
+import { canonical, lockRequestKey } from "./requestIdentity.js";
 export interface RequestRow {
   id: string;
   space_id: string;
@@ -34,19 +20,18 @@ export interface RequestRow {
 export function requestScope(actor: OperationActor, authority: string, operation: string, key: string): string[] {
   return [actor.space_id, actor.principal.kind, actor.principal.id, actor.on_behalf_of_user_id === null ? 'null' : `user:${actor.on_behalf_of_user_id}`, authority, operation, key];
 }
-export async function lockRequestKey(db: Queryable, scope: readonly string[]): Promise<void> {
-  const digest = createHash('sha256').update(canonical(scope)).digest();
-  const lock = await db.query<{
-    locked: boolean;
-  }>('SELECT pg_try_advisory_xact_lock($1::integer,$2::integer) AS locked', [digest.readInt32BE(0), digest.readInt32BE(4)]);
-  if (!lock.rows[0]?.locked) throw new OperationError('idempotency_in_progress', 409, true);
-}
 export async function reserve(db: Queryable, scope: string[]): Promise<RequestRow | null> {
   await lockRequestKey(db,scope);
   const candidate = (await db.query<RequestRow>('SELECT * FROM operation_idempotency WHERE space_id=$1 AND principal_kind=$2 AND principal_id=$3 AND on_behalf=$4 AND authority_scope_id=$5 AND operation_id=$6 AND idempotency_key=$7', scope)).rows[0];
   if (!candidate) return null;
   if (candidate.proposal_id) await db.query('SELECT id FROM proposals WHERE id=$1 AND space_id=$2 FOR UPDATE', [candidate.proposal_id, scope[0]]);
   return (await db.query<RequestRow>('SELECT * FROM operation_idempotency WHERE id=$1 FOR UPDATE', [candidate.id])).rows[0] ?? null;
+}
+/** How many of these commands succeeded under one authority for this principal. A repeat with the same key is one. */
+export async function countSucceededRequests(db: Queryable, actor: OperationActor, authority: string, operations: readonly string[]): Promise<number> {
+  const [space, kind, principal, onBehalf] = requestScope(actor, authority, '', '');
+  return (await db.query<{ total: number }>(`SELECT count(*)::int AS total FROM operation_idempotency WHERE space_id=$1 AND principal_kind=$2 AND principal_id=$3 AND on_behalf=$4
+    AND authority_scope_id=$5 AND operation_id=ANY($6::text[]) AND state='succeeded'`, [space, kind, principal, onBehalf, authority, operations])).rows[0]!.total;
 }
 export async function record(db: Queryable, scope: string[], version: number, hash: string, state: string, body: OperationOutcome | null, status: number, proposalId: string | null = null, frozen: unknown = null): Promise<string> {
   if(state==='pending_approval'){

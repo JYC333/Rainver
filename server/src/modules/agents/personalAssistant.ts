@@ -1,3 +1,5 @@
+import { personalAssistantSpace } from "./personalAssistantRead.js";
+export { personalAssistantSpace, isPersonalAssistantWebRun } from "./personalAssistantRead.js";
 import { createHash } from "node:crypto";
 import type { ConversationInputPart, WechatReplyModel, WechatReplyModelOption } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
@@ -8,33 +10,14 @@ import { installationFreeModels } from "../sessions/providerConversationModels.j
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
 import { PgSessionRepository } from "../sessions/repository.js";
-import type { RunRecord } from "../runs/repository.js";
 import { wechatProviderOption } from "../notifications/wechatProviderOption.js";
-import { lockPersonalAssistant, PERSONAL_CONTEXT_MARKED_SQL, retireStaleModelContext } from "./personalModelSources.js";
+import { lockPersonalAssistant, retireStaleModelContext } from "./personalModelSources.js";
+import { PERSONAL_CONTEXT_MARKED_SQL } from "./modelOutputRelease.js";
 
 export type StoredWechatReplyModel = WechatReplyModel
   | { mode: "api"; provider_id: string; model: string; fallback: boolean };
 
-type Choice = WechatReplyModelOption & { providerId: string | null; modelOptionId: string | null };
-
-export async function personalAssistantSpace(db: Queryable, userId: string) {
-  return (await db.query<{ id: string }>(
-    `SELECT s.id FROM spaces s JOIN users u ON u.id=s.created_by_user_id
-       JOIN space_memberships m ON m.space_id=s.id AND m.user_id=u.id
-      WHERE u.id=$1 AND u.status='active' AND m.status='active' AND s.type='personal'
-      ORDER BY s.created_at,s.id LIMIT 1`, [userId],
-  )).rows[0]?.id ?? null;
-}
-
-export async function isPersonalAssistantWebRun(db: Queryable, run: RunRecord) {
-  const userId = run.instructed_by_user_id;
-  const override = run.model_override_json as { wechat_personal_reply?: boolean; wechat_reply?: boolean } | null;
-  return !!userId && override?.wechat_personal_reply === true && override.wechat_reply !== true
-    && run.visibility === "private" && !run.project_id && !!run.session_id
-    && run.owner_user_id === userId && await personalAssistantSpace(db, userId) === run.space_id
-    && !!await new PgSessionRepository(db).getWechatPersonalSession(run.space_id, userId, run.session_id)
-    && (await new PgAgentRepository(db).getSystemAssistantInTransaction(db, run.space_id, null, userId))?.id === run.agent_id;
-}
+type Choice = WechatReplyModelOption & { providerId: string | null; modelOptionId: string | null; takesImages: boolean; hostId: string };
 
 export async function personalAssistantChoices(db: Queryable, config: ServerConfig, userId: string, provision = false) {
   const spaceId = await personalAssistantSpace(db, userId);
@@ -49,6 +32,7 @@ export async function personalAssistantChoices(db: Queryable, config: ServerConf
   const options = await new PgConversationBackendRepository(db).listOptions(spaceId, userId, assistant.id);
   for (const option of options) {
     if (!option.usable || !option.host_id || option.workspace_mode !== "managed") continue;
+    const takesImages = option.prompt_capabilities?.image === true;
     const profile = (await db.query<{ model_provider_id: string | null }>(
       "SELECT model_provider_id FROM agent_runtime_profiles WHERE id=$1", [option.runtime_profile_id],
     )).rows[0];
@@ -59,7 +43,7 @@ export async function personalAssistantChoices(db: Queryable, config: ServerConf
       });
       if (provider) choices.push({
         mode: "cli", id: option.runtime_profile_id, name: option.name, models: provider.models,
-        free_model_ids: [], providerId: profile.model_provider_id, modelOptionId: null,
+        free_model_ids: [], providerId: profile.model_provider_id, modelOptionId: null, takesImages, hostId: option.host_id,
       });
       continue;
     }
@@ -79,7 +63,7 @@ export async function personalAssistantChoices(db: Queryable, config: ServerConf
     choices.push({
       mode: "cli" as const, id: option.runtime_profile_id, name: option.name,
       models: models.map(item => ({ id: item.value, name: item.name ?? item.value })),
-      free_model_ids: free, modelOptionId: model.id, providerId: null,
+      free_model_ids: free, modelOptionId: model.id, providerId: null, takesImages, hostId: option.host_id,
     });
   }
   return { ...identity, agentId: assistant.id, choices };
@@ -240,6 +224,6 @@ export async function personalAssistantModels(
   return {
     selection: selection ?? normalizeWechatReplyModel(await personalAssistantModel(db, userId, session), target?.choices ?? []),
     ready: !!target,
-    options: target?.choices.map(({ modelOptionId, providerId, ...option }) => option) ?? [],
+    options: target?.choices.map(({ modelOptionId, providerId, takesImages, hostId, ...option }) => option) ?? [],
   };
 }

@@ -1,5 +1,5 @@
 import {PgTaskRepository} from "../src/modules/tasks/repository.js";
-import {roomsModule} from "../src/modules/rooms/index.js";
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
@@ -12,9 +12,11 @@ import {seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {InquiryThreadService} from '../src/modules/inquiry/threadService.js';
 import {InquiryTaskAssociationService} from '../src/modules/inquiry/taskAssociations.js';
 import {inquiryModule} from '../src/modules/inquiry/index.js';
+import {agentAttentionModule} from '../src/modules/agentAttention/index.js';
 import {tasksModule} from '../src/modules/tasks/index.js';
 import {projectWorkModule} from '../src/modules/projectWork/index.js';
 import {projectsModule} from '../src/modules/projects/index.js';
+import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {loadConfig} from '../src/config.js';
@@ -26,7 +28,7 @@ it('opens the authorized problem backlink in the actual Task parent and Inquiry 
  const identity={spaceId:space,userId:owner};const thread=String((await new InquiryThreadService(db.pool).createThread(identity,project,{kind:'question',statement:'Why does the import fail?'})).id);
  const linked=await new InquiryTaskAssociationService(db.pool).link(identity,project,thread,{task:{title:'Reproduce import failure'},role:'investigates',reason:'Find a minimal reproduction',idempotency_key:'browser'});
  __setAuthIdentityForTests(identity);
- const app=buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:'/tmp/rainver-task-browser'}),[tasksModule,inquiryModule,projectWorkModule,projectsModule,roomsModule]);
+ const app=buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:'/tmp/rainver-task-browser'}),[tasksModule,inquiryModule,projectWorkModule,projectsModule,roomsModule,systemActionsModule,agentAttentionModule]);
  const {preview}=await import(pathToFileURL(webRequire.resolve('vite')).href);const hosted=await preview({root:resolve('../apps/web'),configFile:false,preview:{host:'127.0.0.1',port:0}});
  const {chromium}=webRequire('playwright-core');const browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE});
  try{
@@ -34,16 +36,17 @@ it('opens the authorized problem backlink in the actual Task parent and Inquiry 
   await page.addInitScript(()=>localStorage.setItem('rainver:locale','en'));
   await page.route('**/api/v1/**',async(route:any)=>{
    const r=route.request(),u=new URL(r.url()),path=u.pathname.replace('/api/v1','');
-   if(path==='/tasks'||path.startsWith('/rooms/')||path.startsWith('/tasks/')||path.startsWith(`/projects/${project}`)){
-    if(path.endsWith('/board/columns')&&r.method()==='PUT')columnWrites++;
-    console.info('Task browser request',r.method(),path);const response=await app.inject({method:r.method(),url:u.pathname+u.search,headers:{'x-rainver-space-id':space,'content-type':'application/json'},payload:r.postData()??undefined});
+   // Every write the page makes is one of the person's own actions.
+   if(path.startsWith('/actions/')||path==='/me/agent-attention/item'||path==='/tasks'||path.startsWith('/rooms/')||path.startsWith('/tasks/')||path.startsWith(`/projects/${project}`)){
+    if(path==='/actions/board.configure')columnWrites++;
+    console.info('Task browser request',r.method(),path);const response=await app.inject({method:r.method(),url:u.pathname+u.search,headers:{'x-rainver-space-id':space,'content-type':'application/json',...(r.headers()['idempotency-key']?{'idempotency-key':r.headers()['idempotency-key']}:{})},payload:r.postData()??undefined});
     return route.fulfill({status:response.statusCode,contentType:'application/json',body:response.body});
    }
    let data:unknown;
    if(path==='/me')data={id:owner,name:'Task owner',email:'owner@test.invalid',default_space_id:space,instance_role:'member'};
    else if(path==='/me/spaces')data=[{id:space,name:'Task acceptance',type:'household',role:'owner'}];
    else if(/^\/spaces\/[^/]+\/members$/.test(path))data=[{user_id:owner,display_name:'Task owner',role:'owner'}];
-   else if(path==='/plugins/effective')data={plugins:{}};
+   else if(path==='/me/plugins/effective')data={ spaces: [] };
    else if(path==='/agents'||path.startsWith('/model-providers')||path.startsWith('/provider-vendors')||path.startsWith('/providers'))data=[];
    else if(path==='/projects')data={items:[{id:project,name:'Research',status:'active',space_id:space}],total:1,limit:50,offset:0};
    else if(path.endsWith('/interest-profile'))data=null;
@@ -68,8 +71,9 @@ it('opens the authorized problem backlink in the actual Task parent and Inquiry 
    await page.goto(`${base}/spaces/${space}/projects/${project}/tasks/${candidate.id}`);
    await page.getByRole('button',{name:'Delete task',exact:true}).waitFor();
    if(width<600){
-    const closeChat=page.getByRole('button',{name:'Close Project chat',exact:true});
-    await closeChat.click();
+    // On a phone the chat waits behind its button instead of covering the page.
+    await page.getByRole('button',{name:'Open Project chat',exact:true}).waitFor();
+    expect(await page.getByRole('button',{name:'Close Project chat',exact:true}).count()).toBe(0);
    }
    await page.getByRole('button',{name:'Delete task',exact:true}).click();
    const dialog=page.getByRole('dialog');await dialog.getByRole('heading',{name:'Delete task?'}).waitFor();
@@ -135,6 +139,8 @@ it('opens the authorized problem backlink in the actual Task parent and Inquiry 
   await expect.poll(async()=>(await db.pool.query('SELECT status FROM tasks WHERE id=$1',[menuTask.id])).rows[0].status).toBe('in_progress');
   expect(await page.getByRole('menu').count()).toBe(0);
   expect(await page.getByRole('button',{name:'Manage columns',exact:true}).count()).toBe(0);
+  // The move left the board scrolled to the right; bring Inbox back first so only the rename can move anything.
+  await page.getByRole('button',{name:'Rename column Inbox',exact:true}).scrollIntoViewIfNeeded();
   const originalName=await page.getByRole('button',{name:'Rename column Inbox',exact:true}).boundingBox();
   const originalMenu=await page.getByRole('button',{name:'Column actions for Inbox',exact:true}).boundingBox();
   const originalFont=await page.getByRole('button',{name:'Rename column Inbox',exact:true}).evaluate('(node)=>getComputedStyle(node).fontSize');
@@ -148,14 +154,16 @@ it('opens the authorized problem backlink in the actual Task parent and Inquiry 
   }
   expect(await page.getByLabel('Column name',{exact:true}).evaluate('(node)=>getComputedStyle(node).fontSize')).toBe(originalFont);
 
+  // The page title is for screen readers only; a person leaves the field by clicking an empty part of the Board.
+  const leaveName=async()=>{const area=await page.locator('[data-testid^="board-column-"]').filter({has:page.getByLabel('Column name',{exact:true})}).last().boundingBox();if(!area)throw new Error('Missing column being renamed');await page.mouse.click(area.x+24,area.y+area.height-60);};
   await page.getByLabel('Column name',{exact:true}).fill('Backlog');
   expect(await page.getByRole('button',{name:'Save',exact:true}).count()).toBe(0);
   expect(await page.getByRole('button',{name:'Cancel',exact:true}).count()).toBe(0);
-  await page.getByRole('heading',{name:'Board',exact:true}).click();
+  await leaveName();
   await page.getByRole('button',{name:'Rename column Backlog',exact:true}).waitFor();
   const writesBefore=columnWrites;
   await page.getByRole('button',{name:'Rename column Backlog',exact:true}).click();
-  await page.getByRole('heading',{name:'Board',exact:true}).click();
+  await leaveName();
   await page.getByRole('button',{name:'Rename column Backlog',exact:true}).waitFor();
   expect(columnWrites).toBe(writesBefore);
   await page.getByRole('button',{name:'Column actions for Waiting',exact:true}).click();
@@ -224,6 +232,22 @@ it('opens the authorized problem backlink in the actual Task parent and Inquiry 
   await page.getByRole('button',{name:'New Task in Design',exact:true}).click();
   dialog=page.getByRole('dialog');
   await dialog.getByLabel('What needs to be done?').fill('Relocate on Delete');
+  // The columns change elsewhere while this is written: the server refuses, and the person says again where it goes.
+  await db.pool.query('UPDATE board_columns SET wip_limit=9 WHERE id=$1',[design]);
+  await dialog.getByRole('button',{name:'Create Task',exact:true}).click();
+  const chooseColumn=dialog.getByRole('button',{name:'Column',exact:true});
+  await expect.poll(()=>chooseColumn.isEnabled().catch(()=>false)).toBe(true);
+  await dialog.getByRole('button',{name:'Create Task',exact:true}).click();
+  await page.getByText('The columns have changed. Choose again to continue.',{exact:true}).nth(1).waitFor();
+  expect((await db.pool.query("SELECT 1 FROM tasks WHERE project_id=$1 AND title='Relocate on Delete'",[project])).rows).toEqual([]);
+  expect(await dialog.getByLabel('What needs to be done?').inputValue()).toBe('Relocate on Delete');
+  const light=await page.evaluate("document.documentElement.classList.contains('theme-light')");
+  for(const theme of ['light','dark']){
+   await page.evaluate(`document.documentElement.classList.toggle('theme-light',${theme==='light'})`);
+   await page.screenshot({path:`/tmp/task-delete-browser/create-choose-column-${theme}.png`,animations:'disabled'});
+  }
+  await page.evaluate(`document.documentElement.classList.toggle('theme-light',${light})`);
+  await chooseColumn.click();await page.getByRole('option',{name:'Design',exact:true}).click();
   await dialog.getByRole('button',{name:'Create Task',exact:true}).click();
   await dialog.waitFor({state:'detached'});
   await page.getByRole('button',{name:'Column actions for Design',exact:true}).click();
@@ -231,17 +255,26 @@ it('opens the authorized problem backlink in the actual Task parent and Inquiry 
   dialog=page.getByRole('dialog');
   await dialog.getByRole('button',{name:'Move tasks to',exact:true}).click();
   await page.getByRole('option',{name:'Ready',exact:true}).click();
+  // The deletion is saved, and the Board's own read of the new columns is still on its way.
+  let answerRead=()=>{};const boardRead=`**/api/v1/projects/${project}/board`;const readHeld=new Promise<void>(resolve=>{answerRead=resolve;});
+  await page.route(boardRead,async(route:any)=>{await readHeld;await route.fallback();});
   await dialog.getByRole('button',{name:'Delete column',exact:true}).click();
   await dialog.waitFor({state:'detached'});
+  const meaning=page.getByRole('button',{name:'Status meaning for Ready',exact:true});
+  expect(await page.getByRole('button',{name:'Column actions for Design',exact:true}).isDisabled()).toBe(true);
+  expect(await meaning.isDisabled()).toBe(true);
+  // The next change is asked for at once. It waits for the new columns instead of being refused for the old ones.
+  const next=meaning.click();
+  answerRead();await next;
+  await page.unroute(boardRead);
   expect((await db.pool.query("SELECT count(*)::int AS n FROM board_columns WHERE name='Design' AND deleted_at IS NULL")).rows[0].n).toBe(0);
   expect((await db.pool.query("SELECT c.name,t.status FROM tasks t JOIN board_columns c ON c.id=t.column_id WHERE t.title='Relocate on Delete' AND t.project_id=$1",[project])).rows[0]).toMatchObject({name:'Ready',status:'ready'});
-  await page.getByRole('button',{name:'Status meaning for Ready',exact:true}).click();
   await page.getByRole('option',{name:'Waiting for review',exact:true}).click();
   dialog=page.getByRole('dialog');
   await dialog.getByRole('button',{name:'Save',exact:true}).click();
   await dialog.waitFor({state:'detached'});
   expect((await db.pool.query("SELECT status FROM tasks WHERE title='Relocate on Delete' AND project_id=$1",[project])).rows[0].status).toBe('waiting_for_review');
-  expect(await page.getByRole('button',{name:'Status meaning for Ready',exact:true}).innerText()).toContain('Waiting for review');
+  await expect.poll(()=>page.getByRole('button',{name:'Status meaning for Ready',exact:true}).innerText()).toContain('Waiting for review');
   // Match the reported light-theme In Progress header, not just an isolated input.
   await page.evaluate("document.documentElement.classList.add('theme-light')");
   const progressTitle=page.getByRole('button',{name:'Rename column In Progress',exact:true});
@@ -259,14 +292,14 @@ it('opens the authorized problem backlink in the actual Task parent and Inquiry 
     expect(Math.abs(lightMenuBefore[key]-lightMenuAfter[key])).toBeLessThanOrEqual(1);
   }
   await progressLane.locator(':scope > div').first().screenshot({path:'/tmp/task-delete-browser/column-name-light-after.png'});
-  await page.getByRole('heading',{name:'Board',exact:true}).click();
+  await leaveName();
   await page.evaluate("document.documentElement.classList.remove('theme-light')");
   await page.setViewportSize({width:390,height:900});
   const closeChat=page.getByRole('button',{name:'Close Project chat',exact:true});if(await closeChat.isVisible())await closeChat.click();
   await page.getByRole('button',{name:'Rename column Ready',exact:true}).click();
   await page.getByLabel('Column name',{exact:true}).fill('Next up');
   await page.screenshot({path:'/tmp/task-delete-browser/board-columns-narrow.png',fullPage:true});
-  await page.getByRole('heading',{name:'Board',exact:true}).click();
+  await leaveName();
   await page.getByRole('button',{name:'Rename column Next up',exact:true}).waitFor();
   const touch=await page.context().newCDPSession(page);
   await touch.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});

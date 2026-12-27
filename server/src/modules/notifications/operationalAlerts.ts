@@ -7,7 +7,7 @@ import type { Queryable } from "../routeUtils/common.js";
 import { redactEvidenceText, sanitizeEvidenceJson } from "../runs/evidenceRedaction.js";
 
 export interface OperationalAlertInput {
-  kind: "browser_schedule" | "following_source_failed" | "information_supply_stopped" | "workspace_integration_completed" | "job_exhausted" | "automation_fire_failed" | "scheduler_task_failed" | "autonomous_review_timeout" | "source_annotation_recovery" | "project_daily_digest" | "briefing_changes" | "following_updates" | "gmail_monitor_matches" | "gmail_monitoring_health" | "phd_opportunity_update" | "phd_application_reminder" | "information_alert";
+  kind: "browser_schedule" | "following_source_failed" | "information_supply_stopped" | "workspace_integration_completed" | "job_exhausted" | "automation_fire_failed" | "scheduler_task_failed" | "file_storage" | "autonomous_review_timeout" | "source_annotation_recovery" | "project_daily_digest" | "briefing_changes" | "following_updates" | "gmail_monitor_matches" | "gmail_monitoring_health" | "phd_opportunity_update" | "phd_application_reminder" | "information_alert" | "work_failure";
   title: string;
   message: string;
   dedupeKey: string;

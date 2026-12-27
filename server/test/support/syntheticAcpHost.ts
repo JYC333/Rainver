@@ -10,7 +10,8 @@ export interface SyntheticAcpPrompt {
   prompt: Array<Record<string, unknown>>;
 }
 
-export type SyntheticAcpAnswer = { text: string } | { error: string };
+/** Reply with text, fail the turn, or send one message of the agent's own (a tool call, a permission request) and leave the turn open. */
+export type SyntheticAcpAnswer = { text: string; /** Session updates of the main session sent before the text. */ updates?: Record<string, unknown>[] } | { error: string } | { sends: Record<string, unknown> };
 
 /**
  * An in-process Host daemon at the connection-registry boundary: it speaks the
@@ -26,6 +27,11 @@ export class SyntheticAcpHost {
   readonly prompts: SyntheticAcpPrompt[] = [];
   /** Every `launch` frame, as sent (work surface, provider binding, isolation, model channel). */
   readonly launchFrames = new Map<string, Record<string, unknown>>();
+  /** Every `session/set_config_option`, in order. The session's option takes the value unless `refuseConfig` answers otherwise. */
+  readonly configRequests: Array<{ runId: string; id: string; value: unknown }> = [];
+  /** `error` fails the request; `ignored` acknowledges it while the option stays as it was. */
+  refuseConfig: ((id: string, value: unknown) => { error: { code: number; message: string } } | "ignored" | null) | null = null;
+  private readonly sessionConfigs = new Map<string, Record<string, unknown>[]>();
   private readonly launches = new Map<string, string>();
   private readonly sessionMethods = new Map<string, SyntheticAcpPrompt["sessionMethod"]>();
   private readonly sink: HostFrameSink;
@@ -36,7 +42,7 @@ export class SyntheticAcpHost {
     private readonly hostId: string,
     /** What the agent does with a prompt: reply with text, or fail the turn with a JSON-RPC error. */
     public answer: (prompt: SyntheticAcpPrompt) => Promise<SyntheticAcpAnswer> | SyntheticAcpAnswer = () => ({ text: "Done." }),
-    private readonly sessionConfigOptions?: readonly Record<string, unknown>[],
+    public sessionConfigOptions?: readonly Record<string, unknown>[],
   ) {
     this.sink = { send: (frame) => this.receive(frame), close: () => undefined };
   }
@@ -103,6 +109,16 @@ export class SyntheticAcpHost {
     const reply = (result: Record<string, unknown>) => this.out(runId, launchId, { jsonrpc: "2.0", id: request.id, result });
     if (request.method === "initialize") return reply({ protocolVersion: 1 });
     const sessionConfig = this.sessionConfigOptions ? { configOptions: this.sessionConfigOptions } : {};
+    if (request.method === "session/set_config_option" && this.sessionConfigOptions) {
+      const id = String(request.params?.configId ?? ""), value = request.params?.value;
+      this.configRequests.push({ runId, id, value });
+      const refusal = this.refuseConfig?.(id, value) ?? null;
+      if (refusal && refusal !== "ignored") return this.out(runId, launchId, { jsonrpc: "2.0", id: request.id, error: refusal.error });
+      const current = this.sessionConfigs.get(launchId) ?? this.sessionConfigOptions.map(option => ({ ...option }));
+      const next = refusal ? current : current.map(option => option.id === id ? { ...option, currentValue: value } : option);
+      this.sessionConfigs.set(launchId, next);
+      return reply({ configOptions: next });
+    }
     if (request.method === "session/new") {
       this.sessionMethods.set(runId, "session/new");
       return reply({ sessionId: `synthetic-session-${this.nextSession++}`, ...sessionConfig });
@@ -126,9 +142,11 @@ export class SyntheticAcpHost {
       const answer = await Promise.resolve()
         .then(() => this.answer(prompt))
         .catch((error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }));
+      if ("sends" in answer) return this.out(runId, launchId, { jsonrpc: "2.0", ...answer.sends });
       if ("error" in answer) {
         return this.out(runId, launchId, { jsonrpc: "2.0", id: request.id, error: { code: -32603, message: answer.error } });
       }
+      for (const update of answer.updates ?? []) this.out(runId, launchId, { jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
       this.out(runId, launchId, {
         jsonrpc: "2.0",
         method: "session/update",

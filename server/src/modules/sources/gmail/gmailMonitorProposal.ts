@@ -43,7 +43,7 @@ import { withQueryableTransaction, type Queryable } from "../../routeUtils/commo
 import type { RunRecord } from "../../runs/repository.js";
 import { effectiveRunTrigger } from "../../systemActions/effectiveRunTrigger.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
-import { lockGmailOwner } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailOwnerLock.js";
 import { identicalGmailMonitor, normalizedGmailMonitorCriteria } from "./gmailMonitorCriteria.js";
 
 const TOOL = "source.gmail.monitor.propose" as const;

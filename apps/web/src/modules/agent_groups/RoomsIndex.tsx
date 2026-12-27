@@ -1,5 +1,6 @@
+import { phoneCompact } from '../../components/ui/phoneCompact'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { History, Loader2, Lock, MessageSquare, Plus, RefreshCw, Users } from 'lucide-react'
+import { Loader2, Lock, MessageSquare, Plus, RefreshCw, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { projectsApi } from '../../api/client'
 import { Badge } from '../../components/ui/badge'
@@ -11,13 +12,14 @@ import { formatRelativeTime } from '../../i18n/format'
 import { useAppTranslation } from '../../i18n'
 import { errMsg } from '../../lib/utils'
 import type { ProjectConversation, ProjectRoomSummary, Room } from '../../types/api'
+import { ProjectConversationsHeader } from '../projects/ProjectConversationsHeader'
 import { LimitedRoomDialog } from './LimitedRoomDialog'
 import { rosterCountsLabel, roomVisibilityLabel } from './audience'
 import { displayRoomTitle } from './roomTitle'
 import { usePageGeneration } from '../projects/agents/usePagedSearch'
 import { useSpace } from '../../contexts/SpaceContext'
-import { useUnreadConversations } from '../conversation/useUnreadConversations'
-import { ConversationStatusIndicator } from '../conversation/ConversationUnreadDot'
+import { ConversationStatus } from '../conversation/ConversationStatus'
+import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
 
 const PAGE_SIZE = 50
 
@@ -39,7 +41,6 @@ export function RoomsIndex({ projectId, projectName, onRoomOpened }: {
 }) {
   const { t } = useAppTranslation()
   const { activeSpaceId } = useSpace()
-  const unreadConversations = useUnreadConversations(activeSpaceId ?? undefined, projectId)
   const [items, setItems] = useState<ProjectRoomSummary[]>([])
   const [total, setTotal] = useState(0)
   const [canWrite, setCanWrite] = useState(false)
@@ -90,6 +91,13 @@ export function RoomsIndex({ projectId, projectName, onRoomOpened }: {
     void load()
   }, [load])
 
+  // The recent conversations follow the Project's own updates; a new or renamed one appears without reopening the page.
+  useProjectLiveRefresh(projectId, async () => {
+    const token = pagesRef.current.current()
+    const conversations = await projectsApi.conversations(projectId, { limit: 3 })
+    if (pagesRef.current.isCurrent(token)) setRecent(conversations.items)
+  })
+
   async function loadMore() {
     // Continues only the rows on screen, for the Project they were loaded for.
     if (loadingMore || pagesRef.current.loadedQuery() === null) return
@@ -112,15 +120,8 @@ export function RoomsIndex({ projectId, projectName, onRoomOpened }: {
 
   return (
     <div className="space-y-5">
-      <header className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h1 className="flex items-center gap-2 text-xl font-semibold"><Users className="size-5" />{t('collab_ui.rooms.title')}</h1>
-          <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t('collab_ui.rooms.subtitle')}</p>
-        </div>
-        {canWrite && (
-          <Button size="sm" onClick={() => setCreating(true)}><Plus className="size-4" />{t('collab_ui.rooms.new_room')}</Button>
-        )}
-      </header>
+      <ProjectConversationsHeader current="rooms" title={t('collab_ui.rooms.title')} description={t('collab_ui.rooms.subtitle')}
+        actions={canWrite && <Button size="sm" className={phoneCompact} onClick={() => setCreating(true)}><Plus className="size-4" />{t('collab_ui.rooms.new_room')}</Button>} />
 
       {loading && items.length === 0 ? (
         <div className="space-y-2"><Skeleton className="h-24 w-full" /><Skeleton className="h-24 w-full" /></div>
@@ -186,13 +187,10 @@ export function RoomsIndex({ projectId, projectName, onRoomOpened }: {
                     {item.last_message_at && <> · {formatRelativeTime(item.last_message_at)}</>}
                   </p>
                 </div>
-                <ConversationStatusIndicator running={item.is_running} unread={unreadConversations.has(item.id)} />
+                <ConversationStatus spaceId={activeSpaceId} sessionId={item.id} />
               </Card>
             </Link>
           ))}
-          <Button asChild size="sm" variant="ghost">
-            <Link to={`/projects/${projectId}/conversations`}><History className="size-3.5" />{t('collab_ui.rooms.all_conversations')}</Link>
-          </Button>
         </section>
       )}
 

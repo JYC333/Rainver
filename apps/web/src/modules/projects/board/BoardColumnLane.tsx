@@ -8,8 +8,8 @@ import BoardCard from './BoardCard'
 import { BoardColumnMenu, BoardColumnName, BoardColumnMeaning } from './BoardColumnControls'
 import { completedCardsView, COMPLETED_CARDS_PAGE_SIZE } from './completedCards'
 
-export default function BoardColumnLane({column,revision,cards,projectId,canWrite,busy,canDelete,canAdd,draggingColumn,onAction,onCreate,onRename,onMeaning,onAdd,onRemove}:{
-  column:ProjectBoardColumn;revision:string;cards:ProjectBoardCard[];projectId:string;canWrite:boolean;busy:boolean;canDelete:boolean;canAdd:boolean;
+export default function BoardColumnLane({column,revision,cards,projectId,canWrite,busy,saving,canDelete,canAdd,draggingColumn,onAction,onCreate,onRename,onMeaning,onAdd,onRemove}:{
+  column:ProjectBoardColumn;revision:string;cards:ProjectBoardCard[];projectId:string;canWrite:boolean;/** No change may be sent: one is being saved, or the columns are being read again. */busy:boolean;saving:boolean;canDelete:boolean;canAdd:boolean;
   draggingColumn:boolean;
   onAction:(card:ProjectBoardCard,mode:'edit'|'delete')=>void;onCreate?:()=>void;
   onRename:(name:string)=>Promise<boolean>;onMeaning:(status:string)=>Promise<boolean>;onAdd:()=>void;onRemove:()=>void;
@@ -32,7 +32,7 @@ export default function BoardColumnLane({column,revision,cards,projectId,canWrit
       <span className={['py-1 text-xs',overLimit?'text-destructive':'text-muted-foreground'].join(' ')}>{column.wip_limit === null ? cards.length : `${column.count} / ${column.wip_limit}`}</span>
       {configurable&&<BoardColumnMenu column={column} disabled={busy} canDelete={canDelete} canAdd={canAdd} onAdd={onAdd} onDelete={onRemove}/>}
     </div>
-    {column.status_key&&<div className="shrink-0"><BoardColumnMeaning column={column} revision={revision} disabled={busy} canWrite={canWrite} onChange={onMeaning}/></div>}
+    {column.status_key&&<div className="shrink-0"><BoardColumnMeaning column={column} revision={revision} disabled={busy} saving={saving} canWrite={canWrite} onChange={onMeaning}/></div>}
     {canWrite&&onCreate&&<Button size="sm" variant="ghost" className="shrink-0" disabled={busy} aria-label={t('board_ui.new_in',{name:label})} onClick={onCreate}>+ {t('board_ui.new_task')}</Button>}
     <div data-launcher-clearance={footer?undefined:''} className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
       <div ref={draggingColumn?undefined:setDropRef} className="flex min-h-full flex-col gap-2.5 p-0.5">

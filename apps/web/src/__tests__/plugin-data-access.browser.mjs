@@ -48,7 +48,7 @@ async function fixtures(page, viewer, state) {
     if (route.request().method() !== 'GET' && path !== '/me/agent-attention/views') state.writes.push(path)
     if (path === '/me') data = { id: viewer, name: viewer === owner ? 'Space owner' : 'Data owner', email: `${viewer}@example.test`, default_space_id: space, instance_role: 'user', is_instance_admin: false }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Family', type: 'team', role }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/projects') data = pageOf([project])
     else if (path === `/projects/${project.id}`) data = project
     else if (path === `/projects/${project.id}/overview`) data = { project, brief: null, attention: [] }

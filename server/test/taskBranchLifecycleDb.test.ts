@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { deleteTask } from "../src/modules/tasks/deleteTask.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -234,7 +235,7 @@ describe("a settle its host did not answer", () => {
     });
     const registry = new JobHandlerRegistry();
     registerTaskBranchJobHandlers(registry, loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "test" }), hosts);
-    const worker = new JobWorker(new PgJobQueueRepository(db.pool), registry, "test-worker", [TASK_RUN_SETTLE_JOB]);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), registry, "test-worker", [TASK_RUN_SETTLE_JOB]);
     await expect(worker.processOne()).resolves.toMatchObject({ status: "deferred" });
 
     await db.pool.query(
@@ -270,7 +271,7 @@ describe("a settle owed to a host that is gone for good", () => {
     );
     const registry = new JobHandlerRegistry();
     registerTaskBranchJobHandlers(registry, loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "test" }), new HostConnectionRegistry());
-    const worker = new JobWorker(new PgJobQueueRepository(db.pool), registry, "test-worker", [TASK_RUN_SETTLE_JOB]);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), registry, "test-worker", [TASK_RUN_SETTLE_JOB]);
     await expect(worker.processOne()).resolves.toMatchObject({ status: "completed" });
     const run = await db.pool.query<{ output_json: { result: { task_branch: unknown } } }>(`SELECT output_json FROM runs WHERE id = $1`, [runId]);
     expect(run.rows[0]!.output_json.result.task_branch).toEqual({ branch: null, commit: null, error: "location_unavailable" });
@@ -298,7 +299,7 @@ describe("a Task that ends without being done loses its branch", () => {
   function worker(hosts: HostConnectionRegistry): JobWorker {
     const registry = new JobHandlerRegistry();
     registerTaskBranchJobHandlers(registry, loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "test" }), hosts);
-    return new JobWorker(new PgJobQueueRepository(db.pool), registry, "test-worker", [TASK_BRANCH_DELETE_JOB]);
+    return new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), registry, "test-worker", [TASK_BRANCH_DELETE_JOB]);
   }
 
   async function deleteJobs() {

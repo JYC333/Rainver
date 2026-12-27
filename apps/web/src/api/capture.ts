@@ -59,8 +59,8 @@ export const activityApi = {
     return operationAt<OperationOutput<'activity.upload'>>('POST','/activity/upload',fd,options.key??crypto.randomUUID(),{spaceId:options.spaceId})
   },
   get:    (id: string, options: RequestOptions = {}) => get<ActivityInboxRecord>(`/activity/${id}`, options),
-  review: (id: string,key:string=crypto.randomUUID()) => commandReceipt('activity.review',{activity_id:id},key),
-  archive:(id: string,key:string=crypto.randomUUID()) => commandReceipt('activity.archive',{activity_id:id},key),
+  review: (id: string,key:string=crypto.randomUUID(),options:RequestOptions={}) => commandReceipt('activity.review',{activity_id:id},key,options),
+  archive:(id: string,key:string=crypto.randomUUID(),options:RequestOptions={}) => commandReceipt('activity.archive',{activity_id:id},key,options),
   consolidate: (id: string,key:string=crypto.randomUUID()) =>
     commandReceipt('activity.consolidate',{activity_id:id},key),
   summarize: (body: OperationInput<'activity.summary.request'>,key:string=crypto.randomUUID()) =>

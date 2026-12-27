@@ -7,7 +7,7 @@ import { hidden, OperationBusinessError } from '../systemActions/operations/erro
 import type { OperationRegistration } from '../systemActions/operations/types.js';
 import { assertProjectWriter, assertProjectWriterForMutation, lockActiveProjectForMutation } from './access.js';
 import { ProjectOperationService } from './projectOperationService.js';
-import { ProjectOperationTerminalConflict } from './projectOperationRepository.js';
+import { ProjectOperationTerminalConflict, type StopResearchOperation } from './projectOperationRepository.js';
 import { authorizeResearchCancellation } from '../projectResearch/researchCancelOperation.js';
 
 type Create = OperationInput<'project.operation.create'>;
@@ -46,7 +46,7 @@ async function authorize(db:Queryable, input:Create|Cancel|Pick<Create,'project_
 function receipt(row:Record<string,unknown>) {
   return {id:row.id,project_id:row.project_id,kind:row.kind,status:row.status,version:row.version};
 }
-export function projectOperationRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>):OperationRegistration[] {
+export function projectOperationRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>, stopResearch: StopResearchOperation):OperationRegistration[] {
   return (['create','cancel'] as const).map(kind=>({
     definition:definitions.get(`project.operation.${kind}`)!,
     successStatus:kind==='create'?201:200,
@@ -64,7 +64,7 @@ export function projectOperationRegistrations(definitions:ReadonlyMap<string,Reg
       const service=new ProjectOperationService(db),input=raw as Create|Cancel;
       return receipt(kind==='create'
         ? await service.create(identity(actor),input.project_id,raw as Create)
-        : await service.cancel(identity(actor),input.project_id,(raw as Cancel).operation_id));
+        : await service.cancel(identity(actor),input.project_id,(raw as Cancel).operation_id,stopResearch));
     },
     classifyError(error) {
       if(error instanceof ProjectOperationTerminalConflict) return new OperationBusinessError('operation_conflict',409,'projects');

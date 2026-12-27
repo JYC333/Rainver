@@ -1,15 +1,16 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
+import type { Queryable } from "../src/modules/routeUtils/common.js";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { artifactsModule } from "../src/modules/artifacts/index.js";
 import { loadConfig } from "../src/config.js";
 import { __setArtifactIdentityForTests, __setArtifactRepositoryFactoryForTests } from "../src/modules/artifacts/routes.js";
-import {
-  ArtifactNotExportableError,
-  PgArtifactRepository,
-  type ArtifactOut,
-  type ArtifactPage,
-} from "../src/modules/artifacts/repository.js";
+import { type ArtifactOut, type ArtifactPage } from "../src/modules/artifacts/repository.js";
+import { ArtifactNotExportableError, PgArtifactFileReader } from "../src/modules/artifacts/fileReader.js";
 
 let app: FastifyInstance;
 
@@ -41,9 +42,11 @@ function artifact(overrides: Partial<ArtifactOut> = {}): ArtifactOut {
     storage_path: null,
     metadata_json: null,
     has_inline_content: true,
+    has_cover: false, has_file: false,
     visibility: "space_shared",
     access_level: "full",
     owner_user_id: null,
+    file_version_id: null,
     content: null,
     created_at: "2026-06-16T10:00:00.000Z",
     updated_at: "2026-06-16T10:00:00.000Z",
@@ -78,6 +81,9 @@ describe("artifact routes", () => {
       async exportVisible() {
         throw new Error("export should not run");
       },
+      async openContent() {
+        throw new Error("content should not run");
+      },
     }));
     app = buildModuleServer(config(), [artifactsModule]);
 
@@ -111,8 +117,7 @@ describe("artifact routes", () => {
         return { rows: [], rowCount: 0 };
       },
     };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const repo = new PgArtifactRepository(fakeDb as any, { artifactStorageRoot: "/tmp/artifacts", sandboxRoot: "/tmp/artifacts/sandbox" });
+    const repo = new PgArtifactFileReader(composeDatabaseReadPort(fakeDb as unknown as Queryable), { artifactStorageRoot: "/tmp/artifacts", sandboxRoot: "/tmp/artifacts/sandbox" });
     await repo.listVisible("space-1", "user-1", { limit: 10, offset: 0 });
     expect(calls.every(sql => sql.includes("a.surface_role <> 'system_archive'"))).toBe(true);
     calls.length = 0;
@@ -129,6 +134,9 @@ describe("artifact routes", () => {
       },
       async getVisible() {
         throw new Error("get should not run");
+      },
+      async openContent() {
+        throw new Error("content should not run");
       },
       async exportVisible(_spaceId, _userId, artifactId, projectFolderId) {
         calls.push({ projectFolderId });
@@ -168,8 +176,7 @@ describe("artifact routes", () => {
         return { rows: [row], rowCount: 1 };
       },
     };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const repo = new PgArtifactRepository(fakeDb as any, {
+    const repo = new PgArtifactFileReader(composeDatabaseReadPort(fakeDb as unknown as Queryable), {
       artifactStorageRoot: "/tmp/artifacts",
       sandboxRoot: "/tmp/artifacts/sandbox",
     });
@@ -183,13 +190,13 @@ describe("artifact routes", () => {
     // so assert on the SELECT that gated the read rather than on call order.
     const readCall = calls.find((call) => call.sql.includes("FROM artifacts"));
     expect(readCall?.sql).toContain("visibility = 'space_shared'");
-    expect(readCall?.sql).toContain("content_access_grants");
+    expect(readCall?.sql).toContain("access_grants(");
     expect(readCall?.sql).toContain("project_folders");
-    expect(readCall?.sql).toContain("project_members");
+    expect(readCall?.sql).toContain("access_projects(");
     expect(calls.some((call) => call.sql.includes("INSERT INTO content_access_logs"))).toBe(true);
   });
 
-  it("rejects path traversal, absolute paths, null bytes, and sandbox paths in file-backed export", async () => {
+  it("rejects path traversal, absolute paths, null bytes, sandbox paths and links in file-backed export", async () => {
     const baseRow = {
       id: "art-1",
       space_id: "space-1",
@@ -212,22 +219,27 @@ describe("artifact routes", () => {
       updated_at: new Date("2026-06-16"),
       project_id: null,
     };
-    const config = {
-      artifactStorageRoot: "/tmp/artifacts",
-      sandboxRoot: "/tmp/artifacts/sandbox",
-    };
+    const root = await mkdtemp(join(tmpdir(), "artifact-export-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const config = { artifactStorageRoot: join(root, "artifacts"), sandboxRoot: join(root, "artifacts", "sandbox") };
+    await mkdir(config.sandboxRoot, { recursive: true });
+    await writeFile(join(root, "secret.txt"), "secret");
+    await writeFile(join(config.sandboxRoot, "secret.txt"), "secret");
+    await symlink(join(root, "secret.txt"), join(config.artifactStorageRoot, "link.txt"));
+    await symlink(root, join(config.artifactStorageRoot, "elsewhere"));
     const badPaths = [
       "../../etc/passwd",        // path traversal
       "/absolute/path/file.txt", // absolute path
       "sub\0null",               // null byte
       "sandbox/secret.txt",      // resolves inside sandboxRoot
+      "link.txt",                // a link to a file outside
+      "elsewhere/secret.txt",    // a file behind a linked directory
     ];
     for (const storagePath of badPaths) {
       const fakeDb = {
         query: async (sql:string) => sql.includes("FROM artifacts origin_artifact")?{rows:[],rowCount:0}:({ rows: [{ ...baseRow, storage_path: storagePath }], rowCount: 1 }),
       };
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const repo = new PgArtifactRepository(fakeDb as any, config);
+      const repo = new PgArtifactFileReader(composeDatabaseReadPort(fakeDb as unknown as Queryable), config);
       await expect(
         repo.exportVisible("space-1", "user-1", "art-1"),
       ).rejects.toBeInstanceOf(ArtifactNotExportableError);

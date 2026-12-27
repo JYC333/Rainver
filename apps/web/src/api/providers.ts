@@ -241,8 +241,10 @@ export const providersApi = {
   // The server ends the login session only when this response closes, and
   // allows one session per user and type: the caller aborts when it leaves,
   // as hostsApi.loginStream's callers do.
-  async *subscriptionLoginStream(type: ManagedSubscriptionType, signal?: AbortSignal): AsyncGenerator<ManagedSubscriptionLoginEvent> {
-    const url = `${BASE}/providers/subscriptions/login/stream?type=${encodeURIComponent(type)}`
+  async *subscriptionLoginStream(type: ManagedSubscriptionType, signal?: AbortSignal, connection?: string): AsyncGenerator<ManagedSubscriptionLoginEvent> {
+    const query = new URLSearchParams({ type })
+    if (connection !== undefined) query.set('connection', connection)
+    const url = `${BASE}/providers/subscriptions/login/stream?${query}`
     const headers: Record<string, string> = { ...accountHeaders() }
     headers['X-Rainver-Space-Id'] = _spaceId
     const startedIn = sessionEpoch()

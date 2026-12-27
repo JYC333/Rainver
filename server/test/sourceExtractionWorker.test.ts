@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { extractPdfReaderContent } from "../src/modules/sources/pdfExtract.js";
 import { simplePdfBytes } from "./fixtures/simplePdf.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
@@ -126,7 +126,11 @@ class FakeDb implements Queryable {
       this.status = String(params[2]);
       return { rows: [], rowCount: 1 };
     }
-    if (sql.includes("SET content_state = 'extraction_failed'")) {
+    if (sql.includes("SELECT id FROM source_items") && sql.includes("FOR UPDATE")) return { rows: [{ id: "item-1" }] as Row[], rowCount: 1 };
+    if (sql.includes("END AS pdf")) return { rows: [{ pdf: null }] as Row[], rowCount: 1 };
+    // No saved PDF original (`currentPdfOriginal`), so a refused job leaves the item failed.
+    if (sql.includes("s.snapshot_type='raw' AND s.artifact_id IS NOT NULL")) return { rows: [], rowCount: 0 };
+    if (sql.includes("SET content_state = CASE WHEN NOT $4::boolean THEN 'extraction_failed'")) {
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes("SELECT") && sql.includes("FROM extraction_jobs")) {

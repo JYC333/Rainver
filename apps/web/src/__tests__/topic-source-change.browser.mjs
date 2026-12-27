@@ -46,7 +46,7 @@ async function open(width,fixture){
   let data
   if(path==='/me')data={id:'u',name:'Owner',email:'o@example.test',default_space_id:'s',instance_role:'member'}
   else if(path==='/me/spaces')data=[{id:'s',name:'Space',type:'personal',role:'owner'}]
-  else if(path==='/plugins/effective')data={plugins:{}}
+  else if(path==='/me/plugins/effective')data={ spaces: [] }
   else if(path==='/proposals')data={items:[],total:0,next_cursor:null}
   else if(path==='/me/agent-attention/snapshot')data={type:'attention.snapshot',seq:1,version:'fixture',unread_count:0,page:{items:[],total:0,next_cursor:null},notices:[]}
   else if(path==='/me/agent-attention/stream')return route.fulfill({status:503,body:''})

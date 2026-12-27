@@ -5,6 +5,8 @@ import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { shellUiEn } from '../i18n/shellUi.en.ts'
 import { shellUiZhCN } from '../i18n/shellUi.zh-CN.ts'
+import { projectUiEn } from '../i18n/projectUi.en.ts'
+import { projectUiZhCN } from '../i18n/projectUi.zh-CN.ts'
 
 const space = { id: 'notice-space', name: 'Home', type: 'personal', role: 'owner' }
 const project = {
@@ -12,6 +14,7 @@ const project = {
   owner_user_id: 'someone-else', current_user_can_read: true, current_user_can_write: false,
   created_at: '2026-11-17T10:00:00Z', updated_at: '2026-11-17T10:00:00Z',
 }
+const otherSpace = { id: 'other-space', name: 'Lab', type: 'team', role: 'owner' }
 const projectPath = `/projects/${project.id}`
 const connectorPath = '/me/connectors/wechat'
 const browserPath = '/me/connectors/browser'
@@ -40,7 +43,7 @@ for (const theme of ['dark', 'light']) {
     const N = copy.notifications
     let state = 'disconnected'
     const origin = 'https://example.test'
-    const browserState = { hosts:[{id:'host',name:'Laptop',online:true}],agents:[{id:'agent',name:'Editor'}],runs:[],tasks:[{id:'task',title:'Synthetic private task',private_tab:true}],grants:[] }
+    const browserState = { hosts:[{id:'host',name:'Laptop',online:true}],agents:[{id:'other-agent',name:'Editor',space_id:otherSpace.id},{id:'agent',name:'Editor',space_id:space.id}],projects:[{id:project.id,name:project.name,space_id:space.id},{id:'elsewhere',name:'Elsewhere',space_id:otherSpace.id}],runs:[],tasks:[{id:'task',title:'Synthetic private task',private_tab:true}],grants:[] }
     let refuseResume = true
     let wechat = false
     let resultRevoked = false
@@ -68,10 +71,11 @@ for (const theme of ['dark', 'light']) {
         if (!url.pathname.startsWith('/api/v1/')) return route.fallback()
         const json = data => route.fulfill({ json: data })
         const path = url.pathname.slice('/api/v1'.length)
-        if (path === '/me') return json({ id: 'current-user', name: 'Casey', default_space_id: space.id, is_instance_admin: width >= 768 })
-        if (path === '/me/spaces') return json([space])
+        if (path === '/me') return json({ id: 'current-user', display_name: 'Casey', default_space_id: space.id, is_instance_admin: width >= 768 })
+        if (path === '/me/spaces') return json([space, otherSpace])
+        if (path === '/auth/browser-accounts') return json({ accounts: [] })
         if (path === '/me/connectors/gmail') return json({ owner_user_id: 'current-user', configured: false, projects: [], mailboxes: [] })
-        if (path === '/plugins/effective') return json({ plugins: {} })
+        if (path === '/me/plugins/effective') return json({ spaces: [] })
         if (path === '/focus-areas') return json([])
         if (path.endsWith('/conversation-backends')) return json({ options: [], binding: null })
         if (path.endsWith('/stream')) return route.fulfill({ contentType: 'text/event-stream', body: '' })
@@ -100,13 +104,21 @@ for (const theme of ['dark', 'light']) {
             if (['monitor','connect'].includes(data.action)) return json({status:'connected',active:2,paused:1})
             if (data.action==='detect') return json({status:'detected',browsers:['chrome','msedge']})
             if (data.action==='grant') {
-              assert.equal(data.settings.edit,true)
-              assert.equal(data.settings.unknown_effects,false)
-              if (data.task_id) {
+              const inProject = Boolean(data.project_id)
+              assert.equal(data.settings.edit,!inProject)
+              assert.equal(data.settings.unknown_effects,inProject)
+              if (inProject) {
+                assert.equal(data.project_id,project.id)
+                assert.equal(data.settings.existing_tab,true)
+                assert.equal(data.settings.start_path,undefined)
+                assert.equal(data.settings.capture,true)
+                assert.equal(data.settings.navigate,true)
+                assert.equal(data.settings.share_counts,false)
+              } else if (data.task_id) {
                 assert.equal(data.settings.existing_tab,true)
                 assert.equal(data.settings.share_counts,false)
               } else assert.equal(data.settings.start_path,'/workspace/editor')
-              browserState.grants=[{...data,id:'grant',task_key:data.task_id ?? '*',paused:false}]
+              browserState.grants=[{...data,settings:{...data.settings,project_scope:inProject||undefined},id:'grant',task_key:data.project_id ?? data.task_id ?? '*',paused:false}]
             } else if (data.action==='resume' && refuseResume) {
               refuseResume=false
               return json({status:'resume_refused'})
@@ -168,15 +180,19 @@ for (const theme of ['dark', 'light']) {
       await shot('project-preferences')
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
-      if (width < 768) await page.getByRole('button', { name: copy.nav.more, exact: true }).click()
-      const connectorEntry = page.getByRole('link', { name: copy.nav.connectors, exact: true })
+      // Connectors is an entry of the account menu, on a phone's header as in the desktop rail.
+      // A phone's Project header has only the Project's own controls; the account menu is one step back.
+      if (width === 390) await page.getByRole('link', { name: (locale === 'en' ? projectUiEn : projectUiZhCN).project_ui.tabs.back, exact: true }).click()
+      await page.getByRole('button', { name: copy.shell.account_menu.replace('{{name}}', 'Casey'), exact: true }).click()
+      const connectorEntry = page.getByRole('menu').getByRole('menuitem', { name: copy.nav.connectors, exact: true })
       await connectorEntry.waitFor()
-      if (width >= 768) {
-        const rail = page.getByRole('navigation', { name: copy.shell.global_navigation })
-        assert.ok(await rail.evaluate(nav => nav.scrollHeight > nav.clientHeight))
-        await connectorEntry.scrollIntoViewIfNeeded()
-        assert.equal(await connectorEntry.evaluate(link => link.closest('nav').scrollTop > 0), true)
-      }
+      // On a short screen the menu scrolls; the entry can be brought fully on screen.
+      await connectorEntry.scrollIntoViewIfNeeded()
+      assert.ok(await connectorEntry.evaluate(entry => {
+        const box = entry.getBoundingClientRect()
+        return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth
+          && entry.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))
+      }))
       await shot('connector-entry')
       await connectorEntry.click()
       await page.getByRole('heading', { name: N.wechat }).waitFor()
@@ -189,7 +205,7 @@ for (const theme of ['dark', 'light']) {
       await page.getByRole('button',{name:N.browser.detect}).click()
       await page.getByRole('button',{name:N.browser.connect,exact:true}).click()
       await page.getByText(N.browser.connected+' · '+N.browser.running+' 2 · '+N.browser.paused+' 1').waitFor()
-      await choose('agent','Editor')
+      await choose('agent','Editor · Home')
       await choose('scope',N.browser.standing)
       await page.getByPlaceholder('https://example.com').fill(origin)
       await page.getByLabel(N.browser.startPath).fill('/workspace/editor')
@@ -230,6 +246,22 @@ for (const theme of ['dark', 'light']) {
       await page.getByText(N.browser.existingHelp).evaluate(el => el.scrollIntoView({ block: 'center' }))
       await shot('existing-tab')
       await page.getByRole('button',{name:N.browser.grant}).click()
+      await page.getByRole('button',{name:N.browser.revoke}).click()
+      await page.getByRole('button',{name:N.browser.revoke}).waitFor({state:'hidden'})
+      await page.getByLabel(N.browser.scope,{exact:true}).click()
+      assert.equal(await page.getByRole('option',{name:/Elsewhere/}).count(),0)
+      await page.getByRole('option',{name:N.browser.project+' · '+project.name,exact:true}).click()
+      const projectHelp = page.getByText(N.browser.projectHelp,{exact:true})
+      await projectHelp.waitFor()
+      await page.getByText(N.browser.projectTabHelp,{exact:true}).waitFor()
+      await choose('mode',N.browser.projectClick)
+      await projectHelp.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await shot('project-scope')
+      await page.getByRole('button',{name:N.browser.grant}).click()
+      await page.getByRole('button',{name:N.browser.revoke}).evaluate(el=>el.scrollIntoView({block:'center'}))
+      await page.getByText(project.name,{exact:true}).waitFor()
+      await page.getByText('Editor · Home · '+origin,{exact:true}).waitFor()
+      await shot('project-grant')
       await page.getByRole('button',{name:N.browser.revoke}).click()
       await page.getByRole('button', { name: N.start }).click()
       await page.getByText(N.pollFailed).waitFor()

@@ -10,7 +10,7 @@ import {knowledgeModule} from '../src/modules/knowledge/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {PgKnowledgeRepository} from '../src/modules/knowledge/repository.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 const db=useTestDatabase(import.meta.filename);
 let space:string,owner:string,project:string,note:string,app:ReturnType<typeof buildModuleServer>,repo:PgKnowledgeRepository;
 const doc=(text:string)=>({type:'doc',content:[{type:'paragraph',content:[{type:'text',text}]}]});

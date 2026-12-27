@@ -4,10 +4,10 @@ import {RelationInputError} from './operationErrors.js';
 import {RELATION_OPERATION_SCHEMAS,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {OperationRegistration,ResolvedOperation} from '../systemActions/operations/types.js';
 import {OperationError,OperationBusinessError,hidden} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {type Queryable} from '../routeUtils/common.js';
 import {assertProjectWriterForMutation,assertProjectReadableLocked} from '../projects/access.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {RelationsService} from './service.js';
 import {RelationsRepository} from './repository.js';
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
@@ -41,10 +41,10 @@ export function relationRegistrations(defs:ReadonlyMap<string,RegisteredSystemAc
   if(i.source_item_id&&!await repo.sourceItemExistsInSpace(a.space_id,i.source_item_id,a.on_behalf_of_user_id!))throw hidden();
   if(i.evidence_id&&!await repo.evidenceExistsInSpace(a.space_id,i.evidence_id,a.on_behalf_of_user_id!))throw hidden();
   if(b.object&&!await repo.isOwnedRelationObject(a.space_id,b.object,a.on_behalf_of_user_id!))throw hidden();
-  for(const ref of b.refs)if(await contentDecisionFromDb(db,person(a),'space_object',ref,{includeOversight:false})!=='full')throw hidden();
+  for(const ref of b.refs)if(await contentRowDecision(db,person(a),'space_object',ref,{includeOversight:false})!=='full')throw hidden();
  },
  async authorizeResult(db,raw,a){const out=raw as {id:string;space_id:string;object_id:string|null;kind:string};if(out.space_id!==a.space_id)throw hidden();
-  if(out.kind==='proposal'){if(await contentDecisionFromDb(db,person(a),'proposal',out.id,{includeOversight:false})==='deny')throw hidden();}
+  if(out.kind==='proposal'){if(await contentRowDecision(db,person(a),'proposal',out.id,{includeOversight:false})==='deny')throw hidden();}
   if(out.object_id){const repo=new RelationsRepository(db);if(!await repo.isOwnedRelationObject(a.space_id,out.object_id,a.on_behalf_of_user_id!))throw hidden();const row=(await db.query<{primary_project_id:string|null}>('SELECT primary_project_id FROM space_objects WHERE id=$1 AND space_id=$2',[out.object_id,a.space_id])).rows[0];if(row?.primary_project_id)await assertProjectWriterForMutation(db,a.space_id,row.primary_project_id,a.on_behalf_of_user_id!);}
  },
  classifyError(error){return (error instanceof RelationInputError || error instanceof AffiliationArchiveDateError)&&[409,422].includes(error.statusCode)?new OperationBusinessError(error.statusCode===409?'operation_conflict':'operation_invalid_input',error.statusCode as 409|422,'relations'):undefined;},

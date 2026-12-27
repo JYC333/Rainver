@@ -5,7 +5,7 @@ import {lockReadingMutations} from '../../sources/readingMutationAccess.js';
 import {lockBriefingVersionsClosure} from '../briefing/referenceDelivery.js';
 import {PgBriefingRepository} from '../briefing/repository.js';
 import {inputDeps,comparisonClosure,type ComparisonEntry} from '../briefing/authorization.js';
-import {canonical} from '../../systemActions/operations/repository.js';
+import { canonical } from "../../systemActions/operations/requestIdentity.js";
 import type {lockSourceRetrievalRelease} from '../../sources/retrievalReleaseLocks.js';
 
 /** Discovery pins the complete input/context of every candidate round before

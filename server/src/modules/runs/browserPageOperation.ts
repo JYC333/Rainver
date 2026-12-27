@@ -41,7 +41,7 @@ type ReleaseFacts = {
 // permissions and all Page identity dimensions, including the parent's grant.
 function browserBinding(share: NonNullable<Awaited<ReturnType<typeof browserGrant>>>, summary: boolean) {
   return createHash('sha256').update(JSON.stringify([
-    share.host, share.task, share.agent, share.id, share.parentGrant, summary, share.settings,
+    share.host, share.task, share.agent, share.id, share.parentGrant, share.project, summary, share.settings,
   ])).digest('hex');
 }
 
@@ -49,8 +49,9 @@ function summaryFor(
   authority: NonNullable<Awaited<ReturnType<typeof browserPageRunAuthority>>>,
   share: Awaited<ReturnType<typeof browserGrant>>,
 ) {
-  // Only the effective existing-tab grant opts a private Task into this mode.
-  return authority.summary && !(authority.private_task && share?.settings.existing_tab);
+  // The effective existing-tab grant opts a private Task into page content. A Project
+  // grant does so for its owner's own turns, whose replies keep the conversation's audience.
+  return authority.summary && !share?.project && !(authority.private_task && share?.settings.existing_tab);
 }
 
 async function admit(

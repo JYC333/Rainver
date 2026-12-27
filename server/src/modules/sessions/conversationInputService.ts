@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdir, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { pipeline } from "node:stream/promises";
 import { Transform, type TransformCallback } from "node:stream";
 import type { Readable } from "node:stream";
@@ -167,6 +168,51 @@ export async function loadConversationMessageContext(
     text: renderConversationInputMessage(input.content, resources, skills, attachments.rows),
     inputResourceIds: resources.map((resource) => resource.resource_id),
     attachmentPartIds: attachments.rows.map((part) => part.part_id),
+  };
+}
+
+interface LinkedPart { media_type: string; byte_size: number }
+
+/** What a normal launch attaches for a referenced file: a link the Host points at its own copy, and the path as text. */
+function referencedFileBlocks(part: LinkedPart & { relative_path: string }, uri: string): Array<Record<string, unknown>> {
+  return [
+    { type: "resource_link", uri, name: part.relative_path, mimeType: part.media_type, size: part.byte_size },
+    { type: "text", text: `[Referenced file: ${part.relative_path}]` },
+  ];
+}
+
+function inputResourceLink(resourceId: string, relativePath: string, part: LinkedPart): Record<string, unknown> {
+  return {
+    type: "resource_link", uri: `rainver:conversation-input-resource:${resourceId}`,
+    name: relativePath, mimeType: part.media_type, size: part.byte_size,
+  };
+}
+
+/**
+ * The blocks a normal launch attaches beside the message's text (`loadPromptParts`), from stored paths alone: no file,
+ * snapshot or resource content is read. A referenced file's link is written as the Host rewrites it, a percent-encoded
+ * `file:` URL, under the Location's registered root. Images are left out, and a manual retry attaches snapshot bodies instead.
+ */
+export async function loadConversationLinkBlocks(
+  db: Queryable, input: { spaceId: string; messageId: string },
+): Promise<{ blocks: Array<Record<string, unknown>>; fileReferences: number }> {
+  const parts = (await db.query<LinkedPart & { resource_id: string | null; relative_path: string; root_path: string | null }>(
+    `SELECT part.resource_id, part.media_type, part.byte_size, location.root_path,
+            COALESCE(part.relative_path, resource.relative_path, '') AS relative_path
+       FROM message_input_parts part
+       LEFT JOIN conversation_input_resources resource
+         ON resource.id = part.resource_id AND resource.space_id = part.space_id
+       LEFT JOIN workspace_locations location
+         ON location.id = part.workspace_location_id AND location.space_id = part.space_id
+      WHERE part.space_id = $1 AND part.message_id = $2 AND part.kind IN ('file_reference', 'input_resource')
+      ORDER BY part.position ASC`,
+    [input.spaceId, input.messageId],
+  )).rows;
+  return {
+    blocks: parts.flatMap(part => part.resource_id
+      ? [inputResourceLink(part.resource_id, part.relative_path, part)]
+      : referencedFileBlocks(part, pathToFileURL(resolve("/", part.root_path ?? "", part.relative_path)).href)),
+    fileReferences: parts.filter(part => !part.resource_id).length,
   };
 }
 
@@ -861,6 +907,13 @@ export class ConversationInputService {
     return deleted.rowCount ?? removableIds.length;
   }
 
+  /** Pending media admitted for a bounded image prompt. Visibility and age come from the same media record. */
+  async getPendingPng(spaceId: string, userId: string, mediaId: string, maxBytes: number): Promise<ConversationInputMediaRecord | null> {
+    const picture = await this.getVisibleMedia(spaceId, userId, mediaId);
+    return picture && picture.lifecycle === "pending" && picture.media_type === "image/png" &&
+      Number(picture.byte_size) <= maxBytes ? picture : null;
+  }
+
   async getVisibleMedia(spaceId: string, userId: string, mediaId: string): Promise<ConversationInputMediaRecord | null> {
     const result = await this.db.query<ConversationInputMediaRecord>(
       `SELECT media.id AS media_id, media.space_id, media.owner_user_id, media.filename,
@@ -1048,17 +1101,7 @@ export class ConversationInputService {
             });
           }
         } else {
-          blocks.push({
-            type: "resource_link",
-            uri,
-            name: part.relative_path,
-            mimeType: part.media_type,
-            size: part.byte_size,
-          });
-          blocks.push({
-            type: "text",
-            text: `[Referenced file: ${part.relative_path}]`,
-          });
+          blocks.push(...referencedFileBlocks({ ...part, relative_path: part.relative_path }, uri));
         }
         continue;
       }
@@ -1067,14 +1110,7 @@ export class ConversationInputService {
         throw new ConversationInputError(500, `input resource '${part.part_id}' has no immutable reference`);
       }
       const descriptor = inputResourceDescriptor(part as InputResourceDescriptorRow);
-      const resourceUri = `rainver:conversation-input-resource:${part.resource_id}`;
-      blocks.push({
-        type: "resource_link",
-        uri: resourceUri,
-        name: part.resource_relative_path,
-        mimeType: part.media_type,
-        size: part.byte_size,
-      });
+      blocks.push(inputResourceLink(part.resource_id, part.resource_relative_path, part));
       if (!input.descriptorsInDelivery) {
         blocks.push({
           type: "text",

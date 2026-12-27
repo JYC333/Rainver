@@ -53,7 +53,7 @@ async function fixtures(page, state, tab = 'page') {
     else if (path === '/auth/logout') { state.active = state.selected = '-'; state.logouts += 1; return route.fulfill({ status: 204 }) }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Accounts Space', type: 'personal', role: 'owner' }]
     else if (path === '/auth/config') data = { google_auth_available: true, bootstrap_registration_available: false, password_min_length: 15, password_max_length: 128 }
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/auth/browser-accounts') data = { accounts: Object.entries(people).map(([session, person]) => ({ user_id: person.id, email: person.email, display_name: person.display_name, avatar_url: null, active: session === state.active, remembered: true })), limit: 5 }
     else if (path === '/auth/browser-accounts/switch') {
       const target = Object.entries(people).find(([, person]) => person.id === request.postDataJSON().user_id)

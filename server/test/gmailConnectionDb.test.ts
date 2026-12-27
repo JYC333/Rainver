@@ -8,7 +8,7 @@ import { resetTables } from "./support/resetTables.js";
 import { seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
-import { sourcesModule } from "../src/modules/sources/index.js";
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { loadConfig, type ServerConfig } from "../src/config.js";
@@ -302,7 +302,7 @@ it("refreshes once per connection, settles only for the current generation, and 
   const both = Promise.all([resolveGmailAccessToken(config, db.pool, snapshot), resolveGmailAccessToken(config, db.pool, snapshot)]);
   await vi.waitFor(() => expect(google.calls.filter((c) => c.method === "POST")).toHaveLength(1));
   release();
-  __setGmailRefreshClockForTests(() => Date.now());
+  // The clock stays until both are through: a second one still on its way would find the old token unexpired.
   expect(await both).toEqual(["ya29.refreshed", "ya29.refreshed"]);
   expect(google.calls.filter((c) => c.method === "POST")).toHaveLength(1);
   const [credential] = await gmailCredentials();
@@ -470,7 +470,7 @@ it("shares one owner's credential across Projects while keeping independent bind
   const endpoint = "/api/v1/me/connectors/gmail";
   const change = (allow: string[], revoke: string[], binding = original) => app.inject({
     method: "PUT", url: endpoint + "/" + binding.id + "/projects",
-    payload: { connected_at: new Date(binding.connected_at).toISOString(), share_with_project_members: true, allow, revoke },
+    payload: { connected_at: new Date(binding.connected_at).toISOString(), share_project_results: true, allow, revoke },
   });
   const exchangeCount = google.calls.length;
   expect((await change([project, foreignProject], [])).statusCode).toBe(404);
@@ -1032,7 +1032,7 @@ it("the account connector shows one mailbox's faults and owed updates only over 
   const original = (await connections())[0]!;
   const endpoint = "/api/v1/me/connectors/gmail";
   expect((await app.inject({ method: "PUT", url: `${endpoint}/${original.id}/projects`,
-    payload: { connected_at: new Date(original.connected_at).toISOString(), share_with_project_members: true, allow: [otherProject], revoke: [] } })).statusCode).toBe(204);
+    payload: { connected_at: new Date(original.connected_at).toISOString(), share_project_results: true, allow: [otherProject], revoke: [] } })).statusCode).toBe(204);
   const alias = (await connections()).find((row) => row.space_id === otherSpace)!;
   // One refusal of the shared credential is recorded on both rows; another fault happened only in the other Space.
   await recordGmailConnectionFault(db.pool, [original.id, alias.id], { faultClass: "transient", code: "gmail_google_unavailable", source: "token_refresh" });

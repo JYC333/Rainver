@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { RoomMessageRoute } from '../agent_groups/RoomMessageComposer'
+import type { RoomMessageRoute } from '../agent_groups/roomMessageDraft'
 import { roomSendDecision } from './roomSendDecision'
 
 const none: RoomMessageRoute = { routing_mode: 'direct', recipient_segments: [], coordination_target_agent_ids: [] }

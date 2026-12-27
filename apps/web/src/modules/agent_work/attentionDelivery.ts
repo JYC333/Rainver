@@ -15,7 +15,8 @@ const parsePreferences = (value: unknown): AlertPreferences | null => {
  */
 export class AttentionDelivery {
   leader = false
-  supported = typeof navigator.locks?.request === 'function' && typeof BroadcastChannel !== 'undefined'
+  /** Sound and system notifications need one sender. Shown toasts are shared without one. */
+  supported = false
   /** Survives a delivery-tab handoff; cleared with the other residue at logout. */
   preferences: AlertPreferences = OFF
   seen = new Set<string>()
@@ -28,10 +29,8 @@ export class AttentionDelivery {
   private readonly storageKey: string
   constructor(userId: string, private readonly changed: () => void) {
     this.storageKey = scopedUserStorageKey('agent-attention-alerts', userId)
-    if (!this.supported) return
-    try { this.channel = new BroadcastChannel(`rainver:agent-attention:${userId}`) }
-    catch { this.supported = false; return }
-    try { this.preferences = parsePreferences(JSON.parse(localStorage.getItem(this.storageKey) ?? 'null')) ?? OFF } catch { /* private mode or malformed */ }
+    try { this.channel = new BroadcastChannel(`rainver:agent-attention:${userId}`) } catch { return /* absent or refused */ }
+    this.supported = typeof navigator.locks?.request === 'function'
     this.channel.onmessage = event => {
       if (this.closed || !event.data || typeof event.data !== 'object') return
       const value = event.data as Partial<{ type: Message['type']; key: unknown }>
@@ -40,6 +39,8 @@ export class AttentionDelivery {
       const preferences = value.type === 'preferences' ? parsePreferences(value) : null
       if (preferences) { this.preferences = preferences; changed() }
     }
+    if (!this.supported) return
+    try { this.preferences = parsePreferences(JSON.parse(localStorage.getItem(this.storageKey) ?? 'null')) ?? OFF } catch { /* private mode or malformed */ }
     void navigator.locks.request(`rainver:agent-attention:${userId}`, { signal: this.lifetime.signal }, async () => {
       if (this.lifetime.signal.aborted) return
       this.leader = true; changed()
@@ -67,14 +68,16 @@ export class AttentionDelivery {
     this.rememberToast(key)
     this.channel?.postMessage({ type: 'toasted', key } satisfies Message)
   }
+  /** Waits for this tab to be shown, or for another to say that it showed it. */
+  defer(notice: AgentAttentionNotice) {
+    if (this.closed || this.toastSeen.has(notice.key)) return
+    this.pendingToasts.set(notice.key, notice)
+    if (this.pendingToasts.size > 100) this.pendingToasts.delete(this.pendingToasts.keys().next().value!)
+  }
   /** In-app delivery shares shown identities, independently of external ownership. */
   acceptToast(notice: AgentAttentionNotice): boolean {
     if (this.closed || this.toastSeen.has(notice.key)) return false
-    if (document.visibilityState !== 'visible') {
-      this.pendingToasts.set(notice.key, notice)
-      if (this.pendingToasts.size > 100) this.pendingToasts.delete(this.pendingToasts.keys().next().value!)
-      return false
-    }
+    if (document.visibilityState !== 'visible') { this.defer(notice); return false }
     this.rememberToast(notice.key)
     return true
   }

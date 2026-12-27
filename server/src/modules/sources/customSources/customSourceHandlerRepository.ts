@@ -1,3 +1,4 @@
+import type { CustomSourcePolicyEnvelope } from "@rainver/protocol";
 import { SourceObjectRefusal } from "../sourceObjectErrors.js";
 import { assertSourceConnectionReadable } from "../sourceConnectionAccess.js";
 import type {
@@ -51,6 +52,22 @@ export interface HandlerVersionRow {
   created_at: unknown;
   activated_at: unknown;
   superseded_at: unknown;
+}
+
+export function handlerPolicyEnvelope(version: HandlerVersionRow): CustomSourcePolicyEnvelope {
+  return version.policy_envelope_json as CustomSourcePolicyEnvelope;
+}
+
+/** One version of a connection's handler; 404 when it is not that connection's. */
+export async function requireHandlerVersion(db: Queryable, spaceId: string, connectionId: string, versionId: string): Promise<HandlerVersionRow> {
+  const result = await db.query<HandlerVersionRow>(
+    `SELECT ${HANDLER_VERSION_COLUMNS} FROM source_handler_versions
+      WHERE space_id = $1 AND source_connection_id = $2 AND id = $3`,
+    [spaceId, connectionId, versionId],
+  );
+  const row = result.rows[0];
+  if (!row) throw new HttpError(404, "Handler version not found");
+  return row;
 }
 
 export interface HandlerRunRow {

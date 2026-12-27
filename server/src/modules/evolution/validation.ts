@@ -31,3 +31,10 @@ export function boundedRunMode(value: unknown): "dry_run" {
   }
   throw new EvolutionAssetRefusal(422, "mode must be dry_run");
 }
+
+export function enumValue(value: unknown, allowed: Set<string>, field: string): string | null {
+  const text = optionalString(value);
+  if (!text) return null;
+  if (!allowed.has(text)) throw new EvolutionAssetRefusal(422, `${field} must be one of ${[...allowed].join(", ")}`);
+  return text;
+}

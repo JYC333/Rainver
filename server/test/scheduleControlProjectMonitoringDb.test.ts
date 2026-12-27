@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CliAgentToolTransport } from "../src/modules/runs/cliToolTransport.js";
@@ -5,7 +6,7 @@ import type { OperationToolResponse } from "../src/modules/systemActions/operati
 import { listMonitoringStatus } from "../src/modules/monitoringStatus/monitoringStatusTool.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { enqueueDueMonitoring } from "../src/modules/sources/monitoring/heartbeat.js";
-import { seedCalendarRun } from "./support/calendarRun.js";
+import { linkProjectAgent, seedCalendarRun } from "./support/calendarRun.js";
 import { monitoringFixture } from "./support/monitoringFixture.js";
 import { seedSpaceMember } from "./support/domainSeeds.js";
 
@@ -24,6 +25,7 @@ afterEach(() => { vi.useRealTimers(); });
 async function ownTurn(): Promise<Run> {
   const run = await seedCalendarRun(db.pool, { space, instructingUser: owner });
   await db.pool.query("UPDATE sessions SET project_id=$2 WHERE id=$1", [run.session_id, project]);
+  await linkProjectAgent(db.pool, { space, project, agent: run.agent_id, user: run.instructed_by_user_id! });
   return (await db.pool.query<Run>("UPDATE runs SET project_id=$2 WHERE id=$1 RETURNING *", [run.id, project])).rows[0]!;
 }
 const call = async (run: Run, name: string, args: object) =>
@@ -49,7 +51,7 @@ describe("Project monitoring under schedule control", () => {
     expect(before.status).toBe("active");
 
     // Weekdays at two times in another zone: a rule of its own zone, set at once; the Project's day and digest stay UTC.
-    const weekdays = await call(run, "schedule.update", { category: "project_monitoring", id: project,
+    const weekdays = await call(run, "schedule.update", { category: "project_monitoring", id: await monitoringId(),
       schedule: { kind: "calendar", times: ["08:00", "20:00"], weekdays: [1, 2, 3, 4, 5], timezone: "Asia/Shanghai" } });
     expect(weekdays.httpStatus, JSON.stringify(weekdays.body)).toBe(200);
     expect(data(weekdays).confirmation).toBeUndefined();
@@ -76,7 +78,7 @@ describe("Project monitoring under schedule control", () => {
 
     // Every two hours in its own zone instead: already collecting automatically, so the Project sets it at once
     // (ADR 0039 §1) — no card; the outdated timing draft is superseded; the relevance rule and history stay.
-    const everyTwoHours = await call(run, "schedule.update", { category: "project_monitoring", id: project, schedule: { kind: "interval", every_minutes: 120 } });
+    const everyTwoHours = await call(run, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: { kind: "interval", every_minutes: 120 } });
     expect(everyTwoHours.httpStatus, JSON.stringify(everyTwoHours.body)).toBe(200);
     expect(data(everyTwoHours).confirmation).toBeUndefined();
     expect(data(everyTwoHours).explanation).toMatch(/^Changed in place/);
@@ -94,20 +96,20 @@ describe("Project monitoring under schedule control", () => {
     expect(slot.getTime() - Date.now()).toBeLessThanOrEqual(2 * HOUR + 60_000); // anchored at a whole minute
 
     // The same rule again is not a new approval.
-    const same = data(await call(run, "schedule.update", { category: "project_monitoring", id: project, schedule: { kind: "interval", every_minutes: 120 } }));
+    const same = data(await call(run, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: { kind: "interval", every_minutes: 120 } }));
     expect(same.explanation).toMatch(/already when it collects/);
     expect(same.confirmation).toBeUndefined();
 
     // Run once now: one check under the active version; the next slot does not move.
-    const once = await call(run, "schedule.run_now", { category: "project_monitoring", id: project });
+    const once = await call(run, "schedule.run_now", { category: "project_monitoring", id: await monitoringId() });
     expect(once.httpStatus, JSON.stringify(once.body)).toBe(200);
     expect(data(once)).toMatchObject({ run_request: { job_id: expect.any(String), status: "started" }, next_run_at: slot.toISOString() });
     expect(await operations()).toHaveLength(1);
     expect(new Date((await task()).next_run_at).toISOString()).toBe(slot.toISOString());
 
-    expect(data(await call(run, "schedule.set_status", { category: "project_monitoring", id: project, status: "paused" })))
+    expect(data(await call(run, "schedule.set_status", { category: "project_monitoring", id: await monitoringId(), status: "paused" })))
       .toMatchObject({ status: "paused", next_run_at: null, upcoming: [] });
-    expect(data(await call(run, "schedule.set_status", { category: "project_monitoring", id: project, status: "active" })))
+    expect(data(await call(run, "schedule.set_status", { category: "project_monitoring", id: await monitoringId(), status: "active" })))
       .toMatchObject({ status: "active", next_run_at: slot.toISOString() });
 
     // The slot arrives while that check still works: it waits for it, keeping its identity, instead of a second run.
@@ -155,18 +157,18 @@ describe("Project monitoring under schedule control", () => {
     // A local time without a zone is read in the monitoring's zone (Asia/Shanghai, UTC+8), three hours or more ahead.
     const target = new Date(Math.ceil((Date.now() + 3 * HOUR) / HOUR) * HOUR);
     const local = new Date(target.getTime() + 8 * HOUR).toISOString().slice(0, 16);
-    const changed = await call(run, "schedule.update", { category: "project_monitoring", id: project, schedule: { kind: "once", at: local } });
+    const changed = await call(run, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: { kind: "once", at: local } });
     expect(changed.httpStatus, JSON.stringify(changed.body)).toBe(200);
     expect(data(changed).confirmation).toBeUndefined();
     expect(data(changed).explanation).toMatch(/nothing more is due/);
     const state = await service().state(identity, project);
     expect(state.active!.config).toMatchObject({ timezone: "Asia/Shanghai", schedule: { collection: { kind: "once", at: target.toISOString(), timezone: "Asia/Shanghai" } } });
     expect(new Date((await task()).next_run_at).toISOString()).toBe(target.toISOString());
-    const shown = data(await call(run, "schedule.set_status", { category: "project_monitoring", id: project, status: "active" }));
+    const shown = data(await call(run, "schedule.set_status", { category: "project_monitoring", id: await monitoringId(), status: "active" }));
     expect(shown).toMatchObject({ next_run_at: target.toISOString(), upcoming: [target.toISOString()] });
 
     // A check now does not take or move it.
-    expect(data(await call(run, "schedule.run_now", { category: "project_monitoring", id: project }))).toMatchObject({ run_request: { status: "started" }, next_run_at: target.toISOString() });
+    expect(data(await call(run, "schedule.run_now", { category: "project_monitoring", id: await monitoringId() }))).toMatchObject({ run_request: { status: "started" }, next_run_at: target.toISOString() });
     await db.pool.query("UPDATE project_operations SET status='completed' WHERE project_id=$1", [project]);
 
     // Its time: one collection of that slot; afterwards nothing is due and later heartbeats collect nothing.
@@ -178,14 +180,14 @@ describe("Project monitoring under schedule control", () => {
     await db.pool.query("UPDATE project_operations SET status='completed' WHERE project_id=$1", [project]);
     await heartbeat(new Date(target.getTime() + 2 * 24 * HOUR));
     expect(await operations()).toHaveLength(2);
-    expect(data(await call(run, "schedule.set_status", { category: "project_monitoring", id: project, status: "active" }))).toMatchObject({ next_run_at: null, upcoming: [] });
+    expect(data(await call(run, "schedule.set_status", { category: "project_monitoring", id: await monitoringId(), status: "active" }))).toMatchObject({ next_run_at: null, upcoming: [] });
   });
 
   it("a timing change in another zone keeps a paused monitoring paused and leaves the Project's day and digest in their zone", async () => {
     const version = await accept(dailyScope());
     const run = await ownTurn();
     await service().setPaused(identity, project, version.id, true);
-    const changed = await call(run, "schedule.update", { category: "project_monitoring", id: project,
+    const changed = await call(run, "schedule.update", { category: "project_monitoring", id: await monitoringId(),
       schedule: { kind: "calendar", times: ["08:00"], weekdays: [1, 2, 3, 4, 5], timezone: "Asia/Shanghai" } });
     expect(changed.httpStatus, JSON.stringify(changed.body)).toBe(200);
     expect(data(changed).confirmation).toBeUndefined();
@@ -214,17 +216,18 @@ describe("Project monitoring under schedule control", () => {
     await db.pool.query("INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES($1,$2,$3,$4,'member','active',now(),now())", [randomUUID(), space, project, writer]);
     // The owner's own pending draft, which the writer's request supersedes only once the owner can see the new one.
     const ownerRun = await ownTurn();
-    const first = data(await call(ownerRun, "schedule.update", { category: "project_monitoring", id: project, schedule: { kind: "calendar", times: ["06:00"], timezone: "Asia/Shanghai" } }));
+    const first = data(await call(ownerRun, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: { kind: "calendar", times: ["06:00"], timezone: "Asia/Shanghai" } }));
     expect((await db.pool.query("SELECT visibility,created_by_run_id FROM proposals WHERE id=$1", [first.confirmation.proposal_id])).rows[0])
       .toMatchObject({ created_by_run_id: ownerRun.id });
 
     const mine = await seedCalendarRun(db.pool, { space, instructingUser: writer });
     await db.pool.query("UPDATE sessions SET project_id=$2,visibility='private' WHERE id=$1", [mine.session_id, project]).catch(() => db.pool.query("UPDATE sessions SET project_id=$2 WHERE id=$1", [mine.session_id, project]));
+    await linkProjectAgent(db.pool, { space, project, agent: mine.agent_id, user: mine.instructed_by_user_id! });
     const writerRun = (await db.pool.query<Run>("UPDATE runs SET project_id=$2,visibility='private' WHERE id=$1 RETURNING *", [mine.id, project])).rows[0]!;
     // A writer the Source's owner has not offered it to for Project monitoring drafts nothing: the Source owner is asked
     // first (ADR 0039 §2), the owner's own draft stays pending, and nothing changes.
     const shanghai = { kind: "calendar", times: ["09:00"], timezone: "Asia/Shanghai" };
-    const requested = await call(writerRun, "schedule.update", { category: "project_monitoring", id: project, schedule: shanghai });
+    const requested = await call(writerRun, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: shanghai });
     expect(requested.httpStatus, JSON.stringify(requested.body)).toBe(200);
     expect(data(requested).confirmation).toBeUndefined();
     expect(data(requested).explanation).toMatch(/^Nothing was drafted yet: .*Asked them first/);
@@ -233,7 +236,7 @@ describe("Project monitoring under schedule control", () => {
     expect((await proposal(first.confirmation.proposal_id)).status).toBe("pending");
     // The writer who manages that Source (they set it up) drafts it.
     await db.pool.query("UPDATE source_connections SET owner_user_id=$2 WHERE project_id=$1", [project, writer]);
-    const asked = await call(writerRun, "schedule.update", { category: "project_monitoring", id: project, schedule: shanghai });
+    const asked = await call(writerRun, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: shanghai });
     expect(asked.httpStatus, JSON.stringify(asked.body)).toBe(200);
     expect(data(asked).explanation).toMatch(/waits for the Project owner on the Project's proposals/);
     const id = data(asked).confirmation.proposal_id as string;
@@ -243,7 +246,7 @@ describe("Project monitoring under schedule control", () => {
     const { proposalReadSql } = await import("../src/modules/access/contentAccessSql.js");
     expect((await db.pool.query(`SELECT p.id FROM proposals p WHERE p.id=$1 AND ${proposalReadSql("$2")}`, [id, owner])).rows).toHaveLength(1);
     expect((await proposal(first.confirmation.proposal_id)).status).toBe("superseded");
-    await new PgProposalApplyService(config()).accept(id, identity);
+    await new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(id, identity);
     expect((await service().state(identity, project)).active!.config.schedule).toMatchObject({ collection: { kind: "calendar", times: ["09:00"], timezone: "Asia/Shanghai" } });
     expect((await service().state(identity, project)).active!.id).not.toBe(version.id);
   });
@@ -258,17 +261,18 @@ describe("Project monitoring under schedule control", () => {
     const turn = async (user: string) => {
       const seeded = await seedCalendarRun(db.pool, { space, instructingUser: user });
       await db.pool.query("UPDATE sessions SET project_id=$2 WHERE id=$1", [seeded.session_id, project]);
+      await linkProjectAgent(db.pool, { space, project, agent: seeded.agent_id, user: seeded.instructed_by_user_id! });
       return (await db.pool.query<Run>("UPDATE runs SET project_id=$2 WHERE id=$1 RETURNING *", [seeded.id, project])).rows[0]!;
     };
     const writerRun = await turn(writer);
     // Until the Source's owner offers it for Project monitoring, a writer cannot become the person it runs as: the
     // change goes to them as a request and nothing changes.
-    const asked = await call(writerRun, "schedule.update", { category: "project_monitoring", id: project, schedule: { kind: "interval", every_minutes: 45 } });
+    const asked = await call(writerRun, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: { kind: "interval", every_minutes: 45 } });
     expect(data(asked)).toMatchObject({ explanation: expect.stringMatching(/^Waiting for the Source owner: nothing changed yet/), owner_request: { status: "pending" } });
     expect((await service().state(identity, project)).active!.id).toBe(version.id);
     await offerSource();
     // Within the offer, a writer who neither owns the Project nor its Source changes it at once; nothing is drafted.
-    const changed = await call(writerRun, "schedule.update", { category: "project_monitoring", id: project, schedule: { kind: "interval", every_minutes: 45 } });
+    const changed = await call(writerRun, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: { kind: "interval", every_minutes: 45 } });
     expect(changed.httpStatus, JSON.stringify(changed.body)).toBe(200);
     expect(data(changed)).toMatchObject({ status: "active", explanation: expect.stringMatching(/^Changed in place/) });
     expect((await db.pool.query("SELECT count(*)::int AS n FROM proposals WHERE project_id=$1 AND status='pending' AND proposal_type<>'project_resource_request'", [project])).rows[0].n).toBe(0);
@@ -279,7 +283,7 @@ describe("Project monitoring under schedule control", () => {
     expect((await db.pool.query("SELECT user_id FROM scheduler_tasks WHERE task_type='project_information_monitoring' AND metadata_json->>'project_id'=$1", [project])).rows[0]).toEqual({ user_id: writer });
     // A viewer changes nothing.
     const viewerRun = await turn(viewer);
-    expect(await call(viewerRun, "schedule.update", { category: "project_monitoring", id: project, schedule: { kind: "interval", every_minutes: 30 } }))
+    expect(await call(viewerRun, "schedule.update", { category: "project_monitoring", id: await monitoringId(), schedule: { kind: "interval", every_minutes: 30 } }))
       .toMatchObject({ httpStatus: 409, body: { error: { metadata: { code: "schedule_not_permitted" } } } });
     // The direct command applies the same rule: a larger recent window or a new digest time stays the owner's approval.
     const writerIdentity = { spaceId: space, userId: writer };

@@ -17,14 +17,14 @@ import { PgJobQueueRepository } from '../jobs/repository.js';
 import { DeterministicRouteSelector } from '../routing/router.js';
 import { PgRouteDecisionRepository } from '../routing/repository.js';
 import { PgRunRepository } from '../runs/repository.js';
-import { contentDecisionFromDb } from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { canWriteProject } from '../projects/access.js';
 import { PgProjectAgentRepository } from '../projects/projectAgents.js';
 import type { Queryable } from '../routeUtils/common.js';
 import { PgSchedulerTaskStore, type SchedulerTaskRow } from '../scheduler/taskStore.js';
 import { assertCurrentActor, sessionActor } from '../systemActions/operations/actor.js';
 import { hidden, OperationError, OperationRefusal } from '../systemActions/operations/errors.js';
-import { operationPackageFacts } from './operationRegistry.js';
+import { operationPackageFacts } from './registry.js';
 import { lockOperationPluginScope, operationPluginEnabled } from './operationEnablement.js';
 import { assertPluginProjectTarget } from './projectBindings.js';
 
@@ -477,10 +477,18 @@ export async function scanPhdSearchSchedules(config: ServerConfig, now = new Dat
         const stopOrRecord = async (failure: State, next: string | null, plan: Settings = settled) => {
           await writeSchedule(tx, scope, failure.auto_paused ? {...plan, revision: randomUUID()} : plan,
             failure.auto_paused ? 'paused' : 'active', failure.auto_paused ? null : next, failure);
+          await phdRunRecord(tx, scope.space, current.id, {stage: 'failed', code: `phd_${failure.failure_reason ?? 'search_failed'}`,
+            // A Run that ended without saving fails that Run; any other fault is the slot's own (an earlier Run is already settled).
+            runKey: failure.failure_reason === 'round_ended_without_batch' && failure.run_id ? `phd_search_run:${failure.run_id}` : `phd_search_slot:${current.id}:${nextSlot(current) ?? nowIso}:${failure.failure_reason}`});
           if (!admitted) return;
           await notifyFailure(tx, config, scope, settings, failure);
           await notifyProjectChanged(tx, scope.space, scope.project);
         };
+        // The work decision as the search itself (ADR 0040), beside the plugin's own checks: its owner's live standing.
+        if (admitted) {
+          const {workCapabilityRefusal} = await import('../access/workSubjects.js');
+          if (await workCapabilityRefusal(tx, 'phd_opportunity_search', scope.space, current.id, 'execute')) admitted = false;
+        }
         if (!admitted || !await agentAdmitted(tx, scope, settings.agent_id)) {
           await stopOrRecord(failed(state, 'authority_lost', true), null);
           return;
@@ -611,6 +619,7 @@ export async function scanPhdSearchSchedules(config: ServerConfig, now = new Dat
           await writeSchedule(tx, scope, settled, 'active', nextRunAt, {investigations:settings.investigations,
             warn_at: settings.investigations?.length ? new Date(now.getTime()+previousRoundWaitMs).toISOString() : undefined,
             pending_hash:pageHash, verified_hash:state.verified_hash, run_id: run.id, outcome: 'queued', last_success: state.last_success, consecutive_failures: state.consecutive_failures});
+          await phdRunRecord(tx, scope.space, current.id, {stage: 'started', trigger: settings.immediate_pending ? 'manual' : 'scheduled', runId: run.id});
           await notifyProjectChanged(tx, scope.space, scope.project);
           await tx.query('RELEASE SAVEPOINT phd_search_enqueue');
         } catch (error) {
@@ -645,7 +654,7 @@ async function agentAdmitted(db: Queryable, scope: {space: string; project: stri
     WHERE space_id=$1 AND id=$2 AND status='active' AND source_role_id='phd_application.assistant'
     AND (access_project_id IS NULL OR access_project_id=$3) ${lock ? 'FOR SHARE' : ''}`, [scope.space, agentId, scope.project]);
   return !!agent.rows.length
-    && await contentDecisionFromDb(db, {spaceId: scope.space, userId: scope.user}, 'agent', agentId, {includeOversight: false}) === 'full'
+    && await contentRowDecision(db, {spaceId: scope.space, userId: scope.user}, 'agent', agentId, {includeOversight: false}) === 'full'
     && await new PgProjectAgentRepository(db).projectUsesAgent({spaceId: scope.space, projectId: scope.project, agentId, lock});
 }
 
@@ -671,8 +680,9 @@ export async function scheduledPhdSearchSave(db: Queryable, actor: OperationActo
       contract_snapshot_json #>> '{workflow_input_json,phd_search,search_key}' AS search_key
     FROM runs WHERE space_id=$1 AND id=$2`, [actor.space_id, actor.run_id])).rows[0];
   if (!run?.revision) return null;
-  // The Run saves under the search that queued it (a Run from before several searches names none: the first).
-  const scope: Scope = {project, user: actor.on_behalf_of_user_id!, space: actor.space_id, key: run.search_key ?? undefined};
+  // The Run saves under the search that queued it; every queued Run names it.
+  if (!run.search_key) throw hidden();
+  const scope: Scope = {project, user: actor.on_behalf_of_user_id!, space: actor.space_id, key: run.search_key};
   const task = await new PgSchedulerTaskStore(db).get(taskType, keyOf(scope));
   if (!task || task.status !== 'active') throw hidden();
   const settings = settingsOf(task);
@@ -703,6 +713,7 @@ export async function scheduledPhdSearchSave(db: Queryable, actor: OperationActo
     }
     if (outcome === 'search_limited') {
       const next = {...failed(state, 'search_limited'), batch_id: batchId};
+      if (state.run_id) await phdRunRecord(db, scope.space, task.id, {stage: 'failed', code: 'phd_search_limited', runKey: `phd_search_run:${state.run_id}`});
       await writeSchedule(db, scope, next.auto_paused ? {...settings, revision: randomUUID()} : settings,
         next.auto_paused ? 'paused' : 'active', next.auto_paused ? null : nextSlot(task), next);
       await notifyFailure(db, config, scope, settings, next);
@@ -710,6 +721,9 @@ export async function scheduledPhdSearchSave(db: Queryable, actor: OperationActo
     }
     await writeSchedule(db, scope, settings, 'active', nextSlot(task), {verified_hash:coverageGaps===0 && outcome==="completed" ? state.pending_hash : undefined,run_id: state.run_id, batch_id: batchId, outcome: 'saved',
       last_success: {at: new Date().toISOString(), batch_id: batchId, new_count: newCount, coverage_gaps: coverageGaps}});
+    // New opportunities saved are what it wrote; a complete round with no gap and nothing new is a real no match.
+    if (state.run_id) await phdRunRecord(db, scope.space, task.id, {stage: 'finished', runKey: `phd_search_run:${state.run_id}`,
+      outcome: newCount > 0 ? 'wrote' : outcome === 'completed' && coverageGaps === 0 ? 'no_match' : 'unverified'});
   }};
 }
 
@@ -724,12 +738,24 @@ export async function phdSearchRunAdmission(db: Queryable, run: {
       contract_snapshot_json #>> '{workflow_input_json,phd_search,search_key}' AS search_key
     FROM runs WHERE space_id=$1 AND id=$2 AND trigger_origin='automation'`, [run.space_id, run.id])).rows[0];
   if (!row?.revision) return null;
-  if (!run.project_id || !run.instructed_by_user_id || !run.agent_id) return false;
-  const scope: Scope = {space: run.space_id, project: run.project_id, user: run.instructed_by_user_id, key: row.search_key ?? undefined};
+  if (!run.project_id || !run.instructed_by_user_id || !run.agent_id || !row.search_key) return false;
+  const scope: Scope = {space: run.space_id, project: run.project_id, user: run.instructed_by_user_id, key: row.search_key};
   const task = await new PgSchedulerTaskStore(db).get(taskType, keyOf(scope));
   return !!task && task.status === 'active' && task.space_id === scope.space && task.user_id === scope.user
     && settingsOf(task).project_id === scope.project && stateOf(task).run_id === run.id
     && settingsOf(task).revision === row.revision && settingsOf(task).agent_id === run.agent_id
     && await canWriteProject(db, scope.space, scope.project, scope.user)
-    && await agentAdmitted(db, scope, run.agent_id, false);
+    && await agentAdmitted(db, scope, run.agent_id, false)
+    // Every write of its Run: the work decision again, as the search itself (ADR 0040).
+    && !await import('../access/workSubjects.js').then(({workCapabilityRefusal}) => workCapabilityRefusal(db, 'phd_opportunity_search', scope.space, task.id, 'write'));
+}
+
+/** The search's run record (ADR 0040 `access/workRuns.ts`), in the caller's transaction; never undoes it. */
+async function phdRunRecord(db: Queryable, space: string, searchId: string, input:
+  {stage: 'started'; trigger: 'manual' | 'scheduled'; runId: string} | {stage: 'failed'; code: string; runKey: string} | {stage: 'finished'; runKey: string; outcome: 'wrote' | 'no_match' | 'unverified'}) {
+  const {workRunStarted, workRunFinished} = await import('../access/workRuns.js');
+  const base = {spaceId: space, category: 'phd_opportunity_search' as const, itemId: searchId};
+  if (input.stage === 'started') await workRunStarted(db, {...base, trigger: input.trigger, runKey: `phd_search_run:${input.runId}`, runId: input.runId});
+  else await workRunFinished(db, {...base, trigger: 'scheduled', runKey: input.runKey, outcome: input.stage === 'failed' ? 'failed' : input.outcome,
+    failureCode: input.stage === 'failed' ? input.code : null});
 }

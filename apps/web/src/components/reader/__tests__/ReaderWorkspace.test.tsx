@@ -1,11 +1,15 @@
 import { forwardRef } from 'react'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render as renderBare, screen, waitFor } from '@testing-library/react'
+import type { ReactElement } from 'react'
+import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReaderAnnotation, ReaderCommentThread, ReaderDocumentPayload } from '../../../types/api'
 
 const { listThreads, createComment, updateThread, createAnnotation, listAnnotations, updateAnnotationRange, documentNote, createDocumentNote } = vi.hoisted(() => ({ documentNote: vi.fn(), createDocumentNote: vi.fn(), updateAnnotationRange: vi.fn(), listAnnotations: vi.fn(), listThreads: vi.fn(), createComment: vi.fn(), updateThread: vi.fn(), createAnnotation: vi.fn() }))
 
+const addToNote = vi.hoisted(() => vi.fn())
 vi.mock('../../../api/client', () => ({
+  readingNotesApi: { addToNote },
   readerApi: { documentNote, createDocumentNote, updateAnnotationRange, listAnnotations, listThreads, createComment, updateThread, deleteAnnotation: vi.fn(), createEvidence: vi.fn(), createProposal: vi.fn(), createAnnotation, getAppearance: vi.fn(async () => ({ font_size: null, line_height: 'normal', width: 'medium', font: 'sans', theme: 'app' })), getPosition: vi.fn(async () => ({ position: null, accepted: true })), putPosition: vi.fn(async () => ({ position: null, accepted: true })), putAppearance: vi.fn(async (value: unknown) => value), updateAnnotation: vi.fn() },
 }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
@@ -28,6 +32,8 @@ import type { ReadOnlyTiptapReaderHandle, TextSelection } from '../../editor/Rea
 import { ReaderAnnotationExport } from '../ReaderAnnotationExport'
 import { __clearCommentDraftsForTests, __commentDraftCountForTests, readCommentDrafts, writeCommentDraft } from '../commentDrafts'
 import { clearSessionResidue } from '../../../lib/sessionResidue'
+
+const render = (ui: ReactElement) => renderBare(ui, { wrapper: ({ children }) => <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>{children}</MemoryRouter> })
 
 const document: ReaderDocumentPayload = {
   document_type: 'source_item', document_id: 'item-1', space_id: 'space-1', project_id: null, title: 'Article',
@@ -61,6 +67,27 @@ beforeEach(() => {
   createComment.mockReset()
   updateThread.mockReset()
   __clearCommentDraftsForTests()
+})
+
+describe('ReaderWorkspace and the reading note', () => {
+  it('selects the annotation a link leads to once, and adds the selected one to the note of the document', async () => {
+    listThreads.mockResolvedValue({ items: [] })
+    addToNote.mockResolvedValue({ id: 'note', space_id: 'home' })
+    const view = (annotations: ReaderAnnotation[]) => <ReaderWorkspace userId={null} document={document} annotations={annotations} onAnnotationsChange={() => {}} annotationId="ann-b" spaceId="space-1" />
+    const { rerender } = render(view([]))
+    rerender(view([alpha, beta]))
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to note' }, { timeout: 4_000 }))
+    await waitFor(() => expect(addToNote).toHaveBeenCalledWith('ann-b', 'Document notes', { spaceId: 'space-1' }))
+    // What the person selects afterwards stays selected when the list is read again.
+    fireEvent.click(screen.getAllByText('Alpha').at(-1)!)
+    vi.useFakeTimers()
+    try {
+      rerender(view([{ ...alpha }, { ...beta }]))
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+    } finally { vi.useRealTimers() }
+    fireEvent.click(screen.getByRole('button', { name: 'Add to note' }))
+    await waitFor(() => expect(addToNote).toHaveBeenLastCalledWith('ann-a', 'Document notes', { spaceId: 'space-1' }))
+  })
 })
 
 describe('ReaderWorkspace comment threads', () => {

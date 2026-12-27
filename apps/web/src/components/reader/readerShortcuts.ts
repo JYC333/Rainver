@@ -1,35 +1,45 @@
 import { useSyncExternalStore } from 'react'
+import { useAppTranslation } from '../../i18n'
 
-/** One action table for execution, help and key hints. Navigation and Escape stay reserved. */
-export const READER_SHORTCUTS = [
-  { id: 'move', keys: '↑ / ↓', action: 'reading.shortcutMove', configurable: false },
+/**
+ * One action table for execution, help and key hints. Navigation and Escape stay reserved. `only` names the one kind of
+ * document an action works in; without it, it works in both.
+ */
+export const READER_SHORTCUTS: readonly { id: ReaderShortcutId; keys: string; action: string; configurable: boolean; only?: 'text' | 'pdf' }[] = [
+  { id: 'move', keys: '↑ / ↓', action: 'reading.shortcutMove', configurable: false, only: 'text' },
   { id: 'highlight', keys: 'h', action: 'reading.shortcutHighlight', configurable: true },
   { id: 'comment', keys: 'n', action: 'reading.shortcutComment', configurable: true },
+  { id: 'area', keys: 'a', action: 'reading.shortcutArea', configurable: true, only: 'pdf' },
+  { id: 'bookmark', keys: 'b', action: 'reading.shortcutBookmark', configurable: true, only: 'pdf' },
   { id: 'outline', keys: '[', action: 'reading.shortcutOutline', configurable: true },
   { id: 'inspector', keys: ']', action: 'reading.shortcutInspector', configurable: true },
   { id: 'find', keys: '/', action: 'reading.shortcutFind', configurable: true },
   { id: 'focus', keys: 'f', action: 'reading.shortcutFocus', configurable: true },
   { id: 'escape', keys: 'Escape', action: 'reading.shortcutEscape', configurable: false },
   { id: 'help', keys: '?', action: 'reading.shortcutHelp', configurable: false },
-] as const
-export type ReaderShortcutId = typeof READER_SHORTCUTS[number]['id']
+]
+export type ReaderShortcutId = 'move' | 'highlight' | 'comment' | 'area' | 'bookmark' | 'outline' | 'inspector' | 'find' | 'focus' | 'escape' | 'help'
 export type ReaderKeyMap = Record<ReaderShortcutId, string>
 const STORAGE_KEY = 'rainver:reader-shortcuts'
 const CHANGE_EVENT = 'rainver:reader-shortcuts-changed'
 const defaults = () => Object.fromEntries(READER_SHORTCUTS.map(item => [item.id, item.keys])) as ReaderKeyMap
 
-/** Restrict editable bindings to unmodified Latin letters or these punctuation keys.
- * Event.key (not physical code) respects the active keyboard layout. */
+/**
+ * Restrict editable bindings to unmodified Latin letters or these punctuation keys, or `''` for no key. Event.key (not
+ * physical code) respects the active keyboard layout. An action that a stored map does not know yet takes its own key,
+ * unless the person has given that one to another action.
+ */
 export function validReaderKeyMap(value: unknown): ReaderKeyMap | null {
   if (!value || typeof value !== 'object') return null
-  const result = defaults()
+  const result = defaults(), stored = value as Record<string, unknown>
   for (const item of READER_SHORTCUTS) {
-    const key = (value as Record<string, unknown>)[item.id]
     if (!item.configurable) continue
-    if (typeof key !== 'string' || !/^[a-z[\]\/;,.]$/.test(key)) return null
+    const free = !READER_SHORTCUTS.some(other => other.configurable && stored[other.id] === item.keys)
+    const key = item.id in stored ? stored[item.id] : free ? item.keys : ''
+    if (typeof key !== 'string' || !/^[a-z[\]\/;,.]?$/.test(key)) return null
     result[item.id] = key
   }
-  const keys = READER_SHORTCUTS.map(item => result[item.id])
+  const keys = READER_SHORTCUTS.map(item => result[item.id]).filter(Boolean)
   return new Set(keys).size === keys.length ? result : null
 }
 function snapshot(): string { try { return localStorage.getItem(STORAGE_KEY) ?? '' } catch { return '' } }
@@ -38,6 +48,7 @@ function subscribe(listener: () => void) {
   return () => { window.removeEventListener(CHANGE_EVENT, listener); window.removeEventListener('storage', listener) }
 }
 export function useReaderShortcuts() {
+  const { t } = useAppTranslation()
   const raw = useSyncExternalStore(subscribe, snapshot, () => '')
   let keys = defaults()
   try { keys = validReaderKeyMap(JSON.parse(raw)) ?? keys } catch { /* defaults for old/invalid storage */ }
@@ -48,10 +59,13 @@ export function useReaderShortcuts() {
       window.dispatchEvent(new Event(CHANGE_EVENT)); return true
     } catch { return false }
   }
-  return { keys, save }
+  /** The name of a control with the key that does the same. */
+  const hint = (label: string, id: ReaderShortcutId) => `${label} (${keys[id] || t('reading.shortcutNotSet')})`
+  return { keys, save, hint }
 }
 export function readerShortcutAction(key: string, shift: boolean, keys: ReaderKeyMap): ReaderShortcutId | undefined {
-  return READER_SHORTCUTS.find(item => item.id !== 'move' && keys[item.id].toLowerCase() === (shift && key !== '?' ? '' : key.toLowerCase()))?.id
+  if (shift && key !== '?') return undefined
+  return READER_SHORTCUTS.find(item => item.id !== 'move' && keys[item.id] && keys[item.id].toLowerCase() === key.toLowerCase())?.id
 }
 
 const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])'

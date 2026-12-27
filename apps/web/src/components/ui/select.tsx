@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, useId, useLayoutEffect, Fragment, type CSSProperties, type KeyboardEvent } from 'react'
+import { useRef, useState, useEffect, useId, useLayoutEffect, Fragment, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown, Check, Loader2 } from 'lucide-react'
 import { cn } from '../../lib/utils'
@@ -8,6 +8,8 @@ import { Popover, PopoverAnchor, PopoverContent } from './popover'
 export interface SelectOption {
   value: string
   label: string
+  /** A second, quieter line that tells options of the same name apart. */
+  description?: string
   /** Shown but not choosable — for example an offline host. */
   disabled?: boolean
   /** Activity adornment; never disables selection or changes the label. */
@@ -27,15 +29,18 @@ interface SelectProps {
   /** Use the shared Radix floating layer, including inside modal dialogs. */
   overlay?: boolean
   wrapLabels?: boolean
+  /** Let the closed trigger grow to show the entire selection. */
+  wrapValue?: boolean
   showChevron?: boolean
   dropUp?: boolean
   disabled?: boolean
   ariaLabel?: string
+  triggerContent?: ReactNode
   /** Render inside the current stacking context. Useful for modal dialogs. */
   portal?: boolean
 }
 
-export function Select({ options, value, onChange, className, size = 'md', dropUp = false, disabled = false, ariaLabel, portal = true, variant = 'default', overlay = false, showChevron = true, wrapLabels = false }: SelectProps) {
+export function Select({ options, value, onChange, className, size = 'md', dropUp = false, disabled = false, ariaLabel, triggerContent, portal = true, variant = 'default', overlay = false, showChevron = true, wrapLabels = false, wrapValue = false }: SelectProps) {
   const [open, setOpen] = useState(false)
   const [insideDialog, setInsideDialog] = useState(false)
   const triggerRef = useRef<HTMLDivElement>(null)
@@ -208,7 +213,7 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
     >
       {options.map((opt, index) => {
         const heading = opt.groupLabel && opt.groupLabel !== options[index - 1]?.groupLabel
-          ? <div role="presentation" className="px-3 pb-1 pt-2 text-xs font-medium text-muted-foreground">{opt.groupLabel}</div>
+          ? <div role="presentation" className="w-0 min-w-full break-words px-3 pb-1 pt-2 text-xs font-medium text-muted-foreground">{opt.groupLabel}</div>
           : null
         return <Fragment key={opt.value}>
         {heading}
@@ -217,6 +222,8 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
           role="option"
           aria-selected={opt.value === value}
           aria-disabled={opt.disabled}
+          aria-label={opt.description ? opt.label : undefined}
+          aria-description={opt.description}
           disabled={opt.disabled}
           onClick={event => {
             if (opt.disabled) return
@@ -233,7 +240,8 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
                 : 'text-muted-foreground hover:text-foreground hover:bg-accent',
           )}
         >
-          <span className={cn("min-w-0 flex-1", wrapLabels ? "whitespace-normal [overflow-wrap:anywhere]" : "truncate")}>{opt.label}</span>
+          <span className={cn("min-w-0 flex-1", wrapLabels ? "whitespace-normal [overflow-wrap:anywhere]" : "truncate")}>{opt.label}
+            {opt.description && <span className={cn("block text-xs text-muted-foreground", !wrapLabels && "max-w-72 truncate")} title={opt.description}>{opt.description}</span>}</span>
           {opt.value === value && <Check size={12} className="shrink-0 text-accent-foreground" />}
           {!opt.busyLabel && opt.unreadLabel && <span role="status" aria-label={opt.unreadLabel} title={opt.unreadLabel} className="size-2 shrink-0 rounded-full bg-primary" />}
           {opt.busyLabel && <Loader2 role="status" aria-label={opt.busyLabel} size={12} className="shrink-0 animate-spin" />}
@@ -259,10 +267,10 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
           'flex w-full items-center justify-between gap-1.5 rounded-md text-sm text-foreground transition-colors',
           variant === 'ghost' ? 'border-0 bg-transparent px-2' : 'border border-border bg-input px-3',
           'hover:bg-accent focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-60',
-          h,
+          wrapValue ? (size === 'sm' ? 'min-h-7 py-1' : 'min-h-9 py-1.5') : h,
         )}
       >
-        <span className="truncate" title={selected?.label ?? value}>{selected?.label ?? value}</span>
+        <span className={wrapValue ? 'min-w-0 whitespace-normal text-left [overflow-wrap:anywhere]' : 'truncate'} title={selected?.label ?? value}>{triggerContent ?? selected?.label ?? value}</span>
         {showChevron && <ChevronDown size={13} className="shrink-0 text-muted-foreground" />}
       </button>
   )

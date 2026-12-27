@@ -62,6 +62,23 @@ describe('GuidedLoginPanel', () => {
     expect(screen.getByRole('link', { name: 'New Agent with this' })).toHaveAttribute('href', '/spaces/space-1/agents/new?host=h1&runtime=codex_cli&installation=own')
   })
 
+  it('takes the code of an Antigravity sign-in from the address of its last page, and from no other address', async () => {
+    const user = userEvent.setup({ delay: null })
+    const attempts = hostStream()
+    panel('acp_antigravity_acp')
+    attempts[0].send({ type: 'prompt', prompt: { kind: 'authorize', accepts_code: true, loopback_url: null, loopback_port: null,
+      url: `https://accounts.google.com/o/oauth2/auth?state=S&redirect_uri=${encodeURIComponent('https://antigravity.google/oauth-callback')}` } })
+    const field = await screen.findByLabelText('Code from the official page')
+    await user.type(field, 'https://antigravity.google/oauth-callback?state=OTHER&code=4%2Fabc')
+    await user.click(screen.getByRole('button', { name: 'Finish sign-in' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('That is an address')
+    expect(hostsApi.loginInput).not.toHaveBeenCalled()
+    await user.clear(field)
+    await user.type(field, 'https://antigravity.google/oauth-callback?state=S&code=4%2Fabc')
+    await user.click(screen.getByRole('button', { name: 'Finish sign-in' }))
+    await waitFor(() => expect(hostsApi.loginInput).toHaveBeenCalledWith('h1', 'acp_antigravity_acp', 'own', '4/abc'))
+  })
+
   it('sends the Claude code once and offers the Host\'s own browser as the no-code way', async () => {
     const user = userEvent.setup({ delay: null })
     const attempts = hostStream()
@@ -69,7 +86,7 @@ describe('GuidedLoginPanel', () => {
     attempts[0].send(CLAUDE)
     await user.click(await screen.findByRole('button', { name: 'Sign in with the browser on Studio' }))
     expect(opened).toHaveBeenLastCalledWith('https://claude.com/cai/oauth/authorize?local=1', '_blank', 'noopener,noreferrer')
-    const field = screen.getByLabelText('Code from the official page')
+    const field = screen.getByLabelText('Code or return address')
     await user.type(field, 'two words')
     await user.click(screen.getByRole('button', { name: 'Finish sign-in' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('That is not the whole code.')
@@ -90,6 +107,45 @@ describe('GuidedLoginPanel', () => {
     expect(screen.queryByRole('alert')).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Finish sign-in' }))
     await waitFor(() => expect(hostsApi.loginInput).toHaveBeenLastCalledWith('h1', 'claude_code', 'own', 'efgh#state'))
+  })
+
+  it('sends a pasted return address as an address and never as the code', async () => {
+    const user = userEvent.setup({ delay: null })
+    const attempts = hostStream()
+    panel('claude_code')
+    const redirect = 'http://localhost:4100/callback'
+    const both = { kind: 'authorize' as const, url: 'https://claude.ai/oauth/authorize?z-synthetic0000', accepts_code: true, loopback_port: 4100,
+      loopback_url: `https://claude.com/cai/oauth/authorize?state=S&redirect_uri=${encodeURIComponent(redirect)}` }
+    attempts[0].send({ type: 'prompt', prompt: both })
+    const field = await screen.findByLabelText('Code or return address')
+    const enter = async (value: string) => { await user.click(field); await user.clear(field); await user.paste(value); await user.click(screen.getByRole('button', { name: 'Finish sign-in' })) }
+    for (const wrong of [`${redirect}?code=c&state=OTHER`, 'https://platform.claude.com/oauth/code/callback?code=c&state=S', 'localhost:4100/callback?code=c&state=S']) {
+      await enter(wrong)
+      expect(await screen.findByRole('alert')).toHaveTextContent('That is not the return address of this sign-in')
+    }
+    expect(hostsApi.loginCallback).not.toHaveBeenCalled()
+    await enter(`${redirect}?code=c&state=S`)
+    await waitFor(() => expect(hostsApi.loginCallback).toHaveBeenCalledWith('h1', 'claude_code', 'own', `${redirect}?code=c&state=S`))
+    expect(hostsApi.loginInput).not.toHaveBeenCalled()
+  })
+
+  it('asks for the code when an address is pasted and only a code can finish it', async () => {
+    const user = userEvent.setup({ delay: null })
+    const attempts = hostStream()
+    panel('claude_code')
+    attempts[0].send({ type: 'prompt', prompt: { kind: 'authorize', url: 'https://claude.ai/oauth/authorize?z-synthetic0000', accepts_code: true, loopback_url: null, loopback_port: null } })
+    await user.type(await screen.findByLabelText('Code from the official page'), 'http://localhost:4100/callback?code=c')
+    await user.click(screen.getByRole('button', { name: 'Finish sign-in' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('That is an address, not the code.')
+    expect(hostsApi.loginInput).not.toHaveBeenCalled()
+    expect(hostsApi.loginCallback).not.toHaveBeenCalled()
+  })
+
+  it('takes an end without an outcome for a lost Host, not a wrong code', async () => {
+    const attempts = hostStream()
+    panel('claude_code')
+    attempts[0].send({ type: 'exit', exit_code: -1, logged_in: null })
+    expect(await screen.findByText('The connection to Studio ended.')).toBeInTheDocument()
   })
 
   it('never takes a browser on localhost for one on the Host: the device code comes first', async () => {
@@ -158,10 +214,13 @@ describe('GuidedLoginPanel', () => {
   it('cancels the program on the Host, and falls back to the terminal for an old version', async () => {
     const user = userEvent.setup({ delay: null })
     const attempts = hostStream()
-    const { onUseTerminal } = panel('codex_cli')
+    const { onDone, onUseTerminal } = panel('codex_cli')
     attempts[0].send(DEVICE)
     await user.click(await screen.findByRole('button', { name: 'Cancel' }))
     expect(attempts[0].signal.aborted).toBe(true)
+    // The Host may already hold the login: nothing is claimed about it, and its state is read again.
+    expect(screen.getByText(/this copy may be signed in/)).toBeInTheDocument()
+    expect(onDone).toHaveBeenCalledWith(null)
     await user.click(screen.getByRole('button', { name: 'This browser runs on Studio: sign in without a code' }))
     await waitFor(() => expect(attempts[1].target).toEqual({ kind: 'guided', flow: 'browser' }))
     attempts[1].send({ type: 'exit', exit_code: 1, logged_in: null, outcome: 'unsupported', detail: null })

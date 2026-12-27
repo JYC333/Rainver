@@ -12,14 +12,16 @@ import { seedAgentWithVersion, seedRun, seedSpaceMember, seedSpaceOwnerProject }
 import { seedSourceConnection } from "./support/sourceConnectionSeed.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
-import { sourcesModule } from "../src/modules/sources/index.js";
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
+import { proposalsModule } from "../src/modules/proposals/index.js";
 import { contentAccessModule } from "../src/modules/contentAccess/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import { type ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { withTransaction } from "../src/db/tx.js";
 import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
-import { PluginHost } from "../src/modules/plugins/host/index.js";
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { migrateOperationPlugin } from "../src/modules/plugins/operationMigrations.js";
 import { pluginServiceFor } from "../src/modules/plugins/service.js";
 import { __setGmailOAuthGuardForTests } from "../src/modules/sources/gmail/gmailOAuthTransport.js";
@@ -62,8 +64,8 @@ beforeEach(async () => {
     GMAIL_OAUTH_CLIENT_ID: CLIENT_ID, GMAIL_OAUTH_CLIENT_SECRET: "gmail-client-secret-fixture",
     GMAIL_OAUTH_REDIRECT_URI: "http://localhost:3000/api/v1/sources/gmail/oauth/callback",
   });
-  app = buildModuleServer(config, [sourcesModule, systemActionsModule, contentAccessModule]);
-  new PluginHost([plugin]).activate(app, config);
+  app = buildModuleServer(config, [sourcesModule, systemActionsModule, contentAccessModule, proposalsModule]);
+  createPluginHost([plugin]).activate(app, config);
   await app.ready();
   as(owner);
   __setGmailOAuthGuardForTests(publicAddressGuard);
@@ -580,6 +582,29 @@ it("a rule ended by hand or with its owner's Project access owes nothing, and a 
   expect(await digestOf(old)).toMatchObject({ state: "needs_owner" });
   await daily("active", "1 hour", old);
   expect(await digestOf(old)).toMatchObject({ state: "ended", next_step: expect.stringContaining("replaced") });
+});
+
+it("accepts an owner-only schedule card using the registered PhD reminders commands", async () => {
+  await withTransaction(db.pool, (tx) => pluginServiceFor(config).enablePlugin(tx, "phd_application", space, owner, {}));
+  expect((await action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project })).statusCode).toBe(200);
+
+  const { run } = await roomTurn(owner, [owner, peer], ["schedule.request_own"]);
+  const drafted = await viaGateway(run, "schedule.request_own", {
+    action: "set_status", kind: "phd_reminders", status: "paused", request_text: "Pause my PhD reminders",
+  });
+  const requestId = (drafted as { body?: { data?: { request_id: string } } }).body?.data?.request_id;
+  expect(requestId, JSON.stringify(drafted)).toBeTruthy();
+
+  const chosen = await action("schedule.request.choose", { proposal_id: requestId, category: "phd_reminders", id: project });
+  expect(chosen.statusCode, chosen.body).toBe(200);
+  const accepted = await app.inject({
+    method: "POST", url: `/api/v1/proposals/${requestId}/accept`,
+    headers: { "idempotency-key": randomUUID() },
+    payload: { expected_revision: chosen.json().data.card_revision },
+  });
+  expect(accepted.statusCode, accepted.body).toBe(200);
+  expect((await list(await privateTurn(owner), { categories: ["phd_reminders"] })).items)
+    .toEqual([expect.objectContaining({ id: project, state: "off", last_error_code: null })]);
 });
 
 it("Source collection, processing rules and PhD searches are listed only while their creator still reads them; reminders are off when the package is not enabled; all twelve kinds answer", async () => {

@@ -93,9 +93,84 @@ export function messageHasLink(message: string, url: string): boolean {
   return false;
 }
 
-/** Whether the person wrote this title in their message (case- and spacing-insensitive). */
-export function messageHasText(message: string, text: string): boolean {
+const WORD = /[\p{L}\p{M}\p{N}]/u;
+/** Scripts that put no space between words: where a word ends there is not to be seen. */
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+/** Those of them that write single sounds, so that a word takes about twice as many letters. */
+const SOUNDS = /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+/** Opening marks and what closes them, after NFKC. */
+const QUOTES: Readonly<Record<string, string>> = { '"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "«": "»", "「": "」", "『": "』", "《": "》", "〈": "〉", "【": "】" };
+/** Shorter texts occur in most messages by chance, so they count only where the person quoted them. */
+const TITLE_WORD_CHARACTERS = 3;
+/**
+ * The same where an end of the text lies inside unspaced writing. A Chinese or Japanese word mostly has two characters, so
+ * any three are a word with a piece of its neighbour. Four are two words, the shortest that people give as a title without quotes.
+ */
+const TITLE_RUN_CHARACTERS = 4;
+/** What a link may be written with: the characters that the URL standard lets stand in one, and `%`, `#` and brackets, which have a meaning there. */
+const IN_LINK = /[\w!#$%&'()*+,\-./:;=?@[\]~]/;
+/** What no link has inside: spaces, quotes, and the marks of a script that are no full-width form of one of those above. */
+const NEVER_IN_LINK = /[\s<>"`‘-‟…‥、。〃〈-】〔-〟･｡-･]/u;
+/** Marks of a link that in full width, or as a quote, also part a sentence. */
+const PARTS_SENTENCE = ",:;!?()'";
+
+interface WrittenLink { from: number; to: number; /** Marks inside of it after which a sentence may go on instead. */ marks: number[] }
+
+/**
+ * The links of a message, in half and full-width letters, each as far as it may reach: a title is not looked for inside
+ * one, so in doubt a link is longer. A mark that also parts a sentence belongs to the link while a character of links
+ * follows, whichever it is, but not where digits begin a word ("：2026年"). A full-width slash goes on before any letter.
+ */
+function linksOf(message: string): WrittenLink[] {
+  const plain = message.replace(/[！-～]/g, (each) => String.fromCharCode(each.charCodeAt(0) - 0xfee0));
+  const wide = (at: number) => message[at] !== plain[at];
+  const ends = (at: number): boolean => {
+    const char = plain[at]!, next = plain[at + 1] ?? "";
+    if (NEVER_IN_LINK.test(char) || wide(at) && !IN_LINK.test(char)) return true;
+    if (!wide(at) && char !== "'") return false;
+    if (char === "/") return !IN_LINK.test(next) && !WORD.test(next);
+    return PARTS_SENTENCE.includes(char) && (!IN_LINK.test(next) || char !== "?" && /^\d+(?![\w])[\p{L}\p{M}]/u.test(plain.slice(at + 1)));
+  };
+  const links: WrittenLink[] = [];
+  for (const { index: from, 0: scheme } of plain.matchAll(/https?:\/\//gi)) {
+    if (from < (links.at(-1)?.to ?? 0)) continue;
+    let to = from + scheme.length;
+    const marks: number[] = [];
+    for (; to < plain.length && !ends(to); to += 1) if (wide(to) && PARTS_SENTENCE.includes(plain[to]!)) marks.push(to);
+    links.push({ from, to, marks });
+  }
+  return links;
+}
+
+/**
+ * Whether the person wrote this title in their message (case- and spacing-insensitive): whole words of theirs, outside
+ * any link, also one in full-width letters. Part of a word is no title of theirs, nor is a text that is too short unless
+ * they put it in quotes.
+ */
+export function messageHasText(written: string, text: string): boolean {
   const fold = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
-  const wanted = fold(text);
-  return wanted.length > 0 && fold(message).includes(wanted);
+  // Other compatible forms of letters become plain ones here; the full-width ones only later, because a link is read by them.
+  const message = written.replace(/[^！-～…‥]/gu, (each) => each.normalize("NFKC")), links = linksOf(message);
+  const linkless = links.reduceRight((rest, { from, to }) => `${rest.slice(0, from)} ${rest.slice(to)}`, message);
+  const wanted = fold(text), said = fold(linkless), letters = [...wanted], words = letters.filter((each) => WORD.test(each));
+  if (!letters.length) return false;
+  const long = words.length >= TITLE_WORD_CHARACTERS, run = words.reduce((sum, each) => sum + (SOUNDS.test(each) ? 0.5 : 1), 0) >= TITLE_RUN_CHARACTERS;
+  /** Whether a word ends between the two; undefined where the script does not show it. */
+  const apart = (left: string | undefined, right: string | undefined): boolean | undefined => {
+    if (!left || !right || !WORD.test(left) || !WORD.test(right)) return true;
+    const unspaced = [left, right].filter((each) => UNSPACED.test(each)).length;
+    return unspaced === 2 ? undefined : unspaced === 1;
+  };
+  for (let at = said.indexOf(wanted); at >= 0; at = said.indexOf(wanted, at + 1)) {
+    const before = [...said.slice(Math.max(0, at - 2), at)].at(-1), after = [...said.slice(at + wanted.length, at + wanted.length + 2)][0];
+    if (before && after && QUOTES[before] === after) return true;
+    const ends = [apart(before, letters[0]), apart(letters.at(-1), after)];
+    if (!ends.includes(false) && (ends.includes(undefined) ? long && run : long)) return true;
+  }
+  // "https://x.test/a，Tide pools": what goes on past the end of the link was no part of it.
+  return long && links.some(({ to, marks }) => marks.some((mark) => {
+    if (wanted.length <= to - mark - 1) return false;
+    const rest = fold(message.slice(mark + 1));
+    return rest.startsWith(wanted) && apart(letters.at(-1), [...rest.slice(wanted.length, wanted.length + 2)][0]) === true;
+  }));
 }

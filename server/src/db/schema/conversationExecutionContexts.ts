@@ -12,10 +12,8 @@ import {
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { hosts } from "./hosts.js";
-import { projectFolders } from "./projectFolders.js";
-import { sessions } from "./sessions.js";
+import { projectFolders, sessions, workspaceLocations } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
-import { workspaceLocations } from "./workspaceLocations.js";
 
 /**
  * The one execution authority for a Project conversation.

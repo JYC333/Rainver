@@ -14,6 +14,7 @@ vi.mock('../../core/spaceNav', () => ({
 
 import { projectsApi, agentWorkspacesApi, ApiRequestError } from '../../api/client'
 import ProjectAgentWorkspacesPage from './ProjectAgentWorkspacesPage'
+import { fakeProjectStream } from '../../test/projectStream'
 
 const item = (overrides: Partial<AgentWorkspaceItem> = {}): AgentWorkspaceItem => ({
   workspace_id: 'ws-1', generation: 1, owner_kind: 'conversation', work_state: 'attention',
@@ -182,8 +183,7 @@ it('shows a removed branch as missing, never merged, and closes its records only
 })
 
 it('updates added and closed workspaces on events, preserving paged rows and open details',async()=>{
- let changed:(frame:{type:'changed'})=>void=()=>{}
- vi.mocked(projectsApi.streamUpdates).mockImplementation(async(_p,emit)=>{changed=emit;await new Promise<void>(()=>{})})
+ const stream=fakeProjectStream(projectsApi.streamUpdates)
  let updated=false
  vi.mocked(agentWorkspacesApi.groups).mockImplementation(async(_p,args)=>args.cursor
   ?{items:[group({},named('second','Second'))],next_cursor:null}
@@ -193,7 +193,7 @@ it('updates added and closed workspaces on events, preserving paged rows and ope
  page();await screen.findByText('First');fireEvent.click(screen.getByRole('button',{name:'Load more'}));await screen.findByText('Second')
  fireEvent.click(screen.getAllByRole('button',{name:/Earlier changes/})[1]!)
  fireEvent.click(await screen.findByRole('button',{name:'Details'}));await screen.findByText('Old summary')
- updated=true;changed({type:'changed'})
+ updated=true;stream.say('changed')
  await screen.findByText('New work');await screen.findByText('Changed in another tab')
  expect(screen.queryByText('First')).not.toBeInTheDocument();expect(screen.getAllByText('Second').length).toBeGreaterThan(0)
  expect(screen.getByRole('button',{name:'Hide details'})).toBeInTheDocument()

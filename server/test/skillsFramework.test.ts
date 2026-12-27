@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { analyzeSkillRisk } from "../src/modules/skills/skillRisk.js";
 import { parseSkillMarkdown } from "../src/modules/skills/skillParser.js";
 import { previewSkillImport, prepareSkillPackageFiles } from "../src/modules/skills/skillImporter.js";
-import { BUILTIN_SKILL_PACKAGES } from "../src/modules/skills/builtinPackages.js";
+import { BUILTIN_SKILL_PACKAGES } from "../src/modules/skills/builtinSkillCatalog.js";
 import { outboundGuard } from "../src/modules/sources/outboundUrlSafety.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
 

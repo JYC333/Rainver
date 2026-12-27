@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from '../../src/composition/databaseReadAuthority.js';
 import {beforeEach} from 'vitest';
 import {useTestDatabase} from './testDatabase.js';
 import {resetTables} from './resetTables.js';
@@ -23,14 +24,14 @@ export function useReviewPacketDatabase(file:string){
   observe(options:{failOn?:{pattern:RegExp;message:string}}={}):Queryable&{calls:Array<{sql:string;params:readonly unknown[]}>}{
    const calls:Array<{sql:string;params:readonly unknown[]}>=[];
    const inject=(sql:string)=>{if(options.failOn?.pattern.test(sql.replace(/\s+/g,' ').trim()))throw new Error(options.failOn.message);};
-   return {
+   return composeDatabaseReadPort({
     calls,
     query:async<Row>(sql:string,params:readonly unknown[]=[])=>{calls.push({sql,params});inject(sql);return (await db.pool.query(sql,[...params])) as unknown as QueryResult<Row>;},
     ...{connect:async()=>{
      const client=await db.pool.connect();
-     return {query:async(sql:string,params:readonly unknown[]=[])=>{calls.push({sql,params});inject(sql);return client.query(sql,[...params]);},release:()=>client.release()};
+     return composeDatabaseReadPort({query:async<Row>(sql:string,params:readonly unknown[]=[])=>{calls.push({sql,params});inject(sql);return (await client.query(sql,[...params])) as unknown as QueryResult<Row>;},release:()=>client.release()});
     }},
-   };
+   });
   },
  };
 }

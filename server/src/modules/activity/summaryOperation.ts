@@ -7,7 +7,7 @@ import {recordDetailRead} from '../contentAccess/audit.js';
 import {enforce} from '../policy/service.js';
 import {loadActionRegistry} from '../policy/actionRegistry.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import type {JobHandlerRegistry} from '../jobs/handlerRegistry.js';
 import {JobEffectLeaseLost,lockCurrentJobClaim} from '../jobs/effectAuthority.js';

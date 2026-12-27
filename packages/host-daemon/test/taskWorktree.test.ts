@@ -5,12 +5,13 @@ import { existsSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requireConfig, saveConfig } from "../src/config.js";
 import { handleLaunch, handleStdinClose, handleTerminate, type LaunchFrame } from "../src/execution.js";
 import { runHostCommand } from "../src/commandRun.js";
 import { resolveMainBranch } from "../src/mainBranch.js";
-import { checkLocationRepository, deleteTaskBranch, settleTaskRun, sweepTaskWorktrees, TASK_BUSY } from "../src/taskWorktree.js";
+import { checkLocationRepository, deleteTaskBranch, ownEntry, settleTaskRun, TASK_BUSY } from "../src/taskWorktree.js";
+import { sweepAll } from "./support/sweep.js";
 
 let configDir: string;
 let workspaceDir: string;
@@ -89,19 +90,20 @@ function collect() {
   return { frames, send, complete, output };
 }
 
-function taskLaunch(runId: string, launchId: string, taskId: string, script: string): LaunchFrame {
+/** The script gets a path as an argument (`"$1"`): written into it, the shell would read what is in the path. */
+function taskLaunch(runId: string, launchId: string, taskId: string, script: string, ...args: string[]): LaunchFrame {
   return {
     run_id: runId,
     launch_id: launchId,
     workspace: { kind: "location", workspace_location_id: "folder-1", worktree: { task_id: taskId } },
-    argv: ["sh", "-c", script],
+    argv: ["sh", "-c", script, "sh", ...args],
   };
 }
 
 /** Launches and waits for `complete`. */
-async function runTask(runId: string, launchId: string, taskId: string, script: string) {
+async function runTask(runId: string, launchId: string, taskId: string, script: string, ...args: string[]) {
   const run = collect();
-  await handleLaunch(taskLaunch(runId, launchId, taskId, script), run.send as never, () => {});
+  await handleLaunch(taskLaunch(runId, launchId, taskId, script, ...args), run.send as never, () => {});
   const complete = await run.complete();
   return { ...run, completeFrame: complete };
 }
@@ -256,6 +258,8 @@ describe("Task worktrees", () => {
     const second = await runTask("run-resume", "launch-r2", "task-resume", "git status --porcelain; echo two > two.txt");
     expect(second.completeFrame).toMatchObject({ task_worktree: { start_commit: initial } });
     expect(second.output().trim()).toBe("?? wip.txt");
+    // The retry's diff still counts from that start commit, the first attempt's work included.
+    for (const file of ["one.txt", "wip.txt", "two.txt"]) expect(String(diffs.get("run-resume")?.diff)).toContain(file);
     // Nothing was committed on the Run's behalf.
     expect(git(["rev-parse", "rainver/task-task-resume"], workspaceDir)).toBe(agentCommit);
     const result = await settle("run-resume", "task-resume");
@@ -342,10 +346,10 @@ describe("Task worktrees", () => {
     const old = await runTask("run-old", "launch-old", "task-old", "echo stale > stale.txt");
     const oldStart = (old.completeFrame.task_worktree as { start_commit: string }).start_commit;
     // Recent: nothing to sweep yet.
-    expect(await sweepTaskWorktrees({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null })).toBe(0);
+    expect(await sweepAll({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null })).toBe(0);
     const live = collect();
     await handleLaunch(taskLaunch("run-live", "launch-live", "task-live", "sleep 0.5"), live.send as never, () => {});
-    const removed = await sweepTaskWorktrees({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + 2 * DAY_MS });
+    const removed = await sweepAll({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + 2 * DAY_MS });
     expect(removed).toBe(1);
     expect(existsSync(worktreePath("task-old"))).toBe(false);
     expect(git(["worktree", "list", "--porcelain"], workspaceDir)).not.toContain("task-old");
@@ -364,7 +368,7 @@ describe("Task worktrees", () => {
   it("leaves a worktree whose Location is no longer registered", async () => {
     await initRepository(workspaceDir);
     await runTask("run-gone", "launch-gone", "task-gone", "echo x > x.txt");
-    expect(await sweepTaskWorktrees({ workspaces: {}, workspacesRoot: null, now: Date.now() + 2 * DAY_MS })).toBe(0);
+    expect(await sweepAll({ workspaces: {}, workspacesRoot: null, now: Date.now() + 2 * DAY_MS })).toBe(0);
     expect(existsSync(worktreePath("task-gone"))).toBe(true);
   });
 
@@ -417,6 +421,28 @@ describe("Task worktrees", () => {
     expect(await checkLocationRepository(workspaceDir)).toEqual({ kind: "repository", repo: { root: workspaceDir, gitCommonDir: join(workspaceDir, ".git") } });
   });
 
+  it.each<[string, "no_commit" | "unusable", (git: string, commit: string) => Promise<unknown>]>([
+    ["names no commit in its own file", "unusable", (dir) => writeFile(join(dir, "refs/heads/main"), `${"0".repeat(40)}\n`)],
+    ["names no commit among the packed refs", "unusable", async (dir) => {
+      await rm(join(dir, "refs/heads/main"));
+      await writeFile(join(dir, "packed-refs"), `# pack-refs with: peeled fully-peeled sorted \n${"0".repeat(40)} refs/heads/main\n`);
+    }],
+    ["is empty", "unusable", (dir) => writeFile(join(dir, "refs/heads/main"), "")],
+    ["cannot be read as one", "unusable", (dir) => writeFile(join(dir, "refs/heads/main"), "junk\n")],
+    ["names a commit that is not there", "unusable", (dir) => writeFile(join(dir, "refs/heads/main"), `${"1".repeat(40)}\n`)],
+    ["was made a directory with a branch in it", "unusable", async (dir, commit) => {
+      await rm(join(dir, "refs/heads/main"));
+      await mkdir(join(dir, "refs/heads/main"));
+      await writeFile(join(dir, "refs/heads/main/other"), `${commit}\n`);
+    }],
+    ["was never committed to, beside one that was", "no_commit", (dir) => writeFile(join(dir, "HEAD"), "ref: refs/heads/new\n")],
+    ["was never committed to, and left its directory", "no_commit", async (dir) => { await rm(join(dir, "refs/heads/main")); await mkdir(join(dir, "refs/heads/main")); }],
+  ])("tells a branch without a commit yet from a broken one: when it %s, the checkout is %s", async (_, kind, change) => {
+    await initRepository(workspaceDir);
+    await change(join(workspaceDir, ".git"), git(["rev-parse", "HEAD"], workspaceDir));
+    expect(await checkLocationRepository(workspaceDir)).toMatchObject({ kind });
+  });
+
   it("fails the launch, rather than run in the checkout, when git refuses a real checkout", async () => {
     await initRepository(workspaceDir);
     const elsewhere = await realpath(await mkdtemp(join(tmpdir(), "rainver-task-wt-elsewhere-")));
@@ -433,14 +459,14 @@ describe("Task worktrees", () => {
 
   it("never runs the repository's hooks while making, reusing or settling the worktree", async () => {
     await initRepository(workspaceDir);
-    const marker = join(configDir, "hook-ran");
+    const hooks = join(workspaceDir, ".git", "hooks");
     for (const hook of ["post-checkout", "pre-commit", "post-commit", "reference-transaction"]) {
-      await writeFile(join(workspaceDir, ".git", "hooks", hook), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+      await writeFile(join(hooks, hook), '#!/bin/sh\n: > "$0.ran"\n', { mode: 0o755 });
     }
     await runTask("run-hook-1", "launch-hook-1", "task-hook", "echo x > x.txt");
     await runTask("run-hook-2", "launch-hook-2", "task-hook", "echo y > y.txt");
     expect((await settle("run-hook-2", "task-hook")).ok).toBe(true);
-    expect(existsSync(marker)).toBe(false);
+    expect((await readdir(hooks)).filter((name) => name.endsWith(".ran"))).toEqual([]);
   });
 
   it("fails the launch rather than run in the checkout when the worktree cannot be made", async () => {
@@ -479,7 +505,7 @@ describe("Task worktrees", () => {
     expect(git(["rev-parse", "rainver/task-task-broken"], workspaceDir)).toBe(tip);
     expect(await readFile(join(worktreePath("task-broken"), "work.txt"), "utf8")).toBe("work\n");
     // Nor does the sweep remove what it could not commit.
-    expect(await sweepTaskWorktrees({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + 2 * DAY_MS })).toBe(0);
+    expect(await sweepAll({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + 2 * DAY_MS })).toBe(0);
     expect(existsSync(join(worktreePath("task-broken"), "work.txt"))).toBe(true);
   });
 
@@ -524,7 +550,7 @@ describe("Task worktrees", () => {
       await runTask("run-prune-2", "launch-prune-2", "task-prune", "true");
       expect((await settle("run-prune-2", "task-prune")).ok).toBe(true);
       await runTask("run-prune-3", "launch-prune-3", "task-prune", "echo y > y.txt");
-      await sweepTaskWorktrees({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + 2 * DAY_MS });
+      await sweepAll({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + 2 * DAY_MS });
       expect((await deleteTaskBranch({ locationRoot: workspaceDir, locationId: "folder-1", taskId: "task-prune" })).ok).toBe(true);
       expect(await readFile(join(target, "precious.txt"), "utf8")).toBe("keep\n");
       expect(existsSync(personalEntry)).toBe(true);
@@ -622,7 +648,7 @@ describe("Task worktrees", () => {
   it("moves a settled worktree holding a nested repository aside instead of deleting it", async () => {
     await initRepository(workspaceDir);
     await runTask("run-nested", "launch-nested", "task-nested",
-      "mkdir nested && cd nested && git init -q && echo inner > inner.txt && git add . && git -c user.name=A -c user.email=a@x -c commit.gpgsign=false commit -q -m n && cd .. && echo top > top.txt");
+      "mkdir nested && cd nested && git init -q && echo inner > inner.txt && git add . && git -c user.name=A -c user.email=a@x commit -q -m n && cd .. && echo top > top.txt");
     const result = await settle("run-nested", "task-nested");
     expect(result.ok).toBe(true);
     expect(git(["show", `${result.commit!}:top.txt`], workspaceDir)).toBe("top");
@@ -636,7 +662,7 @@ describe("Task worktrees", () => {
 
   it("deletes a settled worktree's kept nested repositories after 30 days, and never a worktree kept whole", async () => {
     await initRepository(workspaceDir);
-    await runTask("run-keep", "launch-keep", "task-keep", "mkdir nested && cd nested && git init -q && echo inner > inner.txt && git add . && git -c user.name=A -c user.email=a@x -c commit.gpgsign=false commit -q -m n && cd .. && echo top > top.txt");
+    await runTask("run-keep", "launch-keep", "task-keep", "mkdir nested && cd nested && git init -q && echo inner > inner.txt && git add . && git -c user.name=A -c user.email=a@x commit -q -m n && cd .. && echo top > top.txt");
     expect((await settle("run-keep", "task-keep")).ok).toBe(true);
     await runTask("run-whole", "launch-whole", "task-whole", "mkdir empty && git -C empty init -q && echo top > top.txt");
     expect(await settle("run-whole", "task-whole")).toMatchObject({ ok: false });
@@ -647,7 +673,7 @@ describe("Task worktrees", () => {
     expect(retired).toHaveLength(1);
     expect(whole).toHaveLength(1);
 
-    const sweep = (days: number) => sweepTaskWorktrees({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + days * DAY_MS });
+    const sweep = (days: number) => sweepAll({ workspaces: { "folder-1": workspaceDir }, workspacesRoot: null, now: Date.now() + days * DAY_MS });
     await sweep(29);
     expect((await readdir(quarantine)).sort()).toEqual(names.sort());
     await sweep(31);
@@ -675,9 +701,9 @@ describe("Task worktrees", () => {
     try {
       await initRepository(source);
       const run = await runTask("run-sub", "launch-sub", "task-sub", [
-        `git -c protocol.file.allow=always submodule add -q ${source} sub`,
-        "cd sub && echo x > x.txt && git add x.txt && git -c user.name=A -c user.email=a@x -c commit.gpgsign=false commit -q -m sub && git rev-parse HEAD",
-      ].join(" && "));
+        'git -c protocol.file.allow=always submodule add -q "$1" sub',
+        "cd sub && echo x > x.txt && git add x.txt && git -c user.name=A -c user.email=a@x commit -q -m sub && git rev-parse HEAD",
+      ].join(" && "), source);
       const subCommit = run.output().trim();
       expect(subCommit).toMatch(/^[0-9a-f]{40}$/);
       expect((await settle("run-sub", "task-sub")).ok).toBe(true);
@@ -710,6 +736,23 @@ describe("Task worktrees", () => {
     } finally {
       await rm(other, { recursive: true, force: true });
     }
+  });
+
+  // Nothing is started in such a one, but it is still this Host's to look after: what is in it is kept.
+  it.each([
+    ["does not say which repository it is of", null, "could not capture", "moved aside"],
+    // Git does not even list its worktrees then, so nothing is touched.
+    ["names its repository through what is not there", "absent/../../..\n", "Invalid path", "in place"],
+  ])("still recognises a worktree whose entry %s, and keeps what is in it", async (_, commondir, error, kept) => {
+    await initRepository(workspaceDir);
+    await runTask("run-lost", "launch-lost", "task-lost", "echo w > w.txt");
+    const checkout = await realpath(workspaceDir), gitCommonDir = join(checkout, ".git"), entry = join(gitCommonDir, "worktrees", "task-lost");
+    await (commondir ? writeFile(join(entry, "commondir"), commondir) : rm(join(entry, "commondir")));
+    expect(ownEntry({ root: checkout, gitCommonDir }, await realpath(worktreePath("task-lost")))).toBe(entry);
+    expect(await settle("run-lost", "task-lost")).toMatchObject({ ok: false, error: expect.stringContaining(error) });
+    const quarantine = join(configDir, "task-worktrees-quarantine", "folder-1");
+    const root = kept === "in place" ? worktreePath("task-lost") : join(quarantine, (await readdir(quarantine))[0]!);
+    expect(await readFile(join(root, "w.txt"), "utf8")).toBe("w\n");
   });
 
   it("is not misled by a worktree entry whose path carries a newline", async () => {
@@ -844,7 +887,7 @@ describe("Task worktrees", () => {
 
 
 describe('execution workspace ownership',()=>{
- it('replays exact launch checkpoints across parent resumes and a no-op child takeover',async()=>{
+ it('fences old parent launches while replaying a no-op child takeover and the current checkpoint',async()=>{
   const {randomUUID}=await import('node:crypto'),{prepareExecutionWorkspace,executeWorkspaceCommand}=await import('../src/executionWorkspace.js');
   await initRepository(workspaceDir);const check=await checkLocationRepository(workspaceDir);if(check.kind!=='repository')throw new Error('fixture');
   const ref={id:randomUUID(),generation:1},parent=randomUUID(),child=randomUUID();
@@ -859,11 +902,11 @@ describe('execution workspace ownership',()=>{
   expect(resumed.launchSequence).toBeGreaterThan(first.launchSequence);
   expect(await executeWorkspaceCommand(workspaceDir,command(child,delegated.launchSequence))).toMatchObject({ok:true,commit:saved.commit});
   await writeFile(join(resumed.root,'README.md'),'second parent checkpoint');
-  expect(await executeWorkspaceCommand(workspaceDir,command(parent,first.launchSequence))).toMatchObject({ok:true,commit:saved.commit});
+  expect(await executeWorkspaceCommand(workspaceDir,command(parent,first.launchSequence))).toMatchObject({ok:false,error:'workspace_checkpoint_launch_moved',commit:null});
   expect(git(['status','--porcelain'],resumed.root)).toContain('README.md');
   const second=await executeWorkspaceCommand(workspaceDir,command(parent,resumed.launchSequence));
   expect(second.ok).toBe(true);expect(second.commit).not.toBe(saved.commit);
-  expect(await executeWorkspaceCommand(workspaceDir,command(parent,first.launchSequence))).toMatchObject({commit:saved.commit});
+  expect(await executeWorkspaceCommand(workspaceDir,command(parent,first.launchSequence))).toMatchObject({ok:false,error:'workspace_checkpoint_launch_moved',commit:null});
   expect(await executeWorkspaceCommand(workspaceDir,command(parent,resumed.launchSequence))).toMatchObject({commit:second.commit});
  });
  it('recovers an unlaunched checkpoint after a settled cleanup removed only the worktree',async()=>{
@@ -878,11 +921,14 @@ describe('execution workspace ownership',()=>{
   const inspect=(expected=w.startCommit)=>executeWorkspaceCommand(workspaceDir,{...command,action:'inspect',run_id:missing,expected_commit:expected});
   expect(await inspect()).toMatchObject({unchanged_commit:w.startCommit,inventory:{branch:true,worktree:false,registration:false}});
   expect(await inspect('a'.repeat(40))).not.toHaveProperty('unchanged_commit');
-  const moved=join(workspaceDir,'..','moved-workspace');
-  git(['worktree','add','--quiet',moved,w.branch],workspaceDir);
-  await writeFile(join(moved,'unsaved.txt'),'unsaved moved worktree');
-  expect(await inspect()).not.toHaveProperty('unchanged_commit');
-  git(['worktree','remove','--force',moved],workspaceDir);
+  // Outside the Location and the daemon's own worktrees, in a directory of this case only.
+  const elsewhere=await realpath(await mkdtemp(join(tmpdir(),'rainver-task-wt-moved-'))),moved=join(elsewhere,'moved-workspace');
+  try{
+   git(['worktree','add','--quiet',moved,w.branch],workspaceDir);
+   await writeFile(join(moved,'unsaved.txt'),'unsaved moved worktree');
+   expect(await inspect()).not.toHaveProperty('unchanged_commit');
+   git(['worktree','remove','--force',moved],workspaceDir);
+  }finally{await rm(elsewhere,{recursive:true,force:true});}
   await mkdir(w.root,{recursive:true});await writeFile(join(w.root,'unsaved.txt'),'unregistered directory');
   expect(await inspect()).not.toHaveProperty('unchanged_commit');
   await rm(w.root,{recursive:true,force:true});
@@ -1066,13 +1112,13 @@ describe('workspace baseline and mount lifecycle',()=>{
   expect(await acquireLocationLeases([],{runId:'reader',launchId:'reader-launch'},()=>{},source)).toBe('acquired');
   let queued=0;
   try{
-   await prepareExecutionWorkspace(repo.repo,'folder-1',{id:randomUUID(),generation:1},randomUUID(),{launchId:randomUUID(),onQueued:()=>{queued++;}});
+   await prepareExecutionWorkspace(repo.repo,'folder-1',{id:randomUUID(),generation:1},randomUUID(),{launchId:randomUUID(),stopped:new AbortController().signal,onQueued:()=>{queued++;}});
    expect(queued).toBe(0);
   }finally{releaseLocationLeases(source,'reader-launch');}
   // A writer there still keeps the capture out until it finishes.
   expect(await acquireLocationLeases(source,{runId:'writer',launchId:'writer-launch'},()=>{})).toBe('acquired');
   let done=false;
-  const waiting=prepareExecutionWorkspace(repo.repo,'folder-1',{id:randomUUID(),generation:1},randomUUID(),{launchId:randomUUID(),onQueued:()=>{queued++;}}).then(()=>{done=true;});
+  const waiting=prepareExecutionWorkspace(repo.repo,'folder-1',{id:randomUUID(),generation:1},randomUUID(),{launchId:randomUUID(),stopped:new AbortController().signal,onQueued:()=>{queued++;}}).then(()=>{done=true;});
   await new Promise(resolve=>setTimeout(resolve,200));
   expect(queued).toBe(1);expect(done).toBe(false);
   releaseLocationLeases(source,'writer-launch');
@@ -1146,16 +1192,14 @@ describe('workspace baseline and mount lifecycle',()=>{
 
 describe('workspace scope and immutable artifacts',()=>{
  it('normalizes aliases and subdirectories only with an explicitly granted repository root',async()=>{
-  const {resolveWorkspaceScope,workspaceScopedCwd}=await import('../src/workspaceScope.js');
+  const {resolveWorkspaceScope}=await import('../src/workspaceScope.js');
   const {randomUUID}=await import('node:crypto');await initRepository(workspaceDir);await mkdir(join(workspaceDir,'app'));
   const root=randomUUID(),alias=randomUUID(),sub=randomUUID(),workspaces={[root]:workspaceDir,[alias]:workspaceDir,[sub]:join(workspaceDir,'app')};
   const location=(id:string)=>({kind:'location' as const,workspace_location_id:id});
   const frame={type:'workspace_scope' as const,request_id:randomUUID(),workspace:location(sub),candidates:[location(root),location(alias),location(sub)]};
   const normalized=await resolveWorkspaceScope(frame,workspaces,null);
   expect(normalized).toMatchObject({ok:true,root_location_id:[root,alias].sort()[0],cwd_subpath:'app'});
-  expect(await workspaceScopedCwd(workspaceDir,'app')).toBe(join(workspaceDir,'app'));
   await expect(resolveWorkspaceScope({...frame,candidates:[location(sub)]},workspaces,null)).rejects.toThrow('requires_authorized_repository_root');
-  await expect(workspaceScopedCwd(workspaceDir,'../outside')).rejects.toThrow('invalid');
  });
  it('previews saved blobs after physical cleanup, independent of later source edits',async()=>{
   const {randomUUID}=await import('node:crypto'),{prepareExecutionWorkspace,executeWorkspaceCommand}=await import('../src/executionWorkspace.js');
@@ -1192,11 +1236,64 @@ it('enforces a read-only private attachment while permitting writes to the prima
  }finally{await rm(source,{recursive:true,force:true});}
 });
 
+describe.skipIf(process.platform!=='linux')('what a Run in its own private worktree reports as changed',()=>{
+ beforeEach(async()=>{
+  const readOnlyWorkspace=await import('../src/readOnlyWorkspace.js');
+  // Stands in for bubblewrap: the same command in the same directory, without a namespace.
+  // PERSONAL_READONLY_OS=1 runs these cases in the real one, as in personalReadOnly.test.ts.
+  if(process.env.PERSONAL_READONLY_OS!=='1'){
+   const standIn=join(configDir,'bwrap');
+   await writeFile(standIn,'#!/bin/sh -e\nwhile [ "$1" != -- ]; do if [ "$1" = --chdir ]; then cd "$2"; fi; shift; done\nshift\nexec "$@"\n',{mode:0o755});
+   vi.stubEnv('RAINVER_HOST_BWRAP',standIn);
+   // The stand-in is never probed: the daemon would keep that answer for a minute
+   // and give it to a test that needs a real namespace too.
+   vi.spyOn(readOnlyWorkspace,'probeReadOnlyWorkspace').mockResolvedValue({supported:true,mechanism:'bwrap-v1',reason:null});
+  }else expect((await readOnlyWorkspace.probeReadOnlyWorkspace()).supported).toBe(true);
+ });
+ afterEach(()=>{vi.unstubAllEnvs();vi.restoreAllMocks();});
+
+ type Step=(root:string)=>unknown;
+ /** The diff upload of one Run launched into a saved, idle worktree; `during` acts from outside while its process runs. */
+ async function upload(sandbox_mode:'read_only'|'read_write',script:string,{before,during}:{before?:Step;during?:Step}={}){
+  const {randomUUID}=await import('node:crypto'),{prepareExecutionWorkspace,executeWorkspaceCommand}=await import('../src/executionWorkspace.js');
+  const start=await initRepository(workspaceDir),check=await checkLocationRepository(workspaceDir);if(check.kind!=='repository')throw new Error('fixture');
+  const ref={id:randomUUID(),generation:1},workspace={kind:'location' as const,workspace_location_id:'folder-1',execution_workspace:ref};
+  const {root}=await prepareExecutionWorkspace(check.repo,'folder-1',ref,'earlier-run');
+  expect(await executeWorkspaceCommand(workspaceDir,{type:'execution_workspace_command',request_id:randomUUID(),operation_id:randomUUID(),workspace,action:'checkpoint',run_id:'earlier-run',author:{name:'Agent',email:'agent@example.invalid'},retain_branch:true})).toMatchObject({ok:true});
+  // Edited since: the tree the Run starts from is not its start commit's.
+  await writeFile(join(root,'unsaved.txt'),'unsaved\n');
+  await before?.(root);
+  const run=collect();
+  await handleLaunch({run_id:'own-worktree',launch_id:'own-worktree-1',workspace,isolation:{sandbox_mode,egress_profile:'default'},keep_stdin_open:true,
+   argv:['sh','-c',`${script}; echo READY; read gate || true`]},run.send as never,()=>{});
+  await waitFor(()=>run.output().includes('READY')||run.frames.some(frame=>frame.type==='complete'));
+  await during?.(root);
+  handleStdinClose({run_id:'own-worktree'});
+  expect(await run.complete(),JSON.stringify(run.frames)).toMatchObject({exit_code:0,execution_workspace:{id:ref.id,start_commit:start}});
+  return diffs.get('own-worktree');
+ }
+ // `git add --all` refuses a nested repository without a commit, so no tree can be captured.
+ const uncapturable:Step=root=>git(['init','-q','nested'],root);
+
+ it.each<[string,{before?:Step;during?:Step},string|null]>([
+  ['no change when its tree stayed the same',{},''],
+  ['a change when its tree is another one at exit',{during:root=>writeFile(join(root,'README.md'),'edited\n')},'External workspace change during read-only review'],
+  ['nothing when its exit tree cannot be captured',{during:uncapturable},null],
+  ['nothing when its starting tree cannot be captured',{before:uncapturable,during:root=>rm(join(root,'nested'),{recursive:true})},null],
+ ])('a read-only Run on a paired Host reports %s',async(_,steps,diff)=>{
+  // Unknown uploads nothing: a Run in a worktree of its own has no HEAD to report either.
+  expect(await upload('read_only','true',steps)).toEqual(diff===null?undefined:{launch_id:'own-worktree-1',diff,truncated:false});
+ });
+ it('a writable Run reports everything since its start commit',async()=>{
+  const sent=await upload('read_write',"echo committed > committed.txt && git add committed.txt && git commit -q -m agent");
+  for(const line of ['+unsaved','+committed'])expect(String(sent?.diff)).toContain(line);
+ });
+});
 
 describe("dependency-only quarantine recovery",()=>{
   const name="task-cache-2026-11-01T00-00-00-000Z-1234abcd";
   const quarantine=()=>join(configDir,"task-worktrees-quarantine","folder-1");
-  const sweep=()=>sweepTaskWorktrees({workspaces:{"folder-1":workspaceDir},workspacesRoot:null,now:Date.parse("2026-11-20T00:00:00Z")});
+  const sweep=()=>sweepAll({workspaces:{"folder-1":workspaceDir},workspacesRoot:null,now:Date.parse("2026-11-20T00:00:00Z")});
   it("moves dependency-only removal remnants into the existing retired retention without touching their bytes",async()=>{
     const dir=join(quarantine(),name);
     await mkdir(join(dir,"server","node_modules","cache"),{recursive:true});
@@ -1204,7 +1301,7 @@ describe("dependency-only quarantine recovery",()=>{
     await sweep();
     expect(await readdir(quarantine())).toEqual([name+"-retired"]);
     expect(await readFile(join(quarantine(),name+"-retired","server","node_modules","cache","data"),"utf8")).toBe("dependency bytes");
-    await sweepTaskWorktrees({workspaces:{"folder-1":workspaceDir},workspacesRoot:null,now:Date.parse("2026-12-03T00:00:00Z")});
+    await sweepAll({workspaces:{"folder-1":workspaceDir},workspacesRoot:null,now:Date.parse("2026-12-03T00:00:00Z")});
     expect(await readdir(quarantine())).toEqual([]);
   });
   it.each(["source.ts",".env","nested/.git/HEAD","node_modules-link"])("keeps unknown or linked contents (%s) protected",async extra=>{

@@ -3,8 +3,6 @@ import { scheduleRuleText } from '../../i18n/scheduleRuleText'
 import type { ScheduleSpec } from '@rainver/protocol'
 import type { SourceChannel, SourceItem, SourceCapturePolicy, SourceScheduleRule } from '../../types/api'
 
-export type ItemFilter = 'open' | 'new' | 'triaged' | 'selected' | 'ignored'
-
 export const CAPTURE_POLICIES: Array<{ value: SourceCapturePolicy; label: string }> = [
   { value: 'reference_only', label: 'Save reference' },
   { value: 'extract_text', label: 'Extract text' },

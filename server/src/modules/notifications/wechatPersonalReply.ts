@@ -1,4 +1,4 @@
-import { PERSONAL_CONTEXT_MARKED_SQL } from "../agents/personalModelSources.js";
+import { PERSONAL_CONTEXT_MARKED_SQL } from "../agents/modelOutputRelease.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { readRunContextTaint } from "../runs/contextTaint.js";
 import { isTerminalRunStatus } from "../runs/orchestrationResults.js";

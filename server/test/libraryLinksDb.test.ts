@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, expect, it } from "vitest";
 import { PERSONAL_ACCOUNT_READ_ACTION } from "@rainver/protocol";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { createPersonalAssistantSession } from "../src/modules/agents/personalAssistant.js";
 import { personalResumeStale } from "../src/modules/agents/personalModelSources.js";
 import { openSubscriptionWindow } from "../src/modules/sources/channels/subscriptionWindows.js";

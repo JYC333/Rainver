@@ -1,4 +1,5 @@
 import type { SourceItemRow } from "../sourceRepositoryRows.js";
+import { nonBlankStrings, optionalObject, optionalString } from "../../routeUtils/values.js";
 
 export const ARXIV_NEW_PAPERS_CONTENT_PROFILE = "arxiv_new_papers";
 
@@ -12,14 +13,14 @@ export const ARXIV_NEW_PAPERS_PROFILE_GUIDANCE = [
 ];
 
 export function arxivPostProcessingItemMetadataLines(item: SourceItemRow): string[] {
-  const metadata = recordValue(item.metadata_json);
+  const metadata = optionalObject(item.metadata_json);
   if (!metadata) return [];
   const lines: string[] = [];
-  const arxivId = stringValue(metadata.arxiv_id);
-  const version = stringValue(metadata.arxiv_version);
+  const arxivId = optionalString(metadata.arxiv_id);
+  const version = optionalString(metadata.arxiv_version);
   if (arxivId) lines.push(`arXiv: ${arxivId}${version ? ` ${version}` : ""}`);
-  const primaryCategory = stringValue(metadata.primary_category);
-  const categories = stringList(metadata.categories);
+  const primaryCategory = optionalString(metadata.primary_category);
+  const categories = nonBlankStrings(metadata.categories);
   if (primaryCategory || categories.length > 0) {
     const categoryLabels = [
       primaryCategory,
@@ -27,32 +28,14 @@ export function arxivPostProcessingItemMetadataLines(item: SourceItemRow): strin
     ].filter((category): category is string => Boolean(category));
     lines.push(`Categories: ${categoryLabels.join(", ")}`);
   }
-  const publishedAt = stringValue(metadata.published_at);
-  const updatedAt = stringValue(metadata.updated_at);
+  const publishedAt = optionalString(metadata.published_at);
+  const updatedAt = optionalString(metadata.updated_at);
   if (publishedAt || updatedAt) {
     lines.push(`Published/updated: ${publishedAt ?? "unknown"} / ${updatedAt ?? "unknown"}`);
   }
-  const doi = stringValue(metadata.doi);
+  const doi = optionalString(metadata.doi);
   if (doi) lines.push(`DOI: ${doi}`);
-  const comment = stringValue(metadata.comment);
+  const comment = optionalString(metadata.comment);
   if (comment) lines.push(`Comment: ${comment.slice(0, 500)}`);
   return lines;
-}
-
-function recordValue(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function stringValue(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
-}
-
-function stringList(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
 }

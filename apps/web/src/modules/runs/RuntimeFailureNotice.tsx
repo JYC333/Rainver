@@ -39,6 +39,7 @@ export function RuntimeFailureNotice({ run, flat = false }: { run: Run; flat?: b
       const copy = host?.capabilities_json?.installations?.[target.runtime_key]?.find(item => item.id === target.installation)
       setReport({ key: !host ? 'unavailable' : host.status !== 'online' ? 'offline' : !copy ? 'copy_missing'
         : target.backend_mode === 'model_provider' ? 'provider_bound'
+        : copy.native_account?.disabled ? 'account_disabled' : copy.native_account?.identity_mismatch ? 'account_mismatch' : copy.native_account?.identity_unconfirmed ? 'account_unconfirmed'
         : copy.logged_in === true ? 'reported_signed_in' : copy.logged_in === false ? 'reported_signed_out' : 'unconfirmed',
         host: host?.name, at: host?.last_heartbeat_at })
     } catch (caught) {

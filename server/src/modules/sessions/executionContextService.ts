@@ -1,4 +1,5 @@
-import { hasQueuedRoomMessage, lockRoomConversationQueue } from "../rooms/messageQueue.js";
+import { baseInstallation } from "@rainver/protocol";
+import { hasQueuedRoomMessage, lockRoomConversationQueue } from "../rooms/messageQueueState.js";
 import { ConversationExecutionContextError } from "./executionContextError.js";
 export { ConversationExecutionContextError } from "./executionContextError.js";
 import { prepareConversationParticipants } from "./conversationParticipantSelection.js";
@@ -23,6 +24,7 @@ import type {
   ConversationRuntimeSelection,
   ConversationRuntimeChoice,
 } from "@rainver/protocol";
+import { installationName, reportedAccountLabel } from "../hosts/capabilities.js";
 import { isUniqueViolation, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { assertProjectWriter, lockProjectAudience } from "../projects/access.js";
 import { PgHostRepository } from "../hosts/repository.js";
@@ -30,7 +32,7 @@ import type { ServerConfig } from "../../config.js";
 import { hostProviderProxyBaseUrl, PROVIDER_PROXY_UNREACHABLE } from "../runs/hostProviderProxyAddress.js";
 import {locationIsOnline,profileForConversationWorkspace,runtimeAvailability,hostInstallationAvailability} from "./executionRuntimeAvailability.js";
 export {locationIsOnline} from "./executionRuntimeAvailability.js";
-import {rebindConversationRuntime} from "../hosts/conversationRuntimeBindings.js";
+import {rebindConversationRuntime} from "../hosts/conversationAccountBinding.js";
 import { pinnedConversationProviderUsable, sameBackend } from "./conversationBackendChange.js";
 import { PgHostThreadRepository } from "../hosts/threadRepository.js";
 import { getRuntimeAdapterSpec } from "../runtimeAdapters/index.js";
@@ -177,7 +179,7 @@ export class ConversationExecutionContextService {
             const existingThread = await repository.getConversationThread(identity.spaceId, session.id, runtime.agent_id);
             if ((runtime.runtime_profile_id !== null && existingBinding.runtime_profile_id !== runtime.runtime_profile_id)
               || existingThread && (existingThread.runtime_key !== runtime.runtime_key
-              || existingThread.runtime_installation !== runtime.runtime_installation)) {
+              || !namesConversationCopy(existingThread, runtime.runtime_installation))) {
               throw new ConversationExecutionContextError(409, "CLI runtime is fixed for this Conversation Agent; start a new Conversation to change it");
             }
             if(existingThread)continue;
@@ -215,7 +217,7 @@ export class ConversationExecutionContextService {
             {
               event: "execution_agent_runtime_initialized",
               eventKey: `execution_agent_runtime:${selectedProfile.agent_id}`,
-              content: `Agent ${selectedProfile.agent_name} joined the Conversation runtime on ${host.name} with ${selectedProfile.runtime_key} (${selectedProfile.runtime_installation}).`,
+              content: `Agent ${selectedProfile.agent_name} joined the Conversation runtime on ${host.name} with ${selectedProfile.runtime_key} (${installationName(host.capabilities_json, selectedProfile.runtime_key, selectedProfile.runtime_installation)}).`,
               details: {
                 execution_host_id: host.id,
                 primary_workspace_mode: primary.kind,
@@ -333,6 +335,12 @@ export class ConversationExecutionContextService {
             "participating" in initialDefault ? savedModelRuntime(participant) : undefined,
           ).selections;
           await backends.saveSessionConfig(identity.spaceId, session.id, participant.agent_id, selections);
+          const cloneDefault = "clone_config" in initialDefault ? initialDefault.clone_config : null;
+          if (cloneDefault) {
+            const clone = reconcileSavedSessionConfig(cloneDefault, option?.session_config_options ?? [], savedModelRuntime(participant)).selections;
+            // Without its model the setting says nothing: the clones follow the Agent.
+            if (clone.some(item => item.category === "model")) await backends.saveCloneConfig(identity.spaceId, session.id, participant.agent_id, clone);
+          }
         }
         const thread = await threads.getOrCreateForConversationAgent({
           executionHostId: host.id,
@@ -584,6 +592,7 @@ export class ConversationExecutionContextService {
         ...(profile.profile_name?.trim() ? { profile_name: profile.profile_name } : {}),
         runtime_key: profile.runtime_key,
         runtime_installation: profile.runtime_installation,
+        ...reportedAccountLabel(host?.capabilities_json, profile.runtime_key, profile.runtime_installation),
         execution_host_id: profile.execution_host_id,
         workspace_mode: profile.workspace_mode,
         workspace_location_id: location?.id ?? null,
@@ -646,6 +655,7 @@ export class ConversationExecutionContextService {
                 runtime_profile_id: null,
                 runtime_key: runtime.runtime_key,
                 runtime_installation: installation.id,
+                ...(installation.native_account ? { account_label: installation.native_account.label } : {}),
                 execution_host_id: target.host_id,
                 workspace_mode: workspace.mode,
                 workspace_location_id: workspace.locationId,
@@ -947,7 +957,7 @@ export class ConversationExecutionContextService {
       : null;
     if (binding && ((runtime.runtime_profile_id !== null && binding.runtime_profile_id !== runtime.runtime_profile_id)
       || thread?.runtime_key !== runtime.runtime_key
-      || thread?.runtime_installation !== runtime.runtime_installation)) {
+      || !thread || !namesConversationCopy(thread, runtime.runtime_installation))) {
       throw new ConversationExecutionContextError(409, "CLI runtime is fixed for this Conversation Agent; start a new Conversation to change it");
     }
   }
@@ -1168,4 +1178,14 @@ function initializedBlockReason(
     return `Pinned CLI runtime for Agent '${unavailable.agentName}' is unavailable${unavailable.reason ? `: ${unavailable.reason}` : ""}`;
   }
   return null;
+}
+
+/**
+ * Whether a request names the copy this conversation runs. Where the
+ * conversation chooses its own account, a client may still hold the account
+ * the choice has since moved on from; the thread's account stands.
+ */
+function namesConversationCopy(thread: { runtime_installation: string; account_choice?: unknown }, installation: string): boolean {
+  return thread.runtime_installation === installation
+    || (Boolean(thread.account_choice) && baseInstallation(thread.runtime_installation) === baseInstallation(installation));
 }

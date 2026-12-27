@@ -1,5 +1,5 @@
 import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} from '@rainver/protocol';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {HttpError} from '../routeUtils/common.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
@@ -14,7 +14,7 @@ export function captureFilingRegistration(definitions:ReadonlyMap<string,Registe
   async authorizeResult(db,raw,a){
    const out=raw as {activity_id:string;object_id:string;target_space_id:string;target_project_id:string};
    await admitFiling(db,{userId:a.on_behalf_of_user_id!,activityId:out.activity_id,targetProjectId:out.target_project_id});
-   if(await contentDecisionFromDb(db,{spaceId:out.target_space_id,userId:a.on_behalf_of_user_id!},'space_object',out.object_id,{includeOversight:false})!=='full')throw hidden();
+   if(await contentRowDecision(db,{spaceId:out.target_space_id,userId:a.on_behalf_of_user_id!},'space_object',out.object_id,{includeOversight:false})!=='full')throw hidden();
   },
   async execute(db,raw,a){const i=raw as OperationInput<'capture.file'>;return new CaptureFilingService(db).file({...target(i,a),title:i.title});},
   classifyError:error=>error instanceof HttpError?markedRefusal(error,'captureFiling'):undefined,

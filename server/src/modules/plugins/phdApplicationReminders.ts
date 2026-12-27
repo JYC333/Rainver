@@ -2,14 +2,14 @@ import type {ServerConfig} from '../../config.js';
 import {operationTransaction} from '../../db/operationTransaction.js';
 import {getDbPool} from '../../db/pool.js';
 import {withTransaction} from '../../db/tx.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {instanceUpdatePending} from '../deployment/drainAdmission.js';
 import {emitProjectNotification} from '../notifications/projectDelivery.js';
 import type {Queryable} from '../routeUtils/common.js';
 import {sessionActor} from '../systemActions/operations/actor.js';
 import {withPluginDb} from './operationDb.js';
 import {lockOperationPluginScope} from './operationEnablement.js';
-import {operationPackageFacts} from './operationRegistry.js';
+import {operationPackageFacts} from './registry.js';
 import {applicationRecipients, phdNoticeKey, phdRecipientAdmitted} from './phdSearchNotices.js';
 import {isPluginProjectBound} from './projectBindings.js';
 import {reopenedTaskAt} from './taskReopening.js';
@@ -111,7 +111,7 @@ async function remind(db: Queryable, config: ServerConfig, recipient: Recipient,
   for (const item of items) {
     if (paused(item.id)) continue;
     const candidate = item.task_id ? taskById.get(item.task_id) : undefined;
-    const task = candidate && await contentDecisionFromDb(db, scope, 'task', candidate.id, {includeOversight: false}) === 'full'
+    const task = candidate && await contentRowDecision(db, scope, 'task', candidate.id, {includeOversight: false}) === 'full'
       ? candidate : undefined;
     const actionable = item.visible && activeItem(item,task);
     const event = item.kind === 'interview' || item.kind === 'meeting';
@@ -209,7 +209,7 @@ async function remind(db: Queryable, config: ServerConfig, recipient: Recipient,
       ORDER BY due_at,id FOR SHARE`,
     [spaceId, projectId, userId, new Date(now.getTime() - dayMs).toISOString(), now.toISOString(), linkedTasks]);
   for (const task of tasks.rows) {
-    if (await contentDecisionFromDb(db, scope, 'task', task.id, {includeOversight: false}) !== 'full') continue;
+    if (await contentRowDecision(db, scope, 'task', task.id, {includeOversight: false}) !== 'full') continue;
     const dueAt = task.due_at.toISOString();
     await deliver(db, scope, [task.id, dueAt, 'task'], 'Project task due',
       `${task.title} · ${task.due_date_only ? dueAt.slice(0, 10) : dueAt}`, {kind: 'task', id: task.id});
@@ -222,6 +222,10 @@ async function deliver(db: Queryable, scope: {spaceId: string; projectId: string
   const existing = await db.query('SELECT id FROM activity_records WHERE space_id=$1 AND aggregate_key=ANY($2::text[])',
     [scope.spaceId, keys.map(key => 'operational_alert:' + key)]);
   if (existing.rows.length) return;
+  // Derived reminders have no runs: only their notice is decided, as the work itself (ADR 0040) — the Project active and
+  // its person still reading it, read now.
+  const {workCapabilityRefusal} = await import('../access/workSubjects.js');
+  if (await workCapabilityRefusal(db, 'phd_reminders', scope.spaceId, scope.projectId, 'notify', scope.userId)) return;
   await emitProjectNotification(db, {projectId: scope.projectId, eventKey: dedupeKey, alert: {...scope, kind, dedupeKey, title, message, sourceTaskId: target.kind === 'task' ? target.id : undefined,
     payload: {reminded_at:scope.now.toISOString(),...(target.kind === 'application' ? {application_id: target.id} : {})}}});
 }

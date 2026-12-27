@@ -1,3 +1,5 @@
+import { isRecord } from "../routeUtils/values.js";
+
 interface StructuredOutputDefinition {
   schema_id: string;
   schema: Record<string, unknown>;
@@ -224,8 +226,4 @@ function matchesType(value: unknown, type: string): boolean {
   if (type === "boolean") return typeof value === "boolean";
   if (type === "string") return typeof value === "string";
   return true;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }

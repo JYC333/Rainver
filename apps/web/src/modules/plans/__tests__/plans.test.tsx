@@ -2,12 +2,13 @@ import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 
-const { plansApiMock } = vi.hoisted(() => ({ plansApiMock: { list: vi.fn() } }))
+const { plansApiMock, allSpacesApiMock } = vi.hoisted(() => ({ plansApiMock: { list: vi.fn() }, allSpacesApiMock: { list: vi.fn() } }))
 
-vi.mock('../../../api/client', () => ({ plansApi: plansApiMock }))
-let activeSpaceId = 'space-1'
-vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId, activeSpaceName: activeSpaceId }) }))
-vi.mock('../../../core/spaceNav', () => ({ SpaceLink: ({ to, children, ...props }: { to: string; children: React.ReactNode }) => <a href={to} {...props}>{children}</a> }))
+vi.mock('../../../api/client', () => ({ plansApi: plansApiMock, allSpacesApi: allSpacesApiMock }))
+let activeSpaceId: string | null = 'space-1'
+const spaces = [{ id: 'space-1', name: 'Lab', type: 'team' }, { id: 'space-2', name: 'Lab', type: 'household' }]
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId, activeSpaceName: activeSpaceId, spaces }) }))
+vi.mock('../../../core/spaceNav', () => ({ SpaceLink: ({ to, spaceId, children, ...props }: { to: string; spaceId?: string; children: React.ReactNode }) => <a href={activeSpaceId ? to : `/spaces/${spaceId}${to}`} {...props}>{children}</a> }))
 
 import PlansPage from '../PlansPage'
 
@@ -27,7 +28,7 @@ describe('PlansPage', () => {
     render(<MemoryRouter><PlansPage /></MemoryRouter>)
     expect(await screen.findByText('Plan Alpha')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /Source task/ })).toHaveAttribute('href', '/tasks/task-1')
-    expect(plansApiMock.list).toHaveBeenCalledWith({ limit: 101, offset: 0 })
+    expect(plansApiMock.list).toHaveBeenCalledWith({ limit: 101, offset: 0 }, { spaceId: 'space-1' })
     expect(screen.queryByRole('button', { name: /New plan/i })).not.toBeInTheDocument()
   })
 
@@ -68,8 +69,22 @@ describe('PlansPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry loading more plans' }))
     expect(await screen.findByText('Plan 100')).toBeVisible()
     expect(screen.getAllByText('Plan 99')).toHaveLength(1)
-    expect(plansApiMock.list).toHaveBeenLastCalledWith({ limit: 101, offset: 100 })
+    expect(plansApiMock.list).toHaveBeenLastCalledWith({ limit: 101, offset: 100 }, { spaceId: 'space-1' })
     expect(screen.queryByRole('button', { name: 'Load more plans' })).not.toBeInTheDocument()
   })
 
+  it('merges the plans of every Space, each opening in its own, and names a Space it could not read', async () => {
+    activeSpaceId = null
+    const plan = (id: string, space_id: string) => ({ id, space_id, name: `Plan ${id}`, source_task_id: `task-${id}` })
+    const page = { limit: 100, offset: 0, total: null, spaces: [{ space_id: 'space-1', status: 'ok', total: null }, { space_id: 'space-2', status: 'failed', total: null }] }
+    allSpacesApiMock.list.mockResolvedValueOnce({ ...page, items: [plan('a', 'space-1')], has_more: true })
+      .mockResolvedValueOnce({ ...page, items: [plan('b', 'space-2')], offset: 100, has_more: false, spaces: [] })
+    render(<MemoryRouter><PlansPage /></MemoryRouter>)
+    expect(await screen.findByRole('link', { name: 'Plan a' })).toHaveAttribute('href', '/spaces/space-1/plans/a')
+    expect(screen.getByRole('alert')).toHaveTextContent('Lab · Family Space')
+    fireEvent.click(screen.getByRole('button', { name: 'Load more plans' }))
+    expect(await screen.findByRole('link', { name: 'Plan b' })).toHaveAttribute('href', '/spaces/space-2/plans/b')
+    expect(allSpacesApiMock.list).toHaveBeenLastCalledWith('plans', { limit: 100, offset: 100 })
+    expect(plansApiMock.list).not.toHaveBeenCalled()
+  })
 })

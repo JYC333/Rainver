@@ -3,7 +3,7 @@ import { describe, it, expect } from 'vitest'
 import { MODULE_REGISTRY } from '../modules/registry'
 import {
   routeScopeForPath, sceneForPath, spaceHref, spacePath, stripSpacePrefix,
-  RAIL_ITEMS, MOBILE_TAB_ITEMS,
+  RAIL_ITEMS, RAIL_GROUPS, SCENES, MOBILE_TAB_ITEMS, ACCOUNT_LINKS,
   settingsSectionForPath, railItemActive,
 } from '../core/navigation'
 
@@ -15,7 +15,7 @@ describe('navigation model', () => {
     ['/instance-settings', 'instance-settings'],
   ])('keeps %s in the %s settings area on desktop and mobile', (path, id) => {
     expect(settingsSectionForPath(path)?.id).toBe(id)
-    expect(RAIL_ITEMS.filter(item => railItemActive(item, path)).map(item => item.id)).toEqual([id])
+    expect(ACCOUNT_LINKS.filter(item => railItemActive(item, path)).map(item => item.id)).toEqual([id])
   })
   it('does not match settings by partial path prefixes', () => {
     expect(settingsSectionForPath('/spaces/s/usage-other')).toBeNull()
@@ -38,54 +38,26 @@ describe('navigation model', () => {
     expect(routeScopeForPath('/spaces/team-1/today')).toBe('space')
   })
 
-  it('puts Home first in the Global Rail and lists the primary destinations', () => {
-    expect(RAIL_ITEMS[0].id).toBe('home')
-    const labels = RAIL_ITEMS.map(i => i.label.toLowerCase())
-    expect(labels).toEqual(expect.arrayContaining([
-      'home', 'inbox', 'information', 'review', 'knowledge', 'tasks', 'projects', 'agents', 'evolution', 'instance settings', 'settings',
-    ]))
-  })
-
-  it('places Evolution after Agents and before Instance Settings without a badge model', () => {
-    const ids = RAIL_ITEMS.map(i => i.id)
-    expect(ids.indexOf('evolution')).toBe(ids.indexOf('agents') + 1)
-    expect(ids.indexOf('instance-settings')).toBe(ids.indexOf('evolution') + 1)
-    const evolution = RAIL_ITEMS.find(i => i.id === 'evolution')
-    expect(evolution?.label).toBe('Evolution')
-    expect(evolution?.to).toBe('/evolution')
-    expect(evolution && 'badge' in evolution).toBe(false)
-  })
-
-  it('marks Home and Settings as user-scoped rail items and the rest as space-scoped', () => {
-    const byId = Object.fromEntries(RAIL_ITEMS.map(i => [i.id, i.scope]))
-    expect(byId.home).toBe('home')
-    expect(byId.settings).toBe('home')
-    expect(byId['instance-settings']).toBe('home')
-    expect(byId.evolution).toBe('home')
-    expect(byId.inbox).toBe('space')
-    // The Information Center replaced the manual Sources rail entry; its routes stay for deep links.
-    expect(byId.source).toBeUndefined()
-    expect(byId.information).toBe('home')
-    expect(byId.review).toBe('space')
-    expect(byId.knowledge).toBe('space')
-  })
-
-  it('keeps Token Usage off the primary rail, reachable from Settings for every member', () => {
-    const usage = RAIL_ITEMS.find(i => i.id === 'usage')
-    const spaceSettings = RAIL_ITEMS.find(i => i.id === 'space-settings')
-    expect(usage).toBeUndefined()
-    expect(spaceSettings?.activePaths).not.toContain('/usage')
-  })
-
-  it('keeps three primary mobile destinations alongside More', () => {
-    expect(MOBILE_TAB_ITEMS.map(i => i.id)).toEqual([
-      'home', 'agent-work', 'projects',
+  it('keeps the three desktop groups in order and the four default phone tabs', () => {
+    expect(RAIL_GROUPS.map(group => group.map(item => item.id))).toEqual([
+      ['home', 'agent-work', 'inbox'],
+      ['projects', 'tasks', 'calendar', 'automations'],
+      ['information', 'library', 'knowledge'],
     ])
+    expect(MOBILE_TAB_ITEMS.map(item => item.id)).toEqual(['home', 'agent-work', 'inbox', 'projects'])
+  })
+
+  it.each([
+    ['/spaces/s/proposals/a', 'inbox'], ['/spaces/s/library/items/a', 'library'], ['/spaces/s/sources', 'information'],
+    ['/spaces/s/projects/p/rooms', 'projects'], ['/spaces/s/today', 'home'],
+    ['/spaces/s/automations', 'automations'], ['/spaces/s/knowledge/wiki', 'knowledge'],
+  ])('activates exactly one primary entry for %s', (path, id) => {
+    expect(RAIL_ITEMS.filter(item => railItemActive(item, path)).map(item => item.id)).toEqual([id])
   })
 
   it('selects a scene per route, ignoring the /spaces/:id prefix', () => {
     expect(sceneForPath('/spaces/x/activity')?.id).toBe('inbox')
-    expect(sceneForPath('/spaces/x/sources')).toBeNull()
+    expect(sceneForPath('/spaces/x/sources')?.id).toBe('information')
     expect(sceneForPath('/spaces/x/proposals')?.id).toBe('review')
     expect(sceneForPath('/spaces/x/projects')).toBeNull()
     expect(sceneForPath('/spaces/x/agents')?.id).toBe('agents')
@@ -102,6 +74,13 @@ describe('navigation model', () => {
     expect(sceneForPath('/home')).toBeNull()
     expect(sceneForPath('/evolution')).toBeNull()
     expect(sceneForPath('/spaces/x/activity')?.id).not.toBe(sceneForPath('/spaces/x/proposals')?.id)
+  })
+
+  it.each(['information', 'library', 'agents'])('keeps the %s sidebar on every page that sidebar opens', id => {
+    // An entry whose page belongs to another scene would swap the whole sidebar and take its other entries away.
+    const scene = SCENES.find(entry => entry.id === id)
+    if (scene?.kind !== 'route') throw new Error('expected route scene')
+    expect(scene.items.map(item => sceneForPath(`/spaces/x${item.to.split('?')[0]}`)?.id)).toEqual(scene.items.map(() => id))
   })
 
   it('does not offer Rooms as a navigation destination', () => {
@@ -131,10 +110,8 @@ describe('spacePath / stripSpacePrefix', () => {
     expect(spacePath('team-1', '/connectors')).toBe('/connectors')
     expect(spaceHref(null, '/connectors')).toBe('/connectors')
     expect(spacePath('team-1', '/instance-settings')).toBe('/instance-settings')
-    expect(spacePath('team-1', '/evolution?asset=asset-1')).toBe('/evolution?asset=asset-1')
+    expect(spacePath('team-1', '/evolution?asset=asset-1')).toBe('/spaces/team-1/evolution?asset=asset-1')
     expect(spacePath('team-1', '/settings#security')).toBe('/settings#security')
-    expect(spacePath('team-1', '/evolutionary?x=1')).toBe('/spaces/team-1/evolutionary?x=1')
-    expect(spacePath('team-1', '/evolution')).toBe('/evolution')
     expect(spacePath('team-1', '/spaces/other/today')).toBe('/spaces/other/today')
     expect(spacePath(null, '/proposals')).toBe('/proposals')
   })

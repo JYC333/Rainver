@@ -19,6 +19,7 @@ import type {
 } from '../types/api'
 import { followTurn, streamTurnParts } from './conversation'
 import { commandReceipt, operationAt } from './operations'
+import { readRun } from './runReads'
 import type { RequestOptions } from './transport'
 import { get, request } from './transport'
 import type { OperationOutput, RunFilePreview, RunLiveInputAvailability, RunLiveInputRequest, RunLiveInputResult } from '@rainver/protocol'
@@ -61,7 +62,7 @@ export const runsApi = {
     if (params.offset !== undefined) q.offset = String(params.offset)
     return get<Run[]>('/runs?' + new URLSearchParams(q))
   },
-  get:    (id: string, options: RequestOptions = {}) => get<Run>(`/runs/${id}`, options),
+  get:    (id: string, options: RequestOptions = {}) => readRun(id, options),
   logicalIO: (id: string, options: RequestOptions = {}) => get<RunLogicalIO>(`/runs/${id}/io`, options),
   status: (id: string, options: RequestOptions = {}) => get<RunStatusOut>(`/runs/${id}/status`, options),
   requestStop: requestRunStop,
@@ -147,11 +148,11 @@ export const authorizationRequestsApi = {
 
 // ── Plans / structured workflow execution ────────────────────────────────
 export const plansApi = {
-  list: (params: { limit?: number; offset?: number } = {}) => {
+  list: (params: { limit?: number; offset?: number } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<PlanSummary[]>(`/plans?${new URLSearchParams(q)}`)
+    return get<PlanSummary[]>(`/plans?${new URLSearchParams(q)}`, options)
   },
   get: (id: string) => get<PlanDetail>(`/plans/${encodeURIComponent(id)}`),
   execute: (id: string, body: PlanExecuteBody, key: string = crypto.randomUUID()) =>

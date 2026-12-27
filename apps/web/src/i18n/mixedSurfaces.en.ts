@@ -1,6 +1,7 @@
 /** UI copy for SecurityPage and conversation action surfaces. */
 export const mixedSurfacesEn = {
   mixed_surfaces: {
+    proposals_intro: 'Changes waiting for a decision. Each one is accepted or rejected in the space it belongs to.',
     code_patch_pending: 'The file update is queued. The proposal remains pending.',
     code_patch_applying: 'The file update is in progress. The proposal remains pending.',
     code_patch_succeeded: 'The files are updated and the decision is complete.',
@@ -53,6 +54,17 @@ export const mixedSurfacesEn = {
       expires: 'expires {{date}}',
       revoke: 'Revoke',
       revoke_other: 'Revoke other sessions',
+    },
+    file_share: {
+      title: 'Share a file with {{project}}',
+      file: 'File', file_name: 'File name', project: 'Project', readers: 'Who will see it', effect: 'After accepting',
+      readers_value: 'Everyone who can read the Project, now and later.',
+      effect_value: 'The file goes into the Project\'s Reading in your name. Versions you add to it later can appear there too.',
+      nothing_yet: 'Nothing is shared until you accept. Only you see this card.',
+      applied: 'Shared. The file is in the Project\'s Reading.',
+      newer_version: 'Not shared: the file has a newer version than the one on this card. Ask again if you want to share that one.',
+      right_lost: 'You can no longer share this file with the Project, so nothing was shared.',
+      status_superseded: 'Not shared · newer version',
     },
     action_preview: {
       continuing_after_accept: '{{action}} Asking the assistant to continue…',

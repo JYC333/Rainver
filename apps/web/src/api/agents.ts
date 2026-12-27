@@ -1,3 +1,4 @@
+import type { CliAccountChoiceSave, ConversationAccountModel, IdleSummarySave } from '@rainver/protocol'
 import type { RuntimeTrial, RuntimeTrialCheck, RuntimeTrialLeft, RuntimeTrialTarget, SpaceAgentRuntimeDefaultTarget } from '@rainver/protocol'
 import { sessionEpoch } from '../lib/sessionResidue'
 import type {
@@ -162,7 +163,7 @@ export const agentsApi = {
   list: (params: Record<string, string> = {}, options: { spaceId?: string } = {}) =>
     get<AgentOut[]>('/agents?' + new URLSearchParams(params), { spaceId: options.spaceId }),
   /** My Agents across every Space the person is in (`GET /me/agents`); each entry carries its own Space. */
-  listMine: (params: { manage?: 'all' | 'manageable'; source?: MyAgentsQuery['source']; limit?: number; offset?: number } = {}, options: RequestOptions = {}) => {
+  listMine: (params: { manage?: 'all' | 'manageable'; source?: MyAgentsQuery['source']; space?: string; limit?: number; offset?: number } = {}, options: RequestOptions = {}) => {
     const query = new URLSearchParams()
     for (const [key, value] of Object.entries(params)) if (value !== undefined) query.set(key, String(value))
     // Person-scoped: never carries the browsed Space, which may be stale or not yet resolved.
@@ -247,6 +248,10 @@ export const agentsApi = {
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { settingsSaved: true })
     }
   },
+  /** What this Agent's clones use in this conversation; null follows the Agent. */
+  saveConversationCloneConfig: async (agentId: string, sessionId: string, clone_config: NonNullable<ConversationBackendCatalog['clone_config']> | null, options: RequestOptions = {}) => {
+    await commandReceipt('conversation.session_config.save', { agent_id: agentId, session_id: sessionId, clone_config }, options.idempotencyKey ?? crypto.randomUUID(), options)
+  },
   /** Moves a started conversation to the backend the person was shown; the caller reads the catalog back. */
   adoptConversationBackend: async (
     agentId: string,
@@ -262,6 +267,17 @@ export const agentsApi = {
     options: RequestOptions = {},
   ) => {
     await commandReceipt('conversation.session_config.save', { ...data, agent_id: agentId }, options.idempotencyKey ?? crypto.randomUUID(), options)
+  },
+  /** Which CLI account this Agent uses in this conversation; the quota read model carries the result. */
+  saveConversationAccountChoice: async (agentId: string, sessionId: string, account_choice: CliAccountChoiceSave, options: RequestOptions = {}) => {
+    await commandReceipt('conversation.session_config.save', { agent_id: agentId, session_id: sessionId, account_choice }, options.idempotencyKey ?? crypto.randomUUID(), options)
+  },
+  /** The confirmed account and a model it offers, saved together. */
+  switchConversationAccountModel: async (agentId: string, sessionId: string, account_model: ConversationAccountModel, options: RequestOptions = {}) => {
+    await commandReceipt('conversation.session_config.save', { agent_id: agentId, session_id: sessionId, account_model }, options.idempotencyKey ?? crypto.randomUUID(), options)
+  },
+  saveConversationIdleSummary: async (agentId: string, sessionId: string, idle_summary: IdleSummarySave, options: RequestOptions = {}) => {
+    await commandReceipt('conversation.session_config.save', { agent_id: agentId, session_id: sessionId, idle_summary }, options.idempotencyKey ?? crypto.randomUUID(), options)
   },
   saveConversationQuotaAutoContinue: async (agentId: string, sessionId: string, enabled: boolean, options: RequestOptions = {}) => {
     await commandReceipt('conversation.session_config.save', {

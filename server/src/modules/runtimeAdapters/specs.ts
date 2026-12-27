@@ -238,10 +238,11 @@ export interface RuntimeAdapterSpec {
     usage_accuracy: "precise" | "estimated" | "unknown";
     /**
      * How long the vendor keeps a prompt cache warm after a request, in
-     * seconds (Claude Code on a subscription: one hour; Codex: OpenAI's
-     * in-memory default, five to ten minutes). A resumed session whose last
-     * request is older rewrites its whole context. Shown as a notice before
-     * sending; never acted on automatically.
+     * seconds (Claude Code on a subscription: one hour; Codex: thirty
+     * minutes). A resumed session whose last request is older rewrites its
+     * whole context. Shown as a notice before sending. Automatic account
+     * choice leaves an account only after it, and an idle summary the person
+     * turned on is made before it (`rooms/idleSummary.ts`).
      */
     prompt_cache_ttl_seconds?: number;
     /**
@@ -513,7 +514,8 @@ export const BUILTIN_RUNTIME_ADAPTER_SPECS: Readonly<Record<RuntimeKey, RuntimeA
     },
     usage: {
       usage_accuracy: "precise",
-      prompt_cache_ttl_seconds: 10 * 60,
+      // OpenAI keeps a GPT-5.6+ prefix at least 30 minutes, refreshed by each read.
+      prompt_cache_ttl_seconds: 30 * 60,
       // `usage_limit_reached`; "You've hit your usage limit. … try again in 2 hours".
       quota_exhausted_patterns: [
         "usage_limit_reached",

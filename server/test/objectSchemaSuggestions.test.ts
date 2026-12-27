@@ -1,8 +1,13 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { describe, expect, it } from "vitest";
 import { scanObjectSchemaSuggestions } from "../src/modules/ontology/objectSchemaSuggestions.js";
 import type { QueryResult, Queryable } from "../src/modules/routeUtils/common.js";
 
 class FakeObjectSchemaSuggestionDb implements Queryable {
+  constructor() {
+    composeDatabaseReadPort(this);
+  }
+
   async query<Row = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<Row>> {
     // Ignore quoted enum/string literals (for example the canonical access
     // predicate's `'summary'` level) while still rejecting raw content column

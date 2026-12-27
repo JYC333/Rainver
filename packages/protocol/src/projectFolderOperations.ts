@@ -1,3 +1,4 @@
+import { ConversationMergeConfigSchema } from './executionWorkspaces.js';
 import { z } from 'zod';
 const id = z.string().trim().min(1).max(36);
 const target = { project_id: id, folder_id: id };
@@ -28,12 +29,14 @@ export const PROJECT_FOLDER_SCHEMAS = {
   'project.folder.execution_config.create': { input: z.object({ ...target,
     repo_type: configFields.repo_type.default(null), tech_stack_json: configFields.tech_stack_json.default([]),
     important_paths_json: configFields.important_paths_json.default([]), forbidden_paths_json: configFields.forbidden_paths_json.default([]),
+    conversation_merge_json: ConversationMergeConfigSchema.nullable().optional(),
     test_commands_json: configFields.test_commands_json.default([]), build_commands_json: configFields.build_commands_json.default([]),
     architecture_boundaries_json: configFields.architecture_boundaries_json.default({}), validation_recipe_id: configFields.validation_recipe_id.default(null),
   }).strict(), output: receipt },
   'project.folder.execution_config.update': { input: z.object({ ...target,
     repo_type: configFields.repo_type.optional(), tech_stack_json: configFields.tech_stack_json.optional(),
     important_paths_json: configFields.important_paths_json.optional(), forbidden_paths_json: configFields.forbidden_paths_json.optional(),
+    conversation_merge_json: ConversationMergeConfigSchema.nullable().optional(),
     test_commands_json: configFields.test_commands_json.optional(), build_commands_json: configFields.build_commands_json.optional(),
     architecture_boundaries_json: configFields.architecture_boundaries_json.optional(), validation_recipe_id: configFields.validation_recipe_id.optional(),
   }).strict(), output: receipt },

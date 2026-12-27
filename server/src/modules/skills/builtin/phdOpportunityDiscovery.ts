@@ -1,4 +1,4 @@
-import type { BuiltinSkillPackage } from "../builtinPackages.js";
+import type { BuiltinSkillPackage } from "../builtinSkillCatalog.js";
 
 export const PHD_OPPORTUNITY_DISCOVERY_VERSION = "1.2.1";
 

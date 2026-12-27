@@ -362,13 +362,39 @@ describe('ConversationTurn states', () => {
       <ConversationTurn turn={turn('failed', [reported, { type: 'text', index: 1, text: 'Could not read.' }])} />)
     // A failed tool call's detail is expandable. Open it.
     fireEvent.click(screen.getByText('read'))
-    // Shown as the runtime summarised it — the code block tokenizes, so this
-    // reads the whole text. Serialising a summary as JSON would wrap it in
-    // quotes and escape it, which is what the AI SDK's object assumption does
-    // to this repository's summary strings.
-    expect(container.textContent).toContain('path=/a.ts, limit=100')
-    expect(container.textContent).not.toContain('"path=/a.ts, limit=100"')
+    // Shown as the runtime summarised it. Serialising a summary as JSON would
+    // wrap it in quotes and escape it.
+    expect([...container.querySelectorAll('pre')].map(text => text.textContent)).toEqual(['path=/a.ts, limit=100', '42 lines'])
+  })
 
+  it('shows each step exactly the text that was reported for it, and never runs it', () => {
+    const step = (index: number, input: string, output: string): TurnPart => ({ ...tool(index, `step ${index}`, 'succeeded'), kind: 'execute', input, output })
+    // Two results of one shape: the same length and the same ends, another id in between.
+    const pad = 'x'.repeat(200)
+    const first = step(0, 'cat a', `${pad}\nid: 11111111\n${pad}`), second = step(1, 'cat b', `${pad}\nid: 22222222\n${pad}`)
+    const spaced = step(2, '  if x:\n\tpass', `\n  two  spaces\n\n\n\ttab\r\n${'wide '.repeat(2000)}\n`)
+    const markup = step(3, '<script>window.ran = true</script>', '<img src=x onerror="window.ran = true"> &amp; **bold** \u001b[31mred')
+    const { container } = show(<ConversationTurn turn={turn('failed', [first, second, spaced, markup])} />)
+    const texts = () => [...container.querySelectorAll('pre')].map(text => text.textContent)
+    fireEvent.click(screen.getByText('Tools'))
+    expect(texts()).toEqual([])
+    for (const part of [first, second, spaced, markup]) fireEvent.click(screen.getByText((part as ToolCallTurnPart).name))
+    expect(texts()).toEqual([first, second, spaced, markup].flatMap(part => [(part as ToolCallTurnPart).input, (part as ToolCallTurnPart).output]))
+    expect(container.querySelector('pre code *')).toBeNull()
+  })
+
+  it('follows an open step as its output arrives', () => {
+    const at = (state: RunTurn['state'], more: Partial<ToolCallTurnPart>) => <MemoryRouter><ConversationTurn turn={turn(state, [{ ...tool(0, 'build', 'running'), input: 'make', ...more }])} /></MemoryRouter>
+    const { container, rerender } = render(at('working', {}))
+    const texts = () => [...container.querySelectorAll('pre')].map(text => text.textContent)
+    fireEvent.click(screen.getByText('build'))
+    expect(texts()).toEqual(['make'])
+    rerender(at('working', { output: 'one\n' }))
+    expect(texts()).toEqual(['make', 'one\n'])
+    rerender(at('failed', { output: 'one\ntwo…', status: 'failed' }))
+    expect(texts()).toEqual(['make', 'one\ntwo…'])
+    expect(screen.getByText(/Output is incomplete/)).toBeInTheDocument()
+    expect(screen.getByText('Tool failed')).toBeInTheDocument()
   })
 
   it('does not append run navigation to a completed conversation turn', () => {

@@ -1,3 +1,5 @@
+import { sessionsModule } from "../src/modules/sessions/index.js";
+import { RecentConversationPageSchema } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentAttentionConversationSchema, AgentAttentionResultPageSchema } from "@rainver/protocol";
@@ -53,6 +55,27 @@ async function taskOwning(...runs: string[]) {
 }
 
 describe("Agent attention conversation and results reads", () => {
+  it("pages Recent through one scoped read and never restores a private direct session", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const first = await directSession("First"), second = await directSession("Second"), hidden = await directSession("Private");
+    await db.pool.query("UPDATE sessions SET updated_at=now() - interval '1 day' WHERE id=$1", [first]);
+    await db.pool.query(`UPDATE sessions SET metadata_json='{"private_participant":true}' WHERE id=$1`, [hidden]);
+    __setAuthIdentityForTests({ spaceId: space, userId: user });
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [sessionsModule]);
+    try {
+      const get = (query: string) => app.inject({ method: "GET", url: "/api/v1/sessions/directory/recent?" + query });
+      const read = async (query: string) => RecentConversationPageSchema.parse((await get(query)).json());
+      const head = await read("limit=1"), tail = await read("limit=1&offset=1");
+      expect(head).toMatchObject({ total: 2, items: [{ id: second }], user_id: user, space_id: space });
+      expect(tail).toMatchObject({ list_version: head.list_version, items: [{ id: first }] });
+      expect((await read("session_id=" + hidden)).items).toEqual([]);
+      expect((await get("limit=0")).statusCode).toBe(422);
+      expect((await get("session_id=a&session_id=b")).statusCode).toBe(422);
+      await db.pool.query("UPDATE sessions SET updated_at=now() WHERE id=$1", [first]);
+      expect((await read("limit=1")).list_version).not.toBe(head.list_version);
+    } finally { await app.close(); }
+  });
+
   it("returns only a Task conversation's own questions and Runs, newest first on stable server pages", async (ctx) => {
     if (!db.available) return ctx.skip();
     const here = await directSession("Here"), elsewhere = await directSession("Elsewhere");

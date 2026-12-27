@@ -139,7 +139,7 @@ describe('a tab names the browser account it was loaded for', () => {
     expect(sessionStorage.getItem('rainver:conversation-draft:v1:room-1')).toBeNull()
     expect(dropped).toHaveBeenCalledTimes(1)
     expect(streamSignal?.aborted).toBe(true)
-    await expect(accountFetch('/api/v1/projects/p/updates/stream')).rejects.toMatchObject({ status: 409, code: 'account_switched' })
+    await expect(accountFetch('/api/v1/me/project-updates/stream?watch=s%3Ap')).rejects.toMatchObject({ status: 409, code: 'account_switched' })
     // Shared storage is the switching tab's to clear; clearing it here could erase the next person's.
     expect(localStorage.getItem('rainver:next-person-state')).toBe('written by the tab that switched')
     // A keepalive write sent while unloading still names Ada, so the server refuses it rather than writing as the new account.

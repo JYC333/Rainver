@@ -1,3 +1,4 @@
+import { coreDataToolDescriptor } from "../plugins/coreDataToolDescriptors.js";
 import type {ServerConfig} from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { operationPluginEnabled } from "../plugins/operationEnablement.js";
@@ -26,7 +27,7 @@ export async function buildRunToolGrants(
   const enabledNow=(pluginId:string)=>{if(!pluginEnabled.has(pluginId))pluginEnabled.set(pluginId,operationPluginEnabled(context!.db,pluginId,context!.spaceId,context!.userId!,context!.config));return pluginEnabled.get(pluginId)!;};
   if(context?.userId)for(const d of registry.values())if(d.id.startsWith('plugin.')&&declared.has(d.id)&&allowed.has(d.id)&&d.allowed_actor_types.includes('agent')&&await enabledNow(d.id.split('.')[1]!))enabled.add(d.id);
   // A core sensitive tool (ADR 0032) is a candidate only where its owning module makes it available.
-  if(context?.userId)for(const d of registry.values()){const core=coreDataTool(d.id);if(core&&declared.has(d.id)&&allowed.has(d.id)&&d.allowed_actor_types.includes('agent')&&await core.available(context.db,{spaceId:context.spaceId,userId:context.userId,sessionId:context.sessionId??null,runId:context.runId??null}))enabled.add(d.id);}
+  if(context?.userId)for(const d of registry.values()){const core=coreDataTool(context.db, d.id);if(core&&declared.has(d.id)&&allowed.has(d.id)&&d.allowed_actor_types.includes('agent')&&await core.available(context.db,{spaceId:context.spaceId,userId:context.userId,sessionId:context.sessionId??null,runId:context.runId??null}))enabled.add(d.id);}
   // Personal/sensitive tools are absent (names included) unless scenario and data-side consent admit them (ADR 0030).
   const admitted=context?await admitPluginDataTools(context.db,context.config,[...enabled],{spaceId:context.spaceId,scenario:context.scenario}):new Set<string>();
   for(const id of [...enabled])if(!admitted.has(id))enabled.delete(id);
@@ -43,7 +44,7 @@ export async function buildRunToolGrants(
   const grants: RunToolGrant[] = [...registry.values()]
     .filter(
       (definition) =>
-        (!(definition.id.startsWith("plugin.")||coreDataTool(definition.id)||definition.id==="source.gmail.delegated.read")||enabled.has(definition.id)) &&
+        (!(definition.id.startsWith("plugin.")||coreDataToolDescriptor(definition.id)||definition.id==="source.gmail.delegated.read")||enabled.has(definition.id)) &&
         definition.id !== "authorization.request" &&
         declared.has(definition.id) &&
         allowed.has(definition.id) &&

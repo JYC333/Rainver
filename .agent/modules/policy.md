@@ -80,7 +80,10 @@ without a second Run grant merely to submit the proposal. The owning Sources
 check proves the current user-message/goal/Agent/Session/Project/cycle binding;
 only `source.channel.propose_activation` receives that request-only exception.
 Activation still requires the canonical proposal applier or an independently
-existing human grant. See [Source Goals](../architecture/SOURCE_GOALS.md#source-setup-confirmation).
+existing human grant. Source Goal authorization joins the caller's transaction
+for its audit and uses the original server configuration to resolve policies.
+An unavailable mandatory audit aborts approval. Best-effort connection audits
+use a savepoint so a failed audit insert leaves the business transaction usable. See [Source Goals](../architecture/SOURCE_GOALS.md#source-setup-confirmation).
 
 ## Key Models
 
@@ -314,7 +317,7 @@ registered policy mappings.
   callers cannot directly spawn agent-origin child Runs. The service checks
   same-space group membership, active statuses, parent Run agent identity, root
   lineage and capacity.
-- `agent.wait_for_results`, `agent.list_runs` and `agent.cancel_run` use
+- `agent.wait_for_results`, `agent.list_runs`, `agent.cancel_run` and `agent.message_run` use
   [`runtime.execute`](#wired-enforcement-points) via `declared_resource`.
   Waiting is limited to dependencies in the same Space and Room and can
   park the calling Run until they reach a terminal state.
@@ -456,9 +459,7 @@ forwards the executor's status and body.
   proposal status. Hooks, payload validation and domain checks can still stop
   application. For example, the [Gmail monitor](../../server/src/modules/sources/gmail/gmailMonitors.ts)
   and [digest](../../server/src/modules/sources/gmail/gmailDigests.ts) appliers
-  recheck `ownerCardDecision`, owner identity and private visibility. The registered
-  [withdrawn Gmail check](../../server/src/modules/sources/gmail/gmailPrivateCheck.ts)
-  refuses acceptance even for its owner.
+  recheck `ownerCardDecision`, owner identity and private visibility.
 
 ### Memory placement
 Private memory is valid in any Space. Apply requires `owner_user_id` and
@@ -674,7 +675,7 @@ resource type for `runtime.execute`. The request fields vary by caller.
 |---|---|---|---|
 | [Run execution](../../server/src/modules/runs/orchestrationService.ts), including manual Runs | `run`, `run.id` | `runtime`, `run.runtime_key ?? "default"` | `runtime_key`, `command_source`, `risk_level`, `required_sandbox_level` |
 | [Automation preflight](../../server/src/modules/automations/service.ts) (simulation only) | `run`, `null` | `agent`, `agentId` | `runtime_key`, `trigger_origin`, `agent_status`, `risk_level` |
-| [Room dispatch](../../server/src/modules/systemActions/systemActionDispatcher.ts) for `agent.wait_for_results`, `agent.list_runs`, `agent.cancel_run` | `agent`, `run.agent_id` | `run`, `run.id` (calling Run) | `action_id` and `tool_name` both carry the System Action ID |
+| [Room dispatch](../../server/src/modules/systemActions/systemActionDispatcher.ts) for `agent.wait_for_results`, `agent.list_runs`, `agent.cancel_run`, `agent.message_run` | `agent`, `run.agent_id` | `run`, `run.id` (calling Run) | `action_id` and `tool_name` both carry the System Action ID |
 
 Run execution and Room dispatch set `run_id` to `run.id`. Preflight omits it.
 Run execution and preflight omit `tool_name`. All three paths omit
@@ -803,7 +804,8 @@ requires an audit transaction and `proposal_id` to accept `satisfiedApprovalRule
 10. `ruleRuntimeExecuteRiskLevel` — allow `runtime.execute` at any valid
     `risk_level`, including `critical`. Missing or invalid risk falls through
     to the medium-risk allow default.
-11. `ruleRunSpawnChild` — deny missing or invalid required context, self-targeting,
+11. `ruleRunSpawnChild` — deny missing or invalid required context, self-targeting without the
+    service's `independent_clone` finding ([clones](agents.md#own-clones)),
     inactive groups, agents or members, wider authority, or exceeded hard limits
     on depth, fanout, turns or concurrency. Soft budget overruns alone still allow.
 12. `ruleRetrievalToolCall` — allow `RETRIEVAL_TOOL_ACTIONS` only with an enabled

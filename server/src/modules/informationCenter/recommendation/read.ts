@@ -1,7 +1,8 @@
 import { InformationRecommendationPreferencesQuerySchema, type InformationRecommendationPreferences } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
 import { HttpError, type Pool } from "../../routeUtils/common.js";
-import { assertInformationScope, readableCopies, readableTopics, weightTopics } from "../readModel.js";
+import { assertInformationScope, readableTopics, weightTopics } from "../readModel.js";
+import { readableCopies } from "../resultCopies.js";
 import { keyHash, recommendationState, type PreferenceEntry } from "./preferences.js";
 
 /**

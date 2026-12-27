@@ -19,7 +19,7 @@ import { proposalRevisionSql } from "../../proposals/proposalRevision.js";
 import { hidden, OperationError, OperationRefusal } from "../../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../../systemActions/operations/types.js";
 import { lockActivePerson } from "../../access/activePerson.js";
-import { lockGmailOwner } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailOwnerLock.js";
 import { identicalGmailMonitor } from "./gmailMonitorCriteria.js";
 import { gmailMonitorCardSummary } from "./gmailMonitorProposal.js";
 

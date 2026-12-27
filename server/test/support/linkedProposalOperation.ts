@@ -1,7 +1,8 @@
 import {randomUUID} from 'node:crypto';
 import {withQueryableTransaction,type Queryable,type SpaceUserIdentity} from '../../src/modules/routeUtils/common.js';
 import {sessionActor} from '../../src/modules/systemActions/operations/actor.js';
-import {fingerprint,record,requestScope,reserve} from '../../src/modules/systemActions/operations/repository.js';
+import { record, requestScope, reserve } from "../../src/modules/systemActions/operations/repository.js";
+import { fingerprint } from "../../src/modules/systemActions/operations/requestIdentity.js";
 /** Test-only mapping through the real P1 request writer. No production mappings. */
 export async function linkProposalOperation(db:Queryable,identity:SpaceUserIdentity,id:string){
  const proposal=(await db.query('SELECT payload_json,proposal_type,project_id FROM proposals WHERE id=$1 AND space_id=$2',[id,identity.spaceId])).rows[0] as {payload_json:unknown;proposal_type:string;project_id:string|null};

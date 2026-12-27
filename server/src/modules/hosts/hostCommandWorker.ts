@@ -2,16 +2,17 @@ import {z} from 'zod';
 import type {HostCommandInnerFrame,HostCommandKind,PolicyActionId} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {getDbPool,type Pool} from '../../db/pool.js';
-import {tryWithDedicatedSessionAdvisoryLock} from '../../db/advisoryLock.js';
+import {tryWithJobAdvisoryLock} from '../jobs/jobLock.js';
 import {HttpError,withQueryableTransaction,type Queryable} from '../routeUtils/common.js';
 import {withPolicyAuditRecovery} from '../policy/auditWriter.js';
 import {enforce} from '../policy/service.js';
 import {loadActionRegistry} from '../policy/actionRegistry.js';
 import {JobDeferredError,type JobEnvelopeForHandler,type JobHandlerRegistry} from '../jobs/handlerRegistry.js';
 import {assertCurrentActor,sessionActor} from '../systemActions/operations/actor.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {sharedHostConnectionRegistry,type HostCommandAnswer} from './connectionRegistry.js';
 import {hostInstallationIds} from './capabilities.js';
+import {managedVersionOf} from './runtimeEligibility.js';
 import {recordHostRuntimeChange,refreshHostUsage} from './usageService.js';
 import {ImportedSessionService} from '../importedSessions/service.js';
 import {
@@ -19,6 +20,7 @@ import {
   type HostCommandEffect,type HostCommandIntent,
 } from './hostCommands.js';
 import {createHash} from 'node:crypto';
+import { stringOrNull } from '../routeUtils/values.js';
 
 /**
  * Performs one committed Host command (`hostCommands.ts`), outside every
@@ -31,7 +33,8 @@ import {createHash} from 'node:crypto';
  * `needs_attention`, never success.
  */
 type Registry=typeof sharedHostConnectionRegistry;
-type InnerWithoutId=HostCommandInnerFrame extends infer F?F extends {request_id:string}?Omit<F,'request_id'>:never:never;
+/** A verification command is journaled too, but no person issues one: its merge asks for it (`runs/verification/hostCommandExecutor.ts`). */
+type InnerWithoutId=Exclude<HostCommandInnerFrame,{type:'command_run'}> extends infer F?F extends {request_id:string}?Omit<F,'request_id'>:never:never;
 interface Settlement{
   ok:boolean;result:Record<string,unknown>;error:string|null;
   /**
@@ -76,9 +79,7 @@ const UNKNOWN_ANSWERS=new Set(['host_timeout','host_disconnected','install_timed
 /** A history import's transport losses (`requestAmbientImport`): the Host's listing is unknown. */
 const AMBIENT_TRANSPORT_LOSSES=new Set(['host_disconnected','host_timeout','ambient_import_timed_out']);
 
-const managedVersionOf=(installation:unknown)=>typeof installation==='string'&&installation.startsWith('managed:')?installation.slice('managed:'.length):null;
 const frozen=<T=string>(intent:HostCommandIntent,key:string)=>intent.frozen_json[key] as T;
-const str=(value:unknown)=>typeof value==='string'?value:null;
 export const hostCommandFingerprint=(inner:InnerWithoutId)=>createHash('sha256').update(canonical(inner)).digest('hex');
 
 async function hostReportsCommandReceipts(db:Queryable,hostId:string):Promise<boolean>{
@@ -90,7 +91,7 @@ async function hostReportsCommandReceipts(db:Queryable,hostId:string):Promise<bo
 function settlementOf(frame:Record<string,unknown>):Settlement{
   const {type:_type,request_id:_request,...result}=frame;
   const ok=frame.ok===true;
-  return {ok,result,error:ok?null:str(frame.error)??'host_command_failed'};
+  return {ok,result,error:ok?null:stringOrNull(frame.error)??'host_command_failed'};
 }
 
 const tool=(policy:PolicyActionId,inner:(intent:HostCommandIntent)=>InnerWithoutId,settle:KindHandler['settle']):KindHandler=>({repeatable:false,journal:true,policy,inner,settle});
@@ -100,12 +101,12 @@ export const HOST_COMMAND_HANDLERS:Record<HostCommandKind,KindHandler>={
     async(db,intent,{result})=>{
       const before=frozen<string|null>(intent,'before_version');
       await recordHostRuntimeChange(db,{hostId:intent.host_id,runtimeKey:frozen(intent,'runtime_key'),action:before?'upgrade':'install',fromVersion:before,toVersion:managedVersionOf(result.installation),actorUserId:intent.user_id});
-      return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:str(result.installation)};
+      return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:stringOrNull(result.installation)};
     }),
   runtime_uninstall:tool('host.manage',intent=>({type:'uninstall_tool',runtime_key:frozen(intent,'runtime_key'),version:frozen(intent,'version')}),
     async(db,intent,{result})=>{
       await recordHostRuntimeChange(db,{hostId:intent.host_id,runtimeKey:frozen(intent,'runtime_key'),action:'remove',fromVersion:frozen(intent,'version'),toVersion:null,actorUserId:intent.user_id});
-      return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:str(result.installation)};
+      return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:stringOrNull(result.installation)};
     }),
   runtime_own_update:tool('host.manage',intent=>{
     const release=intent.frozen_json.release;
@@ -113,9 +114,9 @@ export const HOST_COMMAND_HANDLERS:Record<HostCommandKind,KindHandler>={
     return {type:'update_own_tool',runtime_key:frozen(intent,'runtime_key'),...(release===undefined?{}:{release})} as InnerWithoutId;
   },
     async(db,intent,{result})=>{
-      const from=str(result.from_version),to=str(result.to_version),changed=!(from!==null&&from===to);
+      const from=stringOrNull(result.from_version),to=stringOrNull(result.to_version),changed=!(from!==null&&from===to);
       if(changed)await recordHostRuntimeChange(db,{hostId:intent.host_id,runtimeKey:frozen(intent,'runtime_key'),action:'upgrade',fromVersion:from,toVersion:to,actorUserId:intent.user_id});
-      return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:str(result.installation),from_version:from,to_version:to,changed};
+      return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:stringOrNull(result.installation),from_version:from,to_version:to,changed};
     }),
   runtime_managed_update:tool('host.manage',intent=>({type:'managed_cli',runtime_key:frozen(intent,'runtime_key'),operation:frozen(intent,'operation')} as InnerWithoutId),
     async(db,intent,{result})=>managedCliSettle(db,intent,result,'upgrade')),
@@ -125,8 +126,10 @@ export const HOST_COMMAND_HANDLERS:Record<HostCommandKind,KindHandler>={
     async(db,intent,{result})=>{
       if(frozen(intent,'variant')==='managed_cli')return managedCliSettle(db,intent,result,'rollback');
       await recordHostRuntimeChange(db,{hostId:intent.host_id,runtimeKey:frozen(intent,'runtime_key'),action:'rollback',fromVersion:frozen<string|null>(intent,'before_version'),toVersion:managedVersionOf(result.installation),actorUserId:intent.user_id});
-      return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:str(result.installation)};
+      return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:stringOrNull(result.installation)};
     }),
+  runtime_account:tool('host.manage',intent=>({type:'native_account',runtime_key:frozen(intent,'runtime_key'),installation:frozen(intent,'installation'),operation:frozen(intent,'operation')} as InnerWithoutId),
+    async(_db,intent,{result})=>({host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,action:frozen<{action:string}>(intent,'operation').action,installation:stringOrNull(result.installation)})),
   ordinary_tool_install:tool('host.manage',ordinaryInner,ordinarySettle),
   ordinary_tool_register:tool('host.manage',ordinaryInner,ordinarySettle),
   ordinary_tool_remove:tool('host.manage',ordinaryInner,ordinarySettle),
@@ -140,7 +143,7 @@ export const HOST_COMMAND_HANDLERS:Record<HostCommandKind,KindHandler>={
   },
   workspace_register:{repeatable:false,journal:true,policy:'host.workspace.register',
     inner:intent=>({type:'workspace_register',path:frozen(intent,'path'),project_id:frozen(intent,'project_id'),name:frozen(intent,'name')}),
-    async settle(_db,_intent,{result}){return {workspace_id:str(result.workspace_id),display_path:str(result.display_path)};},
+    async settle(_db,_intent,{result}){return {workspace_id:stringOrNull(result.workspace_id),display_path:stringOrNull(result.display_path)};},
   },
   runtime_usage_refresh:{repeatable:true,journal:false,policy:'host.manage',
     async run(pool,_config,intent,hosts){
@@ -182,7 +185,7 @@ export const HOST_COMMAND_HANDLERS:Record<HostCommandKind,KindHandler>={
  * - something committed and then an error: `needs_attention`, with the report.
  */
 export function ambientDelivery(report:Record<string,unknown>):Delivery{
-  const error=str(report.error);
+  const error=stringOrNull(report.error);
   if(error===null)return {sent:true,answered:true,settlement:{ok:true,result:report,error:null}};
   const committed=Number(report.sessions_written??0)>0||Number(report.marked_gone??0)>0;
   if(!committed&&error==='host_offline')return {sent:false,answered:false};
@@ -205,16 +208,16 @@ async function ordinarySettle(_db:Queryable,intent:HostCommandIntent,{result}:Se
   return {host_id:intent.host_id,tool_id:frozen<{tool_id:string}>(intent,'operation').tool_id,ok:true,error:null,tool:result.tool??null};
 }
 async function managedCliSettle(db:Queryable,intent:HostCommandIntent,result:Record<string,unknown>,action:'upgrade'|'rollback'){
-  const from=str(result.from_version),to=str(result.to_version);
+  const from=stringOrNull(result.from_version),to=stringOrNull(result.to_version);
   if(from!==to)await recordHostRuntimeChange(db,{hostId:intent.host_id,runtimeKey:frozen(intent,'runtime_key'),action,fromVersion:from,toVersion:to,actorUserId:intent.user_id});
-  return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:str(result.installation),from_version:from,to_version:to};
+  return {host_id:intent.host_id,runtime_key:frozen(intent,'runtime_key'),ok:true,error:null,installation:stringOrNull(result.installation),from_version:from,to_version:to};
 }
 
 /** An unjournaled send through the registry's existing request for that frame. */
 async function sendBare(hosts:Registry,hostId:string,inner:InnerWithoutId):Promise<{sent:boolean;frame:Record<string,unknown>}>{
   let answer:Record<string,unknown>;
   switch(inner.type){
-    case 'install_tool':case 'uninstall_tool':case 'rollback_tool':case 'update_own_tool':case 'managed_cli':{
+    case 'install_tool':case 'uninstall_tool':case 'rollback_tool':case 'update_own_tool':case 'managed_cli':case 'native_account':{
       const {type,...payload}=inner;answer={type:'tool_result',...await hosts.requestToolAction(hostId,type,payload as never)};break;
     }
     case 'ordinary_tool_request':{const {type:_t,...payload}=inner;answer={type:'ordinary_tool_result',...await hosts.requestOrdinaryTool(hostId,payload as never)};break;}
@@ -222,7 +225,7 @@ async function sendBare(hosts:Registry,hostId:string,inner:InnerWithoutId):Promi
     case 'workspace_register':answer={type:'workspace_register_result',...await hosts.registerHostWorkspace(hostId,{path:inner.path,projectId:inner.project_id,name:inner.name})};break;
     case 'agent_profiles_reset':answer={type:'managed_workspace_result',...await hosts.resetAgentHostProfiles(hostId,inner.agent_id)};break;
   }
-  const error=str(answer.error);
+  const error=stringOrNull(answer.error);
   // Refused before a frame left: no connection, or an operation already running on that copy or tool.
   const notSent=answer.ok!==true&&(error==='host_offline'||/already in progress/.test(error??''));
   return {sent:!notSent,frame:answer};
@@ -246,10 +249,10 @@ async function deliver(pool:Pool,config:ServerConfig,intent:HostCommandIntent,jo
   }
   const bare=await sendBare(hosts,intent.host_id,inner);
   if(!bare.sent){
-    const error=str(bare.frame.error);
+    const error=stringOrNull(bare.frame.error);
     return error==='host_offline'?{sent:false,answered:false}:{sent:false,answered:true,terminal:{status:'failed',code:'host_command_busy',detail:error}};
   }
-  if(bare.frame.ok!==true&&UNKNOWN_ANSWERS.has(str(bare.frame.error)??''))return {sent:true,answered:false};
+  if(bare.frame.ok!==true&&UNKNOWN_ANSWERS.has(stringOrNull(bare.frame.error)??''))return {sent:true,answered:false};
   return {sent:true,answered:true,settlement:settlementOf(bare.frame)};
 }
 
@@ -319,7 +322,7 @@ export async function wakeHostCommandsForHost(db:Queryable,hostId:string):Promis
 export async function executeHostCommand(config:ServerConfig,id:string,job:JobEnvelopeForHandler,hosts:Registry=sharedHostConnectionRegistry):Promise<Record<string,unknown>>{
   if(!config.databaseUrl)throw new Error('Host commands require a database');
   const pool=getDbPool(config.databaseUrl);
-  const locked=await tryWithDedicatedSessionAdvisoryLock(pool,`host-command:${id}`,async()=>{
+  const locked=await tryWithJobAdvisoryLock(pool,`host-command:${id}`,async()=>{
     let intent=await loadHostCommand(pool,id);
     if(!intent||intent.job_id!==job.job_id||intent.user_id!==job.user_id||intent.space_id!==job.space_id)throw new HostCommandLeaseLost('Host command does not own this Job');
     if(!['pending','dispatched'].includes(intent.status))return {intent_id:id,status:intent.status};

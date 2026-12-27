@@ -1,18 +1,20 @@
-import type { HostDaemonFrame, HostServerFrameOf } from "@rainver/protocol";
-import { LOGIN_TERMINAL_COLS, LOGIN_TERMINAL_ROWS } from "@rainver/protocol";
+import type { HostDaemonFrame, HostDaemonFrameOf, HostServerFrameOf } from "@rainver/protocol";
+import { installationAccountId, isOwnInstallation, LOGIN_TERMINAL_COLS, LOGIN_TERMINAL_ROWS } from "@rainver/protocol";
 import { spawn, type ChildProcess } from "node:child_process";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { managedNativeCommand, loggedIn, OWN_INSTALLATION, readToolManifestSync, renderManagedLoginCommand, toolsDir, type ToolLoginSpec, type ToolStateBoundary, renderManagedCommand } from "./tools.js";
+import { ANTIGRAVITY_RUNTIME, antigravityUnifiedSession, antigravityUsesFiles } from "./antigravityLogin.js";
+import { accountIsolationProblem, accountProbesDone, holdAccountForLogin, nativeAccountLogin } from "./nativeAccounts.js";
+import { childProcessGroups, settleProcessGroup } from "./processGroup.js";
+import { accountProcessEnv, installationHome, managedNativeCommand, loggedIn, readToolManifestSync, renderManagedLoginCommand, toolsDir, type ToolLoginSpec, type ToolStateBoundary, renderManagedCommand } from "./tools.js";
 import { parseAcpAuthMethods } from "./acpProbe.js";
 import { holdRuntimeKey, resolveAcpLaunch, substituteCwd } from "./execution.js";
 import { terminalAuthAvailable, ptyArgv } from "./terminalAuth.js";
 import { get as httpGet } from "node:http";
 import { LOGIN_CALLBACK_URL_MAX_CHARS, parseLoopbackCallbackUrl, supportsGuidedLogin } from "@rainver/protocol";
-import { clearVendorCredentialEnv } from "./providerBinding.js";
+import { clearStateRootEnv, clearVendorCredentialEnv } from "./providerBinding.js";
 import { probeVersion } from "./capabilities.js";
 import { copyLoginEmbedded } from "./embeddedLogin.js";
-import { openGuidedLogin } from "./guidedLogin.js";
+import { openGuidedLogin, safeLoginDetail } from "./guidedLogin.js";
 import { managedCliEntry } from "./usageProbe.js";
 
 /**
@@ -41,7 +43,7 @@ const sessions = new Map<string, LoginSession>();
 const terminalSessions = new Set<LoginSession>();
 
 function resolveAuthAgentLaunch(frame: LoginOpenFrame): { command: string; args: string[]; env: Record<string, string>; home: string } {
-  if (frame.installation !== OWN_INSTALLATION) {
+  if (!isOwnInstallation(frame.installation)) {
     const manifest = readToolManifestSync(frame.runtime_key, frame.installation);
     if (!manifest) throw new Error(`This daemon does not have ${frame.runtime_key} ${frame.installation} installed.`);
     const command = frame.runtime_key === "codex_cli" ? "codex-acp" : frame.runtime_key === "claude_code" ? "claude-agent-acp" : manifest.command;
@@ -49,22 +51,41 @@ function resolveAuthAgentLaunch(frame: LoginOpenFrame): { command: string; args:
     return { ...resolveAcpLaunch(command, args, frame.installation, frame.runtime_key), home: manifest.home };
   }
   if (!frame.argv?.length) throw new Error("This ACP authentication flow has no launch command");
-  const home = homedir();
+  const home = installationHome(frame.runtime_key, frame.installation);
   const [rawCommand, ...args] = frame.argv.map((arg) => substituteCwd(arg, home));
-  return { ...resolveAcpLaunch(rawCommand!, args, OWN_INSTALLATION, frame.runtime_key), home };
+  return { ...resolveAcpLaunch(rawCommand!, args, frame.installation, frame.runtime_key), home };
 }
 
-function loginAmbient(runtimeKey: string): Record<string, string> {
-  return clearVendorCredentialEnv(process.env, runtimeKey);
+/**
+ * An added account's login is found through `HOME` alone, so the machine's XDG
+ * roots must not redirect it into the machine's own configuration.
+ */
+function loginAmbient(frame: LoginOpenFrame, ambient: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  if (!installationAccountId(frame.installation)) return clearVendorCredentialEnv(ambient, frame.runtime_key);
+  return { ...clearStateRootEnv(ambient, frame.runtime_key), ...accountProcessEnv(frame.runtime_key) };
+}
+
+/** Antigravity's own `login` or `logout`, on the entrypoint the copy's `acp` was found under. */
+function antigravityCommand(frame: LoginOpenFrame, command: string[]) {
+  const launch = resolveAuthAgentLaunch(frame);
+  if (launch.args[0] !== "acp") throw new Error("This Antigravity copy is not launched as `agy acp`");
+  return {
+    command: [launch.command, ...command], env: { ...loginAmbient(frame), ...launch.env, HOME: launch.home },
+    home: launch.home, login: null, state: frame.state ?? null,
+  };
 }
 
 /** What fixed login program to run for one copy. */
 export function resolveLoginCommand(frame: LoginOpenFrame): { command: string[]; env: Record<string, string>; home: string; login: ToolLoginSpec | null; state: ToolStateBoundary | null; verification_command?: string[] | null } {
-  const ambient = loginAmbient(frame.runtime_key);
+  const ambient = loginAmbient(frame);
   if (frame.auth_method && frame.login_action) throw new Error("Choose either ACP authentication or CLI login");
   if (frame.login_action === "logout") return resolveLogoutCommand(frame, ambient);
+  if (frame.login_action === "guided" && frame.runtime_key === ANTIGRAVITY_RUNTIME) {
+    const launch = resolveAuthAgentLaunch(frame);
+    return antigravityCommand(frame, antigravityUnifiedSession(launch.home) ? ["login", "--no-browser"] : ["acp", "--login"]);
+  }
   if (frame.login_action === "cli") {
-    if (frame.installation === OWN_INSTALLATION) throw new Error("CLI login fallback is only available for managed Agents");
+    if (isOwnInstallation(frame.installation)) throw new Error("CLI login fallback is only available for managed Agents");
     const manifest = readToolManifestSync(frame.runtime_key, frame.installation);
     if (!manifest) throw new Error(`This daemon does not have ${frame.runtime_key} ${frame.installation} installed.`);
     const entryArgs = manifest.entry_args ?? (manifest.command === process.execPath ? null : []);
@@ -79,6 +100,8 @@ export function resolveLoginCommand(frame: LoginOpenFrame): { command: string[];
   }
   if (frame.auth_method?.type === "terminal") {
     const launch = resolveAuthAgentLaunch(frame);
+    // The advertised method refuses while the newer kind of login is active; this is the command it names.
+    if (frame.runtime_key === ANTIGRAVITY_RUNTIME && antigravityUnifiedSession(launch.home)) return antigravityCommand(frame, ["login", "--no-browser"]);
     return {
       command: [launch.command, ...launch.args, ...frame.auth_method.args],
       env: { ...ambient, ...launch.env, ...frame.auth_method.env, HOME: launch.home },
@@ -87,10 +110,11 @@ export function resolveLoginCommand(frame: LoginOpenFrame): { command: string[];
       state: frame.state ?? null,
     };
   }
-  if (frame.installation === OWN_INSTALLATION) {
+  if (isOwnInstallation(frame.installation)) {
     const command = frame.login?.command;
     if (!command) throw new Error("This installation does not declare a supported login method");
-    return { command, env: sanitizedEnv(frame.login?.env ?? {}, homedir(), frame.runtime_key), home: homedir(), login: frame.login,
+    const home = installationHome(frame.runtime_key, frame.installation);
+    return { command, env: sanitizedEnv(frame.login?.env ?? {}, home, frame), home, login: frame.login,
       state: frame.state ?? null, verification_command: frame.login?.verification_command };
   }
   const manifest = readToolManifestSync(frame.runtime_key, frame.installation);
@@ -101,7 +125,7 @@ export function resolveLoginCommand(frame: LoginOpenFrame): { command: string[];
   const login = frame.login ?? manifest.login;
   const command = managedNativeCommand(manifest, login?.command) ?? renderManagedLoginCommand(tree, login) ?? manifest.login_command;
   if (!command) throw new Error("This installation does not declare a supported login method");
-  return { command, env: sanitizedEnv({ ...manifest.env, ...login?.env }, manifest.home, frame.runtime_key), home: manifest.home, login,
+  return { command, env: sanitizedEnv({ ...manifest.env, ...login?.env }, manifest.home, frame), home: manifest.home, login,
     state: frame.state ?? null,
     verification_command: managedNativeCommand(manifest, login?.verification_command) ?? renderManagedCommand(tree, login?.managed_verification_command) };
 }
@@ -117,10 +141,12 @@ function resolveLogoutCommand(
   frame: LoginOpenFrame,
   ambient: Record<string, string>,
 ): { command: string[]; env: Record<string, string>; home: string; login: ToolLoginSpec | null; state: ToolStateBoundary | null } {
-  if (frame.installation === OWN_INSTALLATION) {
+  if (frame.runtime_key === ANTIGRAVITY_RUNTIME) return antigravityCommand(frame, ["logout"]);
+  if (isOwnInstallation(frame.installation)) {
     const command = frame.login?.logout_command;
     if (!command) throw new Error("This installation does not declare a logout command");
-    return { command, env: sanitizedEnv(frame.login?.env ?? {}, homedir(), frame.runtime_key), home: homedir(), login: frame.login, state: frame.state ?? null };
+    const home = installationHome(frame.runtime_key, frame.installation);
+    return { command, env: sanitizedEnv(frame.login?.env ?? {}, home, frame), home, login: frame.login, state: frame.state ?? null };
   }
   const manifest = readToolManifestSync(frame.runtime_key, frame.installation);
   if (!manifest) throw new Error(`This daemon does not have ${frame.runtime_key} ${frame.installation} installed.`);
@@ -129,7 +155,7 @@ function resolveLogoutCommand(
   const specCommand = managedNativeCommand(manifest, login?.logout_command) ?? renderManagedCommand(tree, login?.managed_logout_command);
   const state = frame.state ?? null;
   if (specCommand) {
-    return { command: specCommand, env: sanitizedEnv({ ...manifest.env, ...login?.env }, manifest.home, frame.runtime_key), home: manifest.home, login, state };
+    return { command: specCommand, env: sanitizedEnv({ ...manifest.env, ...login?.env }, manifest.home, frame), home: manifest.home, login, state };
   }
   if (login) throw new Error("This installation does not declare a logout command");
   const entryArgs = manifest.entry_args ?? (manifest.command === process.execPath ? null : []);
@@ -143,8 +169,8 @@ function resolveLogoutCommand(
   };
 }
 
-function sanitizedEnv(extra: Record<string, string>, home: string, runtimeKey: string): Record<string, string> {
-  return { ...clearVendorCredentialEnv({ ...process.env, ...extra }, runtimeKey), HOME: home };
+function sanitizedEnv(extra: Record<string, string>, home: string, frame: LoginOpenFrame): Record<string, string> {
+  return { ...loginAmbient(frame, { ...process.env, ...extra }), HOME: home };
 }
 
 function acpErrorText(value: unknown): string {
@@ -197,7 +223,7 @@ export function loopbackRedirectPort(authorizeUrl: string): number | null {
 /** ACP Agent Auth: initialize a fresh copy, verify the method, then authenticate by id. */
 function openAgentAuthSession(
   frame: LoginOpenFrame,
-  send: (frame: HostDaemonFrame) => void,
+  send: SessionSend,
   log: (line: string) => void,
 ): LoginSession {
   const launch = resolveAuthAgentLaunch(frame);
@@ -205,8 +231,18 @@ function openAgentAuthSession(
   const child = spawn(launch.command, launch.args, {
     cwd: launch.home,
     stdio: ["pipe", "pipe", "pipe"],
-    env: sanitizedEnv(launch.env, launch.home, frame.runtime_key),
+    env: sanitizedEnv(launch.env, launch.home, frame),
   });
+  const stopped = new Promise<void>((resolve) => {
+    child.once("close", () => resolve());
+    child.once("error", () => { if (child.pid === undefined) resolve(); });
+  });
+  const stop = () => {
+    try { child.kill("SIGTERM"); } catch { /* already gone */ }
+    const hard = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } }, 3000);
+    hard.unref?.();
+    void stopped.then(() => clearTimeout(hard));
+  };
   log(`ACP authenticate ${frame.runtime_key} ${frame.installation}: ${method.id}`);
   // Held until this session ends, as the terminal login holds it: a managed
   // copy's replacement waits for an Agent Auth running from its directory.
@@ -232,15 +268,16 @@ function openAgentAuthSession(
       return;
     }
   };
-  const finish = (code: number, loggedInState: boolean) => {
+  // Only the Agent's own success says anything about the login: a failed or abandoned attempt leaves an earlier one as it was.
+  const finish = (code: number, loggedInState: true | null) => {
     if (exited) return;
     exited = true;
     releaseLogin();
     if (waitingTimer) clearTimeout(waitingTimer);
     if (detachTimer) clearTimeout(detachTimer);
     sessions.delete(frame.session_id);
-    try { child.kill(); } catch { /* already gone */ }
-    send({ type: "login_exit", session_id: frame.session_id, exit_code: code, logged_in: loggedInState });
+    stop();
+    send({ type: "login_exit", session_id: frame.session_id, exit_code: code, logged_in: loggedInState }, stopped);
   };
   const write = (message: Record<string, unknown>) => child.stdin?.write(`${JSON.stringify(message)}\n`);
   // EPIPE from a write as the agent exits arrives on the stream; the close
@@ -261,13 +298,13 @@ function openAgentAuthSession(
       if (message.id === 1) {
         if (message.error) {
           send({ type: "login_output", session_id: frame.session_id, data: `ACP initialize failed: ${acpErrorText(message.error)}\n` });
-          finish(1, false);
+          finish(1, null);
           continue;
         }
         const advertised = parseAcpAuthMethods((message.result as Record<string, unknown> | undefined)?.authMethods);
         if (!advertised.some((candidate) => candidate.id === method.id && candidate.type === "agent")) {
           send({ type: "login_output", session_id: frame.session_id, data: `Authentication method '${method.id}' is no longer advertised.\n` });
-          finish(1, false);
+          finish(1, null);
           continue;
         }
         send({ type: "login_output", session_id: frame.session_id, data: `Starting ${method.name}…\n` });
@@ -285,7 +322,7 @@ function openAgentAuthSession(
       if (message.id === 2) {
         if (message.error) {
           send({ type: "login_output", session_id: frame.session_id, data: `Authentication failed: ${acpErrorText(message.error)}\n` });
-          finish(1, false);
+          finish(1, null);
         } else {
           send({ type: "login_output", session_id: frame.session_id, data: "Authentication completed.\n" });
           finish(0, true);
@@ -299,9 +336,9 @@ function openAgentAuthSession(
   });
   child.on("error", (error) => {
     send({ type: "login_output", session_id: frame.session_id, data: `${error.message}\n` });
-    finish(1, false);
+    finish(1, null);
   });
-  child.on("close", (code) => { if (!exited) finish(code ?? 1, false); });
+  child.on("close", (code) => { if (!exited) finish(code ?? 1, null); });
   write({
     jsonrpc: "2.0",
     id: 1,
@@ -342,13 +379,13 @@ function openAgentAuthSession(
       // in a browser. Let it finish within the grace, then give up.
       if (exited || detachTimer) return;
       if (agentAuthDetachedGraceMs <= 0) {
-        try { child.kill("SIGTERM"); } catch { /* already gone */ }
+        stop();
         return;
       }
       log(`ACP authenticate ${frame.runtime_key} ${frame.installation}: client left; waiting up to ${Math.round(agentAuthDetachedGraceMs / 1000)}s for the login to complete`);
       detachTimer = setTimeout(() => {
         detachTimer = null;
-        try { child.kill("SIGTERM"); } catch { /* already gone */ }
+        stop();
       }, agentAuthDetachedGraceMs);
       detachTimer.unref?.();
     },
@@ -399,17 +436,17 @@ export function createLoginInputGovernor(now: () => number = Date.now): (data: s
   };
 }
 
-/** Codex or Claude Code sign-in without a terminal; the same copy, HOME and state a terminal login uses. */
+/** Codex, Claude Code or Antigravity sign-in without a terminal; the same copy, HOME and state a terminal login uses. */
 function openGuidedSession(
   frame: LoginOpenFrame,
-  send: (frame: HostDaemonFrame) => void,
+  send: SessionSend,
   log: (line: string) => void,
 ): LoginSession {
   if (!supportsGuidedLogin(frame.runtime_key)) throw new Error("This runtime has no guided login");
   const resolved = resolveLoginCommand(frame);
-  const own = frame.installation === OWN_INSTALLATION;
-  const entry = own
-    ? { command: resolved.command[0]!, args: [] }
+  const own = isOwnInstallation(frame.installation);
+  const entry = own || frame.runtime_key === ANTIGRAVITY_RUNTIME
+    ? { command: resolved.command[0]!, args: frame.runtime_key === ANTIGRAVITY_RUNTIME ? resolved.command.slice(1) : [] }
     : managedCliEntry({ ...readToolManifestSync(frame.runtime_key, frame.installation)!, login_command: resolved.command, login: resolved.login });
   if (!entry) throw new Error("Reinstall this managed copy before signing in");
   const env = { ...resolved.env, TERM: "dumb" };
@@ -419,17 +456,20 @@ function openGuidedSession(
   const opened = openGuidedLogin({
     runtimeKey: frame.runtime_key, flow: frame.guided_flow ?? "device_code", entry, env, home: resolved.home,
     prompt: (prompt) => send({ type: "login_prompt", session_id: frame.session_id, prompt }),
-    async verify() {
-      if (await loggedIn(frame.runtime_key, resolved.home, resolved.state) !== true) return false;
+    async verify(finished) {
+      const state = await loggedIn(frame.runtime_key, resolved.home, resolved.state);
+      // Where the CLI keeps this login in the machine's keyring no file shows it; its own success is the answer, as in the terminal.
+      if (state !== true && finished && own && frame.runtime_key === ANTIGRAVITY_RUNTIME && !antigravityUsesFiles()) return true;
+      if (state !== true) return state;
       const [command, ...args] = resolved.verification_command ?? [];
       return !command || await probeVersion(command, 4000, { args, env, cwd: resolved.home }) ? true : null;
     },
-    done({ outcome, loggedIn: state, detail }) {
+    done({ outcome, loggedIn: state, detail, stopped }) {
       releaseLogin();
       terminalSessions.delete(session);
       if (sessions.get(frame.session_id) === session) sessions.delete(frame.session_id);
       log(`guided login ${frame.runtime_key} ${frame.installation}: ${outcome}`);
-      send({ type: "login_exit", session_id: frame.session_id, exit_code: outcome === "completed" ? 0 : 1, logged_in: state, outcome, detail });
+      send({ type: "login_exit", session_id: frame.session_id, exit_code: outcome === "completed" ? 0 : 1, logged_in: state, outcome, detail }, stopped);
     },
   });
   // Input is bounded by the wire schema and read at most once, as one code.
@@ -439,9 +479,116 @@ function openGuidedSession(
   return session;
 }
 
+/** How a login that could not be opened ends. A guided one shows no terminal output, so its reason travels with the end. */
+export function refusedLoginExit(frame: LoginOpenFrame, message: string): HostDaemonFrame {
+  return {
+    type: "login_exit", session_id: frame.session_id, exit_code: -1, logged_in: null,
+    ...(frame.login_action === "guided" ? { outcome: "unavailable" as const, detail: safeLoginDetail(message) } : {}),
+  };
+}
+
+/**
+ * A session's own end, with a promise that its vendor program is gone: one that
+ * was told to stop can still write its login file for a moment.
+ */
+type SessionSend = (frame: HostDaemonFrame, stopped?: Promise<unknown>) => void;
+
+/**
+ * An added account is held while it is signed in or out: no Run, no quota or
+ * option reading and no second sign-in may use the directory meanwhile. A
+ * reading already under way is waited for, then the login starts. When the
+ * program has stopped, the directory must belong to the vendor account it was
+ * first used with, and that must be readable.
+ */
 export function openLoginSession(
   frame: LoginOpenFrame,
   send: (frame: HostDaemonFrame) => void,
+  log: (line: string) => void,
+): LoginSession {
+  if (!installationAccountId(frame.installation)) return openSession(frame, (event) => send(event), log);
+  // Signing out only empties the account's own directory, so it stays possible.
+  const shared = frame.login_action === "logout" ? null : accountIsolationProblem(frame.runtime_key);
+  if (shared) throw new Error(shared);
+  const release = holdAccountForLogin(frame.runtime_key, frame.installation);
+  const settle = async (end: HostDaemonFrameOf<"login_exit">, stopped: Promise<unknown> | undefined) => {
+    let result = end;
+    try {
+      await stopped;
+      const login = end.logged_in === true
+        ? await nativeAccountLogin(frame.runtime_key, frame.installation, true, true).catch(() => "unconfirmed" as const) : null;
+      if (login === "mismatch" || login === "unconfirmed") {
+        const detail = login === "mismatch"
+          ? "This is a different vendor account than the one this entry was created with. Sign in with the original account, or add the other one as a new account."
+          : "The login finished, but this Host cannot confirm which vendor account it belongs to, so work cannot use it. Sign in again.";
+        log(`login ${frame.runtime_key} ${frame.installation}: ${login === "mismatch" ? "signed in as a different vendor account" : "vendor account could not be confirmed"}`);
+        send({ type: "login_output", session_id: frame.session_id, data: `\r\n[rainver] ${detail}\r\n` });
+        result = { ...end, logged_in: login === "mismatch" ? false : null, exit_code: 1,
+          ...(end.outcome ? { outcome: login === "mismatch" ? "failed" as const : "not_verified" as const, detail } : {}) };
+      }
+    } finally {
+      release();
+      send(result);
+    }
+  };
+  const start = () => openSession(frame, (event, stopped) => {
+    if (event.type === "login_exit") void settle(event, stopped);
+    else send(event);
+  }, log);
+  const probes = accountProbesDone(frame.runtime_key, frame.installation);
+  if (!probes) {
+    try {
+      return start();
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+  let live: LoginSession | null = null;
+  let ended = false;
+  // As for an open login: this copy is not replaced between the wait and the start.
+  const releaseKey = holdRuntimeKey(frame.runtime_key);
+  const leave = () => {
+    ended = true;
+    releaseKey();
+    terminalSessions.delete(session);
+    if (sessions.get(frame.session_id) === session) sessions.delete(frame.session_id);
+  };
+  const session: LoginSession = {
+    write(data) { live?.write(data); },
+    callback(url) { live?.callback?.(url); },
+    close() {
+      if (live) { live.close(); return; }
+      if (ended) return;
+      leave();
+      release();
+      send({ type: "login_exit", session_id: frame.session_id, exit_code: -1, logged_in: null,
+        ...(frame.login_action === "guided" ? { outcome: "cancelled" as const, detail: null } : {}) });
+    },
+  };
+  sessions.set(frame.session_id, session);
+  terminalSessions.add(session);
+  void probes.then(() => {
+    if (ended) return;
+    // Forgotten first: opening registers the login itself, and closes what it finds under this id.
+    sessions.delete(frame.session_id);
+    terminalSessions.delete(session);
+    live = start();
+    leave();
+  }).catch((error: unknown) => {
+    if (ended) return;
+    leave();
+    release();
+    const message = error instanceof Error ? error.message : String(error);
+    log(`login ${frame.runtime_key} ${frame.installation}: ${message}`);
+    send({ type: "login_output", session_id: frame.session_id, data: `${message}\n` });
+    send(refusedLoginExit(frame, message));
+  });
+  return session;
+}
+
+function openSession(
+  frame: LoginOpenFrame,
+  send: SessionSend,
   log: (line: string) => void,
 ): LoginSession {
   if (frame.auth_method && frame.login_action) throw new Error("Choose either ACP authentication or CLI login");
@@ -467,6 +614,8 @@ export function openLoginSession(
   child.stdin?.on("error", () => { /* the exit that follows is the report */ });
   let exited = false;
   let closing = false;
+  // The vendor program has a session of its own inside the PTY and can outlive `script` when that is stopped.
+  let programs: number[] = [];
   const finish = async (code: number | null, launchFailed = false) => {
     if (exited) return;
     exited = true;
@@ -477,7 +626,7 @@ export function openLoginSession(
         if (frame.login_action === "logout" && !resolved.state) {
           loginState = code === 0 ? false : null;
         } else if (frame.auth_method?.type === "terminal" || frame.login_action === "cli") {
-          loginState = code === 0;
+          loginState = code === 0 ? true : null;
         } else if (await copyLoginEmbedded(resolved.state, frame.runtime_key, frame.installation, resolved.command[0]!)) {
           send({ type: "login_output", session_id: frame.session_id,
             data: "\r\n[rainver] This CLI version stores accounts together with its own sessions, so isolated Agent sessions cannot use an account added here. Use a Model Provider for Agents.\r\n" });
@@ -516,7 +665,7 @@ export function openLoginSession(
       session_id: frame.session_id,
       exit_code: exitCode,
       logged_in: loginState,
-    });
+    }, Promise.all(programs.map((group) => settleProcessGroup(group, log))));
   };
   child.stdout?.setEncoding("utf8");
   child.stderr?.setEncoding("utf8");
@@ -550,6 +699,7 @@ export function openLoginSession(
     close() {
       if (closing) return;
       closing = true;
+      if (installationAccountId(frame.installation)) programs = childProcessGroups(child.pid);
       try { child.kill("SIGTERM"); } catch { /* already gone */ }
       setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* gone */ } }, 3000).unref?.();
     },

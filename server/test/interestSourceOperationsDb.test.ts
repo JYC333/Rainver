@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {beforeEach,afterEach,it,expect} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {briefingWorld,SPACE,OWNER,CHANNEL,CONNECTION} from './support/briefingFixture.js';
-import {informationDigestModule} from '../src/modules/informationDigest/index.js';
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';

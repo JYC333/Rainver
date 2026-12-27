@@ -10,7 +10,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { users } from "./auth.js";
 import { spaceMemberships, spaces } from "./spaces.js";
-import { projects } from "./projects.js";
+import { projects } from "./coreSchemaTables.js";
 import { spaceObjects } from "./knowledge.js";
 
 /**

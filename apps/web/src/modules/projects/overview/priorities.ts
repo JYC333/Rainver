@@ -1,8 +1,8 @@
-import type { ProjectBoard, ProjectOverview } from '../../../types/api'
+import type { ProjectOverview, ProjectTaskGlance } from '../../../types/api'
 import type { WorkTone } from './WorkList'
 
 type Attention = ProjectOverview['attention'][number]
-type Card = ProjectBoard['cards'][number]
+type Card = ProjectTaskGlance
 
 export type Priority =
   | { key: string; kind: 'attention'; tone: WorkTone; item: Attention; due: string | null; running: boolean }
@@ -14,7 +14,7 @@ const CLASS: Record<Attention['attention_class'], number> = { gate: 0, remainder
 const CLOSED = ['done', 'cancelled']
 
 /** The Task's due calendar day: a date-only due is that date everywhere, a time is read where the viewer is. */
-export function dueDay(card: Pick<Card, 'due_at' | 'due_date_only'>): string | null {
+export function dueDay(card: { due_at?: string | null; due_date_only?: boolean }): string | null {
   if (!card.due_at) return null
   if (card.due_date_only) return card.due_at.slice(0, 10)
   const date = new Date(card.due_at)
@@ -34,10 +34,8 @@ function attentionTone(item: Attention): WorkTone {
  */
 export function buildPriorities(attention: Attention[], cards: Card[], viewer: string | null, today: string): Priority[] {
   const listed = new Set(attention.filter(item => item.source_type === 'task').map(item => item.source_id))
-  const rows: Priority[] = attention.map(item => {
-    const card = item.source_type === 'task' ? cards.find(candidate => candidate.id === item.source_id) : undefined
-    return { key: item.id, kind: 'attention', tone: attentionTone(item), item, due: card ? dueDay(card) : null, running: Boolean(card?.active_run_count) }
-  })
+  const rows: Priority[] = attention.map(item => ({ key: item.id, kind: 'attention', tone: attentionTone(item), item,
+    due: item.source_type === 'task' ? dueDay(item) : null, running: Boolean(item.active_run_count) }))
   for (const card of cards) {
     if (card.responsible.kind !== 'user' || card.responsible.id !== viewer || CLOSED.includes(card.status) || listed.has(card.id) || dueDay(card) !== today) continue
     rows.push({ key: `today:${card.id}`, kind: 'task', tone: 'schedule', card, due: today, running: card.active_run_count > 0 })

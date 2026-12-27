@@ -1,3 +1,4 @@
+import { baseInstallation, isManagedInstallation } from "@rainver/protocol";
 import { getRuntimeAdapterSpec, listRuntimeAdapterSpecs } from "../runtimeAdapters/index.js";
 
 /** Runtime adapters a Host can install a managed copy of: implemented local ACP CLIs. */
@@ -23,9 +24,9 @@ export function isRemoteDispatchEligible(runtimeKey: string): boolean {
     && spec.credentials?.state !== undefined;
 }
 
-/** `managed:<version>` → the version; anything else (including `own`) is not a managed copy. */
-export function managedVersionOf(installation: string | null): string | null {
-  return installation?.startsWith("managed:") ? installation.slice("managed:".length) : null;
+/** The version of a managed copy, whichever account it names; null for `own` and anything else. */
+export function managedVersionOf(installation: unknown): string | null {
+  return typeof installation === "string" && isManagedInstallation(installation) ? baseInstallation(installation).slice("managed:".length) : null;
 }
 
 export function posixAbsoluteCommandPath(path: string): boolean {

@@ -1,5 +1,6 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { computeNextCheckAt } from "../src/modules/sources/sourceScanCadence.js";
-import {AUTHORIZATION_REQUEST_OPERATION_SCHEMAS} from '@rainver/protocol';
+import {AUTHORIZATION_REQUEST_OPERATION_SCHEMAS,FILE_OPERATION_SCHEMAS,READER_QUESTION_OPERATION_SCHEMAS} from '@rainver/protocol';
 import {SKILL_LOCAL_OPERATION_SCHEMAS,SKILL_IO_OPERATION_SCHEMAS} from '@rainver/protocol';
 import {EVOLUTION_ASSET_OPERATION_SCHEMAS,PROMPT_OPERATION_SCHEMAS,RUNTIME_CONTEXT_REQUEST_OPERATION_SCHEMAS,EVOLUTION_OPERATION_SCHEMAS,RUNTIME_CONTEXT_OPERATION_SCHEMAS,SPACE_OPERATION_SCHEMAS,ACADEMIC_OPERATION_SCHEMAS,READER_OPERATION_SCHEMAS,CONTENT_RETRIEVAL_OPERATION_SCHEMAS} from '@rainver/protocol';
 import {waitForLockWaiter} from './support/lockWait.js';
@@ -7,7 +8,8 @@ import {resetTables} from './support/resetTables.js';
 import {ProjectDefinitionProposalService} from '../src/modules/projects/projectDefinitionProposalService.js';
 import {PgProposalApplyService} from '../src/modules/proposals/applyService.js';
 import {lockProposalTransitions,withRunTerminalOwner,preparedRunTerminalOwner,prepareOperationRunTerminalOwner} from '../src/modules/systemActions/operations/proposalTransitions.js';
-import {canonical,lockRequestKey,record,requestScope,fingerprint} from '../src/modules/systemActions/operations/repository.js';
+import { record, requestScope } from "../src/modules/systemActions/operations/repository.js";
+import { canonical, lockRequestKey, fingerprint } from "../src/modules/systemActions/operations/requestIdentity.js";
 import {assertProjectWriterForMutation} from '../src/modules/projects/access.js';
 import {assertSourceEgressAllowedForDestination} from '../src/modules/sources/sourcePromptEgress.js';
 import type {SourceConnectionRow} from '../src/modules/sources/sourceRepositoryRows.js';
@@ -40,7 +42,7 @@ import { SYSTEM_ACTION_REGISTRY, NOTE_OBJECT_SCHEMAS, KNOWLEDGE_OBJECT_SCHEMAS, 
   type SystemActionDefinition,AGENT_OPERATION_SCHEMAS,AGENT_CHAT_OPERATION_SCHEMAS,ROOM_OPERATION_SCHEMAS,PROJECT_AGENT_OPERATION_SCHEMAS,AGENT_GROUP_OPERATION_SCHEMAS,RUN_OPERATION_SCHEMAS,SESSION_OPERATION_SCHEMAS,SESSION_QUERY_SCHEMAS,HOST_COMMAND_OPERATION_SCHEMAS,SETTINGS_COMMAND_OPERATION_SCHEMAS,SETTINGS_DIRECT_OPERATION_SCHEMAS,HOST_DIRECT_OPERATION_SCHEMAS} from '@rainver/protocol';
 import { useTestDatabase } from './support/testDatabase.js';
 import { seedSpaceOwnerProject, seedSpaceMember, seedRun } from './support/domainSeeds.js';
-import { loadConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import { OperationExecutor } from '../src/modules/systemActions/operations/executor.js';
 import { sessionActor, runActor } from '../src/modules/systemActions/operations/actor.js';
 import { hidden,OperationBusinessError,policyDenied } from '../src/modules/systemActions/operations/errors.js';
@@ -63,21 +65,22 @@ ENABLED_USER_OPERATIONS.push(...Object.keys(AGENT_OPERATION_SCHEMAS),...Object.k
   ...Object.keys(AGENT_GROUP_OPERATION_SCHEMAS),...Object.keys(RUN_OPERATION_SCHEMAS),...Object.keys(SESSION_OPERATION_SCHEMAS),...Object.keys(SESSION_QUERY_SCHEMAS));
 // Host block: Host, Location history and imported-session commands (human-only, never grantable).
 ENABLED_USER_OPERATIONS.push(...Object.keys(HOST_COMMAND_OPERATION_SCHEMAS),...Object.keys(HOST_DIRECT_OPERATION_SCHEMAS));
-ENABLED_USER_OPERATIONS.push('artifact.document.upload');
+// Drafting a share card is an Agent's alone: a person adds the file itself.
+ENABLED_USER_OPERATIONS.push(...Object.keys(FILE_OPERATION_SCHEMAS).filter(id=>id!=='file.share.propose'));
 // Settings block: system settings / tool configuration commands (human-only, never grantable).
 ENABLED_USER_OPERATIONS.push(...Object.keys(SETTINGS_COMMAND_OPERATION_SCHEMAS),...Object.keys(SETTINGS_DIRECT_OPERATION_SCHEMAS));
 // Note/Source block: human-only Source item/evidence and Note link/jot commands (explicit, not registry-derived).
-ENABLED_USER_OPERATIONS.push('notes.organizer.change','knowledge.note.jot','knowledge.note.link.create','knowledge.note.link.delete','source.evidence.create','source.evidence.link','source.evidence.update','source.item.queue','source.item.save_url','source.item.triage','source.item.update');
+ENABLED_USER_OPERATIONS.push('notes.organizer.change','knowledge.note.jot','knowledge.note.link.create','knowledge.note.link.delete','source.evidence.create','source.evidence.link','source.evidence.update','source.item.queue','source.item.remove','source.item.restore','source.item.save_url','source.item.triage','source.item.update');
 // Note/Source block continuation: material processing, post-processing, retrieval/preview, backfill start, recipes,
 // Custom Sources and Note trash purge (human-only, never grantable; listed explicitly, not registry-derived).
 ENABLED_USER_OPERATIONS.push('knowledge.note.trash.purge','source.backfill.start.propose','source.custom.credential.create','source.custom.draft.create','source.custom.handler.activate','source.custom.handler.generate','source.custom.handler.test.request','source.custom.pipeline_bridge','source.custom.repair.request','source.custom.rollback','source.custom.settings.instance.update','source.custom.settings.space.update','source.material.cancel','source.material.request_storage','source.material.show_markdown','source.material.start','source.processing.decision.queue','source.processing.decision.review','source.processing.run_once','source.query.preview','source.recipe.activate','source.recipe.dry_run.request','source.recipe.plan.request','source.retrieval.brief.request','source.retrieval.reindex','source.retrieval.search.request');
-// Note/Source block, Gmail: the owner's own connection disconnect/forget and thread selection add/remove (human-only, never grantable; explicit).
+// Note/Source block, Gmail: the owner's own connection disconnect/forget and monitor commands (human-only, never grantable; explicit).
 // The owner's opt-in for on-demand Agent reads (ADR 0032) is a human command too; the Agent read itself is not a user operation.
-ENABLED_USER_OPERATIONS.push('source.gmail.application_updates.execution_options','source.gmail.application_updates.select_execution','source.gmail.application_updates.project_list','source.gmail.application_updates.project_set_status','source.gmail.application_updates.project_set_schedule','source.gmail.application_updates.project_create','project.resource_grant.list','project.resource_grant.save','project.resource_grant.revoke','source.gmail.connection.disconnect','source.gmail.connection.forget','source.gmail.connection.set_agent_read','source.gmail.selection.remove','source.gmail.monitor.mailbox_options','source.gmail.monitor.select_mailbox','source.gmail.monitor.set_status','source.gmail.monitor.delete',
+ENABLED_USER_OPERATIONS.push('source.gmail.application_updates.execution_options','source.gmail.application_updates.select_execution','source.gmail.application_updates.project_list','source.gmail.application_updates.project_check_now','source.gmail.application_updates.project_set_status','source.gmail.application_updates.project_set_schedule','source.gmail.application_updates.project_create','source.gmail.application_updates.project_change','project.resource_grant.list','project.resource_grant.save','project.resource_grant.revoke','source.gmail.connection.disconnect','source.gmail.connection.forget','source.gmail.connection.set_agent_read','source.gmail.monitor.mailbox_options','source.gmail.monitor.select_mailbox','source.gmail.monitor.set_status','source.gmail.monitor.delete',
   'source.gmail.delegation.revoke','source.gmail.digest.set_status','source.gmail.digest.set_time','source.gmail.digest.end','source.gmail.summary.preview','source.gmail.summary.share');
 // Note/Source block, Goals family: goal setup, controls, preview request and theme analysis (human-only, never grantable; explicit).
 // The person's own monitoring panel in a conversation others read: their own status, to their browser only.
-ENABLED_USER_OPERATIONS.push('monitoring.status.mine','schedule.request.options','schedule.request.choose');
+ENABLED_USER_OPERATIONS.push('monitoring.status.mine','schedule.request.options','schedule.request.choose','work.center.control');
 // Information Center commands available to the person managing their topics.
 ENABLED_USER_OPERATIONS.push(
   'information.supply.create', 'information.supply.revoke',
@@ -92,7 +95,7 @@ ENABLED_USER_OPERATIONS.push('source.goal.binding.confirm_source','source.goal.b
 ENABLED_USER_OPERATIONS.push(...Object.keys(ACADEMIC_OPERATION_SCHEMAS),...Object.keys(CONTENT_RETRIEVAL_OPERATION_SCHEMAS));
 ENABLED_USER_OPERATIONS.push('knowledge.claim.propose_archive','knowledge.claim.propose_create','knowledge.claim.propose_update','knowledge.item.propose_archive','knowledge.item.propose_create','knowledge.item.propose_update','knowledge.object_kind.propose_archive','knowledge.object_kind.propose_create','knowledge.object_kind.propose_deprecate','knowledge.object_kind.propose_update','knowledge.object_schema.propose_import','knowledge.relation.propose_archive','knowledge.relation.propose_create','knowledge.retrieval.feedback','knowledge.retrieval.reindex','memory.archive','memory.proposal.revise','memory.propose_create','memory.propose_update','memory.restore','memory.retrieval.feedback','memory.retrieval.reindex','memory.revert','relation.affiliation.end.propose','relation.affiliation.propose','relation.identity.create','relation.identity.delete','relation.note.create','relation.organization.create','relation.person.archive','relation.person.create','relation.person.update','relation.source_link.create');
 // Reader block: the twelve retained Reader write URLs as thirteen human-only commands (two proposal kinds).
-ENABLED_USER_OPERATIONS.push(...Object.keys(READER_OPERATION_SCHEMAS));
+ENABLED_USER_OPERATIONS.push(...Object.keys(READER_OPERATION_SCHEMAS),...Object.keys(READER_QUESTION_OPERATION_SCHEMAS));
 // Space block: Space creation, membership, settings and content-access commands (human-only, never grantable).
 ENABLED_USER_OPERATIONS.push(...Object.keys(SPACE_OPERATION_SCHEMAS));
 // Evolution/Prompts/Runtime block: Evolution target/signal and Runtime Context commands (human-only, never grantable).
@@ -101,6 +104,11 @@ ENABLED_USER_OPERATIONS.push(...Object.keys(EVOLUTION_OPERATION_SCHEMAS),...Obje
 ENABLED_USER_OPERATIONS.push(...Object.keys(EVOLUTION_ASSET_OPERATION_SCHEMAS),...Object.keys(PROMPT_OPERATION_SCHEMAS),...Object.keys(RUNTIME_CONTEXT_REQUEST_OPERATION_SCHEMAS));
 ENABLED_USER_OPERATIONS.push(...Object.keys(AUTHORIZATION_REQUEST_OPERATION_SCHEMAS));
 ENABLED_USER_OPERATIONS.push(...Object.keys(SKILL_LOCAL_OPERATION_SCHEMAS),...Object.keys(SKILL_IO_OPERATION_SCHEMAS));
+// Project work documents: the person's own settings, structure, organisation and entry decisions (human-only, never grantable;
+// explicit). The Agent's capture and read tools are not user operations.
+ENABLED_USER_OPERATIONS.push('project.work_docs.settings.update','project.work_docs.structure.ensure','project.work_docs.consolidate',
+  'project.work_docs.backfill.request','project.work_docs.backfill.cancel','project.work_docs.backfill.resume','project.work_docs.entry.share','project.work_docs.entry.resolve','project.work_docs.document.deprecate',
+  'project.work_docs.document.release','project.work_docs.confidential.lift');
 ENABLED_USER_OPERATIONS.push('publication.create','publication.import','publication.revoke');
 // P5 retained-route migrations: explicit catalog expectations, independent of the live registry.
 ENABLED_USER_OPERATIONS.push(
@@ -1396,7 +1404,7 @@ it.each(["weekly", "manual"] as const)("synchronizes the Channel's collection ti
     visibility: "space_shared",
   });
 
-  const service = new PgProposalApplyService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+  const service = new PgProposalApplyService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), createDefaultProposalApplierRegistry());
   expect(await service.accept(proposal.id, { spaceId: space, userId: owner })).not.toBeNull();
 
   const active = (await db.pool.query("SELECT status,updated_at FROM source_channels WHERE id=$1", [channel])).rows[0];
@@ -1430,7 +1438,7 @@ describe('P5 canonical Proposal writer transitions',()=>{
  it('canonical Source rejection atomically terminalizes every linked dependent request',async()=>{
   const {root,a,b,channel}=await cascade();
   const descendant=await pending({dependency:a.id},'c-grandchild');
-  const service=new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
+  const service=new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}), createDefaultProposalApplierRegistry());
   expect(await service.reject(root.id,{spaceId:space,userId:owner})).not.toBeNull();
   expect(await states([root.id,a.id,b.id])).toEqual(expect.arrayContaining([{id:root.id,status:'rejected'},{id:a.id,status:'superseded'},{id:b.id,status:'superseded'}]));
   expect((await link(root.id)).state).toBe('rejected');expect((await link(a.id)).state).toBe('superseded');expect((await link(b.id)).state).toBe('superseded');
@@ -1487,7 +1495,7 @@ describe('P5 canonical Proposal writer transitions',()=>{
  });
 
  it('does not use bare canonical acceptance or advance grants as a backdoor for a linked mapping',async()=>{
-  const {id}=await pending(),plain=new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
+  const {id}=await pending(),plain=new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}), createDefaultProposalApplierRegistry());
   await expect(plain.accept(id,{spaceId:space,userId:owner})).rejects.toMatchObject({code:'operation_approval_mapping_unavailable'});
   await expect(plain.acceptAgentProposalIfGranted(id,{actionId:'project.propose_definition'})).rejects.toMatchObject({code:'operation_approval_mapping_unavailable'});
   expect((await link(id)).state).toBe('pending_approval');
@@ -1496,7 +1504,7 @@ describe('P5 canonical Proposal writer transitions',()=>{
  it('refuses external code-patch rollback when a descendant request is linked',async()=>{
   const root=await insertProposalRow(db.pool,{spaceId:space,projectId:project,proposalType:'code_patch',status:'accepted',title:'Historical patch',payload:{file_count:0},rationale:'Fixture',createdByUserId:owner,visibility:'private'});
   const child=await pending({dependency:root.id});
-  await expect(new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri})).rollback(root.id,{spaceId:space,userId:owner})).rejects.toMatchObject({code:'operation_approval_mapping_unavailable'});
+  await expect(new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}), createDefaultProposalApplierRegistry()).rollback(root.id,{spaceId:space,userId:owner})).rejects.toMatchObject({code:'operation_approval_mapping_unavailable'});
   expect((await states([root.id]))[0].status).toBe('accepted');expect((await link(child.id)).state).toBe('pending_approval');
  });
  it('refuses an unprepared outer owner with a linked descendant before taking keys',async()=>{
@@ -1506,7 +1514,7 @@ describe('P5 canonical Proposal writer transitions',()=>{
   await holder.query('BEGIN');await lockProposalTransitions(holder,space,[child.id],true);
   try{
    await client.query('BEGIN');
-   const plain=new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
+   const plain=new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}), createDefaultProposalApplierRegistry());
    await expect(plain.rejectInTransaction(client,root.id,{spaceId:space,userId:owner})).rejects.toMatchObject({code:'operation_approval_mapping_unavailable',retryable:false});
    await client.query('ROLLBACK');
    expect((await link(child.id)).state).toBe('pending_approval');expect((await states([root.id]))[0].status).toBe('pending');

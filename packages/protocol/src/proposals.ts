@@ -9,6 +9,7 @@
 import { z } from "zod";
 import { IdSchema, ISODateTimeSchema, SecretResponseGuards } from "./common.js";
 import { InformationFollowCardSchema } from "./informationAssistant.js";
+import { FileShareCardSchema } from "./fileOperations.js";
 
 const JsonObjectSchema = z.record(z.unknown());
 
@@ -93,6 +94,8 @@ export const ProposalOutSchema = z
     chosen_on_card: z.literal(true).optional(),
     /** An Information follow card (`information_follow`, owner-only): what it does, by whom, how often and at what cost. */
     information_follow: InformationFollowCardSchema.optional(),
+    /** A file share card (`file_share`, owner-only): which file, for which Project. */
+    file_share: FileShareCardSchema.optional(),
     code_patch_decision: CodePatchDecisionReceiptSchema.optional(),
     skipped_changes: z.array(JsonObjectSchema).optional(),
     skipped_count: z.number().int().nonnegative().optional(),
@@ -125,12 +128,11 @@ export const ProposalAcceptResultTypeSchema = z.enum([
   "project_resource_grant_revoke",
   "project_resource_request",
   "information_follow",
+  "file_share",
   "gmail_digest",
   "gmail_setup",
   "gmail_read_delegation",
   "project_member_mailbox_approval",
-  "gmail_private_read",
-  "gmail_private_check",
   "agent_version",
   "skill_overlay",
   "knowledge_item",

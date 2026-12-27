@@ -1,35 +1,20 @@
+import type { ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
+import { Bot, PanelLeftOpen, PanelLeftClose } from 'lucide-react'
 import { NavLinkOrInert } from '../../core/spaceNav'
-import { PanelLeftOpen, PanelLeftClose, Puzzle, BookOpen, Landmark, type LucideIcon } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import { RAIL_ITEMS, railItemActive, railItemSupportsSpace, spaceHref, stripSpacePrefix, type RailItem } from '../../core/navigation'
+import { AGENT_LINKS, RAIL_GROUPS, railItemActive, type RailItem } from '../../core/navigation'
+import { railHref } from '../../core/navigationScope'
 import { ReviewAttentionIndicator } from './ReviewAttentionIndicator'
 import { AttentionBadge } from '../../modules/agent_work/AttentionIndicators'
-import type { SpaceWithMembership } from '../../types/api'
 import { useAppTranslation } from '../../i18n'
-
-/** Map lucide icon names (kebab-case) used by official plugins to icon components. */
-const PLUGIN_ICON_MAP: Record<string, LucideIcon> = {
-  book: BookOpen,
-  landmark: Landmark,
-}
-function pluginIcon(name: string): LucideIcon {
-  return PLUGIN_ICON_MAP[name] ?? Puzzle
-}
-
-export interface PluginNavItem {
-  id: string
-  label: string
-  /** Logical path, e.g. '/today' or '/plugins/diary/journal'. Space-scoped items are composed with the active Space. */
-  path: string
-  icon: string
-  /** Whether the destination lives inside a Space (`/spaces/:id/…`) or at the top level. */
-  scope: 'personal' | 'space'
-}
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../ui/dropdown-menu'
+import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip'
+import { NavigationMenuLinks, railLabelKey, type NavigationProps } from './NavigationMenuLinks'
 
 function ApertureMark({ size = 22 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 512 512" style={{ flexShrink: 0 }}>
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 512 512" style={{ flexShrink: 0 }}>
       <rect width="512" height="512" rx="96" fill="var(--card)" />
       <rect x="80" y="80" width="352" height="352" rx="48" fill="var(--background)" stroke="var(--border)" strokeWidth="8" />
       <path d="M 176 360 L 232 184 Q 256 132 280 184 L 336 360" fill="none" stroke="var(--primary)" strokeWidth="44" strokeLinecap="round" strokeLinejoin="round" />
@@ -39,142 +24,81 @@ function ApertureMark({ size = 22 }: { size?: number }) {
   )
 }
 
-
-/**
- * Narrow, stable Global Rail for desktop. Icon-only by default; Home is always first.
- * Carries only major app-level destinations — never scene-specific navigation. Space-scoped
- * items target the active/preferred Space; Home and Settings are user-level.
- */
 export function GlobalRail({
-  expanded,
-  onToggle,
-  spaceId,
-  navigationSpace,
-  canManageSpace = false,
-  canManageInstance = false,
-  pendingReviewCount = 0,
-  pluginModules = [],
-}: {
+  expanded, onToggle, pendingReviewCount = 0, pendingReviewPartial = false, account, ...scope
+}: NavigationProps & {
   expanded: boolean
   onToggle: () => void
-  spaceId: string | null
-  navigationSpace?: SpaceWithMembership
-  canManageSpace?: boolean
-  canManageInstance?: boolean
-  pendingReviewCount?: number
-  /** Enabled official plugin modules — shown dynamically below core nav. */
-  pluginModules?: PluginNavItem[]
+  account?: ReactNode
 }) {
   const { pathname } = useLocation()
   const { t } = useAppTranslation()
-  const visibleItems = RAIL_ITEMS.filter(i =>
-    railItemSupportsSpace(i, navigationSpace) &&
-    (!i.requiresSpaceAdmin || canManageSpace) &&
-    (!i.requiresInstanceAdmin || canManageInstance),
-  )
-  const main = visibleItems.filter(i => !i.footer)
-  const footer = visibleItems.filter(i => i.footer)
+  const row = 'rail-row relative shrink-0 rounded-md transition-colors h-9'
+  const selected = 'bg-accent text-accent-foreground'
+  const unselected = 'text-muted-foreground hover:text-foreground hover:bg-card'
 
   function renderItem(item: RailItem) {
     const Icon = item.icon
-    const active = railItemActive(item, pathname)
-    const label = t(`nav.${item.id.replace(/-/g, '_')}`, { defaultValue: item.label })
-    return (
-      <NavLinkOrInert
-        key={item.id}
-        to={item.scope === 'space' ? spaceHref(spaceId, item.to) : item.to}
-        title={label}
-        aria-label={label}
-        aria-current={active ? 'page' : undefined}
-        className={cn(
-          'relative flex items-center rounded-md transition-colors h-10',
-          expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-10',
-          active
-            ? 'bg-accent text-accent-foreground'
-            : 'text-muted-foreground hover:text-foreground hover:bg-card',
-        )}
-      >
-        <span className="relative shrink-0">
-          <Icon className="size-[18px]" />
-          {item.id === 'agent-work' && <AttentionBadge dot />}
-        </span>
-        {expanded && <span className="text-[13px] font-medium truncate">{label}</span>}
-        {item.id === 'review' && (
-          <ReviewAttentionIndicator count={pendingReviewCount} compact={!expanded} />
-        )}
-      </NavLinkOrInert>
-    )
+    const label = t(railLabelKey(item), { defaultValue: item.label })
+    const href = railHref(item, scope)
+    const active = Boolean(href) && railItemActive(item, pathname)
+    const content = <>
+      <span className="relative justify-self-center">
+        <Icon className="size-[18px]" />
+        {item.id === 'agent-work' && <AttentionBadge dot />}
+      </span>
+      <span className="rail-label text-sm font-medium">{label}</span>
+      {item.id === 'inbox' && <ReviewAttentionIndicator count={pendingReviewCount} partial={pendingReviewPartial} compact={!expanded} className={expanded ? 'mr-1' : 'left-[30px] right-auto'} />}
+    </>
+    if (item.id === 'calendar' && (scope.space || scope.spaces.length > 0) && !scope.unavailableSpace && !href) {
+      return <Tooltip key={item.id}>
+        <TooltipTrigger asChild>
+          <button type="button" aria-label={label} aria-disabled="true" className={cn(row, 'text-muted-foreground opacity-50')}>
+            {content}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right">{t('shell.calendar_unavailable')}</TooltipContent>
+      </Tooltip>
+    }
+    return <NavLinkOrInert key={item.id} to={href} title={label} aria-label={label}
+      aria-current={active ? 'page' : undefined} className={cn(row, active ? selected : unselected)}>
+      {content}
+    </NavLinkOrInert>
   }
 
-  return (
-    <nav
-      aria-label={t('shell.global_navigation')}
-      className={cn('hidden min-h-0 overflow-y-auto md:flex shrink-0 flex-col bg-canvas py-3 overscroll-y-contain', expanded ? 'w-[180px]' : 'w-[64px]')}
-    >
-      <Link
-        to="/home"
-        className={cn('flex items-center h-9 mb-1.5 shrink-0', expanded ? 'gap-2.5 px-3' : 'justify-center')}
-        style={{ textDecoration: 'none' }}
-        title={`rainver — ${t('nav.home')}`}
-      >
-        <ApertureMark size={22} />
-        {expanded && <span className="font-bold text-[13px] tracking-tight text-accent-foreground">rainver</span>}
-      </Link>
-
-      <div className="flex flex-col gap-1 mt-1">
-        {main.map(renderItem)}
-      </div>
-
-      {pluginModules.length > 0 && (
-        <>
-          <div className="mx-3 my-3 border-t border-border/50" />
-          <div className="flex flex-col gap-1">
-            {pluginModules.map(m => {
-              const Icon = pluginIcon(m.icon)
-              const logical = stripSpacePrefix(pathname)
-              const active = logical === m.path || logical.startsWith(`${m.path}/`)
-              return (
-                <NavLinkOrInert
-                  key={m.id}
-                  to={m.scope === 'space' ? spaceHref(spaceId, m.path) : m.path}
-                  title={m.label}
-                  aria-label={m.label}
-                  aria-current={active ? 'page' : undefined}
-                  className={cn(
-                    'flex items-center rounded-md transition-colors h-10',
-                    expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-10',
-                    active
-                      ? 'bg-accent text-accent-foreground'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-card',
-                  )}
-                >
-                  <Icon className="size-[18px] shrink-0" />
-                  {expanded && <span className="text-[13px] font-medium truncate">{m.label}</span>}
-                </NavLinkOrInert>
-              )
-            })}
-          </div>
-        </>
-      )}
-
-      <div className="flex-1 min-h-4" />
-
-      <div className="flex flex-col gap-1">
-        {footer.map(renderItem)}
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-label={expanded ? t('shell.collapse_rail') : t('shell.expand_rail')}
-          title={expanded ? t('shell.collapse_rail') : t('shell.expand_rail')}
-          className={cn(
-            'flex items-center rounded-md transition-colors h-10 text-muted-foreground hover:text-foreground hover:bg-accent',
-            expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-10',
-          )}
-        >
-          {expanded ? <PanelLeftClose className="size-[18px] shrink-0" /> : <PanelLeftOpen className="size-[18px] shrink-0" />}
-          {expanded && <span className="text-[13px] font-medium">{t('shell.collapse')}</span>}
-        </button>
-      </div>
-    </nav>
-  )
+  const toggleLabel = expanded ? t('shell.collapse_rail') : t('shell.expand_rail')
+  const agentsActive = AGENT_LINKS.some(item => railItemActive(item, pathname))
+  return <nav aria-label={t('shell.global_navigation')}
+    data-expanded={expanded}
+    className="global-rail hidden min-h-0 shrink-0 flex-col bg-canvas py-3 md:flex">
+    <div className="rail-row h-9 shrink-0">
+      <button type="button" onClick={onToggle} aria-expanded={expanded} aria-label={toggleLabel} title={toggleLabel}
+        className="flex size-9 items-center justify-center justify-self-center rounded-md text-muted-foreground hover:bg-card hover:text-foreground">
+        {expanded ? <PanelLeftClose className="size-[18px]" /> : <PanelLeftOpen className="size-[18px]" />}
+      </button>
+      <Link to="/home" tabIndex={expanded ? undefined : -1} aria-hidden={!expanded}
+        className="rail-label flex items-center gap-2 font-semibold text-foreground"><ApertureMark />rainver</Link>
+    </div>
+    <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-y-contain pb-2">
+      {RAIL_GROUPS.map((group, index) => <div key={group[0].id}
+        className={cn('flex shrink-0 flex-col gap-0.5', index ? 'mt-2 border-t border-border/60 pt-2' : 'mt-2')}>
+        {group.map(renderItem)}
+      </div>)}
+    </div>
+    <div className="flex shrink-0 flex-col gap-1 border-t border-border/60 pt-2">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button type="button" title={t('nav.agents')} aria-label={t('nav.agents')} aria-current={agentsActive ? 'true' : undefined}
+            className={cn(row, agentsActive ? selected : unselected)}>
+            <Bot className="size-[18px] justify-self-center" />
+            <span className="rail-label text-left text-sm font-medium">{t('nav.agents')}</span>
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent side="right" align="end">
+          <NavigationMenuLinks items={AGENT_LINKS} {...scope} />
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {account}
+    </div>
+  </nav>
 }

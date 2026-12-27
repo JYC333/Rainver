@@ -4,11 +4,11 @@ import {z} from 'zod';
 import * as protocol from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {dbPool,HttpError,withQueryableTransaction,type Queryable} from '../routeUtils/common.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {withRunTerminalOwner} from '../systemActions/operations/proposalTransitions.js';
 import {JobEffectLeaseLost,lockCurrentJobClaim,withJobEffectAuthority} from '../jobs/effectAuthority.js';
 import type {JobHandlerRegistry} from '../jobs/handlerRegistry.js';
-import {PgJobQueueRepository} from '../jobs/repository.js';
+import {PgJobQueueRepository,type RunJobSettlement} from '../jobs/repository.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {canonicalRunOutput} from '../runs/orchestrationResults.js';
 import {failBoundedProviderTaskRun} from '../runs/boundedProviderTaskRun.js';
@@ -148,7 +148,7 @@ export async function requestRunJob(db:Queryable,config:ServerConfig,actor:proto
 /** One handler for evaluate and explicit provider retry. Reuses the adaptive
  * orchestrator; only its repository writes wait for atomic settlement.
  * Registered with the canonical worker after formal operation admission. */
-export function registerResearchEvaluationJob(registry:JobHandlerRegistry,config:ServerConfig,dependencies:Omit<AdaptiveResearchQueryDependencies,'repository'|'singleAttempt'|'contextRepository'>={}){
+export function registerResearchEvaluationJob(registry:JobHandlerRegistry,config:ServerConfig,settleRun:RunJobSettlement,dependencies:Omit<AdaptiveResearchQueryDependencies,'repository'|'singleAttempt'|'contextRepository'>={}){
  if(!config.databaseUrl)return;
  registry.register(RESEARCH_EVALUATION_JOB,async job=>{
   const db=dbPool(config),stored=await new PgJobQueueRepository(db).getJob(job.job_id);
@@ -216,7 +216,7 @@ export function registerResearchEvaluationJob(registry:JobHandlerRegistry,config
     await audit(tx);
     if(runId)await failBoundedProviderTaskRun(tx,job.space_id,runId,{code:'research_evaluation_failed',message:error instanceof Error?error.message:'Research evaluation failed'});
     await tx.query(`UPDATE jobs SET result_json=COALESCE(result_json,'{}'::jsonb)||'{"research_evaluation_retry_safe":true}'::jsonb WHERE id=$1 AND result_json->>'effect_started' IS DISTINCT FROM 'true'`,[job.job_id]);
-    if(await new PgJobQueueRepository(tx).failJob(job.job_id,'Research evaluation failed; sent work will not be repeated',job.worker_id)!=='failed')throw new JobEffectLeaseLost();
+    if(await new PgJobQueueRepository(tx,settleRun).failJob(job.job_id,'Research evaluation failed; sent work will not be repeated',job.worker_id)!=='failed')throw new JobEffectLeaseLost();
    });
    throw error;
   }

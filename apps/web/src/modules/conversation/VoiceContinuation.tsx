@@ -227,7 +227,7 @@ function VoiceContinuationBar({ continuation }: { continuation: ReturnType<typeo
   const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
   const phaseLabel = t(`conversation_ui.voice.${session.phase === 'draft' ? 'return_draft' : session.phase === 'error' ? 'failed' : session.phase}`)
   return <section aria-label={t('conversation_ui.voice.continued_recording')} data-voice-continuation
-    className="fixed inset-x-3 bottom-[calc(var(--app-safe-bottom,0px)+4.5rem)] z-40 flex max-h-[40dvh] flex-col gap-2 overflow-auto rounded-lg border border-border bg-card p-3 shadow-lg md:left-auto md:right-4 md:bottom-4 md:w-96">
+    className="fixed inset-x-3 bottom-[calc(var(--app-safe-bottom,0px)+var(--shell-tab-bar,3.5rem)+1rem)] z-40 flex max-h-[40dvh] flex-col gap-2 overflow-auto rounded-lg border border-border bg-card p-3 shadow-lg md:left-auto md:right-4 md:bottom-4 md:w-96">
     <div className="min-w-0 text-sm">
       <Link to={session.destination.href} className="block truncate font-medium underline-offset-2 hover:underline">{session.destination.title}</Link>
       <div role="status" className="text-xs text-muted-foreground">{phaseLabel}{startedAt > 0 && <span aria-hidden="true"> {elapsed}</span>}</div>

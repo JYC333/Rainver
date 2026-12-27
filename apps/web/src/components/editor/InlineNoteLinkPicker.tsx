@@ -87,11 +87,11 @@ export function InlineNoteLinkPicker({ query, blocksOnly, search, loadBlocks, on
       {items?.length ? (
         <ul data-inline-note-results className="max-h-40 overflow-y-auto">
           {items.map(item => (
-            <li key={'sourceBlockId' in item ? item.sourceBlockId : item.id}>
+            <li className="flex min-w-0 items-center" key={'sourceBlockId' in item ? item.sourceBlockId : item.id}>
               <Button
                 size="sm"
                 variant="ghost"
-                className="min-h-9 w-full justify-start focus-visible:bg-accent focus-visible:text-accent-foreground"
+                className="min-h-9 min-w-0 flex-1 justify-start focus-visible:bg-accent focus-visible:text-accent-foreground"
                 onMouseDown={event => event.preventDefault()}
                 onClick={() => {
                   if ('sourceBlockId' in item) {
@@ -105,6 +105,10 @@ export function InlineNoteLinkPicker({ query, blocksOnly, search, loadBlocks, on
               >
                 <span className="truncate">{item.label}</span>
               </Button>
+              {!blocksOnly && !('sourceBlockId' in item) && <Button size="sm" variant="ghost"
+                onMouseDown={event => event.preventDefault()} onClick={() => { setItems(null); setSource(item); onChooseSource() }}>
+                {t('knowledge_ui.note_input.choose_blocks')}
+              </Button>}
             </li>
           ))}
         </ul>

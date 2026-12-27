@@ -26,6 +26,7 @@ import type { ServerConfig } from "../../config.js";
 import { executeActionNode } from "../execution/actionNodeExecution.js";
 import { contentReadSql, runReadSql } from "../access/contentAccessSql.js";
 import { assertProjectWriterForMutation, lockActiveProjectForMutation } from "../projects/access.js";
+import { nonNegativeNumber, objectValue, optionalString, positiveInteger } from '../routeUtils/values.js';
 
 interface AgentPlanProposalInput {
   sourceTaskId: string;
@@ -850,7 +851,7 @@ export class PgPlanRepository {
           config: this.config,
           identity,
           container: { kind: "plan_version", id: input.planVersionId },
-          node: { id: node.id, node_key: node.node_key, metadata_json: recordValue(node.metadata_json), max_attempts: node.max_runs ?? 1 },
+          node: { id: node.id, node_key: node.node_key, metadata_json: objectValue(node.metadata_json), max_attempts: node.max_runs ?? 1 },
           projectId: input.projectId,
           projectFolderId: input.projectFolderId,
           resolvedInputs,
@@ -893,7 +894,7 @@ export class PgPlanRepository {
           workflow_input_json: input.workflowInputJson,
           upstream_inputs_json: resolvedInputs,
           route_hints_json: {
-            ...recordValue(node.policy_json),
+            ...objectValue(node.policy_json),
             plan_id: input.planId,
             plan_version_id: input.planVersionId,
             plan_node_id: node.id,
@@ -974,10 +975,10 @@ async function insertPlanNodes(client: Queryable, spaceId: string, planVersionId
                  $15, $16::jsonb, $17::jsonb, $18, $19, $20, $21::jsonb, $22::jsonb, $23::jsonb, $24::jsonb, $25, $26, $26)`,
       [id, spaceId, planVersionId, node.key, node.kind, node.title, node.description,
         versionStatus === "approved" ? "inbox" : "blocked", node.agentId, node.runtimeProfileId,
-        node.capabilityId, node.promptAssetKey, stringValue(node.contractJson.risk_level) ?? "low",
-        JSON.stringify(node.contractJson.acceptance_criteria_json ?? null), stringValue(node.contractJson.definition_of_done),
-        JSON.stringify(node.contractJson.required_outputs_json ?? null), JSON.stringify(node.inputBindings), positiveIntegerOrNull(node.contractJson.max_runs),
-        nonNegativeNumberOrNull(node.contractJson.max_cost), positiveIntegerOrNull(node.contractJson.max_duration_seconds),
+        node.capabilityId, node.promptAssetKey, optionalString(node.contractJson.risk_level) ?? "low",
+        JSON.stringify(node.contractJson.acceptance_criteria_json ?? null), optionalString(node.contractJson.definition_of_done),
+        JSON.stringify(node.contractJson.required_outputs_json ?? null), JSON.stringify(node.inputBindings), positiveInteger(node.contractJson.max_runs),
+        nonNegativeNumber(node.contractJson.max_cost), positiveInteger(node.contractJson.max_duration_seconds),
         JSON.stringify(node.contractJson.policy_json ?? node.contractJson.route_hints_json ?? {}), JSON.stringify(node.verificationRecipeRefs),
         JSON.stringify(budgetSourcesFromNode(node)), JSON.stringify(node.metadataJson), planNodeContentHash(node), now],
     );
@@ -999,7 +1000,7 @@ function budgetSourcesForNode(
 ): RunBudgetSource[] {
   const sources = [...inherited];
   const declared = Array.isArray(node.budget_sources_json) ? node.budget_sources_json.filter((value): value is RunBudgetSource => {
-    const source = recordValue(recordValue(value).source).kind;
+    const source = objectValue(objectValue(value).source).kind;
     return ["direct", "space", "task", "automation", "workflow", "delegation", "plan"].includes(String(source));
   }) : [];
   sources.push(...declared);
@@ -1015,37 +1016,21 @@ function budgetSourcesForNode(
 }
 
 function budgetSourcesFromPlan(value: unknown): RunBudgetSource[] {
-  const sources = recordValue(value).sources;
-  return Array.isArray(sources) ? sources.filter((item): item is RunBudgetSource => ["direct", "space", "task", "automation", "workflow", "delegation", "plan"].includes(String(recordValue(recordValue(item).source).kind))) : [];
+  const sources = objectValue(value).sources;
+  return Array.isArray(sources) ? sources.filter((item): item is RunBudgetSource => ["direct", "space", "task", "automation", "workflow", "delegation", "plan"].includes(String(objectValue(objectValue(item).source).kind))) : [];
 }
 
 function declaredBudgetCap(value: unknown): number | null {
-  const cap = recordValue(value).budget_cap;
+  const cap = objectValue(value).budget_cap;
   return typeof cap === "number" && Number.isFinite(cap) && cap >= 0 ? cap : null;
 }
 
 function highestRisk(graph: MaterializedPlanGraph): string {
   const order = ["low", "medium", "high", "critical"];
   return graph.nodes.reduce((highest, node) => {
-    const risk = stringValue(node.contractJson.risk_level) ?? "low";
+    const risk = optionalString(node.contractJson.risk_level) ?? "low";
     return order.indexOf(risk) > order.indexOf(highest) ? risk : highest;
   }, "low");
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function positiveIntegerOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
-}
-
-function nonNegativeNumberOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function workflowInputSuffix(value: Record<string, unknown> | null): string {

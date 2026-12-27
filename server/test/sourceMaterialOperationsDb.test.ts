@@ -6,7 +6,7 @@ import {seedSpaceMember} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {initializeReading} from '../src/modules/prompts/reading/workspace.js';
 import {RuntimeContextPolicyRepository} from '../src/modules/policy/runtimeContextPolicyRepository.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 
@@ -140,6 +140,43 @@ it('queues one Run + operation + Job intent, reuses the active one, caches a ref
   // A later cancel without active work reports the settled state and requests nothing.
   expect((await post('processing/cancel',{})).json().data).toMatchObject({status:'cancelled'});
   expect((await post('processing/cancel',{})).json().data.cancel_requested).toBeUndefined();
+});
+
+it('reports a Run that ended before its content was saved as still running',async ctx=>{
+  if(!db.available)return ctx.skip();
+  await allowContent();
+  const {processing_id,run_id}=(await post('processing/start',{agent_id:AGENT,runtime_profile_id:PROFILE})).json().data;
+  const status=async()=>(await app.inject({method:'GET',url:`/api/v1/sources/items/${item}/processing`,headers:{'sec-fetch-site':'same-origin'}})).json().status;
+  await db.pool.query("UPDATE runs r SET status='succeeded',started_at=now(),ended_at=now(),runtime_profile_id=p.id,runtime_key=p.runtime_key,runtime_profile_snapshot_json=to_jsonb(p) FROM agent_runtime_profiles p WHERE r.id=$1 AND p.id=r.requested_runtime_profile_id",[run_id]);
+  expect(await status()).toBe('running');
+  await db.pool.query("UPDATE extraction_jobs SET status='succeeded' WHERE id=$1",[processing_id]);
+  expect(await status()).toBe('succeeded');
+});
+
+it('says that the reading method is not set up yet instead of failing internally',async ctx=>{
+  if(!db.available)return ctx.skip();
+  await allowContent();
+  await db.pool.query(`UPDATE evolvable_assets SET asset_key='reading.not_initialized' WHERE asset_key='reading.project_investigation'`);
+  const refused=await post('processing/start',{agent_id:AGENT,runtime_profile_id:PROFILE});
+  expect(refused.statusCode,refused.body).toBe(409);
+  expect(refused.json().error.metadata).toMatchObject({code:'reading_method_not_initialized'});
+  expect(await rows("SELECT id FROM runs")).toEqual([]);
+});
+
+it('names a missing model-egress consent to a caller with full reach, queues nothing, and hides the material from others',async ctx=>{
+  if(!db.available)return ctx.skip();
+  await allowContent();
+  await db.pool.query(`UPDATE source_connections SET consent_json='{}' WHERE id=$1`,[CONNECTION]);
+  const refused=await post('processing/start',{agent_id:AGENT,runtime_profile_id:PROFILE});
+  expect(refused.statusCode,refused.body).toBe(409);
+  expect(refused.json().error).toMatchObject({code:'operation_conflict',domain:'sources',metadata:{code:'source_model_egress_not_consented'}});
+  expect(refused.json().error.message).toMatch(/^This source has not allowed .* processing\./);
+  expect(await rows("SELECT id FROM runs")).toEqual([]);
+  expect(await rows("SELECT id FROM extraction_jobs WHERE metadata_json->>'material_processing'='true'")).toEqual([]);
+  const stranger=randomUUID();await seedSpaceMember(db.pool,{space:SPACE,user:stranger,role:'member'});
+  __setAuthIdentityForTests({spaceId:SPACE,userId:stranger});
+  const hiddenItem=await post('processing/start',{agent_id:AGENT,runtime_profile_id:PROFILE});
+  expect(hiddenItem.statusCode).toBe(404);expect(hiddenItem.body).not.toContain('processing.');
 });
 
 it('refuses a stale Markdown choice with its structured code and guards the processing-state read',async ctx=>{

@@ -8,6 +8,7 @@ import type { HostToolCallDetails } from "../runs/turnProjection.js";
 import { createAcpToolPresentation, safeToolText } from "./acpToolPresentation.js";
 import { createAcpSubagentObservations } from "./acpSubagentObservations.js";
 import { createPrivateToolCallFilter } from "../runtimeAdapters/privateToolCalls.js";
+import { nonEmptyString, objectValue } from "../routeUtils/values.js";
 
 export interface ThreadEventDraft {
   event_type: HostThreadEventType;
@@ -149,26 +150,26 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
     const statuses = projectRuntimeStatus(event);
     if (statuses.length) return [...flushTextSegment(), ...statuses.map(value => ({ event_type: "status" as const, ...value }))];
     if (event.method !== "session/update") return [];
-    const update = recordValue(recordValue(event.params).update);
+    const update = objectValue(objectValue(event.params).update);
     if (update.sessionUpdate === "notice") {
       // The ACP adapters send a notice's fields on the update itself; an older shape nests them under `notice`.
-      const notice = typeof update.title === "string" ? update : recordValue(update.notice);
+      const notice = typeof update.title === "string" ? update : objectValue(update.notice);
       if (typeof notice.title !== "string") return [];
       return [...flushTextSegment(), {
         event_type: "status", status: "runtime_notice",
         text: JSON.stringify({ severity: notice.severity === "error" || notice.severity === "warning" ? notice.severity : "info", title: safeToolText(notice.title, 1_000), description: typeof notice.description === "string" ? safeToolText(notice.description, 4_000) : null }),
       }];
     }
-    const callId = stringValue(update.toolCallId ?? update.tool_call_id);
+    const callId = nonEmptyString(update.toolCallId ?? update.tool_call_id);
     if (update.sessionUpdate === "tool_call") {
-      const toolName = normalizeToolName(stringValue(update.title ?? update.name));
-      const lifecycle = toolCalls.started({ callId, name: toolName, status: stringValue(update.status) });
+      const toolName = normalizeToolName(nonEmptyString(update.title ?? update.name));
+      const lifecycle = toolCalls.started({ callId, name: toolName, status: nonEmptyString(update.status) });
       const terminal = terminalTools.get(lifecycle.callId);
       // A late progress update after a terminal status is ignored, unless it reduces the call: then it is kept with the
       // terminal status so the reset still clears the card's earlier presentation.
-      const lateProgress = terminal !== undefined && !isTerminalAcpToolStatus(stringValue(update.status));
+      const lateProgress = terminal !== undefined && !isTerminalAcpToolStatus(nonEmptyString(update.status));
       if (lateProgress && !withheld) return flushTextSegment();
-      const status = acpToolStatus(lateProgress ? terminal : stringValue(update.status)) ?? "pending";
+      const status = acpToolStatus(lateProgress ? terminal : nonEmptyString(update.status)) ?? "pending";
       if (withheld) presentTool.forget(lifecycle.callId);
       const presentation: { output: string | null; details?: HostToolCallDetails } = presentTool(lifecycle.callId, update);
       if (withheld) presentation.details = { ...presentation.details, presentation_reset: true };
@@ -177,7 +178,7 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
       if (subagent.key) presentation.details = { ...presentation.details, subagent_key: subagent.key };
       const input = summarizeInput(update.rawInput ?? update.raw_input);
       if (input !== null) presentation.details = { ...presentation.details, input_truncated: input.length > MAX_TOOL_INPUT_SUMMARY_CHARS };
-      if (isTerminalAcpToolStatus(stringValue(update.status))) terminalTools.set(lifecycle.callId, stringValue(update.status)!);
+      if (isTerminalAcpToolStatus(nonEmptyString(update.status))) terminalTools.set(lifecycle.callId, nonEmptyString(update.status)!);
       return [
         ...flushTextSegment(),
         ...changedToolEvents([{
@@ -187,7 +188,7 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
           tool_input_summary: input,
           // The 9-category kind is what
           // makes claude/codex/opencode tool rows comparable in the UI.
-          tool_kind: stringValue(update.kind),
+          tool_kind: nonEmptyString(update.kind),
           tool_result_summary: presentation.output,
           ...(presentation.details ? { tool_details_json: presentation.details } : {}),
           status,
@@ -195,10 +196,10 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
       ];
     }
     if (update.sessionUpdate === "tool_call_update") {
-      const status = stringValue(update.status);
+      const status = nonEmptyString(update.status);
       if (status !== null && !["pending", "in_progress", "completed", "failed", "cancelled", "canceled"].includes(status)) return [];
-      const toolName = normalizeToolName(stringValue(update.title ?? update.name));
-      const toolKind = stringValue(update.kind);
+      const toolName = normalizeToolName(nonEmptyString(update.title ?? update.name));
+      const toolKind = nonEmptyString(update.kind);
       const toolInput = summarizeInput(update.rawInput ?? update.raw_input);
       const lifecycle = toolCalls.updated({ callId, name: toolName, status });
       const terminal = terminalTools.get(lifecycle.callId);
@@ -296,14 +297,4 @@ function summarizeInput(value: unknown): string | null {
     return null;
   }
   return safeToolText(text, MAX_TOOL_INPUT_SUMMARY_CHARS, "head");
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
 }

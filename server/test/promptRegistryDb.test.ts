@@ -1,3 +1,4 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -47,11 +48,11 @@ beforeEach(async () => {
 });
 
 function repo(): PromptRepository {
-  return new PromptRepository(db.pool);
+  return new PromptRepository(db.pool, readingGeneratedVersionReadable);
 }
 
 function evolvableRepo(): EvolvableAssetRepository {
-  return new EvolvableAssetRepository(db.pool);
+  return new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
 }
 
 const identity: SpaceUserIdentity = { spaceId: SPACE, userId: OWNER };

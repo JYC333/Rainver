@@ -18,25 +18,8 @@ import { HttpError } from "../routeUtils/common.js";
 import { canReadProject, canWriteProject, isProjectOwnerLevel } from "../projects/access.js";
 import { projectReadAccessSql } from "../access/contentAccessSql.js";
 
-export interface AutomationAuthorityShape {
-  space_id: string;
-  owner_user_id: string;
-  project_id: string | null;
-  manager_user_ids?: string[] | null;
-  config_json?: Record<string, unknown> | null;
-}
-
-/** The targets a Project shares among its writers. */
-export const PROJECT_SHARED_AUTOMATION_TARGETS: readonly string[] = ["agent_run", "workflow"];
-
-export function isProjectSharedAutomation(row: Pick<AutomationAuthorityShape, "project_id" | "config_json">): boolean {
-  return Boolean(row.project_id) && PROJECT_SHARED_AUTOMATION_TARGETS.includes(String(row.config_json?.target_type ?? "agent_run"));
-}
-
-export async function canManageAutomation(db: Queryable, row: AutomationAuthorityShape, userId: string): Promise<boolean> {
-  if (!isProjectSharedAutomation(row)) return row.owner_user_id === userId;
-  return isProjectManager(db, row.space_id, row.project_id!, userId, row.manager_user_ids ?? null);
-}
+export { isProjectSharedAutomation, canManageAutomation, PROJECT_SHARED_AUTOMATION_TARGETS, type AutomationAuthorityShape } from "../access/automationAuthority.js";
+import { isProjectSharedAutomation, type AutomationAuthorityShape } from "../access/automationAuthority.js";
 
 /** Reads and writes the Project, within the restriction unless owner-level. */
 async function isProjectManager(

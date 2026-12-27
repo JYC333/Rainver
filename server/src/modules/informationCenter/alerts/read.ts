@@ -1,6 +1,6 @@
 import type { InformationAlert, InformationAlertOverview } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
-import { readableCopies } from "../readModel.js";
+import { readableCopies } from "../resultCopies.js";
 import { judgeAlert, type DeliveryRow } from "./assess.js";
 import { readRules, readSettings } from "./store.js";
 

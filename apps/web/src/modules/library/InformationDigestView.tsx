@@ -14,10 +14,12 @@ import { formatDateTime, formatNumber } from '../../i18n/format'
 
 type Feedback = 'interesting' | 'neutral' | 'never'
 
-export function InformationDigestView({ digest, project = false, onSerendipityFeedback, projects = [], onFileToProject, reading = false }: {
+export function InformationDigestView({ digest, project = false, onSerendipityFeedback, projects = [], onFileToProject, reading = false, allSpaces = false }: {
   digest: InformationDigest
   project?: boolean
   reading?: boolean
+  /** Shown among other Spaces' editions: the Reader's way back leads to them all. */
+  allSpaces?: boolean
   onSerendipityFeedback?: (itemId: string, feedback: Feedback) => Promise<void>
   projects?: Array<Pick<Project, 'id' | 'name'>>
   onFileToProject?: (itemId: string, sourceItemId: string, projectId: string) => Promise<void>
@@ -37,7 +39,7 @@ export function InformationDigestView({ digest, project = false, onSerendipityFe
   const serendipity = digest.items.filter(item => item.section === 'serendipity')
   const renderItems = (items: InformationDigest['items']) => items.map(item => (
         <ReadingCard key={item.id}
-          title={<Link className="hover:underline" to={readingHref({ source_item_id: item.source_item_id, reader_origin: projectId ? 'project' : item.section === 'serendipity' ? 'serendipity' : 'library' }, projectId, 'digest', digest.digest_date)}>
+          title={<Link className="hover:underline" to={`${readingHref({ source_item_id: item.source_item_id, reader_origin: projectId ? 'project' : item.section === 'serendipity' ? 'serendipity' : 'library' }, projectId, 'digest', digest.digest_date)}${allSpaces ? '&all=1' : ''}`}>
                 {item.title}
               </Link>}
           summary={item.summary ?? item.excerpt ?? null}

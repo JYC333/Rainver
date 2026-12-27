@@ -9,10 +9,11 @@ import { agentsModule } from "../src/modules/agents/index.js";
 import { createPersonalAssistantSession } from "../src/modules/agents/personalAssistant.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { OperationalAlertService } from "../src/modules/notifications/operationalAlerts.js";
-import { notificationsModule } from "../src/modules/notifications/index.js";
+import { notificationsModule } from "../src/modules/notifications/routeModule.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { ILinkClient } from "../src/modules/notifications/ilink.js";
-import { emitProjectNotification, projectNotificationPreferences, registerProjectNotificationDelivery } from "../src/modules/notifications/projectDelivery.js";
+import { emitProjectNotification, projectNotificationPreferences } from "../src/modules/notifications/projectDelivery.js";
+import { registerProjectNotificationDelivery } from "../src/modules/notifications/projectDeliveryWorker.js";
 import { tryWithSessionBoundAdvisoryLock } from "../src/db/advisoryLock.js";
 import { WechatConnector, wechatDeliveryLock } from "../src/modules/notifications/wechatConnector.js";
 import { JobWorker } from "../src/modules/jobs/worker.js";
@@ -20,6 +21,7 @@ import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { withDbTransaction } from "../src/modules/routeUtils/common.js";
 import { seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
+import { saturateLockConnections } from "./support/lockSaturation.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 
 const db = useTestDatabase(import.meta.filename);
@@ -514,6 +516,24 @@ describe("project notifications", () => {
     expect(await job.run()).toEqual({ status: "skipped" });
     expect(await deliveryStatus()).toBe("skipped");
     expect(outbound).toHaveLength(0);
+  });
+
+  it("keeps a project notice queued on its last attempt while no lock connection is free, then sends it once", async () => {
+    await bind();
+    await projectNotificationPreferences(db.pool, identity, projectId, true);
+    await publish("lock-capacity");
+    const [job] = await jobs();
+    const deliveryStatus = async () => (await db.pool.query<{ status: string }>(
+      "SELECT status FROM project_notification_deliveries WHERE id=$1", [job.payload.delivery_id])).rows[0]?.status;
+    const free = await saturateLockConnections(db.pool, "outermost");
+    try {
+      await expect(job.run()).rejects.toMatchObject({ name: "JobDeferredError" });
+      expect(await deliveryStatus()).toBe("queued");
+      expect(outbound).toHaveLength(0);
+    } finally { await free(); }
+    expect(await job.run()).toEqual({ status: "accepted" });
+    expect(await job.run()).toMatchObject({ status: "accepted" });
+    expect(outbound).toHaveLength(1);
   });
 
   it("commits the Inbox pointer when the external queue savepoint rolls back", async () => {

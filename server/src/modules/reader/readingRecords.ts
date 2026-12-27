@@ -2,9 +2,8 @@ import {canReadProject} from '../projects/access.js';
 import { PROJECT_READING_RECORD_LIMITS, type ProjectReadingRecords } from '@rainver/protocol';
 import type { Queryable, SpaceUserIdentity } from '../routeUtils/common.js';
 import { HttpError, dateIso } from '../routeUtils/common.js';
-import { assertDocumentReadable } from './repository.js';
-import { contentAccessLevelSql, contentReadSql, roomRunReadAccessSql } from '../access/contentAccessSql.js';
-import { contentResourceDefinition } from '../access/contentAccessRegistry.js';
+import { assertDocumentReadable } from "./documentAccess.js";
+import { contentFullReadSql, roomRunReadAccessSql } from '../access/contentAccessSql.js';
 import { sourceDerivedArtifactReadableClause } from '../sources/sourceItemAccess.js';
 
 /** Classify old versions without changing their body, identity, anchors or provenance.
@@ -16,7 +15,7 @@ export async function projectReadingRecords(db:Queryable,identity:SpaceUserIdent
  if(projectId&&(!projectId.length||projectId.length>64))throw new HttpError(422,'Invalid Project');
  const project=projectId??scope.projectId;
  if(!project||(scope.projectId&&scope.projectId!==project)||!await canReadProject(db,identity.spaceId,project,identity.userId))throw new HttpError(404,'Project material not found');
- const full=(type:'artifact'|'source_snapshot',alias:string)=>`${contentReadSql(type,alias,'$3')} AND ${contentAccessLevelSql({definition:contentResourceDefinition(type)!,alias,userExpr:'$3'})}='full'`;
+ const full=(type:'artifact'|'source_snapshot',alias:string)=>`${contentFullReadSql(type,alias,'$3')}`;
  const base=`FROM source_snapshots s JOIN artifacts a ON a.space_id=s.space_id AND a.id=s.artifact_id
  WHERE $4::integer>=0 AND s.space_id=$1 AND s.source_item_id=$2 AND s.snapshot_type IN ('extracted','summary') AND (s.reading_role IS DISTINCT FROM 'analysis' OR s.project_id=$5) AND ${full('source_snapshot','s')} AND ${full('artifact','a')}
  AND ${roomRunReadAccessSql('a.run_id','a.space_id','$3')} AND ${sourceDerivedArtifactReadableClause('a','$3',true)}`;

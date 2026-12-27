@@ -1,3 +1,5 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
+import { assertReadingPromotion } from "../src/modules/prompts/reading/workspace.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -6,7 +8,7 @@ import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { PgRouteDecisionRepository } from "../src/modules/routing/repository.js";
 import { RunWorkflowService } from "../src/modules/evolution/runWorkflowService.js";
 import { seedMainlineRoomsForAllProjects, seedServerRuntimeProfile } from "./support/domainSeeds.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { EvolvableAssetRepository } from "../src/modules/evolution/assetRepository.js";
 import { EvolvableAssetEvaluationRepository } from "../src/modules/evolution/assetEvaluationRepository.js";
@@ -220,7 +222,7 @@ function expectSanitizedDefinition(definition: unknown, sourceRunId: string): vo
  * approved version. Returns what the launch created.
  */
 async function promoteAndLaunch(input: { assetId: string; versionId: string; assetKey: string; expectedRisk: string }) {
-  const assets = new EvolvableAssetRepository(db.pool);
+  const assets = new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
   const evaluations = new EvolvableAssetEvaluationRepository(db.pool);
   const automations = new AutomationService(serverConfig(), new PgAutomationRepository(db.pool), null);
   // The seeded Agent's runtime reads files, so a launch needs a Project Folder.
@@ -251,7 +253,7 @@ async function promoteAndLaunch(input: { assetId: string; versionId: string; ass
     workflow_version_id: input.versionId,
   };
   // A draft is neither promotable nor launchable until it passes review.
-  await expect(evaluations.createPromotionProposal(IDENTITY, input.assetId, input.versionId, { target_scope_type: "space" }))
+  await expect(evaluations.createPromotionProposal(IDENTITY, input.assetId, input.versionId, { target_scope_type: "space" }, assertReadingPromotion))
     .rejects.toMatchObject({ statusCode: 422 });
   await expect(assets.transitionVersionStatus(IDENTITY, input.assetId, input.versionId, { status: "approved" }))
     .rejects.toMatchObject({ statusCode: 422 });
@@ -265,7 +267,7 @@ async function promoteAndLaunch(input: { assetId: string; versionId: string; ass
   const promotion = await evaluations.createPromotionProposal(IDENTITY, input.assetId, input.versionId, {
     target_scope_type: "space",
     reason: "Reviewed workflow saved from a Run",
-  });
+  }, assertReadingPromotion);
   const promotionRow = await db.pool.query<{ status: string; risk_level: string }>(
     `SELECT status, risk_level FROM proposals WHERE id = $1`,
     [String(promotion.proposal_id)],

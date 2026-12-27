@@ -1,3 +1,4 @@
+import { recentConversations } from "./recentConversations.js";
 import { createVoiceAdmission } from "./voiceAdmission.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -5,7 +6,7 @@ import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { PgSessionRepository } from "./repository.js";
 import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import { sessionPersonReads, voiceInputPersonRead, type SessionReader } from "./personReads.js";
-import { params, query, resolveIdentity as resolveRouteIdentity, dbPool, HttpError, sendRouteError } from "../routeUtils/common.js";
+import { intQuery, params, query, resolveIdentity as resolveRouteIdentity, dbPool, HttpError, sendRouteError } from "../routeUtils/common.js";
 import { ConversationExecutionContextService } from "./executionContextService.js";
 import { ConversationInputError, ConversationInputService } from "./conversationInputService.js";
 
@@ -182,6 +183,21 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
+  app.get("/api/v1/sessions/directory/recent", async (request, reply) => {
+    const identity = await resolveIdentity(context, request, reply);
+    if (!identity) return reply;
+    const q = query(request);
+    const limit = intQuery(q.limit, 20);
+    const offset = intQuery(q.offset, 0);
+    if (limit === null || limit < 1 || limit > 100 || offset === null || offset < 0 || !Number.isSafeInteger(offset)
+      || (q.session_id !== undefined && (typeof q.session_id !== "string" || !q.session_id || q.session_id.length > 128))) {
+      return reply.code(422).send({ detail: "Invalid recent conversation window" });
+    }
+    try {
+      return reply.send(await recentConversations(dbPool(context.config), identity.spaceId, identity.userId, limit, offset, q.session_id));
+    } catch (error) { return sendRouteError(reply, error); }
+  });
+
   for (const entry of [sessionPersonReads.list, sessionPersonReads.get, sessionPersonReads.messages]) {
     registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(context, request, reply), () => sessionServices(context).repository);
   }
@@ -251,10 +267,4 @@ async function resolveIdentity(
       : identityOverride;
   }
   return resolveRouteIdentity(context.config, request, reply);
-}
-
-function intQuery(value: string | undefined, fallback: number): number | null {
-  if (value === undefined || value === "") return fallback;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) ? parsed : null;
 }

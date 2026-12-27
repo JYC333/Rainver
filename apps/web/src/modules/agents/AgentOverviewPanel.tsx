@@ -3,7 +3,7 @@ import { FileCode2, Loader2 } from 'lucide-react'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { agentRolesApi, agentsApi } from '../../api/client'
 import type { LaneState, SaveDefinition, SaveProfile } from './agentDetailWrites'
-import type { AgentOut, AgentRuntimeProfileOut, AgentVersionOut, Proposal, Run } from '../../types/api'
+import type { AgentOut, AgentRuntimeProfileOut, AgentVersionOut, Proposal, Run, Host } from '../../types/api'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { Button } from '../../components/ui/button'
@@ -21,7 +21,7 @@ import AgentDefaultModelCard from './AgentDefaultModelCard'
  * owner gate as before; the managed Assistant's identity and guide are
  * system-managed, so they are shown but not editable here.
  */
-export default function AgentOverviewPanel({ agent, version, profiles, runs, proposals, canEditDefinition, definitionBusy = false, canEditProfiles, profilePending = null, profilesFailed = false, saveDefinition, saveProfile, onRetry, onOpenRuntime }: {
+export default function AgentOverviewPanel({ agent, version, profiles, hosts = [], runs, proposals, canEditDefinition, definitionBusy = false, canEditProfiles, profilePending = null, profilesFailed = false, saveDefinition, saveProfile, onRetry, onOpenRuntime }: {
   agent: AgentOut
   version: AgentVersionOut | null
   profiles: AgentRuntimeProfileOut[]
@@ -38,6 +38,8 @@ export default function AgentOverviewPanel({ agent, version, profiles, runs, pro
   profilesFailed?: boolean
   saveDefinition: SaveDefinition
   saveProfile: SaveProfile
+  /** The Hosts this viewer can read, for the name of a chosen CLI account. */
+  hosts?: Host[]
   onRetry: () => Promise<void>
   onOpenRuntime: () => void
 }) {
@@ -48,7 +50,7 @@ export default function AgentOverviewPanel({ agent, version, profiles, runs, pro
     <div className="space-y-4">
       <IdentityCard agent={agent} editable={definitionEditable} busy={definitionBusy} saveDefinition={saveDefinition} />
       <SourceCard agent={agent} version={version} />
-      <AgentDefaultModelCard agentId={agent.id} profiles={profiles} profilesFailed={profilesFailed} editable={canEditProfiles} canCreate={agent.status === 'active'} pending={profilePending} saveProfile={saveProfile} onRetry={onRetry} onOpenRuntime={onOpenRuntime} />
+      <AgentDefaultModelCard agentId={agent.id} profiles={profiles} hosts={hosts} profilesFailed={profilesFailed} editable={canEditProfiles} canCreate={agent.status === 'active'} pending={profilePending} saveProfile={saveProfile} onRetry={onRetry} onOpenRuntime={onOpenRuntime} />
       <WorkGuideCard agent={agent} editable={definitionEditable} busy={definitionBusy} saveDefinition={saveDefinition} />
       <StatusCard runs={runs} proposals={proposals} />
     </div>

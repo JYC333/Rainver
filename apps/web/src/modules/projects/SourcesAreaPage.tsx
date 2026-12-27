@@ -8,7 +8,6 @@ import MonitoringPanel from './sourcesArea/MonitoringPanel'
 import ProjectSourcesPage from './ProjectSourcesPage'
 import {Navigate} from 'react-router-dom'
 import ProjectReadingPage from './reading/ProjectReadingPage'
-import { ProjectGmailThreads } from './sourcesArea/gmail/ProjectGmailThreads'
 import ProjectRawMaterialPage from './ProjectRawMaterialPage'
 
 /** Existing Sources deep links remain valid; reading is a consumer of the unified projection. */
@@ -19,7 +18,7 @@ export default function SourcesAreaPage() {
   const fromSettings = params.get('from') === 'settings'
   const requested = params.get('tab')
   const tab = requested === 'sources' ? 'settings' : requested
-  const showingReading = !tab || ['materials', 'following', 'deep', 'overview', 'updates', 'information', 'library', 'all_sources'].includes(tab)
+  const showingReading = !tab || ['materials', 'recent', 'following', 'deep', 'overview', 'search', 'updates', 'information', 'library', 'all_sources'].includes(tab)
   const showingSettings = !showingReading && !['candidates', 'review', 'raw', 'digest'].includes(tab ?? '')
   const [visitedSettingsProject, setVisitedSettingsProject] = useState<string | null>(null)
   useEffect(() => {
@@ -52,7 +51,6 @@ export default function SourcesAreaPage() {
                 <summary className="cursor-pointer p-4 font-medium">{t('monitoring.manageLinkedSources')}</summary>
                 <ProjectSourcesPage view="manage" visible={showingSettings} />
               </details>
-              {showingSettings && <ProjectGmailThreads projectId={projectId} />}
             </div>
           )}
         </>

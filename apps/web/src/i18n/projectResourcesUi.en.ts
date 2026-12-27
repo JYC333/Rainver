@@ -46,6 +46,8 @@ export const projectResourcesUiEn = { project_resources: {
   offer: 'Offer a resource', offer_title: 'Offer one of your resources', change_title: 'Change your offer',
   no_options: 'You have no connected Gmail mailbox, and no Source of this Project shared with the Space at full access, to offer.',
   form: {
+    agent: 'Agent that processes the mail', agent_keep: 'Keep the current Agent and model',
+    agent_hint: 'Only this Agent, with the model shown, reads your original mail for the Project’s rules on this offer. Changing it later stops rules set up with another Agent from reading your mail; editors set them up again with the new one.',
     resource: 'Resource', who: 'Who may use it',
     who_current: 'People who can edit now', who_future: 'Everyone who can edit, now and later', who_selected: 'Only the people I choose',
     people: 'People', no_writers: 'Nobody else can edit this Project yet.',

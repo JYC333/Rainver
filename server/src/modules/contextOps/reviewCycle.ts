@@ -1,4 +1,4 @@
-import { isOperationTransaction } from '../../db/operationTransaction.js';
+import { queryableState } from '../../db/transactionState.js';
 import { randomUUID } from "node:crypto";
 import type { ContextReviewCycleRequest } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
@@ -325,7 +325,7 @@ export async function captureOptionalCheckpoint<T>(
   stage: string,
   run: () => Promise<T>,
 ): Promise<{ value: T | null; error: OptionalPacketError | null }> {
-  const inTransaction = isOperationTransaction(db) || typeof (db as { release?: unknown }).release === "function";
+  const inTransaction = queryableState(db) === "transaction";
   const savepoint = "ctx_review_optional";
   if (inTransaction) await db.query(`SAVEPOINT ${savepoint}`);
   try {

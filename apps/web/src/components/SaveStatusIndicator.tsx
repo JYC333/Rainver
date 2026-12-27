@@ -14,7 +14,11 @@ const SAVED_VISIBLE_MS = 2000
  * briefly and hides itself once nothing new has happened. Errors stay put
  * (with a retry) since those need the user's attention.
  */
-export function SaveStatusIndicator({ state, onRetry }: { state: SaveState; onRetry: () => void }) {
+export function SaveStatusIndicator({ state, onRetry, lasting = false }: {
+  state: SaveState; onRetry: () => void
+  /** Stays, quietly, where the state has a place of its own. */
+  lasting?: boolean
+}) {
   const { t } = useAppTranslation()
   const [visible, setVisible] = useState(true)
 
@@ -25,7 +29,7 @@ export function SaveStatusIndicator({ state, onRetry }: { state: SaveState; onRe
     return () => clearTimeout(timer)
   }, [state])
 
-  if (state === 'saved' && !visible) return null
+  if (state === 'saved' && !visible) return lasting ? <span className="text-muted-foreground">{t('core_ui.save_status.saved')}</span> : null
 
   if (state === 'saving') {
     return (

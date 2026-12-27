@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { __setNetworkRetryDelayForTests, __setProviderHttpClientForTests, completeProviderChat, completeProviderEmbedding, completeProviderRerank, completeProviderText, ProviderInvocationError } from "../src/modules/providers/invocation/invocation.js";
+import { __setNetworkRetryDelayForTests, __setProviderHttpClientForTests, completeProviderChat, completeProviderEmbedding, completeProviderRerank, completeProviderText } from "../src/modules/providers/invocation/invocation.js";
+import { ProviderInvocationError } from "../src/modules/providers/invocation/invocationError.js";
 import { orderPoolMembers, type InvocationTarget, type PoolOutcome, type ProviderCommandStore, type ProviderTaskChainEntry } from "../src/modules/providers/commands/store.js";
 import type { UsageObservation } from "../src/modules/usage/index.js";
 import { anthropicChatResponse, openAiChatResponse } from "./support/piAiHttp.js";
@@ -71,9 +72,12 @@ function makeStore(
     async authorizeCredentialSpend() {
       return {} as never;
     },
-    async getInvocationTarget(_spaceId, providerId) {
+    async getInvocationTarget(_spaceId, providerId, _subjectUserId, admitSubscription) {
       const t = targets[providerId ?? "default"];
       if (!t) throw new ProviderInvocationError(404, `no provider ${providerId}`);
+      if (t.candidates.some((candidate) => candidate.credential_kind === "subscription_oauth")) {
+        admitSubscription?.({ provider_id: t.provider.id, provider_type: t.provider.provider_type });
+      }
       // Fresh candidate array per call: per-turn restarts must not see
       // mutations from a previous walk.
       return { ...t, candidates: [...t.candidates] };
@@ -439,6 +443,46 @@ describe("provider invocation resilience", () => {
     expect(attempts[0]).toMatchObject({ key: "k1", model: "explicit-model-for-p1" });
     // The explicit model bound to p1 must not leak onto the fallback provider.
     expect(attempts[1]).toMatchObject({ key: "k2", model: "default-of-p2" });
+  });
+
+  describe("with two subscription accounts of one vendor", () => {
+    const account = (id: string): InvocationTarget => {
+      const base = target(id, [], { owner_user_id: "user-1" });
+      return { ...base, candidates: [{ member_id: null, credential_id: `cred-${id}`, api_key: `key-${id}`, credential_kind: "subscription_oauth" }] };
+    };
+    const exhausted = { status: 429, body: { error: { message: "exceeded your current quota" } } };
+    const ask = { spend: { kind: "person" as const, user_id: "user-1" }, system: "s", user: "u", metering: { subject_user_id: "user-1" } };
+
+    it("does not move a call to the second account, from a task chain or to the caller's own", async () => {
+      const targets = { a: account("a"), b: account("b"), key: target("key", [{ member: "mk", key: "kk" }]) };
+      for (const [chain, own, keys] of [
+        [["a", "b"], "a", ["key-a"]],
+        [["a"], "b", ["key-a"]],
+        // An API-key Provider the Space named is still reached.
+        [["a", "b", "key"], "b", ["key-a", "kk"]],
+      ] as Array<[string[], string, string[]]>) {
+        const attempts = scriptedHttp([exhausted, { status: 200 }]);
+        const store = makeStore(targets, [], { reflector: chain.map((provider_id) => ({ provider_id, model: null })) });
+        const call = completeProviderText(store, "space-1", { ...ask, provider_id: own, task: "reflector" });
+        if (keys.length > 1) expect((await call).provider_id).toBe("key");
+        else await expect(call).rejects.toMatchObject({ resilience: { failure_class: "quota_exhausted" } });
+        expect([...new Set(attempts.map((attempt) => attempt.key))]).toEqual(keys);
+      }
+    });
+
+    it("does not use a second account from a Provider's own fallback list", async () => {
+      const attempts = scriptedHttp([{ status: 402 }, exhausted, { status: 200 }]);
+      const store = makeStore({ key: target("key", [{ member: "mk", key: "kk" }], { fallback_provider_ids: ["a", "b"] }), a: account("a"), b: account("b") }, []);
+      await expect(completeProviderChat(store, "space-1", { ...CHAT, spend: ask.spend, metering: ask.metering, provider_id: "key" })).rejects.toBeInstanceOf(ProviderInvocationError);
+      expect([...new Set(attempts.map((attempt) => attempt.key))]).toEqual(["kk", "key-a"]);
+    });
+
+    it("uses whichever account the call names", async () => {
+      const attempts = scriptedHttp([{ status: 200 }]);
+      const store = makeStore({ a: account("a"), b: account("b") }, []);
+      expect((await completeProviderText(store, "space-1", { ...ask, provider_id: "b" })).provider_id).toBe("b");
+      expect(attempts.map((attempt) => attempt.key)).toEqual(["key-b"]);
+    });
   });
 
   it("never reaches a configured fallback provider when the caller forbids provider fallback", async () => {

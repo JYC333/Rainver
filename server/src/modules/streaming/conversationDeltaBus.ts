@@ -69,5 +69,14 @@ export function subscribeChatTextDeltas(runId: string, listener: (event: ChatTex
   return () => bus.off(runId, listener);
 }
 
+/** A Run's whole live text so far; null when there is none, or no longer from its first delta on. */
+export function bufferedChatText(runId: string): string | null {
+  prune(Date.now());
+  return buffers.get(runId)?.text || null;
+}
+
+/** Lets go of what a Run said live, before its time. */
+export function forgetChatText(runId: string): void { buffers.delete(runId); }
+
 /** Live subscribers for a Run; lets tests prove a closed stream released its subscription. */
 export function chatTextDeltaSubscriberCount(runId: string): number { return bus.listenerCount(runId); }

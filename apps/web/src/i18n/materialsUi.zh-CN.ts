@@ -1,0 +1,28 @@
+/** A Project's Materials: reading materials and Folders behind one location switch and one search. */
+export const materialsUiZhCN = { materials: {
+  location: '位置', reading: '阅读材料', saved_group: '保存在 Rainver', folder_group: '文件夹与代码库',
+  kept: { managed: 'Rainver 保管', server: '在服务器上', computer: '配对的电脑', offline: '离线' },
+  browse: '浏览资料', back: '全部资料', manage_folders: '浏览全部文件夹', connect_folder: '连接文件夹', favorites: '收藏', no_folders: '还没有连接文件夹。项目编辑者可以连接。',
+  recent: '最近打开', opened_at: '打开于 {{at}}', recent_loading: '加载中…', recent_failed: '无法加载最近打开的内容。',
+  recent_reading_hint: '你在阅读器中打开过的内容，各设备通用，只有你能看到。', recent_reading_empty: '你还没有打开过这个项目的阅读材料。',
+  recent_files_hint: '你在这个浏览器中打开过的文件。其他设备各自记录，退出登录后清除。', recent_files_empty: '还没有在这个浏览器中打开过文件夹里的文件。',
+  raw: '待整理的收集', raw_help: '收集到这个项目、等你处理的内容。未经审核不会进入记忆，也不会改动文件。', newest: '最近的在前', settings: '来源设置',
+  search: '搜索全部资料', search_hint: '阅读材料按标题、摘要、来源和正文搜索（PDF 要先提取文字），批注和笔记按其中的文字搜索，文件夹中的文件按名称或路径搜索。', search_in: '搜索范围', everywhere: '全部位置', results_for: '“{{q}}”的搜索结果',
+  searching: '搜索中…', no_matches: '这里没有找到。', more: '显示更多', search_failed: '这个位置暂时搜不了。', search_offline: '{{host}} 离线，没有搜索其中的文件。',
+  search_not_owned: '这个文件夹在 {{host}} 上，只有电脑的主人可以搜索。', search_incomplete: '这个文件夹没有全部查完，可以多写一些路径来缩小范围。',
+},
+project_files: {
+  title: '文件与代码', files: '文件', changes: '变更', new_folder: '新建文件夹', new_file: '新建文件', settings: '文件夹设置', unregister: '取消登记 {{name}}', retry_reads: '重新读取文件夹', retry: '重试', on_host: '在 {{host}}', remote_host: '远程电脑',
+  no_folder: '没有选择文件夹', loading: '加载中…', no_files: '没有文件', not_repo: '不是 Git 仓库', clean: '没有未提交的变更', truncated: '只显示前 {{count}} 个变更文件，列表不完整。',
+  status: { modified: '已修改', added: '已添加', deleted: '已删除', untracked: '未跟踪', renamed: '已改名' },
+  open_files: '打开的文件', close_tab: '关闭标签', close_file: '关闭文件', back_to_list: '返回文件列表', loading_file: '正在加载文件', opening: '打开中…', select: '选择一个文件或变更', no_diff: '没有差异', directory_failed: '目录加载失败',
+  history: '文件历史', history_title: '历史', history_help: '可以把旧版本恢复为草稿，这里不会改动文件夹中的文件。', close: '关闭', no_revisions: '没有保留的旧版本。', previous: '之前的内容', creation: '创建文件', preview: '预览', did_not_exist: '（这个版本之前没有该文件）', restore: '恢复为草稿',
+  empty_title: '还没有项目文件夹', empty_help: '可以新建托管文件夹、克隆代码库，或连接允许访问的已有目录。没有文件夹时，对话和其他工作照常可用。', create_or_connect: '新建或连接文件夹',
+  unregister_title: '取消登记“{{name}}”？', unregister_help: '项目不再跟踪这个文件夹。目录本身不会被删除、移动或改写。', unregister_confirm: '取消登记文件夹', unregistered: '已取消登记项目文件夹',
+  drafts_title: '丢弃未保存的恢复草稿？', drafts_help: '取消登记会同时移除{{people}}的 {{drafts}}，磁盘上的文件不受影响。', drafts_one: '{{count}} 份未保存的恢复草稿', drafts_other: '{{count}} 份未保存的恢复草稿', people_one: ' {{count}} 人', people_other: ' {{count}} 人', drafts_confirm: '取消登记并丢弃草稿',
+  switched: '已切换浏览的文件夹。当前对话仍在原来的位置执行，不会跟着切换。要在新文件夹中工作，请新建对话或明确附加这个文件夹。', dismiss: '知道了', dismiss_label: '关闭文件夹提示',
+  link_unavailable: '链接中的文件夹不可用，或你已没有访问权限',
+  flush: { files: '切换文件前请先保存当前草稿', close: '关闭文件前请先保存当前草稿', new: '新建文件前请先保存当前草稿', diff: '查看差异前请先保存当前草稿', folders: '切换文件夹前请先保存当前草稿' },
+  draft_discarded: '草稿已丢弃', saved: '文件已保存到项目文件夹', rebased: '草稿已更新到文件的当前版本', converted: '已把 UTF-16 预览转换为可编辑的 UTF-8 草稿', restored: '旧版本已恢复为草稿',
+  error: { host: '配对的电脑', offline: '这个文件夹在 {{host}} 上，它目前离线（最近在线：{{when}}）。', not_owned: '这个文件夹在 {{host}} 的电脑上，只有电脑的主人可以在这里浏览。', unknown_location: '{{host}} 上的守护程序已不认识这个目录。请在那台电脑上运行 rainver-host workspace add。', unsupported: '{{host}} 的操作系统无法安全读取文件，请从 Linux 或 macOS 电脑浏览这个文件夹。', other: '文件夹读取失败。', unknown: '未知' },
+} } as const

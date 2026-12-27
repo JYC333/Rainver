@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties } from 'react'
 import { toast } from 'sonner'
-import { BookOpenText, CircleHelp, Gauge, ListTree, Maximize2, Minimize2, Search, Type } from 'lucide-react'
+import { CircleHelp, Gauge, ListTree, Search, Type } from 'lucide-react'
 import type { ReaderAnchorJson, ReaderAnnotation, ReaderAnnotationCreate, ReaderDocumentPayload } from '../../types/api'
 import { readerApi } from '../../api/client'
 import { useAppTranslation } from '../../i18n'
@@ -11,11 +11,13 @@ import { ReaderAnnotationLayer } from './ReaderAnnotationLayer'
 import { ReaderInspector } from './ReaderInspector'
 import { ReaderSelectionToolbar } from './ReaderSelectionToolbar'
 import { ReaderShortcutsDialog } from './ReaderShortcutsDialog'
-import { activeAnnotationsInDocumentOrder, annotationBodyWithheld, type ReaderAnnotationAuthority, type ReaderAnnotationsStatus, type ReaderAnnotationType } from './readerModel'
+import { AddToNoteButton } from './AddToNoteButton'
+import { activeAnnotationsInDocumentOrder, annotationBodyWithheld, inspectorEntry, type ReaderAnnotationAuthority, type ReaderAnnotationsStatus, type ReaderAnnotationType } from './readerModel'
+import { ReaderFocusExit, ReaderFocusToggle, useReaderFocus } from './readerFocus'
 import { readerShortcutAction, useReaderShortcuts, readerShortcutBlocked } from './readerShortcuts'
-import { beginCommentSend, clearCommentDraft, commentDraftsVersion, commentSending, finishCommentSend, isCommentSendCurrent, readCommentDrafts, subscribeCommentDrafts, writeCommentDraft, type ReaderDraftScope } from './commentDrafts'
+import { clearCommentDraft, type ReaderDraftScope } from './commentDrafts'
 import { isReaderAccessError } from './useReaderAnnotations'
-import { useCommentThreads } from './useCommentThreads'
+import { useAnnotationComments } from './useAnnotationComments'
 import type { AnchorResolution } from './anchorResolution'
 import type { ReaderHeading } from '../editor/readerNavigation'
 import { Button } from '../ui/button'
@@ -33,7 +35,7 @@ import { ReaderPopover } from './ReaderPopover'
 import { ReaderProgressBar, ReaderProgressPanel, ReaderRestoreNotice, ReaderSyncStatus } from './ReaderProgress'
 import { useReaderPosition } from './useReaderPosition'
 import { copyText } from './readerClipboard'
-import { readReaderLayout, writeReaderLayout } from './readerLayout'
+import { DOCKED_INSPECTOR_MIN_WIDTH, narrowReaderViewport, readReaderLayout, useSoftKeyboardInset, writeReaderLayout } from './readerLayout'
 
 interface ReaderWorkspaceControls {
   panelOpen: boolean
@@ -45,18 +47,6 @@ interface ReaderWorkspaceControls {
 }
 
 
-/** Same breakpoint as the drawer CSS in index.css. */
-function narrowReaderViewport(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia?.('(max-width: 768px)').matches === true
-}
-
-/**
- * Below this Reader width the text and a docked inspector do not both fit
- * (≈ a 640px reading column + the 320px panel): the inspector then overlays
- * the text on request instead of squeezing the article into a strip. Measured
- * on the Reader's own row, so Shell, Project navigation and side panes count.
- */
-const DOCKED_INSPECTOR_MIN_WIDTH = 960
 /** Below this the contents list overlays the text too (it docks only beside a full column). */
 const DOCKED_OUTLINE_MIN_WIDTH = 1180
 
@@ -64,7 +54,7 @@ function rectOf(rect: DOMRect): SelectionRect {
   return { top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right, width: rect.width, height: rect.height }
 }
 
-export function ReaderWorkspace({ document, userId, annotations, onAnnotationsChange, annotationsStatus, annotationAuthority, header, lead, banner, onReferenceClick, onSaveExcerpt, remoteImages = false }: {
+export function ReaderWorkspace({ document, userId, annotations, onAnnotationsChange, annotationsStatus, annotationAuthority, header, lead, banner, onReferenceClick, onSaveExcerpt, remoteImages = false, annotationId, spaceId = null }: {
   document: ReaderDocumentPayload
   userId: string | null
   annotations: ReaderAnnotation[]
@@ -82,6 +72,10 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
   lead?: ReactNode
   banner?: ReactNode
   onSaveExcerpt?: (text: string) => Promise<void>
+  /** The annotation a link leads to: selected and shown once, when the list has it. */
+  annotationId?: string
+  /** The Space of the document, for a note about it. */
+  spaceId?: string | null
   onReferenceClick?: (referenceId: string) => void
   /**
    * Whether this document's cross-origin images may load inline. Off unless the
@@ -96,7 +90,7 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
   const { t } = useAppTranslation()
   const inSession = useMountedSession()
   const [savingExcerpt, setSavingExcerpt] = useState(false)
-  const { keys: shortcutKeys } = useReaderShortcuts()
+  const { keys: shortcutKeys, hint: shortcutHint } = useReaderShortcuts()
   // A phone opens on the text; the drawer appears when the reader asks for it.
   // Elsewhere the panels open as the person last left them on this browser.
   const [panelOpen, setPanelOpen] = useState(() => document.can_annotate !== false && !narrowReaderViewport() && readReaderLayout().inspector)
@@ -115,7 +109,7 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
   const [overlayOutline, setOverlayOutline] = useState(false)
   const [findOpen, setFindOpen] = useState(false)
   const findStartRef = useRef<number | null>(null)
-  const [focusMode, setFocusMode] = useState(false)
+  const [focusMode, setFocusMode] = useReaderFocus()
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
   const [headings, setHeadings] = useState<ReaderHeading[]>([])
   const [currentBlock, setCurrentBlock] = useState<number | null>(null)
@@ -174,9 +168,6 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
   // releases it at once; the old call's completion then changes nothing.
   const creationOwner = useRef<number | null>(null)
   const creationSeq = useRef(0)
-  // Sends this instance started; a send that an earlier Reader instance
-  // started and that finishes while this one shows the annotation triggers a reread.
-  const ownSends = useRef(new Map<string, number>())
   // A press on the selection toolbar may collapse the browser selection first
   // (touch browsers do); the stored selection must survive until the action runs.
   const toolbarPressRef = useRef(false)
@@ -193,31 +184,21 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
     setUnlocatedIds(current => current.size === next.size && [...next].every(id => current.has(id)) ? current : next)
   }, [])
 
-  // Comment drafts belong to their annotation and outlive this component (see
-  // commentDrafts.ts): switching annotations, closing the drawer, leaving by
-  // any route or a late reply never moves or clears what was typed elsewhere.
   const draftScope = useMemo<ReaderDraftScope>(() => ({ userId, spaceId: document.space_id, documentType: document.document_type, documentId: document.document_id }),
     [userId, document.space_id, document.document_type, document.document_id])
-  // Subscribed for re-rendering; the reads below are pure and run every render,
-  // so an expired draft is gone from view as soon as anything re-renders.
-  useSyncExternalStore(subscribeCommentDrafts, commentDraftsVersion)
-  const drafts = readCommentDrafts(draftScope)
-  const draftIds = new Set(Object.keys(drafts))
-
   /** Forget the selected annotation and everything shown or sent for it. */
   const dropSelection = useCallback(() => {
     setSelectedAnnotation(null); selectedAnnotationIdRef.current = null; setFocusCommentId(null)
   }, [])
-  const thread = useCommentThreads({
-    documentKey,
+  const comments = useAnnotationComments({
+    scope: draftScope, documentKey, selectedId: selectedAnnotation?.id ?? null,
     onAccessLost: (annotationId, error) => {
       // Comments need full access to the annotation: nothing of it may stay on screen or in memory.
-      clearCommentDraft(draftScope, annotationId)
-      if (selectedAnnotationIdRef.current === annotationId) { dropSelection(); thread.show(null) }
+      if (selectedAnnotationIdRef.current === annotationId) { dropSelection(); showComments(null) }
       toast.error(errMsg(error))
     },
   })
-  const { threads, status: threadsStatus } = thread
+  const showComments = comments.show
 
   const { appearance, change: changeAppearance, reset: resetAppearance } = useReaderAppearance()
   // A document without readable text (metadata only, not yet prepared, failed)
@@ -241,18 +222,9 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
     return () => { if (frame) cancelAnimationFrame(frame); shell.removeEventListener('scroll', schedule) }
   }, [outlineOpen, documentKey])
 
-  // Focus mode hides the app's navigation (Shell marks it data-shell-chrome) for this Reader only.
-  useEffect(() => {
-    if (!focusMode) return
-    const root = window.document.documentElement
-    root.dataset.readerFocus = 'true'
-    return () => { delete root.dataset.readerFocus }
-  }, [focusMode])
-
   useEffect(() => {
     setSelection(null); setSelectedAnnotation(null); setFocusedBlock(null)
     setFindOpen(false); setLightbox(null); setNoticeDismissed(false)
-    ownSends.current.clear()
     // A save still running for the previous document must not keep this one disabled.
     creationOwner.current = null; setPendingType(null)
   }, [documentKey])
@@ -265,24 +237,16 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
     if (!selectedId) return
     if (annotationsStatus?.state === 'error') {
       if (!isReaderAccessError(annotationsStatus.error)) return
-      dropSelection(); thread.show(null)
+      dropSelection(); showComments(null)
       return
     }
     if (annotationsStatus) return
     const current = annotations.find(item => item.id === selectedId && item.status === 'active')
     if (current && !annotationBodyWithheld(current)) return
     clearCommentDraft(draftScope, selectedId)
-    dropSelection(); thread.show(null)
+    dropSelection(); showComments(null)
   }, [annotations, annotationsStatus, selectedId])
 
-  // A send started by an earlier Reader instance (before the person left and
-  // came back) finishing now: reread so its comment appears.
-  const foreignSendShown = selectedId !== null && commentSending(draftScope, selectedId) && !ownSends.current.has(selectedId)
-  const foreignSendWas = useRef(false)
-  useEffect(() => {
-    if (foreignSendWas.current && !foreignSendShown && selectedId) thread.reload(selectedId)
-    foreignSendWas.current = foreignSendShown
-  }, [foreignSendShown, selectedId])
   useEffect(() => {
     if (focusCommentId && panelOpen && selectedAnnotation?.id === focusCommentId && commentInputRef.current) {
       commentInputRef.current.focus(); setFocusCommentId(null)
@@ -343,21 +307,7 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
   const findInDocument = useCallback((query: string) => readerRef.current?.find(query) ?? 0, [])
   const goToMatch = useCallback((index: number) => readerRef.current?.findGo(index), [])
 
-  // Publish the soft keyboard's overlap so the drawer and docked toolbar stay above it.
-  useEffect(() => {
-    const viewport = window.visualViewport
-    const root = rootRef.current
-    if (!viewport || !root) return
-    const update = () => {
-      // Pinch zoom also shrinks the visual viewport; only an unzoomed one means a keyboard.
-      const inset = Math.abs(viewport.scale - 1) < 0.01 ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) : 0
-      root.style.setProperty('--reader-keyboard-inset', `${Math.round(inset)}px`)
-      root.style.setProperty('--reader-visual-height', `${Math.round(viewport.height)}px`)
-    }
-    update()
-    viewport.addEventListener('resize', update); viewport.addEventListener('scroll', update)
-    return () => { viewport.removeEventListener('resize', update); viewport.removeEventListener('scroll', update) }
-  }, [])
+  useSoftKeyboardInset(rootRef)
 
   // Dismiss only transient text selection, without touching saved annotations/drafts.
   useEffect(() => {
@@ -425,11 +375,25 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
       // A short flash shows which text the jump landed on.
       marks?.forEach(mark => { mark.classList.remove('reader-highlight-flash'); void mark.offsetWidth; mark.classList.add('reader-highlight-flash') })
     }
-    thread.show(annotation.id)
-  }, [overlayOutline, thread])
+    showComments(annotation.id)
+  }, [overlayOutline, showComments])
 
   const selectAnnotationRef = useRef(selectAnnotation)
   selectAnnotationRef.current = selectAnnotation
+
+  const linked = useRef<string>(undefined)
+  useEffect(() => {
+    const target = annotationId && linked.current !== annotationId && annotations.find(item => item.id === annotationId && item.status === 'active')
+    if (!target) return
+    // Its mark is drawn after the text; without one it is shown in the panel all the same.
+    let tries = 0
+    const timer = setInterval(() => {
+      if (!shellRef.current?.querySelector(`[data-annotation-id="${CSS.escape(target.id)}"]`) && ++tries < 20) return
+      clearInterval(timer); linked.current = target.id
+      selectAnnotationRef.current(target, true)
+    }, 100)
+    return () => clearInterval(timer)
+  }, [annotationId, annotations])
 
   const createAnnotation = useCallback(async (type: ReaderAnnotationType, selected: TextSelection, automatic = false) => {
     if (document.can_annotate === false) return
@@ -464,7 +428,7 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
       window.getSelection()?.removeAllRanges()
       if (type === 'comment') {
         // A comment needs the panel and its field.
-        setSelectedAnnotation(created); selectedAnnotationIdRef.current = created.id; thread.show(created.id, { fetch: false })
+        setSelectedAnnotation(created); selectedAnnotationIdRef.current = created.id; showComments(created.id, { fetch: false })
         setPanelOpen(true); setFocusCommentId(created.id)
         toast.success(t('reading.annotationSaved'))
       } else {
@@ -492,34 +456,7 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
       // Only the call that still owns the pending state releases it.
       if (creationOwner.current === owner) { creationOwner.current = null; if (mountedRef.current) setPendingType(null) }
     }
-  }, [document, inSession, label, onAnnotationsChange, t, thread])
-
-  const submitComment = useCallback(async (annotationId: string) => {
-    const scope = draftScope
-    const body = (readCommentDrafts(scope)[annotationId] ?? '').trim()
-    if (!body) return
-    // The claim lives with the draft: leaving and returning shows it pending and cannot post it twice.
-    const claim = beginCommentSend(scope, annotationId, body)
-    if (!claim) return
-    ownSends.current.set(annotationId, claim.token)
-    const key = documentKeyRef.current
-    try {
-      // Adds the posted comments only; the thread's status is left to status writes.
-      await thread.write(annotationId, () => readerApi.createComment(annotationId, { body }), result => current => {
-        const existing = current.find(item => item.id === result.thread.id)
-        if (!existing) return [...current, result.thread]
-        const known = new Set(existing.comments.map(comment => comment.id))
-        const added = result.thread.comments.filter(comment => !known.has(comment.id))
-        return current.map(item => item === existing ? { ...item, comments: [...item.comments, ...added] } : item)
-      }, () => isCommentSendCurrent(claim))
-      // Clears only the text that was sent, and only within the same session.
-      finishCommentSend(claim, true)
-    } catch (error) {
-      if (finishCommentSend(claim, false) && mountedRef.current && documentKeyRef.current === key) toast.error(errMsg(error))
-    } finally {
-      if (ownSends.current.get(annotationId) === claim.token) ownSends.current.delete(annotationId)
-    }
-  }, [draftScope, thread])
+  }, [document, inSession, label, onAnnotationsChange, t, showComments])
 
   /**
    * Undo of a removal: the server restores the archived annotation (owner only,
@@ -548,7 +485,7 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
     clearCommentDraft(draftScope, annotationId)
     if (!current()) return
     onAnnotationsChange(annotationsRef.current.filter(item => item.id !== annotationId))
-    if (selectedAnnotationIdRef.current === annotationId) { dropSelection(); thread.show(null) }
+    if (selectedAnnotationIdRef.current === annotationId) { dropSelection(); showComments(null) }
     let used = false
     const toastId = toast.success(t('reading.annotationRemoved'), { action: { label: t('reading.undo'), onClick: () => {
       if (used) return
@@ -556,15 +493,9 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
       toast.dismiss(toastId)
       if (current()) void restoreAnnotation(annotationId, current)
     } } })
-  }, [draftScope, dropSelection, inSession, onAnnotationsChange, restoreAnnotation, t, thread])
+  }, [draftScope, dropSelection, inSession, onAnnotationsChange, restoreAnnotation, t, showComments])
 
   archiveRef.current = archiveAnnotation
-
-  const setThreadStatus = useCallback(async (annotationId: string, threadId: string, status: 'open' | 'resolved') => {
-    // Sets the status only; comments are left to comment writes.
-    await thread.write(annotationId, () => readerApi.updateThread(threadId, { status }),
-      updated => current => current.map(item => item.id === threadId ? { ...item, status: updated.status, updated_at: updated.updated_at } : item))
-  }, [thread])
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -604,17 +535,18 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
       } else if (action === 'help') { event.preventDefault(); setShortcutsOpen(true) }
     }
     window.addEventListener('keydown', onKeyDown); return () => window.removeEventListener('keydown', onKeyDown)
-  }, [chooseOutline, choosePanel, clearTextSelection, createAnnotation, focusMode, focusedBlock, openFind, outlineOpen, overlayInspector, overlayOutline, panelOpen, selection, shortcutKeys, rangeEdit, t])
+  }, [chooseOutline, choosePanel, clearTextSelection, createAnnotation, focusMode, setFocusMode, focusedBlock, openFind, outlineOpen, overlayInspector, overlayOutline, panelOpen, selection, shortcutKeys, rangeEdit, t])
 
   const activeIds = useMemo(() => new Set(ordered.map(item => item.id)), [ordered])
-  const unsentComments = [...draftIds].filter(id => activeIds.has(id)).length
+  const entries = useMemo(() => ordered.map(inspectorEntry), [ordered])
+  const unsentComments = [...comments.drafts].filter(id => activeIds.has(id)).length
   const showNotice = !noticeDismissed && !focusMode
   return <div ref={rootRef} className={`reader-workspace flex h-full flex-col${focusMode ? ' reader-focus-mode' : ''}`}>
     {!focusMode && header?.({ panelOpen, togglePanel: () => choosePanel(open => !open), unsentComments, focusMode })}
     <div role="toolbar" aria-label={t('reading.readerTools')} className="reader-tools flex shrink-0 items-center gap-0.5 border-b border-border px-2 py-1">
-      <Button variant="ghost" size="icon-sm" aria-pressed={outlineOpen} aria-label={t(outlineOpen ? 'reading.hideOutline' : 'reading.showOutline')} title={`${t(outlineOpen ? 'reading.hideOutline' : 'reading.showOutline')} (${shortcutKeys.outline})`}
+      <Button variant="ghost" size="icon-sm" aria-pressed={outlineOpen} aria-label={t(outlineOpen ? 'reading.hideOutline' : 'reading.showOutline')} title={shortcutHint(t(outlineOpen ? 'reading.hideOutline' : 'reading.showOutline'), 'outline')}
         onClick={() => chooseOutline(open => !open)}><ListTree className="size-4" /></Button>
-      <Button variant="ghost" size="icon-sm" aria-pressed={findOpen} aria-label={t('reading.findInDocument')} title={`${t('reading.findInDocument')} (${shortcutKeys.find})`}
+      <Button variant="ghost" size="icon-sm" aria-pressed={findOpen} aria-label={t('reading.findInDocument')} title={shortcutHint(t('reading.findInDocument'), 'find')}
         onClick={() => findOpen ? closeFind(false) : openFind()}><Search className="size-4" /></Button>
       <ReaderPopover label={t('reading.appearance')} align="start" icon={<Type className="size-4" />}>
         {() => <><ReaderAppearancePanel appearance={appearance} onChange={changeAppearance} onReset={resetAppearance} />
@@ -628,9 +560,8 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
       <ReaderSyncStatus position={position} />
       {document.can_annotate !== false && <ReaderDocumentNote spaceId={document.space_id} documentType={document.document_type} documentId={document.document_id} />}
       {document.can_annotate !== false && <ReaderAnnotationExport documentType={document.document_type} documentId={document.document_id} authority={annotationAuthority} />}
-      <Button variant="ghost" size="icon-sm" aria-label={t('reading.shortcutsTitle')} title={`${t('reading.shortcutsTitle')} (${shortcutKeys.help})`} onClick={() => setShortcutsOpen(true)}><CircleHelp className="size-4" /></Button>
-      <Button variant="ghost" size="icon-sm" aria-pressed={focusMode} aria-label={t(focusMode ? 'reading.exitFocus' : 'reading.enterFocus')} title={`${t(focusMode ? 'reading.exitFocus' : 'reading.enterFocus')} (${shortcutKeys.focus})`}
-        onClick={() => setFocusMode(on => !on)}>{focusMode ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}</Button>
+      <Button variant="ghost" size="icon-sm" aria-label={t('reading.shortcutsTitle')} title={shortcutHint(t('reading.shortcutsTitle'), 'help')} onClick={() => setShortcutsOpen(true)}><CircleHelp className="size-4" /></Button>
+      <ReaderFocusToggle on={focusMode} onChange={setFocusMode} />
     </div>
     {rangeEdit && rangeEdit.scope === rangeScope && !rangeAccessDenied && readerRef.current && <ReaderRangeEditor key={rangeEdit.annotation.id} annotation={rangeEdit.annotation} initial={rangeEdit.initial}
       document={document} reader={readerRef.current} authority={annotationAuthority}
@@ -672,24 +603,23 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
       </div>
       {panelOpen && !focusMode && !overlayInspector && <PanelResizeHandle className="reader-panel-resize" label={t('reading.resizeInspector')}
         width={inspectorWidth} min={280} max={Math.floor(inspectorMax)} side="right" onChange={value => changePanelWidth('inspectorWidth', value)} />}
-      {panelOpen && !focusMode && <ReaderInspector annotations={ordered} annotationsStatus={annotationsStatus} selection={selection} selectedAnnotation={selectedAnnotation} threads={threads}
-        threadsStatus={threadsStatus} draftAnnotationIds={draftIds} unlocatedAnnotationIds={unlocatedIds}
+      {panelOpen && !focusMode && <ReaderInspector annotations={entries} annotationsStatus={annotationsStatus} selection={selection} selectedAnnotation={selectedAnnotation && inspectorEntry(selectedAnnotation)} derives
+        selectedTools={selectedAnnotation && document.can_annotate !== false && <AddToNoteButton key={selectedAnnotation.id} annotationId={selectedAnnotation.id} spaceId={spaceId} />}
+        threads={comments.threads} threadsStatus={comments.status} draftAnnotationIds={comments.drafts} unlocatedAnnotationIds={unlocatedIds}
         createLabel={label} onCreateLabelChange={setLabel}
-        commentInputRef={commentInputRef} onSelectAnnotation={annotation => selectAnnotation(annotation, true)}
-        commentDraft={selectedId ? drafts[selectedId] ?? '' : ''}
-        onCommentDraftChange={value => { if (selectedId) writeCommentDraft(draftScope, selectedId, value) }}
-        commentPending={selectedId ? commentSending(draftScope, selectedId) : false}
-        onSubmitComment={() => { if (selectedId) void submitComment(selectedId) }}
-        onAdjustRange={!rangeEdit && !annotationsStatus && document.can_annotate === true && document.structure_hash ? annotation => {
-          if (rangeScopeRef.current !== rangeScope) return
-          const located = resolvedRef.current.get(annotation.id)
+        commentInputRef={commentInputRef} onSelectAnnotation={id => { const annotation = ordered.find(item => item.id === id); if (annotation) selectAnnotation(annotation, true) }}
+        commentDraft={comments.draft} onCommentDraftChange={comments.setDraft} commentPending={comments.pending}
+        onSubmitComment={() => { if (selectedId) void comments.submit(selectedId) }}
+        onAdjustRange={!rangeEdit && !annotationsStatus && document.can_annotate === true && document.structure_hash ? id => {
+          if (rangeScopeRef.current !== rangeScope || selectedAnnotation?.id !== id) return
+          const located = resolvedRef.current.get(id)
           const initial = located?.state === 'located' ? readerRef.current?.rangeSelection(located.from, located.to) : null
           if (!initial) { toast.error(t('reading.rangeUnavailable')); return }
           rangePendingRef.current = false
-          setRangeEdit({ annotation, initial, scope: rangeScope })
+          setRangeEdit({ annotation: selectedAnnotation, initial, scope: rangeScope })
         } : undefined}
         onArchiveAnnotation={archiveAnnotation}
-        onSetThreadStatus={(threadId, status) => selectedId ? setThreadStatus(selectedId, threadId, status) : Promise.resolve()}
+        onSetThreadStatus={(threadId, status) => selectedId ? comments.setStatus(selectedId, threadId, status) : Promise.resolve()}
         overlay={overlayInspector}
         onClose={() => choosePanel(() => false)} />}
     </div>
@@ -709,6 +639,6 @@ export function ReaderWorkspace({ document, userId, annotations, onAnnotationsCh
         {lightbox && <img src={lightbox.src} alt={lightbox.alt} referrerPolicy="no-referrer-when-downgrade" className="mx-auto max-h-[85vh] w-auto max-w-full object-contain" />}
       </DialogContent>
     </Dialog>
-    {focusMode && <Button variant="outline" size="sm" className="reader-focus-exit" onClick={() => setFocusMode(false)}><BookOpenText className="size-4" />{t('reading.exitFocus')}</Button>}
+    {focusMode && <ReaderFocusExit onExit={() => setFocusMode(false)} />}
   </div>
 }

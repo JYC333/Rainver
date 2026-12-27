@@ -1,3 +1,5 @@
+import { objectValue, optionalString } from "../routeUtils/values.js";
+
 export interface FailedBackfillRow {
   plan_id: string;
   segment_id: string;
@@ -22,7 +24,7 @@ interface BackfillPlanProgress {
 
 export function isDeferredBackfillPlan(plan: BackfillPlanProgress): boolean {
   return plan.status === "paused"
-    && record(plan.error_json).code === "source_backfill_deferred";
+    && objectValue(plan.error_json).code === "source_backfill_deferred";
 }
 
 /**
@@ -50,19 +52,19 @@ export function backfillCanProceed(plans: BackfillPlanProgress[], expectedPlanCo
  */
 export function summarizeBackfillFailures(rows: FailedBackfillRow[]): BackfillFailureSummary {
   const failedSources = rows.map((row) => {
-    const error = record(row.error_json);
-    const diagnostics = record(error.diagnostics);
+    const error = objectValue(row.error_json);
+    const diagnostics = objectValue(error.diagnostics);
     return {
-      provider_key: stringValue(diagnostics.provider_key) ?? row.provider_key,
-      provider_display_name: stringValue(diagnostics.provider_display_name) ?? row.provider_display_name,
+      provider_key: optionalString(diagnostics.provider_key) ?? row.provider_key,
+      provider_display_name: optionalString(diagnostics.provider_display_name) ?? row.provider_display_name,
       upstream_status: integerValue(diagnostics.upstream_status),
       automatic_attempts: integerValue(diagnostics.attempts) ?? row.attempt_count,
       retryable: diagnostics.retryable === true,
-      failure_kind: stringValue(diagnostics.failure_kind),
+      failure_kind: optionalString(diagnostics.failure_kind),
       // Named apart from `error_code` below, which is the Source-layer error
       // code. These two describe different layers. Do not store them in one field.
-      transport_error_name: stringValue(diagnostics.error_name),
-      transport_error_code: stringValue(diagnostics.error_code),
+      transport_error_name: optionalString(diagnostics.error_name),
+      transport_error_code: optionalString(diagnostics.error_code),
       elapsed_ms: integerValue(diagnostics.elapsed_ms),
       timeout_ms: integerValue(diagnostics.timeout_ms),
       page_sizes_attempted: Array.isArray(diagnostics.page_sizes_attempted)
@@ -71,9 +73,9 @@ export function summarizeBackfillFailures(rows: FailedBackfillRow[]): BackfillFa
       plan_id: row.plan_id,
       segment_id: row.segment_id,
       source_channel_id: row.source_channel_id,
-      extraction_job_id: stringValue(error.extraction_job_id),
-      error_code: stringValue(error.code),
-      error_message: stringValue(error.message),
+      extraction_job_id: optionalString(error.extraction_job_id),
+      error_code: optionalString(error.code),
+      error_message: optionalString(error.message),
     };
   });
   const providers = unique(failedSources.map((source) =>
@@ -105,16 +107,6 @@ export function summarizeBackfillFailures(rows: FailedBackfillRow[]): BackfillFa
       failed_sources: failedSources,
     },
   };
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 function integerValue(value: unknown): number | null {

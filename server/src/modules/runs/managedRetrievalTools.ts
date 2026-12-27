@@ -31,6 +31,7 @@ import type { RunRecord } from "./repository.js";
 import { createManagedRetrievalReplyGuard, createManagedRetrievalSendGuard } from "./managedRetrievalSendGuard.js";
 import { runRetrievalChoice } from "../runtimeContext/workContextService.js";
 import type { WorkRetrievalDomain } from "@rainver/protocol";
+import { objectValue, stringArray } from "../routeUtils/values.js";
 
 export interface RetrievalToolDeps {
   retrievalToolService?: RetrievalToolService | null;
@@ -157,7 +158,7 @@ export async function resolveRetrievalToolBinding(
   // managed-run retrieval_tool_mode other than `off`. Default stays no-tool.
   const runMode = retrievalToolModeFromRun(run);
   if (runMode === "off") return null;
-  const personalTurn = recordOrEmpty(run.model_override_json).wechat_personal_reply === true;
+  const personalTurn = objectValue(run.model_override_json).wechat_personal_reply === true;
   if (deps.retrievalToolService && !personalTurn) {
     // The test-injected path has no DB to read the space setting from, so it
     // requires explicit run-level opt-in. It models only
@@ -464,7 +465,7 @@ function parseRetrievalToolArguments(
   } catch {
     throw new Error("Tool arguments must be valid JSON.");
   }
-  const record = recordOrEmpty(raw);
+  const record = objectValue(raw);
   const query = typeof record.query === "string" ? record.query.trim() : "";
   if (!query) throw new Error("query is required.");
   const params: {
@@ -552,8 +553,8 @@ function enabledToolSpecs(run: RunRecord): RetrievalToolDomainSpec[] {
 function explicitRetrievalToolDomainsFromRun(run: RunRecord): Set<RetrievalToolDomain> {
   const domains = new Set<RetrievalToolDomain>();
   const records = [
-    recordOrEmpty(run.runtime_config_json),
-    recordOrEmpty(run.model_override_json),
+    objectValue(run.runtime_config_json),
+    objectValue(run.model_override_json),
   ];
   for (const record of records) {
     addDomainsFromRecord(domains, record);
@@ -563,12 +564,12 @@ function explicitRetrievalToolDomainsFromRun(run: RunRecord): Set<RetrievalToolD
 }
 
 function addDomainsFromRecord(domains: Set<RetrievalToolDomain>, record: Record<string, unknown>): void {
-  const retrievalTools = recordOrEmpty(record.retrieval_tools);
-  for (const value of arrayOfStrings(retrievalTools.domains)) {
+  const retrievalTools = objectValue(record.retrieval_tools);
+  for (const value of stringArray(retrievalTools.domains)) {
     addDomainAlias(domains, value);
   }
   for (const key of ["memory", "project_public_summary", "source"]) {
-    const nested = recordOrEmpty(retrievalTools[key]);
+    const nested = objectValue(retrievalTools[key]);
     if (retrievalTools[key] === true || nested.enabled === true) addDomainAlias(domains, key);
   }
   if (record.memory_retrieval_tools_enabled === true) domains.add("memory");
@@ -625,13 +626,9 @@ function addDomainAlias(domains: Set<RetrievalToolDomain>, value: string): void 
   }
 }
 
-function arrayOfStrings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
 function retrievalToolModeFromRun(run: RunRecord): RetrievalToolMode | null {
-  const runtimeConfig = recordOrEmpty(run.runtime_config_json);
-  const modelOverride = recordOrEmpty(run.model_override_json);
+  const runtimeConfig = objectValue(run.runtime_config_json);
+  const modelOverride = objectValue(run.model_override_json);
   const capabilities = run.capabilities_json;
   return (
     retrievalToolModeIn(runtimeConfig) ??
@@ -642,7 +639,7 @@ function retrievalToolModeFromRun(run: RunRecord): RetrievalToolMode | null {
 
 function retrievalToolModeIn(record: Record<string, unknown>): RetrievalToolMode | null {
   if (record.retrieval_tools_enabled === true) return "manual_tool_only";
-  const nested = recordOrEmpty(record.retrieval_tools);
+  const nested = objectValue(record.retrieval_tools);
   if (nested.enabled === true) return "manual_tool_only";
   const mode = typeof nested.mode === "string"
     ? nested.mode
@@ -711,10 +708,4 @@ function compactRetrievalItems(items: RetrievalSearchResponse["items"]): Array<R
 function truncateModelText(value: string | null, maxChars: number): string | null {
   if (value === null) return null;
   return value.length > maxChars ? `${value.slice(0, maxChars - 3)}...` : value;
-}
-
-function recordOrEmpty(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }

@@ -10,9 +10,8 @@ import {
   type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { runs } from "./runs.js";
+import { runs, tasks } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
-import { tasks } from "./tasks.js";
 
 /**
  * The identity a dispatched agent presents when it calls back into Rainver.

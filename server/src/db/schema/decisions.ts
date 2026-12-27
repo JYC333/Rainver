@@ -2,7 +2,7 @@ import { pgTable, index, unique, check, foreignKey, varchar, text, integer, time
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
+import { projects } from "./coreSchemaTables.js";
 import { spaceObjects } from "./knowledge.js";
 
 // Decision Domain: a resolved Inquiry

@@ -3,28 +3,31 @@ import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@te
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useNavigate, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentAttentionRun, AgentAttentionStreamFrame, AgentWorkItem } from '@rainver/protocol'
+import type { AgentAttentionStreamFrame, AgentWorkItem, ConversationStatusPage } from '@rainver/protocol'
 import { agentAttentionApi, agentsApi, authorizationRequestsApi, projectsApi, roomsApi, runsApi, sessionsApi, ApiRequestError } from '../../api/client'
 import { useConversationScope } from '../conversation/ConversationScope'
-import { deferred, page, run, turn, work, workRun } from './fixtures.test-support'
+import { deferred, page, run, statusPage, turn, work, workRun } from './fixtures.test-support'
 import { SidecarTransfer, useSidecarTransfer, type Transfer } from '../conversation/SidecarTransfer'
 import { RecentConversations } from './ConversationTree'
-import { recentFirst } from './recentConversations'
+import { readRecent, recentFirst } from './recentConversations'
+import { useShownRuns } from '../runs/shownRuns'
 import { useRunActions } from '../runs/useRunActions'
 import { useLocalActivityReporter } from './useLocalActivity'
 import AgentWorkPage from './AgentWorkPage'
 import { AgentAttentionProvider } from './AgentAttentionProvider'
-import { readWholeList, summarizeSpaceAttention, usePagedNode, type PageRequest } from './conversationDirectory'
+import { AttentionStore } from './attentionStore'
+import { readWholeList, summarizeAttention, usePagedNode, type PageRequest } from './conversationDirectory'
 import i18n from '../../i18n'
+import { fakeProjectStream } from '../../test/projectStream'
 
 vi.mock('../../api/client', async original => {
   const actual = await original<typeof import('../../api/client')>()
-  return { ...actual, queryOperation: vi.fn(async () => ({ status: 'succeeded', data: { items: [], has_more: false } })), agentAttentionApi: { list: vi.fn(), item: vi.fn(), itemResults: vi.fn(), conversation: vi.fn(), setReadState: vi.fn(), recordViews: vi.fn(), stream: vi.fn(), snapshot: vi.fn() },
+  return { ...actual, queryOperation: vi.fn(async () => ({ status: 'succeeded', data: { items: [], has_more: false } })), agentAttentionApi: { conversationStatuses: vi.fn(), list: vi.fn(), item: vi.fn(), itemResults: vi.fn(), conversation: vi.fn(), setReadState: vi.fn(), recordViews: vi.fn(), stream: vi.fn(), snapshot: vi.fn() },
     runsApi: { get: vi.fn(), turn: vi.fn(), authorizationRequests: vi.fn(), requestStop: vi.fn(), resume: vi.fn(), abandon: vi.fn(), artifacts: vi.fn() },
     authorizationRequestsApi: { approve: vi.fn(), reject: vi.fn() },
-    roomsApi: { get: vi.fn() },
+    roomsApi: { get: vi.fn(), messages: vi.fn(async () => ({ items: [] })) },
     agentsApi: { get: vi.fn(), conversationBackends: vi.fn() },
-    sessionsApi: { messages: vi.fn(), list: vi.fn() },
+    sessionsApi: { messages: vi.fn(), recent: vi.fn(), list: vi.fn() },
     projectsApi: { get: vi.fn(), list: vi.fn(), conversations: vi.fn(), streamUpdates: vi.fn() },
   }
 })
@@ -73,19 +76,33 @@ async function openDirectory() {
 const toggle = (name: RegExp | string) => fireEvent.click(screen.getByRole('button', { name, expanded: false }))
 
 let personal = page([])
+/** What the server has committed when no window lists it yet. */
+let committed: AgentWorkItem[] | null = null
+/** What the status endpoint knows: that, or every work either window lists, the directory's copy first. */
+const serverWorks = () => committed ?? [...new Map([...personal.items, ...visible].map(item => [`${item.space_id}:${item.work_key}`, item])).values()]
 let visible: AgentWorkItem[] = []
 /** Sends a later stream frame, as a committed source or ACL change would. */
 let emit: (frame: AgentAttentionStreamFrame) => void = () => {}
 /** The Project's own live invalidation, which a member-row change (a role change) also sends. */
-let emitProject: (frame: { type: 'ready' | 'changed' | 'denied' }) => void = () => {}
+let projectStream: ReturnType<typeof fakeProjectStream>
 const conversationRead = (session = 'session-old', overrides: Partial<Awaited<ReturnType<typeof agentAttentionApi.conversation>>> = {}) =>
   ({ space_id: 'space-b', session_id: session, reasons: [], task_ids: [], runs: [], next_cursor: null, ...overrides })
+const recentB = vi.fn<typeof sessionsApi.recent>()
+function recentPage(ids: string[], space = 'space-b'): Awaited<ReturnType<typeof sessionsApi.recent>> {
+  return {
+    space_id: space, user_id: reader.userId, list_version: 'stable', total: ids.length,
+    items: ids.map(id => ({ id, title: 'Conversation ' + id, room_id: 'room-b', project_id: 'project-b',
+      project_name: 'Launch', agent_id: null, activity: '2026-10-20T10:00:00Z' })),
+  }
+}
+
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
   void i18n.changeLanguage('en')
   personal = page([])
   visible = []
+  committed = null
   vi.mocked(agentAttentionApi.stream).mockImplementation(async (onFrame, options) => {
     emit = onFrame
     onFrame({ type: 'attention.snapshot', seq: 1, version: 'initial', page: personal, unread_count: 0, notices: [] })
@@ -93,13 +110,10 @@ beforeEach(() => {
   })
   vi.mocked(agentAttentionApi.snapshot).mockRejectedValue(new Error('snapshot unavailable'))
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
-  emitProject = () => {}
-  vi.mocked(projectsApi.streamUpdates).mockImplementation(async (_project, onFrame, options) => {
-    emitProject = onFrame
-    await new Promise<void>(resolve => options?.signal?.addEventListener('abort', () => resolve(), { once: true }))
-  })
+  projectStream = fakeProjectStream(projectsApi.streamUpdates)
   vi.mocked(agentAttentionApi.recordViews).mockResolvedValue({ read_count: 0, read_states: [] })
   vi.mocked(agentAttentionApi.list).mockImplementation(async query => query?.scope === 'all_visible' ? page(visible) : personal)
+  vi.mocked(agentAttentionApi.conversationStatuses).mockImplementation(async keys => statusPage(keys, serverWorks()))
   vi.mocked(agentAttentionApi.item).mockRejectedValue(new ApiRequestError('missing', 404))
   vi.mocked(agentAttentionApi.conversation).mockImplementation(async target => conversationRead(target.session_id))
   vi.mocked(agentAttentionApi.itemResults).mockResolvedValue({ runs: [], next_cursor: null })
@@ -107,6 +121,9 @@ beforeEach(() => {
   vi.mocked(projectsApi.list).mockImplementation(async (_params, options) => ({ items: options?.spaceId === 'space-b'
     ? [{ id: 'project-b', space_id: 'space-b', name: 'Launch' }] : [], total: options?.spaceId === 'space-b' ? 1 : 0, limit: 50, offset: 0 }) as never)
   vi.mocked(projectsApi.conversations).mockResolvedValue({ items: [conversation('session-old')], empty_rooms: [], total: 1, limit: 50, offset: 0, viewer_can_write: true })
+  recentB.mockReset().mockImplementation(async () => recentPage(['session-old']))
+  vi.mocked(sessionsApi.recent).mockImplementation(async (params, opts) =>
+    opts.spaceId === 'space-b' ? recentB(params, opts) : recentPage([], opts.spaceId!))
   vi.mocked(sessionsApi.list).mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0 })
   vi.mocked(sessionsApi.messages).mockResolvedValue([])
   vi.mocked(roomsApi.get).mockResolvedValue({ room: { id: 'room-b', project_id: 'project-b' }, agent_members: [], viewer_can_write: true } as never)
@@ -119,23 +136,69 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks() })
 
-describe('summarizeSpaceAttention', () => {
-  it('counts distinct works once, keeps needs-action and unread apart, and marks the asked conversation', () => {
-    const task = work({ identity: { kind: 'task', source_id: 'task-1' }, work_key: 'task-1', group: 'recently_finished', unread: true, project_id: 'project-b',
-      unread_session_ids: ['session-1', 'session-2'], operations: [{ kind: 'open_task', space_id: 'space-b', task_id: 'task-1' }] })
-    const asked = { ...question('session-3'), unread: true }
-    const direct = work({ identity: { kind: 'session', source_id: 'direct-1' }, work_key: 'direct-1', project_id: null, unread: true,
-      operations: [{ kind: 'open_session', space_id: 'space-b', session_id: 'direct-1', room_id: null, agent_id: 'agent-d' }] })
+describe('summarizeAttention', () => {
+  const project = { kind: 'project', projectId: 'project-b' } as const, direct = { kind: 'direct' } as const
+  /** As a store without anything newer counts them. */
+  const summarize = (items: AgentWorkItem[]) => { const store = new AttentionStore('user'); return summarizeAttention(items, item => store.marks(item))('space-b') }
+  const reply = (id: string, session: string) => ({ subject: { kind: 'message' as const, schema_version: 1 as const, message_id: id, revision: 'r' }, unread: true, manual_unread: false, read_at: null, state_version: 0, conversation_session_id: session })
+  const task = (sessions: string[], change: Partial<AgentWorkItem> = {}) => work({ identity: { kind: 'task', source_id: 'task-1' }, work_key: 'task-1', activity: null, project_id: 'project-b', runs: [], active_session_ids: [],
+    unread_session_ids: sessions, read_states: sessions.map(id => reply(`in-${id}`, id)), operations: [{ kind: 'open_task', space_id: 'space-b', task_id: 'task-1' }], ...change })
+  const chat = (id: string, change: Partial<AgentWorkItem> = {}) => work({ identity: { kind: 'session', source_id: id }, work_key: id, project_id: null, activity: null, unread: false, read_states: [], group: 'idle',
+    operations: [{ kind: 'open_session', space_id: 'space-b', session_id: id, room_id: null, agent_id: 'agent-d' }], ...change })
+
+  it('counts distinct works once and keeps needs-action and unread apart', () => {
+    const replying = task(['session-1', 'session-2'])
+    const asked = { ...question('session-3'), unread: true, unread_session_ids: ['session-3'] }
+    const decision = work({ work_key: 'decision', project_id: 'project-b', group: 'needs_you', unread: true,
+      reasons: [{ kind: 'proposal', proposal_id: 'p', responsible: { kind: 'user', id: 'user', display_name: 'Reader' } }],
+      read_states: [{ subject: { kind: 'proposal', schema_version: 1, proposal_id: 'p', revision: 'pending' }, unread: true, manual_unread: false, read_at: null, state_version: 0 }] })
+    const own = chat('direct-1', { unread: true, unread_session_ids: ['direct-1'], read_states: [reply('own', 'direct-1')] })
     const elsewhere = work({ space_id: 'space-a', work_key: 'other-space', unread: true })
-    const summary = summarizeSpaceAttention([task, asked, direct, elsewhere], 'space-b')
-    // The Task replying in two conversations is one unread work; the question needing action is not also unread.
-    expect(summary.counts({ kind: 'project', projectId: 'project-b' })).toEqual({ needs: 1, unread: 1 })
-    expect(summary.counts({ kind: 'direct' })).toEqual({ needs: 0, unread: 1 })
-    expect(summary.counts()).toEqual({ needs: 1, unread: 2 })
-    expect(summary.sessions.get('session-1')).toMatchObject({ unread: true, needs: false })
-    expect(summary.sessions.get('session-3')).toMatchObject({ needs: true })
+    const summary = summarize([replying, asked, decision, own, elsewhere])
+    // The Task replying in two conversations is one unread work. An unread reply that asks counts in both, a pending decision only as needing action.
+    expect(summary.counts(project)).toEqual({ needs: 2, unread: 2 })
+    expect(summary.counts(direct)).toEqual({ needs: 0, unread: 1 })
+    expect(summary.counts()).toEqual({ needs: 2, unread: 3 })
     expect(summary.sessionWork.get('session-3')?.work_key).toBe('work-session-3')
-    expect(summary.sessions.has('task-1')).toBe(false)
+    // The same works while Agents go on: nothing is counted as unread, and what the viewer owes stays.
+    const active = summarize([{ ...replying, active_session_ids: ['session-1', 'session-2'] }, { ...asked, activity: 'executing' }, decision, { ...own, activity: 'waiting' }])
+    expect(active.counts()).toEqual({ needs: 2, unread: 0 })
+  })
+
+  it('leaves a Task or Run with neither a Project nor a conversation to its Space alone', () => {
+    const alone = task([], { project_id: null, unread_session_ids: [], read_states: [{ subject: { kind: 'task', schema_version: 1, task_id: 'task-1', revision: 'done' }, unread: true, manual_unread: false, read_at: null, state_version: 0 }] })
+    const run = work({ work_key: 'run-1', project_id: null, activity: null, group: 'needs_you', unread: false, read_states: [], reasons: [{ kind: 'run_decision', run_id: 'run-b', responsible: { kind: 'user', id: 'user', display_name: 'Reader' } }] })
+    const summary = summarize([alone, run])
+    expect(summary.counts()).toEqual({ needs: 1, unread: 1 })
+    expect(summary.counts(direct)).toEqual({ needs: 0, unread: 0 })
+  })
+
+  it('marks where an answer is owed by the viewer, not where somebody else owes one', () => {
+    const room = (id: string, project: string) => chat(id, { project_id: project, operations: [{ kind: 'open_session', space_id: 'space-b', session_id: id, room_id: `room-${id}`, agent_id: 'agent-b' }] })
+    const asks = (session: string, person: string): AgentWorkItem['reasons'][number] => ({ kind: 'awaiting_answer', message_id: `q-${session}`, session_id: session, agent_id: 'agent-b', responsible: { kind: 'user', id: person, display_name: null } })
+    const both = task([], { group: 'needs_you', unread: false, reasons: [asks('mine', 'user'), asks('theirs', 'someone')] })
+    const summary = summarize([both, room('mine', 'project-b'), room('theirs', 'project-c')])
+    expect([summary.counts(project), summary.counts({ kind: 'project', projectId: 'project-c' }), summary.counts()].map(({ needs }) => needs)).toEqual([1, 0, 1])
+  })
+
+  it.each([
+    ['by the direct chat’s own work', [chat('direct-1')], []],
+    ['by the Task’s Run in it', [], [workRun({ run_id: 'run-d', session_id: 'direct-1', room_id: null })]],
+  ] as const)('counts a Task once where the conversation it replies in is listed, and once in its Space: known %s', (_how, own, runs) => {
+    const lone = task(['direct-1'], { project_id: null, runs: [...runs] })
+    const summary = summarize([lone, ...own])
+    expect(summary.counts(direct)).toEqual({ needs: 0, unread: 1 })
+    expect(summary.counts()).toEqual({ needs: 0, unread: 1 })
+    // Of a Project, it belongs there as well: the row under Direct chats and the Project's own Task are one work.
+    const owned = summarize([{ ...lone, project_id: 'project-b' }, ...own])
+    expect([owned.counts(project), owned.counts(direct), owned.counts()]).toEqual(Array(3).fill({ needs: 0, unread: 1 }))
+  })
+
+  it('marks a node only for the conversations whose reply is shown there now', () => {
+    const room = chat('room-1', { project_id: 'project-b', operations: [{ kind: 'open_session', space_id: 'space-b', session_id: 'room-1', room_id: 'room-b', agent_id: 'agent-b' }] })
+    const both = task(['direct-1', 'room-1'], { project_id: null, active_session_ids: ['direct-1'] })
+    const summary = summarize([both, chat('direct-1', { activity: 'executing', group: 'working' }), room])
+    expect([summary.counts(project), summary.counts(direct), summary.counts()]).toEqual([{ needs: 0, unread: 1 }, { needs: 0, unread: 0 }, { needs: 0, unread: 1 }])
   })
 })
 
@@ -227,6 +290,25 @@ describe('Agent Work conversation directory', () => {
     // The expanded directory and its selection survived the switch.
     expect(within(directory).getByRole('button', { name: /Conversation session-old/ })).toHaveAttribute('aria-current', 'true')
     expect(screen.getByRole('textbox', { name: 'Reply editor' })).toHaveValue('half-written reply')
+  })
+
+  it('follows what the stream announced to a hidden tab once the person returns: the directory and the open conversation, each once', async () => {
+    renderPage()
+    const directory = await openDirectory()
+    toggle('Team'); await within(directory).findByRole('button', { name: /Launch/ })
+    toggle(/Launch/); fireEvent.click(await within(directory).findByRole('button', { name: /Conversation session-old/ }))
+    await screen.findByTestId('surface')
+    await waitFor(() => expect(agentAttentionApi.conversation).toHaveBeenCalled())
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    const asked = () => [projectsApi.list, projectsApi.conversations, agentAttentionApi.conversation].map(read => vi.mocked(read).mock.calls.length)
+    const before = asked()
+    for (const seq of [2, 3]) await act(async () => emit({ type: 'attention.invalidation', seq, version: `v${seq}`, page: null, unread_count: 0, notices: [] }))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+    expect(asked()).toEqual(before)
+    visibility.mockReturnValue('visible')
+    act(() => { fireEvent(document, new Event('visibilitychange')); fireEvent(window, new Event('focus')) })
+    await waitFor(() => expect(asked()).toEqual(before.map(times => times + 1)))
+    visibility.mockRestore()
   })
 
   it('opens a conversation that needs an answer as its work and brings the question into view', async () => {
@@ -396,7 +478,7 @@ describe('Agent Work conversation directory', () => {
     fireEvent.click(await within(directory).findByRole('button', { name: /Conversation session-old/ }))
     expect(await screen.findByRole('textbox', { name: 'Reply editor' })).toBeVisible()
     // The open conversation listens to its own Project in its own source Space, not the route's.
-    await waitFor(() => expect(projectsApi.streamUpdates).toHaveBeenCalledWith('project-b', expect.any(Function), expect.objectContaining({ spaceId: 'space-b' })))
+    await waitFor(() => expect(projectsApi.streamUpdates).toHaveBeenCalledWith(['space-b:project-b'], expect.any(Function), expect.anything()))
     const checks = vi.mocked(agentAttentionApi.conversation).mock.calls.length
     const roomReads = vi.mocked(roomsApi.get).mock.calls.length
     const attentionReads = vi.mocked(agentAttentionApi.list).mock.calls.length
@@ -404,7 +486,7 @@ describe('Agent Work conversation directory', () => {
     // An editor becomes a viewer: the attention projection is identical, so no attention frame is sent.
     // Only the Project member row changed, and its live invalidation is what arrives.
     vi.mocked(roomsApi.get).mockResolvedValue({ room: { id: 'room-b', project_id: 'project-b' }, agent_members: [], viewer_can_write: false } as never)
-    await act(async () => emitProject({ type: 'changed' }))
+    await act(async () => projectStream.say('changed'))
     await waitFor(() => expect(screen.queryByRole('textbox', { name: 'Reply editor' })).not.toBeInTheDocument())
     expect(screen.getByText('You can view this work but cannot reply in this conversation.')).toBeVisible()
     expect(vi.mocked(agentAttentionApi.conversation).mock.calls.length).toBeGreaterThan(checks)
@@ -413,7 +495,7 @@ describe('Agent Work conversation directory', () => {
 
     // The Project then refuses this reader: the stream says so and the gate's refusal clears the content.
     vi.mocked(agentAttentionApi.conversation).mockRejectedValue(new ApiRequestError('gone', 404))
-    await act(async () => emitProject({ type: 'denied' }))
+    await act(async () => projectStream.say('denied'))
     await waitFor(() => expect(screen.queryByTestId('surface')).not.toBeInTheDocument())
     expect(screen.queryByRole('link', { name: 'Open full conversation' })).not.toBeInTheDocument()
   })
@@ -549,7 +631,7 @@ const isRunning = (row: HTMLElement | null) => Boolean(row && within(row).queryB
 /** The shared Run commands, as a conversation's controls use them, beside the list. */
 function RunCommands({ spaceId, runId }: { spaceId: string; runId: string }) {
   const scope = useMemo(() => ({ spaceId }), [spaceId])
-  const actions = useRunActions(runId, scope, () => {})
+  const actions = useRunActions(useShownRuns(scope), runId, scope, () => {})
   return <div>
     <button type="button" onClick={() => void actions.perform({ kind: 'approve', requestId: 'auth-1' })}>Approve here</button>
     <button type="button" onClick={() => void actions.perform({ kind: 'stop' })}>Stop here</button>
@@ -570,14 +652,12 @@ function renderWith(extra: ReactNode) {
   </MemoryRouter>)
 }
 /** Two Spaces each with a Project whose conversation has the same id, so only the source Space tells them apart. */
-function twoSpaces(isRunning: (space: string) => boolean | Promise<boolean> = () => false) {
+function twoSpaces() {
   vi.mocked(projectsApi.list).mockImplementation(async (_params, options) => ({
     items: [{ id: `project-${options?.spaceId}`, space_id: options?.spaceId, name: options?.spaceId === 'space-a' ? 'Garden' : 'Launch' }],
     total: 1, limit: 50, offset: 0 }) as never)
-  vi.mocked(projectsApi.conversations).mockImplementation(async (_project, _params, options) => {
-    const running = await isRunning(options!.spaceId!)
-    return { items: [conversation('session-old', { is_running: running })], empty_rooms: [], total: 1, limit: 50, offset: 0, list_version: 'v', viewer_can_write: true }
-  })
+  vi.mocked(projectsApi.conversations).mockImplementation(async () => (
+    { items: [conversation('session-old')], empty_rooms: [], total: 1, limit: 50, offset: 0, list_version: 'v', viewer_can_write: true }))
 }
 async function expandBoth() {
   const directory = await openDirectory()
@@ -596,62 +676,58 @@ async function expandBoth() {
 const sessionWork = (overrides: Partial<AgentWorkItem> = {}) => work({ identity: { kind: 'session', source_id: 'session-old' }, work_key: 'work-session', unread: false, read_states: [],
   operations: [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-old', room_id: 'room-b', agent_id: 'agent-b' }], ...overrides })
 
-/** A directory page whose row is running on these Runs at these status versions (null: one is unreadable). */
-const listing = (running: boolean, runs: [string, number][] | null) => ({ items: [conversation('session-old', {
-  is_running: running, running_runs: runs?.map(([run_id, status_version]) => ({ run_id, status_version })) ?? null,
-})], empty_rooms: [], total: 1, limit: 50, offset: 0, list_version: 'v', viewer_can_write: true })
-
-describe('Agent Work directory running status', () => {
-  it('stops a conversation once the projection sees its Run end, even while a slow directory reread still reports it running', async () => {
-    visible = [sessionWork({ group: 'working', runs: [workRun({ run_id: 'run-r', status: 'running', status_version: 1, session_id: 'session-old', ended_at: null })] })]
-    vi.mocked(projectsApi.conversations).mockResolvedValue(listing(true, [['run-r', 1]]))
+describe('Agent Work directory status', () => {
+  const live = (status: 'running' | 'succeeded') => sessionWork({ runs: [workRun({ run_id: 'run-r', status, session_id: 'session-old', ended_at: null })] })
+  const next = (seq: number) => act(async () => emit({ type: 'attention.invalidation', seq, version: `v${seq}`, page: null, counts: personal.counts, unread_count: 0, notices: [] }))
+  async function openLaunch() {
     renderPage()
     const directory = await openDirectory()
     toggle('Team')
     fireEvent.click(await within(directory).findByRole('button', { name: /Launch/ }))
+    await waitFor(() => expect(treeRow('space-b', 'session-old')).not.toBeNull())
+  }
+
+  it('follows the pushed version while the directory list and the attention window are both still being reread', async () => {
+    visible = [live('running')]
+    await openLaunch()
     await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true))
-    // The change triggers a directory reread that starts first, is slow, and was read before the Run ended.
-    const reread = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    vi.mocked(projectsApi.conversations).mockReturnValue(reread.promise)
-    const projection = deferred<ReturnType<typeof page>>()
-    vi.mocked(agentAttentionApi.list).mockImplementation(query => query?.scope === 'all_visible' ? projection.promise : Promise.resolve(personal))
-    const reads = vi.mocked(projectsApi.conversations).mock.calls.length
-    await act(async () => emit({ type: 'attention.snapshot', seq: 2, version: 'v2', page: personal, unread_count: 0, notices: [] }))
-    await waitFor(() => expect(vi.mocked(projectsApi.conversations).mock.calls.length).toBeGreaterThan(reads))
-    // The projection then sees that same Run end: the row stops without waiting for the directory.
-    await act(async () => projection.resolve(page([sessionWork({ runs: [workRun({ run_id: 'run-r', status: 'succeeded', status_version: 2, session_id: 'session-old' })] })])))
+    vi.mocked(projectsApi.conversations).mockReturnValue(new Promise(() => {}))
+    vi.mocked(agentAttentionApi.list).mockReturnValue(new Promise(() => {}))
+    visible = [{ ...live('succeeded'), unread: true, unread_session_ids: ['session-old'] }]
+    await next(2)
     await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false))
-    // The older directory answer arrives late and cannot drag the row back to running.
-    await act(async () => reread.resolve(listing(true, [['run-r', 1]])))
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false)
-    visible = [sessionWork({ runs: [workRun({ run_id: 'run-r', status: 'succeeded', status_version: 2, session_id: 'session-old' })] })]
-    vi.mocked(agentAttentionApi.list).mockImplementation(async query => query?.scope === 'all_visible' ? page(visible) : personal)
-    // A newer directory read naming a Run the projection has not listed yet stands.
-    vi.mocked(projectsApi.conversations).mockResolvedValue(listing(true, [['run-s', 1]]))
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true))
+    expect(within(treeRow('space-b', 'session-old')!).getByLabelText('Unread conversation')).toBeInTheDocument()
   })
 
-  it('keeps a conversation running while another Run in it still runs, or while a Run the read named is unlisted', async () => {
-    const task = work({ identity: { kind: 'task', source_id: 'task-1' }, work_key: 'task-1', group: 'working', unread: false, read_states: [],
-      runs: [workRun({ run_id: 'run-y', status: 'running', status_version: 1, session_id: 'session-old', ended_at: null })] })
-    visible = [sessionWork({ group: 'working', runs: [workRun({ run_id: 'run-r', status: 'running', status_version: 1, session_id: 'session-old', ended_at: null })] }), task]
-    vi.mocked(projectsApi.conversations).mockResolvedValue(listing(true, [['run-r', 1], ['run-y', 1]]))
-    renderPage()
-    const directory = await openDirectory()
-    toggle('Team')
-    fireEvent.click(await within(directory).findByRole('button', { name: /Launch/ }))
+  it('never lets an answer the server read earlier replace a later one, whichever arrives last', async () => {
+    visible = [live('running')]
+    await openLaunch()
     await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true))
-    visible = [sessionWork({ runs: [workRun({ run_id: 'run-r', status: 'succeeded', status_version: 2, session_id: 'session-old' })] }), task]
-    await act(async () => emit({ type: 'attention.snapshot', seq: 2, version: 'v2', page: personal, unread_count: 0, notices: [] }))
-    await waitFor(() => expect(vi.mocked(agentAttentionApi.list).mock.calls.filter(([query]) => query?.scope === 'all_visible').length).toBeGreaterThan(1))
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
-    // The parallel Run leaves the projection unlisted (and another seen ended is not one the read named):
-    // the directory's claim about run-y is unanswered, so the row keeps running.
-    visible = [sessionWork({ runs: [workRun({ run_id: 'run-r', status: 'succeeded', status_version: 2, session_id: 'session-old' }), workRun({ run_id: 'run-z', status: 'failed', status_version: 2, session_id: 'session-old' })] }), { ...task, group: 'recently_finished', runs: [] }]
-    await act(async () => emit({ type: 'attention.snapshot', seq: 3, version: 'v3', page: personal, unread_count: 0, notices: [] }))
-    await waitFor(() => expect(vi.mocked(agentAttentionApi.list).mock.calls.filter(([query]) => query?.scope === 'all_visible').length).toBeGreaterThan(2))
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
+    // One request at a time: the version announced meanwhile is read again after the slow answer, so the end wins.
+    const slow = deferred<ConversationStatusPage>()
+    const early = statusPage(['space-b:session-old'], [live('running')])
+    vi.mocked(agentAttentionApi.conversationStatuses).mockReturnValueOnce(slow.promise)
+    await next(2)
+    visible = [live('succeeded')]
+    await next(3)
+    await act(async () => slow.resolve(early))
+    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false))
+    // An answer stamped earlier than the held one is ignored even as the newest response.
+    vi.mocked(agentAttentionApi.conversationStatuses).mockResolvedValueOnce(early)
+    const reads = vi.mocked(agentAttentionApi.conversationStatuses).mock.calls.length
+    await next(4)
+    await waitFor(() => expect(vi.mocked(agentAttentionApi.conversationStatuses).mock.calls.length).toBeGreaterThan(reads))
+    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false)
+  })
+
+  it('stays active for an Agent this person cannot read, naming nobody', async () => {
+    visible = [live('succeeded')]
+    vi.mocked(agentAttentionApi.conversationStatuses).mockImplementation(async keys => ({ ...statusPage(keys, []),
+      items: [{ space_id: 'space-b', session_id: 'session-old', activity: 'active', needs_you: false, unread: true }] }))
+    await openLaunch()
+    const row = treeRow('space-b', 'session-old')!
+    expect(await within(row).findByLabelText('Conversation active')).toBeInTheDocument()
+    expect(within(row).queryByLabelText('Unread conversation')).toBeNull()
   })
 })
 
@@ -673,10 +749,12 @@ describe('Agent Work immediate command feedback', () => {
     // One send fails: only its hint ends; the other is still waiting for its answer.
     await act(async () => first.reject(new Error('offline')))
     expect(within(treeRow('space-b', 'session-old')!).getByText('Sending…')).toBeVisible()
-    // Accepted: no premature "done"; the row keeps running until the projection shows that Run.
+    // Accepted: no premature "done"; the row keeps running until the server says that Run ended.
+    committed = [sessionWork({ runs: [workRun({ run_id: 'run-new', status: 'running', session_id: 'session-old', ended_at: null })] })]
     await act(async () => second.resolve(['run-new']))
     expect(within(treeRow('space-b', 'session-old')!).queryByText('Sending…')).toBeNull()
     expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
+    committed = null
     visible = [sessionWork({ runs: [workRun({ run_id: 'run-new', status: 'succeeded', session_id: 'session-old' })] })]
     await act(async () => emit({ type: 'attention.snapshot', seq: 2, version: 'v2', page: personal, unread_count: 0, notices: [] }))
     await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false))
@@ -764,112 +842,8 @@ describe('Agent Work immediate command feedback', () => {
   })
 })
 
-describe('Agent Work running state never follows response order', () => {
+describe('Agent Work accepted sends', () => {
   const allVisibleReads = () => vi.mocked(agentAttentionApi.list).mock.calls.filter(([query]) => query?.scope === 'all_visible').length
-
-  it('counterexample: A ending while B starts keeps the directory row running for B', async () => {
-    visible = [sessionWork({ group: 'working', runs: [workRun({ run_id: 'run-a', status: 'running', status_version: 1, session_id: 'session-old', ended_at: null })] })]
-    vi.mocked(projectsApi.conversations).mockResolvedValue(listing(true, [['run-a', 1]]))
-    renderPage()
-    const directory = await openDirectory()
-    toggle('Team')
-    fireEvent.click(await within(directory).findByRole('button', { name: /Launch/ }))
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true))
-    // A change starts a slow directory reread; it is answered after A ended and B started.
-    const reread = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    vi.mocked(projectsApi.conversations).mockReturnValue(reread.promise)
-    const projection = deferred<ReturnType<typeof page>>()
-    vi.mocked(agentAttentionApi.list).mockImplementation(query => query?.scope === 'all_visible' ? projection.promise : Promise.resolve(personal))
-    const reads = vi.mocked(projectsApi.conversations).mock.calls.length
-    await act(async () => emit({ type: 'attention.snapshot', seq: 2, version: 'v2', page: personal, unread_count: 0, notices: [] }))
-    await waitFor(() => expect(vi.mocked(projectsApi.conversations).mock.calls.length).toBeGreaterThan(reads))
-    // The projection sees A end but has not listed B yet.
-    await act(async () => projection.resolve(page([sessionWork({ runs: [workRun({ run_id: 'run-a', status: 'succeeded', status_version: 2, session_id: 'session-old' })] })])))
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false))
-    // The directory answer arrives last and rests on B, which nothing has shown stopping: B is kept.
-    await act(async () => reread.resolve(listing(true, [['run-b2', 1]])))
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true))
-    // Only B's own end, once the projection lists it, answers that claim.
-    visible = [sessionWork({ runs: [workRun({ run_id: 'run-a', status: 'succeeded', status_version: 2, session_id: 'session-old' }), workRun({ run_id: 'run-b2', status: 'succeeded', status_version: 2, session_id: 'session-old' })] })]
-    vi.mocked(agentAttentionApi.list).mockImplementation(async query => query?.scope === 'all_visible' ? page(visible) : personal)
-    vi.mocked(projectsApi.conversations).mockResolvedValue(listing(true, [['run-b2', 1]]))
-    const before = allVisibleReads()
-    await act(async () => emit({ type: 'attention.snapshot', seq: 3, version: 'v3', page: personal, unread_count: 0, notices: [] }))
-    await waitFor(() => expect(allVisibleReads()).toBeGreaterThan(before))
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false))
-  })
-
-  it('keeps the directory answer when it cannot name every Run (an unreadable one)', async () => {
-    visible = [sessionWork({ runs: [workRun({ run_id: 'run-a', status: 'succeeded', status_version: 2, session_id: 'session-old' })] })]
-    vi.mocked(projectsApi.conversations).mockResolvedValue(listing(true, null))
-    renderPage()
-    const directory = await openDirectory()
-    toggle('Team')
-    fireEvent.click(await within(directory).findByRole('button', { name: /Launch/ }))
-    await waitFor(() => expect(treeRow('space-b', 'session-old')).not.toBeNull())
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
-  })
-
-  /**
-   * Opens the directory on `run-r` running at version 1, then has one attention change start a slow
-   * directory reread and a slow projection read. The directory answers first, from a later server
-   * state (`directoryVersion`); the projection answers last with `late`, an older state of the same Run.
-   */
-  async function lateProjection(directoryVersion: number, late: AgentAttentionRun) {
-    visible = [sessionWork({ group: 'working', runs: [workRun({ run_id: 'run-r', status: 'running', status_version: 1, session_id: 'session-old', ended_at: null })] })]
-    vi.mocked(projectsApi.conversations).mockResolvedValue(listing(true, [['run-r', 1]]))
-    renderPage()
-    const directory = await openDirectory()
-    toggle('Team')
-    fireEvent.click(await within(directory).findByRole('button', { name: /Launch/ }))
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true))
-    const reread = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    vi.mocked(projectsApi.conversations).mockReturnValue(reread.promise)
-    const projection = deferred<ReturnType<typeof page>>()
-    vi.mocked(agentAttentionApi.list).mockImplementation(query => query?.scope === 'all_visible' ? projection.promise : Promise.resolve(personal))
-    const reads = vi.mocked(projectsApi.conversations).mock.calls.length
-    await act(async () => emit({ type: 'attention.snapshot', seq: 2, version: 'v2', page: personal, unread_count: 0, notices: [] }))
-    await waitFor(() => expect(vi.mocked(projectsApi.conversations).mock.calls.length).toBeGreaterThan(reads))
-    vi.mocked(projectsApi.conversations).mockResolvedValue(listing(true, [['run-r', directoryVersion]]))
-    await act(async () => reread.resolve(listing(true, [['run-r', directoryVersion]])))
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true))
-    await act(async () => projection.resolve(page([sessionWork({ runs: [late] })])))
-  }
-  /** Publishes the projection's next view of `run-r` and waits until the window has reread it. */
-  async function project(next: AgentAttentionRun, seq: number) {
-    visible = [sessionWork({ group: next.status === 'running' || next.status === 'queued' ? 'working' : 'recently_finished', runs: [next] })]
-    vi.mocked(agentAttentionApi.list).mockImplementation(async query => query?.scope === 'all_visible' ? page(visible) : personal)
-    const before = allVisibleReads()
-    await act(async () => emit({ type: 'attention.snapshot', seq, version: `v${seq}`, page: personal, unread_count: 0, notices: [] }))
-    await waitFor(() => expect(allVisibleReads()).toBeGreaterThan(before))
-  }
-  const runR = (status: AgentAttentionRun['status'], status_version?: number) =>
-    workRun({ run_id: 'run-r', status, status_version, session_id: 'session-old', ended_at: status === 'running' || status === 'queued' ? null : '2026-12-06T00:00:00Z' })
-
-  it('counterexample: a failed Run requeued under the same id stays running when its failure arrives late, and clears on its real end', async () => {
-    // Failed at version 2, requeued at 3: the directory read the requeue; the projection answers last with the failure.
-    await lateProjection(3, runR('failed', 2))
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
-    // Its run, then its real end at a later version, are answered by the projection at once.
-    await project(runR('running', 4), 3)
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
-    await project(runR('succeeded', 5), 4)
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false))
-  })
-
-  it('counterexample: a review hold arriving after the resumed read does not hide the resumed Run', async () => {
-    // Held for review at version 2, resumed after approval at 3: the directory read the resume.
-    await lateProjection(3, runR('waiting_for_review', 2))
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
-    // The same version disagreeing, or no version at all (a stream frame), is not a later state: kept.
-    await project(runR('succeeded', 3), 3)
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
-    await project(runR('succeeded'), 4)
-    expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true)
-    // A real hold or end after the read clears it.
-    await project(runR('waiting_for_review', 4), 5)
-    await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(false))
-  })
 
   it('counterexample: a send receipt naming A and B is not released when only A is seen ended', async () => {
     twoSpaces()
@@ -879,6 +853,8 @@ describe('Agent Work running state never follows response order', () => {
     await expandBoth()
     const forMe = () => document.querySelector<HTMLElement>('[data-work-row="work-session"]')
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // Both Runs exist once the receipt is given, whatever the windows list.
+    committed = [sessionWork({ runs: [workRun({ run_id: 'run-a', status: 'succeeded', session_id: 'session-old' }), workRun({ run_id: 'run-b2', status: 'running', session_id: 'session-old', ended_at: null })] })]
     await act(async () => sent.resolve(['run-a', 'run-b2']))
     await waitFor(() => expect(isRunning(treeRow('space-b', 'session-old'))).toBe(true))
     // Both windows list A ended; B is not listed anywhere yet.
@@ -892,7 +868,8 @@ describe('Agent Work running state never follows response order', () => {
     fireEvent.mouseDown(screen.getByRole('tab', { name: /For me/ }), { button: 0 })
     await waitFor(() => expect(forMe()).not.toBeNull())
     expect(isRunning(forMe())).toBe(true)
-    // Once B is listed too, the projection governs: both ended, nothing running.
+    // Once B ended too, nothing is running.
+    committed = null
     const both = sessionWork({ title: 'Session work', runs: [workRun({ run_id: 'run-a', status: 'succeeded', session_id: 'session-old' }), workRun({ run_id: 'run-b2', status: 'succeeded', session_id: 'session-old' })] })
     visible = [both]
     personal = page([both], { counts: { needs_you: 0, recently_finished: 1, working: 0, waiting: 0, idle: 0 } })
@@ -925,7 +902,8 @@ describe('Agent Work decisions on a work with later pages', () => {
     expect(within(row()).getByText('Needs action')).toBeVisible()
     await expandBoth()
     expect(within(treeRow('space-b', 'session-old')!).getByText('Needs action')).toBeVisible()
-    // Contrast: with every reason on this page, the answered one was the only one left.
+    // Contrast: the answered one was the only one left, although both windows still list it.
+    committed = [{ ...held(null), group: 'working', reasons: [], runs: [workRun({ run_id: 'run-b', status: 'running', session_id: 'session-old', ended_at: null })] }]
     personal = page([held(null)], { counts })
     visible = [held(null)]
     const before = vi.mocked(agentAttentionApi.list).mock.calls.length
@@ -966,8 +944,7 @@ describe('Agent Work stop after its scope is discarded', () => {
 
 describe('Recent conversations', () => {
   const direct = (id: string, updated_at: string) => ({
-    id, space_id: 'space-b', user_id: 'user', title: id, status: 'active' as const, project_folder_id: null,
-    project_id: null, agent_id: 'agent-d', created_at: updated_at, updated_at,
+    id, title: id, activity: updated_at, project_id: null, project_name: null, room_id: null, agent_id: 'agent-d',
   })
 
   it('lets Recent finish through repeated work refusals and withdraws rows again after recovery', async () => {
@@ -976,16 +953,16 @@ describe('Recent conversations', () => {
     renderPage()
     fireEvent.click(await screen.findByRole('button', { name: /Pick a branch/ }))
     expect(await screen.findByRole('alert')).toHaveTextContent('no longer accessible')
-    const slow = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    const queued = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    vi.mocked(projectsApi.conversations).mockReturnValueOnce(slow.promise).mockReturnValueOnce(queued.promise)
+    const slow = deferred<Awaited<ReturnType<typeof recentB>>>()
+    const queued = deferred<Awaited<ReturnType<typeof recentB>>>()
+    recentB.mockReturnValueOnce(slow.promise).mockReturnValueOnce(queued.promise)
     fireEvent.click(screen.getByRole('button', { name: 'Recent conversations' }))
-    await waitFor(() => expect(projectsApi.conversations).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(recentB).toHaveBeenCalledTimes(1))
     const refresh = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh' })) })
     await refresh()
     await refresh()
     expect(agentAttentionApi.item).toHaveBeenCalledTimes(3)
-    await act(async () => slow.resolve({ items: [conversation('visible')], empty_rooms: [], total: 1, limit: 50, offset: 0, viewer_can_write: true }))
+    await act(async () => slow.resolve(recentPage(['visible'])))
     expect(screen.getByText('Conversation visible')).toBeVisible()
     vi.mocked(agentAttentionApi.item).mockResolvedValueOnce(item)
     await refresh()
@@ -993,31 +970,31 @@ describe('Recent conversations', () => {
     await refresh()
     expect(screen.queryByTestId('surface')).toBeNull()
     expect(screen.queryByText('Conversation visible')).toBeNull()
-    await act(async () => queued.resolve({ items: [conversation('stale')], empty_rooms: [], total: 1, limit: 50, offset: 0, viewer_can_write: true }))
+    await act(async () => queued.resolve(recentPage(['stale'])))
     expect(screen.queryByText('Conversation stale')).toBeNull()
   })
 
   it('finishes a slow scan, coalesces refreshes and keeps the last rows until replaced or refused', async () => {
-    const slow = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    const next = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    vi.mocked(projectsApi.conversations).mockReturnValueOnce(slow.promise).mockReturnValueOnce(next.promise)
+    const slow = deferred<Awaited<ReturnType<typeof recentB>>>()
+    const next = deferred<Awaited<ReturnType<typeof recentB>>>()
+    recentB.mockReturnValueOnce(slow.promise).mockReturnValueOnce(next.promise)
     const recent = (token: number) => <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}><AgentAttentionProvider userId="user">
       <RecentConversations active refreshToken={token} onOpenWork={vi.fn()} onOpenConversation={vi.fn()} />
     </AgentAttentionProvider></MemoryRouter>
     const view = render(recent(0))
-    await waitFor(() => expect(projectsApi.conversations).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(recentB).toHaveBeenCalledTimes(1))
     view.rerender(recent(1))
     view.rerender(recent(2))
-    expect(vi.mocked(projectsApi.conversations).mock.calls[0][2]?.signal?.aborted).toBe(false)
-    const result = { items: [conversation('first')], empty_rooms: [], total: 1, limit: 50, offset: 0, viewer_can_write: true }
+    expect(recentB.mock.calls[0][1]?.signal?.aborted).toBe(false)
+    const result = recentPage(['first'])
     await act(async () => slow.resolve(result))
     expect(await screen.findByText('Conversation first')).toBeVisible()
-    expect(projectsApi.conversations).toHaveBeenCalledTimes(2)
+    expect(recentB).toHaveBeenCalledTimes(2)
     view.rerender(recent(3))
     expect(screen.getByText('Conversation first')).toBeVisible()
-    vi.mocked(projectsApi.conversations).mockRejectedValueOnce(new ApiRequestError('gone', 404))
-    await act(async () => next.resolve({ ...result, items: [conversation('second')] }))
-    expect(projectsApi.conversations).toHaveBeenCalledTimes(3)
+    recentB.mockRejectedValueOnce(new ApiRequestError('gone', 404))
+    await act(async () => next.resolve(recentPage(['second'])))
+    expect(recentB).toHaveBeenCalledTimes(3)
     expect(screen.queryByText(/Conversation (first|second)/)).toBeNull()
   })
 
@@ -1031,17 +1008,15 @@ describe('Recent conversations', () => {
     const view = render(recent(0))
     try {
       await screen.findByText('Conversation session-old')
-      const late = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-      vi.mocked(projectsApi.conversations).mockReturnValueOnce(late.promise).mockResolvedValue({
-        items: [], empty_rooms: [], total: 0, limit: 50, offset: 0, viewer_can_write: false,
-      })
+      const late = deferred<Awaited<ReturnType<typeof recentB>>>()
+      recentB.mockReturnValueOnce(late.promise).mockResolvedValue(recentPage([]))
       view.rerender(recent(1))
-      await waitFor(() => expect(projectsApi.conversations).toHaveBeenCalledTimes(2))
+      await waitFor(() => expect(recentB).toHaveBeenCalledTimes(2))
       if (kind === 'account') reader.userId = 'other'
       else reader.spaces = reader.spaces.slice(0, 1)
       view.rerender(recent(2))
       expect(screen.queryByText('Conversation session-old')).toBeNull()
-      await act(async () => late.resolve({ items: [conversation('late')], empty_rooms: [], total: 1, limit: 50, offset: 0, viewer_can_write: true }))
+      await act(async () => late.resolve(recentPage(['late'])))
       expect(screen.queryByText('Conversation late')).toBeNull()
     } finally {
       view.unmount()
@@ -1059,9 +1034,11 @@ describe('Recent conversations', () => {
     const recent = screen.getByRole('button', { name: 'Recent conversations' })
     fireEvent.click(recent)
     await within(screen.getByRole('region', { name: 'Recent conversations' })).findByText('Conversation session-old')
+    recentB.mockClear()
     vi.mocked(projectsApi.conversations).mockClear()
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh' })) })
-    expect(projectsApi.conversations).toHaveBeenCalledTimes(1)
+    expect(recentB).toHaveBeenCalledTimes(1)
+    expect(projectsApi.conversations).not.toHaveBeenCalled()
     await act(async () => { fireEvent.click(recent) })
     expect(within(directory).getByRole('button', { name: /Launch/, expanded: true })).toBeVisible()
     expect(within(directory).getByText('Conversation session-old')).toBeVisible()
@@ -1075,29 +1052,69 @@ describe('Recent conversations', () => {
     expect(recentFirst([other, row, newer, row])).toEqual([newer, other])
   })
 
-  it('orders later pages by activity and rejects rows for a different reader or Space', async () => {
+  it.each([{ user_id: 'another' }, { space_id: 'elsewhere' }])('rejects a mismatched page %j', async scope => {
+    const result = { ...recentPage(['wrong']), ...scope }
+    recentB.mockResolvedValueOnce(result)
+    await expect(readRecent('space-b', reader.userId, new AbortController().signal, 20, null)).rejects.toMatchObject({ status: 409 })
+  })
+
+  it('discards the old prefix if the Space version changes while loading more', async () => {
+    const signal = new AbortController().signal
+    const first = recentPage(Array.from({ length: 20 }, (_, i) => 'old-' + i))
+    recentB.mockResolvedValueOnce({ ...first, total: 21 })
+      .mockResolvedValueOnce({ ...recentPage(['tail']), list_version: 'changed', total: 21 })
+      .mockResolvedValueOnce({ ...recentPage(['new']), list_version: 'changed' })
+    const initial = await readRecent('space-b', reader.userId, signal, 20, null)
+    const result = await readRecent('space-b', reader.userId, signal, 40, initial)
+    expect(result?.items.map(row => row.id)).toEqual(['new'])
+    expect(recentB.mock.calls.map(([q]) => q.offset)).toEqual([0, 20, 0])
+  })
+
+  it('rechecks the expanded prefix when returning from a phone detail', async () => {
+    const rows = recentPage(Array.from({ length: 21 }, (_, i) => 'row-' + i))
+    recentB.mockImplementation(async ({ offset, limit }) => ({ ...rows, items: rows.items.slice(offset, offset + limit) }))
+    const renderRecent = (active: boolean) => <MemoryRouter><AgentAttentionProvider userId="user">
+      <RecentConversations active={active} refreshToken={0} onOpenWork={vi.fn()} onOpenConversation={vi.fn()} />
+    </AgentAttentionProvider></MemoryRouter>
+    const view = render(renderRecent(true))
+    fireEvent.click(await screen.findByRole('button', { name: /Load more/ }))
+    await screen.findByText('Conversation row-20')
+    view.rerender(renderRecent(false))
+    view.rerender(renderRecent(true))
+    await waitFor(() => expect(recentB.mock.calls.map(([q]) => q.offset)).toEqual([0, 20, 0, 20]))
+    expect(screen.getByText('Conversation row-20')).toBeVisible()
+  })
+
+  it('loads bounded pages, skips exhausted Spaces and restores one exact direct conversation', async () => {
     const rows = [
-      { ...direct('wrong-reader', '2026-12-10T00:00:00Z'), user_id: 'another' },
-      ...Array.from({ length: 49 }, (_, index) => direct('older-' + index, '2026-01-01T00:00:00Z')),
-      direct('latest', '2026-12-02T00:00:00Z'),
+      direct('latest', '2026-12-02T00:00:00Z'), ...recentPage(['session-old']).items,
+      ...Array.from({ length: 21 }, (_, i) => direct('older-' + i, '2026-01-01T00:00:00Z')),
     ]
-    vi.mocked(sessionsApi.list).mockImplementation(async (params, options) => {
-      const offset = Number(params?.offset)
-      const values = options?.spaceId === 'space-b' ? rows : [direct('wrong-space', '2026-12-03T00:00:00Z')]
-      return { items: values.slice(offset, offset + 50), total: values.length, list_version: 'stable', offset, limit: 50 }
-    })
+    recentB.mockImplementation(async ({ offset, limit, session_id }) => ({
+      ...recentPage([]), total: session_id ? 1 : rows.length,
+      items: session_id ? rows.filter(row => row.id === session_id) : rows.slice(offset, offset + limit),
+    }))
     const view = renderPage()
     fireEvent.click(screen.getByRole('button', { name: 'Recent conversations' }))
     const list = within(await screen.findByRole('region', { name: 'Recent conversations' }))
     const latest = await list.findByRole('button', { name: /latest/ })
     expect(list.getAllByRole('button')[0]).toBe(latest)
     expect(list.getAllByRole('button')[1]).toHaveTextContent('Launch')
-    expect(list.queryByText(/wrong-/)).toBeNull()
+    expect(list.queryByText('older-20')).toBeNull()
+    expect(sessionsApi.recent).toHaveBeenCalledTimes(2)
+    fireEvent.click(list.getByRole('button', { name: /Load more/ }))
+    expect(await list.findByText('older-20')).toBeVisible()
+    expect(sessionsApi.recent).toHaveBeenCalledTimes(3)
+    expect(recentB.mock.calls.map(([q]) => [q.offset, q.limit])).toEqual([[0, 20], [20, 20]])
+    expect(projectsApi.conversations).not.toHaveBeenCalled()
+    expect(projectsApi.list).not.toHaveBeenCalled()
+    expect(sessionsApi.list).not.toHaveBeenCalled()
     fireEvent.click(latest)
     expect(await screen.findByTestId('direct-chat')).toHaveAttribute('data-session', 'latest')
     view.unmount()
     renderPage()
     expect(await screen.findByTestId('direct-chat')).toHaveAttribute('data-session', 'latest')
+    expect(recentB.mock.calls.at(-1)?.[0]).toEqual({ session_id: 'latest', offset: 0, limit: 1 })
   })
 
   it('restores only a currently listed Room and never persists its title or transcript', async () => {
@@ -1110,7 +1127,7 @@ describe('Recent conversations', () => {
       spaceId: 'space-b', projectId: 'project-b', roomId: 'room-b', sessionId: 'session-old',
     })
     view.unmount()
-    vi.mocked(projectsApi.conversations).mockResolvedValue({ items: [], total: 0, offset: 0, limit: 50, empty_rooms: [], viewer_can_write: false })
+    recentB.mockResolvedValue(recentPage([]))
     vi.mocked(roomsApi.get).mockClear()
     renderPage()
     await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
@@ -1121,12 +1138,12 @@ describe('Recent conversations', () => {
   it('keeps a later personal choice when an earlier Room restoration finishes', async () => {
     const key = 'rainver:agent-work:last-conversation:user'
     localStorage.setItem(key, JSON.stringify({ spaceId: 'space-b', projectId: 'project-b', roomId: 'room-b', sessionId: 'session-old' }))
-    const delayed = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    vi.mocked(projectsApi.conversations).mockReturnValue(delayed.promise)
+    const delayed = deferred<Awaited<ReturnType<typeof recentB>>>()
+    recentB.mockReturnValue(delayed.promise)
     renderPage()
-    await waitFor(() => expect(projectsApi.conversations).toHaveBeenCalled())
+    await waitFor(() => expect(recentB).toHaveBeenCalled())
     fireEvent.click(screen.getByRole('button', { name: 'Personal assistant' }))
-    await act(async () => delayed.resolve({ items: [conversation('session-old')], empty_rooms: [], total: 1, limit: 50, offset: 0, viewer_can_write: true }))
+    await act(async () => delayed.resolve(recentPage(['session-old'])))
     expect(screen.getByRole('heading', { name: 'Personal assistant' })).toBeVisible()
     expect(roomsApi.get).not.toHaveBeenCalled()
   })
@@ -1199,7 +1216,7 @@ describe('Sidecar handoff', () => {
   })
 
   it('keeps Retry through navigation and filter changes and abandons it on leaving', async () => {
-    vi.mocked(projectsApi.get).mockRejectedValueOnce(new Error('temporary'))
+    recentB.mockRejectedValueOnce(new Error('temporary'))
     const pending = renderTransfer()
     const retry = await screen.findByRole('button', { name: 'Retry' })
     await pending.navigate('/agent-work')
@@ -1210,7 +1227,7 @@ describe('Sidecar handoff', () => {
     expect(pending()?.recipient).toBe('agent-b')
     fireEvent.click(retry)
     expect(await screen.findByTestId('surface')).toHaveAttribute('data-file', 'report.md')
-    vi.mocked(projectsApi.get).mockRejectedValueOnce(new Error('temporary'))
+    recentB.mockRejectedValueOnce(new Error('temporary'))
     await pending.navigate('/agent-work', 'another')
     await screen.findByRole('button', { name: 'Retry' })
     await pending.navigate('/elsewhere')
@@ -1225,7 +1242,7 @@ describe('Sidecar handoff', () => {
     try {
       const pending = renderTransfer()
       expect(screen.queryByText('Build the report')).toBeNull()
-      expect(projectsApi.get).not.toHaveBeenCalled()
+      expect(recentB).not.toHaveBeenCalled()
       expect(pending()?.recipient).toBe('agent-b')
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })) })
       expect(reader.reloadSpaces).toHaveBeenCalledOnce()
@@ -1235,7 +1252,7 @@ describe('Sidecar handoff', () => {
       if (member) expect(await screen.findByTestId('surface')).toHaveAttribute('data-task', 'task-b')
       else {
         expect(await screen.findByRole('alert')).toHaveTextContent('No longer accessible')
-        expect(projectsApi.get).not.toHaveBeenCalled()
+        expect(recentB).not.toHaveBeenCalled()
       }
       expect(pending()).toBeNull()
     } finally {
@@ -1245,7 +1262,7 @@ describe('Sidecar handoff', () => {
   })
 
   it('retries an archived Project across views and consumes all references only on exact authorized resolution', async () => {
-    vi.mocked(projectsApi.conversations).mockRejectedValueOnce(new ApiRequestError('temporary', 503))
+    recentB.mockRejectedValueOnce(new ApiRequestError('temporary', 503))
     const pending = renderTransfer()
     const alert = await screen.findByRole('alert')
     expect(pending()?.recipient).toBe('agent-b')
@@ -1254,9 +1271,9 @@ describe('Sidecar handoff', () => {
     expect(projectsApi.list).not.toHaveBeenCalled()
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     const surface = await screen.findByTestId('surface')
-    expect(projectsApi.get).toHaveBeenCalledTimes(2)
-    expect(projectsApi.get).toHaveBeenCalledWith('project-b', expect.objectContaining({ spaceId: 'space-b' }))
-    expect(projectsApi.conversations).toHaveBeenLastCalledWith('project-b', expect.objectContaining({ enrol: false }), expect.objectContaining({ spaceId: 'space-b' }))
+    expect(recentB).toHaveBeenCalledTimes(2)
+    expect(projectsApi.get).not.toHaveBeenCalled()
+    expect(recentB).toHaveBeenLastCalledWith({ session_id: 'session-old', limit: 1, offset: 0 }, expect.objectContaining({ spaceId: 'space-b' }))
     expect(surface).toHaveAttribute('data-task', 'task-b')
     expect(surface).toHaveAttribute('data-file', 'report.md')
     expect(surface).toHaveAttribute('data-recipient', 'agent-b')
@@ -1266,7 +1283,7 @@ describe('Sidecar handoff', () => {
 
   it.each(['Personal assistant', 'Build the report'])('clears a failed transfer when opening %s', async name => {
     personal = page()
-    vi.mocked(projectsApi.get).mockRejectedValueOnce(new Error('temporary'))
+    recentB.mockRejectedValueOnce(new Error('temporary'))
     const pending = renderTransfer()
     const alert = await screen.findByRole('alert')
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: new RegExp(name) })) })
@@ -1275,24 +1292,24 @@ describe('Sidecar handoff', () => {
   })
 
   it('does not let a late retry replace a new assistant choice', async () => {
-    const late = deferred<Awaited<ReturnType<typeof projectsApi.conversations>>>()
-    vi.mocked(projectsApi.conversations).mockRejectedValueOnce(new Error('temporary')).mockReturnValueOnce(late.promise)
+    const late = deferred<Awaited<ReturnType<typeof recentB>>>()
+    recentB.mockRejectedValueOnce(new Error('temporary')).mockReturnValueOnce(late.promise)
     const pending = renderTransfer()
     fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
-    await waitFor(() => expect(projectsApi.conversations).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(recentB).toHaveBeenCalledTimes(2))
     fireEvent.click(screen.getByRole('button', { name: 'Personal assistant' }))
-    await act(async () => late.resolve({ items: [conversation('session-old')], empty_rooms: [], total: 1, limit: 50, offset: 0, viewer_can_write: true }))
+    await act(async () => late.resolve(recentPage(['session-old'])))
     expect(pending()).toBeNull()
     expect(screen.getByRole('heading', { name: 'Personal assistant' })).toBeVisible()
     expect(roomsApi.get).not.toHaveBeenCalled()
   })
 
   it('forgets denied references and shows the refusal even in Recent', async () => {
-    vi.mocked(projectsApi.get).mockRejectedValueOnce(new ApiRequestError('gone', 404))
+    recentB.mockRejectedValueOnce(new ApiRequestError('gone', 404))
     const pending = renderTransfer()
     const alert = await screen.findByRole('alert')
     expect(pending()).toBeNull()
-    expect(projectsApi.conversations).not.toHaveBeenCalled()
+    expect(recentB).toHaveBeenCalledOnce()
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Recent conversations' })) })
     expect(alert).toBeVisible()
     expect(within(alert).queryByRole('button')).toBeNull()

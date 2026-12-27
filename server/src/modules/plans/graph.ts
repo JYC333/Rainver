@@ -2,6 +2,7 @@ import type { WorkflowDefinition, WorkflowNode, WorkflowNodeInputBinding } from 
 import * as protocol from "@rainver/protocol";
 import { sha256Json } from "../evolution/hash.js";
 import { resolveBudgetSources, type RunBudgetSource } from "../runs/contractSnapshot.js";
+import { nonNegativeNumber, objectValue, optionalString } from "../routeUtils/values.js";
 
 export const PLAN_GRAPH_VERSION = "plan_graph.v1" as const;
 export const PLAN_GRAPH_LIMITS = {
@@ -139,7 +140,7 @@ export function decidePlanApproval(
     if (!risk) reasons.push(`node_${node.key}_risk_not_declared`);
     else if (risk !== "low") reasons.push(`node_${node.key}_risk_is_${risk}`);
     if (hasPermissionBypass(node)) reasons.push(`node_${node.key}_requests_permission_bypass`);
-    const capabilityRisk = stringValue(node.metadataJson.capability_risk) ?? stringValue(node.metadataJson.required_capability_risk);
+    const capabilityRisk = optionalString(node.metadataJson.capability_risk) ?? optionalString(node.metadataJson.required_capability_risk);
     if (capabilityRisk === "high" || capabilityRisk === "critical") reasons.push(`node_${node.key}_capability_risk_is_${capabilityRisk}`);
     if (node.kind === "exploratory") reasons.push(`node_${node.key}_is_exploratory`);
   }
@@ -153,7 +154,7 @@ export function decidePlanApproval(
 export function evaluatePlanAtomicity(graph: MaterializedPlanGraph): PlanAtomicityEvaluation {
   const reasons: string[] = [];
   const metadata = graph.definition.metadata_json;
-  const objective = stringValue(metadata.primary_objective) ?? stringValue(metadata.objective);
+  const objective = optionalString(metadata.primary_objective) ?? optionalString(metadata.objective);
   const objectives = Array.isArray(metadata.objectives) ? metadata.objectives : null;
   if (!objective || (objectives && objectives.length !== 1)) reasons.push("primary_objective_not_declared");
 
@@ -163,7 +164,7 @@ export function evaluatePlanAtomicity(graph: MaterializedPlanGraph): PlanAtomici
   const runtimeProfiles = new Set(graph.nodes.map((node) => node.runtimeProfileId).filter(Boolean));
   const modelProviders = new Set(
     graph.nodes
-      .map((node) => stringValue(node.metadataJson.model_provider_id) ?? stringValue(node.contractJson.model_provider_id))
+      .map((node) => optionalString(node.metadataJson.model_provider_id) ?? optionalString(node.contractJson.model_provider_id))
       .filter(Boolean),
   );
   if (runtimeProfiles.size > 1 || modelProviders.size > 1) reasons.push("single_runtime_model_budget_required");
@@ -203,9 +204,9 @@ export function planNodeContentHash(node: PlanNodeRecord): string {
 }
 
 function toPlanNode(node: WorkflowNode): PlanNodeRecord {
-  const metadataJson = record(node.metadata_json);
+  const metadataJson = objectValue(node.metadata_json);
   const contractJson = nodeContract(node);
-  const requestedKind = stringValue(metadataJson.node_kind);
+  const requestedKind = optionalString(metadataJson.node_kind);
   const kind: PlanNodeKind = node.approval_checkpoint.required
     ? "approval_checkpoint"
     : isNodeKind(requestedKind)
@@ -214,7 +215,7 @@ function toPlanNode(node: WorkflowNode): PlanNodeRecord {
   return {
     key: node.id,
     title: node.title,
-    description: stringValue(metadataJson.description),
+    description: optionalString(metadataJson.description),
     dependsOn: [...node.depends_on],
     inputBindings: [...node.input_bindings],
     kind,
@@ -225,8 +226,8 @@ function toPlanNode(node: WorkflowNode): PlanNodeRecord {
     verificationRecipeRefs: [...node.verification_recipe_refs],
     approvalRequired: node.approval_checkpoint.required,
     approvalProposalType: node.approval_checkpoint.proposal_type ?? null,
-    actionKey: stringValue(metadataJson.action_key),
-    checkpointKind: stringValue(metadataJson.checkpoint_kind),
+    actionKey: optionalString(metadataJson.action_key),
+    checkpointKind: optionalString(metadataJson.checkpoint_kind),
     contractJson,
     metadataJson,
   };
@@ -234,9 +235,9 @@ function toPlanNode(node: WorkflowNode): PlanNodeRecord {
 
 function nodeContract(node: WorkflowNode): Record<string, unknown> {
   const raw = node as unknown as Record<string, unknown>;
-  const declared = record(raw.contract_json);
+  const declared = objectValue(raw.contract_json);
   const contract: Record<string, unknown> = { ...declared };
-  const metadata = record(raw.metadata_json);
+  const metadata = objectValue(raw.metadata_json);
   // A node may carry these contract fields beside `contract_json`.
   // The explicit `contract_json` object wins when both forms are present.
   for (const key of [
@@ -261,7 +262,7 @@ function nodeContract(node: WorkflowNode): Record<string, unknown> {
 }
 
 function riskForNode(node: PlanNodeRecord): string | null {
-  return stringValue(node.contractJson.risk_level) ?? stringValue(node.metadataJson.risk_level);
+  return optionalString(node.contractJson.risk_level) ?? optionalString(node.metadataJson.risk_level);
 }
 
 function hasPermissionBypass(node: PlanNodeRecord): boolean {
@@ -274,26 +275,12 @@ function isNodeKind(value: string | null): value is PlanNodeKind {
   return value === "leaf" || value === "integration" || value === "approval_checkpoint" || value === "exploratory" || value === "action";
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function numberFrom(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
 function aggregatePlanCost(graph: MaterializedPlanGraph, inheritedSources: RunBudgetSource[]): number | null {
   const globalSources = [...inheritedSources];
   let localTotal: number | null = null;
   for (const node of graph.nodes) {
     const localSources: RunBudgetSource[] = [];
-    const directCost = numberFrom(node.contractJson.max_cost);
+    const directCost = nonNegativeNumber(node.contractJson.max_cost);
     if (directCost !== null) {
       localSources.push({ source: { kind: "task", id: node.key }, max_cost: directCost });
     }
@@ -313,7 +300,7 @@ function aggregatePlanCost(graph: MaterializedPlanGraph, inheritedSources: RunBu
 export function budgetSourcesFromNode(node: PlanNodeRecord): RunBudgetSource[] {
   return Array.isArray(node.contractJson.budget_sources)
     ? node.contractJson.budget_sources.filter((value): value is RunBudgetSource => {
-        const source = record(record(value).source);
+        const source = objectValue(objectValue(value).source);
         return ["direct", "task", "automation", "workflow", "delegation", "plan"].includes(String(source.kind));
       })
     : [];
@@ -321,12 +308,12 @@ export function budgetSourcesFromNode(node: PlanNodeRecord): RunBudgetSource[] {
 
 function hasIndependentVerification(node: PlanNodeRecord): boolean {
   if (node.verificationRecipeRefs.length > 0) return true;
-  const acceptance = record(node.contractJson.acceptance_criteria_json);
+  const acceptance = objectValue(node.contractJson.acceptance_criteria_json);
   const required = node.contractJson.required_outputs_json;
   return hasChecks(acceptance)
     || (Array.isArray(required) && required.length > 0)
-    || Object.keys(record(required)).length > 0
-    || hasChecks(record(required));
+    || Object.keys(objectValue(required)).length > 0
+    || hasChecks(objectValue(required));
 }
 
 function hasChecks(value: Record<string, unknown>): boolean {
@@ -334,7 +321,7 @@ function hasChecks(value: Record<string, unknown>): boolean {
 }
 
 function runtimeDelegationRequested(node: PlanNodeRecord): boolean {
-  const routeHints = record(node.contractJson.route_hints_json);
+  const routeHints = objectValue(node.contractJson.route_hints_json);
   return [
     node.metadataJson.runtime_delegation,
     node.metadataJson.allow_runtime_delegation,
@@ -350,7 +337,7 @@ function runtimeDelegationRequested(node: PlanNodeRecord): boolean {
 function hasNonEmptyScope(value: unknown): boolean {
   if (typeof value === "string") return value.trim().length > 0;
   if (Array.isArray(value)) return value.length > 0;
-  return Object.keys(record(value)).length > 0;
+  return Object.keys(objectValue(value)).length > 0;
 }
 
 function positiveInteger(value: unknown): boolean {

@@ -16,7 +16,7 @@ brokered, or mounted from here, so there is nothing here to broker.
 
 Managed subscriptions, and only those:
 
-- `GET /api/v1/providers/subscriptions/login/stream?type=anthropic|openai_codex`
+- `GET /api/v1/providers/subscriptions/login/stream?type=anthropic|openai_codex[&connection=new|<provider_id>]`
 - `POST /api/v1/providers/subscriptions/login/input?type=…` (an exact transport
   exemption: keystrokes into the live in-process login, never persisted or replayed)
 - `POST /api/v1/providers/{provider_id}/subscription/quota` — `provider.subscription.quota.refresh`,
@@ -32,9 +32,68 @@ writer and rechecks, in its own transaction, that the person is still active,
 still an active member of the Space and still the instance admin (and the
 Provider it reuses is theirs); otherwise nothing — credential, Provider, grant
 — is written and the stream reports a generic failure. The DTO it releases is
-read in that same transaction. The `login/input` keystroke relay stays exempt. Every command above is the
+read in that same transaction. The `login/input` keystroke relay stays exempt.
+The panel keeps the authorization link (or device code) on screen until the
+attempt ends: the vendor flow asks for input right after naming the page, and a
+browser that blocked the automatic window has no other way there. Every command above is the
 instance admin's own, keyed, with the hidden 404 for anyone else
 (`SYSTEM_ACTIONS.md` "System settings and tool configuration commands").
+
+### Several accounts of one person
+
+The instance admin can connect several accounts of the same vendor in a Space.
+Each is its own ModelProvider with its own credential, models, quota and
+refresh state, so it is chosen wherever a Provider is chosen, and renewed,
+read and disconnected alone. The login stream's `connection` names the target:
+
+- `new` adds a Provider. Its default name is the first free one of
+  "OpenAI Codex subscription", "… 2", "… 3" (serialized per person, Space and
+  vendor by an advisory lock); the owner renames it on its Provider card.
+- A Provider id signs exactly that one in again, connected or disconnected. It
+  must be the person's own managed subscription of that vendor in that Space:
+  anything else is the hidden 404 before the vendor is contacted, and the
+  write checks it again under the row lock.
+- Omitted (an older client): the person's oldest subscription of that vendor,
+  else a new one.
+
+Signing in again keeps the Provider's name and default model and only adds to
+its model list. For a named target, a sign-in whose credential names a
+different vendor account is refused and writes nothing; disconnecting first is
+the explicit way to change the account. Only Codex names one
+(`accountId`, the ChatGPT workspace), so a Claude account, a different member
+of the same ChatGPT workspace, and a second connection to an account already
+connected are **not** detected. Two sign-ins of one account stay two
+credentials, each refreshed once on its own; their quota is the vendor's one
+pool shown twice.
+
+Each sign-in stamps `metadata_json.login_id`. A quota read that started under
+an earlier sign-in is dropped instead of being recorded for its replacement. A
+login whose stream closed before the write saves nothing. If the connection is
+lost after it, the panel re-reads the list, so a retry does not add the
+account twice unseen. A person has one live login per vendor, and `login/input`
+reaches it only from the Space it was opened in.
+
+An account is never swapped for another by Rainver: one Provider call spends at
+most one managed subscription of a vendor ([Provider Policy](provider-policy.md)).
+A disconnected Provider keeps its row and `subscription_type`, reports
+`has_subscription: false`, and stays visible to its owner only.
+
+### Other members' own accounts
+
+Managed subscription login stays the instance admin's (ADR 0008). Another
+member brings their own capacity in two ways that need no admin:
+
+- An API-key Provider of their own (`provider.create`). Only they manage it.
+  Creating it grants it to the active Space, so in a shared Space **every
+  member can use the key**. There is no "only me" grant. A key meant for one
+  person belongs in their personal Space.
+- A machine they paired, with the CLI signed in there ([Hosts](hosts.md)). It is
+  listed to and controlled by its owner only, and each installation on it holds
+  its own login. The built-in Host's login is shared, and the instance admin's
+  to manage.
+
+A member hosting their own subscription on the server is not offered. It would
+need a change to ADR 0008.
 
 The OAuth flow runs in-process (`providers/subscriptionOAuth.ts`), the quota
 read for those credentials is an HTTP call against the vendor's own endpoint
@@ -90,7 +149,10 @@ Nothing in the control plane resolves a CLI credential for a Run. A Run
 dispatched to a host names the host and the installation; whatever that copy is
 logged into is what it uses (B67 — a *backend* override still comes only from
 control-plane injection, and the daemon's `filterAmbientEnv` allowlist is what
-enforces it).
+enforces it). An [added account](hosts.md#several-accounts-for-one-copy) is such an
+installation with its own login home; the server knows its random id and name only.
+For Antigravity this needs a Host where the CLI keeps its login
+[in files](hosts.md#antigravity-login-files) rather than in the machine's keyring.
 
 For a network-enabled Claude subscription Run on Linux, the daemon checks the
 installation's file-backed expiry and lets the native CLI renew before

@@ -2,7 +2,7 @@ import {PgHostThreadRepository} from '../src/modules/hosts/threadRepository.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {workspaceActionApplicability,closeAdmissionBlocker} from '../src/modules/projectFolders/workspaceActionRules.js';
 import {mkdtemp,writeFile,rm,realpath} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
@@ -29,6 +29,7 @@ import {PgSessionRepository} from '../src/modules/sessions/repository.js';
 import {listWorkspaceChanges} from '../src/modules/projectFolders/workspaceChangeList.js';
 import {listAgentWorkspaces} from '../src/modules/projectFolders/workspaceOverview.js';
 import {advanceWorkspaceCleanup,enqueueWorkspaceCleanup} from '../src/modules/hosts/workspaceCleanup.js';
+import {OperationPreparationNeeded} from '../src/modules/systemActions/operations/errors.js';
 import {workspaceRetentionRegistration} from '../src/modules/projectFolders/workspaceRetentionOperations.js';
 import {workspaceOperationRegistrations} from '../src/modules/projectFolders/workspaceOperations.js';
 import {workspaceBranchAlignRegistration,processBranchAlign} from '../src/modules/projectFolders/workspaceBranchAlign.js';
@@ -108,6 +109,66 @@ async function landedMerge(saved:{workspace:string;change:string},source:string,
 }
 
 describe('automatic closure of adopted and unchanged work',()=>{
+ it('clears the stopped notice and attention badge only on a complete external replay',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const base=await commitFile('app.txt','base\n','base');
+  git('checkout','-qb','work');
+  const first=await commitFile('app.txt','work\n','first');
+  const source=await commitFile('extra.txt','extra\n','second');
+  git('checkout','-q','main');
+  await commitFile('other.txt','concurrent\n','concurrent work');
+  git('cherry-pick',first);
+  const saved=await savedBatch(base,source);
+  const mergeId=await landedMerge(saved,source,'no_changes','failed');
+  await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1",[saved.change]);
+  const attempt=(await db.pool.query(`UPDATE task_merges SET detail_json='{"reconcile_only":true,"error":"integration_origin_no_longer_visible"}',
+   task_commit=NULL,onto_commit=NULL WHERE id=$1 RETURNING attempt_id`,[mergeId])).rows[0].attempt_id;
+  await postWorkspaceIntegrationNotice(db.pool,mergeId,attempt,'failed');
+  const other=await conversationRun('cancelled',saved.row.session_id);
+  expect(other.w.changeSetId).not.toBe(saved.change);
+  const notices=()=>new PgSessionRepository(db.pool).listRoomMessages(SPACE,OWNER,roomId,saved.row.session_id,50,0);
+  const badge=async()=>[...(await conversationIntegrationSummaries(db.pool,OWNER,[[SPACE,saved.row.session_id]])).values()][0]?.status;
+  const settle=async()=>reconcileWorkspaceAdoption(db.pool,await row(saved.workspace),OWNER,gitHosts(),'/workspace');
+  expect(await settle()).toBe(false);
+  expect(await notices()).toHaveLength(1);
+  expect(await badge()).toBe('needs_attention');
+  git('cherry-pick',source);
+  const landing=git('rev-parse','HEAD');
+  await commitFile('app.txt','later\n','later edit');
+  await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='pending' WHERE run_id=$1",[saved.run.id]);
+  expect(await settle()).toBe(false);
+  await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='saved' WHERE run_id=$1",[saved.run.id]);
+  const race=gitHosts(),read=race.runHostCommand.bind(race);
+  race.runHostCommand=async(...args)=>{
+   race.runHostCommand=read;
+   await db.pool.query('UPDATE task_merges SET attempt_id=$2,revision=revision+1 WHERE id=$1',[mergeId,randomUUID()]);
+   return read(...args);
+  };
+  expect(await reconcileWorkspaceAdoption(db.pool,await row(saved.workspace),OWNER,race,'/workspace')).toBe(false);
+  expect(await settle()).toBe(true);
+  expect(await settle()).toBe(false);
+  expect(await state(saved.change)).toMatchObject({state:'no_changes',verification_json:{adoption_proof:'target_paths_match',already_present_at:landing,adoption_paths:2}});
+  expect(await state(other.w.changeSetId!)).toMatchObject({state:'open'});
+  expect(await notices()).toEqual([]);
+  expect(await badge()).toBe('no_changes');
+  const merged=(await db.pool.query('SELECT * FROM task_merges WHERE id=$1',[mergeId])).rows[0];
+  expect(merged).toMatchObject({status:'no_changes',merged_commit:null,onto_commit:landing,detail_json:{
+   previous_detail:{error:'integration_origin_no_longer_visible'},lifecycle:{landed_commit:landing}}});
+ });
+
+ it('never treats a historical version before the base as proof of a pending revert',async ctx=>{
+  if(!db.available)return ctx.skip();
+  await commitFile('app.txt','old\n','original');
+  const base=await commitFile('app.txt','new\n','change');
+  git('checkout','-qb','work');
+  const source=await commitFile('app.txt','old\n','pending revert');
+  git('checkout','-q','main');
+  await commitFile('other.txt','concurrent\n','unrelated');
+  const saved=await savedBatch(base,source);
+  expect(await reconcileWorkspaceAdoption(db.pool,saved.row,OWNER,gitHosts(),'/workspace')).toBe(false);
+  expect((await state(saved.change)).state).toBe('open');
+ });
+
  it('clears a blocked predecessor and its stale notice only after the same squash input lands',async()=>{
   const base=await commitFile('app.txt','base\n','base');
   git('checkout','-qb','work');
@@ -365,7 +426,21 @@ describe('records whose branch was removed outside Rainver',()=>{
   expect((await listAgentWorkspaces(db.pool,{spaceId:SPACE,userId:OWNER},PROJECT,{view:'current',limit:20})).items.some(i=>i.workspace_id===c.workspace)).toBe(false);
   const retention=workspaceRetentionRegistration(definitions);
   await expect(retention.execute(db.pool,{change_set_id:c.change,action:'acknowledge_missing'},agent(c.run.id),Object.freeze({requestId:randomUUID(),idempotencyKey:null}))).rejects.toThrow();
-  const result=await retention.execute(db.pool,{change_set_id:c.change,action:'acknowledge_missing'},user(),Object.freeze({requestId:randomUUID(),idempotencyKey:null})) as {retention:{state:string;reason:string}};
+  // The record alone closes nothing: the Host must confirm it for this exact materialization.
+  const acknowledge=(more:Record<string,unknown>)=>retention.execute(db.pool,{change_set_id:c.change,action:'acknowledge_missing'},user(),Object.freeze({requestId:randomUUID(),idempotencyKey:null,...more}));
+  const hosts=new HostConnectionRegistry();let answer:unknown={ok:false,error:'host_offline'};
+  Object.defineProperty(hosts,'requestTaskBranch',{value:async()=>answer});
+  const {confirmWorkspaceSource}=await import('../src/modules/hosts/workspaceSourceCheck.js');
+  const check=()=>confirmWorkspaceSource(db.pool,c.change,'/workspace',hosts);
+  await expect(acknowledge({mayPrepare:true})).rejects.toBeInstanceOf(OperationPreparationNeeded);
+  expect(await check()).toBeUndefined();
+  await expect(acknowledge({})).rejects.toMatchObject({detail:expect.stringContaining('could not confirm')});
+  answer={ok:true,inventory:{branch:false,worktree:false,quarantined_whole:0}};
+  const gone=(await check())!;
+  expect(gone).toMatchObject({workspace_id:c.workspace,present:false});
+  await expect(acknowledge({prepared:{...gone,materialization_epoch:gone.materialization_epoch+1}})).rejects.toMatchObject({detail:expect.stringContaining('could not confirm')});
+  expect((await state(c.change)).state).toBe('open');
+  const result=await acknowledge({prepared:gone}) as {retention:{state:string;reason:string}};
   expect(result.retention).toMatchObject({state:'missing',reason:'missing_acknowledged'});
   expect(await state(c.change)).toMatchObject({state:'abandoned',verification_json:{missing_acknowledged:true,abandon_reason:'branch_missing_acknowledged'}});
   expect((await db.pool.query('SELECT count(*)::int AS n FROM workspace_change_sets WHERE id=$1',[c.change])).rows[0].n).toBe(1);
@@ -374,6 +449,17 @@ describe('records whose branch was removed outside Rainver',()=>{
   expect((await listAgentWorkspaces(db.pool,{spaceId:SPACE,userId:OWNER},PROJECT,{view:'current',limit:20})).items.some(i=>i.workspace_id===c.workspace)).toBe(false);
   // A second acknowledgement has nothing left to close.
   await expect(retention.execute(db.pool,{change_set_id:c.change,action:'acknowledge_missing'},user(),Object.freeze({requestId:randomUUID(),idempotencyKey:null}))).rejects.toThrow();
+ });
+ it('refuses to close a batch whose branch the Host still has, and corrects the record',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const c=await savedBatch('a'.repeat(40),'b'.repeat(40)),hosts=new HostConnectionRegistry();
+  await db.pool.query(`UPDATE execution_workspaces SET inventory_json='{"branch":false,"worktree":false}'::jsonb,retention_json='{"state":"missing","reason":"branch_missing"}'::jsonb WHERE id=$1`,[c.workspace]);
+  Object.defineProperty(hosts,'requestTaskBranch',{value:async()=>({ok:true,inventory:{branch:true,worktree:false,quarantined_whole:0}})});
+  const {confirmWorkspaceSource}=await import('../src/modules/hosts/workspaceSourceCheck.js');
+  const prepared=await confirmWorkspaceSource(db.pool,c.change,'/workspace',hosts);
+  await expect(workspaceRetentionRegistration(definitions).execute(db.pool,{change_set_id:c.change,action:'acknowledge_missing'},user(),Object.freeze({requestId:randomUUID(),idempotencyKey:null,prepared}))).rejects.toMatchObject({detail:expect.stringContaining('still there')});
+  expect((await state(c.change)).state).toBe('open');
+  expect((await row(c.workspace)).retention_json).toMatchObject({state:'retained',reason:'unpublished_changes'});
  });
  it('ranks live Runs and batches above a recorded missing branch, across recovery, a failed batch and generations',async ctx=>{
   if(!db.available)return ctx.skip();
@@ -960,20 +1046,20 @@ describe('Active management for Agents and people',()=>{
   if(mode==='sequence')await db.pool.query('UPDATE execution_workspace_runs SET launch_sequence=1 WHERE run_id=$1',[pending.run.id]);
   await db.pool.query(`UPDATE execution_workspace_runs SET checkpoint_recovery_json='{"state":"exhausted","error":"workspace_launch_identity_missing"}' WHERE run_id=$1`,[pending.run.id]);
   const hosts=new HostConnectionRegistry();
-  hosts.stopAttempt=async(_host,id,launch)=>{expect(id).toBe(pending.run.id);expect(launch).toBe(nonce);calls.push('stop');return mode!=='offline';};
+  hosts.stopAttempt=async(_host,id,launch)=>{expect(id).toBe(pending.run.id);expect(launch).toBe(nonce);calls.push('stop');return {confirmed_exit:mode!=='offline',force_kill_escalated:false,released:false};};
   hosts.requestTaskBranch=async(_host,_type,frame):Promise<any>=>{
    expect((frame as any).expected_commit).toBe(source);calls.push('inspect');
    if(mode==='rebound')await db.pool.query('UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1',[pending.run.id,randomUUID()]);
    return {ok:true,commit:source,error:null,
    ...(['confirmed','job','rebound'].includes(mode)?{unchanged_commit:source}:{}),...(mode==='launched'?{launch_info:{id:saved.workspace}}:{})};};
   if(mode==='job'){
-   const {registerExecutionWorkspaceJobs}=await import('../src/modules/hosts/executionWorkspaceJobs.js'),{JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js'),{loadConfig}=await import('../src/config.js');
+   const {registerExecutionWorkspaceJobs}=await import('../src/modules/hosts/executionWorkspaceJobs.js'),{JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js'),{loadRuntimeConfig:loadConfig}=await import('./support/runtimeConfig.js');
    const registry=new JobHandlerRegistry();registerExecutionWorkspaceJobs(registry,loadConfig({SERVER_DATABASE_URL:db.connectionUri}),hosts);
    expect(await registry.dispatch({job_type:'execution_workspace_checkpoint',job_id:randomUUID(),space_id:SPACE,user_id:OWNER,attempts:1,max_attempts:8,worker_id:'recovery',payload:{run_id:pending.run.id,workspace_id:saved.workspace}})).toEqual({checkpointed:true});
   }else expect(await recoverUnlaunchedWorkspaceCheckpoint(db.pool,pending.run.id,saved.workspace,SPACE,hosts)).toBe(mode==='confirmed');
   const binding=(await db.pool.query('SELECT checkpoint_state,checkpoint_commit FROM execution_workspace_runs WHERE run_id=$1',[pending.run.id])).rows[0];
   expect(binding).toEqual({checkpoint_state:['confirmed','job'].includes(mode)?'saved':'pending',checkpoint_commit:['confirmed','job'].includes(mode)?source:null});
-  expect(calls).toEqual(mode==='active'||mode==='sequence'?[]:mode==='offline'?['stop','stop']:['stop','inspect']);
+  expect(calls).toEqual(mode==='active'||mode==='sequence'?[]:mode==='offline'?['stop']:['stop','inspect']);
   expect((await row(saved.workspace)).head_commit).toBe(source);
   if(['confirmed','job'].includes(mode)){
    expect((await state(saved.change)).verification_json).not.toHaveProperty('checkpoint_recovery');
@@ -1033,7 +1119,7 @@ describe('Active management for Agents and people',()=>{
    hosts.requestTaskBranch=async(_h,_t,payload):Promise<any>=>daemon.executeWorkspaceCommand(repo,{type:'execution_workspace_command',request_id:randomUUID(),...payload});
    const bridge=vi.spyOn(sharedHostConnectionRegistry,'requestTaskBranch').mockImplementation(async()=>{throw new Error('Host I/O must run after the core transaction');});
    await db.pool.query(`UPDATE runs SET permission_snapshot_json='{"tool_grants":[{"action_id":"workspace.change.abandon"},{"action_id":"workspace.change.list"},{"action_id":"workspace.change.get"}]}' WHERE id=$1`,[turn.run.id]);
-   const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js'),{runActor}=await import('../src/modules/systemActions/operations/actor.js'),{loadConfig}=await import('../src/config.js');
+   const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js'),{runActor}=await import('../src/modules/systemActions/operations/actor.js'),{loadRuntimeConfig:loadConfig}=await import('./support/runtimeConfig.js');
    const engine=await operationRuntime(loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
    const currentRun=(await new PgRunRepository(db.pool).getRun(SPACE,turn.run.id))!;
    if(mode==='cross_conversation'){
@@ -1159,7 +1245,7 @@ describe('Active management for Agents and people',()=>{
   await db.pool.query(`UPDATE runs SET permission_snapshot_json='{"tool_grants":[{"action_id":"workspace.change.abandon"}]}' WHERE id=$1`,[turn.run.id]);
   const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js');
   const {runActor}=await import('../src/modules/systemActions/operations/actor.js');
-  const {loadConfig}=await import('../src/config.js');
+  const {loadRuntimeConfig:loadConfig}=await import('./support/runtimeConfig.js');
   const engine=await operationRuntime(loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
   const currentRun=(await new PgRunRepository(db.pool).getRun(SPACE,turn.run.id))!;
   const result=await engine.execute('workspace.change.abandon',raw,await runActor(db.pool,currentRun),randomUUID(),randomUUID());

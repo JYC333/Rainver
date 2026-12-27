@@ -2,10 +2,12 @@ import {
   GmailConnectionDisconnectOutputSchema, GmailConnectionForgetOutputSchema, GmailConnectionListSchema, GmailConnectionSetAgentReadOutputSchema, GmailConnectorStateSchema, GmailMonitorDeleteOutputSchema,
   GmailMonitorListSchema, GmailMonitorSetStatusOutputSchema, GmailOAuthStartOutputSchema,
   GmailShareOutputSchema, GmailSharePreviewOutputSchema, GmailDigestListSchema, GmailDigestSetStatusOutputSchema, GmailDigestEndOutputSchema,
-  GmailSelectionRemoveOutputSchema, GmailThreadReadOutputSchema, GmailThreadSelectionListSchema, GmailApplicationExecutionOptionsOutputSchema,
-  GmailProjectApplicationUpdatesListOutputSchema, GmailProjectApplicationUpdatesSetStatusOutputSchema, GmailMonitorMailboxOptionsOutputSchema,
+  GmailApplicationExecutionOptionsOutputSchema,
+  GmailProjectApplicationUpdatesListOutputSchema, GmailProjectApplicationUpdatesSetStatusOutputSchema, GmailProjectApplicationUpdatesCheckNowOutputSchema, GmailMonitorMailboxOptionsOutputSchema,
+  GmailProjectApplicationUpdatesSetScheduleOutputSchema, GmailProjectApplicationCreateOutputSchema, GmailProjectApplicationChangeOutputSchema,
+  type GmailApplicationFallbackCheck, type GmailApplicationUpdateEffect,
   PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS, GMAIL_OPERATION_SCHEMAS,
-  type OperationInput, type GmailApplicationExecutionOptions, type GmailMonitorMailboxOptions, type GmailApplicationExecutionSelection, type GmailConnectionList, type GmailMonitorList, type GmailProjectAccessChange, type GmailThreadReadOutput, type GmailThreadSelection,
+  type OperationInput, type GmailApplicationExecutionOptions, type GmailMonitorMailboxOptions, type GmailApplicationExecutionSelection, type GmailConnectionList, type GmailMonitorList, type GmailProjectAccessChange,
 } from '@rainver/protocol'
 import { apiTransport, queryOperation } from './operations'
 import { ApiRequestError } from './transport'
@@ -118,26 +120,28 @@ export const gmailApi = {
     return GmailProjectApplicationUpdatesListOutputSchema.parse(outcome.data)
   },
   /** A Project editor pauses a shared automation or resumes one paused by hand, under its existing Gmail permission. */
-  setProjectApplicationUpdateStatus: async (projectId: string, digestId: string, status: 'active' | 'paused', key: string, o: GmailCallOptions) =>
+  setProjectApplicationUpdateStatus: async (projectId: string, digestId: string, status: 'active' | 'paused' | 'stopped', key: string, o: GmailCallOptions) =>
     GmailProjectApplicationUpdatesSetStatusOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.application_updates.project_set_status',
       { project_id: projectId, digest_id: digestId, status }, key, at(o))),
+  /** ADR 0040: one check of a Project rule now; its scheduled checks stay where they are. */
+  checkProjectApplicationUpdateNow: async (projectId: string, digestId: string, key: string, o: GmailCallOptions) =>
+    GmailProjectApplicationUpdatesCheckNowOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.application_updates.project_check_now',
+      { project_id: projectId, digest_id: digestId }, key, at(o))),
+  // ADR 0040: an editor sets up a Project rule on a chosen offer, changes its facts or sent-mail coverage, or its missed-mail check.
+  createProjectApplicationUpdate: async (input: { project_id: string; grant_id: string; effects: GmailApplicationUpdateEffect[]; include_sent: boolean; fallback_check?: GmailApplicationFallbackCheck },
+    key: string, o: GmailCallOptions) =>
+    GmailProjectApplicationCreateOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.application_updates.project_create', input, key, at(o))),
+  changeProjectApplicationUpdate: async (input: { project_id: string; digest_id: string; effects: GmailApplicationUpdateEffect[]; include_sent: boolean }, key: string, o: GmailCallOptions) =>
+    GmailProjectApplicationChangeOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.application_updates.project_change', input, key, at(o))),
+  setProjectApplicationUpdateSchedule: async (projectId: string, digestId: string, fallbackCheck: GmailApplicationFallbackCheck, key: string, o: GmailCallOptions) =>
+    GmailProjectApplicationUpdatesSetScheduleOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.application_updates.project_set_schedule',
+      { project_id: projectId, digest_id: digestId, fallback_check: fallbackCheck }, key, at(o))),
   setDigestStatus: async (id: string, status: 'active' | 'paused', key: string, o: GmailCallOptions) =>
     GmailDigestSetStatusOutputSchema.parse(await operationAt('POST', `/sources/gmail/digests/${seg(id)}/status`, { status }, key, at(o))),
   setDigestTime: async (id: string, localTime: string, key: string, o: GmailCallOptions) =>
     GmailDigestSetStatusOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.digest.set_time', { digest_id: id, local_time: localTime }, key, at(o))),
   endDigest: async (id: string, key: string, o: GmailCallOptions) =>
     GmailDigestEndOutputSchema.parse(await operationAt('POST', `/sources/gmail/digests/${seg(id)}/end`, {}, key, at(o))),
-  selections: async (filter: { project_id?: string; connection_id?: string }, o: GmailCallOptions): Promise<GmailThreadSelection[]> => {
-    const q = new URLSearchParams()
-    if (filter.project_id) q.set('project_id', filter.project_id)
-    if (filter.connection_id) q.set('connection_id', filter.connection_id)
-    const suffix = q.toString() ? `?${q}` : ''
-    return GmailThreadSelectionListSchema.parse(await request('GET', `/sources/gmail/selections${suffix}`, undefined, at(o))).selections
-  },
-  removeSelection: async (selectionId: string, key: string, o: GmailCallOptions) =>
-    GmailSelectionRemoveOutputSchema.parse(await operationAt('DELETE', `/sources/gmail/selections/${seg(selectionId)}`, {}, key, at(o))),
-  read: async (selectionId: string, cursor: string | null, o: GmailCallOptions): Promise<GmailThreadReadOutput> =>
-    GmailThreadReadOutputSchema.parse(await request('POST', `/sources/gmail/selections/${seg(selectionId)}/read`, cursor ? { cursor } : {}, at(o))),
   /** The person's monitors, their pending monitor cards, content-free sync status and recent match links (ids only, never subject or text). */
   monitors: async (o: GmailCallOptions): Promise<GmailMonitorList> =>
     GmailMonitorListSchema.parse(await request('GET', '/sources/gmail/monitors', undefined, at(o))),
@@ -156,10 +160,10 @@ export const gmailApi = {
  * (401/403/404 and the owner's own withdrawal) removes content already shown.
  */
 export type GmailFailure =
-  | 'gone' | 'signed_out' | 'reauth' | 'inactive' | 'changed' | 'cursor' | 'rate_limited' | 'deadline' | 'busy'
+  | 'gone' | 'signed_out' | 'reauth' | 'inactive' | 'changed' | 'rate_limited' | 'deadline' | 'busy'
   | 'not_configured' | 'unavailable' | 'cancelled'
   /** Client-side only: the server's consent URL is not Google's OAuth page, so no link is shown. */
-  | 'consent_invalid'
+  | 'consent_invalid' | 'updates_agent' | 'updates_access'
 
 export function gmailFailure(error: unknown): GmailFailure {
   if (error instanceof DOMException && error.name === 'AbortError') return 'cancelled'
@@ -167,13 +171,15 @@ export function gmailFailure(error: unknown): GmailFailure {
   const metadata = (error.payload?.error as { metadata?: { code?: unknown } } | undefined)?.metadata
   const code = typeof metadata?.code === 'string' ? metadata.code : error.code
   switch (code) {
+    case 'gmail_digest_execution_unavailable': return 'updates_agent'
+    case 'gmail_digest_applications_unavailable': return 'updates_access'
+    case 'project_resource_grant_changed': return 'changed'
     case 'gmail_reauth_required': return 'reauth'
     case 'gmail_connection_inactive': return 'inactive'
-    case 'gmail_connection_changed': case 'gmail_selection_changed': return 'changed'
-    case 'gmail_cursor_invalid': case 'gmail_cursor_expired': return 'cursor'
+    case 'gmail_connection_changed': return 'changed'
     case 'gmail_quota_exhausted': case 'gmail_rate_limited': return 'rate_limited'
     case 'gmail_upstream_timeout': return 'deadline'
-    case 'gmail_authority_busy': case 'gmail_audit_unavailable': return 'busy'
+    case 'gmail_authority_busy': return 'busy'
     case 'gmail_not_configured': return 'not_configured'
     case 'gmail_cancelled': return 'cancelled'
   }

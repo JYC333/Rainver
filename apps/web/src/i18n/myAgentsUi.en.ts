@@ -107,6 +107,7 @@ export const myAgentsUiEn = {
       model_profile: 'Default runtime profile: {{name}} · {{runtime}}',
       model_label: 'Default model',
       model_provider: 'Provider: {{name}}',
+      model_native_account: 'Uses the CLI account {{account}} and its default model. A conversation can choose its model in its own settings.',
       model_native: 'Uses the runtime\u2019s own account and its default model. A conversation can choose its model in its own settings.',
       model_unbound: 'Provider mode has no bound provider yet. Finish it in Runtime environment.',
       model_no_default: 'No default runtime profile is set, so there is no default model to switch.',

@@ -25,7 +25,6 @@ export interface ProjectSidecarConversationProps {
   conversations: RoomConversationRecord[]
   executionReady: boolean
   executionSummary: ConversationExecutionSummary | null
-  selectedFolderId: string | null
   implicitInputResource: CurrentFileAttachment | null
   composerAttachments: React.ReactNode
   focusRefs: Array<{ type: 'task'; id: string }>
@@ -66,7 +65,6 @@ export default function ProjectSidecarConversation(props: ProjectSidecarConversa
           projectId={props.projectId}
           roomId={props.roomId}
           sessionId={props.sessionId || null}
-          preferredProjectFolderId={props.selectedFolderId}
           preferredParticipantId={props.recipientAgentId}
           onConversationCreated={props.onConversationCreated}
           onNewConversation={props.onNewConversation}

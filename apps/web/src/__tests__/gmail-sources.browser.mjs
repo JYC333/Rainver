@@ -10,13 +10,16 @@ import { activityUiEn } from '../i18n/activityUi.en.ts'
 import { activityUiZhCN } from '../i18n/activityUi.zh-CN.ts'
 import { shellUiEn } from '../i18n/shellUi.en.ts'
 import { shellUiZhCN } from '../i18n/shellUi.zh-CN.ts'
+import { readingEn } from '../i18n/reading.en.ts'
+import { readingZhCN } from '../i18n/reading.zh-CN.ts'
+import { monitoringEn } from '../i18n/monitoring.en.ts'
+import { monitoringZhCN } from '../i18n/monitoring.zh-CN.ts'
 
 // The built app's personal Gmail surfaces with synthetic APIs only (no Google,
 // no real mailbox): the Sources page entry beside its neighbours, the Access
 // page (connections, consent link, not configured, disconnect receipt, new-mail
-// monitoring with a draft to accept), the OAuth callback landing, the Project
-// Sources panel (earlier selections only; manual search was retired) and the
-// thread reader.
+// monitoring with a draft to accept), the OAuth callback landing, and Project
+// Sources settings, which hold no person's mail.
 // Both themes and bundled locales at a phone and a desktop width. Screenshots
 // go to GMAIL_SHOTS (default /tmp/rainver-gmail-shots) for visual inspection.
 const shots = process.env.GMAIL_SHOTS ?? '/tmp/rainver-gmail-shots'
@@ -36,8 +39,6 @@ const link = id => `https://mail.google.com/mail/u/?authuser=avery@example.test#
 const conn = (id, email, status) => ({ id, mailbox_email: email, status, granted_scopes: ['openid', 'https://www.googleapis.com/auth/gmail.readonly'],
   last_error_class: status === 'reauth_required' ? 'invalid_grant' : null, connected_at: '2026-11-02T08:30:00.000Z',
   disconnected_at: status === 'disconnected' ? '2026-11-10T10:00:00.000Z' : null, agent_read_enabled: false, agent_read_grants: [], updated_at: now })
-const legacySelection = { id: 'sel-1', project_id: project.id, connection_id: 'conn-active', google_thread_id: '18c1a', read_after: null, read_before: null,
-  project_readable: true, gmail_url: link('18c1a'), created_at: '2026-11-03T10:00:00.000Z', updated_at: now }
 const criteria = { from_any: ['@builders.example', 'permits@city.example'], subject_any: ['quote', 'inspection'], label_any: [] }
 const monitorRow = (id, purpose, status = 'active') => ({ id, connection_id: 'conn-active', project_id: project.id, purpose, criteria, status, active_since: '2026-11-15T08:00:00.000Z',
   match_count: 4, last_matched_at: now, created_at: now, updated_at: now })
@@ -46,14 +47,10 @@ const draftRow = { id: 'prop-1', created_at: now, title: 'Gmail new-mail monitor
 const health = (id, over = {}) => ({ connection_id: id, state: 'ok', mode: 'realtime', push: 'confirmed', last_push_at: '2026-11-16T08:58:40.000Z', push_expires_at: '2026-11-23T08:30:00.000Z',
   last_success_at: now, last_attempt_at: now, next_check_at: '2026-11-16T09:05:00.000Z', check_interval_seconds: 300, quota_paced: false, cooling_down: false, failure_count: 0,
   recovery_partial: false, last_error_code: null, push_error_code: null, application_updates_need_new_card: 0, ...over })
-const message = (id, from, text, extra = {}) => ({ google_message_id: id, internal_date: now, subject: 'Kitchen quote', from, to: 'Avery <avery@example.test>', cc: null,
-  date_header: null, text, text_format: 'plain', text_truncated: false, attachment_count: 0, omitted: null, gmail_url: link(id), ...extra })
-const readPage = (messages, next) => ({ selection_id: 'sel-1', project_id: project.id, connection_id: 'conn-active', google_thread_id: '18c1a', gmail_url: link('18c1a'),
-  subject: 'Kitchen quote', messages_in_window: 23, messages, next_cursor: next, truncated: true, truncation: ['page_text_bytes'] })
 
 async function mockApi(page) {
   const fixture = { configured: true, connections: [conn('conn-active', 'avery@example.test', 'active'), conn('conn-expired', 'avery.work@example.test', 'reauth_required'),
-    conn('conn-old', 'old.address@example.test', 'disconnected')], selections: [legacySelection], readFailure: null, external: [], disconnects: [],
+    conn('conn-old', 'old.address@example.test', 'disconnected')], external: [], disconnects: [],
     monitors: [monitorRow('mon-1', 'Replies from the city about the permit', 'paused')], drafts: [draftRow], accepted: [], partial: true, agentRead: [],
     digestTime: '09:00', digestStatus: 'paused', applicationReauth: false, shared: [], audience: ['Avery', 'Morgan'], projectAutomationStatus: 'paused', projectStatusCalls: [],
     health: {}, sharedMode: 'realtime', sharedInterval: 300, alerts: [], application: {}, ended: [], faults: {}, needNewCard: {} }
@@ -65,13 +62,13 @@ async function mockApi(page) {
     const method = route.request().method()
     const ok = data => route.fulfill({ json: data, headers: { 'cache-control': 'private, no-store' } })
     const receipt = data => ok({ status: 'succeeded', data })
-    if (path === '/me') return ok({ id: 'user-mail', name: 'Avery', email: 'avery@example.test', default_space_id: space.id, instance_role: 'member' })
+    if (path === '/me') return ok({ id: 'user-mail', display_name: 'Avery', email: 'avery@example.test', default_space_id: space.id, instance_role: 'member' })
     if (path === '/me/spaces') return ok([space])
     if (path === '/me/connectors/wechat') return ok({ status: 'disconnected' })
     if (path === '/me/connectors/browser') return ok({ hosts: [], agents: [], runs: [], grants: [] })
     if (path === '/me/agent-attention' || path === '/me/agent-attention/snapshot') return ok({ type: 'attention.snapshot', seq: 1, version: 'f', unread_count: 0, notices: [], page: { items: [], total: 0, limit: 50, offset: 0 }, items: [], total: 0, limit: 50, offset: 0 })
     if (path === '/me/agent-attention/stream') return route.fulfill({ contentType: 'text/event-stream', body: '' })
-    if (path === '/plugins/effective') return ok({ plugins: {} })
+    if (path === '/me/plugins/effective') return ok({ spaces: [] })
     if (path === '/plugins') return ok({ items: [{ descriptor: phdDescriptor, effective: { enabled: true } }] })
     if (path === '/queries/official_plugin.project_binding.list') return receipt({ project_id: project.id, can_manage: false, items: [{
       plugin_id: phdPluginId, name: 'PhD Application', version: phdDescriptor.version, status: 'bound', plugin_enabled: true, effective: true, bound_at: now, unbound_at: null,
@@ -116,14 +113,20 @@ async function mockApi(page) {
       fixture.digestTime = route.request().postDataJSON().local_time
       return receipt({ digest_id: 'digest-browser', space_id: space.id, status: 'paused' })
     }
-    // ADR 0034 §8: another member's shared automation, as this Project editor sees it (content-free).
+    // ADR 0040: a Project rule on another member's offered mailbox, as this Project editor sees it (content-free): its
+    // editors manage it, whoever's mailbox it reads.
     if (path === '/queries/source.gmail.application_updates.project_list') return receipt({ automations: [{
       digest_id: 'shared-browser', owner_user_id: 'user-morgan', owner_name: 'Morgan', mine: false, status: fixture.projectAutomationStatus,
       effects: ['interview'], agent_name: 'Mail Assistant', model_label: 'Original model', covered_until: now, last_delivered_at: now,
       last_run: { status: 'delivered', finished_at: now, error_code: null }, last_error_code: null, retry_at: null, failure_count: 0,
       monitoring: { mode: fixture.projectAutomationStatus === 'paused' ? 'paused' : fixture.sharedMode, check_interval_seconds: fixture.sharedInterval, action: fixture.sharedMode === 'delayed' ? 'owner' : 'none',
         ...(fixture.sharedDaily ? { daily_check: fixture.sharedDaily } : {}), ...(fixture.sharedScheduled ? { scheduled_check: fixture.sharedScheduled } : {}) },
+      ownership: 'project', include_sent: false, waiting_on: null, mailbox_tag: 'a1b2c3',
+      authority: { ownership: 'project',
+        manage: { capability: 'manage', allowed: true, reason: null, next_step: 'none' },
+        execute: { capability: 'execute', allowed: true, reason: null, next_step: 'none' }, notify: { capability: 'notify', allowed: true, reason: null, next_step: 'none' } },
       can_pause: fixture.projectAutomationStatus === 'active', can_resume: fixture.projectAutomationStatus === 'paused',
+      can_stop: true, can_change_schedule: true, can_check_now: fixture.projectAutomationStatus === 'active',
     }], ended: fixture.ended })
     if (path === '/actions/source.gmail.application_updates.project_set_status') {
       const body = route.request().postDataJSON()
@@ -167,10 +170,11 @@ async function mockApi(page) {
     }] })
     if (path === '/me/connectors/gmail') return ok({
       owner_user_id: 'user-mail',
-      configured: fixture.configured,
-      projects: [project, other].map(item => ({ id: item.id, space_id: space.id, name: item.name, space_name: space.name })),
+      configured: fixture.configured, push_configured: false,
+      projects: [project, other].map(item => ({ id: item.id, space_id: space.id, name: item.name, space_name: space.name, can_offer_application_updates: item.id === project.id })),
       mailboxes: fixture.connections.map(connection => ({
         connection: { ...connection, faults: fixture.faults[connection.id] ?? [], application_updates_need_new_card: fixture.needNewCard[connection.id] ?? 0 }, project_ids: connection.agent_read_grants.map(grant => grant.project_id),
+        member_read_project_ids: [],
         owner_only_project_ids: connection.id === 'conn-active' && !fixture.projectAccess ? [project.id] : [],
       })),
     })
@@ -200,10 +204,6 @@ async function mockApi(page) {
       fixture.connections = fixture.connections.map(c => c.id === id ? { ...c, status: 'disconnected', disconnected_at: now } : c)
       return ok({ connection_id: id, space_id: space.id, status: 'disconnected', generation: 4, remote_revocation: 'not_requested', manual_revocation_url: 'https://myaccount.google.com/connections' })
     }
-    if (path === '/sources/gmail/selections' && method === 'GET') {
-      const projectId = url.searchParams.get('project_id')
-      return ok({ selections: fixture.selections.filter(s => s.project_id === projectId && s.connection_id === url.searchParams.get('connection_id')) })
-    }
     if (path === '/sources/gmail/monitors' && method === 'GET') return ok({ push_configured: true, monitors: fixture.monitors,
       sync: [health('conn-active', { recovery_partial: fixture.partial, ...fixture.health }),
         health('conn-expired', { mode: 'stopped', push: 'starting', next_check_at: null, last_error_code: 'gmail_reauth_required', last_success_at: '2026-11-12T22:10:00.000Z' })],
@@ -223,27 +223,16 @@ async function mockApi(page) {
       fixture.monitors = fixture.monitors.map(m => m.id === id ? { ...m, status } : m)
       return receipt({ monitor_id: id, space_id: space.id, status })
     }
-    if (path === '/sources/gmail/selections' && method === 'POST') { fixture.external.push('retired selection add'); return route.fulfill({ status: 404, json: {} }) }
-    if (path.startsWith('/sources/gmail/selections/') && method === 'DELETE') {
-      const id = path.split('/')[4]; fixture.selections = fixture.selections.filter(s => s.id !== id)
-      return receipt({ selection_id: id, space_id: space.id, removed: true })
-    }
-    if (path.endsWith('/search')) { fixture.external.push('retired search'); return route.fulfill({ status: 404, json: {} }) }
-    if (path.endsWith('/read')) {
-      if (fixture.readFailure) return route.fulfill({ status: fixture.readFailure.status, json: { error: { code: fixture.readFailure.code, request_id: 'r' } } })
-      const body = route.request().postDataJSON()
-      return ok(body.cursor ? readPage([message('a3', 'Jordan Builder', 'Earlier: we can start on the 4th.')], null) : readPage([
-        message('a1', 'Jordan Builder <jordan@builders.example>', 'Hi Avery,\n\nThe revised quote is below. Quartz adds two weeks.\n<img src="https://tracker.example/pixel.png"> <script>alert(1)</script>\n\nThanks,\nJordan',
-          { text_format: 'html_converted', attachment_count: 2, cc: 'Sam <sam@example.test>' }),
-        message('a2', 'Avery <avery@example.test>', 'Thanks — can you split the countertop line item?', { text_truncated: true }),
-        message('a2b', 'Jordan Builder', '', { omitted: 'too_large' }),
-      ], 'read.2'))
-    }
     if (method !== 'GET') return route.fulfill({ status: 404, json: { detail: 'Unavailable in Gmail fixture' } })
     // Neighbouring surfaces (Sources monitors, Project source manager) render their empty states.
     const page0 = { items: [], total: 0, limit: 50, offset: 0 }
     if (['/sources/evidence', '/sources/project-items', '/sources/post-processing/decisions', '/reader/annotations'].includes(path)) return ok(page0)
     if (path === '/prompts/reading-method/entry') return ok({ can_manage: false, project_id: project.id })
+    // The source manager's screening card and the Project's shared resources: empty, as for a new Project.
+    if (path === `/projects/${project.id}/research/screening-criteria`) return ok({ id: null, project_id: project.id, include_keywords: [], exclude_keywords: [],
+      domain_criteria: {}, available_domain_criteria: [], date_range_start: null, date_range_end: null, source_restrictions: [], required_evidence_fields: [],
+      created_at: null, updated_at: null })
+    if (path === '/queries/project.resource_grant.list') return receipt({ grants: [], options: [], events: [], requests: [], can_write: true, writers: [], tasks: [] })
     if (path.startsWith('/sources/') || path.includes('/sources/')) return ok([])
     return route.fulfill({ status: 404, json: { detail: 'Unavailable in Gmail fixture' } })
   })
@@ -271,9 +260,12 @@ const noOverflow = async (page, label) => {
 
 for (const locale of ['en', 'zh-CN']) {
   const L = (locale === 'en' ? gmailUiEn : gmailUiZhCN).gmail_ui
-  const nav = (locale === 'en' ? shellUiEn : shellUiZhCN).nav
+  const { nav, shell } = locale === 'en' ? shellUiEn : shellUiZhCN
+  const accountMenu = shell.account_menu.replace('{{name}}', 'Avery')
+  const sourcesTitle = (locale === 'en' ? readingEn : readingZhCN).reading.sources
+  const sourcesUi = (locale === 'en' ? monitoringEn : monitoringZhCN).monitoring
   for (const theme of ['dark', 'light']) {
-    test(`Gmail connection, monitoring, Project panel and reader (${locale}, ${theme})`, async () => {
+    test(`Gmail connection, monitoring and Project Sources settings (${locale}, ${theme})`, async () => {
       for (const width of [390, 1280]) {
         const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' })
         const shot = async name => { await page.evaluate(() => document.fonts.ready); await noOverflow(page, `${name} ${width}`); await page.screenshot({ path: `${shots}/${name}-${locale}-${theme}-${width}.png`, animations: 'disabled' }) }
@@ -286,8 +278,9 @@ for (const locale of ['en', 'zh-CN']) {
           if (process.env.GMAIL_DEBUG) { page.on('console', m => { if (m.type() === 'error') console.log('console:', m.text().slice(0, 600)) }); page.on('request', r => { if (r.url().includes('/api/v1/')) console.log('req', r.method(), new URL(r.url()).pathname) }) }
 
           await page.goto(`${baseUrl}/spaces/${space.id}/sources`)
-          if (width < 768) await page.getByRole('button', { name: nav.more, exact: true }).click()
-          const entry = page.getByRole('link', { name: nav.connectors, exact: true })
+          // Connectors is an entry of the account menu, on a phone's header as in the desktop rail.
+          await page.getByRole('button', { name: accountMenu, exact: true }).click()
+          const entry = page.getByRole('menu').getByRole('menuitem', { name: nav.connectors, exact: true })
           await entry.waitFor({ timeout: 15_000 })
           await shot('connector-entry')
           await entry.click()
@@ -299,13 +292,22 @@ for (const locale of ['en', 'zh-CN']) {
           const access = page.getByRole('dialog')
           await access.getByText(L.connector.owner_only, { exact: true }).waitFor()
           await shot('gmail-project-access-personal')
-          await access.getByRole('checkbox', { name: new RegExp(project.name) }).check()
-          await access.getByRole('checkbox', { name: new RegExp(other.name) }).check()
+          await access.getByRole('checkbox', { name: new RegExp('^' + project.name) }).check()
+          await access.getByRole('checkbox', { name: new RegExp('^' + other.name) }).check()
+          const members = access.getByRole('checkbox', { name: L.connector.member_reads.replace('{{project}}', other.name), exact: true })
+          assert.equal(await members.isChecked(), false)
+          await members.check()
+          const auto = access.getByRole('checkbox', { name: L.connector.updates.replace('{{project}}', project.name), exact: true })
+          assert.equal(await auto.isChecked(), false)
+          await auto.check()
+          await access.getByText(L.connector.scheduled).waitFor()
           await shot('gmail-project-access')
           await access.getByRole('button', { name: L.connector.save }).click()
           await access.waitFor({ state: 'hidden' })
-          assert.equal(fixture.projectAccess.share_with_project_members, true)
+          assert.equal(fixture.projectAccess.share_project_results, true)
           assert.deepEqual(fixture.projectAccess.allow, [project.id, other.id])
+          assert.deepEqual(fixture.projectAccess.allow_application_updates, [project.id])
+          assert.deepEqual(fixture.projectAccess.allow_member_reads, [other.id])
           await page.getByRole('link', { name: L.connector.open_rules }).click()
           const openApplications = page.getByRole('link', { name: L.digests.open_project_applications.replace('{{project}}', project.name) })
           await openApplications.click()
@@ -319,8 +321,8 @@ for (const locale of ['en', 'zh-CN']) {
           assert.equal(await reviewLink.getAttribute('href'), reviewUrl)
           // Another member's shared automation in the same card: status and controls, never their mail.
           await updates.getByText(L.digests.project.title, { exact: true }).waitFor()
-          await updates.getByText(L.digests.project.owner.replace('{{owner}}', 'Morgan'), { exact: true }).waitFor()
-          await updates.getByText(L.digests.project.paused_by_hand, { exact: true }).waitFor()
+          await updates.getByText(`${L.digests.project.owner.replace('{{owner}}', 'Morgan')} · ${L.digests.rules.mailbox_tag.replace('{{tag}}', 'a1b2c3')}`, { exact: true }).waitFor()
+          await updates.getByText(L.digests.project.paused_project_rule, { exact: true }).waitFor()
           assert.equal(await updates.getByText(L.digests.application_load_failed, { exact: true }).count(), 0)
           await shot('project-application-updates')
           await updates.getByRole('button', { name: L.digests.resume, exact: true }).click()
@@ -477,54 +479,21 @@ for (const locale of ['en', 'zh-CN']) {
           assert.equal(new URL(page.url()).pathname, `/connectors`)
           assert.equal(new URL(page.url()).search, '')
 
-          // 6. Project Sources: private panel with the monitoring pointer and earlier selections only, then the reader.
+          // 6. Project Sources settings: the linked source manager, and no private mail panel or thread reader.
           await page.goto(`${baseUrl}/spaces/${space.id}/projects/${project.id}/sources?tab=settings`)
-          const panel = page.locator('[aria-labelledby="project-gmail-title"]')
-          await panel.waitFor({ timeout: 15_000 })
-          await panel.getByRole('button', { name: L.project.read, exact: true }).waitFor()
-          await panel.getByText(L.project.monitoring_hint).waitFor()
-          assert.equal(await panel.getByRole('search').count(), 0, 'manual search is retired')
-          assert.equal(await panel.getByRole('textbox').count(), 0)
-          await panel.scrollIntoViewIfNeeded()
-          await shot('project-panel-legacy')
-          await panel.getByRole('button', { name: L.project.read, exact: true }).click()
-          const reader = page.getByRole('dialog')
-          await reader.getByText('The revised quote is below.', { exact: false }).waitFor()
-          await page.waitForTimeout(250)
-          assert.equal(await reader.locator('img, script, iframe').count(), 0, 'mail markup is text only')
-          assert.ok((await reader.innerText()).includes('<img src="https://tracker.example/pixel.png">'))
-          await shot('reader-page-1')
-          await reader.getByRole('button', { name: L.reader.older }).click()
-          await reader.getByText('Earlier: we can start on the 4th.').waitFor()
-          await shot('reader-page-2')
-          fixture.readFailure = { status: 429, code: 'gmail_rate_limited' }
-          await reader.getByRole('button', { name: L.reader.refresh }).click()
-          await reader.getByText(L.errors.rate_limited).waitFor()
-          await shot('reader-rate-limited')
-          fixture.readFailure = { status: 404, code: 'gmail_not_found' }
-          await reader.getByRole('button', { name: L.reader.refresh }).click()
-          await reader.waitFor({ state: 'detached' })
-          fixture.readFailure = null
-          assert.equal(await page.getByText('Earlier: we can start on the 4th.').count(), 0)
-
-          // 7. Another Project shows none of the first Project's selections.
-          await page.goto(`${baseUrl}/spaces/${space.id}/projects/${other.id}/sources?tab=settings`)
-          await page.locator('[aria-labelledby="project-gmail-title"]').getByText(L.project.no_selections).waitFor()
-          await page.locator('[aria-labelledby="project-gmail-title"]').scrollIntoViewIfNeeded()
-          await shot('project-panel-empty')
-          assert.equal(await page.getByRole('button', { name: L.project.read, exact: true }).count(), 0)
-
-          // 8. Expired grant and no connection.
-          fixture.connections = [conn('conn-expired', 'avery.work@example.test', 'reauth_required')]
-          await page.reload()
-          await page.getByText(L.errors.reauth).waitFor()
-          await page.getByText(L.errors.reauth).scrollIntoViewIfNeeded()
-          await shot('project-reauth')
-          fixture.connections = []
-          await page.reload()
-          await page.getByText(L.project.no_connection).waitFor()
-          await page.getByText(L.project.no_connection).scrollIntoViewIfNeeded()
-          await shot('project-no-connection')
+          // The page itself, not a loading shell: its localized title, the settings tab current, and the source manager
+          // opened and loaded.
+          await page.getByRole('heading', { level: 1, name: sourcesTitle, exact: true }).waitFor({ timeout: 15_000 })
+          await page.getByRole('button', { name: sourcesUi.followingSettings, exact: true }).and(page.locator('[aria-current="page"]')).waitFor()
+          const manage = page.locator('summary', { hasText: sourcesUi.manageLinkedSources })
+          await manage.click()
+          await page.getByRole('heading', { level: 2, name: 'Source bindings' }).waitFor()
+          await page.getByText('Loading', { exact: true }).waitFor({ state: 'detached' })
+          assert.equal(await page.locator('[aria-labelledby="project-gmail-title"]').count(), 0, 'no private Gmail panel in Project Sources')
+          assert.equal(await page.getByText(/gmail/i).count(), 0, 'no mail surface or fixture error among the Project sources')
+          assert.equal(await page.getByRole('dialog').count(), 0)
+          assert.equal(await page.locator('[data-sonner-toast]').count(), 0, 'no error toast')
+          await shot('project-sources-settings')
           assert.deepEqual(fixture.external, [], 'no request leaves the fixture origin')
         } catch (error) {
           await page.screenshot({ path: `${shots}/failure-${locale}-${theme}-${width}.png` }).catch(() => {})

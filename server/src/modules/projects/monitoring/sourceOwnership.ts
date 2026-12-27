@@ -1,6 +1,6 @@
 import type { Queryable } from '../../routeUtils/common.js';
 import { lockSourceChannelReference } from '../../sources/sourceMonitorParent.js';
-import { hasGoalSchedulingOwner } from '../../sources/goals/compatibility.js';
+import { hasGoalSchedulingOwner } from '../../sources/goals/scheduleOwnership.js';
 import { MonitoringControlError } from './operationErrors.js';
 
 export const TOPIC_OWNS_SOURCE = 'A collection topic already schedules this Source; use its results or ask its owner to supply this Project';

@@ -1,14 +1,11 @@
-import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
-import { contentAccessLevelSql, contentReadSql, roomAudienceMemberSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
+import { contentFullReadSql, roomAudienceMemberSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { fenced } from "../rooms/threadReferences.js";
 import { visibleMessagePathSql } from "./messagePath.js";
 
-const imported = contentResourceDefinition("imported_session")!;
 
 function fullAccess(user: string): string {
-  return `(${contentReadSql("imported_session", "source", user, { includeOversight: false })}
-    AND ${contentAccessLevelSql({ definition: imported, alias: "source", userExpr: user, includeOversight: false })} = 'full')`;
+  return `(${contentFullReadSql("imported_session", "source", user, { includeOversight: false })})`;
 }
 
 /** Only system-authored whole-session references confer eligibility for live reads. */

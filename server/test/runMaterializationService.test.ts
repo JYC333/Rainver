@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { RunMaterializationService } from "../src/modules/runs/materializationService.js";
 import { RunFinalizationBusyError } from "../src/modules/runs/finalizationErrors.js";
 import { requireFinalizedForPostRun } from "../src/modules/runs/finalizationOutcome.js";

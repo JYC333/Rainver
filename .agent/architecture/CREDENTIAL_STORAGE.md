@@ -107,7 +107,9 @@ pools it, rotates it, references it from a pool table, or copies it into a
 run-private `HOME`. Subscription quota is read **on the host**, by the daemon,
 against that copy's own login (`packages/host-daemon/src/usageProbe.ts`); what
 reaches the control plane is a percentage and a reset time, cached per host ×
-adapter × installation in `host_runtime_usage` — never a credential.
+adapter × installation in `host_runtime_usage` — never a credential. An added CLI
+account is an installation with its own login home on that Host
+([Several accounts for one copy](../modules/hosts.md#several-accounts-for-one-copy)).
 
 Claude CLI Runs share that installation's native credential directory through
 `CLAUDE_SECURESTORAGE_CONFIG_DIR`, while `CLAUDE_CONFIG_DIR` continues to isolate
@@ -119,7 +121,10 @@ vendor login/helpers outside the namespace own renewal there.
 
 Managed subscription OAuth is also never pooled or rotated. Only the configured
 instance admin may connect, refresh quota, or disconnect it. The resulting
-provider remains owner-bound: another space member cannot list it, receive its
+provider remains owner-bound (connected or disconnected), and several accounts of
+one vendor are separate Providers with separate credentials
+([Credentials](../modules/credentials.md#several-accounts-of-one-person)):
+another space member cannot list it, receive its
 access token, trigger token refresh, or invoke through it. Refresh is performed
 under a database row lock so concurrent server processes cannot race refresh-token
 rotation. It never reads or mutates Claude Code or Codex CLI profile files.
@@ -134,7 +139,8 @@ Only the provider owner can edit provider metadata or API-key material.
 
 Managed subscription flow → `GET /api/v1/providers/subscriptions/login/stream`
 → pi-ai OAuth for Claude or OpenAI Codex → encrypt the returned access/refresh
-credential → create an owner-bound ModelProvider and active-space grant. Quota
+credential → create an owner-bound ModelProvider and active-space grant, or renew
+the credential of the one the login names. Quota
 refresh and disconnect use the provider-specific subscription endpoints; public
 DTOs expose only connection state and quota percentages/reset timestamps.
 

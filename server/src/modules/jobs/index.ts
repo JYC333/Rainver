@@ -13,7 +13,7 @@ export {
 } from "./handlerRegistry.js";
 export { PgJobQueueRepository, type JobRecord, type EnqueueJobInput } from "./repository.js";
 export { JobWorker } from "./worker.js";
-export { startJobsWorker, buildJobHandlerRegistry, type JobsWorkerHandle } from "./workerRuntime.js";
+export type { JobsWorkerHandle } from "./workerRuntime.js";
 export { SchedulerRegistry, startSchedulerRegistry, type ScheduledTask } from "../scheduler/registry.js";
 export {
   PgSchedulerTaskStore,

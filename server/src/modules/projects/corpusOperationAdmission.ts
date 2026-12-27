@@ -1,9 +1,10 @@
 import type {OperationActor} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
 import {OperationError,hidden} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from './access.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
+import {assertProjectWriter,assertProjectWriterForMutation} from './access.js';
 import {contentReadSql} from '../access/contentAccessSql.js';
+import { lockActiveProjectForOperation } from './operationPlacement.js';
 export type CorpusScopeInput={project_id:string;corpus_item_id?:string;object_id?:string|null;source_item_id?:string|null;evidence_id?:string|null;source_connection_id?:string|null;source_decision_id?:string|null};
 const ids=(values:Array<string|null|undefined>)=>[...new Set(values.filter((v):v is string=>!!v))].sort();
 /** Source/Object/Evidence bindings only: content and mutable triage are not scope. */
@@ -27,7 +28,7 @@ export async function discoverCorpusScope(db:Queryable,i:CorpusScopeInput,a:Oper
 export async function authorizeCorpusScope(db:Queryable,i:CorpusScopeInput,a:OperationActor,before:Awaited<ReturnType<typeof discoverCorpusScope>>){
  await assertProjectWriter(db,a.space_id,i.project_id,a.on_behalf_of_user_id!,{allowArchived:true});
  const projects=ids([i.project_id,...before.roots.map(r=>r.primary_project_id),...before.evidence.map(r=>r.project_id),...before.snapshots.map(r=>r.project_id),...before.sources.map(r=>r.project_id),...before.connections.map(r=>r.project_id)]);
- for(const project of projects){if(project===i.project_id){try{await lockActiveProjectForMutation(db,a.space_id,project);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'projects');throw e;}await assertProjectWriterForMutation(db,a.space_id,project,a.on_behalf_of_user_id!);}else await db.query('SELECT id FROM projects WHERE id=$1 AND space_id=$2 FOR SHARE',[project,a.space_id]);}
+ for(const project of projects){if(project===i.project_id){await lockActiveProjectForOperation(db,a.space_id,project,'projects');await assertProjectWriterForMutation(db,a.space_id,project,a.on_behalf_of_user_id!);}else await db.query('SELECT id FROM projects WHERE id=$1 AND space_id=$2 FOR SHARE',[project,a.space_id]);}
  await db.query('SELECT id FROM project_members WHERE space_id=$1 AND project_id=ANY($2::varchar[]) AND user_id=$3 ORDER BY id FOR SHARE',[a.space_id,projects,a.on_behalf_of_user_id]);
  await db.query('SELECT id FROM source_connections WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE',[a.space_id,before.connections.map(r=>r.id)]);
  const channels=(await db.query<{id:string}>('SELECT id FROM source_channels WHERE space_id=$1 AND (source_connection_id=ANY($2::varchar[]) OR id=ANY($3::varchar[])) ORDER BY id FOR SHARE',[a.space_id,before.connections.map(r=>r.id),before.decisionChannels.map(r=>r.id)])).rows.map(r=>r.id);

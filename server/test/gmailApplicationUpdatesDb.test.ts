@@ -1,6 +1,8 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
+import { projectResourceRequestCommands } from "../src/composition/proposalAppliers.js";
 import { runTool as callRunTool } from "./support/runTool.js";
 import { createSign, generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -13,17 +15,18 @@ import { publicAddressGuard } from "./support/outboundGuard.js";
 import { seedPhdSearchRuntime } from "./support/phdSearchRuntime.js";
 import { outboundGuard } from "../src/modules/sources/outboundUrlSafety.js";
 import { readPhdSearchSchedule, scanPhdSearchSchedules } from "../src/modules/plugins/phdSearchSchedule.js";
-import { sourcesModule } from "../src/modules/sources/index.js";
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { proposalsModule } from "../src/modules/proposals/index.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { contentAccessModule } from "../src/modules/contentAccess/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import { type ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { withTransaction } from "../src/db/tx.js";
 import { getOperationAuditPool, type PoolClient } from "../src/db/pool.js";
 import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
-import { PluginHost } from "../src/modules/plugins/host/index.js";
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { migrateOperationPlugin } from "../src/modules/plugins/operationMigrations.js";
 import { pluginServiceFor } from "../src/modules/plugins/service.js";
 import { __setGmailOAuthGuardForTests } from "../src/modules/sources/gmail/gmailOAuthTransport.js";
@@ -54,8 +57,10 @@ import { CliAgentToolTransport } from "../src/modules/runs/cliToolTransport.js";
 import { OperationToolResponse } from "../src/modules/systemActions/operations/agentResult.js";
 import { recordHostThreadOutcome } from "../src/modules/hosts/threadOutcome.js";
 import { PgHostThreadRepository } from "../src/modules/hosts/threadRepository.js";
-import { endGmailDigestIn, resumeApplicationDigestIn, settleGmailDigestRun, startDueGmailDigests, startGmailDigestDelivery } from "../src/modules/sources/gmail/gmailDigests.js";
-import { applicationCatchUpStatus, startDueApplicationCatchUps } from "../src/modules/sources/gmail/gmailApplicationCatchUp.js";
+import { runGmailDigestHeartbeat as startDueGmailDigests } from "../src/modules/scheduler/gmailDigestHeartbeat.js";
+import { endGmailDigestIn, resumeApplicationDigestIn, settleGmailDigestRun, startGmailDigestDelivery } from "../src/modules/sources/gmail/gmailDigests.js";
+import { applicationCatchUpStatus } from "../src/modules/sources/gmail/gmailApplicationCatchUp.js";
+import { startDueApplicationCatchUps } from "../src/modules/sources/gmail/gmailApplicationCatchUpWorker.js";
 import { nextGmailDigestSlot } from "../src/modules/sources/gmail/gmailDigestSchedule.js";
 import {
   flagGmailApplicationMessage, listGmailApplicationUpdates, setGmailApplicationUpdatesStatus,
@@ -170,6 +175,7 @@ beforeAll(async () => {
 
 const browserJourney = "takes a positive supervisor reply through public verification, portal receipt and supplemental confirmation in Chromium";
 const interruptionJourney = "leads the owner from the overview banner and the Inbox to an interrupted rule, apart from the mailbox, in Chromium";
+const workJourney = "Project Gmail rules and the automation center on real endpoints in Chromium: an editor's own and another member's offers, a reader's withheld, a rule set up on a chosen mailbox, rescheduled, paused, resumed and checked (the worker finishing it, its history shown, a running check stopped by a pause), refreshed, private, the same editor's Space-wide center, a reader's and a departed member's, and still listed once its mailbox is forgotten";
 beforeEach(async ({task}) => {
   await resetTables(db.pool, ["spaces", "users", "credentials", "source_request_quota_state", "jobs"], { cascade: true });
   space = randomUUID(); owner = randomUUID(); peer = randomUUID(); admin = randomUUID(); project = randomUUID();
@@ -177,7 +183,7 @@ beforeEach(async ({task}) => {
   await seedSpaceMember(db.pool, { space, user: peer });
   await seedSpaceMember(db.pool, { space, user: admin, role: "admin" });
   await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), space, project, peer]);
-  const desk = [browserJourney, interruptionJourney].includes(task.name) ? await import("./support/applicationDesk.js") : null;
+  const desk = [browserJourney, interruptionJourney, workJourney].includes(task.name) ? await import("./support/applicationDesk.js") : null;
   config = loadConfig({
     ...(desk ? {PUBLIC_BASE_URL:await desk.deskOrigin()} : {}),
     SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: mkdtempSync(join(tmpdir(), "rainver-gmail-apps-")),
@@ -186,7 +192,7 @@ beforeEach(async ({task}) => {
   });
   app = buildModuleServer(config, [sourcesModule, systemActionsModule, proposalsModule, runsModule, contentAccessModule,
     ...(desk?.deskModules ?? [])]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   await app.ready();
   await withTransaction(db.pool, (tx) => pluginServiceFor(config).enablePlugin(tx, "phd_application", space, owner, {}));
   as(owner);
@@ -612,35 +618,23 @@ it("audits terminal deadline collisions and reverses only the linked Task cancel
   expect(await linked()).toEqual({status: "cancelled", auto_cancelled_at: null, settled_task_at: null});
 });
 
-it("requires a dedicated Project and mailbox pairing for application automation", async () => {
+it("ADR 0040 §2: one mailbox updates several Projects, each rule isolated to its own Project", async () => {
   const firstProject = project;
-  const {hostId, connectionId, digest} = await confirmedAutomation();
+  const {hostId, connectionId} = await confirmedAutomation();
   project = String((await new PgProjectRepository(db.pool).create({spaceId: space, userId: owner}, {name: "Another applicant project"})).id);
   await ok(action("official_plugin.project_binding.bind", {plugin_id: "phd_application", project_id: project}));
   const {run} = await ownerConversation(hostId);
   const drafted = await proposeGmailApplicationUpdates(db.pool, config, run, space, {}, randomUUID());
   expect(drafted.modelResult.ok, JSON.stringify(drafted)).toBe(true);
-  const denied = await accept(String(drafted.modelResult.proposal_id));
-  expect(denied.statusCode).toBe(409);
-  expect(denied.body).toContain("gmail_application_mailbox_conflict");
-  expect((await db.pool.query(`SELECT project_id,gmail_connection_id FROM gmail_digests
-    WHERE space_id=$1 AND kind='application' AND status<>'ended'`, [space])).rows)
-    .toEqual([{project_id: firstProject, gmail_connection_id: connectionId}]);
-  // Simulate an overlapping legacy rule, which predates the acceptance fence.
-  const overlap = randomUUID();
-  await db.pool.query(`INSERT INTO gmail_digests
-    (id,space_id,owner_user_id,gmail_connection_id,project_id,session_id,agent_id,proposal_id,kind,status,
-     covered_until,effects,runtime_binding,created_at,updated_at)
-    SELECT $2,space_id,owner_user_id,gmail_connection_id,$3,session_id,agent_id,$4,kind,'paused',
-      covered_until,effects,runtime_binding,now(),now() FROM gmail_digests WHERE id=$1`,
-  [digest.id, overlap, project, randomUUID()]);
-  await startDueGmailDigests(db.pool, config, 20, connectionId);
-  const current = async () => (await db.pool.query('SELECT status,last_error_code,failure_count FROM gmail_digests WHERE id=$1', [digest.id])).rows[0];
-  expect(await current()).toEqual({status: "active", last_error_code: "gmail_application_mailbox_conflict", failure_count: 0});
-  await db.pool.query("UPDATE gmail_digests SET status='ended',ended_at=now() WHERE id=$1", [overlap]);
-  await db.pool.query("UPDATE gmail_digests SET retry_not_before=now()-interval '1 minute' WHERE id=$1", [digest.id]);
-  await startDueGmailDigests(db.pool, config, 20, connectionId);
-  expect(await current()).toEqual({status: "active", last_error_code: null, failure_count: 0});
+  const accepted = await accept(String(drafted.modelResult.proposal_id));
+  expect(accepted.statusCode, accepted.body).toBe(200);
+  // Many-to-many: the same mailbox now has one live rule in each Project, each with its own consent for exactly its Project.
+  const live = (await db.pool.query(`SELECT d.project_id,d.gmail_connection_id,g.project_id AS consent_project FROM gmail_digests d
+    JOIN plugin_data_grants g ON g.id=d.grant_id WHERE d.space_id=$1 AND d.kind='application' AND d.status<>'ended' ORDER BY d.created_at`, [space])).rows;
+  expect(live).toEqual([
+    {project_id: firstProject, gmail_connection_id: connectionId, consent_project: firstProject},
+    {project_id: project, gmail_connection_id: connectionId, consent_project: project},
+  ]);
 });
 
 it("is offered in conversation and exempt from the mail-read write refusal only for its owner-only tools", () => {
@@ -4076,7 +4070,10 @@ it("ADR 0035 §2: one card in a Room confirms reading, a rule digest and applica
   expect(res.statusCode, res.body).toBe(200);
   // Three separate records, each with its own consent.
   const grants = (await db.pool.query(`SELECT plugin_id,purpose FROM plugin_data_grants WHERE status='active' ORDER BY purpose`)).rows;
-  expect(grants).toEqual([{ plugin_id: "core:gmail_digest", purpose: "application_update" }, { plugin_id: "core:gmail", purpose: "on_demand_read" }, { plugin_id: "core:gmail_digest", purpose: "rule_digest" }]);
+  expect(grants).toEqual([{ plugin_id: "core:gmail_digest", purpose: "application_update" }, { plugin_id: "core:gmail", purpose: "on_demand_read" },
+    // Others work in this Project: the same card lets it keep what is organised from the mail, and says so.
+    { plugin_id: "core:gmail", purpose: "project_results" }, { plugin_id: "core:gmail_digest", purpose: "rule_digest" }]);
+  expect(card.payload_json.project_results).toBe(true);
   const digests = (await db.pool.query(`SELECT id,kind,status,session_id,notice_session_id FROM gmail_digests WHERE proposal_id=$1 ORDER BY kind`, [card.id])).rows;
   expect(digests.map((row) => [row.kind, row.status])).toEqual([["application", "active"], ["rule", "active"]]);
   expect(digests.find((row) => row.kind === "rule").session_id).toBe(room.session);
@@ -4097,7 +4094,7 @@ it("ADR 0035 §2: one card in a Room confirms reading, a rule digest and applica
   await grantRunReaders(turn, [owner, peer]);
   expect((await setGmailApplicationUpdatesStatus(db.pool, turn, space, { digest_id: application, status: "paused" }, config)).modelResult).toMatchObject({ ok: true });
   expect((await db.pool.query(`SELECT kind,status FROM gmail_digests WHERE proposal_id=$1 ORDER BY kind`, [card.id])).rows).toEqual([{ kind: "application", status: "paused" }, { kind: "rule", status: "active" }]);
-  expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE status='active' AND plugin_id='core:gmail'`)).rows[0].n).toBe(1);
+  expect((await db.pool.query(`SELECT purpose FROM plugin_data_grants WHERE status='active' AND plugin_id='core:gmail' ORDER BY purpose`)).rows.map((row) => row.purpose)).toEqual(["on_demand_read", "project_results"]);
   void connectionId;
 });
 
@@ -4181,8 +4178,8 @@ it.each(["Connector", "owner card"] as const)("shares Gmail read access once wit
   expect(personal).toMatchObject({ owner_user_id: owner, mailboxes: [{ connection: { id: connectionId } }] });
   const connected_at = personal.mailboxes[0].connection.connected_at;
   const foreign = `${connector}/${connectionId}`;
-  const change = (allow: string[], revoke: string[]) => app.inject({
-    method: "PUT", url: foreign + "/projects", payload: { connected_at, share_with_project_members: true, allow, revoke },
+  const change = (allow: string[], revoke: string[], members: { allow_member_reads?: string[]; revoke_member_reads?: string[] } = {}) => app.inject({
+    method: "PUT", url: foreign + "/projects", payload: { connected_at, share_project_results: true, allow, revoke, ...members },
   });
   if (entry === "Connector") {
     const { PluginDataGrantRepository } = await import("../src/modules/plugins/dataGrantRepository.js");
@@ -4194,8 +4191,25 @@ it.each(["Connector", "owner card"] as const)("shares Gmail read access once wit
       method: "PUT", url: foreign + "/projects", payload: { connected_at, allow: [project], revoke: [] },
     })).statusCode).toBe(422);
     expect((await memberTurn(ownerRun, peer, peerSession, [tool])).offered).not.toContain(tool);
+    // An earlier consent to read alone is not the authorization; it is shown for what it is until the owner gives one.
     expect((await change([project], [])).statusCode).toBe(204);
     expect((await change([project], [])).statusCode).toBe(204);
+    const mailbox = async () => (await app.inject(connector)).json().mailboxes[0];
+    expect(await mailbox()).toMatchObject({ project_ids: [project], owner_only_project_ids: [], member_read_project_ids: [] });
+    expect((await db.pool.query(`SELECT purpose,count(*)::int AS n FROM plugin_data_grants WHERE status='active' AND connection_id=$1 GROUP BY 1 ORDER BY 1`, [connectionId])).rows)
+      .toEqual([{ purpose: "on_demand_read", n: 1 }, { purpose: "project_results", n: 1 }]);
+    // It opens no mail to anybody: members search and read the original messages only by the owner's separate permission.
+    expect((await memberTurn(ownerRun, peer, peerSession, [tool])).offered).not.toContain(tool);
+    expect((await change([], [], { allow_member_reads: [project] })).statusCode).toBe(422);
+    expect((await change([project], [], { allow_member_reads: [project], revoke_member_reads: [project] })).statusCode).toBe(422);
+    expect((await change([project], [], { allow_member_reads: [project] })).statusCode).toBe(204);
+    expect((await change([project], [])).statusCode).toBe(204);
+    expect(await mailbox()).toMatchObject({ project_ids: [project], member_read_project_ids: [project] });
+    // Withdrawing it leaves the authorization itself.
+    expect((await change([], [], { revoke_member_reads: [project] })).statusCode).toBe(204);
+    expect(await mailbox()).toMatchObject({ project_ids: [project], member_read_project_ids: [] });
+    expect((await memberTurn(ownerRun, peer, peerSession, [tool])).offered).not.toContain(tool);
+    expect((await change([project], [], { allow_member_reads: [project] })).statusCode).toBe(204);
   } else {
     const proposal = await proposeGmailDelegation(db.pool, ownerRun, space, { project_wide: true }, randomUUID());
     expect(proposal.modelResult).toMatchObject({ ok: true });
@@ -4205,8 +4219,9 @@ it.each(["Connector", "owner card"] as const)("shares Gmail read access once wit
     as(owner);
     expect((await accept(String(proposal.modelResult.proposal_id))).statusCode).toBe(200);
   }
-  expect((await app.inject(connector)).json().mailboxes[0]).toMatchObject({ project_ids: [project], owner_only_project_ids: [] });
-  const [grant] = await listGmailDelegations(db.pool, { spaceId: space, userId: owner });
+  // The reading card gives members the mail and nothing else: what is organised from it needs the authorization itself.
+  expect((await app.inject(connector)).json().mailboxes[0]).toMatchObject({ project_ids: entry === "Connector" ? [project] : [], member_read_project_ids: [project], owner_only_project_ids: [] });
+  const grant = (await listGmailDelegations(db.pool, { spaceId: space, userId: owner })).find((row) => row.status === "active");
   expect(grant).toMatchObject({ grantee_user_id: null, query_scope: null });
   expect((await proposeGmailDelegation(db.pool, ownerRun, space, { project_wide: true }, randomUUID())).modelResult).toMatchObject({ already_allowed: true });
 
@@ -4791,7 +4806,7 @@ it("ADR 0035 §4: the owner lets one Project member read within a scope on one c
   beforeGoogle = async (url) => {
     if (!new URL(url).pathname.endsWith("/messages")) return;
     beforeGoogle = null;
-    await new PgProjectRepository(db.pool).removeMember({ spaceId: space, userId: owner }, project, peer);
+    await new PgProjectRepository(db.pool).removeMember({ spaceId: space, userId: owner }, project, peer, endProjectDataConsents);
   };
   const removed = await toolCall(await loadRunRow(fourth.id), "source.gmail.delegated.read", { query: "interview", max_messages: 1 }) as OperationToolResponse;
   expect(removed.httpStatus).not.toBe(200);
@@ -5584,6 +5599,25 @@ it("ADR 0035 §2: a live digest is reused only for this conversation, time, time
   expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digests WHERE status<>'ended'`)).rows[0].n).toBe(0);
 });
 
+it("ADR 0033 §2: what the Project may keep from the mail is its own part of the card, asked once, and opens no mail to anybody", async () => {
+  await connect();
+  const { run } = await ownerConversation();
+  const setup = (input: Record<string, unknown>) => proposeGmailSetup(db.pool, config, run, space, input as never, randomUUID());
+  const drafted = await setup({ share_results: true });
+  expect(drafted.modelResult, JSON.stringify(drafted)).toMatchObject({ ok: true, reused: [] });
+  const card = (await db.pool.query(`SELECT * FROM proposals WHERE id=$1`, [drafted.modelResult.proposal_id])).rows[0];
+  expect(card.payload_json).toMatchObject({ project_results: true, parts: [] });
+  as(peer);
+  expect((await accept(card.id)).statusCode).toBe(404);
+  as(owner);
+  expect((await accept(card.id)).statusCode).toBe(200);
+  const purposes = async () => (await db.pool.query(`SELECT purpose FROM plugin_data_grants WHERE status='active' AND plugin_id='core:gmail' ORDER BY purpose`)).rows.map(row => row.purpose);
+  expect(await purposes()).toEqual(["on_demand_read", "project_results"]);
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_read_delegations WHERE status='active'`)).rows[0].n).toBe(0);
+  expect((await setup({ read: true, share_results: true })).modelResult).toMatchObject({ ok: true, already_allowed: ["read", "share_results"] });
+  expect(await purposes()).toEqual(["on_demand_read", "project_results"]);
+});
+
 it("ADR 0035 §2: two cards changing one digest in place are bound to the version they were drafted against: accepted out of order, the older never overwrites the newer", async () => {
   await connect();
   const { run: privateRun, session: privateSession } = await ownerConversation();
@@ -5701,7 +5735,7 @@ async function privateMemberTurn(user: string, inProject: string | null = projec
   return id;
 }
 
-it("ADR 0034 §8: Project readers see a shared automation's status, editors pause and resume it under its live consent, the rest stays the owner's", async () => {
+it("ADR 0034 §8, ADR 0040 §1: Project readers see a member's own rule that posts to the Project; only its owner changes it, wherever it posts", async () => {
   // A read-only member of the Project (added before any Gmail consent exists), a Space member outside it, and another
   // Project the editor `peer` owns.
   const viewer = randomUUID(), outsider = randomUUID();
@@ -5735,15 +5769,22 @@ it("ADR 0034 §8: Project readers see a shared automation's status, editors paus
   expect(seen.body).not.toContain("mail.google.com");
   const viewerPause = await setStatus("paused");
   expect(viewerPause.statusCode, viewerPause.body).toBe(409);
-  expect(viewerPause.json().error.metadata.code).toBe("gmail_digest_project_edit_required");
+  expect(viewerPause.json().error.metadata.code).toBe("gmail_digest_owner_only");
   // Someone outside the Project sees nothing of it.
   as(outsider);
   expect((await list()).statusCode).toBe(404);
   expect((await setStatus("paused")).statusCode).toBe(404);
 
-  // An editor who does not own the mailbox pauses it and resumes it under the same live consent: no new authorization.
+  // Posting to a Room of the Project does not make it the Project's: an editor who does not own the mailbox sees it
+  // (personal, manage refused with its reason) and cannot change it. Its owner pauses and resumes it under the same live consent.
   as(peer);
-  expect((await list()).json().data.automations[0]).toMatchObject({ can_pause: true, can_resume: false });
+  expect((await list()).json().data.automations[0]).toMatchObject({ ownership: "personal", waiting_on: null, can_pause: false, can_resume: false, can_stop: false,
+    authority: { ownership: "personal", manage: { allowed: false, reason: "personal_owner_only", next_step: "ask_resource_owner" } } });
+  const editorPause = await setStatus("paused");
+  expect(editorPause.statusCode, editorPause.body).toBe(409);
+  expect(editorPause.json().error.metadata.code).toBe("gmail_digest_owner_only");
+  as(owner);
+  expect((await list()).json().data.automations[0]).toMatchObject({ ownership: "personal", can_pause: true, can_resume: false });
   expect(await ok(setStatus("paused"))).toEqual({ digest_id: digest.id, project_id: project, status: "paused" });
   expect(await row()).toMatchObject({ status: "paused", last_error_code: null });
   expect((await list()).json().data.automations[0]).toMatchObject({ status: "paused", can_pause: false, can_resume: true });
@@ -5767,6 +5808,7 @@ it("ADR 0034 §8: Project readers see a shared automation's status, editors paus
   expect((await list(other)).json().data.automations).toEqual([]);
 
   // A rule paused for a reason resumes only on the owner's new card; pausing it again keeps that reason.
+  as(owner);
   await db.pool.query(`UPDATE gmail_digests SET status='paused',last_error_code='gmail_digest_run_failed' WHERE id=$1`, [digest.id]);
   expect((await list()).json().data.automations[0]).toMatchObject({ status: "paused", last_error_code: "gmail_digest_run_failed", can_resume: false });
   const blocked = await setStatus("active");
@@ -5779,16 +5821,15 @@ it("ADR 0034 §8: Project readers see a shared automation's status, editors paus
   // The same rules in an Agent turn of each member: content-free status, pause and resume, never ending another's rule.
   const peerTurn = await privateMemberTurn(peer), viewerTurn = await privateMemberTurn(viewer);
   const peerListing = await listGmailApplicationUpdates(db.pool, config, peerTurn, space);
-  expect(peerListing.modelResult).toMatchObject({ ok: true, automations: [], project_automations: [expect.objectContaining({ digest_id: digest.id, can_pause: true })],
+  expect(peerListing.modelResult).toMatchObject({ ok: true, automations: [], project_automations: [expect.objectContaining({ digest_id: digest.id, can_pause: false })],
     next_step: expect.stringContaining("Connectors → Gmail → Manage Project access") });
   expect(JSON.stringify(peerListing.modelResult)).not.toContain("owner@gmail.example");
   expect(JSON.stringify(peerListing.modelResult)).not.toContain("mail.google.com");
   expect((await setGmailApplicationUpdatesStatus(db.pool, peerTurn, space, { digest_id: digest.id, status: "ended" }, config)).modelResult).toMatchObject({ ok: false, error: "gmail_digest_owner_only" });
-  expect((await setGmailApplicationUpdatesStatus(db.pool, peerTurn, space, { digest_id: digest.id, status: "paused" }, config)).modelResult).toMatchObject({ ok: true, status: "paused" });
-  expect((await setGmailApplicationUpdatesStatus(db.pool, peerTurn, space, { digest_id: digest.id, status: "active" }, config)).modelResult).toMatchObject({ ok: true, status: "active" });
+  expect((await setGmailApplicationUpdatesStatus(db.pool, peerTurn, space, { digest_id: digest.id, status: "paused" }, config)).modelResult).toMatchObject({ ok: false, error: "gmail_digest_owner_only" });
   expect((await listGmailApplicationUpdates(db.pool, config, viewerTurn, space)).modelResult).toMatchObject({ ok: true, project_automations: [expect.objectContaining({ can_pause: false, can_resume: false })] });
   expect((await setGmailApplicationUpdatesStatus(db.pool, viewerTurn, space, { digest_id: digest.id, status: "paused" }, config)).modelResult)
-    .toMatchObject({ ok: false, error: "gmail_digest_project_edit_required" });
+    .toMatchObject({ ok: false, error: "gmail_digest_owner_only" });
   expect(await row()).toMatchObject({ status: "active", grant_id: before.grant });
 
   // A private rule stays the owner's: not listed to the Project, not changed by an editor, resumed only on a card.
@@ -5806,20 +5847,21 @@ it("ADR 0034 §8: Project readers see a shared automation's status, editors paus
   expect((await action("source.gmail.digest.set_status", { digest_id: digest.id, status: "active" })).statusCode).toBe(409);
   await db.pool.query(`UPDATE gmail_digests SET notice_session_id=$2 WHERE id=$1`, [digest.id, room.session]);
 
-  // Once the owner revokes access, no one sees or resumes it under the ended consent.
+  // Once the owner revokes access, no one sees it, and its owner cannot resume it under the ended consent either.
   await ok(action("source.gmail.connection.disconnect", { connection_id: connectionId }));
   as(peer);
   expect((await list()).json().data.automations).toEqual([]);
+  as(owner);
   const revoked = await setStatus("active");
   expect(revoked.statusCode, revoked.body).toBe(409);
   expect(["gmail_digest_consent_ended", "gmail_reauth_required"]).toContain(revoked.json().error.metadata.code);
-  expect((await setGmailApplicationUpdatesStatus(db.pool, peerTurn, space, { digest_id: digest.id, status: "active" }, config)).modelResult).toMatchObject({ ok: false, error: "gmail_digest_consent_ended" });
+  expect((await setGmailApplicationUpdatesStatus(db.pool, ownerTurnId, space, { digest_id: digest.id, status: "active" }, config)).modelResult).toMatchObject({ ok: false });
   expect((await row()).status).not.toBe("active");
   expect(await grants()).toBe(before.grants);
   as(owner);
 });
 
-it("ADR 0039 §2–3: another Project editor changes a shared rule's missed-mail check in place, without a card or the mailbox, as themselves", async () => {
+it("ADR 0040 §1: a member's own rule posting to the Project is changed in place only by its owner; editors and readers are refused, nothing changes", async () => {
   const viewer = randomUUID(), outsider = randomUUID();
   await seedSpaceMember(db.pool, { space, user: viewer });
   await seedSpaceMember(db.pool, { space, user: outsider });
@@ -5843,34 +5885,35 @@ it("ADR 0039 §2–3: another Project editor changes a shared rule's missed-mail
   const setSchedule = (fallback_check: Record<string, unknown>) => action("source.gmail.application_updates.project_set_schedule", { project_id: project, digest_id: digest.id, fallback_check });
   const DAILY_0730 = { mode: "daily", local_time: "07:30", time_zone: "Europe/Berlin" };
 
-  // A read-only member and someone outside the Project cannot change it.
+  // A read-only member, an editor who does not own the mailbox and someone outside the Project cannot change it.
   as(viewer);
   const refused = await setSchedule(DAILY_0730);
   expect(refused.statusCode, refused.body).toBe(409);
-  expect(refused.json().error.metadata.code).toBe("gmail_digest_project_edit_required");
+  expect(refused.json().error.metadata.code).toBe("gmail_digest_owner_only");
+  as(peer);
+  const editor = await setSchedule(DAILY_0730);
+  expect(editor.statusCode, editor.body).toBe(409);
+  expect(editor.json().error.metadata.code).toBe("gmail_digest_owner_only");
   as(outsider);
   expect((await setSchedule(DAILY_0730)).statusCode).toBe(404);
   expect(await stored()).toEqual(before.row);
 
-  // The editor who does not own the mailbox: applied at once, only the check; push, consent, card, Agent and facts stay.
-  as(peer);
+  // The owner: applied at once, only the check; push, consent, Agent and facts stay, and their older card is outdated.
+  as(owner);
   const changed = await setSchedule(DAILY_0730);
   expect(changed.statusCode, changed.body).toBe(200);
   expect(changed.json().data).toEqual({ digest_id: digest.id, project_id: project, status: "active", changed: true, description: expect.stringContaining("07:30") });
-  expect(changed.body).not.toContain("owner@gmail.example");
   const after = await stored();
   expect(after).toMatchObject({ ...before.row, local_time: "07:30", time_zone: "Europe/Berlin", catch_up_next_at: expect.anything(), schedule_revision: before.row.schedule_revision + 1 });
   expect(new Date(after.catch_up_next_at).getTime()).toBe(nextScheduleSlot({ kind: "calendar", times: ["07:30"], timezone: "Europe/Berlin" } as never, new Date(after.catch_up_next_at.getTime() - 1))!.getTime());
   expect(await mailbox()).toEqual(before.mailbox);
   expect(await counts()).toEqual(before.counts);
-  // The same request again changes nothing; the owner's older card is now outdated.
   expect((await ok(setSchedule(DAILY_0730)))).toMatchObject({ changed: false });
   expect((await stored()).schedule_revision).toBe(after.schedule_revision);
-  as(owner);
   expect((await accept(ownerCard)).statusCode).toBe(409);
   expect((await stored()).local_time).toBe("07:30");
 
-  // The editor's Agent turn in their own conversation of the Project: the schedule tool applies it the same way.
+  // An editor's or a reader's Agent turn: the schedule tools refuse the same way and change nothing.
   const peerTurn = await privateMemberTurn(peer), viewerTurn = await privateMemberTurn(viewer);
   const scheduleGrants = ["schedule.update", "schedule.set_status", "schedule.run_now"].map((action_id) => ({ action_id, approval_behavior: "none", side_effecting: true }));
   const toolOf = async (runId: string) => {
@@ -5878,36 +5921,24 @@ it("ADR 0039 §2–3: another Project editor changes a shared rule's missed-mail
         COALESCE(permission_snapshot_json->'tool_grants','[]'::jsonb)||$2::jsonb) WHERE id=$1 RETURNING *`, [runId, JSON.stringify(scheduleGrants)])).rows[0];
     return async (name: string, args: object) => await new CliAgentToolTransport(config).call(runRow, { name, id: randomUUID(), arguments: args }) as any;
   };
-  const peerTool = await toolOf(peerTurn);
-  const viaTool = await peerTool("schedule.update", { category: "gmail_application_update", id: digest.id, schedule: { kind: "interval", every_minutes: 120 } });
-  expect(viaTool.httpStatus, JSON.stringify(viaTool.body)).toBe(200);
-  expect(viaTool.body.data).toMatchObject({ category: "gmail_application_update", status: "active", title: "Automatic application updates from Gmail", next_run_at: null });
-  expect(viaTool.body.data.confirmation).toBeUndefined();
-  expect(JSON.stringify(viaTool.body)).not.toContain("owner@gmail.example");
-  expect((await stored()).catch_up_schedule).toMatchObject({ kind: "interval", every_minutes: 120 });
-  expect(await counts()).toEqual(before.counts);
-  // Run now and pause/resume stay the Project's controls for the editor.
-  expect((await peerTool("schedule.run_now", { category: "gmail_application_update", id: digest.id })).httpStatus).toBe(200);
-  expect((await peerTool("schedule.set_status", { category: "gmail_application_update", id: digest.id, status: "paused" })).body.data).toMatchObject({ status: "paused" });
-  expect((await peerTool("schedule.set_status", { category: "gmail_application_update", id: digest.id, status: "active" })).body.data).toMatchObject({ status: "active" });
-  const viewerTool = await toolOf(viewerTurn);
-  const viewerTry = await viewerTool("schedule.update", { category: "gmail_application_update", id: digest.id, schedule: { kind: "interval", every_minutes: 30 } });
-  expect(viewerTry.httpStatus, JSON.stringify(viewerTry.body)).toBe(409);
-  expect(JSON.stringify(viewerTry.body)).toContain("schedule_not_manager");
+  for (const turn of [peerTurn, viewerTurn]) {
+    const tool = await toolOf(turn);
+    const tried = await tool("schedule.update", { category: "gmail_application_update", id: digest.id, schedule: { kind: "interval", every_minutes: 30 } });
+    expect(tried.httpStatus, JSON.stringify(tried.body)).toBe(409);
+    expect(JSON.stringify(tried.body)).toContain("schedule_not_manager");
+    expect(JSON.stringify(tried.body)).not.toContain("owner@gmail.example");
+    const paused = await tool("schedule.set_status", { category: "gmail_application_update", id: digest.id, status: "paused" });
+    expect(paused.httpStatus, JSON.stringify(paused.body)).toBe(409);
+  }
+  expect((await stored()).local_time).toBe("07:30");
+  expect((await stored()).status).toBe("active");
 
-  // Leaving the Project ends it at once; once the owner revokes access no one changes it under the ended consent.
-  await db.pool.query(`UPDATE project_members SET status='revoked' WHERE project_id=$1 AND user_id=$2`, [project, peer]);
-  as(peer);
-  expect((await setSchedule({ mode: "frequent" })).statusCode).toBe(404);
-  await db.pool.query(`UPDATE project_members SET status='active' WHERE project_id=$1 AND user_id=$2`, [project, peer]);
-  as(owner);
+  // Once the owner revokes access, nobody changes it under the ended consent, its owner included.
   await ok(action("source.gmail.connection.disconnect", { connection_id: connectionId }));
-  as(peer);
   const ended = await setSchedule({ mode: "frequent" });
   expect(ended.statusCode, ended.body).toBe(409);
   expect(["gmail_digest_consent_ended", "gmail_reauth_required"]).toContain(ended.json().error.metadata.code);
-  expect((await stored()).catch_up_schedule).toMatchObject({ kind: "interval", every_minutes: 120 });
-  as(owner);
+  expect((await stored()).local_time).toBe("07:30");
 });
 
 it("requires a per-message decision, retries only missing work, then keeps omissions for review", async () => {
@@ -6114,6 +6145,271 @@ it(interruptionJourney, { timeout: 120_000 }, async () => {
   });
 });
 
+it(workJourney, { timeout: 240_000 }, async () => {
+  const reader = randomUUID();
+  await seedSpaceMember(db.pool, { space, user: reader });
+  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, reader]);
+  for (const user of [peer, reader]) await withTransaction(db.pool, (tx) => pluginServiceFor(config).enablePlugin(tx, "phd_application", space, user, {}));
+  await db.pool.query(`UPDATE users SET display_name=CASE id WHEN $1 THEN 'Olive Owner' WHEN $2 THEN 'Pat Editor' WHEN $3 THEN 'Rae Reader' END WHERE id IN ($1,$2,$3)`, [owner, peer, reader]);
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  // Three mailboxes, each offered to the Project by its own owner: the Project owner's, the editor's and the reader's.
+  const mailboxes: Record<string, string> = {};
+  let hostId: string | undefined;
+  for (const [user, email] of [[owner, "owner@gmail.example"], [peer, "editor@gmail.example"], [reader, "reader@gmail.example"]] as const) {
+    as(user);
+    google.profileEmail = email;
+    mailboxes[user] = await connect();
+    hostId = (await ownerConversation(hostId, user)).hostId;
+    await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailboxes[user], purposes: ["application_update"], member_scope: "future", max_tasks: 3 }));
+  }
+  await mainlineConversation();
+  const rules = async () => (await db.pool.query(`SELECT id,owner_user_id,ownership,status,created_by_user_id,local_time,time_zone,run_requested_at,catch_up_next_at,gmail_connection_id
+    FROM gmail_digests WHERE project_id=$1 AND kind='application' ORDER BY created_at`, [project])).rows;
+  const emails = ["owner@gmail.example", "editor@gmail.example", "reader@gmail.example"];
+  const own: Record<string, string> = { [owner]: emails[0]!, [peer]: emails[1]!, [reader]: emails[2]! };
+  const shots = process.env.WORK_CENTER_SCREENSHOTS ?? "/tmp/rainver-work-center";
+  mkdirSync(shots, { recursive: true });
+  const { withApplicationDesk } = await import("./support/applicationDesk.js");
+  const base = config.frontendUrl;
+  const { signedInPerson } = await import("./support/builtWeb.js");
+  // The signed-in person follows `as()`: the shell's identity is the same person the backend authenticates.
+  let current = peer;
+  const names: Record<string, string> = { [owner]: "Olive Owner", [peer]: "Pat Editor", [reader]: "Rae Reader" };
+  const answers = {
+    ...signedInPerson(() => ({ userId: current, spaceId: space, spaceType: "team", role: current === owner ? "owner" : "member", displayName: names[current] })),
+    // The Automations page's own list of Automation records is not under test here (none exist): served empty. The
+    // automation center above it reads and acts through the real backend.
+    [`/api/v1/spaces/${space}/automations`]: () => ({ body: [] }),
+    // The page's Agent and workflow-template pickers are not under test either (no Agents or templates module here).
+    "/api/v1/agents": () => ({ body: [] }),
+    "/api/v1/evolution/assets": () => ({ body: [] }),
+  };
+  await withApplicationDesk(app, base, space, owner, project, async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e: Error) => errors.push(e.message));
+    page.on("response", async (r: any) => { if (r.url().includes("/api/v1/") && r.status() >= 500) console.error("HTTP", r.request().method(), r.url().replace(/^.*\/api\/v1/, ""), r.status(), (await r.text().catch(() => "")).slice(0, 600)); });
+    const signIn = (user: string) => { current = user; as(user); };
+    const board = `${base}/spaces/${space}/apply/projects/${project}/board`;
+    const center = `${base}/spaces/${space}/automations?project=${project}`;
+    const updates = page.locator("#gmail-application-updates");
+    const fail = (name: string) => async (error: unknown) => { await page.screenshot({ path: join(shots, `${name}-failed.png`), fullPage: true }); throw new Error(`${name}: ${String(error)}\n${(await page.locator("body").innerText()).slice(0, 3000)}`); };
+    const private_ = async () => { const body = await page.locator("body").innerText(); for (const email of emails) if (email !== own[current]) expect(body, email).not.toContain(email); };
+
+    // 1. The editor: their own offer and the Project owner's are usable; the reader's is not offered for rules.
+    signIn(peer);
+    await page.goto(`${board}#gmail-application-updates`);
+    await updates.getByRole("button", { name: "New Project rule" }).click().catch(fail("editor-board"));
+    const form = updates.getByRole("form", { name: "New Project rule" });
+    await form.getByRole("button", { name: "Mailbox offered to this Project" }).click();
+    const options = page.getByRole("option");
+    await options.first().waitFor();
+    const labels = await options.allInnerTexts();
+    expect(labels.some((l: string) => l.includes("Pat Editor"))).toBe(true);
+    expect(labels.some((l: string) => l.includes("Olive Owner"))).toBe(true);
+    // A reader's offer is usable by the Project's editors (never by the reader, below): ADR 0040 §2.
+    expect(labels.some((l: string) => l.includes("Rae Reader"))).toBe(true);
+    // Only the viewer's own address may appear (their own offer); other members' mailboxes show a marker and the owner's name.
+    for (const label of labels) for (const email of emails.filter((e) => e !== "editor@gmail.example")) expect(label).not.toContain(email);
+    // Pick the Project owner's mailbox (another member's offer), once a day at 07:30, and set it up.
+    await options.filter({ hasText: "Olive Owner" }).click();
+    await form.getByRole("button", { name: "Looking for missed mail" }).click();
+    await page.getByRole("option", { name: "Once a day" }).click();
+    await form.locator('input[type="time"]').fill("07:30");
+    await form.getByRole("button", { name: "Set up" }).click();
+    await updates.getByText(/^Set up\. It runs on the owner's offer/).waitFor().catch(fail("editor-created"));
+    let [rule] = await rules();
+    expect(rule).toMatchObject({ owner_user_id: owner, ownership: "project", status: "active", created_by_user_id: peer, local_time: "07:30", gmail_connection_id: mailboxes[owner] });
+    await private_();
+    await page.screenshot({ path: join(shots, "en-desktop-default-board-editor.png"), fullPage: true });
+
+    // 2. Reschedule, pause, resume and check now on the Project page; a refresh shows the stored state.
+    const item = updates.getByRole("listitem").filter({ hasText: "The Project's rule" }).first();
+    await item.getByRole("button", { name: "Change" }).click();
+    const schedule = item.getByRole("form", { name: "Looking for missed mail" });
+    await schedule.locator('input[type="time"]').fill("09:15");
+    await schedule.getByRole("button", { name: "Save schedule" }).click();
+    await until(async () => (await rules())[0].local_time === "09:15", "rescheduled from the page");
+    await item.getByRole("button", { name: "Close" }).click().catch(() => undefined);
+    await item.getByRole("button", { name: "Pause", exact: true }).click();
+    await until(async () => (await rules())[0].status === "paused", "paused from the page");
+    await page.reload();
+    await updates.getByRole("listitem").filter({ hasText: "The Project's rule" }).first().getByRole("button", { name: "Resume", exact: true }).click().catch(fail("editor-resume"));
+    await until(async () => (await rules())[0].status === "active", "resumed from the page");
+    const slot = (await rules())[0].catch_up_next_at;
+    await page.reload();
+    await updates.getByRole("listitem").filter({ hasText: "The Project's rule" }).first().getByRole("button", { name: "Check now", exact: true }).click().catch(fail("editor-check"));
+    await updates.getByText(/One check was requested/).waitFor().catch(fail("editor-checked"));
+    [rule] = await rules();
+    expect(rule.run_requested_at).not.toBeNull();
+    expect(String(rule.catch_up_next_at)).toBe(String(slot));
+    // The worker takes the requested check and finishes it on the owner's mailbox (simulated Gmail, nothing found).
+    expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+    await finishCatchUp(mailboxes[owner]!, rule.id);
+    expect((await rules())[0].run_requested_at).toBeNull();
+    expect(String((await rules())[0].catch_up_next_at)).toBe(String(slot));
+
+    // 3. The automation center, scoped from the Project: the same rule, the same decision, acting through work.center.control.
+    await page.goto(center);
+    const card = page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first();
+    await card.waitFor().catch(fail("center-editor"));
+    const projectName = (await db.pool.query(`SELECT name FROM projects WHERE id=$1`, [project])).rows[0].name as string;
+    await page.getByText(new RegExp(`Showing the work of ${projectName}\\.`)).waitFor().catch(fail("center-project-name"));
+    expect(await page.getByText("Could not load automations.").count()).toBe(0);
+    // The Project's, on a schedule only: this instance has no Gmail push, so new mail reaches it by its checks.
+    await card.getByText(/· Project · On a schedule/).waitFor();
+    expect(await card.getByText(/On arrival and on a schedule/).count()).toBe(0);
+    // Its history, from the server to this editor: the finished manual check, nothing found.
+    await card.getByRole("button", { name: "History (1)", exact: true }).click().catch(fail("center-history"));
+    const history = card.getByTestId("work-history");
+    await history.getByText("Manual check", { exact: true }).waitFor().catch(fail("center-history-entry"));
+    await history.getByText("Checked: nothing to record", { exact: true }).waitFor();
+    // A check asked from the center that the worker has started, then paused there: the pause ends that run at once,
+    // unanswered (never left running, never a success), and the history says so after a refresh.
+    await card.getByRole("button", { name: "Check now", exact: true }).click().catch(fail("center-check"));
+    await until(async () => (await rules())[0].run_requested_at !== null, "checked from the center");
+    expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+    await page.reload();
+    const running = page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first();
+    await running.getByRole("button", { name: "History (2)", exact: true }).click().catch(fail("center-history-running"));
+    await running.getByTestId("work-history").getByText("Running", { exact: true }).waitFor().catch(fail("center-history-running-entry"));
+    await running.getByRole("button", { name: "Pause", exact: true }).click();
+    await until(async () => (await rules())[0].status === "paused", "paused from the center");
+    await page.getByText("Paused.", { exact: true }).waitFor();
+    expect((await db.pool.query(`SELECT stage,outcome FROM work_run_records WHERE item_id=$1 AND run_key LIKE 'gmail_catch_up:%' ORDER BY started_at`, [(await rules())[0].id])).rows)
+      .toEqual([{ stage: "finished", outcome: "no_match" }, { stage: "finished", outcome: "unverified" }]);
+    expect((await catchUpRow((await rules())[0].id)).catch_up_started_at).toBeNull();
+    await page.reload();
+    const stopped = page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first();
+    await stopped.getByRole("button", { name: "History (2)", exact: true }).click().catch(fail("center-history-stopped"));
+    await stopped.getByTestId("work-history").getByText("Ended without evidence", { exact: true }).waitFor().catch(fail("center-history-stopped-entry"));
+    expect(await stopped.getByTestId("work-history").getByText("Running", { exact: true }).count()).toBe(0);
+    await page.screenshot({ path: join(shots, "en-desktop-default-center-history.png"), fullPage: true });
+    await page.reload();
+    await page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first().getByRole("button", { name: "Resume", exact: true }).click().catch(fail("center-resume"));
+    await until(async () => (await rules())[0].status === "active", "resumed from the center");
+    await private_();
+    await page.screenshot({ path: join(shots, "en-desktop-default-center-editor.png"), fullPage: true });
+    // How new mail reaches it, as this instance does it (no Gmail push here), and its stored rule in the time dialog:
+    // the 09:15 set on the Project page in its own zone, never a default.
+    const resumed = page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first();
+    await resumed.getByTestId("work-push").getByText(/Gmail push is not set up here/).waitFor().catch(fail("center-push"));
+    await resumed.getByRole("button", { name: "Change time", exact: true }).click().catch(fail("center-retime"));
+    const retime = resumed.getByRole("form", { name: "Change its time rule" });
+    await retime.getByText(/^Now: .*09:15/).waitFor().catch(fail("center-retime-current"));
+    expect(await retime.getByLabel("Times (HH:MM, comma-separated)").inputValue()).toBe("09:15");
+    const zone = String((await rules())[0].time_zone);
+    expect(await retime.getByLabel("Time zone").inputValue()).toBe(zone);
+    expect(await resumed.getByTestId("work-rule-unknown").count()).toBe(0);
+    await page.screenshot({ path: join(shots, "en-desktop-default-center-retime.png"), fullPage: true });
+    // A new time from the center moves the same rule in place.
+    await retime.getByLabel("Times (HH:MM, comma-separated)").fill("10:40");
+    await retime.getByRole("button", { name: "Apply" }).click();
+    // Within the owner's offer it applies at once, as the time rule the center sent (its zone kept).
+    await until(async () => JSON.stringify((await db.pool.query(`SELECT catch_up_schedule FROM gmail_digests WHERE id=$1`, [(await rules())[0].id])).rows[0].catch_up_schedule)
+      === JSON.stringify({ kind: "calendar", times: ["10:40"], timezone: zone }), "rescheduled from the center");
+    expect((await rules()).length).toBe(1);
+
+    // 4. The reader: sees the rule and why they cannot change it, on the Project page and in the center; nothing to press.
+    signIn(reader);
+    await page.goto(`${board}#gmail-application-updates`);
+    const readerItem = updates.getByRole("listitem").filter({ hasText: "The Project's rule" }).first();
+    await readerItem.waitFor().catch(fail("reader-board"));
+    for (const name of ["Pause", "Resume", "Check now", "Change", "Stop"]) expect(await readerItem.getByRole("button", { name, exact: true }).count()).toBe(0);
+    expect(await updates.getByRole("button", { name: "New Project rule" }).count()).toBe(0);
+    await private_();
+    await page.goto(center);
+    const readerCard = page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first();
+    await readerCard.getByText(/You cannot change it: only the Project’s editors manage it\. Ask an editor of the Project\./).waitFor().catch(fail("reader-center"));
+    for (const name of ["Pause", "Resume", "Check now", "Change time"]) expect(await readerCard.getByRole("button", { name, exact: true }).count()).toBe(0);
+    // Readers get its safe state and result, never its run history or stored rule; and still a next time, not "no rule".
+    expect(await readerCard.getByRole("button", { name: /^History/ }).count()).toBe(0);
+    expect(await readerCard.getByText(/has no time rule/i).count()).toBe(0);
+    await page.screenshot({ path: join(shots, "en-desktop-default-center-reader.png"), fullPage: true });
+    // The reader's Space-wide center lists it too (once, with its Project), the same way.
+    await page.goto(`${base}/spaces/${space}/automations`);
+    const readerGlobal = page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]');
+    await readerGlobal.first().waitFor().catch(fail("reader-global"));
+    expect(await readerGlobal.count()).toBe(1);
+    for (const name of ["Pause", "Resume", "Check now", "Change time"]) expect(await readerGlobal.getByRole("button", { name, exact: true }).count()).toBe(0);
+    expect(await readerGlobal.getByRole("button", { name: /^History/ }).count()).toBe(0);
+    // Their own PhD reminders only (the editor has theirs too, never listed here).
+    expect(await page.locator('[data-testid="work-center-item"][data-category="phd_reminders"]').count()).toBe(1);
+    await private_();
+
+    // 4b. A member who leaves the Project loses it from their Space-wide center at once (no notice, no mailbox owner).
+    const leaver = randomUUID();
+    await seedSpaceMember(db.pool, { space, user: leaver });
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), space, project, leaver]);
+    names[leaver] = "Lee Leaver";
+    own[leaver] = "";
+    signIn(leaver);
+    await page.goto(`${base}/spaces/${space}/automations`);
+    await page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first().waitFor().catch(fail("leaver-global"));
+    await db.pool.query(`UPDATE project_members SET status='revoked',updated_at=now() WHERE project_id=$1 AND user_id=$2`, [project, leaver]);
+    await page.reload();
+    await page.getByRole("heading").first().waitFor();
+    await until(async () => (await page.locator('[data-testid="work-center-item"]').count()) === 0 || (await page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').count()) === 0, "gone from the leaver's center");
+    expect(await page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').count()).toBe(0);
+    await private_();
+    await page.screenshot({ path: join(shots, "en-desktop-default-global-leaver.png"), fullPage: true });
+
+    // 5. Locales, themes and widths of both surfaces, as the editor.
+    signIn(peer);
+    for (const [locale, width, height, theme] of [["zh-CN", 390, 844, "dark"], ["zh-CN", 1280, 900, "light"], ["en", 390, 844, "dark"], ["en", 1280, 900, "dark"]] as const) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(([l, m]: string[]) => { localStorage.setItem("rainver:locale", l!); localStorage.setItem("rainver:theme", m!); }, [locale, theme]);
+      await page.addInitScript(([l, m]: string[]) => { localStorage.setItem("rainver:locale", l!); localStorage.setItem("rainver:theme", m!); }, [locale, theme]);
+      const tag = `${locale}-${width < 600 ? "phone" : "desktop"}-${theme}`;
+      await page.goto(center);
+      await page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first().waitFor().catch(fail(`${tag}-center`));
+      expect(await page.evaluate("document.documentElement.classList.contains('theme-light')")).toBe(theme === "light");
+      expect(await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")).toBe(true);
+      await page.screenshot({ path: join(shots, `${tag}-center.png`), fullPage: true });
+      // The time dialog with its stored rule, and its history, in this locale, theme and width.
+      const themed = page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]').first();
+      await themed.getByRole("button", { name: locale === "en" ? "Change time" : "修改时间", exact: true }).click().catch(fail(`${tag}-retime`));
+      await themed.locator("form").getByText(/10:40/).first().waitFor().catch(fail(`${tag}-retime-current`));
+      expect(await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")).toBe(true);
+      await page.screenshot({ path: join(shots, `${tag}-center-retime.png`), fullPage: true });
+      // The Space-wide center (not scoped to a Project) of the same editor, who owns neither the rule's mailbox nor the
+      // Project: the Project's rule once, manageable, with its stored rule in the time dialog.
+      await page.goto(`${base}/spaces/${space}/automations`);
+      const globals = page.locator('[data-testid="work-center-item"][data-category="gmail_application_update"]');
+      const global = globals.first();
+      await global.waitFor().catch(fail(`${tag}-global`));
+      expect(await globals.count()).toBe(1);
+      // Personal work stays personal: the reader has PhD reminders in this Project too, but the editor sees only their own.
+      expect(await page.locator('[data-testid="work-center-item"][data-category="phd_reminders"]').count()).toBe(1);
+      await private_();
+      await global.getByRole("button", { name: locale === "en" ? "Change time" : "修改时间", exact: true }).click().catch(fail(`${tag}-global-retime`));
+      await global.locator("form").getByText(/10:40/).first().waitFor().catch(fail(`${tag}-global-retime-current`));
+      expect(await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")).toBe(true);
+      await page.screenshot({ path: join(shots, `${tag}-global-retime.png`), fullPage: true });
+      await page.goto(`${board}#gmail-application-updates`);
+      await updates.getByRole("listitem").first().waitFor().catch(fail(`${tag}-board`));
+      expect(await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")).toBe(true);
+      await updates.screenshot({ path: join(shots, `${tag}-board.png`) });
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.addInitScript(() => { localStorage.setItem("rainver:locale", "en"); localStorage.setItem("rainver:theme", "light"); });
+
+    // 6. The owner forgets the mailbox: the Project's rule ends, detached, and the page still lists it as ended, privately.
+    as(owner);
+    expect((await app.inject({ method: "POST", url: `/api/v1/sources/gmail/connections/${mailboxes[owner]}/disconnect`, headers: { "idempotency-key": randomUUID() }, payload: {} })).statusCode).toBe(200);
+    const forgot = await app.inject({ method: "DELETE", url: `/api/v1/sources/gmail/connections/${mailboxes[owner]}`, headers: { "idempotency-key": randomUUID() } });
+    expect(forgot.statusCode, forgot.body).toBeLessThan(300);
+    expect((await rules())[0]).toMatchObject({ status: "ended", gmail_connection_id: null, ownership: "project" });
+    for (const user of [peer, reader]) {
+      signIn(user);
+      await page.goto(`${board}#gmail-application-updates`);
+      await updates.getByText(/its mailbox was removed from Rainver by its owner/).waitFor().catch(fail(`forgotten-${user === peer ? "editor" : "reader"}`));
+      await private_();
+    }
+    await updates.screenshot({ path: join(shots, "en-desktop-light-board-forgotten.png") });
+    expect(errors).toEqual([]);
+  }, answers);
+});
+
 // ---------------------------------------------------------------------------
 // From Google's push to a processing round, its status in conversation and the owner's notices
 // ---------------------------------------------------------------------------
@@ -6130,7 +6426,7 @@ async function withPush() {
     GMAIL_PUBSUB_TOPIC: PUSH.topic, GMAIL_PUBSUB_SUBSCRIPTION: PUSH.subscription, GMAIL_PUBSUB_PUSH_AUDIENCE: PUSH.audience, GMAIL_PUBSUB_PUSH_SERVICE_ACCOUNT: PUSH.account,
   });
   app = buildModuleServer(config, [sourcesModule, systemActionsModule, proposalsModule, runsModule, contentAccessModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   await app.ready();
   __setGmailPushForTests({ guard: publicAddressGuard });
 }
@@ -6189,6 +6485,10 @@ it("starts a round from Google's push alone, batches what arrives meanwhile, and
     expect(await settleAs(run_id, digest.session_id, "succeeded", "Checked.")).not.toBeNull();
     await releaseThread(run_id);
   };
+  // The round's run record says what really started it: the push that found its mail (`found_by`), not a later guess.
+  expect((await items(digest.id)).length).toBe(3);
+  expect((await db.pool.query(`SELECT DISTINCT found_by FROM gmail_digest_mail_items WHERE digest_id=$1`, [digest.id])).rows).toEqual([{ found_by: "push" }]);
+  expect((await db.pool.query(`SELECT trigger_source FROM work_run_records WHERE item_id=$1 AND run_key LIKE 'gmail_delivery:%'`, [digest.id])).rows).toEqual([{ trigger_source: "push" }]);
   await round([first]);
   // Mail was already waiting: the next round is due at once, with both messages in one Run.
   expect(await startDueGmailDigests(db.pool, config)).toBe(1);
@@ -6243,7 +6543,12 @@ it("answers in conversation whether monitoring works: in full to the mailbox own
   const status = async (runId: string) => (await gmailMonitoringStatus(db.pool, config, runId, space)).modelResult as any;
   // Nothing monitored yet: an answer, not a permission request.
   const peerTurn = await privateMemberTurn(peer);
-  expect(await status(peerTurn)).toMatchObject({ ok: true, mailboxes: [], application_updates: [], project_automations: [], next_step: expect.stringContaining("does not prove there are none") });
+  // Privacy: another member's private automation is never shown, and the answer never lets anyone infer whether one exists.
+  const empty = await status(peerTurn);
+  expect(empty).toMatchObject({ ok: true, mailboxes: [], application_updates: [], project_automations: [],
+    next_step: expect.stringContaining("Another member's private automation is not shown") });
+  expect(empty.next_step).toContain("A missing personal mailbox or rule says nothing about shared Gmail");
+  expect(empty.next_step).not.toMatch(/no other member|nobody else|there are none/i);
 
   const drafted = await proposeGmailApplicationUpdates(db.pool, config, room.run, space, {}, randomUUID());
   expect((await accept(String(drafted.modelResult.proposal_id))).statusCode).toBe(200);
@@ -6301,7 +6606,12 @@ it("answers in conversation whether monitoring works: in full to the mailbox own
   expect((await status(own)).mailboxes[0]).toMatchObject({ mode: "delayed", explanation: expect.stringContaining("Not working normally") });
   expect((await status(peerTurn)).project_automations[0].monitoring).toMatchObject({ mode: "delayed", action: "wait" });
   // Paused by hand: the Project sees the pause, not what else the mailbox is used for.
-  expect((await setGmailApplicationUpdatesStatus(db.pool, peerTurn, space, { digest_id: digest.id, status: "paused" }, config)).modelResult).toMatchObject({ ok: true });
+  // A personal rule that posts into a Project conversation stays its owner's: where it posts never makes it shared,
+  // so an editor of the Project is refused and the owner pauses it.
+  expect((await setGmailApplicationUpdatesStatus(db.pool, peerTurn, space, { digest_id: digest.id, status: "paused" }, config)).modelResult)
+    .toMatchObject({ ok: false, error: "gmail_digest_owner_only" });
+  expect((await db.pool.query(`SELECT status,ownership FROM gmail_digests WHERE id=$1`, [digest.id])).rows[0]).toEqual({ status: "active", ownership: "personal" });
+  expect((await setGmailApplicationUpdatesStatus(db.pool, own, space, { digest_id: digest.id, status: "paused" }, config)).modelResult).toMatchObject({ ok: true });
   expect((await status(peerTurn)).project_automations[0]).toMatchObject({ status: "paused", monitoring: { mode: "paused", action: "none" } });
   // The authorization is lost: the owner learns why; the Project sees only that the shared rule ended and that its owner
   // must reconnect — no time, count or mailbox detail.
@@ -6570,6 +6880,174 @@ async function finishCatchUp(connectionId: string, digestId: string) {
   }
   expect((await catchUpRow(digestId)).catch_up_started_at).toBeNull();
 }
+
+it("ADR 0040: a person's own rule starts no missed-mail check while its Project is archived — only its slot moves, no run is opened — and its next slot runs once the Project is active again", async () => {
+  const { run, digest } = await confirmedAutomation();
+  expect((await catchUpRow(digest.id)).notice_session_id).toBeNull();
+  expect((await accept(await scheduleCard(run, DAILY))).statusCode).toBe(200);
+  const records = async () => (await db.pool.query(`SELECT stage FROM work_run_records WHERE item_id=$1 AND run_key LIKE 'gmail_catch_up:%'`, [digest.id])).rows;
+  const due = () => db.pool.query(`UPDATE gmail_digests SET catch_up_next_at=now()-interval '1 second' WHERE id=$1`, [digest.id]);
+  await db.pool.query(`UPDATE projects SET status='archived' WHERE id=$1`, [project]);
+  await due();
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(0);
+  const parked = await catchUpRow(digest.id);
+  expect(parked).toMatchObject({ status: "active", catch_up_started_at: null, mail_recovery_after: null });
+  expect(new Date(parked.catch_up_next_at).getTime()).toBeGreaterThan(Date.now());
+  expect(await records()).toEqual([]);
+  // A check asked for by hand meanwhile is refused alike (its request is dropped, nothing starts).
+  await db.pool.query(`UPDATE gmail_digests SET run_requested_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [digest.id]);
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(0);
+  expect(await records()).toEqual([]);
+  await db.pool.query(`UPDATE projects SET status='active' WHERE id=$1`, [project]);
+  await due();
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+  expect(await records()).toEqual([{ stage: "started" }]);
+});
+
+it("ADR 0040: a round whose Project is archived while it runs settles as a stop — nothing posted or marked done, no failure counted, nothing paused, ended or revoked, its run closed unverified — and the same mail is read again once the Project is active", async () => {
+  const { connectionId, run, hostId, digest } = await confirmedAutomation();
+  const [mail] = await newMail(connectionId, digest.id, 1);
+  expect(await startGmailDigestDelivery(db.pool, config, digest.id)).toBe("started");
+  const round = await runningDelivery(digest.id);
+  const { call } = await launch(run, round.run_id, hostId);
+  expect((await call("source.gmail.digest.read", {})).httpStatus).toBe(200);
+  const mailBefore = await items(digest.id);
+  // Archived after the round read its mail, before it settles.
+  await db.pool.query(`UPDATE projects SET status='archived' WHERE id=$1`, [project]);
+  expect(await settleAs(round.run_id, digest.session_id, "succeeded", "Checked the new mail.")).toBeNull();
+  expect(await assistantMessages(round.run_id)).toEqual([]);
+  expect((await db.pool.query(`SELECT status,error_code FROM gmail_digest_deliveries WHERE id=$1`, [round.id])).rows[0])
+    .toEqual({ status: "failed", error_code: "gmail_work_project_not_active" });
+  const after = (await db.pool.query(`SELECT d.status,d.failure_count,d.last_error_code,d.retry_not_before,d.waiting_on,g.status AS consent
+    FROM gmail_digests d JOIN plugin_data_grants g ON g.id=d.grant_id WHERE d.id=$1`, [digest.id])).rows[0];
+  expect(after).toEqual({ status: "active", failure_count: 0, last_error_code: null, retry_not_before: null, waiting_on: null, consent: "active" });
+  // Its mail is neither done nor charged an attempt.
+  expect(await items(digest.id)).toEqual(mailBefore);
+  expect((await db.pool.query(`SELECT stage,outcome,failure_code FROM work_run_records WHERE item_id=$1 AND run_key=$2`, [digest.id, `gmail_delivery:${round.id}`])).rows)
+    .toEqual([{ stage: "finished", outcome: "unverified", failure_code: null }]);
+  expect((await db.pool.query(`SELECT 1 FROM work_failure_states WHERE item_id=$1`, [digest.id])).rows).toEqual([]);
+  expect((await db.pool.query(`SELECT 1 FROM activity_records WHERE space_id=$1 AND payload_json->>'alert_kind'='work_failure'`, [space])).rows).toEqual([]);
+  // Active again: the next round reads the same mail.
+  await releaseThread(round.run_id);
+  await db.pool.query(`UPDATE projects SET status='active' WHERE id=$1`, [project]);
+  await db.pool.query(`UPDATE gmail_digests SET next_run_at=clock_timestamp(),retry_not_before=NULL WHERE id=$1`, [digest.id]);
+  expect(await startGmailDigestDelivery(db.pool, config, digest.id)).toBe("started");
+  const next = (await db.pool.query(`SELECT id,message_ids FROM gmail_digest_deliveries WHERE digest_id=$1 AND status='running'`, [digest.id])).rows[0];
+  expect(next.id).not.toBe(round.id);
+  expect(next.message_ids).toContain(mail!.id);
+});
+
+it("ADR 0040: a Project rule whose offer lapses while its round runs is refused at settlement as a lost basis — nothing posted, the round fails, is counted, backs off and is routed — then waits for the offer instead of retrying, and an editor resumes it past that wait", async () => {
+  const mailbox = await connect();
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  const first = await ownerConversation();
+  await mainlineConversation();
+  const rules = await import("../src/modules/sources/gmail/gmailProjectRules.js");
+  const offerOf = async () => (await db.pool.query(`SELECT * FROM project_resource_grants WHERE resource_id=$1 AND status='active'`, [mailbox])).rows[0];
+  as(owner);
+  await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox, purposes: ["application_update"], member_scope: "future" }));
+  as(peer);
+  const rule = (await ok(action("source.gmail.application_updates.project_create", { project_id: project, effects: ["interview"] }))).digest_id as string;
+  const row = async () => (await db.pool.query(`SELECT * FROM gmail_digests WHERE id=$1`, [rule])).rows[0];
+  await newMail(mailbox, rule, 1);
+  expect(await startGmailDigestDelivery(db.pool, config, rule)).toBe("started");
+  const round = await runningDelivery(rule);
+  const { call } = await launch(first.run, round.run_id, first.hostId);
+  expect((await call("source.gmail.digest.read", {})).httpStatus).toBe(200);
+  // The offer expires by the clock while the round runs (no sweep has ended the rule's consent).
+  const offer = (await offerOf()).id as string;
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=now()-interval '1 second' WHERE id=$1`, [offer]);
+  const settled = await row();
+  expect(await settleAs(round.run_id, settled.session_id, "succeeded", "Checked the new mail.")).toBeNull();
+  expect(await assistantMessages(round.run_id)).toEqual([]);
+  const code = "gmail_work_resource_authorization_expired";
+  expect((await db.pool.query(`SELECT status,error_code FROM gmail_digest_deliveries WHERE id=$1`, [round.id])).rows[0]).toEqual({ status: "failed", error_code: code });
+  const failed = await row();
+  expect(failed).toMatchObject({ status: "active", failure_count: 1, last_error_code: code });
+  expect(new Date(failed.retry_not_before).getTime()).toBeGreaterThan(Date.now());
+  expect((await db.pool.query(`SELECT stage,outcome,failure_code FROM work_run_records WHERE item_id=$1 AND run_key=$2`, [rule, `gmail_delivery:${round.id}`])).rows)
+    .toEqual([{ stage: "finished", outcome: "failed", failure_code: code }]);
+  expect((await db.pool.query(`SELECT 1 FROM work_failure_states WHERE item_id=$1`, [rule])).rows).toHaveLength(1);
+  // Routed to the rule's managers, content-free.
+  const routed = (await db.pool.query(`SELECT user_id,content FROM activity_records WHERE space_id=$1 AND payload_json->>'alert_kind'='work_failure' AND payload_json->>'work_id'=$2`, [space, rule])).rows;
+  expect(routed.length).toBeGreaterThan(0);
+  expect(JSON.stringify(routed)).not.toContain("gmail.example");
+  // Past its backoff it starts nothing and waits for the offer, rather than failing again and again.
+  await releaseThread(round.run_id);
+  await db.pool.query(`UPDATE gmail_digests SET retry_not_before=NULL,next_run_at=clock_timestamp() WHERE id=$1`, [rule]);
+  expect(await startGmailDigestDelivery(db.pool, config, rule)).not.toBe("started");
+  expect(await runningDelivery(rule)).toBeUndefined();
+  expect(await row()).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+  // The offer is live again: an editor's resume clears the wait (it is no fault of the rule's own runs).
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE id=$1`, [offer]);
+  as(peer);
+  await ok(action("source.gmail.application_updates.project_set_status", { project_id: project, digest_id: rule, status: "active" }));
+  expect(await row()).toMatchObject({ status: "active", waiting_on: null, last_error_code: null, failure_count: 0 });
+});
+
+it("ADR 0040 run records of the missed-mail check: a check by hand (no mail, mail, a failed check) and the scheduled one each record their own trigger and outcome, the hand check stays requested until it finished, moves no slot and runs once", async () => {
+  const { connectionId, run, digest } = await confirmedAutomation();
+  expect((await accept(await scheduleCard(run, DAILY))).statusCode).toBe(200);
+  const slot = (await catchUpRow(digest.id)).catch_up_next_at;
+  const records = async () => (await db.pool.query(`SELECT trigger_source,stage,outcome FROM work_run_records WHERE item_id=$1 AND run_key LIKE 'gmail_catch_up:%' ORDER BY started_at,id`, [digest.id])).rows;
+  const requested = async () => (await db.pool.query(`SELECT run_requested_at FROM gmail_digests WHERE id=$1`, [digest.id])).rows[0].run_requested_at;
+  const askNow = () => db.pool.query(`UPDATE gmail_digests SET run_requested_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [digest.id]);
+
+  // 1. By hand, nothing found: started as manual, finished as a real no match; the request is answered; the slot stays.
+  await askNow();
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(0);
+  expect(await requested()).not.toBeNull();
+  await finishCatchUp(connectionId, digest.id);
+  expect(await requested()).toBeNull();
+  expect((await catchUpRow(digest.id)).catch_up_next_at).toEqual(slot);
+  expect(await records()).toEqual([{ trigger_source: "manual", stage: "finished", outcome: "no_match" }]);
+
+  // 2. By hand, a check that is stopped before it finished (a failure): still requested, so the next heartbeat runs it
+  // again — once — and that one finishes.
+  await askNow();
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+  await db.pool.query(`UPDATE gmail_digests SET mail_recovery_after=NULL,mail_recovery_message_ids=NULL,catch_up_started_at=NULL WHERE id=$1`, [digest.id]);
+  expect(await requested()).not.toBeNull();
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+  await finishCatchUp(connectionId, digest.id);
+  expect(await requested()).toBeNull();
+  // The stopped check's run is ended unanswered by the next heartbeat (never left running, never a success).
+  expect((await records()).slice(1)).toEqual([{ trigger_source: "manual", stage: "finished", outcome: "unverified" }, { trigger_source: "manual", stage: "finished", outcome: "no_match" }]);
+
+  // 3. By hand, mail found: the mail is recorded as found by the hand check and its round is started as manual; the check
+  // itself proves no write (the round says what it wrote).
+  await db.pool.query(`UPDATE gmail_digests SET catch_up_checked_until=now()-interval '10 minutes' WHERE id=$1`, [digest.id]);
+  deliver();
+  google.history.pop(); // missed by the mailbox's own sync (no history record): only the check finds it
+  await askNow();
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+  await finishCatchUp(connectionId, digest.id);
+  expect((await records()).at(-1)).toEqual({ trigger_source: "manual", stage: "finished", outcome: "unverified" });
+  expect((await db.pool.query(`SELECT DISTINCT found_by FROM gmail_digest_mail_items WHERE digest_id=$1`, [digest.id])).rows).toEqual([{ found_by: "manual" }]);
+  expect(await startGmailDigestDelivery(db.pool, config, digest.id)).toBe("started");
+  expect((await db.pool.query(`SELECT trigger_source FROM work_run_records WHERE item_id=$1 AND run_key LIKE 'gmail_delivery:%'`, [digest.id])).rows).toEqual([{ trigger_source: "manual" }]);
+
+  // 4. Its schedule: started and finished as the scheduled catch-up check.
+  await db.pool.query(`UPDATE gmail_digests SET catch_up_next_at=now()-interval '1 second' WHERE id=$1`, [digest.id]);
+  await db.pool.query(`UPDATE gmail_digest_deliveries SET status='failed',finished_at=now() WHERE digest_id=$1 AND status='running'`, [digest.id]);
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+  await finishCatchUp(connectionId, digest.id);
+  expect((await records()).at(-1)).toMatchObject({ trigger_source: "catch_up", stage: "finished" });
+  expect(new Date((await catchUpRow(digest.id)).catch_up_next_at).getTime()).toBeGreaterThan(Date.now());
+
+  // 5. A running hand check its owner pauses: the pause itself ends its run unanswered at once (no heartbeat needed),
+  // never left running and never a success; the rule's verification is not proven by it.
+  await askNow();
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+  expect((await records()).at(-1)).toEqual({ trigger_source: "manual", stage: "started", outcome: null });
+  const owner = (await db.pool.query(`SELECT owner_user_id FROM gmail_digests WHERE id=$1`, [digest.id])).rows[0].owner_user_id as string;
+  const { setGmailDigestStatusIn } = await import("../src/modules/sources/gmail/gmailDigests.js");
+  await withTransaction(db.pool, (tx) => setGmailDigestStatusIn(tx, { spaceId: space, userId: owner }, digest.id, "paused"));
+  expect((await catchUpRow(digest.id)).catch_up_started_at).toBeNull();
+  expect((await records()).at(-1)).toEqual({ trigger_source: "manual", stage: "finished", outcome: "unverified" });
+  expect((await records()).filter((r: { stage: string }) => r.stage === "started")).toEqual([]);
+});
 
 it("ADR 0034 §1a: takes any rule for the missed-mail check on the owner's card, and the schedule tools draft that card, run a check once and pause", async () => {
   const { connectionId, run, digest } = await confirmedAutomation();
@@ -7025,7 +7503,7 @@ it("ADR 0034 §1a review: pausing by itself or losing its permission ends a dail
   await db.pool.query(`UPDATE gmail_digests SET status='active',catch_up_next_at=now()-interval '1 minute',mail_recovery_after=NULL,mail_recovery_message_ids=NULL WHERE id=$1`, [digest.id]);
   expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
   expect((await catchUpRow(digest.id)).catch_up_started_at).not.toBeNull();
-  const { endGmailAgentReadGrants } = await import("../src/modules/sources/gmail/gmailAgentReadGrants.js");
+  const { endGmailAgentReadGrants } = await import("../src/modules/sources/gmail/gmailGrantRevocation.js");
   await withTransaction(db.pool, (tx) => endGmailAgentReadGrants(tx, { spaceId: space, ownerUserId: owner, connectionId, projectId: project, ownerStopped: true }));
   expect(await catchUpRow(digest.id)).toMatchObject({ status: "ended", catch_up_next_at: null, catch_up_started_at: null, mail_recovery_after: null });
 });
@@ -7352,7 +7830,7 @@ it("lets a Project writer set up and run several application updates on a mailbo
   as(owner);
   const saved = await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: connectionId,
     purposes: ["application_update"], member_scope: "current", outputs: ["interview", "offer", "rejected", "under_review"], max_tasks: 2, max_runs_per_day: 1 }));
-  expect(saved).toMatchObject({ created: true, grant: { mine: true, member_scope: "current", status: "active", max_tasks: 2, resource_label: "Gmail (owner@gmail.example)" } });
+  expect(saved).toMatchObject({ created: true, grant: { mine: true, member_scope: "current", status: "active", max_tasks: 2, resource_label: expect.stringMatching(/^Gmail \(owner@gmail\.example\) · [0-9a-f]{6}$/) } });
   expect(saved.grant.member_user_ids).toContain(peer);
   expect(saved.grant.execution_label).toBeTruthy();
   const grantId = saved.grant.grant_id as string;
@@ -7360,7 +7838,7 @@ it("lets a Project writer set up and run several application updates on a mailbo
   // The Project reads the offer content-free: never the address.
   as(peer);
   const listed = await grants();
-  expect(listed.grants).toEqual([expect.objectContaining({ grant_id: grantId, mine: false, can_use: true, resource_label: "Gmail mailbox", tasks_in_use: 0 })]);
+  expect(listed.grants).toEqual([expect.objectContaining({ grant_id: grantId, mine: false, can_use: true, resource_label: expect.stringMatching(/^Gmail mailbox · [0-9a-f]{6}$/), tasks_in_use: 0 })]);
   expect(JSON.stringify(listed)).not.toContain("owner@gmail.example");
 
   // Within the offer: two independent automations, set up at once without asking the owner.
@@ -7433,32 +7911,40 @@ it("lets a Project writer set up and run several application updates on a mailbo
   as(peer);
   expect((await grants()).requests.find((r: { request_id: string }) => r.request_id === third.request_id)).toMatchObject({ status: "declined", to_me: false });
 
-  // Revoking the offer ends every automation set up under it at once, with their consents; nothing runs any more.
+  // Revoking the offer stops what depends on it at once (their consents end; nothing runs or is read any more); the
+  // Project's rules and their results stay, paused until an editor resumes them under a new offer (ADR 0040 §4).
   as(owner);
   const revoked = await ok(action("project.resource_grant.revoke", { project_id: project, grant_id: grantId }));
   expect(revoked).toMatchObject({ status: "revoked", tasks_ended: 3 });
-  for (const id of [first.digest_id, second.digest_id, approvedUse[0].subject_id]) expect(await digestRow(id)).toMatchObject({ status: "ended", consent_status: "revoked" });
+  for (const id of [first.digest_id, second.digest_id, approvedUse[0].subject_id])
+    expect(await digestRow(id)).toMatchObject({ status: "paused", waiting_on: "gmail_resource_authorization_ended", consent_status: "revoked" });
   expect(await runningDelivery(first.digest_id)).toBeUndefined();
   expect(await startGmailDigestDelivery(db.pool, config, first.digest_id)).toBe("not_due");
   as(peer);
   expect((await create()).statusCode).toBe(409);
 
-  // A new offer for current and future writers: a writer who leaves the Project stops at once (their automations end);
-  // an offer that expires stops every automation under it.
+  // A new offer for current and future writers: a writer who leaves the Project loses their rights at once, and the rule
+  // they set up keeps running on the offer (it is the Project's, ADR 0040 §1); an offer that expires stops what depends on it.
   as(owner);
   const future = await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: connectionId,
     purposes: ["application_update"], member_scope: "future", expires_at: new Date(Date.now() + 86_400_000).toISOString() }));
   expect(future.grant).toMatchObject({ member_scope: "future", member_user_ids: null });
   as(peer);
   const later = await ok(create());
-  const { endProjectDataConsents } = await import("../src/modules/plugins/dataGrantRepository.js");
+  const { endProjectDataConsents } = await import("../src/composition/projectConsentRevocation.js");
   await withTransaction(db.pool, async (tx) => {
     await endProjectDataConsents(tx, { spaceId: space, projectId: project, userId: peer, endedByUserId: owner });
     await tx.query(`DELETE FROM project_members WHERE space_id=$1 AND project_id=$2 AND user_id=$3`, [space, project, peer]);
   });
-  expect(await digestRow(later.digest_id)).toMatchObject({ status: "ended", consent_status: "revoked" });
+  expect(await digestRow(later.digest_id)).toMatchObject({ status: "active", waiting_on: null, consent_status: "active", created_by_user_id: peer });
   expect((await db.pool.query(`SELECT status,end_reason FROM project_resource_grant_uses WHERE subject_id=$1`, [later.digest_id])).rows[0])
-    .toMatchObject({ status: "ended", end_reason: "member_left_project" });
+    .toMatchObject({ status: "active", end_reason: null });
+  const laterRow = await digestRow(later.digest_id);
+  const { admitGrantedApplicationRun } = await import("../src/modules/sources/gmail/gmailGrantedApplicationUpdates.js");
+  expect((await withTransaction(db.pool, (tx) => admitGrantedApplicationRun(tx, laterRow))).state).toBe("admitted");
+  // The departed creator manages nothing any more: the rule is not theirs.
+  expect((await action("source.gmail.application_updates.project_set_status", { project_id: project, digest_id: later.digest_id, status: "paused" })).statusCode).toBe(404);
+  expect((await digestRow(later.digest_id)).status).toBe("active");
   // The offer itself stays; another writer could still use it until it expires.
   await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), space, project, peer]);
   const again = await ok(create());
@@ -7467,7 +7953,10 @@ it("lets a Project writer set up and run several application updates on a mailbo
   // Read as expired at once; a run start refuses it, and the heartbeat ends the offer and the automation's consent.
   expect((await grants()).grants.find((g: { grant_id: string }) => g.grant_id === future.grant.grant_id)).toMatchObject({ status: "expired", can_use: false });
   expect(await startGmailDigestDelivery(db.pool, config, again.digest_id)).toBe("ended");
-  expect(await digestRow(again.digest_id)).toMatchObject({ status: "ended", consent_status: "revoked" });
+  expect(await digestRow(again.digest_id)).toMatchObject({ status: "paused", waiting_on: "gmail_resource_authorization_ended", consent_status: "revoked" });
+  // The rule set up by the creator who left also stops depending on the expired offer, kept.
+  await startDueGmailDigests(db.pool, config);
+  expect(await digestRow(later.digest_id)).toMatchObject({ status: "paused", waiting_on: "gmail_resource_authorization_ended", consent_status: "revoked" });
   await startDueGmailDigests(db.pool, config);
   expect((await db.pool.query(`SELECT status,end_reason FROM project_resource_grants WHERE id=$1`, [future.grant.grant_id])).rows[0]).toEqual({ status: "expired", end_reason: "grant_expired" });
 
@@ -7548,7 +8037,8 @@ it("offers a mailbox to the Project from its owner's own turn, and a writer's ow
   const stopped = await accept(stop.proposal_id);
   expect(stopped.statusCode, stopped.body).toBe(200);
   expect((await db.pool.query(`SELECT status,end_reason FROM project_resource_grants WHERE id=$1`, [grant.id])).rows[0]).toEqual({ status: "revoked", end_reason: "owner_revoked" });
-  expect((await db.pool.query(`SELECT status FROM gmail_digests WHERE id=$1`, [result.digest_id])).rows[0].status).toBe("ended");
+  // The Project rule stops depending on the revoked offer and is kept (ADR 0040 §4).
+  expect((await db.pool.query(`SELECT status,waiting_on FROM gmail_digests WHERE id=$1`, [result.digest_id])).rows[0]).toEqual({ status: "paused", waiting_on: "gmail_resource_authorization_ended" });
 });
 
 it("takes one of an offer's daily runs only when a Run actually starts, never on a tick that starts nothing, and never more than the cap at once (ADR 0039 §2)", async () => {
@@ -7628,7 +8118,8 @@ it("decides a new task on an offer under the offer's lock: two writers at once n
     { spaceId: space, userId, runId: null, agentId: null, sessionId: null }, { project_id: project, ...input }, { lockAuthority: true, key: null }));
   const activeUses = async (grantId: string) => (await db.pool.query<{ subject_id: string; outputs: string[] }>(
     `SELECT subject_id,outputs FROM project_resource_grant_uses WHERE grant_id=$1 AND status='active'`, [grantId])).rows;
-  const liveDigests = async () => (await db.pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM gmail_digests WHERE project_id=$1 AND kind='application' AND status<>'ended'`, [project])).rows[0]!.n;
+  // Rules that can still run (a rule whose offer ended is kept, paused and waiting for a new offer: ADR 0040 §4).
+  const liveDigests = async () => (await db.pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM gmail_digests WHERE project_id=$1 AND kind='application' AND status='active' AND waiting_on IS NULL`, [project])).rows[0]!.n;
   const offer = async (limits: Record<string, unknown>) => {
     as(owner);
     return (await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: connectionId,
@@ -7670,4 +8161,1001 @@ it("decides a new task on an offer under the offer's lock: two writers at once n
   // Within the narrowed offer it is set up at once.
   expect(await createAs(second, { effects: ["interview"] })).toMatchObject({ state: "created" });
   expect(await activeUses(wide.grant_id)).toHaveLength(1);
+});
+
+it("ADR 0040: an owner's approval beyond a task cap stays a legitimate exception when another rule on the offer stops, and never lets the cap be passed without one", async () => {
+  const connectionId = await connect();
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  await ownerConversation();
+  await mainlineConversation();
+  const second = randomUUID();
+  await seedSpaceMember(db.pool, { space, user: second });
+  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), space, project, second]);
+  const { projectCreateApplicationUpdate } = await import("../src/modules/projectResources/gmailApplicationUse.js");
+  const { grantUsage } = await import("../src/modules/projectResources/grants.js");
+  const createAs = (userId: string, input: Record<string, unknown> = {}) => withTransaction(db.pool, (tx) => projectCreateApplicationUpdate(tx, config,
+    { spaceId: space, userId, runId: null, agentId: null, sessionId: null }, { project_id: project, ...input }, { lockAuthority: true, key: null }));
+  as(owner);
+  const capped = (await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: connectionId,
+    purposes: ["application_update"], member_scope: "future", max_tasks: 1 }))).grant as { grant_id: string };
+  const first = await createAs(peer);
+  expect(first.state).toBe("created");
+  const beyond = await createAs(second);
+  expect(beyond).toMatchObject({ state: "requested", exceeded: ["max_tasks"] });
+  const another = await createAs(second, { effects: ["interview"] });
+  expect(another).toMatchObject({ state: "requested", exceeded: ["max_tasks"] });
+
+  // The first rule stops; stopping ends its use, so the cap has room again (its count falls to zero).
+  as(peer);
+  await ok(action("source.gmail.application_updates.project_set_status", { project_id: project, digest_id: first.digest_id, status: "stopped" }));
+  expect((await grantUsage(db.pool, capped.grant_id)).tasks).toBe(0);
+  // Approving the request asked beyond the cap applies it once, as asked: no shortfall it did not name (the cap's room is
+  // no new shortfall), and its use is the one task now on the offer.
+  as(owner);
+  const approved = await accept(beyond.request_id!);
+  expect(approved.statusCode, approved.body).toBe(200);
+  expect((await grantUsage(db.pool, capped.grant_id)).tasks).toBe(1);
+  // The other request, also asked beyond the cap, is still a legitimate exception the owner may approve: past the cap
+  // only on that approval, never by itself.
+  const exception = await accept(another.request_id!);
+  expect(exception.statusCode, exception.body).toBe(200);
+  expect((await grantUsage(db.pool, capped.grant_id)).tasks).toBe(2);
+  // A writer's new rule is still asked of the owner.
+  expect(await createAs(peer)).toMatchObject({ state: "requested", exceeded: ["max_tasks"] });
+  // A retried approval applies nothing again.
+  expect((await accept(beyond.request_id!)).statusCode).not.toBe(500);
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM project_resource_grant_uses WHERE request_proposal_id=ANY($1::varchar[])`, [[beyond.request_id, another.request_id]])).rows[0].n).toBe(2);
+});
+
+it("ADR 0040: a Project reader offers their own mailbox but sets up no rule; its rules are the Project's — editors create and manage, viewers read, a manual check moves no slot, a disconnect waits and the same account's return resumes, a pause or a stop never revives", async () => {
+  // A third person who only reads the Project (viewer), with their own Gmail and PhD Application enabled for them.
+  const reader = randomUUID(), viewer = randomUUID();
+  for (const user of [reader, viewer]) {
+    await seedSpaceMember(db.pool, { space, user });
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, user]);
+  }
+  await withTransaction(db.pool, (tx) => pluginServiceFor(config).enablePlugin(tx, "phd_application", space, reader, {}));
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  as(reader);
+  google.profileEmail = "reader@gmail.example";
+  const mailbox = await connect();
+  await ownerConversation(undefined, reader);
+  await mainlineConversation();
+  const query = (id: string, input: Record<string, unknown>) => app.inject({ method: "GET", url: `/api/v1/queries/${id}?input=${encodeURIComponent(JSON.stringify(input))}` });
+  const list = async () => ok(query("source.gmail.application_updates.project_list", { project_id: project }));
+  const rule = async (id: string) => (await db.pool.query(`SELECT d.status,d.waiting_on,d.ownership,d.created_by_user_id,d.updated_by_user_id,d.last_error_code,d.catch_up_next_at,d.run_requested_at,
+      d.owner_user_id,g.status AS consent_status FROM gmail_digests d LEFT JOIN plugin_data_grants g ON g.id=d.grant_id WHERE d.id=$1`, [id])).rows[0];
+  const setStatus = (digest_id: string, status: string) => action("source.gmail.application_updates.project_set_status", { project_id: project, digest_id, status });
+  const daily = (local_time: string) => ({ mode: "daily", local_time, time_zone: "UTC" });
+
+  // The reader offers it without editing the Project; creating a rule is an editor's, even on the reader's own offer.
+  const offer = await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox,
+    purposes: ["application_update"], member_scope: "future", max_tasks: 3 }));
+  // A reader's own offer is not theirs to set rules up on: the page offers it to nobody but the Project's editors.
+  expect(offer.grant).toMatchObject({ mine: true, status: "active", can_use: false, unavailable_reason: "project_write_required" });
+  const readerCreate = await action("source.gmail.application_updates.project_create", { project_id: project, fallback_check: daily("07:00") });
+  expect(readerCreate.statusCode).toBe(409);
+  expect(readerCreate.json().error.metadata.code).toBe("gmail_digest_project_edit_required");
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digests WHERE owner_user_id=$1`, [reader])).rows[0].n).toBe(0);
+  // The reader manages none of the Project's rules either.
+  as(peer);
+  const own = await ok(action("source.gmail.application_updates.project_create", { project_id: project, fallback_check: daily("07:00") }));
+  expect(own.state).toBe("created");
+  expect(await rule(own.digest_id)).toMatchObject({ ownership: "project", owner_user_id: reader, created_by_user_id: peer, status: "active", waiting_on: null, consent_status: "active" });
+  as(reader);
+  const readerView = await list();
+  for (const item of readerView.automations) expect(item).toMatchObject({ can_pause: false, can_stop: false, can_change_schedule: false, can_check_now: false });
+  expect((await setStatus(own.digest_id, "paused")).statusCode).toBe(409);
+  // Nor through the owner's personal digest commands: a Project rule is not the mailbox owner's to pause or end.
+  const ownerEnd = await action("source.gmail.digest.end", { digest_id: own.digest_id });
+  expect(ownerEnd.statusCode, ownerEnd.body).toBe(409);
+  expect(ownerEnd.json().error.metadata.code).toBe("gmail_project_rule_not_personal");
+  expect((await rule(own.digest_id)).status).toBe("active");
+
+  // An editor (current, under a future-scope offer) sets up an independent second rule on the same offer and manages both.
+  as(peer);
+  const second = await ok(action("source.gmail.application_updates.project_create", { project_id: project, effects: ["interview"], fallback_check: daily("08:00") }));
+  expect(second.state).toBe("created");
+  expect(second.digest_id).not.toBe(own.digest_id);
+  const editorView = await list();
+  const ids = editorView.automations.map((a: { digest_id: string }) => a.digest_id).sort();
+  expect(ids).toEqual([own.digest_id, second.digest_id].sort());
+  for (const item of editorView.automations) expect(item).toMatchObject({ ownership: "project", can_pause: true, can_stop: true, can_change_schedule: true, can_check_now: true });
+  expect(JSON.stringify(editorView)).not.toContain("reader@gmail.example");
+
+  // A viewer sees the Project's rules but changes nothing, with a reason and next step.
+  as(viewer);
+  const viewerView = await list();
+  expect(viewerView.automations).toHaveLength(2);
+  for (const item of viewerView.automations) expect(item).toMatchObject({ can_pause: false, can_stop: false, can_change_schedule: false, can_check_now: false, authority: { manage: { allowed: false } } });
+  const refused = await setStatus(own.digest_id, "paused");
+  expect(refused.statusCode).toBe(409);
+  expect(refused.json().error.metadata.code).toBe("gmail_digest_project_edit_required");
+  expect((await action("source.gmail.application_updates.project_check_now", { project_id: project, digest_id: own.digest_id })).statusCode).toBe(409);
+  // The viewer reads none of the reader's own mailbox.
+  expect((await app.inject({ method: "GET", url: "/api/v1/sources/gmail/connections" })).body).not.toContain("reader@gmail.example");
+
+  // A manual check runs once and moves no scheduled slot; without Gmail push it says so.
+  as(peer);
+  const before = (await rule(second.digest_id)).catch_up_next_at;
+  const checked = await ok(action("source.gmail.application_updates.project_check_now", { project_id: project, digest_id: second.digest_id }));
+  expect(checked).toMatchObject({ state: "requested", push_configured: false, explanation: expect.stringContaining("not configured") });
+  expect(await rule(second.digest_id)).toMatchObject({ catch_up_next_at: before, updated_by_user_id: peer });
+  expect((await rule(second.digest_id)).run_requested_at).not.toBeNull();
+  // The heartbeat runs it once (a real check stage: started with its trigger) and the next slot stays put. The request
+  // stands, marked as the check now running, until that check finishes; the heartbeat starts nothing more meanwhile.
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(1);
+  const ran = (await db.pool.query(`SELECT catch_up_next_at,catch_up_started_at,run_requested_at,catch_up_trigger FROM gmail_digests WHERE id=$1`, [second.digest_id])).rows[0];
+  expect(ran).toMatchObject({ catch_up_next_at: before, catch_up_trigger: "manual" });
+  expect(ran.catch_up_started_at).not.toBeNull();
+  expect(new Date(ran.run_requested_at).getTime()).toBe(new Date(ran.catch_up_started_at).getTime());
+  expect(await startDueApplicationCatchUps(db.pool)).toBe(0);
+  expect((await db.pool.query(`SELECT trigger_source,stage FROM work_run_records WHERE item_id=$1 AND run_key LIKE 'gmail_catch_up:%'`, [second.digest_id])).rows)
+    .toEqual([{ trigger_source: "manual", stage: "started" }]);
+
+  // The reader disconnects: what depends on the mailbox waits, the rules and the offer stay; the schedule can still change.
+  as(reader);
+  expect((await app.inject({ method: "POST", url: `/api/v1/sources/gmail/connections/${mailbox}/disconnect`, headers: { "idempotency-key": randomUUID() }, payload: {} })).statusCode).toBe(200);
+  for (const id of [own.digest_id, second.digest_id]) expect(await rule(id)).toMatchObject({ status: "active", waiting_on: "gmail_connection_unavailable", consent_status: "revoked" });
+  expect((await db.pool.query(`SELECT status FROM project_resource_grants WHERE id=$1`, [offer.grant.grant_id])).rows[0].status).toBe("active");
+  expect(await startGmailDigestDelivery(db.pool, config, own.digest_id)).not.toBe("started");
+  as(peer);
+  expect(await ok(action("source.gmail.application_updates.project_set_schedule", { project_id: project, digest_id: own.digest_id, fallback_check: daily("10:15") }))).toMatchObject({ changed: true });
+  expect(await ok(action("source.gmail.application_updates.project_check_now", { project_id: project, digest_id: own.digest_id }))).toMatchObject({ state: "waiting" });
+  // The editor pauses the second one meanwhile: a pause outlives the reconnect.
+  await ok(setStatus(second.digest_id, "paused"));
+
+  // The same account comes back: the waiting rules re-confirm on the live offer and resume on their latest configuration.
+  as(reader);
+  await connect();
+  expect(await rule(own.digest_id)).toMatchObject({ status: "active", waiting_on: null, consent_status: "active" });
+  expect(await rule(second.digest_id)).toMatchObject({ status: "paused", waiting_on: null });
+  expect((await db.pool.query(`SELECT local_time FROM gmail_digests WHERE id=$1`, [own.digest_id])).rows[0].local_time).toMatch(/^10:15/);
+
+  // An editor stops a rule: it ends for good, its results stay, and nothing (a reconnect included) revives it.
+  as(peer);
+  expect(await ok(setStatus(own.digest_id, "stopped"))).toMatchObject({ status: "ended" });
+  expect(await rule(own.digest_id)).toMatchObject({ status: "ended", last_error_code: "gmail_project_rule_stopped" });
+  expect((await list()).automations.map((a: { digest_id: string }) => a.digest_id)).toEqual([second.digest_id]);
+  expect((await setStatus(own.digest_id, "active")).statusCode).toBe(404);
+  as(reader);
+  await connect();
+  expect((await rule(own.digest_id)).status).toBe("ended");
+  expect((await rule(second.digest_id)).status).toBe("paused");
+});
+
+it("ADR 0040 automation center: the Space-wide view lists every Project rule the person may read — its editors manage it with its next check and history, a reader gets the safe state only, nobody outside sees it, leaving the Project removes it at once, pages never repeat it, and no mailbox detail leaks", async () => {
+  const reader = randomUUID(), viewer = randomUUID(), outsider = randomUUID();
+  for (const user of [reader, viewer, outsider]) await seedSpaceMember(db.pool, { space, user });
+  for (const [user, role] of [[reader, "viewer"], [viewer, "viewer"]] as const)
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,'active',now(),now())`, [randomUUID(), space, project, user, role]);
+  await withTransaction(db.pool, (tx) => pluginServiceFor(config).enablePlugin(tx, "phd_application", space, reader, {}));
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  as(reader);
+  google.profileEmail = "center-owner@gmail.example";
+  const mailbox = await connect();
+  await ownerConversation(undefined, reader);
+  await mainlineConversation();
+  as(reader);
+  await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox, purposes: ["application_update"], member_scope: "future" }));
+  as(peer);
+  const digest = (await ok(action("source.gmail.application_updates.project_create", { project_id: project, effects: ["interview"],
+    fallback_check: { mode: "daily", local_time: "07:30", time_zone: "Europe/Berlin" } }))).digest_id as string;
+  // One recorded check so there is a history to show (or withhold).
+  const { workRunStarted, workRunFinished } = await import("../src/modules/access/workRuns.js");
+  await workRunStarted(db.pool, { spaceId: space, category: "gmail_application_update", itemId: digest, trigger: "manual", runKey: "center:1" });
+  await workRunFinished(db.pool, { spaceId: space, category: "gmail_application_update", itemId: digest, trigger: "manual", runKey: "center:1", outcome: "no_match" });
+
+  const mine = async (user: string, input: Record<string, unknown> = {}) => {
+    as(user);
+    const items: any[] = [];
+    let cursor: string | undefined;
+    do {
+      const { operationRuntime } = await import("../src/modules/systemActions/operations/runtime.js");
+      const { sessionActor } = await import("../src/modules/systemActions/operations/actor.js");
+      const result = await (await operationRuntime(config)).execute("monitoring.status.mine", { categories: ["gmail_application_update"], limit: 1, ...input, ...(cursor ? { cursor } : {}) },
+        sessionActor({ spaceId: space, userId: user }), randomUUID(), randomUUID());
+      expect(result.http_status, JSON.stringify(result.body)).toBe(200);
+      const out = (result.body as { data: { items: any[]; next_cursor: string | null } }).data;
+      items.push(...out.items);
+      cursor = out.next_cursor ?? undefined;
+    } while (cursor);
+    return items;
+  };
+  const listed = async (user: string, input: Record<string, unknown> = {}) => (await mine(user, input)).filter((item) => item.id === digest);
+
+  // The editor who is not the mailbox's owner: in the Space-wide view, once, with the Project's name, managing it, its
+  // next missed-mail check (the Project's own schedule) and its history — and no address of the owner's mailbox.
+  const [editorView, ...again] = await listed(peer);
+  expect(again).toEqual([]);
+  expect(editorView).toMatchObject({ owner: "other", work: { ownership: "project", can_manage: true, has_schedule: true, project_id: project } });
+  expect(editorView.project_name).toBeTruthy();
+  expect(editorView.next_run_at).not.toBeNull();
+  expect(editorView.work.history).toHaveLength(1);
+  expect(JSON.stringify(editorView)).not.toContain("center-owner@gmail.example");
+  // The Project's own view lists it the same way.
+  expect(await listed(peer, { project_id: project })).toHaveLength(1);
+  // Another reader of the Project: the safe state and result only — no history, no time rule, nothing to do.
+  const [readerView] = await listed(viewer);
+  expect(readerView.work).toMatchObject({ can_manage: false, operations: [], history: [], schedule: null, has_schedule: true });
+  expect(readerView.work.verification).toBe("checked_no_match");
+  expect(JSON.stringify(readerView)).not.toContain("center-owner@gmail.example");
+  // Nobody outside the Project, whether or not anything was ever posted to them.
+  expect(await listed(outsider)).toEqual([]);
+  // Leaving the Project removes it from the Space-wide view at once (no notice or mailbox owner involved).
+  await db.pool.query(`UPDATE project_members SET status='revoked' WHERE project_id=$1 AND user_id=$2`, [project, viewer]);
+  expect(await listed(viewer)).toEqual([]);
+  // The mailbox's owner still sees it once (as their own mailbox's rule), never twice.
+  expect(await listed(reader)).toHaveLength(1);
+});
+
+it("ADR 0040 §4–5 negatives: one basis at every step — expiry needs no heartbeat, a narrowed or re-targeted offer stops the rule, a write never falls back to the owner's edit right, a revocation outranks a disconnect, a run fault outlives a reconnect, a rebind takes no task beyond the cap, forgetting ends the offer, an approved one-off request runs without a standing offer", async () => {
+  const reader = randomUUID();
+  await seedSpaceMember(db.pool, { space, user: reader });
+  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, reader]);
+  await withTransaction(db.pool, (tx) => pluginServiceFor(config).enablePlugin(tx, "phd_application", space, reader, {}));
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  as(reader);
+  google.profileEmail = "basis@gmail.example";
+  const mailbox = await connect();
+  await ownerConversation(undefined, reader);
+  await mainlineConversation();
+  const rules = await import("../src/modules/sources/gmail/gmailProjectRules.js");
+  const { gmailSyncWantedSql } = await import("../src/modules/sources/gmail/gmailSyncRequests.js");
+  const row = async (id: string) => (await db.pool.query(`SELECT * FROM gmail_digests WHERE id=$1`, [id])).rows[0];
+  const state = async (id: string) => { const r = await row(id); return { status: r.status, waiting_on: r.waiting_on, last_error_code: r.last_error_code }; };
+  const basis = async (id: string) => rules.projectRuleBasis(db.pool, await row(id));
+  const syncWanted = async () => (await db.pool.query(`SELECT ${gmailSyncWantedSql("$1")} AS wanted`, [mailbox])).rows[0].wanted as boolean;
+  const offerOf = async () => (await db.pool.query(`SELECT * FROM project_resource_grants WHERE resource_id=$1 AND status='active'`, [mailbox])).rows[0];
+  const save = async (extra: Record<string, unknown>) => {
+    as(reader);
+    const live = await offerOf();
+    return ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox, purposes: ["application_update"],
+      member_scope: "future", ...(live ? { grant_id: live.id, expected_revision: live.revision } : {}), ...extra }));
+  };
+  const create = async (input: Record<string, unknown> = {}) => { as(peer); return ok(action("source.gmail.application_updates.project_create", { project_id: project, ...input })); };
+  const setStatus = (digest_id: string, status: string) => action("source.gmail.application_updates.project_set_status", { project_id: project, digest_id, status });
+
+  await save({ max_tasks: 3 });
+  const a = (await create({ effects: ["interview"] })).digest_id as string;
+  const b = (await create({ effects: ["interview"] })).digest_id as string;
+  expect(await basis(a)).toEqual({ ok: true });
+  expect(await syncWanted()).toBe(true);
+
+  // Expiry takes effect at once, with no heartbeat in between: no check, no run start, the rule waits for an editor.
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=now()-interval '1 second' WHERE id=$1`, [(await offerOf()).id]);
+  expect(await basis(b)).toMatchObject({ ok: false, reason: "resource_authorization_expired" });
+  as(peer);
+  expect(await ok(action("source.gmail.application_updates.project_check_now", { project_id: project, digest_id: b }))).toMatchObject({ state: "waiting" });
+  expect((await row(b)).run_requested_at).toBeNull();
+  // The mailbox itself reads nothing for a rule the work decision refuses (ADR 0040): both stand on the expired offer, so
+  // its check parks with no rule to read for.
+  await db.pool.query(`UPDATE gmail_digests SET covered_until=now()-interval '60 seconds' WHERE id=$1`, [a]);
+  deliver({ at: Math.floor(Date.now() / 1000) * 1000 - 50_000 });
+  expect(await syncGmailMailbox(config, db.pool, mailbox)).toMatchObject({ status: "idle" });
+  expect(await startGmailDigestDelivery(db.pool, config, a)).not.toBe("started");
+  expect(await state(a)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+  expect(await runningDelivery(a)).toBeUndefined();
+
+  // A fresh offer: an editor resumes A on it; B was never suspended and stands on the expired grant's ended use.
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE id=$1`, [(await offerOf())?.id ?? ""]);
+  if (!await offerOf()) await save({ max_tasks: 3 });
+  as(peer);
+  if ((await row(b)).status === "paused") await ok(setStatus(b, "active"));
+  await ok(setStatus(a, "active"));
+  expect(await state(a)).toEqual({ status: "active", waiting_on: null, last_error_code: null });
+
+  // The offer re-targets another Agent: the rule no longer stands on it (the mail is read only by the Agent its owner chose).
+  const offer = await offerOf();
+  await db.pool.query(`UPDATE project_resource_grants SET execution=jsonb_set(execution,'{agent_id}',to_jsonb($2::text)) WHERE id=$1`, [offer.id, randomUUID()]);
+  expect(await basis(a)).toMatchObject({ ok: false, reason: "outside_authorized_scope", code: "grant_execution_changed" });
+  await db.pool.query(`UPDATE project_resource_grants SET execution=$2::jsonb WHERE id=$1`, [offer.id, JSON.stringify(offer.execution)]);
+  expect(await basis(a)).toEqual({ ok: true });
+
+  // A running delivery may write only on its rule's basis: narrowed underneath it (before any save reached it), its fact
+  // is refused even though its mailbox owner can now edit the Project — and never for another Project.
+  await db.pool.query(`UPDATE project_members SET role='member' WHERE project_id=$1 AND user_id=$2`, [project, reader]);
+  await newMail(mailbox, a, 1);
+  expect(await startGmailDigestDelivery(db.pool, config, a)).toBe("started");
+  const running = await runningDelivery(a);
+  const runActor = { space_id: space, run_id: running.run_id, on_behalf_of_user_id: reader };
+  expect(await rules.projectRuleWriteAdmitted(db.pool, runActor, project)).toBe("admitted");
+  expect(await rules.projectRuleWriteAdmitted(db.pool, runActor, randomUUID())).toBe("refused");
+  await db.pool.query(`UPDATE project_resource_grants SET outputs=ARRAY['deadline']::varchar[] WHERE id=$1`, [offer.id]);
+  expect(await rules.projectRuleWriteAdmitted(db.pool, runActor, project)).toBe("refused");
+  // Outputs back to none named mean the standard ones (which cover `interview`): it may write again.
+  await db.pool.query(`UPDATE project_resource_grants SET outputs=NULL WHERE id=$1`, [offer.id]);
+  expect(await rules.projectRuleWriteAdmitted(db.pool, runActor, project)).toBe("admitted");
+  // An archived Project reads and writes nothing more: the basis refuses, the running delivery may not write.
+  await db.pool.query(`UPDATE projects SET status='archived',archived_at=now() WHERE id=$1`, [project]);
+  expect(await basis(a)).toMatchObject({ ok: false, reason: "project_not_active" });
+  expect(await rules.projectRuleWriteAdmitted(db.pool, runActor, project)).toBe("refused");
+  await db.pool.query(`UPDATE projects SET status='active',archived_at=NULL WHERE id=$1`, [project]);
+  expect(await rules.projectRuleWriteAdmitted(db.pool, runActor, project)).toBe("admitted");
+  await db.pool.query(`UPDATE project_members SET role='viewer' WHERE project_id=$1 AND user_id=$2`, [project, reader]);
+
+  // A run fault outlives a disconnect and reconnect: the rule comes back paused for its reason, and no editor resumes past it.
+  await db.pool.query(`UPDATE gmail_digests SET status='paused',last_error_code='gmail_digest_runtime_changed' WHERE id=$1`, [b]);
+  as(reader);
+  expect((await app.inject({ method: "POST", url: `/api/v1/sources/gmail/connections/${mailbox}/disconnect`, headers: { "idempotency-key": randomUUID() }, payload: {} })).statusCode).toBe(200);
+  expect(await state(b)).toEqual({ status: "paused", waiting_on: rules.WAIT_CONNECTION, last_error_code: "gmail_digest_runtime_changed" });
+  // Waiting rules ask for no mailbox sync.
+  expect(await syncWanted()).toBe(false);
+  await connect();
+  expect(await state(b)).toEqual({ status: "paused", waiting_on: null, last_error_code: "gmail_digest_runtime_changed" });
+  expect(await state(a)).toMatchObject({ status: "active", waiting_on: null });
+  as(peer);
+  const pastFault = await setStatus(b, "active");
+  expect(pastFault.statusCode).toBe(409);
+  expect(pastFault.json().error.metadata.code).toBe("gmail_digest_owner_card_required");
+  await db.pool.query(`UPDATE gmail_digests SET last_error_code=NULL WHERE id=$1`, [b]);
+
+  // A revocation outranks a later disconnect: the reconnect that follows revives nothing.
+  as(reader);
+  await ok(action("project.resource_grant.revoke", { project_id: project, grant_id: (await offerOf()).id }));
+  expect(await state(a)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+  expect((await app.inject({ method: "POST", url: `/api/v1/sources/gmail/connections/${mailbox}/disconnect`, headers: { "idempotency-key": randomUUID() }, payload: {} })).statusCode).toBe(200);
+  expect(await state(a)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+  await connect();
+  expect(await state(a)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+  expect(await state(b)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+
+  // A new offer limited to one task: resuming takes a task each, and the second is refused — no quota is borrowed.
+  await save({ max_tasks: 1 });
+  as(peer);
+  await ok(setStatus(a, "active"));
+  const overCap = await setStatus(b, "active");
+  expect(overCap.statusCode).toBe(409);
+  expect(overCap.json().error.metadata.code).toBe("gmail_resource_authorization_ended");
+  expect(await state(b)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+
+  // An offer naming its members binds the Project's owner level too: the Space owner, not named, manages none of its rules.
+  await save({ member_scope: "selected", member_user_ids: [peer], max_tasks: 1 });
+  as(owner);
+  const ownerLevel = await setStatus(a, "paused");
+  expect(ownerLevel.statusCode).toBe(409);
+  expect(ownerLevel.json().error.metadata.code).toBe("work_outside_authorized_scope");
+  expect((await row(a)).status).toBe("active");
+
+  // The owner's approval of one request is its own basis: with no standing offer, the rule it set up still runs and writes.
+  const use = (await db.pool.query(`SELECT id FROM project_resource_grant_uses WHERE subject_id=$1 AND status='active'`, [a])).rows[0];
+  await db.pool.query(`UPDATE project_resource_grant_uses SET grant_id=NULL,request_proposal_id=$2 WHERE id=$1`, [use.id, randomUUID()]);
+  as(reader);
+  await ok(action("project.resource_grant.revoke", { project_id: project, grant_id: (await offerOf()).id }));
+  expect(await offerOf()).toBeUndefined();
+  expect(await basis(a)).toEqual({ ok: true });
+  const { admitGrantedApplicationRun } = await import("../src/modules/sources/gmail/gmailGrantedApplicationUpdates.js");
+  const current = await row(a);
+  expect(await withTransaction(db.pool, (tx) => admitGrantedApplicationRun(tx, current))).toMatchObject({ state: "admitted", use: { id: use.id } });
+  expect(await state(a)).toMatchObject({ status: "active", waiting_on: null });
+
+  // Forgetting the mailbox ends what stands on it: nothing waits for a reconnect that cannot come.
+  expect((await app.inject({ method: "POST", url: `/api/v1/sources/gmail/connections/${mailbox}/disconnect`, headers: { "idempotency-key": randomUUID() }, payload: {} })).statusCode).toBe(200);
+  const forgot = await app.inject({ method: "DELETE", url: `/api/v1/sources/gmail/connections/${mailbox}`, headers: { "idempotency-key": randomUUID() } });
+  expect(forgot.statusCode, forgot.body).toBeLessThan(300);
+  // The mailbox's own rows go with it; the Project's rules on it end and stay as the Project's record, detached from it
+  // (stage-1 follow-up of ADR 0040 §4); its offers and uses end first, recorded, never left active.
+  expect(await row(a)).toMatchObject({ status: "ended", last_error_code: rules.PROJECT_RULE_MAILBOX_FORGOTTEN, gmail_connection_id: null });
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM project_resource_grants WHERE resource_id=$1 AND status='active'`, [mailbox])).rows[0].n).toBe(0);
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM project_resource_grant_uses WHERE subject_id=ANY($1::varchar[]) AND status='active'`, [[a, b]])).rows[0].n).toBe(0);
+});
+
+it("ADR 0040 stage-1 follow-ups: a run fault outlives a resume asked while disconnected; an offer that expires mid-round stops the next send and keeps no flag; approvals recheck under the creation's locks — a narrowed, revoked or concurrently revoked offer never becomes a standalone approval, a departed requester or Agent or an offer expired since applies nothing; the same or less of an approval is no new ask; an Agent/model change stops the rule at once and an editor's resume adopts it; forgetting the mailbox keeps the Project's record without its mail", async () => {
+  const mailbox = await connect();
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  const first = await ownerConversation();
+  const mainline = await mainlineConversation();
+  const rules = await import("../src/modules/sources/gmail/gmailProjectRules.js");
+  const { continueApprovedRequest } = await import("../src/modules/projectResources/requestAppliers.js");
+  const row = async (id: string) => (await db.pool.query(`SELECT d.*,g.status AS consent_status FROM gmail_digests d LEFT JOIN plugin_data_grants g ON g.id=d.grant_id WHERE d.id=$1`, [id])).rows[0];
+  const state = async (id: string) => { const r = await row(id); return { status: r.status, waiting_on: r.waiting_on, last_error_code: r.last_error_code }; };
+  const offerOf = async () => (await db.pool.query(`SELECT * FROM project_resource_grants WHERE resource_id=$1 AND status='active'`, [mailbox])).rows[0];
+  const save = async (extra: Record<string, unknown>) => {
+    as(owner);
+    const live = await offerOf();
+    return ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox, purposes: ["application_update"],
+      member_scope: "future", read_scope: { mail: "inbox" }, outputs: ["interview", "deadline"], ...(live ? { grant_id: live.id, expected_revision: live.revision } : {}), ...extra }));
+  };
+  const create = async (input: Record<string, unknown> = {}) => { as(peer); return ok(action("source.gmail.application_updates.project_create", { project_id: project, ...input })); };
+  const setStatus = (digest_id: string, status: string) => action("source.gmail.application_updates.project_set_status", { project_id: project, digest_id, status });
+  const change = (digest_id: string, input: Record<string, unknown>) => action("source.gmail.application_updates.project_change", { project_id: project, digest_id, ...input });
+  const disconnect = async () => { as(owner); expect((await app.inject({ method: "POST", url: `/api/v1/sources/gmail/connections/${mailbox}/disconnect`, headers: { "idempotency-key": randomUUID() }, payload: {} })).statusCode).toBe(200); };
+  const usesOf = async (requestId: string) => (await db.pool.query(`SELECT * FROM project_resource_grant_uses WHERE request_proposal_id=$1`, [requestId])).rows;
+  const refusal = (response: { statusCode: number; json(): any }) => [response.statusCode, response.json().error?.metadata?.code];
+  await save({});
+  // The offering member who edits the Project may set rules up on their own offer (the page's list follows `can_use`).
+  const grantList = async () => ok(app.inject({ method: "GET", url: `/api/v1/queries/project.resource_grant.list?input=${encodeURIComponent(JSON.stringify({ project_id: project }))}` }));
+  as(owner);
+  expect((await grantList()).grants).toEqual([expect.objectContaining({ mine: true, can_use: true, unavailable_reason: null, resource_label: expect.stringMatching(/^Gmail \(owner@gmail\.example\) · [0-9a-f]{6}$/) })]);
+
+  // 1. A run fault outlives a resume an editor asks for while the mailbox is disconnected, and the reconnect after it.
+  const faulty = (await create({ effects: ["interview"] })).digest_id as string;
+  await db.pool.query(`UPDATE gmail_digests SET status='paused',last_error_code='gmail_digest_runtime_changed' WHERE id=$1`, [faulty]);
+  await disconnect();
+  expect(await state(faulty)).toEqual({ status: "paused", waiting_on: rules.WAIT_CONNECTION, last_error_code: "gmail_digest_runtime_changed" });
+  as(peer);
+  expect(refusal(await setStatus(faulty, "active"))).toEqual([409, "gmail_digest_owner_card_required"]);
+  as(owner);
+  await connect();
+  expect(await state(faulty)).toEqual({ status: "paused", waiting_on: null, last_error_code: "gmail_digest_runtime_changed" });
+  as(peer);
+  await ok(setStatus(faulty, "stopped"));
+
+  // 2. An offer that expires by the clock in the middle of a round: the next Gmail send is refused (no heartbeat ran), a
+  // new read fetches nothing, and nothing is kept for review — while the same flag on the live offer is only "unknown".
+  const live = (await create({ effects: ["interview"] })).digest_id as string;
+  // The mailbox owner's own Agent turn lists a Project rule on their mailbox only as the Project's (content-free, with a
+  // stable mailbox marker and the turn's Agent in its decisions), never among their own rules with per-message outcomes.
+  const listedOwn = (await listGmailApplicationUpdates(db.pool, config, first.run, space)).modelResult as { automations: { digest_id: string }[]; project_automations?: Record<string, unknown>[] };
+  expect(listedOwn.automations.map((a) => a.digest_id)).not.toContain(live);
+  const listedRule = listedOwn.project_automations?.find((a) => a.digest_id === live);
+  expect(listedRule).toMatchObject({ ownership: "project", mine: true, mailbox_tag: expect.stringMatching(/^[0-9a-f]{6}$/) });
+  expect(listedRule).not.toHaveProperty("mail_items");
+  expect(listedRule).not.toHaveProperty("recent");
+  expect(JSON.stringify(listedOwn.project_automations)).not.toContain("owner@gmail.example");
+  await db.pool.query(`UPDATE gmail_digests SET covered_until=now()-interval '90 seconds' WHERE id=$1`, [live]);
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const m1 = deliver({ at: now - 40_000 }), m2 = deliver({ at: now - 30_000 });
+  expect(await syncGmailMailbox(config, db.pool, mailbox)).toMatchObject({ status: "synced" });
+  expect((await items(live)).map((item) => item.google_message_id).sort()).toEqual([m1.id, m2.id].sort());
+  expect(await startGmailDigestDelivery(db.pool, config, live)).toBe("started");
+  const round = await runningDelivery(live);
+  const launched = await launch(first.run, round.run_id, first.hostId);
+  const offerId = (await offerOf()).id as string;
+  let sends = 0;
+  beforeGoogle = async (url) => {
+    if (!/\/messages\/[0-9a-f]+$/.test(new URL(url).pathname)) return;
+    if (++sends === 1) await db.pool.query(`UPDATE project_resource_grants SET expires_at=now()-interval '1 second' WHERE id=$1`, [offerId]);
+  };
+  try {
+    const read = await launched.call("source.gmail.digest.read", {});
+    expect(read.httpStatus, JSON.stringify(read.body)).toBe(409);
+    expect(sends).toBe(1);
+    sends = 0;
+    expect((await launched.call("source.gmail.digest.read", {})).httpStatus).toBeGreaterThanOrEqual(400);
+    expect(sends).toBe(0);
+  } finally { beforeGoogle = null; }
+  const flag = async () => JSON.stringify(await launched.tool("source.gmail.application_updates.flag", { message_id: m1.id, reason: "unclear_fact" }));
+  expect(await flag()).toContain("gmail_digest_unavailable");
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE id=$1`, [offerId]);
+  expect(await flag()).toContain("gmail_digest_message_unknown");
+  expect((await items(live)).every((item) => item.status === "pending")).toBe(true);
+  as(peer);
+  await ok(setStatus(live, "stopped"));
+
+  // 3. Approvals land only on the offer they were an exception to, as it was.
+  const askSent = async () => {
+    const asked = await create({ effects: ["interview"], include_sent: true });
+    expect(asked).toMatchObject({ state: "requested", exceeded: ["read_scope"] });
+    const payload = (await db.pool.query(`SELECT payload_json FROM proposals WHERE id=$1`, [asked.request_id])).rows[0].payload_json;
+    expect(payload).toMatchObject({ grant_id: (await offerOf()).id, grant_revision: (await offerOf()).revision });
+    return asked.request_id as string;
+  };
+  // Narrowed after the ask: nothing is applied, nothing is set up standing on the approval alone.
+  const narrowed = await askSent();
+  await save({ outputs: ["interview"] });
+  as(owner);
+  expect(refusal(await accept(narrowed))).toEqual([409, "project_resource_grant_changed"]);
+  expect(await usesOf(narrowed)).toEqual([]);
+  // Revoked after the ask: the same — a revoked offer is never read as "no offer".
+  const revokedAsk = await askSent();
+  as(owner);
+  await ok(action("project.resource_grant.revoke", { project_id: project, grant_id: (await offerOf()).id }));
+  expect(refusal(await accept(revokedAsk))).toEqual([409, "project_resource_grant_changed"]);
+  expect(await usesOf(revokedAsk)).toEqual([]);
+  // The requester no longer edits the Project: nothing applied.
+  await save({});
+  const leaving = await askSent();
+  await db.pool.query(`UPDATE project_members SET role='viewer' WHERE project_id=$1 AND user_id=$2`, [project, peer]);
+  as(owner);
+  expect(refusal(await accept(leaving))).toEqual([409, "project_resource_requester_unavailable"]);
+  await db.pool.query(`UPDATE project_members SET role='member' WHERE project_id=$1 AND user_id=$2`, [project, peer]);
+  // The Agent that asked is no longer one of the Project's: nothing applied.
+  const second = await ownerConversation(first.hostId);
+  const turn = await memberTurn(second.run, peer, mainline.session, ["source.gmail.application_updates.project_create"]);
+  as(peer);
+  const viaAgent = await toolCall(await loadRunRow(turn.id), "source.gmail.application_updates.project_create", { project_id: project, effects: ["interview"], include_sent: true }) as OperationToolResponse;
+  expect(viaAgent.httpStatus, JSON.stringify(viaAgent.body)).toBe(200);
+  const agentAsk = (viaAgent.body as { data: { request_id: string } }).data.request_id;
+  const links = new PgProjectAgentRepository(db.pool);
+  const link = await links.activeLink({ spaceId: space, projectId: project, agentId: second.agent });
+  await links.markRemoved({ spaceId: space, linkId: link!.id });
+  as(owner);
+  expect(refusal(await accept(agentAsk))).toEqual([409, "work_agent_not_admitted"]);
+  expect(await usesOf(agentAsk)).toEqual([]);
+  await links.upsertActive({ spaceId: space, projectId: project, agentId: second.agent, userId: owner });
+
+  // An approval and a revocation at once serialize on the offer: either the approval is refused, or the rule it set up
+  // is suspended with the offer — never a rule running on a revoked offer, never one standing on the approval alone.
+  const raced = await askSent();
+  as(owner);
+  const [approval, revocation] = await Promise.all([accept(raced), action("project.resource_grant.revoke", { project_id: project, grant_id: (await offerOf()).id })]);
+  expect(revocation.statusCode, revocation.body).toBe(200);
+  const racedUses = await usesOf(raced);
+  if (approval.statusCode === 200) {
+    expect(racedUses).toHaveLength(1);
+    expect(racedUses[0]).toMatchObject({ status: "ended" });
+    expect(await state(racedUses[0].subject_id)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+  } else {
+    expect(refusal(approval)).toEqual([409, "project_resource_grant_changed"]);
+    expect(racedUses).toEqual([]);
+  }
+
+  // Approved on a live offer: the rule stands on that offer; a replay applies nothing again; an owner's later change of the
+  // offer re-decides the exception against it.
+  await save({});
+  const approvedAsk = await askSent();
+  as(owner);
+  expect((await accept(approvedAsk)).statusCode).toBeLessThan(300);
+  const [approvedUse] = await usesOf(approvedAsk);
+  expect(approvedUse).toMatchObject({ status: "active", grant_id: (await offerOf()).id });
+  const exception = approvedUse.subject_id as string;
+  expect(await rules.projectRuleBasis(db.pool, await row(exception))).toEqual({ ok: true });
+  const payload = (await db.pool.query(`SELECT payload_json FROM proposals WHERE id=$1`, [approvedAsk])).rows[0].payload_json;
+  expect(await withTransaction(db.pool, (tx) => continueApprovedRequest(tx, config, approvedAsk, space, owner, payload, projectResourceRequestCommands))).toEqual({ digest_id: exception, project_id: project });
+  expect(await usesOf(approvedAsk)).toHaveLength(1);
+
+  // 4. The same or less of what the owner approved is no new ask; more of it is.
+  as(peer);
+  expect(await ok(change(exception, { include_sent: true }))).toMatchObject({ state: "unchanged" });
+  expect(await ok(change(exception, { effects: ["deadline", "interview"] }))).toMatchObject({ state: "changed", request_id: null });
+  expect(await ok(change(exception, { effects: ["interview"] }))).toMatchObject({ state: "changed", request_id: null });
+  expect(await ok(change(exception, { effects: ["interview", "offer"] }))).toMatchObject({ state: "requested", exceeded: ["output"] });
+  expect(await row(exception)).toMatchObject({ effects: ["interview"], status: "active" });
+  // The owner narrows the offer to its outputs only: the exception (sent mail on an inbox offer) no longer stands on it.
+  await save({ outputs: ["interview"] });
+  expect(await state(exception)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+  expect((await row(exception)).consent_status).toBe("revoked");
+
+  // An offer that expires by the clock after the ask (no heartbeat ran): the approval is refused, never turned into a
+  // standalone one on the owner's default Agent.
+  await save({ outputs: ["interview", "deadline"], read_scope: { mail: "inbox_and_sent" }, execution_agent_id: second.agent });
+  const expiringAsk = await create({ effects: ["interview", "offer"] });
+  expect(expiringAsk).toMatchObject({ state: "requested", exceeded: ["output"] });
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=now()-interval '1 second' WHERE id=$1`, [(await offerOf()).id]);
+  as(owner);
+  expect(refusal(await accept(expiringAsk.request_id))).toEqual([409, "project_resource_grant_changed"]);
+  expect(await usesOf(expiringAsk.request_id)).toEqual([]);
+
+  // 5. The owner names another Agent on the offer: a rule on it stops at once (its round in flight too, its consent ends);
+  // an editor's explicit resume puts it on the new Agent, keeping its schedule and history. A reconnect would not.
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE resource_id=$1`, [mailbox]);
+  if (!await offerOf()) await save({ read_scope: { mail: "inbox_and_sent" }, execution_agent_id: second.agent });
+  const moved = (await create({ effects: ["interview"], fallback_check: { mode: "daily", local_time: "06:30", time_zone: "UTC" } })).digest_id as string;
+  expect((await row(moved)).agent_id).toBe(second.agent);
+  await db.pool.query(`UPDATE gmail_digests SET covered_until=now()-interval '90 seconds' WHERE id=$1`, [moved]);
+  deliver({ at: Math.floor(Date.now() / 1000) * 1000 - 20_000 });
+  expect(await syncGmailMailbox(config, db.pool, mailbox)).toMatchObject({ status: "synced" });
+  expect(await startGmailDigestDelivery(db.pool, config, moved)).toBe("started");
+  const rounds = (await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digest_deliveries WHERE digest_id=$1`, [moved])).rows[0].n;
+  await save({ read_scope: { mail: "inbox_and_sent" }, execution_agent_id: first.agent });
+  expect(await state(moved)).toMatchObject({ status: "paused", waiting_on: rules.WAIT_AUTHORIZATION });
+  expect(await runningDelivery(moved)).toBeUndefined();
+  expect((await row(moved)).consent_status).toBe("revoked");
+  as(peer);
+  await ok(setStatus(moved, "active"));
+  expect(await row(moved)).toMatchObject({ status: "active", waiting_on: null, agent_id: first.agent, consent_status: "active", local_time: "06:30" });
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digest_deliveries WHERE digest_id=$1`, [moved])).rows[0].n).toBe(rounds);
+  expect(await rules.projectRuleBasis(db.pool, await row(moved))).toEqual({ ok: true });
+
+  // 6. Forgetting the mailbox: the Project keeps each rule's record (ended, detached) and its results; the owner's mail
+  // it kept is gone, its consents and uses end, and the same account connecting again revives nothing.
+  await disconnect();
+  as(owner);
+  const forgot = await app.inject({ method: "DELETE", url: `/api/v1/sources/gmail/connections/${mailbox}`, headers: { "idempotency-key": randomUUID() } });
+  expect(forgot.statusCode, forgot.body).toBeLessThan(300);
+  for (const id of [moved, live, exception]) expect(await row(id)).toMatchObject({ status: "ended", gmail_connection_id: null, grant_id: null, ownership: "project" });
+  expect((await row(moved)).last_error_code).toBe(rules.PROJECT_RULE_MAILBOX_FORGOTTEN);
+  expect((await row(live)).last_error_code).toBe(rules.PROJECT_RULE_STOPPED);
+  // The Project still sees each rule's record, ended and why, though its mailbox is gone (no join on the connection drops
+  // it), with no address, time or count; for a reader as for the former mailbox owner.
+  for (const viewer of [owner, peer]) {
+    as(viewer);
+    const listed = await ok(app.inject({ method: "GET", url: `/api/v1/queries/source.gmail.application_updates.project_list?input=${encodeURIComponent(JSON.stringify({ project_id: project }))}` }));
+    const ended = (listed.ended as { digest_id: string; ownership?: string; reason: string; action: string }[]).filter((item) => [moved, live, exception].includes(item.digest_id));
+    expect(ended.map((item) => item.digest_id).sort()).toEqual([moved, live, exception].sort());
+    expect(ended.every((item) => item.ownership === "project" && item.action === "stopped")).toBe(true);
+    expect(ended.find((item) => item.digest_id === moved)!.reason).toBe("gmail_mailbox_forgotten");
+    expect(JSON.stringify(listed)).not.toContain("owner@gmail.example");
+  }
+  as(owner);
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digest_mail_items WHERE digest_id=ANY($1::varchar[])`, [[moved, live]])).rows[0].n).toBe(0);
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digest_deliveries WHERE digest_id=$1 AND message_ids IS NOT NULL`, [moved])).rows[0].n).toBe(0);
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digest_deliveries WHERE digest_id=$1`, [moved])).rows[0].n).toBe(rounds);
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM project_resource_grant_uses WHERE subject_id=ANY($1::varchar[]) AND status='active'`, [[moved, exception]])).rows[0].n).toBe(0);
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE connection_id=$1 AND status='active'`, [mailbox])).rows[0].n).toBe(0);
+  const back = await connect();
+  expect(back).not.toBe(mailbox);
+  expect(await state(moved)).toMatchObject({ status: "ended" });
+  expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digests WHERE gmail_connection_id=$1`, [back])).rows[0].n).toBe(0);
+});
+
+it("ADR 0040 approved expiry: an exception asked against an offer the clock expired (the sweep skipped its locked row) applies only on that offer unedited — an Agent change or narrowing before it expired, with or without the request's recorded revision, refuses; a task cap reached since refuses with nothing written; an unchanged expired offer stands on the approval with the Agent it named", async () => {
+  const mailbox = await connect();
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  const first = await ownerConversation();
+  await mainlineConversation();
+  const second = await ownerConversation(first.hostId);
+  const offerRow = async (id: string) => (await db.pool.query(`SELECT * FROM project_resource_grants WHERE id=$1`, [id])).rows[0];
+  const liveOffer = async () => (await db.pool.query(`SELECT * FROM project_resource_grants WHERE resource_id=$1 AND status='active'`, [mailbox])).rows[0];
+  const save = async (extra: Record<string, unknown>) => {
+    as(owner);
+    const live = await liveOffer();
+    return (await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox, purposes: ["application_update"],
+      member_scope: "future", read_scope: { mail: "inbox" }, outputs: ["interview", "deadline"], execution_agent_id: first.agent,
+      ...(live ? { grant_id: live.id, expected_revision: live.revision } : {}), ...extra }))).grant.grant_id as string;
+  };
+  const writes = async () => (await db.pool.query(`SELECT (SELECT count(*)::int FROM gmail_digests WHERE space_id=$1) AS digests,
+      (SELECT count(*)::int FROM project_resource_grant_uses WHERE space_id=$1) AS uses`, [space])).rows[0];
+  const expireByClock = (id: string) => db.pool.query(`UPDATE project_resource_grants SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1`, [id]);
+  /** An editor asks while the offer is past its expiry but still `active`: its row is locked, so the sweep (SKIP LOCKED) leaves it. */
+  const askPastExpiry = async (grantId: string, exceeded: string[] = ["expired"]) => {
+    await expireByClock(grantId);
+    const holder = await db.pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT 1 FROM project_resource_grants WHERE id=$1 FOR UPDATE`, [grantId]);
+      as(peer);
+      // `inject` dispatches only once awaited: start it now so it queues behind the held lock.
+      const asking = Promise.resolve(action("source.gmail.application_updates.project_create", { project_id: project, grant_id: grantId, effects: ["interview"] }));
+      let queued = false;
+      for (let i = 0; i < 200; i++) {
+        const waiting = (await db.pool.query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND pid<>pg_backend_pid()`)).rows[0].n;
+        if (waiting) { queued = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await holder.query("COMMIT");
+      expect(queued, (await asking).body).toBe(true);
+      const asked = await ok(asking);
+      expect(asked).toMatchObject({ state: "requested", exceeded });
+      const payload = (await db.pool.query(`SELECT payload_json FROM proposals WHERE id=$1`, [asked.request_id])).rows[0].payload_json;
+      expect(payload).toMatchObject({ grant_id: grantId, grant_revision: (await offerRow(grantId)).revision });
+      return asked.request_id as string;
+    } finally { holder.release(); }
+  };
+  const refusal = (response: { statusCode: number; json(): any }) => [response.statusCode, response.json().error?.metadata?.code];
+  const sweep = () => withTransaction(db.pool, (tx) => import("../src/modules/projectResources/grants.js").then((g) => g.expireDueProjectResourceGrants(tx)));
+  const dropRevision = (requestId: string) => db.pool.query(`UPDATE proposals SET payload_json=payload_json-'grant_revision' WHERE id=$1`, [requestId]);
+  const { listResourceRequests } = await import("../src/modules/projectResources/requests.js");
+  /** What both sides see listed for these requests (no listing writes anything). */
+  const listedAs = async (ids: string[]) => Promise.all([owner, peer].map(async (viewer) => {
+    const listed = new Map((await listResourceRequests(db.pool, space, project, viewer)).map((r) => [r.request_id, r.status]));
+    return ids.map((id) => listed.get(id));
+  }));
+
+  // 1. The owner names another Agent before the offer expires (an edit: a new revision); it then expires for real.
+  const agentChanged = await save({});
+  const agentAsk = await askPastExpiry(agentChanged);
+  expect(await listedAs([agentAsk])).toEqual([["pending"], ["pending"]]);
+  const unversionedAgentAsk = await askPastExpiry(agentChanged);
+  await dropRevision(unversionedAgentAsk);
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE id=$1`, [agentChanged]);
+  await save({ execution_agent_id: second.agent });
+  // Edited at the same mailbox generation: it can no longer be approved, so it no longer waits, before or after the sweep.
+  expect(await listedAs([agentAsk])).toEqual([["expired"], ["expired"]]);
+  await expireByClock(agentChanged);
+  await sweep();
+  expect(await offerRow(agentChanged)).toMatchObject({ status: "expired", end_reason: "grant_expired" });
+  expect(await listedAs([agentAsk])).toEqual([["expired"], ["expired"]]);
+  const before = await writes();
+  as(owner);
+  for (const ask of [agentAsk, unversionedAgentAsk]) expect(refusal(await accept(ask))).toEqual([409, "project_resource_grant_changed"]);
+  expect(await writes()).toEqual(before);
+
+  // 2. Narrowed (fewer outputs), then expired by the clock alone (still `active`, no sweep): refused as well.
+  const narrowed = await save({});
+  const narrowAsk = await askPastExpiry(narrowed);
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE id=$1`, [narrowed]);
+  await save({ outputs: ["deadline"] });
+  await expireByClock(narrowed);
+  expect(await listedAs([narrowAsk])).toEqual([["expired"], ["expired"]]);
+  as(owner);
+  expect(refusal(await accept(narrowAsk))).toEqual([409, "project_resource_grant_changed"]);
+  expect(await writes()).toEqual(before);
+
+  // 3. A task cap reached since the ask (a rule set up meanwhile, no edit of the offer): 409, nothing written.
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE id=$1`, [narrowed]);
+  const capped = await save({ outputs: ["interview", "deadline"], max_tasks: 1 });
+  const capAsk = await askPastExpiry(capped);
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE id=$1`, [capped]);
+  as(peer);
+  expect(await ok(action("source.gmail.application_updates.project_create", { project_id: project, grant_id: capped, effects: ["deadline"] }))).toMatchObject({ state: "created" });
+  await expireByClock(capped);
+  const full = await writes();
+  as(owner);
+  expect(refusal(await accept(capAsk))).toEqual([409, "project_resource_grant_changed"]);
+  expect(await writes()).toEqual(full);
+
+  // 4. Unchanged since the ask and expired (by the clock, or by the sweep): the approval is the basis, with the Agent the
+  // offer named — never the owner's default. A request naming the offer without its revision is never approved on it.
+  await db.pool.query(`UPDATE project_resource_grants SET expires_at=NULL WHERE id=$1`, [capped]);
+  const kept = await save({ max_tasks: null, execution_agent_id: second.agent });
+  const clockAsk = await askPastExpiry(kept);
+  const sweptAsk = await askPastExpiry(kept);
+  const unversionedAsk = await askPastExpiry(kept);
+  await dropRevision(unversionedAsk);
+  // Never listed as waiting for a decision, to either side, while the versioned ones are.
+  expect(await listedAs([unversionedAsk, clockAsk])).toEqual([["expired", "pending"], ["expired", "pending"]]);
+  as(owner);
+  expect((await accept(clockAsk)).statusCode).toBeLessThan(300);
+  await sweep();
+  expect(await offerRow(kept)).toMatchObject({ status: "expired", end_reason: "grant_expired" });
+  // An approved expiry still waits after the sweep ends the offer.
+  expect(await listedAs([sweptAsk])).toEqual([["pending"], ["pending"]]);
+  as(owner);
+  expect((await accept(sweptAsk)).statusCode).toBeLessThan(300);
+  const unversionedBefore = await writes();
+  expect(refusal(await accept(unversionedAsk))).toEqual([409, "project_resource_grant_changed"]);
+  expect(await writes()).toEqual(unversionedBefore);
+  for (const ask of [clockAsk, sweptAsk]) {
+    const uses = (await db.pool.query(`SELECT * FROM project_resource_grant_uses WHERE request_proposal_id=$1`, [ask])).rows;
+    expect(uses).toEqual([expect.objectContaining({ status: "active", grant_id: null })]);
+    expect((await db.pool.query(`SELECT agent_id FROM gmail_digests WHERE id=$1`, [uses[0].subject_id])).rows[0].agent_id).toBe(second.agent);
+  }
+
+  // 5. Two asks past the expiry of an offer capped at one task, neither approving the cap: the first approval takes the
+  // offer's one task (its use names no offer, yet it counts), so the second — before or after the sweep ended the
+  // offer's own uses — is refused with nothing written (only an ask whose `exceeded` names `max_tasks` may exceed it).
+  await db.pool.query(`UPDATE project_resource_grant_uses SET status='ended',end_reason='test',ended_at=now() WHERE space_id=$1 AND status='active'`, [space]);
+  await db.pool.query(`UPDATE project_resource_grants SET status='active',end_reason=NULL,ended_at=NULL,expires_at=NULL WHERE id=$1`, [kept]);
+  const one = await save({ max_tasks: 1 });
+  const askA = await askPastExpiry(one);
+  const askB = await askPastExpiry(one);
+  as(owner);
+  expect((await accept(askA)).statusCode).toBeLessThan(300);
+  const afterA = await writes();
+  expect(refusal(await accept(askB))).toEqual([409, "project_resource_grant_changed"]);
+  await sweep();
+  expect(await offerRow(one)).toMatchObject({ status: "expired" });
+  as(owner);
+  expect(refusal(await accept(askB))).toEqual([409, "project_resource_grant_changed"]);
+  expect(await writes()).toEqual(afterA);
+  expect((await import("../src/modules/projectResources/grants.js").then((g) => g.grantUsage(db.pool, one))).tasks).toBe(1);
+});
+
+it("ADR 0040 §6 changes: within the offer a Project rule's change applies at once as a new version; beyond it only the difference goes to the owner while the old version keeps running; a stale approval never overwrites a later change; a retried approval applies once; the offer names the Agent that processes the mail", async () => {
+  const reader = randomUUID();
+  await seedSpaceMember(db.pool, { space, user: reader });
+  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, reader]);
+  await withTransaction(db.pool, (tx) => pluginServiceFor(config).enablePlugin(tx, "phd_application", space, reader, {}));
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  as(reader);
+  google.profileEmail = "change@gmail.example";
+  const mailbox = await connect();
+  await ownerConversation(undefined, reader);
+  await mainlineConversation();
+  const row = async (id: string) => (await db.pool.query(`SELECT * FROM gmail_digests WHERE id=$1`, [id])).rows[0];
+  const offerOf = async () => (await db.pool.query(`SELECT * FROM project_resource_grants WHERE resource_id=$1 AND status='active'`, [mailbox])).rows[0];
+  // The owner reads which of their Agents can process the mail, and names one on the offer.
+  const listed = await ok(app.inject({ method: "GET", url: `/api/v1/queries/project.resource_grant.list?input=${encodeURIComponent(JSON.stringify({ project_id: project, include_options: true }))}` }));
+  const option = listed.options.find((o: { resource_id: string }) => o.resource_id === mailbox);
+  expect(option.execution_choices.length).toBeGreaterThan(0);
+  const chosen = option.execution_choices[0].agent_id as string;
+  const unknownAgent = await action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox, purposes: ["application_update"],
+    member_scope: "future", read_scope: { mail: "inbox" }, outputs: ["interview", "deadline"], execution_agent_id: randomUUID() });
+  expect(unknownAgent.statusCode).toBe(409);
+  expect(unknownAgent.json().error.metadata.code).toBe("gmail_digest_execution_unavailable");
+  const saved = await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox, purposes: ["application_update"],
+    member_scope: "future", read_scope: { mail: "inbox" }, outputs: ["interview", "deadline"], execution_agent_id: chosen }));
+  expect(saved.grant.execution_agent_id).toBe(chosen);
+  // Editing other limits keeps the Agent and model it has (its rules are not moved to another one).
+  const before = (await offerOf()).execution;
+  await ok(action("project.resource_grant.save", { project_id: project, resource_kind: "gmail_mailbox", resource_id: mailbox, purposes: ["application_update"],
+    member_scope: "future", read_scope: { mail: "inbox" }, outputs: ["interview", "deadline"], grant_id: (await offerOf()).id, expected_revision: (await offerOf()).revision }));
+  expect((await offerOf()).execution).toEqual(before);
+
+  as(peer);
+  const digest = (await ok(action("source.gmail.application_updates.project_create", { project_id: project, effects: ["interview"] }))).digest_id as string;
+  expect((await row(digest)).agent_id).toBe(chosen);
+  const change = (input: Record<string, unknown>, key = randomUUID()) => app.inject({ method: "POST", url: "/api/v1/actions/source.gmail.application_updates.project_change",
+    headers: { "idempotency-key": key }, payload: { project_id: project, digest_id: digest, ...input } });
+
+  // A reader cannot change it; nothing is asked of the owner either.
+  as(reader);
+  expect((await change({ effects: ["deadline"] })).statusCode).toBe(409);
+  // Within the offer: a new version at once, the running round of the old one ends, the use's outputs follow.
+  as(peer);
+  const v1 = (await row(digest)).proposal_id;
+  const within = await ok(change({ effects: ["deadline", "interview"] }));
+  expect(within).toMatchObject({ state: "changed", request_id: null });
+  const v2 = await row(digest);
+  expect(v2.proposal_id).not.toBe(v1);
+  expect(v2.effects).toEqual(["deadline", "interview"]);
+  expect(v2.updated_by_user_id).toBe(peer);
+  expect((await db.pool.query(`SELECT outputs FROM project_resource_grant_uses WHERE subject_id=$1 AND status='active'`, [digest])).rows[0].outputs).toEqual(["deadline", "interview"]);
+  expect(await ok(change({ effects: ["interview", "deadline"] }))).toMatchObject({ state: "unchanged" });
+
+  // Beyond the offer (sent mail on an inbox-only offer): nothing changes, only the difference is asked; the rule keeps running.
+  const beyond = await ok(change({ include_sent: true }));
+  expect(beyond).toMatchObject({ state: "requested", exceeded: ["read_scope"] });
+  expect(await row(digest)).toMatchObject({ proposal_id: v2.proposal_id, status: "active" });
+  expect((await row(digest)).runtime_binding.sent_from).toBeUndefined();
+  const card = (await db.pool.query(`SELECT owner_user_id,visibility,payload_json FROM proposals WHERE id=$1`, [beyond.request_id])).rows[0];
+  expect(card).toMatchObject({ owner_user_id: reader, visibility: "private" });
+  expect(card.payload_json.operation).toEqual({ kind: "gmail_application_update.change", digest_id: digest, expected_version: v2.proposal_id, effects: ["deadline", "interview"], include_sent: true });
+
+  // A second ask beyond, then a change within lands first: the first approval is stale and applies nothing.
+  const stale = await ok(change({ include_sent: true, effects: ["deadline"] }));
+  expect(stale.state).toBe("requested");
+  await ok(change({ effects: ["interview"] }));
+  const v3 = (await row(digest)).proposal_id;
+  as(reader);
+  const staleAccept = await accept(stale.request_id);
+  expect(staleAccept.statusCode).toBe(409);
+  expect(staleAccept.json().error.metadata.code).toBe("gmail_digest_changed");
+  expect(await row(digest)).toMatchObject({ proposal_id: v3, effects: ["interview"] });
+
+  // Asked again at the current version and approved: applied once, as the editor, on that approval (its own basis).
+  as(peer);
+  const fresh = await ok(change({ include_sent: true }));
+  as(reader);
+  expect((await accept(fresh.request_id)).statusCode).toBeLessThan(300);
+  const approved = await row(digest);
+  expect(approved.proposal_id).toBe(fresh.request_id);
+  expect(typeof approved.runtime_binding.sent_from).toBe("string");
+  const uses = (await db.pool.query(`SELECT status,request_proposal_id,end_reason FROM project_resource_grant_uses WHERE subject_id=$1 ORDER BY created_at`, [digest])).rows;
+  expect(uses.filter((u: { status: string }) => u.status === "active")).toEqual([{ status: "active", request_proposal_id: fresh.request_id, end_reason: null }]);
+  expect(uses.some((u: { end_reason: string | null }) => u.end_reason === "rule_changed")).toBe(true);
+  // A retried approval finds its own use and applies nothing again.
+  const { continueApprovedRequest } = await import("../src/modules/projectResources/requestAppliers.js");
+  const payload = (await db.pool.query(`SELECT payload_json FROM proposals WHERE id=$1`, [fresh.request_id])).rows[0].payload_json;
+  expect(await withTransaction(db.pool, (tx) => continueApprovedRequest(tx, config, fresh.request_id, space, reader, payload, projectResourceRequestCommands))).toEqual({ digest_id: digest, project_id: project });
+  expect((await row(digest)).updated_at).toEqual(approved.updated_at);
+  const { projectRuleBasis } = await import("../src/modules/sources/gmail/gmailProjectRules.js");
+  expect(await projectRuleBasis(db.pool, await row(digest))).toEqual({ ok: true });
+});
+
+it("ADR 0040 acceptance: two mailboxes offered across two Projects — rules set up from the page and from an Agent turn scan their own mailbox, read in isolation and write PhD Application facts with mail evidence; the same message on both mailboxes is processed independently; another rule's retry is idempotent; an unknown or unchosen mailbox is refused; concurrent set-ups never exceed an offer", async () => {
+  // People: the Space owner (mailbox A, editor of both Projects), a peer (editor of P1 only) and a viewer of P1 (mailbox B).
+  const viewer = randomUUID(), p2 = randomUUID();
+  await seedSpaceMember(db.pool, { space, user: viewer });
+  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, viewer]);
+  await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at) VALUES ($1,$2,$3,'Second','active',now(),now())`, [p2, space, owner]);
+  await withTransaction(db.pool, (tx) => pluginServiceFor(config).enablePlugin(tx, "phd_application", space, viewer, {}));
+  as(owner);
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: project }));
+  await ok(action("official_plugin.project_binding.bind", { plugin_id: "phd_application", project_id: p2 }));
+  google.profileEmail = "a@gmail.example"; google.nextSub = "2001";
+  const mailboxA = await connect();
+  const ownerSide = await ownerConversation();
+  await new PgProjectAgentRepository(db.pool).upsertActive({ spaceId: space, projectId: p2, agentId: ownerSide.agent, userId: owner });
+  as(viewer);
+  google.profileEmail = "b@gmail.example"; google.nextSub = "2002";
+  const mailboxB = await connect();
+  const viewerSide = await ownerConversation(ownerSide.hostId, viewer);
+  const mainline = await mainlineConversation();
+
+  // Offers: A to both Projects, B to P1 with room for one rule only.
+  const offer = async (user: string, projectId: string, connection: string, extra: Record<string, unknown> = {}) => {
+    as(user);
+    return (await ok(action("project.resource_grant.save", { project_id: projectId, resource_kind: "gmail_mailbox", resource_id: connection, purposes: ["application_update"],
+      member_scope: "future", outputs: ["interview", "rejected"], ...extra }))).grant.grant_id as string;
+  };
+  const aP1 = await offer(owner, project, mailboxA);
+  const aP2 = await offer(owner, p2, mailboxA);
+  const bP1 = await offer(viewer, project, mailboxB, { max_tasks: 1 });
+
+  // With two mailboxes offered to P1 nothing is chosen for the editor; an unknown or another Project's offer is not found.
+  as(peer);
+  const ambiguous = await action("source.gmail.application_updates.project_create", { project_id: project });
+  expect(ambiguous.statusCode).toBe(409);
+  expect(ambiguous.json().error.metadata.code).toBe("project_resource_grant_ambiguous");
+  expect((await action("source.gmail.application_updates.project_create", { project_id: project, grant_id: randomUUID() })).statusCode).toBe(404);
+  expect((await action("source.gmail.application_updates.project_create", { project_id: project, grant_id: aP2 })).statusCode).toBe(404);
+  // The peer is not a member of P2: the hidden 404, nothing set up there.
+  expect((await action("source.gmail.application_updates.project_create", { project_id: p2, grant_id: aP2 })).statusCode).toBe(404);
+
+  // Entrance 1, the page (HTTP): the peer sets up P1's rule on mailbox A; the owner sets up P2's rule on the same mailbox.
+  const r1 = (await ok(action("source.gmail.application_updates.project_create", { project_id: project, grant_id: aP1, effects: ["interview"] }))).digest_id as string;
+  as(owner);
+  const r3 = (await ok(action("source.gmail.application_updates.project_create", { project_id: p2, grant_id: aP2, effects: ["interview"] }))).digest_id as string;
+  // Entrance 2, an Agent turn: the peer's own turn in P1's mainline sets up the rule on mailbox B. Two set-ups at once on
+  // B's one-rule offer: exactly one is created, the other only asked of B's owner.
+  const tools = ["source.gmail.application_updates.project_create"];
+  const turn = await memberTurn(ownerSide.run, peer, mainline.session, tools);
+  await db.pool.query(`UPDATE runs SET visibility='selected_users' WHERE id=$1`, [turn.id]);
+  for (const reader of [owner, viewer]) await db.pool.query(`INSERT INTO content_access_grants (id,space_id,resource_type,resource_id,grantee_user_id,granted_by_user_id,access_level,created_at,updated_at)
+    VALUES ($1,$2,'run',$3,$4,$5,'full',now(),now())`, [randomUUID(), space, turn.id, reader, peer]);
+  as(peer);
+  const [viaAgent, viaPage] = await Promise.all([
+    toolCall(await loadRunRow(turn.id), "source.gmail.application_updates.project_create", { project_id: project, grant_id: bP1, effects: ["interview"] }) as Promise<OperationToolResponse>,
+    action("source.gmail.application_updates.project_create", { project_id: project, grant_id: bP1, effects: ["interview"] }),
+  ]);
+  expect(viaAgent.httpStatus, JSON.stringify(viaAgent.body)).toBe(200);
+  const states = [(viaAgent.body as { data: { state: string } }).data.state, viaPage.json().data?.state ?? viaPage.json().state];
+  expect(states.sort()).toEqual(["created", "requested"]);
+  const r2 = (await db.pool.query(`SELECT id FROM gmail_digests WHERE gmail_connection_id=$1 AND project_id=$2 AND status='active'`, [mailboxB, project])).rows.map((r: { id: string }) => r.id);
+  expect(r2).toHaveLength(1);
+  const rB = r2[0]!;
+
+  // Each rule runs as the Project's, in its mailbox owner's private execution conversation, on the Agent the offer names.
+  const rule = async (id: string) => (await db.pool.query(`SELECT d.*,s.user_id AS session_user FROM gmail_digests d JOIN sessions s ON s.id=d.session_id WHERE d.id=$1`, [id])).rows[0];
+  expect(await rule(r1)).toMatchObject({ ownership: "project", owner_user_id: owner, gmail_connection_id: mailboxA, project_id: project, created_by_user_id: peer, session_user: owner });
+  expect(await rule(r3)).toMatchObject({ ownership: "project", owner_user_id: owner, gmail_connection_id: mailboxA, project_id: p2, created_by_user_id: owner });
+  expect(await rule(rB)).toMatchObject({ ownership: "project", owner_user_id: viewer, gmail_connection_id: mailboxB, project_id: project, created_by_user_id: peer, session_user: viewer });
+  expect((await rule(r1)).session_id).not.toBe((await rule(r3)).session_id);
+
+  // Another operator's rule on the same mailbox and Project (the owner, from the page): independent of the peer's.
+  as(owner);
+  const r1b = (await ok(action("source.gmail.application_updates.project_create", { project_id: project, grant_id: aP1, effects: ["interview"] }))).digest_id as string;
+  expect(r1b).not.toBe(r1);
+  // Applications in each Project.
+  const appP1 = (await ok(action("plugin.phd_application.application.create", { project_id: project, institution: "ETH Zurich", program: "PhD", checklist: "empty" }))).application_id as string;
+  const appP2 = (await ok(action("plugin.phd_application.application.create", { project_id: p2, institution: "EPFL", program: "PhD", checklist: "empty" }))).application_id as string;
+
+  // Real scan: one invitation arrives (the synthetic Google serves the same message to both accounts); each mailbox's own
+  // sync queues it for its own rules only.
+  for (const id of [r1, r1b, r3, rB]) await db.pool.query(`UPDATE gmail_digests SET covered_until=now()-interval '60 seconds' WHERE id=$1`, [id]);
+  const invite = deliver({ at: Math.floor(Date.now() / 1000) * 1000 - 30_000 });
+  expect(await syncGmailMailbox(config, db.pool, mailboxA)).toMatchObject({ status: "synced" });
+  expect(await syncGmailMailbox(config, db.pool, mailboxB)).toMatchObject({ status: "synced" });
+  for (const id of [r1, r1b, r3, rB]) expect((await items(id)).map((row) => [row.google_message_id, row.status])).toEqual([[invite.id, "pending"]]);
+
+  // Isolated read and write, rule by rule.
+  const runRule = async (digestId: string, _sourceRun: string, hostId: string) => {
+    // The run is launched on the configuration the rule's offer froze (the Agent its mailbox owner chose for it).
+    const agentId = (await rule(digestId)).agent_id;
+    const sourceRun = agentId === ownerSide.agent ? ownerSide.run : viewerSide.run;
+    expect(await startGmailDigestDelivery(db.pool, config, digestId)).toBe("started");
+    const delivery = await runningDelivery(digestId);
+    const launched = await launch(sourceRun, delivery.run_id, hostId);
+    const read = await launched.call("source.gmail.digest.read", {});
+    expect(read.httpStatus, JSON.stringify(read.body)).toBe(200);
+    return { launched, mail: (read.body as { data: { items: { id: string; text: string }[] } }).data.items, runId: delivery.run_id as string };
+  };
+  const apply = (launched: Awaited<ReturnType<typeof launch>>, projectId: string, applicationId: string, revision: number) =>
+    launched.call("plugin.phd_application.mail_fact.apply", { project_id: projectId, application_id: applicationId, expected_revision: revision,
+      source: { kind: "gmail", message_id: invite.id, received_at: iso(invite.at) }, effect: { kind: "status", status: "interview" } });
+  const appStatus = async (id: string) => (await db.pool.query(`SELECT status,revision FROM plugin_phd_application.applications WHERE id=$1`, [id])).rows[0];
+
+  // P1 on mailbox A: reads only its message, records the fact with the message as its evidence.
+  const one = await runRule(r1, ownerSide.run, ownerSide.hostId);
+  expect(one.mail.map((m) => m.id)).toEqual([invite.id]);
+  const recorded = await apply(one.launched, project, appP1, (await appStatus(appP1)).revision);
+  expect(recorded.httpStatus, JSON.stringify(recorded.body)).toBe(200);
+  expect((recorded.body as { data: Record<string, unknown> }).data).toMatchObject({ outcome: "recorded", after: "interview", source_message_id: invite.id });
+  const afterFirst = await appStatus(appP1);
+  expect(afterFirst.status).toBe("interview");
+  // It writes only in its own Project: P2's application is not its to touch.
+  expect((await apply(one.launched, p2, appP2, (await appStatus(appP2)).revision)).httpStatus).toBe(404);
+  expect((await appStatus(appP2)).status).toBe("planning");
+
+  // Another operator's rule on the same mailbox retries the same fact: replayed, nothing written twice.
+  const oneB = await runRule(r1b, ownerSide.run, ownerSide.hostId);
+  expect(oneB.mail.map((m) => m.id)).toEqual([invite.id]);
+  const replay = await apply(oneB.launched, project, appP1, afterFirst.revision);
+  expect(replay.httpStatus, JSON.stringify(replay.body)).toBe(200);
+  expect((replay.body as { data: Record<string, unknown> }).data).toMatchObject({ outcome: "recorded", replayed: true });
+  expect((await appStatus(appP1))).toEqual(afterFirst);
+
+  // P1 on mailbox B — another owner's mailbox, a rule set up through the Agent — reads the same message on its own, in
+  // its owner's run; its fact is that mailbox's own evidence and changes the application no further.
+  const two = await runRule(rB, viewerSide.run, viewerSide.hostId);
+  expect(two.mail.map((m) => m.id)).toEqual([invite.id]);
+  expect(two.runId).not.toBe(one.runId);
+  expect((await loadRunRow(two.runId))).toMatchObject({ owner_user_id: viewer });
+  const fromB = await apply(two.launched, project, appP1, (await appStatus(appP1)).revision);
+  expect(fromB.httpStatus, JSON.stringify(fromB.body)).toBe(200);
+  expect((await appStatus(appP1)).status).toBe("interview");
+
+  // P2 on mailbox A: the same message again, for its own Project only.
+  const three = await runRule(r3, ownerSide.run, ownerSide.hostId);
+  expect(three.mail.map((m) => m.id)).toEqual([invite.id]);
+  expect((await apply(three.launched, project, appP1, afterFirst.revision)).httpStatus).toBe(404);
+  const p2Fact = await apply(three.launched, p2, appP2, (await appStatus(appP2)).revision);
+  expect((p2Fact.body as { data: Record<string, unknown> }).data).toMatchObject({ outcome: "recorded", after: "interview", source_message_id: invite.id });
+  expect((await appStatus(appP1))).toEqual(afterFirst);
+
+  // Evidence: one fact per Project and mailbox for the message (never one per retry), naming the message, never its text.
+  const facts = (await db.pool.query(`SELECT project_id,source_mailbox_id,count(*)::int AS n FROM plugin_phd_application.application_mail_facts
+    WHERE source_message_id=$1 GROUP BY project_id,source_mailbox_id ORDER BY project_id,source_mailbox_id`, [invite.id])).rows;
+  expect(facts.every((f: { n: number }) => f.n === 1)).toBe(true);
+  expect(facts.filter((f: { project_id: string }) => f.project_id === project)).toHaveLength(2);
+  expect(facts.filter((f: { project_id: string }) => f.project_id === p2)).toHaveLength(1);
+  expect(new Set(facts.filter((f: { project_id: string }) => f.project_id === project).map((f: { source_mailbox_id: string }) => f.source_mailbox_id)).size).toBe(2);
+  expect(JSON.stringify(facts)).not.toContain(SUBJECT_MARK);
+  const stored = JSON.stringify((await db.pool.query(`SELECT * FROM gmail_digest_mail_items WHERE digest_id=ANY($1::varchar[])`, [[r1, r3, rB]])).rows);
+  expect(stored).toContain(invite.id);
+  expect(stored).not.toContain(SUBJECT_MARK);
+  expect(stored).not.toContain(BODY_MARK);
 });

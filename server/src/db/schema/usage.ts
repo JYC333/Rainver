@@ -13,14 +13,10 @@ import {
 	type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { agents } from "./agents.js";
+import { agents, projectFolders, projects, runs, sessions } from "./coreSchemaTables.js";
 import { users } from "./auth.js";
 import { modelProviders } from "./providers.js";
-import { projects } from "./projects.js";
-import { runs } from "./runs.js";
-import { sessions } from "./sessions.js";
 import { spaces } from "./spaces.js";
-import { projectFolders } from "./projectFolders.js";
 
 export const instanceIdentity = pgTable("instance_identity", {
 	id: varchar({ length: 32 }).primaryKey().notNull(),

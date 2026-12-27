@@ -311,15 +311,9 @@ function ScheduleEditor({
   onSave: (time: string, tz: string) => Promise<boolean>
   disabled: boolean
 }) {
-  const [time, setTime] = useState(localTime)
-  const [tz, setTz] = useState(timezone)
-  const [dirty, setDirty] = useState(false)
-
-  useEffect(() => {
-    setTime(localTime)
-    setTz(timezone)
-    setDirty(false)
-  }, [localTime, timezone])
+  // Only what is edited and not saved yet; without it the saved schedule shows.
+  const [draft, setDraft] = useState<{ time: string; tz: string } | null>(null)
+  const { time, tz } = draft ?? { time: localTime, tz: timezone }
 
   return (
     <div className="space-y-2">
@@ -331,7 +325,7 @@ function ScheduleEditor({
             type="time"
             value={time}
             disabled={disabled}
-            onChange={e => { setTime(e.target.value); setDirty(true) }}
+            onChange={e => setDraft({ time: e.target.value, tz })}
             className="mt-1"
           />
         </div>
@@ -341,14 +335,14 @@ function ScheduleEditor({
             type="text"
             value={tz}
             disabled={disabled}
-            onChange={e => { setTz(e.target.value); setDirty(true) }}
+            onChange={e => setDraft({ time, tz: e.target.value })}
             placeholder="UTC"
             className="mt-1 w-40"
           />
         </div>
-        {dirty && (
+        {draft && (
           <Button size="sm" variant="outline"
-            onClick={() => { void onSave(time, tz).then(saved => { if (saved) setDirty(false) }) }}
+            onClick={() => { void onSave(time, tz).then(saved => { if (saved) setDraft(null) }) }}
             disabled={disabled}
           >
             Save

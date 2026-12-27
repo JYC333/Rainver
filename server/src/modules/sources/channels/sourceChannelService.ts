@@ -1,6 +1,6 @@
 import {assertSourceConnectionReadable} from '../sourceConnectionAccess.js';
 import {discoverMonitorParent,lockMonitorParent,lockMonitorCreation,SourceMonitorScopeConflict,type MonitorParent} from '../sourceMonitorParent.js';
-import {assertLegacySourceOwner} from '../goals/compatibility.js';
+import {assertLegacySourceOwner} from '../goals/scheduleOwnership.js';
 import { createHash, randomUUID } from "node:crypto";
 import { InterestProfileService } from "../../interestProfile/index.js";
 import type { ServerConfig } from "../../../config.js";
@@ -580,8 +580,7 @@ export class SourceChannelService {
         [identity.spaceId, channelId, sourceName, new Date().toISOString()],
       );
     }
-    // Its owner setting the status to active resumes a topic held paused; other edits leave a hold in place.
-    await syncChannelCollectionSchedule(this.db, row.id, { nextRunAt: schedule.nextRunAt, resume: optionalString(body.status) === "active" });
+    await syncChannelCollectionSchedule(this.db, row.id, { nextRunAt: schedule.nextRunAt });
     return this.get(identity, channelId);
   }
 

@@ -1,4 +1,4 @@
-import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
+import { contentAccessLevelSql, contentFullReadSql, contentReadSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 
@@ -13,8 +13,8 @@ import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils
  */
 export type ThreadAccessPurpose = "read" | "read_content" | "change" | "publish";
 
-export function threadAccessLevelSql(rootAlias: string, userExpr: string): string {
-  return contentAccessLevelSql({ definition: contentResourceDefinition("space_object")!, alias: rootAlias, userExpr });
+export function threadAccessLevelSql(rootAlias: string, userExpr: string, options?: { includeOversight?: boolean }): string {
+  return contentAccessLevelSql({ definition: contentResourceDefinition("space_object")!, alias: rootAlias, userExpr, ...options });
 }
 
 /**
@@ -22,9 +22,9 @@ export function threadAccessLevelSql(rootAlias: string, userExpr: string): strin
  * membership is necessary but not sufficient — a private Thread is its
  * owner's — so no Thread path may rest on the Project gate alone.
  */
-export function threadReadableSql(rootAlias: string, userExpr: string, purpose: ThreadAccessPurpose): string {
-  const reach = contentReadSql("space_object", rootAlias, userExpr, { includeOversight: purpose === "read" || purpose === "read_content" });
-  if (purpose === "read_content") return `(${reach} AND ${threadAccessLevelSql(rootAlias, userExpr)} = 'full')`;
+export function threadReadableSql(rootAlias: string, userExpr: string, purpose: ThreadAccessPurpose, options?: { includeOversight?: boolean }): string {
+  if (purpose === "read_content") return contentFullReadSql("space_object", rootAlias, userExpr, options);
+  const reach = contentReadSql("space_object", rootAlias, userExpr, { includeOversight: purpose === "read" && options?.includeOversight !== false });
   return purpose === "publish" ? `(${reach} AND ${rootAlias}.visibility = 'space_shared')` : reach;
 }
 

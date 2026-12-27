@@ -1,3 +1,5 @@
+import { gmailLockedNow, lockGmailOwner } from "./gmailOwnerLock.js";
+export { gmailLockedNow, lockGmailOwner } from "./gmailOwnerLock.js";
 /**
  * Canonical writer of `gmail_connections` and their `gmail_oauth` credentials.
  * One private credential per owner and Google subject. Space rows retain the
@@ -34,7 +36,8 @@
  * and can predate a long lock wait. Consumption records that same instant.
  */
 import { randomUUID } from "node:crypto";
-import { endGmailAgentReadGrants, listGmailAgentReadGrants } from "./gmailAgentReadGrants.js";
+import { listGmailAgentReadGrants } from "./gmailAgentReadGrants.js";
+import { endGmailAgentReadGrants } from "./gmailGrantRevocation.js";
 import { GMAIL_MANUAL_REVOCATION_URL, type GmailConnection } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
 import type { Pool } from "../../../db/pool.js";
@@ -52,11 +55,6 @@ export const GMAIL_CREDENTIAL_TYPE = "gmail_oauth" as const;
  * `gmail_oauth_attempts`, where `nowParam` is the placeholder bound to `gmailLockedNow`.
  */
 export const gmailInstallWindowSql = (nowParam: string) => `consumed_at > ${nowParam}::timestamptz - interval '10 minutes'`;
-
-/** The database's actual time, read once after the caller's locks are held (text keeps microseconds). */
-export async function gmailLockedNow(db: Queryable): Promise<string> {
-  return (await db.query<{ now: string }>(`SELECT clock_timestamp()::text AS now`)).rows[0]!.now;
-}
 
 export interface GmailConnectionRow {
   id: string;
@@ -117,16 +115,6 @@ export async function listGmailConnections(db: Queryable, identity: { spaceId: s
   const owed = await gmailApplicationUpdatesNeedingNewCard(db, ids);
   return rows.rows.map((row) => ({ ...gmailConnectionDto(row, grants.get(row.id) ?? []), read_delegations: row.status === "active" ? byConnection.get(row.id) ?? [] : [],
     faults: faults.get(row.id) ?? [], application_updates_need_new_card: owed.get(row.id) ?? 0 }));
-}
-
-/**
- * The Gmail owner's transaction-scoped mutex, taken after the person pin and
- * before any attempt, connection or
- * credential row. Re-entrant in one transaction; a hash collision only adds
- * serialization, never a cycle (a transaction takes one such key).
- */
-export async function lockGmailOwner(db: Queryable, identity: { spaceId?: string; userId: string }): Promise<void> {
-  await db.query(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, [`gmail-owner:${identity.userId}`]);
 }
 
 /**
@@ -191,10 +179,11 @@ export async function enableGmailSpaceConnection(db: Queryable, mailbox: GmailCo
   if (mailbox.status !== "active" || !mailbox.credential_id) throw new OperationRefusal(409, "sources", "Reconnect this Gmail account before granting access.");
   return (await db.query<GmailConnectionRow>(
     `INSERT INTO gmail_connections (id,space_id,owner_user_id,google_subject,mailbox_email,credential_id,status,generation,
-       granted_scopes,agent_read_enabled,connected_at,created_at,updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,'active',1,$7::jsonb,true,$8,now(),now())
+       granted_scopes,agent_read_enabled,agent_read_enabled_at,connected_at,created_at,updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,'active',1,$7::jsonb,true,now(),$8,now(),now())
      ON CONFLICT (space_id,owner_user_id,google_subject) DO UPDATE SET
        credential_id=EXCLUDED.credential_id,status='active',agent_read_enabled=true,
+       agent_read_enabled_at=CASE WHEN gmail_connections.agent_read_enabled THEN gmail_connections.agent_read_enabled_at ELSE now() END,
        generation=CASE WHEN gmail_connections.credential_id=EXCLUDED.credential_id THEN gmail_connections.generation ELSE gmail_connections.generation+1 END,
        granted_scopes=EXCLUDED.granted_scopes,mailbox_email=EXCLUDED.mailbox_email,
        connected_at=EXCLUDED.connected_at,disconnected_at=NULL,last_error_class=NULL,updated_at=now()
@@ -233,7 +222,7 @@ export async function changeGmailMailboxStatus(db: Queryable, row: GmailConnecti
     [credentials, GMAIL_CREDENTIAL_TYPE, row.owner_user_id]);
   for (const item of changed) {
     await endGmailAgentReadGrants(db, { spaceId: item.space_id, ownerUserId: row.owner_user_id, connectionId: item.id,
-      reason: change.status === "reauth_required" ? "gmail_reauth_required" : undefined, ownerStopped: change.status === "disconnected" });
+      reason: change.status === "reauth_required" ? "gmail_reauth_required" : undefined, ownerStopped: change.status === "disconnected", connectionLost: true });
   }
   return changed.find(item => item.id === row.id)!.generation;
 }
@@ -317,7 +306,10 @@ export async function installGmailConnection(pool: Pool, config: ServerConfig, i
     if (renewed.length) {
       await client.query(
         `UPDATE gmail_connections SET credential_id=$2,status='active',generation=generation+1,granted_scopes=$3::jsonb,
-           mailbox_email=$4,last_error_class=NULL,connected_at=$5,disconnected_at=NULL,updated_at=$5
+           mailbox_email=$4,last_error_class=NULL,connected_at=$5,disconnected_at=NULL,updated_at=$5,
+           -- Connecting again after a disconnect is a new connection, which allows the owner's own reads; one Google refused keeps the owner's switch.
+           agent_read_enabled=agent_read_enabled OR status='disconnected',
+           agent_read_enabled_at=CASE WHEN status='disconnected' THEN $5 ELSE agent_read_enabled_at END
          WHERE id=ANY($1::varchar[])`,
         [renewed.map(item => item.id), credentialId, JSON.stringify(input.scopes), input.mailboxEmail, now],
       );
@@ -326,6 +318,11 @@ export async function installGmailConnection(pool: Pool, config: ServerConfig, i
       for (const item of renewed) {
         await endGmailAgentReadGrants(client, { spaceId: item.space_id, ownerUserId: identity.userId, connectionId: item.id });
         await resumeGmailSyncAfterReconnect(client, item.id);
+        // The same account is back: the Project rules waiting for it resume on their offers once reads are on (ADR 0040 §4).
+        if (item.agent_read_enabled || item.status === "disconnected") {
+          const { resumeProjectRulesOnConnection } = await import("./gmailProjectRules.js");
+          await resumeProjectRulesOnConnection(client, config, item.id);
+        }
       }
       // The owner signed in again: what was open ends here, and stays in the history as recovered by hand.
       await resolveGmailConnectionFaults(client, renewed.map(item => item.id), "reconnected");
@@ -333,8 +330,8 @@ export async function installGmailConnection(pool: Pool, config: ServerConfig, i
     if (!row) {
       await client.query(
         `INSERT INTO gmail_connections (id,space_id,owner_user_id,google_subject,mailbox_email,credential_id,status,generation,
-           granted_scopes,last_error_class,connected_at,disconnected_at,created_at,updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,'active',1,$7::jsonb,NULL,$8,NULL,$8,$8)`,
+           granted_scopes,last_error_class,connected_at,disconnected_at,created_at,updated_at,agent_read_enabled,agent_read_enabled_at)
+         VALUES ($1,$2,$3,$4,$5,$6,'active',1,$7::jsonb,NULL,$8,NULL,$8,$8,true,$8)`,
         [connectionId, identity.spaceId, identity.userId, input.googleSubject, input.mailboxEmail, credentialId, JSON.stringify(input.scopes), now],
       );
     }
@@ -375,7 +372,8 @@ export async function disconnectGmailConnectionIn(db: Queryable, identity: { spa
 /**
  * Deletes a connection that holds no credential (disconnected or reauth-required); an active one must be
  * disconnected first. Deleting the row cascades to its reconnect attempts, thread selections, monitor
- * rules (and their matches) and mailbox sync state. Its Agent-read consents and their approved requests
+ * rules (and their matches), personal digests and mailbox sync state; Project rules on it end and are detached first
+ * (`detachProjectRulesFromForgottenMailbox`). Its Agent-read consents and their approved requests
  * stay as ended history (ADR 0033): they name the connection only as a snapshot, so they never block the
  * deletion and never admit again; anything still active or pending ends first.
  */
@@ -385,8 +383,14 @@ export async function forgetGmailConnectionIn(db: Queryable, identity: { spaceId
   const siblings = await lockMailboxConnections(db, identity.userId, row.google_subject);
   if (siblings.some(item => item.credential_id)) throw new OperationRefusal(409, "sources", "Disconnect this Gmail connection before forgetting it.", { code: "gmail_connection_active" });
   for (const item of siblings) {
-    await endGmailAgentReadGrants(db, { spaceId: item.space_id, ownerUserId: identity.userId, connectionId: item.id });
+    // Forgetting is the owner's deliberate end of this mailbox: its standing Project offers end with it, and the Project
+    // rules on them wait for an editor under a new offer instead of for a reconnect that can no longer come (ADR 0040 §4).
+    await endGmailAgentReadGrants(db, { spaceId: item.space_id, ownerUserId: identity.userId, connectionId: item.id, ownerStopped: true });
   }
+  // The Project's rules on it end and stay as the Project's record, detached from the row, their copies of the owner's
+  // mail gone (ADR 0040 §4); everything else of the mailbox — personal rules included — goes with the row.
+  const { detachProjectRulesFromForgottenMailbox } = await import("./gmailProjectRules.js");
+  await detachProjectRulesFromForgottenMailbox(db, siblings.map(item => item.id));
   await db.query(`DELETE FROM gmail_connections WHERE id=ANY($1::varchar[])`, [siblings.map(item => item.id)]);
   return { connection_id: row.id, space_id: row.space_id, forgotten: true as const };
 }
@@ -398,11 +402,16 @@ export async function forgetGmailConnectionIn(db: Queryable, identity: { spaceId
  * and release, also in a Run already holding a consent. Only an active
  * connection can be opted in.
  */
-export async function setGmailAgentReadIn(db: Queryable, identity: { spaceId: string; userId: string }, connectionId: string, enabled: boolean) {
+export async function setGmailAgentReadIn(db: Queryable, identity: { spaceId: string; userId: string }, connectionId: string, enabled: boolean, config?: ServerConfig) {
   const row = await lockOwnedGmailConnection(db, identity, connectionId);
   if (enabled && row.status !== "active") throw new OperationRefusal(409, "sources", "Reconnect this Gmail account before allowing Agent reads.", { code: "gmail_connection_inactive" });
-  await db.query(`UPDATE gmail_connections SET agent_read_enabled=$2,updated_at=now() WHERE id=$1`, [row.id, enabled]);
+  await db.query(`UPDATE gmail_connections SET agent_read_enabled=$2,agent_read_enabled_at=CASE WHEN $2 AND NOT agent_read_enabled THEN now() ELSE agent_read_enabled_at END,updated_at=now() WHERE id=$1`, [row.id, enabled]);
   // Turning reads off ends every Project consent on this mailbox; turning them on again restores none (ADR 0033).
   if (!enabled) await endGmailAgentReadGrants(db, { spaceId: identity.spaceId, ownerUserId: identity.userId, connectionId: row.id, ownerStopped: true });
+  // Reads on again after a reconnect: the Project rules that waited for this mailbox resume on their still-live offers.
+  else if (!row.agent_read_enabled && config) {
+    const { resumeProjectRulesOnConnection } = await import("./gmailProjectRules.js");
+    await resumeProjectRulesOnConnection(db, config, row.id);
+  }
   return { connection_id: row.id, space_id: identity.spaceId, agent_read_enabled: enabled };
 }

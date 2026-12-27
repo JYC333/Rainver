@@ -3,8 +3,8 @@ import type { Editor } from '@tiptap/core'
 
 // Stay in the editor's focus/keyboard subtree. Position against the scrolling
 // pane rather than the viewport so panel resizing and sticky tools are respected.
-export function NotePopover({ editor, children, above = false }: {
-  editor: Editor; children: ReactNode; above?: boolean
+export function NotePopover({ editor, children, above = false, wide = false, table = false }: {
+  editor: Editor; children: ReactNode; above?: boolean; wide?: boolean; table?: boolean
 }) {
   const ref = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -14,7 +14,10 @@ export function NotePopover({ editor, children, above = false }: {
     if (!pane || !menu || !parent) return
     function place() {
       if (!pane || !menu || !parent || editor.isDestroyed) return
-      let anchor = editor.view.coordsAtPos(editor.state.selection.head)
+      const selection = editor.state.selection
+      const target = table && editor.view.domAtPos(selection.from).node
+      const tableElement = target && (target instanceof Element ? target : target.parentElement)?.closest('table')
+      let anchor = tableElement ? tableElement.getBoundingClientRect() : editor.view.coordsAtPos(selection.head)
       const frame = parent.getBoundingClientRect()
       const bounds = pane.getBoundingClientRect()
       const bar = parent.querySelector('[data-note-tools]')?.getBoundingClientRect()
@@ -27,26 +30,26 @@ export function NotePopover({ editor, children, above = false }: {
       }
       const up = anchor.top - top - 8
       const down = bottom - anchor.bottom - 8
-      menu.style.visibility = up < -24 || down < -24 ? 'hidden' : ''
       menu.style.maxHeight = Math.max(up, down, 64) + 'px'
       const flip = above ? up >= menu.offsetHeight || up > down : down < menu.offsetHeight && up > down
       const y = flip ? anchor.top - 8 - menu.offsetHeight : anchor.bottom + 8
-      menu.style.top = Math.max(top, y) - frame.top + 'px'
+      menu.style.visibility = (tableElement ? y < top || y + menu.offsetHeight > bottom : up < -24 || down < -24) ? 'hidden' : ''
+      menu.style.top = (tableElement ? y : Math.max(top, y)) - frame.top + 'px'
       menu.style.left = Math.max(0, Math.min(frame.width - menu.offsetWidth, anchor.left - frame.left)) + 'px'
     }
     const observer = new ResizeObserver(place)
     observer.observe(menu)
     observer.observe(pane)
     pane.addEventListener('scroll', place)
-    editor.on('selectionUpdate', place)
+    editor.on('transaction', place)
     place()
     return () => {
       observer.disconnect()
       pane.removeEventListener('scroll', place)
-      editor.off('selectionUpdate', place)
+      editor.off('transaction', place)
     }
-  }, [editor, above])
-  return <div ref={ref} data-caret-menu="" className="absolute z-30 flex w-80 max-w-full flex-wrap items-center gap-1 overflow-auto rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-lg">
+  }, [editor, above, table])
+  return <div ref={ref} data-caret-menu="" className={`absolute z-30 flex ${wide ? 'w-max' : 'w-80'} max-w-full flex-wrap items-center gap-1 overflow-auto rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-lg`}>
     {children}
   </div>
 }

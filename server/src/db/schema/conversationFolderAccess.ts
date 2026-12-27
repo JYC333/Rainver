@@ -9,11 +9,9 @@ import {
 	type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { projectFolders } from "./projectFolders.js";
-import { sessions } from "./sessions.js";
+import { projectFolders, sessions, workspaceLocations } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
 import { users } from "./auth.js";
-import { workspaceLocations } from "./workspaceLocations.js";
 
 /**
  * Explicit filesystem access granted to a Conversation beyond its Primary.

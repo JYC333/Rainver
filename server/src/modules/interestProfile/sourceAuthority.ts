@@ -1,5 +1,5 @@
 import { HttpError, type Queryable } from '../routeUtils/common.js';
-import { contentDecisionFromDb } from '../access/contentAccessQuery.js';
+import { sourceItemContentReadableInFull } from '../access/contentRowAccess.js';
 import { lockReadingMutations } from '../sources/readingMutationAccess.js';
 import { sourceItemFullContentReadClause } from '../sources/sourceItemAccess.js';
 
@@ -20,6 +20,6 @@ export async function lockInterestSources(db:Queryable,space:string,user:string,
       AND ${sourceItemFullContentReadClause('i','$3')}
       AND ($6::boolean=false OR EXISTS(SELECT 1 FROM source_channel_user_subscriptions s WHERE s.space_id=i.space_id AND s.source_channel_id=ch.id AND s.user_id=$3 AND s.status='subscribed'))
       AND ($6::boolean=true OR (c.visibility='space_shared' AND i.visibility='space_shared'))`,[space,r.item_id,user,r.channel_id,r.connection_id,subscribed])).rows[0];
-    if(!row || await contentDecisionFromDb(db,{spaceId:space,userId:user},'source_item',r.item_id,{includeOversight:false})!=='full')throw new HttpError(404,'Source authority unavailable');
+    if(!row || !await sourceItemContentReadableInFull(db,{spaceId:space,userId:user},r.item_id,false))throw new HttpError(404,'Source authority unavailable');
   }
 }

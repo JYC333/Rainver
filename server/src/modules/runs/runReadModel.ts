@@ -1,10 +1,10 @@
+import type { ProposalSummaryRecord } from "./runRepositoryTypes.js";
 import { runModelSelection } from "./runModelSelection.js";
 import { getRuntimeAdapterSpec } from "../runtimeAdapters/index.js";
 import { RUNTIME_PROFILE_MODEL_SOURCE } from "./remoteProviderBinding.js";
 import type {
   ArtifactSummaryRecord,
   ModelProviderSummaryRecord,
-  ProposalSummaryRecord,
   RunEventDetailRecord,
   RunEvaluationRecord,
   RunFinalizationRecord,
@@ -13,11 +13,12 @@ import type {
   RunStepDetailRecord,
   VisibleRunRecord,
 } from "./repository.js";
-import { domainRunAccessLevel } from "./repository.js";
+import { domainRunAccessLevel } from "./runAccessProjection.js";
 import { bodyWithheld, type ContentAccessLevel } from "../access/contentAccessTypes.js";
 import type { VerificationResultRecord } from "./verification/index.js";
 import { INTERNAL_RUN_EVENT_METADATA } from "./internalEventMetadata.js";
 import { publicAccountSelection } from "../agents/personalAccountSelector.js";
+import { nonEmptyString, objectValue } from "../routeUtils/values.js";
 
 /**
  * A Run the caller has just created or acted on outside a visible read: its
@@ -374,9 +375,9 @@ function buildResolvedModel(
   provider: ModelProviderSummaryRecord | null,
   options: { executes_remotely?: boolean } = {},
 ): Record<string, unknown> {
-  const override = recordValue(run.model_override_json);
-  const source = normalizeSource(stringValue(override.source));
-  const model = stringValue(override.model);
+  const override = objectValue(run.model_override_json);
+  const source = normalizeSource(nonEmptyString(override.source));
+  const model = nonEmptyString(override.model);
   const hasRecordedModel = Boolean(run.model_provider_id || model);
   const spec = run.execution_kind === "agent" ? getRuntimeAdapterSpec(run.runtime_key) : null;
   const behavior = run.execution_kind === "agent"
@@ -439,18 +440,8 @@ function normalizeSource(value: string | null): string {
     : "none";
 }
 
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
 function numberOrNull(value: number | string | null | undefined): number | null {
   if (value === null || value === undefined || value === "") return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
 }

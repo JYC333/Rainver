@@ -3,6 +3,7 @@ import type { BrowserRequest, BrowserReply } from "@rainver/protocol";
 import {performJobEffect,bindJobEffectAuthority,hasJobEffectAuthority} from '../jobs/effectAuthority.js';
 import type { ManagedWorkspaceErrorCode, OrdinaryAccountResult, OrdinaryAccountSessionEvent, OrdinaryToolAction, OrdinaryToolId, OrdinaryToolResult, SourceExecution, SourceExecutionResult, SourceRequest, SourceResponse } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
+import { LaunchStops, type LaunchStopOutcome, type LaunchStopRequest } from "./launchStops.js";
 import type { FileContent, FileNode, GitDiff, GitStatus } from "@rainver/folder-read";
 import type { FolderWriteDaemonError, GuidedLoginOutcome, GuidedLoginPrompt, HostDaemonFrameOf, HostLaunchFrame, HostLaunchPayload, HostServerFrame, HostServerFrameOf, HostUsageQuota } from "@rainver/protocol";
 
@@ -110,7 +111,6 @@ export interface HostFrameSink {
 }
 
 const RECONNECT_GRACE_MS = 60_000;
-const MAX_UNDELIVERED_STOPS_PER_HOST = 500;
 
 interface PendingRun {
   hostId: string;
@@ -272,9 +272,10 @@ function unavailableQuota(error: string): HostUsageQuota {
 }
 
 export class HostConnectionRegistry {
-  private readonly stoppingAttempts = new Map<string, {
-    hostId: string; runId: string; settle: (confirmed: boolean) => void;
-  }>();
+  private readonly stops = new LaunchStops(
+    (hostId, runId, launchId, force) => this.signalLaunch(hostId, runId, launchId, force),
+    hostId => this.revokedHosts.has(hostId),
+  );
   private readonly sourceExecutions = new Map<string, {
     hostId: string; execution: SourceExecution; abort: AbortController;
     broker: (request: SourceRequest, signal: AbortSignal) => Promise<SourceResponse>;
@@ -289,7 +290,7 @@ export class HostConnectionRegistry {
   private readonly pendingOrdinaryAccounts = new Map<string, { hostId: string; resolve: (result: OrdinaryAccountResult) => void; timer: ReturnType<typeof setTimeout> }>();
   private readonly ordinaryAccountSessions = new Map<string, { hostId: string; onEvent: (event: OrdinaryAccountSessionEvent) => void }>();
   private readonly pendingOrdinaryTools = new Map<string, { hostId: string; toolId: OrdinaryToolId; action: OrdinaryToolAction["action"]; resolve: (result: OrdinaryToolResult) => void; timer: ReturnType<typeof setTimeout> }>();
-  private readonly launchWaiters = new Map<string, Array<{ runId: string; start: () => void; cancel: () => void }>>();
+  private readonly launchWaiters = new Map<string, Array<{ runId: string; launchId: string; start: () => void; cancel: () => void }>>();
   private readonly pendingCommands = new Map<string, { hostId: string; resolve: (result: HostCommandOutcome) => void; timer: ReturnType<typeof setTimeout> }>();
   private readonly pendingImports = new Map<string, {
     hostId: string;
@@ -472,18 +473,6 @@ export class HostConnectionRegistry {
     }
   }
   private readonly logins = new Map<string, PendingLogin>();
-  /**
-   * Undelivered stops this process owes a host that was offline when they were due, one per
-   * launch attempt: a `terminate` that could not be sent, and every dispatch
-   * given up as `host_disconnected` after the reconnect grace window. The
-   * daemon may still be running such an attempt — or still have it queued
-   * for its Location, which would start it long after this process reported
-   * it failed — so they are sent the moment the host is back, each naming
-   * its launch so a retry of the same run id is untouched. Bounded per host;
-   * a daemon that restarts in between has lost those attempts anyway.
-   */
-  private readonly undeliveredStops = new Map<string, Map<string, { runId: string; force: boolean }>>();
-
   /** Hosts revoked in this process's lifetime: they never reconnect, so nothing is owed to them. */
   private readonly revokedHosts = new Set<string>();
 
@@ -494,16 +483,7 @@ export class HostConnectionRegistry {
    */
   forgetRevokedHost(hostId: string): void {
     this.revokedHosts.add(hostId);
-    this.undeliveredStops.delete(hostId);
-  }
-
-  private owedStop(hostId: string, runId: string, launchId: string, force: boolean): void {
-    if (this.revokedHosts.has(hostId)) return;
-    const stops = this.undeliveredStops.get(hostId) ?? new Map<string, { runId: string; force: boolean }>();
-    const previous = stops.get(launchId);
-    stops.set(launchId, { runId, force: force || previous?.force === true });
-    while (stops.size > MAX_UNDELIVERED_STOPS_PER_HOST) stops.delete(stops.keys().next().value!);
-    this.undeliveredStops.set(hostId, stops);
+    this.stops.forget(hostId);
   }
 
   registerConnection(hostId: string, sink: HostFrameSink, sourcesEnabled=false, reconcileRuns=false): boolean {
@@ -536,11 +516,7 @@ export class HostConnectionRegistry {
       if (reconcileRuns) this.awaitReconnectedRun(runId, pendingRun);
       else this.resumePendingRun(sink, runId, pendingRun);
     }
-    const stops = this.undeliveredStops.get(hostId);
-    this.undeliveredStops.delete(hostId);
-    for (const [launchId, stop] of stops ?? []) {
-      sink.send({ type: "terminate", run_id: stop.runId, launch_id: launchId, force: stop.force });
-    }
+    if (previousSink !== sink) this.stops.reconnected(hostId);
     return true;
   }
 
@@ -580,9 +556,8 @@ export class HostConnectionRegistry {
     if (pending.graceTimer) return;
     pending.graceTimer = setTimeout(() => {
       if (this.pending.get(runId) !== pending) return;
-      try { this.sendTerminate(pending.hostId, runId, true); }
-      catch { this.owedStop(pending.hostId, runId, pending.launchId, true); }
-      this.finishPendingRun(runId, pending, { exit_code: -1, timed_out: false, error: "host_disconnected", ...(!pending.sent && { not_sent: true as const }) });
+      if (pending.sent) this.abandonDispatch(pending.hostId, runId, pending.launchId, "host_disconnected");
+      else this.settleUnsent(pending.hostId, runId, pending.launchId, "host_disconnected");
     }, RECONNECT_GRACE_MS);
     pending.graceTimer.unref?.();
   }
@@ -596,6 +571,7 @@ export class HostConnectionRegistry {
     const connection = this.connections.get(hostId);
     if (!connection || connection.sink !== sink) return false;
     connection.sink = null;
+    this.stops.disconnected(hostId);
     for (const [runId, pendingRun] of this.pending) {
       if (pendingRun.hostId !== hostId) continue;
       // A frame still waiting for its admission was never handed to this socket: it is settled as
@@ -676,6 +652,7 @@ export class HostConnectionRegistry {
       const waiters = this.launchWaiters.get(hostId) ?? [];
       waiters.push({
         runId,
+        launchId,
         start: () => { resolve(start()); },
         cancel: () => resolve({ exit_code: -1, timed_out: false, error: "run_abandoned_before_launch", not_sent: true }),
       });
@@ -723,11 +700,11 @@ export class HostConnectionRegistry {
       if(this.connections.get(hostId)?.sink!==sink){this.settleUnsent(hostId,runId,launchId,'host_offline');return;}
       pending.sent=true;
       // From here the frame may have left even if the call throws: the outcome is not known, so it is not `not_sent`.
-      try {sink.send(launch);}catch{onSent?.();this.receiveComplete(hostId,runId,{exit_code:-1,timed_out:false,error:'host_offline'},launchId);return;}
+      try {sink.send(launch);}catch{onSent?.();this.abandonDispatch(hostId,runId,launchId,'host_offline');return;}
       onSent?.();
     };
     // Admission refused before the effect ran: the frame was never handed over.
-    if(hasJobEffectAuthority())void performJobEffect(send).catch(()=>{if(!this.currentDispatch(hostId,runId,launchId)?.sent)this.settleUnsent(hostId,runId,launchId,'job_execution_authority_lost');else this.receiveComplete(hostId,runId,{exit_code:-1,timed_out:false,error:'job_execution_authority_lost'},launchId);});
+    if(hasJobEffectAuthority())void performJobEffect(send).catch(()=>{if(!this.currentDispatch(hostId,runId,launchId)?.sent)this.settleUnsent(hostId,runId,launchId,'job_execution_authority_lost');else this.abandonDispatch(hostId,runId,launchId,'job_execution_authority_lost');});
     else send();
     // Every path that resolves this promise is a Run that has stopped
     // executing — a `complete` frame, a host that was offline, a disconnect
@@ -736,54 +713,51 @@ export class HostConnectionRegistry {
     return completion.finally(() => { this.releaseSlot(hostId); });
   }
 
-  sendTerminate(hostId: string, runId: string, force: boolean): boolean {
+  /**
+   * Stops the launch of this Run that this process is waiting on or still
+   * holds; `launchId` narrows that to one launch, so a caller that outlived its
+   * own never reaches the next. Returns whether the stop took effect here or
+   * was handed to the Host: false when it is only owed, or there is no such launch.
+   */
+  sendTerminate(hostId: string, runId: string, force: boolean, launchId?: string): boolean {
+    const meant = (launch: { launchId: string }) => launchId === undefined || launch.launchId === launchId;
     // A run still waiting for a slot has no process to signal and the daemon
     // has never heard of it — dropping the frame there and doing nothing else
     // would leave it to launch when a slot freed. Marking it abandoned is what
     // actually stops it.
     const waiters = this.launchWaiters.get(hostId);
-    const queuedIndex = waiters?.findIndex((waiter) => waiter.runId === runId) ?? -1;
+    const queuedIndex = waiters?.findIndex((waiter) => waiter.runId === runId && meant(waiter)) ?? -1;
     if (waiters && queuedIndex >= 0) {
       const [queued] = waiters.splice(queuedIndex, 1);
       if (!waiters.length) this.launchWaiters.delete(hostId);
       queued!.cancel();
       return true;
     }
-    // The attempt this process is waiting on, so the stop cannot reach a
-    // different attempt of the same run id on the host.
     const pending = this.pending.get(runId);
-    const launchId = pending?.hostId === hostId ? pending.launchId : undefined;
+    if (pending?.hostId !== hostId || !meant(pending)) return false;
     // Its frame is still waiting for the Job admission write: no Host has heard of it, so it is abandoned here.
-    if (pending && launchId && !pending.sent) {
-      this.settleUnsent(hostId, runId, launchId, "run_abandoned_before_launch");
+    if (!pending.sent) {
+      this.settleUnsent(hostId, runId, pending.launchId, "run_abandoned_before_launch");
       return true;
     }
-    const connection = this.connections.get(hostId);
-    if (!connection?.sink) {
-      if (launchId) this.owedStop(hostId, runId, launchId, force);
-      return false;
-    }
-    connection.sink.send({ type: "terminate", run_id: runId, force, ...(launchId ? { launch_id: launchId } : {}) });
+    return this.stops.request(hostId, runId, pending.launchId, { force }).delivered;
+  }
+
+  private signalLaunch(hostId: string, runId: string, launchId: string, force: boolean): boolean {
+    const sink = this.connections.get(hostId)?.sink;
+    if (!sink) return false;
+    try { sink.send({ type: "terminate", run_id: runId, launch_id: launchId, force }); }
+    catch { return false; }
     return true;
   }
 
-  /** Recover a persisted dispatch after this server lost its in-process registry. */
-  stopAttempt(hostId: string, runId: string, launchId: string, timeoutMs = 10_000, force = true): Promise<boolean> {
-    const sink = this.connections.get(hostId)?.sink;
-    if (!sink) return Promise.resolve(false);
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => settle(false), timeoutMs);
-      timer.unref?.();
-      const settle = (confirmed: boolean) => {
-        clearTimeout(timer);
-        if (this.stoppingAttempts.get(launchId)?.settle === settle) this.stoppingAttempts.delete(launchId);
-        resolve(confirmed);
-      };
-      this.stoppingAttempts.get(launchId)?.settle(false);
-      this.stoppingAttempts.set(launchId, { hostId, runId, settle });
-      try { sink.send({ type: "terminate", run_id: runId, launch_id: launchId, force }); }
-      catch { settle(false); }
-    });
+  /**
+   * Stops one launch and waits for its Host to confirm (`LaunchStops`), also
+   * one a previous server process dispatched. Whoever asks while it is being
+   * stopped gets that same stop's outcome.
+   */
+  stopAttempt(hostId: string, runId: string, launchId: string, request?: LaunchStopRequest): Promise<LaunchStopOutcome> {
+    return this.stops.request(hostId, runId, launchId, request).outcome;
   }
 
   /**
@@ -829,7 +803,7 @@ export class HostConnectionRegistry {
       .map(item => ({ runtime_key: item.runtimeKey, action: item.action }));
   }
 
-  requestToolAction<T extends "install_tool" | "uninstall_tool" | "rollback_tool" | "update_own_tool" | "managed_cli">(hostId: string, type: T, frame: HostRequestPayload<T>): Promise<ToolInstallResult> {
+  requestToolAction<T extends "install_tool" | "uninstall_tool" | "rollback_tool" | "update_own_tool" | "managed_cli" | "native_account">(hostId: string, type: T, frame: HostRequestPayload<T>): Promise<ToolInstallResult> {
     const connection = this.connections.get(hostId);
     if (!connection?.sink) return Promise.resolve({ ok: false, error: "host_offline", installation: null });
     if (this.toolOperations(hostId).some(item => item.runtime_key === frame.runtime_key)) {
@@ -1582,20 +1556,27 @@ export class HostConnectionRegistry {
   receiveComplete(hostId: string, runId: string, result: HostRunCompletion, launchId: string): void {
     // Only this registry knows a frame never left; a completion from elsewhere never says so.
     const { not_sent: _claimed, ...completion } = result as HostLaunchCompletion;
-    this.finishDispatch(hostId, runId, launchId, completion);
+    this.stops.exited(hostId, runId, launchId);
+    this.endDispatch(hostId, runId, launchId, completion);
+  }
+
+  /** Stops waiting for a dispatch that was sent. This says nothing about its process: only the Host's own `complete` confirms a stop. */
+  endDispatch(hostId: string, runId: string, launchId: string, result: HostRunCompletion): void {
+    const pending = this.currentDispatch(hostId, runId, launchId);
+    if (pending) this.finishPendingRun(runId, pending, result);
+  }
+
+  /** Gives up on a dispatch the Host may have, without its answer: nobody would hear of the launch again, so it is stopped too. */
+  private abandonDispatch(hostId: string, runId: string, launchId: string, error: string): void {
+    this.sendTerminate(hostId, runId, true, launchId);
+    this.endDispatch(hostId, runId, launchId, { exit_code: -1, timed_out: false, error });
   }
 
   /** Ends a dispatch whose frame was never handed to a Host connection: the launch's nonce can be given back. */
   private settleUnsent(hostId: string, runId: string, launchId: string, error: string): void {
-    this.finishDispatch(hostId, runId, launchId, { exit_code: -1, timed_out: false, error, not_sent: true });
-  }
-
-  private finishDispatch(hostId: string, runId: string, launchId: string, result: HostLaunchCompletion): void {
-    const stopping = this.stoppingAttempts.get(launchId);
-    if (stopping?.hostId === hostId && stopping.runId === runId) stopping.settle(true);
+    this.stops.exited(hostId, runId, launchId);
     const pending = this.currentDispatch(hostId, runId, launchId);
-    if (!pending) return;
-    this.finishPendingRun(runId, pending, result);
+    if (pending) this.finishPendingRun(runId, pending, { exit_code: -1, timed_out: false, error, not_sent: true });
   }
 
   private finishPendingRun(runId: string, pending: PendingRun, result: HostLaunchCompletion): void {

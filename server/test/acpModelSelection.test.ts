@@ -201,6 +201,22 @@ describe("ACP model selection", () => {
     expect(controller.result().reply_model).toBe("claude-observed");
   });
 
+  it("names the session once it holds a prompt, then with each occupancy it reports", () => {
+    const progress: unknown[] = [];
+    const sent: Record<string, unknown>[] = [];
+    const send = (message: Record<string, unknown>) => { sent.push(message); };
+    const controller = createCliConversationController({ runtime_key: "claude_code", cwd: "/workspace", prompt: "work",
+      on_session_progress: item => { progress.push(item); } })!;
+    const receive = (message: Record<string, unknown>) => controller.receive({ jsonrpc: "2.0", ...message }, send, () => {});
+    controller.start(send);
+    receive({ id: 1, result: { protocolVersion: 1 } });
+    expect(progress).toEqual([]);
+    receive({ id: 2, result: { sessionId: "session-1", configOptions: [] } });
+    expect(sent.at(-1)?.method).toBe("session/prompt");
+    receive({ method: "session/update", params: { sessionId: "session-1", update: { sessionUpdate: "usage_update", used: 5, size: 100 } } });
+    expect(progress).toEqual([{ session_id: "session-1", context_window: null }, { session_id: "session-1", context_window: { used: 5, size: 100 } }]);
+  });
+
   it("holds a model switch before prompting when the resumed context needs a handoff", () => {
     const { controller, sent, closed } = open({ resume: true, allowResumedModelChange: false, value: "opus" });
     expect(controller.result().error).toContain("Model not switched");
@@ -235,6 +251,68 @@ describe("ACP model selection", () => {
     expect(controller.result().error).toContain("Model not switched");
     expect(sent.map(message => message.method)).toEqual(["initialize", "session/resume"]);
   });
+
+  describe("a resumed session that may not switch, reported on the symbolic default", () => {
+    // What the Claude adapter advertises: `default` first, described by the display name of the model it stands for.
+    const picker = [
+      { value: "default", name: "Default (recommended)", description: "Opus 5.6" },
+      { value: "opus", name: "Opus 5.6", description: "For complex work" },
+      { value: "sonnet", name: "Sonnet 5.6", description: "For everyday work" },
+    ];
+    const resumed = (value: string, currentValue: string, options: Record<string, unknown>[] = picker) => {
+      const sent: Record<string, unknown>[] = [];
+      const send = (message: Record<string, unknown>) => { sent.push(message); };
+      const controller = createCliConversationController({
+        runtime_key: "claude_code", cwd: "/workspace", prompt: "continue",
+        runtime_session_id: "session-1", allow_resumed_model_change: false,
+        session_config: [{ id: "model", category: "model", type: "select", value }],
+      })!;
+      controller.start(send);
+      controller.receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }, send, () => {});
+      controller.receive({ jsonrpc: "2.0", id: 2, result: { sessionId: "session-1",
+        configOptions: [{ id: "model", category: "model", type: "select", currentValue, options }] } }, send, () => {});
+      return { sent, send, controller };
+    };
+    const methods = (sent: Record<string, unknown>[]) => sent.map((message) => message.method);
+
+    it.each([["opus", "default"], ["default", "opus"]])("prompts as it is when %s is requested and %s is the same model", (value, current) => {
+      const { sent, send, controller } = resumed(value, current);
+      expect(controller.result().error).toBeNull();
+      expect(methods(sent)).toEqual(["initialize", "session/resume", "session/prompt"]);
+      controller.receive({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn", usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } } }, send, () => {});
+      expect(controller.result().model_usage).toMatchObject([{ model: "opus" }]);
+    });
+
+    it.each([
+      ["another model than the default is requested", "sonnet", "default", picker],
+      ["the session is on a model the default no longer stands for", "opus", "claude-opus-5-5", [...picker, { value: "claude-opus-5-5", name: "Opus 5.5" }]],
+      ["the default does not say what it stands for", "opus", "default", [{ value: "default", name: "Default" }, picker[1]!]],
+      ["two choices carry the default's name", "opus", "default", [...picker, { value: "opus[1m]", name: "Opus 5.6" }]],
+    ])("still holds the switch when %s", (_case, value, current, options) => {
+      const { sent, controller } = resumed(value, current, options);
+      expect(controller.result().error).toContain("Model not switched");
+      expect(methods(sent)).toEqual(["initialize", "session/resume"]);
+    });
+  });
+
+  // Codex opens a resumed thread on its own configured model, whichever one the thread ran on.
+  it.each([[true, ["initialize", "session/resume", "session/set_config_option", "session/prompt"]], [false, ["initialize", "session/resume"]]])(
+    "sets a resumed Codex session to the requested model only when allowed (%s)", (allowed, expected) => {
+      const sent: Record<string, unknown>[] = [];
+      const send = (message: Record<string, unknown>) => { sent.push(message); };
+      const model = (currentValue: string) => ({ id: "model", category: "model", type: "select", currentValue,
+        options: [{ value: "gpt-6.2-sol" }, { value: "gpt-6.3-astra" }] });
+      const controller = createCliConversationController({
+        runtime_key: "codex_cli", cwd: "/workspace", prompt: "continue", runtime_session_id: "session-1", allow_resumed_model_change: allowed,
+        session_config: [{ id: "model", category: "model", type: "select", value: "gpt-6.2-sol" }],
+      })!;
+      controller.start(send);
+      controller.receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }, send, () => {});
+      controller.receive({ jsonrpc: "2.0", id: 2, result: { sessionId: "session-1", configOptions: [model("gpt-6.3-astra")] } }, send, () => {});
+      const set = sent.find((message) => message.method === "session/set_config_option");
+      if (set) controller.receive({ jsonrpc: "2.0", id: set.id, result: { configOptions: [model("gpt-6.2-sol")] } }, send, () => {});
+      expect(sent.map((message) => message.method)).toEqual(expected);
+    });
 
   it("stops without prompting when the runtime rejects the alias", () => {
     const { controller, sent, receive, closed } = open({ value: "unavailable-model" });

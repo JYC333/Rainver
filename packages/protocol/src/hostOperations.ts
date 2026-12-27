@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {OrdinaryToolIdSchema} from './ordinaryTools.js';
 import {OrdinaryAccountToolIdSchema} from './ordinaryToolAccounts.js';
+import {NativeAccountLabelSchema} from './nativeAccounts.js';
 import {AmbientImportPolicySchema,ImportedSessionSchema} from './ambientSessions.js';
 
 /**
@@ -23,7 +24,7 @@ const installation=z.string().trim().min(1).max(64);
 export const HOST_COMMAND_KINDS=[
   'workspace_register','runtime_install','runtime_uninstall','runtime_own_update','runtime_managed_update',
   'runtime_rollback','runtime_usage_refresh','ordinary_tool_install','ordinary_tool_register','ordinary_tool_remove',
-  'ordinary_account_logout','agent_host_state_reset','ambient_sync',
+  'ordinary_account_logout','agent_host_state_reset','ambient_sync','runtime_account',
 ] as const;
 export const HostCommandKindSchema=z.enum(HOST_COMMAND_KINDS);
 export type HostCommandKind=z.infer<typeof HostCommandKindSchema>;
@@ -57,6 +58,9 @@ export const HOST_COMMAND_OPERATION_SCHEMAS={
   'host.runtime.managed_update':{input:z.object({...host,runtime_key:runtimeKey}).strict(),output:HostCommandReceiptSchema},
   'host.runtime.rollback':{input:z.object({...host,runtime_key:runtimeKey}).strict(),output:HostCommandReceiptSchema},
   'host.runtime.usage.refresh':{input:z.object({...host,runtime_key:runtimeKey,installation,force:z.boolean().optional()}).strict(),output:HostCommandReceiptSchema},
+  'host.runtime.account.add':{input:z.object({...host,runtime_key:runtimeKey,installation,label:NativeAccountLabelSchema}).strict(),output:HostCommandReceiptSchema},
+  'host.runtime.account.update':{input:z.object({...host,runtime_key:runtimeKey,installation,label:NativeAccountLabelSchema.optional(),disabled:z.boolean().optional()}).strict(),output:HostCommandReceiptSchema},
+  'host.runtime.account.remove':{input:z.object({...host,runtime_key:runtimeKey,installation}).strict(),output:HostCommandReceiptSchema},
   'host.ordinary_tool.install':{input:z.object({...host,tool_id:OrdinaryToolIdSchema}).strict(),output:HostCommandReceiptSchema},
   'host.ordinary_tool.register':{input:z.object({...host,tool_id:OrdinaryToolIdSchema,path:absolutePath.nullable().optional()}).strict(),output:HostCommandReceiptSchema},
   'host.ordinary_tool.remove':{input:z.object({...host,tool_id:OrdinaryToolIdSchema,source:z.enum(['managed','registered'])}).strict(),output:HostCommandReceiptSchema},
@@ -84,6 +88,9 @@ export const HOST_OPERATION_TITLES:Record<keyof typeof HOST_COMMAND_OPERATION_SC
   'host.runtime.managed_update':'Update a managed native CLI on a Host',
   'host.runtime.rollback':'Roll a managed Runtime copy back to its kept version',
   'host.runtime.usage.refresh':'Probe one Runtime copy for its subscription quota',
+  'host.runtime.account.add':'Add a vendor account to a CLI copy on a Host',
+  'host.runtime.account.update':'Rename, disable or enable a vendor account on a Host',
+  'host.runtime.account.remove':'Remove a vendor account and its login from a Host',
   'host.ordinary_tool.install':'Install a managed ordinary CLI tool on a Host',
   'host.ordinary_tool.register':'Register the machine copy of an ordinary CLI tool',
   'host.ordinary_tool.remove':'Remove an ordinary CLI tool from a Host',
@@ -108,6 +115,9 @@ export const HOST_COMMAND_OPERATION_KIND:Record<keyof typeof HOST_COMMAND_OPERAT
   'host.runtime.managed_update':'runtime_managed_update',
   'host.runtime.rollback':'runtime_rollback',
   'host.runtime.usage.refresh':'runtime_usage_refresh',
+  'host.runtime.account.add':'runtime_account',
+  'host.runtime.account.update':'runtime_account',
+  'host.runtime.account.remove':'runtime_account',
   'host.ordinary_tool.install':'ordinary_tool_install',
   'host.ordinary_tool.register':'ordinary_tool_register',
   'host.ordinary_tool.remove':'ordinary_tool_remove',

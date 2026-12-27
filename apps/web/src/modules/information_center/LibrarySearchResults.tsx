@@ -4,10 +4,12 @@ import { ExternalLink, Loader2, Star } from 'lucide-react'
 import type { InformationLibrarySearchList, InformationLibrarySearchResult } from '@rainver/protocol'
 import { informationCenterApi } from '../../api/informationCenter'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { formatDateTime } from '../../i18n/format'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
 import { readFailure, type ReadFailure } from './readFailure'
+import { withWords } from './readerWords'
 import { safeHref } from './safeHref'
 
 /**
@@ -61,7 +63,7 @@ export function LibrarySearchResults({ q, spaceId, scope, onOpenEntry }: {
       {!list.results.length && <p className="text-sm text-muted-foreground">{t('information_center.library.empty_merged')}</p>}
       {list.results.length > 0 && (
         <ul className="divide-y divide-border rounded-xl border border-border bg-card">
-          {list.results.map(result => <ResultRow key={result.key} result={result} onOpenEntry={onOpenEntry} />)}
+          {list.results.map(result => <ResultRow key={result.key} q={q} result={result} onOpenEntry={onOpenEntry} />)}
         </ul>
       )}
       {list.next_cursor && moreFailed && <p role="alert" className="text-center text-sm text-destructive">{t('information_center.more_failed')}</p>}
@@ -70,8 +72,9 @@ export function LibrarySearchResults({ q, spaceId, scope, onOpenEntry }: {
   )
 }
 
-function ResultRow({ result, onOpenEntry }: { result: InformationLibrarySearchResult; onOpenEntry: (entryId: string) => void }) {
+function ResultRow({ q, result, onOpenEntry }: { q: string; result: InformationLibrarySearchResult; onOpenEntry: (entryId: string) => void }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const reader = result.live.find(copy => copy.reader_path)
   const kept = result.retained[0]
   const href = safeHref(result.url)
@@ -96,13 +99,13 @@ function ResultRow({ result, onOpenEntry }: { result: InformationLibrarySearchRe
           {result.retained.map(copy => (
             <li key={copy.entry_id}>
               <span className="font-medium">{t(`information_center.library.freshness.${copy.freshness}`)}</span>{' · '}{t(`information_center.library.trust.${copy.trust}`)}{' · '}
-              {t('information_center.library.place_kept', { space: copy.space_name ?? '—', time: formatDateTime(copy.captured_at) })}
+              {t('information_center.library.place_kept', { space: spaceLabel(copy.space_id) ?? copy.space_name ?? '—', time: formatDateTime(copy.captured_at) })}
             </li>
           ))}
           {result.live.map(copy => (
             <li key={copy.source_item_id}>
               <span className="font-medium">{t(`information_center.library.freshness.${copy.freshness}`)}</span>{' · '}
-              {t(copy.project ? 'information_center.library.place_project' : 'information_center.library.place_personal', { space: copy.space_name ?? '—', project: copy.project?.name ?? '' })}
+              {t(copy.project ? 'information_center.library.place_project' : 'information_center.library.place_personal', { space: spaceLabel(copy.space_id) ?? copy.space_name ?? '—', project: copy.project?.name ?? '' })}
               {' · '}{t(`information_center.library.item_type.${['file', 'document'].includes(copy.item_type) ? 'upload' : copy.item_type === 'external_url' || copy.item_type === 'feed_entry' ? 'link' : 'other'}`)}
               {!copy.full_access && ` · ${t('information_center.item.summary_only')}`}
             </li>
@@ -110,7 +113,7 @@ function ResultRow({ result, onOpenEntry }: { result: InformationLibrarySearchRe
         </ul>
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-2">
-        {reader?.reader_path && <Button asChild variant="outline" size="sm"><Link to={reader.reader_path}>{t('information_center.item.read')}</Link></Button>}
+        {reader?.reader_path && <Button asChild variant="outline" size="sm"><Link to={withWords(reader.reader_path, q)}>{t('information_center.item.read')}</Link></Button>}
         {kept && <Button variant="ghost" size="sm" onClick={() => onOpenEntry(kept.entry_id)}>{t('information_center.library.open_kept')}</Button>}
         {href && (
           <Button asChild variant="ghost" size="sm">

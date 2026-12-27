@@ -168,6 +168,27 @@ describe("Retrieval source policy closure (real Postgres)", () => {
     expect(JSON.stringify(readerResults.trace)).not.toContain("source_policy_denied");
   });
 
+  it("requires personal Source consent when releasing a shared derivative without oversight", async () => {
+    await seedRestrictedAndOpen();
+    await db.pool.query("UPDATE space_memberships SET role='admin' WHERE space_id=$1 AND user_id=$2", [SPACE, READER]);
+    await db.pool.query(`UPDATE source_connections SET consent_json=consent_json||'{"allow_space_admins":true}'::jsonb WHERE id=$1`, [SOURCE]);
+    const service = new RetrievalSearchService(db.pool, knowledgeRetrievalRegistry);
+    const viewer = { spaceId: SPACE, viewerUserId: READER };
+    const refs = [{ object_type: "knowledge_item" as const, object_id: "restricted-doc" }];
+    const own = { includeOversight: false };
+    const released = new Set(["knowledge_item:restricted-doc"]);
+
+    expect(await service.revalidateForRelease(viewer, refs, null)).toEqual(released);
+    expect(await service.revalidateCanonicalForRelease(viewer, refs)).toEqual(released);
+    expect(await service.revalidateForRelease(viewer, refs, null, own)).toEqual(new Set());
+    expect(await service.revalidateCanonicalForRelease(viewer, refs, own)).toEqual(new Set());
+    expect(await service.revalidateCanonicalForRelease({ ...viewer, viewerUserId: OWNER }, refs, own)).toEqual(released);
+
+    await db.pool.query("UPDATE source_connections SET consent_json=jsonb_set(consent_json,'{allowed_reader_user_ids}',to_jsonb(ARRAY[$2::text])) WHERE id=$1", [SOURCE, READER]);
+    expect(await service.revalidateForRelease(viewer, refs, null, own)).toEqual(released);
+    expect(await service.revalidateCanonicalForRelease(viewer, refs, own)).toEqual(released);
+  });
+
   it("G4: judges an indexed claim by its live Source lineage, not the projection written before the lineage changed", async () => {
     if (!db.available) return;
     await seedRestrictedAndOpen();

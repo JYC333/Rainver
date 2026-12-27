@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
-import { HttpError } from "../routeUtils/common.js";
+import { HttpError, requiredDateIso } from "../routeUtils/common.js";
 import { isStale } from "../hosts/liveness.js";
-import type { AmbientSessionCount, HostExecutionTarget, HostExecutionTargetRuntime, RuntimeOptions } from "@rainver/protocol";
+import type { AmbientSessionCount, HostExecutionTarget, HostExecutionTargetRuntime } from "@rainver/protocol";
 import { isGitRepo, runLocationGit } from "@rainver/folder-read";
-import { normalizeHostCapabilities } from "../hosts/capabilities.js";
+import { listedNativeModels, normalizeHostCapabilities } from "../hosts/capabilities.js";
 import { getLocalCliRuntimeAdapterSpec, listRuntimeAdapterSpecs } from "../runtimeAdapters/index.js";
 
 /**
@@ -80,11 +80,8 @@ const COLUMNS = `id, space_id, project_folder_id, execution_host_id, execution_h
   display_path, root_path, branch, git_head, dirty, execution_ready, status, last_seen_at,
   created_at, updated_at`;
 
-/** Models one copy listed for itself, whatever select groups them. */
-function nativeModelCount(options: RuntimeOptions): number {
-  return new Set(options.config_options.flatMap((option) =>
-    option.category === "model" && option.type === "select" ? option.options.map((choice) => choice.value) : [])).size;
-}
+/** How far `last_seen_at` of a Location that is reported unchanged may lag behind. */
+const SEEN_AGAIN_AFTER = "5 minutes";
 
 export class PgWorkspaceLocationRepository {
   constructor(private readonly db: Queryable) {}
@@ -217,11 +214,12 @@ export class PgWorkspaceLocationRepository {
         return [{
           runtime_key: spec.runtime_key,
           display_name: spec.display_name,
-          installations: installations.map(({ id, version, logged_in, runtime_version, login_unshareable, options }) => ({
+          installations: installations.map(({ id, version, logged_in, runtime_version, login_unshareable, native_account, options }) => ({
             id, version, logged_in,
             ...(runtime_version ? { runtime_version } : {}),
             ...(login_unshareable ? { login_unshareable } : {}),
-            native_model_count: options ? nativeModelCount(options) : null,
+            ...(native_account ? { native_account } : {}),
+            native_model_count: options ? listedNativeModels(options).length : null,
           })),
         }];
       }).sort((a, b) => a.display_name.localeCompare(b.display_name) || a.runtime_key.localeCompare(b.runtime_key));
@@ -270,7 +268,7 @@ export class PgWorkspaceLocationRepository {
         ORDER BY wl.created_at ASC`,
       [hostId],
     );
-    return result.rows.map((row) => ({ ...row, created_at: dateIso(row.created_at) }));
+    return result.rows.map((row) => ({ ...row, created_at: requiredDateIso(row.created_at) }));
   }
 
   /** `workspace remove`: scoped to the calling host's own token. */
@@ -423,7 +421,9 @@ export class PgWorkspaceLocationRepository {
    * Applies the complete location report from one remote daemon heartbeat,
    * and returns the Locations whose HEAD or dirty state changed (`changed`)
    * and those whose HEAD moved (`headMoved`) — a merge waiting on the
-   * checkout is worth trying again for those.
+   * checkout is worth trying again for those. A Location reported as it was
+   * is not written, but for `last_seen_at` once in `SEEN_AGAIN_AFTER`: whether
+   * its Host is there is read from the Host's own heartbeat.
    */
   async recordDaemonHeartbeat(hostId: string, reports: WorkspaceLocationHeartbeat[]): Promise<{ changed: string[]; headMoved: string[] }> {
     const seen = reports.map((report) => report.location_id);
@@ -447,6 +447,8 @@ export class PgWorkspaceLocationRepository {
        ), previous AS MATERIALIZED (
          SELECT l.id, l.git_head, l.dirty FROM workspace_locations l JOIN reports r ON r.location_id=l.id
           WHERE l.execution_host_id=$1 AND l.execution_host_kind='remote' AND l.status<>'archived'
+            AND ((l.branch,l.git_head,l.dirty,l.execution_ready) IS DISTINCT FROM (r.branch,r.git_head,r.dirty,r.execution_ready)
+              OR l.last_seen_at IS NULL OR l.last_seen_at < now() - interval '${SEEN_AGAIN_AFTER}')
           ORDER BY l.id FOR UPDATE OF l
        )
        UPDATE workspace_locations l
@@ -491,8 +493,8 @@ function locationToOut(
     status: row.status,
     execution_ready: row.execution_ready,
     last_seen_at: row.last_seen_at,
-    created_at: dateIso(row.created_at),
-    updated_at: dateIso(row.updated_at),
+    created_at: requiredDateIso(row.created_at),
+    updated_at: requiredDateIso(row.updated_at),
     host_name: hostName,
     host_online: hostOnline,
     host_owner_is_me: hostOwner === userId,
@@ -631,12 +633,6 @@ export function locationAbsoluteRoot(
       : resolve(workspaceRoot, location.root_path);
   }
   return resolve(workspaceRoot, location.id);
-}
-
-function dateIso(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === "string") return new Date(value).toISOString();
-  return new Date(0).toISOString();
 }
 
 /**

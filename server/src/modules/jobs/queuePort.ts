@@ -27,6 +27,8 @@ export interface JobQueuePort {
     workerId: string | null,
     scheduledAt: Date,
   ): Promise<boolean>;
+  /** Whether what this job says is told to nobody (`jobOfWithheldRunSql`). */
+  isOfWithheldRun(jobId: string): Promise<boolean>;
   cancelJob(jobId: string, workerId: string | null): Promise<boolean>;
   touchHeartbeat(jobId: string, workerId: string | null): Promise<boolean>;
   appendJobEvent(input: {

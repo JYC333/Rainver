@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react'
 import { MessageSquare } from 'lucide-react'
 import { toast } from 'sonner'
 import { useSearchParams } from 'react-router-dom'
-import { sessionsApi } from '../../api/client'
+import type { AllSpacesSource } from '@rainver/protocol'
+import { allSpacesApi, sessionsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg, isNotFoundError } from '../../lib/utils'
 import type { Session, Message } from '../../types/api'
@@ -15,6 +16,8 @@ import { Textarea } from '../../components/ui/textarea'
 import { StatusBadge } from '../../components/ui/badge'
 import { EmptyState } from '../../components/ui/empty-state'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '../../components/ui/table'
+import { PartialSpacesNotice, TargetSpaceSelect } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
 import { ProjectFolderSelectors } from '../../components/ProjectFolderSelectors'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
@@ -48,23 +51,25 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
   const [total, setTotal] = useState(0)
   const [listLoading, setListLoading] = useState(true)
   const [listError, setListError] = useState<string | null>(null)
+  const [sources, setSources] = useState<AllSpacesSource[]>()
+  // Over all Spaces nothing is created until the person names one.
+  const [chosenSpaceId, setChosenSpaceId] = useState<string | null>(null)
+  const targetSpaceId = activeSpaceId ?? chosenSpaceId
   const [refresh, setRefresh] = useState(0)
 
   useEffect(() => {
-    if (!activeSpaceId) {
-      setSessions([])
-      setTotal(0)
-      setListLoading(false)
-      return
-    }
     let current = true
+    const request = new AbortController()
     setListLoading(true)
     setListError(null)
-    sessionsApi.list({ limit: String(PAGE_SIZE), offset: String(offset) })
+    const params = { limit: String(PAGE_SIZE), offset: String(offset) }
+    const options = { signal: request.signal }
+    ;(activeSpaceId ? sessionsApi.list(params, { ...options, spaceId: activeSpaceId }) : allSpacesApi.list<Session>('sessions', params, options))
       .then(result => {
         if (!current) return
         setSessions(result.items)
-        setTotal(result.total)
+        setTotal(result.total ?? 0)
+        setSources('spaces' in result ? result.spaces : undefined)
       })
       .catch(error => {
         if (!current) return
@@ -73,7 +78,7 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
         setListError(errMsg(error))
       })
       .finally(() => { if (current) setListLoading(false) })
-    return () => { current = false }
+    return () => { current = false; request.abort() }
   }, [activeSpaceId, offset, refresh])
 
   const sessionRequest = useRef(0)
@@ -95,18 +100,15 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
     const openId = searchParams.get('open')
     if (!openId) return
     autoOpenRef.current = true
-    openSession(openId)
+    openSession(openId, activeSpaceId)
   // openSession is redeclared every render; the deep link is honoured once, guarded by autoOpenRef.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSpaceId, searchParams])
 
   async function createSession() {
-    if (!activeSpaceId) {
-      toast.error(t('sessions_ui.sessions.no_space_create'))
-      return
-    }
+    if (!targetSpaceId) return
     try {
-      await sessionsApi.create({ title: title || undefined, project_id: projectId || undefined, project_folder_id: folder || undefined })
+      await sessionsApi.create({ title: title || undefined, project_id: projectId || undefined, project_folder_id: folder || undefined }, undefined, { spaceId: targetSpaceId })
       setTitle(''); setProjectId(''); setFolder('')
       toast.success(t('sessions_ui.sessions.created'))
       setOffset(0)
@@ -114,14 +116,14 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
     } catch (e) { toast.error(errMsg(e)) }
   }
 
-  async function openSession(id: string) {
+  async function openSession(id: string, spaceId: string) {
     const request = ++sessionRequest.current
     setSessionNotFound(false)
     setActiveSession(null)
     setMessages([])
     setMsgInput('')
     try {
-      const [sess, msgs] = await Promise.all([sessionsApi.get(id), sessionsApi.messages(id)])
+      const [sess, msgs] = await Promise.all([sessionsApi.get(id, { spaceId }), sessionsApi.messages(id, { spaceId })])
       if (!isCurrentSessionRequest(request)) return
       setActiveSession(sess)
       setMessages(msgs)
@@ -146,11 +148,11 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
     setRefresh(value => value + 1)
   }
 
-  async function reportSessionActionError(error: unknown, id: string, request: number) {
+  async function reportSessionActionError(error: unknown, { id, space_id }: Session, request: number) {
     // An operation 404 can also mean the action itself was unavailable.
     if (isCurrentSessionRequest(request) && isNotFoundError(error)) {
       try {
-        await sessionsApi.get(id)
+        await sessionsApi.get(id, { spaceId: space_id })
       } catch (readError) {
         if (isCurrentSessionRequest(request) && isNotFoundError(readError)) {
           showMissingSession(request)
@@ -166,15 +168,15 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
     const request = sessionRequest.current
     const draft = msgInput
     try {
-      await sessionsApi.addMessage(activeSession.id, { content: draft.trim() })
+      await sessionsApi.addMessage(activeSession.id, { content: draft.trim() }, undefined, { spaceId: activeSession.space_id })
     } catch (e) {
-      await reportSessionActionError(e, activeSession.id, request)
+      await reportSessionActionError(e, activeSession, request)
       return
     }
     if (!isCurrentSessionRequest(request)) return
     setMsgInput(current => current === draft ? '' : current)
     try {
-      const updated = await sessionsApi.messages(activeSession.id)
+      const updated = await sessionsApi.messages(activeSession.id, { spaceId: activeSession.space_id })
       if (isCurrentSessionRequest(request)) setMessages(updated)
     } catch (e) {
       if (!isCurrentSessionRequest(request)) return
@@ -188,9 +190,9 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
     const request = sessionRequest.current
     setLoading(true)
     try {
-      const result = await sessionsApi.reflect(activeSession.id)
+      const result = await sessionsApi.reflect(activeSession.id, undefined, { spaceId: activeSession.space_id })
       if (mounted.current) toast.success(t('sessions_ui.sessions.reflected', { count: result.proposals_created }))
-    } catch (e) { await reportSessionActionError(e, activeSession.id, request) }
+    } catch (e) { await reportSessionActionError(e, activeSession, request) }
     finally { setLoading(false) }
   }
 
@@ -216,9 +218,11 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
       <Card>
         <CardTitle>{t('sessions_ui.sessions.new')}</CardTitle>
         <p className="text-xs text-muted-foreground mb-3">
-          {t('sessions_ui.sessions.viewing', { space: activeSpaceName ?? activeSpaceId ?? t('sessions_ui.sessions.no_space') })}
+          {t('sessions_ui.sessions.viewing', { space: activeSpaceId ? activeSpaceName ?? activeSpaceId : t('space.all') })}
         </p>
-        <div className="grid grid-cols-2 gap-3 mb-3">
+        {!activeSpaceId && <TargetSpaceSelect value={chosenSpaceId} className="mb-3 sm:max-w-xs"
+          onChange={value => { setChosenSpaceId(value || null); setProjectId(''); setFolder('') }} />}
+        <div className="grid grid-cols-1 gap-3 mb-3 sm:grid-cols-2">
           <div>
             <Label>{t('sessions_ui.sessions.title_optional')}</Label>
             <Input
@@ -228,13 +232,14 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
               onKeyDown={e => e.key === 'Enter' && createSession()}
             />
           </div>
-          <ProjectFolderSelectors projectId={projectId} folderId={folder} onProjectChange={setProjectId} onFolderChange={setFolder} />
+          {targetSpaceId && <ProjectFolderSelectors key={targetSpaceId} spaceId={targetSpaceId} projectId={projectId} folderId={folder} onProjectChange={setProjectId} onFolderChange={setFolder} />}
         </div>
-        <Button onClick={createSession} disabled={!activeSpaceId}>{t('sessions_ui.sessions.create')}</Button>
+        <Button onClick={createSession} disabled={!targetSpaceId}>{t('sessions_ui.sessions.create')}</Button>
       </Card>
 
       <Card>
         <CardTitle>{t('sessions_ui.sessions.list')}</CardTitle>
+        {!listLoading && listError === null && <PartialSpacesNotice sources={sources} onRetry={() => setRefresh(value => value + 1)} />}
         {listLoading ? <div className="h-24" aria-busy="true" /> : listError !== null ? (
           <div role="alert" className="mt-2 space-y-2 text-sm text-destructive">
             <p>{listError}</p>
@@ -249,7 +254,7 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
           </div>
         ) : sessions.length === 0
           ? <p className="text-muted-foreground text-center py-10 text-sm">
-              {activeSpaceId ? t('sessions_ui.sessions.empty') : t('sessions_ui.sessions.select_space')}
+              {t('sessions_ui.sessions.empty')}
             </p>
           : (
             <Table>
@@ -263,11 +268,12 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
               <TableBody>
                 {sessions.map(s => (
                   <TableRow key={s.id}>
-                    <TableCell>{s.title ?? <span className="text-muted-foreground">{t('sessions_ui.sessions.untitled')}</span>}</TableCell>
+                    <TableCell>{s.title ?? <span className="text-muted-foreground">{t('sessions_ui.sessions.untitled')}</span>}
+                      {!activeSpaceId && <SpaceBadge spaceId={s.space_id} className="ml-2" />}</TableCell>
                     <TableCell><StatusBadge status={s.status} /></TableCell>
                     <TableCell className="text-muted-foreground text-xs">{formatDateTime(s.created_at)}</TableCell>
                     <TableCell>
-                      <Button variant="ghost" size="sm" onClick={() => openSession(s.id)}>{t('sessions_ui.sessions.open')}</Button>
+                      <Button variant="ghost" size="sm" onClick={() => openSession(s.id, s.space_id)}>{t('sessions_ui.sessions.open')}</Button>
                     </TableCell>
                   </TableRow>
                 ))}
@@ -288,7 +294,8 @@ function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
 
       {!sessionNotFound && activeSession && (
         <Card>
-          <CardTitle>{t('sessions_ui.sessions.session_title', { title: activeSession.title ?? t('sessions_ui.sessions.untitled') })}</CardTitle>
+          <CardTitle>{t('sessions_ui.sessions.session_title', { title: activeSession.title ?? t('sessions_ui.sessions.untitled') })}
+            {!activeSpaceId && <SpaceBadge spaceId={activeSession.space_id} className="ml-2" />}</CardTitle>
           <div className="flex flex-col gap-2.5 max-h-72 overflow-y-auto mb-4 pr-1">
             {messages.length === 0
               ? <p className="text-muted-foreground text-center py-6 text-sm">{t('sessions_ui.sessions.no_messages')}</p>

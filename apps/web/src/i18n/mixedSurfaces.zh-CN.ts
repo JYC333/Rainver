@@ -5,6 +5,7 @@ type TranslateShape<T> = { [K in keyof T]: T[K] extends string ? string : Transl
 /** UI copy for SecurityPage and conversation action surfaces. */
 export const mixedSurfacesZhCN = {
   mixed_surfaces: {
+    proposals_intro: '等待决定的更改。每一项都在它所属的空间中接受或拒绝。',
     code_patch_pending: '文件更新已排队，提案仍待处理。',
     code_patch_applying: '正在更新文件，提案仍待处理。',
     code_patch_succeeded: '文件已更新，决定已完成。',
@@ -57,6 +58,17 @@ export const mixedSurfacesZhCN = {
       expires: '{{date}} 到期',
       revoke: '撤销',
       revoke_other: '撤销其他会话',
+    },
+    file_share: {
+      title: '与 {{project}} 共享文件',
+      file: '文件', file_name: '文件名', project: '项目', readers: '谁能看到', effect: '接受后',
+      readers_value: '所有能阅读该项目的人，包括以后加入的人。',
+      effect_value: '文件会以你的名义加入项目的阅读材料。你以后给它添加的新版本也可能出现在那里。',
+      nothing_yet: '接受之前不会共享任何内容。只有你能看到这张卡片。',
+      applied: '已共享。文件已在项目的阅读材料中。',
+      newer_version: '未共享：文件已有比这张卡片更新的版本。如果想共享新版本，请重新提出。',
+      right_lost: '你已无权把这个文件共享到该项目，因此没有共享任何内容。',
+      status_superseded: '未共享 · 已有新版本',
     },
     action_preview: {
       continuing_after_accept: '{{action}}正在让助手继续下一步…',

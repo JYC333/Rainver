@@ -1,4 +1,8 @@
+import { listRunProposalSummaries } from "../src/modules/proposals/runSummaries.js";
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { interruptedUsage, usageCheckpointSink } from "../src/modules/runs/interruptedUsage.js";
+import { interruptedSession, sessionCheckpointSink } from "../src/modules/runs/sessionCheckpoint.js";
+import { hostThreadDispatchInputs } from "../src/modules/hosts/threadDispatchInputs.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { Pool } from "pg";
 import { randomUUID } from "node:crypto";
@@ -19,7 +23,7 @@ import { RunOrchestrationService } from "../src/modules/runs/orchestrationServic
 import { HostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import { RUN_CANCELLATION_RECONCILE_JOB } from "../src/modules/jobs/agentRunGeneration.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { RunRecoveryService, resumeUnsettledRuns } from "../src/modules/runs/recovery.js";
 import { RunMaterializationService } from "../src/modules/runs/materializationService.js";
 import { EXECUTION_CONTROLLER_LOST } from "../src/modules/runs/retryPolicy.js";
@@ -1285,7 +1289,7 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
       "UPDATE runs SET status = 'cancelling', created_at = $2 WHERE id = ANY($1::varchar[])",
       [ids, "2026-01-01T00:00:00Z"],
     );
-    await new PgJobQueueRepository(db.pool).ensureRunCancellationJob(SPACE, ids[1]!);
+    await new PgJobQueueRepository(db.pool, settleRunBehindJob).ensureRunCancellationJob(SPACE, ids[1]!);
 
     const repository = new PgRunRepository(db.pool);
     const [first] = await repository.listCancellingRunsWithoutCanceller(1);
@@ -1537,7 +1541,7 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
   it.each(["reclaim", "fail", "cancel"])("lets %s retire the old job without ending or repositioning the supervisor's successor", async (ending) => {
     const runId = await seedRun({max_attempts: 2});
     const runs = new PgRunRepository(db.pool);
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const old = new Date(Date.now() - 7_200_000);
     const job = await jobs.enqueue({job_type:"agent_run", space_id:SPACE, user_id:USER,
       agent_id:AGENT, payload:{run_id:runId}, max_attempts:1}, old);
@@ -1561,10 +1565,10 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
   it.each(["running", "cancelling"])("reclaims a lost %s dispatch only after its Host confirms exit", async (status) => {
     const runId = await seedRun({ max_attempts: 2 });
     const repository = new PgRunRepository(db.pool);
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const old = new Date(Date.now() - 7_200_000);
     await repository.markRunRunning({ run_id: runId, space_id: SPACE, started_at: old.toISOString() });
-    const launchId = randomUUID();
+    const launchId = randomUUID(), thread = randomUUID();
     await repository.bindAttemptLaunch({ space_id: SPACE, run_id: runId, launch_id: launchId });
     const attempt = { spaceId: SPACE, runId, number: 1 };
     if (status === "running") {
@@ -1578,6 +1582,18 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
       await save({launchId,installation:"own",usage:{input_tokens:15,output_tokens:10,total_tokens:25}});
       expect(await interruptedUsage(db.pool, attempt)).toMatchObject({result:{usage:{total_tokens:25}}});
       expect(await interruptedUsage(db.pool, {...attempt,number:2})).toBeNull();
+      // The session it works in, on a thread that never heard of one.
+      await db.pool.query(`INSERT INTO host_threads (id,space_id,execution_host_id,workspace_mode,agent_id,container_kind,container_user_id,runtime_key,runtime_installation,created_by_user_id,created_at,updated_at)
+        VALUES ($1,$2,$3,'managed',$4,'direct',$5,'claude_code','own',$5,now(),now())`, [thread,SPACE,SERVER_HOST,AGENT,USER]);
+      await db.pool.query(`UPDATE runs SET host_task_thread_id=$2, model_override_json=COALESCE(model_override_json,'{}'::jsonb)||'{"host_thread":{"runtime_session_id":null}}'::jsonb WHERE id=$1`, [runId,thread]);
+      const track = sessionCheckpointSink(db.pool, attempt);
+      await track({launchId:randomUUID(),sessionId:"another-launch",contextWindow:null});
+      expect(await interruptedSession(db.pool, attempt)).toBeNull();
+      await Promise.all([track({launchId,sessionId:"lost-session",contextWindow:null}),
+        track({launchId,sessionId:"lost-session",contextWindow:{used:50_000,size:1_000_000}}),
+        track({launchId,sessionId:"lost-session",contextWindow:{used:90_000,size:1_000_000}})]);
+      expect(await interruptedSession(db.pool, attempt)).toEqual({session_id:"lost-session",launch_id:launchId,context_window:{used:90_000,size:1_000_000}});
+      expect(await interruptedSession(db.pool, {...attempt,number:2})).toBeNull();
     }
     if (status === "cancelling") await repository.markRunCancelling({ run_id: runId, space_id: SPACE, requested_at: old.toISOString() });
     const job = await jobs.enqueue({ job_type: "agent_run", space_id: SPACE, user_id: USER,
@@ -1602,10 +1618,13 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
     const frames: Array<{ type: string; run_id?: string; launch_id?: string }> = [];
     let sent!: () => void;
     const stopSent = new Promise<void>(resolve => { sent = resolve; });
-    registry.registerConnection(SERVER_HOST, { send(frame) { frames.push(frame); sent(); }, close() {} });
+    registry.registerConnection(SERVER_HOST, { send(frame) { frames.push(frame); if (frames.length === 2) sent(); }, close() {} });
+    // The stop that found no Host is handed over as it returns; the recovery asks again and waits for the answer.
+    const stop = { type: "terminate", run_id: runId, launch_id: launchId, force: true };
+    expect(frames).toEqual([stop]);
     const recovery = service.executeRun(input);
     await stopSent;
-    expect(frames).toEqual([{ type: "terminate", run_id: runId, launch_id: launchId, force: true }]);
+    expect(frames).toEqual([stop, stop]);
     expect((await repository.getRun(SPACE, runId))?.status).toBe(status);
     expect((await repository.getLatestRunAttempt(SPACE, runId))?.ended_at).toBeNull();
     registry.receiveComplete(SERVER_HOST, runId, { exit_code: 1, timed_out: false, error: null }, launchId);
@@ -1623,6 +1642,11 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
     await finalizer.finalize(runId, SPACE);
     expect((await repository.getRun(SPACE, runId))?.status).toBe(status === "cancelling" ? "cancelled" : "queued");
     expect((await repository.listRunAttempts(SPACE, runId)).length).toBe(status === "cancelling" ? 1 : 2);
+    if (status === "running") {
+      const retried = (await repository.getRun(SPACE, runId))!;
+      expect(hostThreadDispatchInputs(retried).resume_session_id).toBe("lost-session");
+      expect(retried.model_override_json).toMatchObject({ host_thread: { interrupted: { started_session: true, reason: EXECUTION_CONTROLLER_LOST, context_window: { used: 90_000, size: 1_000_000 } } } });
+    }
   });
 
   it("does not settle or unlock a successor admitted while recovery waits for the old Host attempt", async () => {
@@ -1758,7 +1782,7 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
       visibility: "space_shared",
       status: "pending",
     });
-    expect(await repository.listProposalSummaries(SPACE, runId, USER)).toEqual([]);
+    expect(await listRunProposalSummaries(db.pool, SPACE, runId, USER)).toEqual([]);
     await db.pool.query(
       `UPDATE runs SET started_at = $3, updated_at = $3 WHERE space_id = $1 AND id = $2`,
       [SPACE, runId, startedAt],
@@ -1777,7 +1801,7 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
     await repository.releaseExecutionLock(runId);
     expect((await repository.getRun(SPACE, runId))?.status).toBe("orphaned");
     expect((await repository.getLatestRunAttempt(SPACE, runId))?.status).toBe("orphaned");
-    expect((await repository.listProposalSummaries(SPACE, runId, USER)).map((proposal) =>
+    expect((await listRunProposalSummaries(db.pool, SPACE, runId, USER)).map((proposal) =>
       proposal.status
     )).toEqual(["rejected", "rejected"]);
   });

@@ -25,7 +25,8 @@ async function fixtures(page, state) {
     if (route.request().method() !== 'GET') state.writes.push(path)
     if (path === '/me') data = { id: member, name: 'Data owner', email: `${member}@example.test`, default_space_id: space, instance_role: 'user', is_instance_admin: false }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Family', type: 'team', role: 'member' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
+    else if (path === '/me/assistant/model') data = { ready: true, options: [], selection: { mode: 'automatic' } }
     else if (path === '/queries/plugin_data_grant.list') data = { status: 'succeeded', data: { items: state.active ? [grant] : [], consentable: state.disabled ? [] : [{ ...option, active_grant_id: state.active ? grant.id : null, changes: state.active ? null : option.changes }] } }
     else if (path === '/actions/plugin_data_grant.create') { state.active = true; state.created = JSON.parse(route.request().postData() ?? '{}'); data = { status: 'succeeded', data: grant } }
     else if (path === '/actions/plugin_data_grant.revoke') { state.active = false; data = { status: 'succeeded', data: { ...grant, status: 'revoked', revoked_at: now } } }

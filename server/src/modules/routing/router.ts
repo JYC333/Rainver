@@ -11,6 +11,7 @@ import type {
   ScoredRouteCandidate,
 } from "./types.js";
 import { isLocalCliRuntimeAdapter } from "../runtimeAdapters/index.js";
+import { finiteNumber, nonBlankStrings, objectValue, optionalString } from "../routeUtils/values.js";
 
 const TRUST_RANK: Record<RouteTrustLevel, number> = { low: 1, medium: 2, high: 3 };
 const SANDBOX_RANK: Record<SandboxLevel, number> = {
@@ -79,13 +80,13 @@ export function candidateForPersistedDecision(
 export function mergeRouteHints(sources: Array<{ source: string; value: unknown }>): RouteHints {
   const result: RouteHints = { ...EMPTY_ROUTE_HINTS, preferred_runtime_keys: [], required_capabilities: [], required_tools: [], sources: [] };
   for (const source of sources) {
-    const value = record(source.value);
+    const value = objectValue(source.value);
     result.sources.push(source.source);
-    result.preferred_runtime_keys = unique([...result.preferred_runtime_keys, ...stringArray(value.preferred_runtime_keys)]);
+    result.preferred_runtime_keys = unique([...result.preferred_runtime_keys, ...nonBlankStrings(value.preferred_runtime_keys)]);
     result.execution_shape = executionShape(value.execution_shape) ?? result.execution_shape;
-    result.required_capabilities = unique([...result.required_capabilities, ...stringArray(value.required_capabilities)]);
-    result.required_tools = unique([...result.required_tools, ...stringArray(value.required_tools)]);
-    result.preferred_runtime_profile_id = stringValue(value.preferred_runtime_profile_id) ?? result.preferred_runtime_profile_id;
+    result.required_capabilities = unique([...result.required_capabilities, ...nonBlankStrings(value.required_capabilities)]);
+    result.required_tools = unique([...result.required_tools, ...nonBlankStrings(value.required_tools)]);
+    result.preferred_runtime_profile_id = optionalString(value.preferred_runtime_profile_id) ?? result.preferred_runtime_profile_id;
     result.required_sandbox_level = sandboxValue(value.required_sandbox_level) ?? result.required_sandbox_level;
     result.execution_mode = executionMode(value.execution_mode) ?? result.execution_mode;
     result.minimum_trust_level = trustValue(value.minimum_trust_level) ?? result.minimum_trust_level;
@@ -208,17 +209,7 @@ function stricterTrust(base: RouteTrustLevel, hint: RouteTrustLevel | null): Rou
   return TRUST_RANK[hint] > TRUST_RANK[base] ? hint : base;
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
-}
-
 function unique(values: string[]): string[] { return [...new Set(values)]; }
-function stringValue(value: unknown): string | null { return typeof value === "string" && value.trim() ? value.trim() : null; }
-function finiteNumber(value: unknown): number | null { return typeof value === "number" && Number.isFinite(value) ? value : null; }
 function sandboxValue(value: unknown): SandboxLevel | null { return value === "none" || value === "dry_run" || value === "ephemeral" || value === "read_only" || value === "worktree" || value === "one_shot_docker" ? value : null; }
 function executionMode(value: unknown): "live" | "dry_run" | null { return value === "live" || value === "dry_run" ? value : null; }
 function trustValue(value: unknown): RouteTrustLevel | null { return value === "low" || value === "medium" || value === "high" ? value : null; }

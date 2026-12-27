@@ -672,6 +672,12 @@
     "reason": "Migrated adapter for evolution.workflow.save"
   },
   {
+    "method": "PATCH",
+    "path": "/api/v1/files/uploads/:uploadId",
+    "classification": "transport_exempt",
+    "reason": "tus byte transport; its rights and size come from the upload that file.upload.begin admitted"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/focus-areas",
     "classification": "core_entry",
@@ -706,6 +712,24 @@
     "path": "/api/v1/hosts/:hostId/installations/:runtimeKey/:installation",
     "classification": "core_entry",
     "reason": "Migrated adapter for host.runtime.uninstall"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/hosts/:hostId/installations/:runtimeKey/:installation/account",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for host.runtime.account.remove"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/hosts/:hostId/installations/:runtimeKey/:installation/account",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for host.runtime.account.update"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/hosts/:hostId/installations/:runtimeKey/:installation/accounts",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for host.runtime.account.add"
   },
   {
     "method": "POST",
@@ -955,6 +979,30 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/knowledge/note-tags/rename",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/knowledge/note-types",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/knowledge/note-types/:typeId",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/knowledge/note-types/:typeId/copy",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/knowledge/notes",
     "classification": "core_entry",
     "reason": "Migrated adapter for knowledge.note.create"
@@ -973,6 +1021,12 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/knowledge/notes/:noteId/attachments",
+    "classification": "transport_exempt",
+    "reason": "Authenticated Note attachment byte upload through shared file storage"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/knowledge/notes/:noteId/links",
     "classification": "core_entry",
     "reason": "Migrated adapter for knowledge.note.link.create"
@@ -982,6 +1036,12 @@
     "path": "/api/v1/knowledge/notes/:noteId/links/:linkId",
     "classification": "core_entry",
     "reason": "Migrated adapter for knowledge.note.link.delete"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/knowledge/notes/:noteId/metadata",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
   },
   {
     "method": "POST",
@@ -1015,6 +1075,12 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/knowledge/notes/bookmark-preview",
+    "classification": "transport_exempt",
+    "reason": "Authenticated transient bookmark metadata preview through the outbound guard"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/knowledge/notes/deleted/purge",
     "classification": "core_entry",
     "reason": "Migrated adapter for knowledge.note.trash.purge"
@@ -1024,6 +1090,18 @@
     "path": "/api/v1/knowledge/notes/jot",
     "classification": "core_entry",
     "reason": "Migrated adapter for knowledge.note.jot"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/knowledge/notes/markdown/import",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/knowledge/notes/markdown/preview",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
   },
   {
     "method": "POST",
@@ -1315,6 +1393,12 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/me/files/:fileId/copies",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for file.copy_to_space"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/me/filings",
     "classification": "core_entry",
     "reason": "Migrated adapter for capture.file"
@@ -1424,6 +1508,24 @@
   {
     "method": "PUT",
     "path": "/api/v1/me/keyboard-shortcuts/voice_record",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/me/note-views",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/me/note-views",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/notes/markdown/export",
     "classification": "legacy_business",
     "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
   },
@@ -1690,12 +1792,6 @@
     "path": "/api/v1/projects/:projectId/archive",
     "classification": "core_entry",
     "reason": "Migrated adapter for project.archive"
-  },
-  {
-    "method": "POST",
-    "path": "/api/v1/projects/:projectId/artifacts/documents",
-    "classification": "core_entry",
-    "reason": "Migrated adapter for artifact.document.upload"
   },
   {
     "method": "PUT",
@@ -2515,6 +2611,72 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/backfill",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.backfill.request"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/backfills/:backfillId/cancel",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.backfill.cancel"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/backfills/:backfillId/resume",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.backfill.resume"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/confidential/:markId/lift",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.confidential.lift"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/consolidate",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.consolidate"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/documents/:noteId/deprecate",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.document.deprecate"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/documents/release",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.document.release"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/entries/:entryId/resolve",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.entry.resolve"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/entries/:entryId/share",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.entry.share"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/projects/:projectId/work-docs/settings",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.settings.update"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/work-docs/structure",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for project.work_docs.structure.ensure"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/projects/public-summaries/feedback",
     "classification": "core_entry",
     "reason": "Migrated adapter for project.summary.feedback"
@@ -2839,6 +3001,12 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/reader/annotations/:annotationId/note",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for reader.annotation.note.add"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/reader/annotations/:annotationId/proposals",
     "classification": "core_entry",
     "reason": "Migrated adapter for reader.knowledge.propose"
@@ -2875,9 +3043,51 @@
   },
   {
     "method": "PUT",
+    "path": "/api/v1/reader/file-versions/:versionId/position",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for reader.file_position.write"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/reader/note-excerpts/:excerptId/convert",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for reader.note_excerpt.convert"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/reader/note-excerpts/:excerptId/sharing",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for reader.note_excerpt.share"
+  },
+  {
+    "method": "PUT",
     "path": "/api/v1/reader/preferences/appearance",
     "classification": "core_entry",
     "reason": "Migrated adapter for reader.appearance.set"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/reader/questions",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for reader.question.ask"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/reader/questions/:questionId/forget",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for reader.question.forget"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/reader/questions/:questionId/save",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for reader.answer.save"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/reader/questions/preview",
+    "classification": "transport_exempt",
+    "reason": "A read whose question and place are too long for an address: shows what reader.question.ask would send; writes, sends and keeps nothing"
   },
   {
     "method": "POST",
@@ -3490,18 +3700,6 @@
     "path": "/api/v1/sources/gmail/push",
     "classification": "transport_exempt",
     "reason": "Pub/Sub push intake: authenticated by a Google-signed OIDC token instead of a session, only marks the named mailbox's monitored connections for a background sync and must acknowledge every authenticated delivery; no person actor, body or replayable result"
-  },
-  {
-    "method": "DELETE",
-    "path": "/api/v1/sources/gmail/selections/:selectionId",
-    "classification": "core_entry",
-    "reason": "Migrated adapter for source.gmail.selection.remove"
-  },
-  {
-    "method": "POST",
-    "path": "/api/v1/sources/gmail/selections/:selectionId/read",
-    "classification": "transport_exempt",
-    "reason": "Owner-only synchronous Gmail thread page: external reads plus a mandatory owner-read audit row before release; a retained command result would store mail bodies"
   },
   {
     "method": "POST",

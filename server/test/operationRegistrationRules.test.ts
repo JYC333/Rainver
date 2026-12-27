@@ -3,7 +3,9 @@ import {z} from 'zod';
 import {loadConfig} from '../src/config.js';
 import type {Pool} from '../src/db/pool.js';
 import {OperationExecutor} from '../src/modules/systemActions/operations/executor.js';
+import {OperationRegistrations} from '../src/modules/systemActions/operations/registrations.js';
 import type {OperationRegistration} from '../src/modules/systemActions/operations/types.js';
+import {inOperationWork, runOperationWork} from '../src/db/operationTransaction.js';
 
 /**
  * Which transaction owner a core registration may declare, and which
@@ -82,5 +84,52 @@ describe('operation registration owners', () => {
   it('refuses domain-first authorization beside approval or Run terminal preparation at composition', () => {
     expect(() => compose({...base('a'), ...owners.approval, domainAuthorizationFirst: true})).toThrow();
     expect(() => compose({...base('t'), ...owners.terminal, domainAuthorizationFirst: true})).toThrow();
+  });
+});
+
+describe('operation contributions', () => {
+  const contribution = (ids: string[], given = ids.map(id => base(id))) => {
+    const calls: boolean[] = [];
+    return {ids, calls, register: () => { calls.push(inOperationWork()); return given; }};
+  };
+
+  it('builds a contribution once, when one of its operations is first asked for', () => {
+    const first = contribution(['first.a', 'first.b']), second = contribution(['second.a']);
+    const registrations = new OperationRegistrations([base('given')], [first, second]);
+    expect([...registrations.keys()].sort()).toEqual(['first.a', 'first.b', 'given', 'second.a']);
+    expect(registrations.size).toBe(4);
+    expect(registrations.has('first.a')).toBe(true);
+    expect(registrations.get('unknown')).toBeUndefined();
+    expect(first.calls).toEqual([]);
+    expect(registrations.get('first.b')!.definition.id).toBe('first.b');
+    expect(registrations.get('first.a')).toBe(registrations.get('first.a'));
+    expect([first.calls.length, second.calls.length]).toEqual([1, 0]);
+    expect([...registrations.values()].map(item => item.definition.id).sort()).toEqual(['first.a', 'first.b', 'given', 'second.a']);
+    expect([first.calls.length, second.calls.length]).toEqual([1, 1]);
+  });
+
+  it('builds outside the operation that asks first, as a plugin command calling a core one does', async () => {
+    const nested = contribution(['nested']), registrations = new OperationRegistrations([], [nested]);
+    await runOperationWork(async () => {
+      expect(registrations.get('nested')).toBeDefined();
+      expect(inOperationWork()).toBe(true);
+    });
+    expect(nested.calls).toEqual([false]);
+  });
+
+  it('refuses an id declared twice at once, and a wrong list or registration when built', () => {
+    expect(() => new OperationRegistrations([], [contribution(['same']), contribution(['same'])])).toThrow('same is registered twice');
+    expect(() => new OperationRegistrations([base('same')], [contribution(['same'])])).toThrow('same is registered twice');
+    for (const wrong of [
+      contribution(['one', 'two'], [base('one')]), contribution(['one'], [base('one'), base('two')]),
+      contribution(['one'], [base('other')]), contribution(['one'], [base('one'), base('one')]),
+      contribution(['one'], [{...base('one'), ...owners.approval, ...owners.decision}]),
+    ]) {
+      const registrations = new OperationRegistrations([base('given')], [wrong]);
+      expect(registrations.get('given')).toBeDefined();
+      // Never half of it, also when asked again.
+      for (let time = 0; time < 2; time++) expect(() => registrations.get('one')).toThrow();
+      expect(() => registrations.buildAll()).toThrow();
+    }
   });
 });

@@ -1,7 +1,8 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useContext } from 'react'
 import { Check, Circle, Info, LoaderCircle, TriangleAlert } from 'lucide-react'
 import type { ToolCallTurnPart } from '../../types/api'
-import { Tool, ToolContent, ToolHeader, ToolInput, ToolOutput, type ToolState } from '../../components/ai-elements/tool'
+import { Tool, ToolContent, ToolHeader, ToolText, type ToolState } from '../../components/ai-elements/tool'
+import { ConversationWorkOpen } from '../../components/ai-elements/conversation'
 import { LocalMarkdownLink } from '../../components/ai-elements/markdownFileContext'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAppTranslation } from '../../i18n'
@@ -42,7 +43,8 @@ const outcomeStates: Record<ToolOutcome, ToolState> = {
 
 export function ConversationToolGroup({ id, parts, expanded, onExpand, settled }: Expansion & { id: string; parts: ToolCallTurnPart[] }) {
   const { t } = useAppTranslation()
-  const open = expanded[id] ?? parts.some(part => expanded[toolKey(part)])
+  const shownWhole = useContext(ConversationWorkOpen)
+  const open = expanded[id] ?? (shownWhole || parts.some(part => expanded[toolKey(part)]))
   const counts = new Map<ToolOutcome, number>()
   for (const part of parts) {
     const outcome = toolOutcome(part, settled)
@@ -96,14 +98,14 @@ export function ConversationToolStep({ part, expanded, onExpand, settled }: Expa
     <ConversationToolHeader part={part} settled={settled} />
     {expandable && <ToolContent>
       {details?.name && details.name !== (details.title ?? part.name) && <p className="break-all text-xs text-muted-foreground">{details.name}</p>}
-      {part.input !== null && <ToolInput input={part.input} />}
+      {part.input !== null && <ToolText label={t('conversation_ui.turn.tool_input')} text={part.input} />}
       {details?.input_truncated && <p className="text-xs text-muted-foreground">{t('conversation_ui.turn.input_truncated')}</p>}
       {failed && !cancelled && <p className="text-xs text-muted-foreground">{t(part.recovered ? 'conversation_ui.turn.previous_tool_failure' : commandReturned ? 'conversation_ui.turn.nonzero_exit' : 'conversation_ui.turn.tool_failed')}</p>}
       {exitCode !== null && <p className="text-xs text-muted-foreground">{t('conversation_ui.turn.exit_code', { code: exitCode })}</p>}
       {details?.signal && <p className="text-xs text-muted-foreground">{t('conversation_ui.turn.signal', { signal: details.signal })}</p>}
       {details?.error && result.text && details.error !== result.text && <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{details.error}</p>}
       {(result.truncated || details?.output_truncated) && <p className="text-xs text-muted-foreground">{t('conversation_ui.turn.output_truncated')}</p>}
-      {(part.output !== null || failed || details?.error) && <ToolOutput output={outputText || t(failed && !commandReturned && !cancelled ? 'conversation_ui.turn.no_error_details' : 'conversation_ui.turn.no_output')} errorText={undefined} label={t('conversation_ui.turn.tool_output')} />}
+      {(part.output !== null || failed || details?.error) && <ToolText label={t('conversation_ui.turn.tool_output')} text={outputText || t(failed && !commandReturned && !cancelled ? 'conversation_ui.turn.no_error_details' : 'conversation_ui.turn.no_output')} />}
       {details?.locations?.filter(location => !details.diffs?.some(diff => diff.path === location.path)).map(location => <div key={`${location.path}:${location.line}`} className="break-all text-xs">
         <LocalMarkdownLink href={location.path}>{location.path}{location.line != null ? `:${location.line}` : ''}</LocalMarkdownLink>
       </div>)}

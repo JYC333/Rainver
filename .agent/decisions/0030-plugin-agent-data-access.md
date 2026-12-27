@@ -158,7 +158,8 @@ and [SECURITY_AND_ACCESS_BOUNDARIES](../architecture/SECURITY_AND_ACCESS_BOUNDAR
    - the audience of the result: outputs of a Run holding another person's or
      sensitive data stay private or with the named readers
      (`outputVisibilityForTaint`), read from the taint stored when they are
-     written;
+     written. Project work documents judge each record by the sources it rests
+     on instead ([ADR 0033](0033-gmail-project-consent-and-private-delivery.md) §6);
    - a plugin write port's own declared `data_class`, the actions that require
      a person's approval, and exact-version verification of workspace changes;
    - another person's private content and personal Memory grants

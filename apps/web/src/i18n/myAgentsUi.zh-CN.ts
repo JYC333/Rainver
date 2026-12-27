@@ -107,6 +107,7 @@ export const myAgentsUiZhCN = {
       model_profile: '默认运行配置：{{name}} · {{runtime}}',
       model_label: '默认模型',
       model_provider: '模型提供方：{{name}}',
+      model_native_account: '使用 CLI 账号 {{account}} 及其默认模型。每个会话可在会话设置中选择模型。',
       model_native: '使用运行时自身账号及其默认模型。每个会话可在会话设置中选择模型。',
       model_unbound: '提供方模式尚未绑定提供方，请在“运行环境”中完成设置。',
       model_no_default: '尚未设置默认运行配置，因此没有可切换的默认模型。',

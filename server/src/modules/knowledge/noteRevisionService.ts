@@ -1,27 +1,30 @@
+import { holdAgentNotePrivacy } from "../access/noteAgentPrivacy.js";
+import { keepNoteAttachmentUses } from "../files/noteUses.js";
+import { checkPayload, NoteBodyError, validateBody } from "./noteBodyValidation.js";
+import { isDeepStrictEqual } from "node:util";
+import { NOTE_BODY_SCHEMA_VERSION, noteBodyUsesNewSchema, noteChildren, withLegacyNoteItemIds } from "@rainver/reader-document";
 import {NoteMutationConflict} from './noteControlErrors.js';
 import { createHash, randomUUID } from "node:crypto";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
-import { applyNoteOps, normalizePmText, parseNoteOps, pmBlocksText, type NoteOp } from "./noteDocument.js";
+import { applyNoteOps, markdownToPm, normalizePmText, parseNoteOps, pmBlocksText, type NoteOp } from "./noteDocument.js";
 import { containsReference, stripNoteAtomPayloads } from "./noteBlockReferences.js";
 import { addedBlockIds, withBlockIds } from "./noteBlockIds.js";
 import { emitDomainChangeEvent } from "../knowledgePromotion/outbox.js";
+import { stringArray } from '../routeUtils/values.js';
+import { indexNoteBody } from "./noteBodyIndex.js";
 
-export type NoteRevisionSource = "user_edit" | "ai_monitoring" | "ai_adhoc" | "seed" | "rollback";
+export type NoteRevisionSource = "user_edit" | "ai_monitoring" | "ai_adhoc" | "ai_work_docs" | "seed" | "rollback";
 
 export interface NoteContentRow {
   object_id: string;
   content_json: Record<string, unknown>;
   content_format: string;
+  content_schema_version?: number;
   plain_text: string | null;
   content_hash: string | null;
   version: number;
   updated_by_user_id: string | null;
   updated_by_run_id: string | null;
-}
-
-/** `refs_json` is jsonb, so a caller can only trust it after narrowing it. */
-function refStrings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
 
 export type NoteWriteResult =
@@ -45,6 +48,8 @@ export async function writeNote(db: Queryable, input: {
   spaceId: string;
   noteId: string;
   expectVersion?: number | null;
+  schemaVersion?: number | null;
+  editorInput?: boolean;
   content: { kind: "doc"; doc: Record<string, unknown>; plainText?: string | null } | { kind: "ops"; ops: NoteOp[] };
   source: NoteRevisionSource;
   userId?: string | null;
@@ -57,12 +62,14 @@ export async function writeNote(db: Queryable, input: {
   // first here would invert that order for an otherwise legitimate internal write.
   await db.query("SELECT id FROM space_objects WHERE space_id=$1 AND id=$2 AND object_type='note' FOR UPDATE",[input.spaceId,input.noteId]);
   const locked = await db.query<NoteContentRow>(
-    `SELECT object_id, content_json, content_format, plain_text, content_hash, version, updated_by_user_id, updated_by_run_id
+    `SELECT object_id, content_json, content_format, content_schema_version, plain_text, content_hash, version, updated_by_user_id, updated_by_run_id
        FROM notes WHERE object_id=$1 AND space_id=$2 FOR UPDATE`,
     [input.noteId, input.spaceId],
   );
   const current = locked.rows[0];
-  if (!current) throw new HttpError(404, "Note not found");
+  if (!current || (input.runId && !await holdAgentNotePrivacy(db, input.spaceId, input.noteId, input.runId, true))) {
+    throw new HttpError(404, "Note not found");
+  }
   // Once a device has a baseline, an unconditional full replacement can
   // erase a synchronized edit. Ops still use their existing fallback rules.
   const blindReplacement = input.expectVersion == null && input.content.kind === "doc" &&
@@ -70,6 +77,15 @@ export async function writeNote(db: Queryable, input: {
     (await db.query("SELECT 1 FROM note_offline_bases WHERE note_id=$1 LIMIT 1", [input.noteId])).rows.length > 0;
   if (blindReplacement || (input.expectVersion != null && input.expectVersion !== current.version)) {
     return { outcome: "version_conflict", currentVersion: current.version };
+  }
+  const currentSchema = current.content_schema_version ?? 1;
+  if (input.editorInput && input.content.kind === "doc") checkPayload(input.content.doc);
+  if (input.editorInput && input.content.kind === "doc" &&
+      ((currentSchema > NOTE_BODY_SCHEMA_VERSION) ||
+       ((input.schemaVersion ?? 1) < NOTE_BODY_SCHEMA_VERSION &&
+        noteBodyUsesNewSchema(current.content_json ?? {}) &&
+        !isDeepStrictEqual(input.content.doc, current.content_json)))) {
+    throw new NoteBodyError("note_body_schema_unsupported", "Reload Rainver to edit this Note's content");
   }
   // Every note write funnels through here. Block ids are stamped at this
   // line and nowhere else: a doc save, an AI ops write, a capture append
@@ -81,14 +97,17 @@ export async function writeNote(db: Queryable, input: {
   // has none — so a capture appended to one would anchor on the
   // document's first paragraph instead of its own. Stamping `current` first
   // means the diff sees only blocks that are genuinely new.
-  const stamped = withBlockIds(current.content_json ?? {});
+  const stamped = withBlockIds(withLegacyNoteItemIds(current.content_json ?? {}));
   const written = input.content.kind === "doc" ? input.content.doc : applyNoteOps(stamped, input.content.ops);
-  const doc = withBlockIds(stripNoteAtomPayloads(written));
+  const clean = input.editorInput && input.content.kind === "doc"
+    ? validateBody(stripNoteAtomPayloads(written), Array.isArray(current.content_json?.content) ? current.content_json.content : [])
+    : stripNoteAtomPayloads(written);
+  const doc = withBlockIds(clean);
   const introduced = addedBlockIds(stamped, doc);
   // Ordinary editor saves pass their own plain-text extraction (matches the
   // rich-text editor's rendering exactly); AI ops writes have no client-side
   // extraction, so they derive it from the resulting Tiptap blocks.
-  const normalized = !containsReference(doc) && input.content.kind === "doc" && input.content.plainText !== undefined
+  const normalized = !noteBodyUsesNewSchema(doc) && !containsReference(doc) && input.content.kind === "doc" && input.content.plainText !== undefined
     ? (input.content.plainText ?? "")
     : normalizePmText(doc);
   // Refs accumulate across a note's whole life, so a write starts from the
@@ -99,7 +118,7 @@ export async function writeNote(db: Queryable, input: {
     [input.noteId, input.spaceId],
   );
   const mergedRefs = [...new Set([
-    ...refStrings(previous.rows[0]?.refs_json),
+    ...stringArray(previous.rows[0]?.refs_json),
     ...(input.refs ?? []),
   ])];
   const now = new Date().toISOString();
@@ -110,10 +129,12 @@ export async function writeNote(db: Queryable, input: {
      )
      UPDATE notes
         SET content_json=$2::jsonb, plain_text=$3, content_hash=$4, version=version+1,
+            content_schema_version=$9,
             updated_by_user_id=$5, updated_by_run_id=$6
       WHERE object_id=$1 AND space_id=$8
       RETURNING object_id, content_json, content_format, plain_text, content_hash, version, updated_by_user_id, updated_by_run_id`,
-    [input.noteId, JSON.stringify(doc), normalized, hash, input.userId ?? null, input.runId ?? null, now, input.spaceId],
+    [input.noteId, JSON.stringify(doc), normalized, hash, input.userId ?? null, input.runId ?? null, now, input.spaceId,
+      Math.max(currentSchema, input.schemaVersion ?? 1, noteBodyUsesNewSchema(doc) ? NOTE_BODY_SCHEMA_VERSION : 1)],
   );
   const note = updated.rows[0]!;
   await insertRevision(db, {
@@ -199,7 +220,7 @@ export async function rollbackNote(db: Queryable, input: {
     content: { kind: "doc", doc: revision.rows[0].content_json },
     source: "rollback",
     userId: input.userId,
-    refs: refStrings(revision.rows[0].refs_json),
+    refs: stringArray(revision.rows[0].refs_json),
     diff: { rolled_back_to_version: input.toVersion },
   });
   // Undoing one edit restores the whole revision before it, so it is refused
@@ -263,12 +284,16 @@ export async function insertInitialNoteRevision(db: Queryable, input: {
   noteId: string;
   doc: Record<string, unknown>;
   at: string;
+  plainText?: string | null;
   userId?: string | null;
   runId?: string | null;
+  /** The first revision's source when the creator is not the default (`seed`, or `ai_adhoc` for a Run). */
+  source?: NoteRevisionSource;
 }): Promise<void> {
+  const normalized = input.doc.type === "doc" ? normalizePmText(input.doc) : input.plainText ?? "";
   await insertRevision(db, {
-    spaceId: input.spaceId, noteId: input.noteId, version: 1, doc: input.doc, normalized: normalizePmText(input.doc),
-    hash: sha256(normalizePmText(input.doc)), refs: [], source: input.runId ? "ai_adhoc" : "seed", userId: input.userId ?? null, runId: input.runId ?? null, diff: null, at: input.at,
+    spaceId: input.spaceId, noteId: input.noteId, version: 1, doc: input.doc, normalized,
+    hash: sha256(normalized), refs: [], source: input.source ?? (input.runId ? "ai_adhoc" : "seed"), userId: input.userId ?? null, runId: input.runId ?? null, diff: null, at: input.at,
   });
 }
 
@@ -291,6 +316,18 @@ async function insertRevision(db: Queryable, input: {
   // FOR UPDATE lock in writeNote() makes this a defensive no-op, not a path
   // this codebase normally takes.
   if (!inserted.rows[0]) return;
+  await indexNoteBody(db, input.spaceId, input.noteId, input.version,
+    input.doc.type === "doc" ? input.doc : markdownToPm(input.normalized));
+  const uses = new Set<string>();
+  function visit(node: Record<string, unknown>) {
+    if (node.type === "image" || node.type === "noteAttachment") {
+      const attrs = node.attrs as Record<string, unknown> | undefined;
+      if (attrs?.noteId === input.noteId && attrs.spaceId === input.spaceId && typeof attrs.fileId === "string") uses.add(attrs.fileId);
+    }
+    noteChildren(node).forEach(visit);
+  }
+  visit(input.doc);
+  await keepNoteAttachmentUses(db, input.spaceId, input.noteId, input.userId, [...uses]);
   await emitDomainChangeEvent(db, {
     spaceId: input.spaceId,
     sourceKind: "note",

@@ -107,12 +107,19 @@ export const agentWorkspacesApi = {
 }
 
 export const projectFoldersApi = {
+  async mergeConfig(project:string,folder:string){
+    try{return await get<{conversation_merge_json:import('@rainver/protocol').ConversationMergeConfig|null}>(`/projects/${project}/folders/${folder}/execution-config`)}
+    catch(error){if(error instanceof ApiRequestError&&error.status===404)return null;throw error}
+  },
+  saveMergeConfig(project_id:string,folder_id:string,conversation_merge_json:import('@rainver/protocol').ConversationMergeConfig|null,exists:boolean,key:string){
+    return commandReceipt(exists?'project.folder.execution_config.update':'project.folder.execution_config.create',{project_id,folder_id,conversation_merge_json},key)
+  },
   list:    (projectId: string, params: Record<string, string> = {}, options?: RequestOptions) =>
     get<Page<ProjectFolder>>(`/projects/${projectId}/folders?` + new URLSearchParams(params), options),
-  listExecutionReady: async (projectId: string, params: Record<string, string> = {}) => {
-    const page = await get<Page<ProjectFolder>>(`/projects/${projectId}/folders?` + new URLSearchParams(params))
+  listExecutionReady: async (projectId: string, params: Record<string, string> = {}, options: RequestOptions = {}) => {
+    const page = await get<Page<ProjectFolder>>(`/projects/${projectId}/folders?` + new URLSearchParams(params), options)
     const ready = (await Promise.all(page.items.map(async folder => {
-      const locations = await get<WorkspaceLocation[]>(`/projects/${projectId}/folders/${folder.id}/locations`)
+      const locations = await get<WorkspaceLocation[]>(`/projects/${projectId}/folders/${folder.id}/locations`, options)
       return locations.some(location => location.status === 'active' && location.execution_ready) ? folder : null
     }))).filter((folder): folder is ProjectFolder => folder !== null)
     return { ...page, items: ready, total: ready.length }
@@ -147,6 +154,9 @@ export const projectFoldersApi = {
   },
   tree:    (projectId: string, folderId: string, path = '.', offset = 0, options: RequestOptions = {}) =>
     get<FileNode>(`/projects/${projectId}/folders/${folderId}/tree?path=${encodeURIComponent(path)}&offset=${offset}`, options),
+  /** Files by name in one Folder. A large Folder answers with what was found and `incomplete`. */
+  searchFiles: (projectId: string, folderId: string, q: string, options: RequestOptions = {}) =>
+    get<{ items: { path: string; name: string; size?: number }[]; incomplete: boolean }>(`/projects/${projectId}/folders/${folderId}/search?q=${encodeURIComponent(q)}`, options),
   file:    (projectId: string, folderId: string, path: string, options: RequestOptions & { convertUtf8?: boolean } = {}) =>
     get<FileContent>(`/projects/${projectId}/folders/${folderId}/file?path=${encodeURIComponent(path)}${options.convertUtf8 ? '&convert=utf8' : ''}`, options),
   draft:   (projectId: string, folderId: string, path: string) =>

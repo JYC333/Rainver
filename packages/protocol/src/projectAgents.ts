@@ -12,11 +12,16 @@ import { RuntimeSessionConfigSelectionSchema } from "./hosts.js";
  * work, including independent use in Project context; it does not add it to
  * any Room, does not let it read a Room's history, and does not share a
  * private Agent with anyone. Every read below is additionally filtered by the
- * viewer's own Agent and Room read gates, so a list never names an Agent or a
- * Room the viewer could not open directly.
+ * viewer's own gates: a Room is named only to its active members, and an Agent
+ * the viewer cannot read appears only as a `room_only` entry, where a Room of
+ * this Project lets them use it.
  */
 
-/** A Room this Agent is on, limited to Rooms the viewer is an active member of. */
+/**
+ * A Room with this Agent on its roster, limited to Rooms the viewer is an
+ * active member of. It reports those two memberships, not that the viewer may
+ * use the Agent there.
+ */
 export const ProjectAgentRoomRefSchema = z.object({
   room_id: IdSchema,
   title: z.string(),
@@ -31,10 +36,10 @@ export const ProjectAgentSchema = z.object({
   agent_kind: z.string().trim().min(1),
   visibility: z.string().trim().min(1),
   status: z.string().trim().min(1),
-  /** Not `space_shared`: it stays private outside the Rooms its owner explicitly shared it into. */
+  /** Not `space_shared`, or retained by another Project (`access_project_id`): it stays private to its content readers and the Rooms its owner explicitly shared it into. */
   private: z.boolean(),
   viewer_is_owner: z.boolean(),
-  /** This entry grants execution in its listed Rooms only; Agent content stays hidden. */
+  /** The viewer cannot read this Agent and sees it only because a Room of this Project lets them use it; the entry grants nothing, and Agent content stays hidden. */
   room_only: z.boolean().optional(),
   added_at: ISODateTimeSchema,
   rooms: z.array(ProjectAgentRoomRefSchema),

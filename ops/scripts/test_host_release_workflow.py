@@ -261,7 +261,11 @@ class HostReleaseWorkflowTest(unittest.TestCase):
 
 class VerifyStepOrderTest(unittest.TestCase):
     def test_infrastructure_tests_load_configs_after_protocol_is_built_from_resolved_candidates(self) -> None:
-        steps = [s["name"] for s in yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["verify"]["steps"]]
+        verify = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["verify"]["steps"]
+        # A local action stands for its own steps.
+        steps = [s["name"] for step in verify for s in (
+            yaml.safe_load((ROOT / step["uses"] / "action.yml").read_text(encoding="utf-8"))["runs"]["steps"]
+            if step.get("uses", "").startswith("./") else [step])]
         order = [steps.index(name) for name in (
             "Install workspace dependencies",
             "Resolve current stable ACP candidates",  # rewrites packages/protocol/src/acpAdapters.json

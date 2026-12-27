@@ -16,6 +16,7 @@ import { WECHAT_MODEL_UNAVAILABLE } from "../runs/wechatReplyStatus.js";
 import { ILinkClient, MAX_OUTBOUND_TEXT_BYTES, type WechatInboundText } from "./ilink.js";
 import { WechatConnector, wechatDeliveryLock, type WechatRoute } from "./wechatConnector.js";
 import { canDeliverWechatProjects, canDeliverWechatSpaces, describeWechatRoute, refreshWechatTaskProgress, resolveWechatNavigation, wechatChoiceNumber, type Navigation, type WechatRoomChoices, type WechatTaskProgress } from "./wechatNavigation.js";
+import { withPersonalSendTransaction } from "../agents/personalSendTransaction.js";
 import { queuePersonalAssistantText, personalAssistantSpace, PersonalAssistantWebOnlyError } from "../agents/personalAssistant.js";
 import { readWechatPersonalReply } from "./wechatPersonalReply.js";
 import {
@@ -293,7 +294,7 @@ export class WechatRoomBridge {
 
   private async deliver(userId: string, inputId: string): Promise<void> {
     await tryWithSessionBoundAdvisoryLock(this.db, wechatDeliveryLock(userId), async (db, signal) => {
-      const delivery = await withQueryableTransaction(db, async tx => {
+      const delivery = await withPersonalSendTransaction(db, async tx => {
         const input = (await tx.query<PendingReply>(
           `SELECT id,user_id,generation,queued_message_id,reply_context_ref,system_reply,lookup_pointers,personal_run_id,inbound_text_ref,
                   created_at <= now() - interval '15 minutes' AS expired

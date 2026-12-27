@@ -262,6 +262,10 @@ export const ProjectAttentionItemSchema = z
     summary: z.string().nullable(),
     reason: z.string().nullable(),
     due_at: ISODateTimeSchema.nullable(),
+    /** Of a Task: its due is a date, the same everywhere, and not a moment. */
+    due_date_only: z.boolean().optional(),
+    /** Of a Task: how many of its Runs this reader can see are not over. */
+    active_run_count: z.number().int().optional(),
     blocking_refs: z.array(z.string()).default([]),
     /**
      * Objects whose content the item carries besides its source, by entity

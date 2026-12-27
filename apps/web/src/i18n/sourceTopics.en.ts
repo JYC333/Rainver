@@ -165,10 +165,6 @@ export const sourceTopicsEn = {
       manageLink: 'Change in Source settings',
       direction: 'This topic has no plan of its own. It keeps everything its Source monitor “{{label}}” collects, on that Source’s schedule; items are not filtered or judged.',
       source: 'Collected by its Source’s own connector, on the Source’s schedule',
-      hold: {
-        legacy_schedule_paused: 'Its earlier schedule had been stopped while the Source stayed on, so it stays paused until you resume it.',
-        topic_paused: 'You had paused this topic while its Source stayed on, so it stays paused until you resume it.',
-      },
       blocked: {
         source_authority_revoked: 'The last scheduled check did not run: you can no longer collect this Source here (Space, Project or Source access changed). It is checked again at its next time.',
         source_policy_refused: 'The last scheduled check did not run: a policy no longer allows collecting this Source. It is checked again at its next time.',

@@ -9,7 +9,7 @@ import { loadConfig, type ServerConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { providersModule } from "../src/modules/providers/index.js";
 import { networkProfilesModule } from "../src/modules/networkProfiles/index.js";
-import { notificationsModule } from "../src/modules/notifications/index.js";
+import { notificationsModule } from "../src/modules/notifications/routeModule.js";
 import { pluginsModule } from "../src/modules/plugins/index.js";
 import { systemCommandsModule } from "../src/modules/systemCommands/index.js";
 import { __setProviderHttpClientForTests } from "../src/modules/providers/invocation/invocation.js";
@@ -122,6 +122,24 @@ describe("Provider commands", () => {
     as(OWNER);
     await db.pool.query(`UPDATE model_providers SET owner_user_id=$2 WHERE id=$1`, [provider.id, MEMBER]);
     expect(refused(await keyed(app, update, "rename"), 404)).toBe("operation_not_found");
+  });
+
+  it("lets an ordinary member keep their own API key, which only they manage and the shared Space may use", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    as(MEMBER);
+    const mine = succeeded<{ id: string }>(await keyed(app, { method: "POST", url: "/api/v1/providers", payload: { ...createBody, name: "Member key" } }), 201);
+    expect(mine).toMatchObject({ owner_user_id: MEMBER, has_api_key: true, manageable: true });
+    // Neither the Space owner nor the instance admin manages it; as a Space member they may use it.
+    as(OWNER);
+    expect(refused(await keyed(app, { method: "PATCH", url: `/api/v1/providers/${mine.id}`, payload: { name: "Taken" } }), 404)).toBe("operation_not_found");
+    const seen = await app.inject({ method: "GET", url: "/api/v1/providers" });
+    expect(seen.json()).toEqual([expect.objectContaining({ id: mine.id, manageable: false })]);
+    expect(seen.payload).not.toContain(SECRET);
+    // It stays in the Space it was created in.
+    as(OWNER, OTHER_SPACE);
+    expect((await app.inject({ method: "GET", url: "/api/v1/providers" })).json()).toEqual([]);
+    as(MEMBER);
+    expect(succeeded(await keyed(app, { method: "DELETE", url: `/api/v1/providers/${mine.id}` }))).toMatchObject({ deleted: true });
   });
 
   it("manages the encrypted key pool, grants and task chains in the operation transaction", async (ctx) => {

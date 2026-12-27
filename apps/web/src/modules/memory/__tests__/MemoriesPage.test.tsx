@@ -4,10 +4,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import MemoriesPage from '../MemoriesPage'
 import type { Memory } from '../../../types/api'
-import { agentsApi, knowledgeApi, memoryApi, spacesApi } from '../../../api/client'
+import { agentsApi, allSpacesApi, knowledgeApi, memoryApi, spacesApi } from '../../../api/client'
 import i18n from '../../../i18n'
 
-let activeSpaceId = 'space-1'
+let activeSpaceId: string | null = 'space-1'
 const toastCalls: string[] = []
 vi.mock('sonner', () => {
   const toast = Object.assign(
@@ -28,6 +28,31 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     vi.mocked(memoryApi.list).mockResolvedValue({ items: [memoryRow()], limit: 50, offset: 0, total: 1 })
     vi.mocked(spacesApi.getRetrievalSettings).mockResolvedValue(baseSettings)
     vi.mocked(agentsApi.list).mockResolvedValue([{ id: 'agent-1', name: 'Research Agent' }] as never)
+  })
+
+  it('over all Spaces changes, searches and proposes in the Space of each entry or the one chosen', async () => {
+    activeSpaceId = null
+    vi.mocked(allSpacesApi.list).mockResolvedValue({ items: [memoryRow({ id: 'theirs', space_id: 'space-2', title: 'Lab rule' })], total: 1, limit: 50, offset: 0, has_more: false,
+      spaces: [{ space_id: 'space-1', status: 'ok', total: 0 }, { space_id: 'space-2', status: 'ok', total: 1 }] })
+    vi.mocked(memoryApi.delete).mockResolvedValue(memoryRow({ id: 'theirs', space_id: 'space-2', status: 'archived' }))
+    renderPage()
+    expect(await screen.findByText('Lab rule')).toBeInTheDocument()
+    expect(memoryApi.list).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Lab rule' }))
+    await waitFor(() => expect(memoryApi.delete).toHaveBeenCalledWith('theirs', undefined, { spaceId: 'space-2' }))
+
+    type Result = Awaited<ReturnType<typeof memoryApi.retrievalSearch>>
+    vi.mocked(memoryApi.retrievalSearch).mockImplementation(async (_query, options) => {
+      if (options?.spaceId === 'space-1') throw new Error('offline')
+      return { items: [{ object_type: 'memory_entry', object_id: 'found', title: 'Found in Lab', score: 0.5, matched_fields: [], evidence: { kind: 'text' } }] } as unknown as Result
+    })
+    fireEvent.change(screen.getByPlaceholderText('Search memory…'), { target: { value: 'rule' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }))
+    expect(await screen.findByText('Found in Lab')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('Mine')
+
+    // Nothing is proposed until a Space is named.
+    expect(screen.getByRole('button', { name: 'Submit proposal' })).toBeDisabled()
   })
 
   it('shows loading before reporting an empty memory list', async () => {
@@ -96,7 +121,7 @@ describe('MemoriesPage, memory an Agent wrote', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Written by an Agent' }))
     await waitFor(() => {
-      expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent' }))
+      expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent' }), expect.objectContaining({ spaceId: 'space-1' }))
     })
   })
 
@@ -110,7 +135,7 @@ describe('MemoriesPage, memory an Agent wrote', () => {
       expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({
         scope: 'agent',
         agent_id: 'agent-1',
-      }))
+      }), expect.objectContaining({ spaceId: 'space-1' }))
     })
   })
 
@@ -121,12 +146,12 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     expect(await screen.findByText('1–50 of 120')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
     await waitFor(() => {
-      expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 50, offset: 50 }))
+      expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 50, offset: 50 }), expect.objectContaining({ spaceId: 'space-1' }))
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Written by an Agent' }))
     await waitFor(() => {
-      expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent', offset: 0 }))
+      expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent', offset: 0 }), expect.objectContaining({ spaceId: 'space-1' }))
     })
   })
 
@@ -148,7 +173,7 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     expect(screen.queryByText('No active memories.')).not.toBeInTheDocument()
     await act(async () => finish(page))
     expect(await screen.findByText('1–50 of 120')).toBeInTheDocument()
-    expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent', offset: 0 }))
+    expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent', offset: 0 }), expect.objectContaining({ spaceId: 'space-1' }))
   })
 
   it('refreshes the current filter after an archive finishes', async () => {
@@ -169,7 +194,7 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     vi.mocked(memoryApi.list).mockImplementationOnce(() => new Promise(resolve => { finishRefresh = resolve }))
     await act(async () => finish(memoryRow({ status: 'archived' })))
     expect(memoryApi.list).toHaveBeenCalledTimes(3)
-    expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent' }))
+    expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent' }), expect.objectContaining({ spaceId: 'space-1' }))
     const refreshingArchive = screen.getByRole('button', { name: 'Archive Meeting times' })
     expect(refreshingArchive).toBeDisabled()
     fireEvent.click(refreshingArchive)
@@ -182,7 +207,7 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     renderPage('/memory?session=session-1')
 
     await waitFor(() => {
-      expect(memoryApi.list).toHaveBeenCalledWith(expect.objectContaining({ session: 'session-1' }))
+      expect(memoryApi.list).toHaveBeenCalledWith(expect.objectContaining({ session: 'session-1' }), expect.objectContaining({ spaceId: 'space-1' }))
     })
     expect(await screen.findByText('One conversation')).toBeInTheDocument()
   })
@@ -191,7 +216,7 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     renderPage('/memory?run=run-1')
 
     await waitFor(() => {
-      expect(memoryApi.list).toHaveBeenCalledWith(expect.objectContaining({ run: 'run-1' }))
+      expect(memoryApi.list).toHaveBeenCalledWith(expect.objectContaining({ run: 'run-1' }), expect.objectContaining({ spaceId: 'space-1' }))
     })
     expect(await screen.findByText('One Agent turn')).toBeInTheDocument()
   })
@@ -201,7 +226,7 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     renderPage()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Archive Meeting times' }))
-    await waitFor(() => { expect(memoryApi.delete).toHaveBeenCalledWith('memory-1') })
+    await waitFor(() => { expect(memoryApi.delete).toHaveBeenCalledWith('memory-1', undefined, { spaceId: 'space-1' }) })
     // Not "proposal submitted": the server archived it.
     expect(toastCalls).toContain('Archived')
 
@@ -210,7 +235,7 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     })
     renderPage('/memory?status=archived')
     fireEvent.click(await screen.findByRole('button', { name: 'Restore' }))
-    await waitFor(() => { expect(memoryApi.restore).toHaveBeenCalledWith('memory-1') })
+    await waitFor(() => { expect(memoryApi.restore).toHaveBeenCalledWith('memory-1', undefined, { spaceId: 'space-1' }) })
   })
 
   it('ignores a slower answer for a filter that is no longer selected', async () => {
@@ -262,6 +287,8 @@ vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({
     activeSpaceId,
     activeSpaceName: 'Space One',
+    userId: 'user-1',
+    spaces: [{ id: 'space-1', name: 'Mine', type: 'personal' }, { id: 'space-2', name: 'Lab', type: 'team' }],
   }),
 }))
 
@@ -272,6 +299,7 @@ vi.mock('../../../core/spaceNav', () => ({
 }))
 
 vi.mock('../../../api/client', () => ({
+  allSpacesApi: { list: vi.fn() },
   memoryApi: {
     list: vi.fn(),
     create: vi.fn(),
@@ -450,7 +478,7 @@ describe('MemoriesPage maintenance UI', () => {
         type: 'semantic',
         namespace: 'user.default',
         project_id: 'project-1',
-      })
+      }, undefined, { spaceId: 'space-1' })
     })
   })
 
@@ -486,7 +514,7 @@ describe('MemoriesPage maintenance UI', () => {
       expect(memoryApi.maintenanceScan).toHaveBeenCalledWith(expect.objectContaining({
         project_id: 'project-1',
         review_scope: 'private',
-      }))
+      }), expect.objectContaining({ spaceId: 'space-1' }))
     })
     fireEvent.click(await screen.findByRole('button', { name: /claim packet/i }))
 
@@ -494,7 +522,7 @@ describe('MemoriesPage maintenance UI', () => {
       expect(knowledgeApi.claimCandidatePacket).toHaveBeenCalledWith({
         source_artifact_ids: ['report-artifact-1'],
         review_scope: 'private',
-      })
+      }, expect.objectContaining({ spaceId: 'space-1' }))
     })
     expect(await screen.findByText('Open claim packet proposal')).toBeInTheDocument()
   })

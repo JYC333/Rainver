@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { seedRun, seedSpaceMember } from "./support/domainSeeds.js";

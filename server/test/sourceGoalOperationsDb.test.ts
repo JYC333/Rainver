@@ -14,7 +14,7 @@ import {loadConfig,type ServerConfig} from '../src/config.js';
 import {SourceRecipeCreateService} from '../src/modules/sources/sourceRecipes/recipeCreateService.js';
 import {SourceRecipeDryRunService} from '../src/modules/sources/sourceRecipes/recipeDryRunService.js';
 import {SourceGoalService,type GoalExecutionPort} from '../src/modules/sources/goals/service.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 

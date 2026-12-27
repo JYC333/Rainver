@@ -1,11 +1,9 @@
 import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, boolean, doublePrecision, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { agents } from "./agents.js";
-import { activityRecords } from "./activity.js";
+import { activityRecords, agents, sourceItems } from "./coreSchemaTables.js";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
 import { spaceObjects, extractedEvidence } from "./knowledge.js";
-import { sourceItems } from "./sources.js";
 
 // Relation tables in this file: people, organizations, identities, affiliations,
 // notes, source links. Interactions, participants, and important-dates are not

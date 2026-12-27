@@ -2,14 +2,8 @@ import {registerProjectManagementOperationRoutes} from '../projects/managementOp
 import {registerResearchWorkspaceOperationRoutes} from "./workspaceOperationRoutes.js";
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import { dbPool, params, query, resolveIdentity, sendRouteError, HttpError } from "../routeUtils/common.js";
+import { dbPool, params, query, resolveIdentity, sendRouteError, requireParam  } from "../routeUtils/common.js";
 import { ProjectResearchAreaService } from "./areaService.js";
-
-function requireParam(request: Parameters<typeof params>[0], name: string): string {
-  const value = params(request)[name];
-  if (!value) throw new HttpError(422, `${name} is required`);
-  return value;
-}
 
 export function registerProjectResearchAreaRoutes(
   app: FastifyInstance,

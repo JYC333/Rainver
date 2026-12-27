@@ -1,5 +1,7 @@
 import { XMLParser } from "fast-xml-parser";
 import { excerpt } from "./contentParsing.js";
+import { objectValue, isoOrNull } from "../routeUtils/values.js";
+import { xmlArray, xmlText } from "./xmlValues.js";
 
 export interface ParsedFeedItem {
   title: string;
@@ -22,7 +24,7 @@ const parser = new XMLParser({
 });
 
 export function parseFeed(xml: string, connectorKey: "rss" | "atom" | string): ParsedFeedItem[] {
-  const root = record(parser.parse(xml));
+  const root = objectValue(parser.parse(xml));
   if (connectorKey === "atom" || root.feed) {
     return parseAtom(root.feed);
   }
@@ -30,74 +32,74 @@ export function parseFeed(xml: string, connectorKey: "rss" | "atom" | string): P
 }
 
 function parseRss(rootValue: unknown): ParsedFeedItem[] {
-  const root = record(rootValue);
+  const root = objectValue(rootValue);
   const channel = first(root.channel) ?? root;
-  const items = asArray(record(channel).item ?? root.item);
+  const items = xmlArray(objectValue(channel).item ?? root.item);
   return items.map((itemValue) => {
-    const item = record(itemValue);
-    const title = text(item.title) ?? text(item.link) ?? text(item.guid) ?? "Untitled feed item";
-    const url = pdfEnclosureUrl(item.enclosure) ?? text(item.link);
-    const externalId = text(item.guid) ?? url ?? title;
-    const body = text(item["content:encoded"]) ?? text(item.description) ?? text(item.summary);
+    const item = objectValue(itemValue);
+    const title = xmlText(item.title) ?? xmlText(item.link) ?? xmlText(item.guid) ?? "Untitled feed item";
+    const url = pdfEnclosureUrl(item.enclosure) ?? xmlText(item.link);
+    const externalId = xmlText(item.guid) ?? url ?? title;
+    const body = xmlText(item["content:encoded"]) ?? xmlText(item.description) ?? xmlText(item.summary);
     return {
       title,
       url,
       externalId,
-      author: text(item.author) ?? text(item["dc:creator"]),
-      occurredAt: dateIso(text(item.pubDate) ?? text(item.published) ?? text(item["dc:date"])),
+      author: xmlText(item.author) ?? xmlText(item["dc:creator"]),
+      occurredAt: isoOrNull(xmlText(item.pubDate) ?? xmlText(item.published) ?? xmlText(item["dc:date"])),
       excerpt: body ? excerpt(body) : null,
       metadata: {
         feed_type: "rss",
-        categories: asArray(item.category).map(text).filter((value): value is string => Boolean(value)),
+        categories: xmlArray(item.category).map(xmlText).filter((value): value is string => Boolean(value)),
       },
     };
   });
 }
 
 function parseAtom(rootValue: unknown): ParsedFeedItem[] {
-  const feed = record(rootValue);
-  return asArray(feed.entry).map((entryValue) => {
-    const entry = record(entryValue);
+  const feed = objectValue(rootValue);
+  return xmlArray(feed.entry).map((entryValue) => {
+    const entry = objectValue(entryValue);
     const url = atomLink(entry.link);
-    const title = text(entry.title) ?? url ?? text(entry.id) ?? "Untitled feed item";
-    const body = text(entry.summary) ?? text(entry.content);
+    const title = xmlText(entry.title) ?? url ?? xmlText(entry.id) ?? "Untitled feed item";
+    const body = xmlText(entry.summary) ?? xmlText(entry.content);
     return {
       title,
       url,
-      externalId: text(entry.id) ?? url ?? title,
+      externalId: xmlText(entry.id) ?? url ?? title,
       author: atomAuthor(entry.author),
-      occurredAt: dateIso(text(entry.published) ?? text(entry.updated)),
+      occurredAt: isoOrNull(xmlText(entry.published) ?? xmlText(entry.updated)),
       excerpt: body ? excerpt(body) : null,
       metadata: {
         feed_type: "atom",
-        updated_at: dateIso(text(entry.updated)),
+        updated_at: isoOrNull(xmlText(entry.updated)),
       },
     };
   });
 }
 
 function atomLink(value: unknown): string | null {
-  const links = asArray(value);
+  const links = xmlArray(value);
   const pdfEnclosure = links.find((item) => {
-    const row = record(item);
-    return text(row["@rel"]) === "enclosure" && isPdfLink(text(row["@href"]), text(row["@type"]));
+    const row = objectValue(item);
+    return xmlText(row["@rel"]) === "enclosure" && isPdfLink(xmlText(row["@href"]), xmlText(row["@type"]));
   });
-  if (pdfEnclosure) return text(record(pdfEnclosure)["@href"]) ?? text(pdfEnclosure);
+  if (pdfEnclosure) return xmlText(objectValue(pdfEnclosure)["@href"]) ?? xmlText(pdfEnclosure);
   const preferred =
     links.find((item) => {
-      const row = record(item);
-      const rel = text(row["@rel"]);
+      const row = objectValue(item);
+      const rel = xmlText(row["@rel"]);
       return !rel || rel === "alternate";
     }) ?? links[0];
-  const row = record(preferred);
-  return text(row["@href"]) ?? text(preferred);
+  const row = objectValue(preferred);
+  return xmlText(row["@href"]) ?? xmlText(preferred);
 }
 
 function pdfEnclosureUrl(value: unknown): string | null {
-  for (const item of asArray(value)) {
-    const row = record(item);
-    const url = text(row["@url"]) ?? text(row.url) ?? text(item);
-    if (isPdfLink(url, text(row["@type"]) ?? text(row.type))) return url;
+  for (const item of xmlArray(value)) {
+    const row = objectValue(item);
+    const url = xmlText(row["@url"]) ?? xmlText(row.url) ?? xmlText(item);
+    if (isPdfLink(url, xmlText(row["@type"]) ?? xmlText(row.type))) return url;
   }
   return null;
 }
@@ -114,35 +116,10 @@ function isPdfLink(url: string | null, mimeType: string | null): url is string {
 
 function atomAuthor(value: unknown): string | null {
   const author = first(value);
-  const row = record(author);
-  return text(row.name) ?? text(author);
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function asArray(value: unknown): unknown[] {
-  if (Array.isArray(value)) return value;
-  return value === undefined || value === null ? [] : [value];
+  const row = objectValue(author);
+  return xmlText(row.name) ?? xmlText(author);
 }
 
 function first(value: unknown): unknown {
-  return asArray(value)[0];
-}
-
-function text(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    const out = String(value).trim();
-    return out || null;
-  }
-  const row = record(value);
-  return text(row["#text"]) ?? text(row["#cdata"]);
-}
-
-function dateIso(value: string | null): string | null {
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  return xmlArray(value)[0];
 }

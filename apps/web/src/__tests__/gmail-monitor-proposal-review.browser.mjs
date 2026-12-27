@@ -35,7 +35,7 @@ async function mockApi(page, state) {
     state.requests.push(`${method} ${path}`)
     if (path === '/me') return route.fulfill({ json: { id: owner, name: 'Owner', email: 'owner@example.test', default_space_id: space, instance_role: 'member' } })
     if (path === '/me/spaces') return route.fulfill({ json: [{ id: space, name: 'Home', type: 'personal', role: 'owner' }] })
-    if (path === '/plugins/effective') return route.fulfill({ json: { plugins: {} } })
+    if (path === '/me/plugins/effective') return route.fulfill({ json: { spaces: [] } })
     if (path === '/me/summary') return route.fulfill({ json: { pending_proposals_count: 2, assigned_tasks_count: 0, recent_runs: [], recent_participation: [], accessible_spaces_count: 1, spaces: [] } })
     if (path === '/me/timeline' || path === '/me/pending') return route.fulfill({ json: [] })
     if (path === '/me/tasks' || path === '/rooms/pending-approvals' || path === '/projects') return route.fulfill({ json: { items: [], total: 0, limit: 100, offset: 0 } })

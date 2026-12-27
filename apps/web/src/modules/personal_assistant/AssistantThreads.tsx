@@ -1,6 +1,6 @@
 import { useAssistantDock } from './AssistantDock'
 import { usePrivateDirectory } from './PrivateDirectory'
-import { useSpaceLabels } from '../agent_work/spaceLabels'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { ProjectFilter } from '../agent_work/ProjectFilter'
 import { useEffect, useState, type ComponentProps } from 'react'
 import { createPortal } from 'react-dom'
@@ -22,7 +22,7 @@ export default function AssistantThreads(props: Props) {
 
 function AccountThreads({ storageKey, ...props }: Props & { storageKey: string }) {
   const { t } = useAppTranslation()
-  const spaceLabel = useSpaceLabels()
+  const spaceLabel = useSpaceLabel()
   const { userId } = useSpace()
   const { requested } = useAssistantDock()
   const { data, failed, denied, refresh } = usePrivateDirectory(Boolean(props.host))

@@ -1,3 +1,5 @@
+import { HttpError } from "../routeUtils/common.js";
+
 /** One passage of a Reader document's plain text for the personal Assistant's model (`reader.documents.get`). */
 
 /** The passage the model is given when it names no length, and the most it may ask for. */
@@ -38,4 +40,13 @@ export function readerPassage(text: string, offset: number, limit: number): { st
     serialized += cost;
   }
   return { start, end };
+}
+
+/** A whole number a passage selector gives in `query[name]`, or `fallback` when it gives none; refused (422) otherwise. */
+export function passageNumber(query: Readonly<Record<string, string | undefined>>, name: string, fallback: number, min: number, max: number): number {
+  const raw = query[name];
+  if (raw === undefined || raw === "") return fallback;
+  const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new HttpError(422, `${name} must be a whole number from ${min} to ${max}`);
+  return parsed;
 }

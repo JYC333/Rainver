@@ -47,6 +47,7 @@ import {
   OrdinaryAccountResultSchema,
   OrdinaryAccountSessionEventSchema,
 } from "./ordinaryToolAccounts.js";
+import { NativeAccountActionSchema } from "./nativeAccounts.js";
 import { GuidedLoginFlowSchema, GuidedLoginOutcomeSchema, GuidedLoginPromptSchema } from "./guidedLogin.js";
 import { HostSkillScanSchema, HostSkillFilesSchema, HostSkillCandidateSchema } from "./skills.js";
 
@@ -377,19 +378,29 @@ export const HostLaunchWorkspaceAccessSchema = z.object({
 export type HostLaunchWorkspaceAccess = z.infer<typeof HostLaunchWorkspaceAccessSchema>;
 
 /**
- * The isolation a **strict** host applies to this Run.
+ * The namespace policy the control plane owns for this Run: how the workspace
+ * is bound, and whether the namespace gets a network at all. Everything else
+ * about the namespace is derived on the host, because only the host knows its
+ * own paths (B64).
  *
- * A trusted (paired) host ignores it: its whole trust model is that the owner
- * already extends this machine the trust a native process has (B62). A strict
- * host — the built-in host inside `sandbox-runner` — wraps every Run in a
- * bubblewrap namespace, and these two values are the policy the control plane
- * owns: how the workspace is bound, and whether the namespace gets a network
- * at all. Everything else about the namespace is derived on the host, because
- * only the host knows its own paths (B64).
+ * A strict host — the built-in host inside `sandbox-runner` — wraps every Run
+ * in a bubblewrap namespace and applies both. On a trusted (paired) host an
+ * ordinary launch is native and enforces neither: its owner already extends
+ * this machine the trust a native process has (B62). Only two kinds of launch
+ * there run in such a namespace:
  *
- * Omitted, a strict host falls closed on both axes: a read-only workspace and
- * no network at all. A dispatch that needs either says so; one that forgot to
- * fails visibly rather than quietly receiving the container's network.
+ * - `read_only`: the workspace and every attachment are mounted read-only.
+ * - Otherwise, one with a `read` attachment that has an `execution_workspace`:
+ *   `read` attachments are mounted read-only, and `read_write` still leaves the
+ *   Run's own workspace writable.
+ *
+ * Both are refused, never run natively, on a host without verified read-only
+ * mounts. In both, `none` still means no network; `default` and `install` share
+ * the machine's, without the egress proxy.
+ *
+ * Omitted, a namespace launch falls closed on both axes: a read-only workspace
+ * and no network at all. A dispatch that needs either says so; one that forgot
+ * to fails visibly rather than quietly receiving the host's network.
  */
 export const HostLaunchIsolationSchema = z.object({
   sandbox_mode: z.enum(["read_only", "read_write"]),
@@ -410,6 +421,13 @@ export const HostLaunchIsolationSchema = z.object({
    * regardless, because the proxy declines rather than the client.
    */
   egress_profile: z.enum(["none", "default", "install"]),
+  /**
+   * A read-only Run beside the Agents writing this workspace: a coordinator
+   * answering a person while its delegated Agents work. It claims no workspace
+   * lease, prepares and checkpoints nothing, and reports no diff. Sent only
+   * with `read_only`, to a Host reporting `workspace_read_only.observe`.
+   */
+  observe: z.literal(true).optional(),
 });
 export type HostLaunchIsolation = z.infer<typeof HostLaunchIsolationSchema>;
 
@@ -522,7 +540,7 @@ export const HostLaunchFrameSchema = z.object({
    * it can read. The daemon keeps the Run tool token outside the runtime.
    */
   work_surface: HostLaunchWorkSurfaceSchema.optional(),
-  /** Namespace policy for a strict host; ignored by a trusted one. */
+  /** Namespace policy; a trusted host applies it to two kinds of launch only (`HostLaunchIsolationSchema`). */
   isolation: HostLaunchIsolationSchema.optional(),
   /** Instance-admin-selected public route for a strict host; ignored by a trusted one. */
   egress_transport: HostEgressTransportSchema.optional(),
@@ -540,19 +558,23 @@ export type HostLaunchFrame = z.infer<typeof HostLaunchFrameSchema>;
 export type HostLaunchPayload = Omit<HostLaunchFrame, "type" | "run_id" | "launch_id">;
 
 /**
- * A fixed command the control plane runs in a Run's workspace on this host.
+ * A fixed command the control plane runs in a workspace on this host.
  *
- * The Verification Engine is the only sender: a verification recipe is a
- * server-side definition, and the daemon executes what it is handed rather
- * than choosing anything. That makes
- * the boundary a server-side one, unlike `login_open`, where the command comes
- * from the adapter spec and the daemon builds it: nothing in a frame may name a
- * command the control plane did not define, and the routes that send this are
- * the enforcement point.
+ * Different parts of the server send it, for example the Verification Engine
+ * for its checks, and workspace reconciliation for Git questions. Every command
+ * is a server-side definition, and the daemon executes what it is handed rather
+ * than choosing anything. That makes the boundary a server-side one, unlike
+ * `login_open`, where the command comes from the adapter spec and the daemon
+ * builds it: nothing in a frame may name a command the control plane did not
+ * define, and the server code that sends this is the enforcement point. With
+ * `development_verification` the daemon runs that typed check from its own
+ * configuration, and never `command`.
  *
- * It is deliberately not a `launch`: there is no runtime, no session, no
- * provider binding and no work surface, and it answers once with the whole
- * output instead of streaming. A strict host still wraps it in a namespace —
+ * It is deliberately not a `launch`: there is no session, no provider binding
+ * and no work surface, and it answers once with the whole output instead of
+ * streaming. A runtime is optional: a Run's checks send `runtime_tree_key`,
+ * which leaves `command` as it is, and no server code sends `runtime_key`,
+ * which runs an installed copy. A strict host still wraps it in a namespace —
  * verification asks questions *about* a Run's workspace and has no more right
  * to the machine than the Run did.
  */
@@ -564,11 +586,11 @@ export const HostCommandRunFrameSchema = z.object({
   workspace: LaunchWorkspaceSchema.optional(),
   workspace_location_id: IdSchema.optional(),
   /**
-   * Which Run this asks about, for correlation in host logs. A `workspace`
-   * carrying `worktree` runs the command in that Task's worktree instead of
-   * the Location — or in the Location when the Task has none there, as when
-   * its Run fell back to running in place. The command's scratch HOME is its
-   * own either way.
+   * Which Run this asks about. Only development verification reads it on the
+   * host, to find that Run's live launch. A `workspace` carrying `worktree`
+   * runs the command in that Task's worktree instead of the Location — or in
+   * the Location when the Task has none there, as when its Run fell back to
+   * running in place. The command's scratch HOME is its own either way.
    */
   run_id: IdSchema.optional(),
   /**
@@ -671,7 +693,12 @@ export const HostTaskBranchDeleteFrameSchema = z.object({
 const GitObjectIdSchema = z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u);
 /** Refs under refs/rainver/ the Host can attribute to one workspace, by name. */
 export const HostOwnedRefSchema=z.object({ref:z.string().regex(/^refs\/rainver\/[A-Za-z0-9._\/-]+$/).max(512),commit:GitObjectIdSchema});
-export const HostWorkspaceInventorySchema=z.object({worktree:z.boolean(),registration:z.boolean(),branch:z.boolean(),run_record:z.boolean(),pending_run_id:IdSchema.nullable(),merge_record:z.boolean(),quarantined_whole:z.number().int().nonnegative(),retained_quarantine:z.number().int().nonnegative(),active:z.boolean(),free_bytes:z.number().nonnegative().nullable(),
+export const WorkspaceQuarantineReviewSchema=z.object({
+ token:z.string().regex(/^[a-f0-9]{64}$/),created_at:z.string().datetime(),verified_files:z.number().int().nonnegative(),
+ status:z.enum(['duplicate','review','limit']),
+}).strict();
+export type WorkspaceQuarantineReview=z.infer<typeof WorkspaceQuarantineReviewSchema>;
+export const HostWorkspaceInventorySchema=z.object({quarantine_review:WorkspaceQuarantineReviewSchema.optional(),worktree:z.boolean(),registration:z.boolean(),branch:z.boolean(),run_record:z.boolean(),pending_run_id:IdSchema.nullable(),merge_record:z.boolean(),quarantined_whole:z.number().int().nonnegative(),retained_quarantine:z.number().int().nonnegative(),active:z.boolean(),free_bytes:z.number().nonnegative().nullable(),
  owned_refs:z.array(HostOwnedRefSchema).max(200).optional(),owned_refs_truncated:z.boolean().optional(),
  /** Cursor of the next owned-ref page (pass as list_after to inspect); null on the last page. */
  target_commit:z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/).nullable().optional(),
@@ -697,7 +724,8 @@ export const HostWorkspaceInventorySchema=z.object({worktree:z.boolean(),registr
  branch_retained_reason:z.string().max(64).optional(),
  /** Requested ref releases that were kept, with a stable reason each. */
  retained_refs:z.array(z.object({ref:z.string().max(512),reason:z.string().max(64)})).max(200).optional()});
-export const HostWorkspaceLaunchReportSchema=z.object({id:z.string().uuid(),generation:z.number().int().positive(),workspace_location_id:IdSchema.optional(),branch:z.string(),start_commit:GitObjectIdSchema,target_ref:z.string().nullable(),baseline_kind:z.enum(["committed","snapshot"]).optional(),snapshot_head:GitObjectIdSchema.nullable().optional(),baseline_tree:GitObjectIdSchema.nullable().optional(),launch_sequence:z.number().int().positive().optional()});
+const HostWorkspaceLaunchSequenceSchema=z.number().int().positive().max(2147483647);
+export const HostWorkspaceLaunchReportSchema=z.object({id:z.string().uuid(),generation:z.number().int().positive(),workspace_location_id:IdSchema.optional(),branch:z.string(),start_commit:GitObjectIdSchema,target_ref:z.string().nullable(),baseline_kind:z.enum(["committed","snapshot"]).optional(),snapshot_head:GitObjectIdSchema.nullable().optional(),baseline_tree:GitObjectIdSchema.nullable().optional(),launch_sequence:HostWorkspaceLaunchSequenceSchema.optional(),first_launch:z.object({sequence:HostWorkspaceLaunchSequenceSchema,start_commit:GitObjectIdSchema}).nullable().optional()});
 export type HostWorkspaceLaunchReport=z.infer<typeof HostWorkspaceLaunchReportSchema>;
 export const HostWorkspaceScopeFrameSchema=z.object({type:z.literal('workspace_scope'),request_id:IdSchema,
  workspace:LocationLaunchWorkspaceSchema,candidates:z.array(LocationLaunchWorkspaceSchema).max(100),preferred_location_id:IdSchema.optional()});
@@ -705,13 +733,15 @@ export const HostWorkspaceIntegrationFrameSchema=z.object({
  type:z.literal("workspace_integration"),request_id:IdSchema,
  repair_mode:z.enum(['verification','user_resolution','agent_resolution']).optional(),
  workspace:LocationLaunchWorkspaceSchema.extend({execution_workspace:ExecutionWorkspaceRefSchema.extend({integration_id:z.string().uuid()})}),
- action:z.enum(["prepare","continue","finish","abort","seal","preserve","repair","native_prepare","native_checkpoint","native_publish","native_inspect","native_reconcile"]),
+ action:z.enum(["prepare","continue","finish","abort","seal","preserve","repair","preview","native_prepare","native_checkpoint","native_publish","native_inspect","native_reconcile"]),
  run_id:IdSchema.optional(),operation_id:IdSchema.optional(),verified_commit:GitObjectIdSchema.optional(),submitted_commit:GitObjectIdSchema.optional(),submitted_base:GitObjectIdSchema.optional(),target_workspace:ExecutionWorkspaceRefSchema.optional(),
  source_commit:GitObjectIdSchema,base_commit:GitObjectIdSchema,
  target_ref:z.string().regex(/^refs\/heads\/[A-Za-z0-9][A-Za-z0-9._\/-]*$/).max(256),
  author:HostGitIdentitySchema,message:z.string().max(16000),
  onto_commit:GitObjectIdSchema.optional(),candidate_commit:GitObjectIdSchema.optional(),
- /** native_prepare/native_publish: squash (absent), rebase (the batch's own commits replayed onto the target, then fast-forwarded) or a frozen linear commit chain published by fast-forward or an ordinary merge commit. */
+ /** preview: the same replay in the object store only, answered without a candidate, ref, lease or worktree.
+  * prepare: rebase replays the batch's own commits into the isolated candidate and answers its chain.
+  * native_prepare/native_publish: squash (absent), rebase (the batch's own commits replayed onto the target, then fast-forwarded) or a frozen linear commit chain published by fast-forward or an ordinary merge commit. */
  publication_strategy:z.enum(['squash','fast_forward','merge','rebase']).optional(),
  /** native_publish of a chain: the chain tip the control plane recorded at prepare; the Host refuses a journal whose frozen chain differs. */
  publication_chain_tip:GitObjectIdSchema.optional(),
@@ -737,9 +767,12 @@ export const HostGitBranchAlignFrameSchema=z.object({
 export const HostExecutionWorkspaceCommandSchema = z.object({
   type:z.literal("execution_workspace_command"), request_id:IdSchema,
   workspace:LocationLaunchWorkspaceSchema.extend({execution_workspace:ExecutionWorkspaceRefSchema}),
-  action:z.enum(["checkpoint","cleanup","inspect","read","archive_profiles","mirror","release_refs","list_refs"]), operation_id:z.string().uuid(),
+  /** Only checkpoint recovery after confirmed process exit may settle duplicate remnants. */
+  resolve_duplicate:z.literal(true).optional(),
+  quarantine_token:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  action:z.enum(["checkpoint","cleanup","inspect","restore_quarantine","cleanup_quarantine","read","archive_profiles","mirror","release_refs","list_refs"]), operation_id:z.string().uuid(),
   /** Physical workspace launch identity; an older checkpoint cannot settle a resumed Run. */
-  launch_sequence:z.number().int().positive().optional(),
+  launch_sequence:HostWorkspaceLaunchSequenceSchema.optional(),
   /** The landed integration owning this release; distinct from its replay RPC. */
   lifecycle_operation_id:z.string().uuid().optional(),
   run_id:IdSchema.optional(), author:z.object({name:z.string().max(512),email:z.string().max(512)}).optional(),
@@ -946,6 +979,15 @@ export const HostInstallToolFrameSchema = z.object({
   /** Instance-admin-selected network route for built-in host artifact downloads. */
   egress_transport: HostEgressTransportSchema.optional(),
 });
+/** Adds, renames, disables or removes a vendor account of one copy. Sent only to a daemon reporting `native_accounts`. */
+export const HostNativeAccountFrameSchema = z.object({
+  type: z.literal("native_account"),
+  request_id: IdSchema,
+  runtime_key: RuntimeKeySchema,
+  /** The copy the account belongs to, never an account id. */
+  installation: z.string().min(1).max(64),
+  operation: NativeAccountActionSchema,
+});
 export const HostUninstallToolFrameSchema = z.object({
   type: z.literal("uninstall_tool"),
   request_id: IdSchema,
@@ -1108,6 +1150,7 @@ export const HostCommandFrameSchema = z.object({
   command: z.discriminatedUnion("type", [
     HostInstallToolFrameSchema,
     HostUninstallToolFrameSchema,
+    HostNativeAccountFrameSchema,
     HostRollbackToolFrameSchema,
     HostUpdateOwnToolFrameSchema,
     HostManagedCliFrameSchema,
@@ -1115,6 +1158,8 @@ export const HostCommandFrameSchema = z.object({
     HostOrdinaryAccountRequestFrameSchema,
     HostAgentProfilesResetFrameSchema,
     HostWorkspaceRegisterFrameSchema,
+    // Only to a daemon reporting `verification_command_receipts`.
+    HostCommandRunFrameSchema,
   ]),
 }).strict();
 export type HostCommandFrame = z.infer<typeof HostCommandFrameSchema>;
@@ -1185,6 +1230,7 @@ export const HostServerFrameSchema = z.discriminatedUnion("type", [
   HostManagedCliFrameSchema,
   HostInstallToolFrameSchema,
   HostUninstallToolFrameSchema,
+  HostNativeAccountFrameSchema,
   HostOrdinaryToolRequestFrameSchema,
   // Personal ordinary-tool accounts; sent only to a daemon that reports
   // `ordinary_tool_accounts` as supported.
@@ -1302,6 +1348,8 @@ export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
     outcome:z.enum(["rebased","conflict","unresolved","no_changes","merged","main_moved","waiting_local_changes","sealed","aborted"]).nullable(),
     main_branch:z.string().nullable(),onto_commit:GitObjectIdSchema.nullable(),candidate_commit:GitObjectIdSchema.nullable(),
     source_commit:GitObjectIdSchema.optional(),base_commit:GitObjectIdSchema.optional(),conflicted_files:z.array(z.string()).max(500),automatic_repair_allowed:z.boolean().optional(),error:z.string().nullable(),
+    /** preview: the batch commit whose replay stopped. */
+    stopped_commit:GitObjectIdSchema.optional(),
     /** The frozen strategy and commit chain this integration publishes. */
     publication:z.object({strategy:z.enum(['squash','fast_forward','merge','rebase']),chain_tip:GitObjectIdSchema.nullable(),chain_length:z.number().int().nonnegative()}).optional()}),
   z.object({type:z.literal('workspace_scope_result'),request_id:IdSchema,ok:z.boolean(),error:z.string().nullable(),root_location_id:IdSchema.nullable(),cwd_subpath:z.string().nullable()}),
@@ -1511,6 +1559,13 @@ export type HostRunGitAfter = z.infer<typeof HostRunGitAfterSchema>;
  * fields are absent outside a git checkout and for a Run that executed in a
  * worktree of its own, whose HEAD is not the Location's.
  */
+/**
+ * How much of a diff's text the control plane keeps (UTF-16 units, from its
+ * start). A Host sends no more than this and says `truncated`: a working
+ * directory can differ by hundreds of megabytes, which no request body takes.
+ */
+export const HOST_RUN_DIFF_MAX_CHARS = 1_048_576;
+
 /**
  * Both uploads name the launch attempt they belong to. The control plane
  * accepts them only against the Run's current, still-open attempt carrying

@@ -1,4 +1,5 @@
 import { QUERY_REWRITE_MAX_VARIANTS, QUERY_REWRITE_MAX_VARIANT_CHARS } from "./config.js";
+import { extractJsonArray } from "../modelJson.js";
 
 /**
  * Prompt construction + response parsing for the LLM query rewriter. The model
@@ -36,11 +37,4 @@ export function parseQueryRewriteVariants(text: string): string[] | null {
     if (variants.length >= QUERY_REWRITE_MAX_VARIANTS) break;
   }
   return variants.length ? variants : null;
-}
-
-function extractJsonArray(text: string): string | null {
-  const start = text.indexOf("[");
-  const end = text.lastIndexOf("]");
-  if (start < 0 || end <= start) return null;
-  return text.slice(start, end + 1);
 }

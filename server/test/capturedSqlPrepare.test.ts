@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { globSync } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
+import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
+import { migrateOperationPlugin } from "../src/modules/plugins/operationMigrations.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 
 // The runtime half of the SQL guard. `staticSqlPrepare.test.ts` covers SQL
@@ -60,8 +61,8 @@ beforeAll(async () => {
   // Optional plugins own their tables and ship their own migrations, so a
   // core-only schema reports every finance_/diary_ statement as a missing
   // relation. Their SQL is server code too — give it the same check.
-  for (const file of globSync(join(process.cwd(), "..", "plugins", "official", "*", "migrations", "*.sql")).sort()) {
-    await db.pool.query(readFileSync(file, "utf8"));
+  for (const plugin of BUILT_IN_PLUGINS) {
+    if (plugin.operationManifest?.migrations?.length) await migrateOperationPlugin(db.pool, plugin);
   }
 });
 

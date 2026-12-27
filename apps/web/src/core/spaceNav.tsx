@@ -3,7 +3,8 @@ import { Link, useNavigate, type LinkProps, type NavigateOptions, type To } from
 import { useSpace } from '../contexts/SpaceContext'
 import { safeAppPath } from '../lib/safeHttpUrl'
 import { cn } from '../lib/utils'
-import { spacePath } from './navigation'
+import { useListSpace } from './browsingSpace'
+import { isAllSpacesPath, isSpaceOnlyPath, pagePath, spaceOnlyHref } from './spacePath'
 
 /**
  * Space-aware navigation. In the URL-scoped routing model every in-space destination lives at
@@ -12,40 +13,46 @@ import { spacePath } from './navigation'
  * `/settings`) and already-scoped paths pass through (see `spacePath`). Off-site or
  * protocol-relative strings are dropped — use `SafeExternalLink` for http(s) URLs.
  *
- * Use the active Space (from the URL) when on a space route; fall back to the preferred Space so
- * a stray space-link from a user-scoped surface still resolves to a real Space.
+ * On a page over all Spaces a list keeps that scope (`pagePath`), and a page of one Space alone asks
+ * which (`spaceOnlyHref`). An object's path falls back to the preferred Space, so such a page must
+ * give an object it shows its own Space (`spaceId`), or write that Space into the path.
  */
-function useNavSpaceId(): string | null {
-  const { activeSpaceId, preferredSpaceId } = useSpace()
-  return activeSpaceId ?? preferredSpaceId
+function usePagePath(ownSpaceId?: string | null) {
+  const { activeSpaceId, preferredSpaceId, spaces } = useSpace()
+  const own = ownSpaceId ?? activeSpaceId
+  const listSpace = useListSpace(activeSpaceId)
+  return useCallback((to: string) => {
+    if (!own && spaces?.length && isSpaceOnlyPath(to)) return spaceOnlyHref(spaces, to)
+    return pagePath(ownSpaceId === undefined && isAllSpacesPath(to) ? listSpace : own, preferredSpaceId, to)
+  }, [own, ownSpaceId, listSpace, preferredSpaceId, spaces])
 }
 
-export function useSpaceNavigate() {
+export function useSpaceNavigate(ownSpaceId?: string | null) {
   const navigate = useNavigate()
-  const spaceId = useNavSpaceId()
+  const resolve = usePagePath(ownSpaceId)
   return useCallback(
     ((to: To | number, options?: NavigateOptions) => {
       if (typeof to === 'number') return navigate(to)
       if (typeof to === 'string') {
         const safe = safeAppPath(to)
         if (!safe) return
-        return navigate(spacePath(spaceId, safe), options)
+        return navigate(resolve(safe), options)
       }
       return navigate(to, options)
     }) as ReturnType<typeof useNavigate>,
-    [navigate, spaceId],
+    [navigate, resolve],
   )
 }
 
 /** Drop-in replacement for react-router `Link` that resolves logical paths to the current Space. */
-export const SpaceLink = forwardRef<HTMLAnchorElement, LinkProps>(function SpaceLink({ to, ...rest }, ref) {
-  const spaceId = useNavSpaceId()
+export const SpaceLink = forwardRef<HTMLAnchorElement, LinkProps & { spaceId?: string | null }>(function SpaceLink({ to, spaceId, ...rest }, ref) {
+  const resolve = usePagePath(spaceId)
   if (typeof to === 'string') {
     const safe = safeAppPath(to)
     if (!safe) {
       return <span className={typeof rest.className === 'string' ? rest.className : undefined}>{rest.children}</span>
     }
-    return <Link ref={ref} to={spacePath(spaceId, safe)} {...rest} />
+    return <Link ref={ref} to={resolve(safe)} {...rest} />
   }
   return <Link ref={ref} to={to} {...rest} />
 })

@@ -2,8 +2,9 @@ import type { ConversationBackendChange, ConversationBackendIdentity } from "@ra
 import { PgHostThreadRepository } from "../hosts/threadRepository.js";
 import { isProviderEligibleForUser, providerCredentialEligibilitySql, type ProviderEligibilityRow } from "../providers/eligibility.js";
 import type { Queryable } from "../routeUtils/common.js";
-import { latestConversationModelSource } from "./conversationModelSource.js";
+import { latestConversationModelSource } from "./conversationModelSourceRead.js";
 import { PgConversationExecutionContextRepository } from "./executionContextRepository.js";
+import { chosenInstallation, effectiveAccountChoice } from "./accountChoice.js";
 import { profileForConversationWorkspace, runtimeAvailability } from "./executionRuntimeAvailability.js";
 
 type BackendMode = "runtime_native" | "model_provider";
@@ -134,9 +135,10 @@ async function switchTargetRuntimeUsable(
   const own = await threads.getForConversationAgent(input.spaceId, input.sessionId, input.agentId);
   const thread = own ?? await threads.getForDirect(input.agentId, input.userId);
   if (!profile?.enabled || !thread) return false;
-  const copyChanged = profile.runtime_key !== thread.runtime_key || profile.runtime_installation !== thread.runtime_installation;
+  const { choice } = own ? await effectiveAccountChoice(db, { ...input, hostId: own.execution_host_id!, runtimeKey: own.runtime_key }) : { choice: null };
+  const copyChanged = profile.runtime_key !== thread.runtime_key || chosenInstallation(profile, thread, choice) !== thread.runtime_installation;
   if (!own && copyChanged) return false;
-  const pinnedProfile = profileForConversationWorkspace(profile, thread, context);
+  const pinnedProfile = profileForConversationWorkspace(profile, { ...thread, account_choice: choice }, context);
   if (!pinnedProfile) return false;
   const session = await repository.getVisibleSession({ spaceId: input.spaceId, userId: input.userId }, input.sessionId);
   if (!session || !await repository.canAgentParticipate(session, input.agentId, input.userId)) return false;

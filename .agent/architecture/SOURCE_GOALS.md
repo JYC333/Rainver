@@ -381,34 +381,18 @@ owner making the Channel active on a rule again releases its
 fresh topic. Nothing binds an Agent; planning on a topic starts from the owner's
 explicit choice with the first message.
 
-A stopped schedule is never started implicitly. The stock migration holds a
-topic paused (`compatibility_json.schedule_hold {reason, at}`, tick paused,
-`hold_reason` on the tick) when the retired row was not active while its Channel
-stayed active (`legacy_schedule_paused`: the old scheduler collected only active
-rows), or when it finds the topic already paused on an active Channel
-(`topic_paused`). A held topic stays paused through every later sync (Channel
-edits, rule changes, dispatch); only an explicit activation releases it: the
-topic's resume (`setLegacyGoalPaused`), a Channel update that sets
-`status: active`, or a proposal/recipe/Custom Source/strategy activation that
-sets the Channel active (`syncChannelCollectionSchedule(..., {resume:true})`).
-Pausing the Channel clears the hold, since the two agree again. A topic paused
-only because its Channel went manual is not held.
+A stopped schedule is never started implicitly: a channel topic mirrors its
+Channel (`syncChannelCollectionSchedule`), so it collects only while its Channel
+is active on a rule, and the topic's own pause pauses the Channel.
 
 The scheduler holds project → goal locks and takes the Channel with `FOR UPDATE
 NOWAIT` (a busy Channel waits for the next pass without advancing); writers lock
 the Channel first and then the task and goal. Concurrent passes, retries and a
 late in-flight scan queue at most one scan per Channel.
 
-The old `source_channel_scan` task is connector scan state only (cursor,
-watermark, last run): `recordChannelScanState` writes it archived with no due
-time and never changes an existing row's status or due time.
-`retireLegacyChannelSchedules` (bounded, idempotent, at the start of every
-scheduler pass) migrates each such row that could still be due, one transaction
-each: connection share lock, Channel NOWAIT, then the row. The Channel topic gets
-the row's due time when it was active (paused stays paused; manual gets no
-topic), its last run and a `migrated_schedule` record; the row is archived with
-`metadata_json.retired_schedule`. Channels owned by a confirmed plan are skipped:
-their rows are part of the takeover snapshot. No migration file changes.
+The `source_channel_scan` task is connector scan state only (cursor,
+watermark, last run): `recordChannelScanState` always writes it archived with no
+due time. The Channel's collection timing is its topic's tick.
 
 Old links: GET `goal-setup/legacy/:channelId` (`findLegacyGoal`) resolves the
 Channel topic or its owning Following read-only with owner/Space/Project/content

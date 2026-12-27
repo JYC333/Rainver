@@ -36,7 +36,6 @@ export function itemOut(row: WithAccessLevel<SourceItemRow>) {
     last_seen_at: dateIso(row.last_seen_at),
     content_hash: summaryOnly ? null : row.content_hash,
     excerpt: summaryOnly ? null : row.excerpt,
-    library_status: row.library_status ?? "new",
     read_status: row.read_status ?? "unread",
     first_opened_at: dateIso(row.first_opened_at),
     last_opened_at: dateIso(row.last_opened_at),

@@ -2,6 +2,27 @@ import type { ReaderAnnotation, ReaderCommentThread } from '../../types/api'
 
 export type ReaderAnnotationType = ReaderAnnotation['annotation_type']
 
+/** An annotation as the inspector shows it. Each reader makes these from what its server tells it. */
+export interface InspectorEntry {
+  id: string
+  type: ReaderAnnotationType | 'area'
+  quote: string
+  label: string | null
+  visibility: ReaderAnnotation['visibility']
+  /** Who sees it, where its visibility alone does not say so. */
+  audience?: string
+  /** Its place in the document is not proven. */
+  unverified?: boolean
+  color?: string
+  /** Where it is, such as "Page 4". */
+  place?: string
+  /** Who wrote it, where that is told. */
+  author?: string
+  /** A model wrote it, on the author's request. */
+  generated?: boolean
+  comments?: number
+}
+
 /** Annotation list state owned by the wrapper; absent means loaded. */
 export type ReaderAnnotationsStatus = { state: 'loading' } | { state: 'error'; error: unknown; retry: () => void }
 
@@ -47,16 +68,16 @@ export function activeAnnotationsInDocumentOrder(
     })
 }
 
-export function annotationCountsByType(
-  annotations: ReaderAnnotation[],
-): Record<ReaderAnnotationType, number> {
-  const counts: Record<ReaderAnnotationType, number> = {
-    highlight: 0,
-    comment: 0,
-    excerpt: 0,
-    bookmark: 0,
+export function inspectorEntry(annotation: ReaderAnnotation): InspectorEntry {
+  return {
+    id: annotation.id, type: annotation.annotation_type, quote: annotation.quote_text, label: annotation.label,
+    visibility: annotation.visibility, unverified: annotation.anchor_state === 'unverified',
   }
-  for (const ann of annotations) counts[ann.annotation_type] += 1
+}
+
+export function annotationCountsByType(entries: InspectorEntry[]): Record<InspectorEntry['type'], number> {
+  const counts = { highlight: 0, comment: 0, excerpt: 0, bookmark: 0, area: 0 }
+  for (const entry of entries) counts[entry.type] += 1
   return counts
 }
 

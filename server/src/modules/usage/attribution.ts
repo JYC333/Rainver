@@ -8,6 +8,7 @@ import {
 } from "../access/contentAccessTypes.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import type { UsageAttribution, UsageGrantSnapshot, UsageObservation } from "./types.js";
+import { optionalString } from "../routeUtils/values.js";
 
 interface SourcePolicyRow {
   owner_user_id: string | null;
@@ -62,15 +63,15 @@ export async function resolveUsageAttribution(
 }
 
 function sourceReference(input: UsageObservation): { type: string; id: string } | null {
-  const explicitType = nonEmpty(input.source_resource_type);
-  const explicitId = nonEmpty(input.source_resource_id);
+  const explicitType = optionalString(input.source_resource_type);
+  const explicitId = optionalString(input.source_resource_id);
   if (Boolean(explicitType) !== Boolean(explicitId)) {
     throw new HttpError(422, "Usage source resource type and id must be provided together");
   }
   if (explicitType && explicitId) return { type: explicitType, id: explicitId };
-  const runId = nonEmpty(input.run_id);
+  const runId = optionalString(input.run_id);
   if (runId) return { type: "run", id: runId };
-  const agentId = nonEmpty(input.agent_id);
+  const agentId = optionalString(input.agent_id);
   if (agentId) return { type: "agent", id: agentId };
   return null;
 }
@@ -174,8 +175,4 @@ async function assertSpaceExists(db: Queryable, spaceId: string): Promise<void> 
     [spaceId],
   );
   if (!result.rows[0]) throw new HttpError(422, "Usage Space does not exist");
-}
-
-function nonEmpty(value: string | null | undefined): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

@@ -6,18 +6,15 @@ import type {
 } from "@rainver/protocol";
 import {
   estimateModelTokens,
+  plannableInputTokens,
   resolveModelWindow,
+  RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET,
   trimTextToModelTokens,
   trimTextToModelTokensFromEnd,
   type ModelWindowOverride,
 } from "../usage/modelCatalog.js";
 import { contextItemText } from "./itemNormalizer.js";
 import type { ContextWindowItemMetric } from "./contextTrace.js";
-
-// A product-side cap on optional estimated context, not a claim about any ACP model.
-const RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET = 16_384;
-/** Share of the post-reserve window the planner fills. */
-const ESTIMATE_PLANNING_SHARE = 0.9;
 
 export class RuntimeContextPlanningError extends Error {
   constructor(
@@ -53,9 +50,7 @@ export class ContextWindowPlanner {
     // not publish a capacity; their runtime owns the hard limit instead.
     const available = spec.contextWindowTokens === null
       ? null
-      : Math.floor(
-        (spec.contextWindowTokens - reserve - spec.providerOverheadTokens) * ESTIMATE_PLANNING_SHARE,
-      );
+      : plannableInputTokens({ ...spec, contextWindowTokens: spec.contextWindowTokens }, reserve);
     if (available !== null && available < 0) {
       throw new RuntimeContextPlanningError("required_context_overflow", "Output reserve exceeds the model context window");
     }

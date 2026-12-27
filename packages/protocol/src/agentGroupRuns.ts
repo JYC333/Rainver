@@ -310,10 +310,10 @@ export const RuntimeDelegationOutputItemSchema = z
     context: TraceSafeObjectSchema.nullish(),
     /** Explicit source-code review. An omitted previous Run starts an independent review. */
     review: z.object({
-      previous_run_id: IdSchema.optional().describe("The completed review Run to follow up. Include the prior findings, changed files and relevant document sections in the instruction."),
+      previous_run_id: IdSchema.optional().describe("The review Run to follow up, from this or an earlier turn of the same coordinator: completed, or interrupted by a usage limit or server restart. Include the prior findings, changed files and relevant document sections in the instruction."),
     }).strict().optional().describe("Read-only code review in an isolated Location-backed Room. Use {} for an independent review, or previous_run_id for a follow-up with continuity checks."),
     continuation: z.object({
-      previous_run_id: IdSchema.describe("A completed write delegation by this Agent under the same coordinator Run."),
+      previous_run_id: IdSchema.describe("A write delegation to this Agent from this or an earlier turn of the same coordinator, in the same open workspace batch: completed, or interrupted by a usage limit or server restart."),
     }).strict().optional().describe("Continue the same implementation with workspace_access=write in an isolated Location-backed Room. Give the remaining changes and checks in the instruction. The server checks whether the old session can be reused."),
     /**
      * `read`: the child reviews its workspace and may not write it (a
@@ -322,6 +322,11 @@ export const RuntimeDelegationOutputItemSchema = z
      * delegate `read`.
      */
     workspace_access: DelegationWorkspaceAccessSchema,
+    /** For this delegation only. Refused with the names on offer when the target's runtime does not list it. */
+    model: z.string().trim().min(1).max(255).optional().describe("Model for this delegation only, by the id or exact name the target's runtime lists. Set it when the person named a model; otherwise omit it. An unknown name is refused with the available ones, and nothing is started."),
+    effort: z.string().trim().min(1).max(255).optional().describe("Reasoning effort for this delegation only, where the target's runtime offers one. Omit it unless the person asked for it."),
+    /** Needed only to start a clone while another clone of the same turn is unfinished; checked against the person's own messages. */
+    several_clones_quote: z.string().trim().min(1).max(4000).optional().describe("Only when starting a clone of yourself while another one you started is unfinished: the person's exact words, from their own message, that ask for several clones or agree to the split you proposed. Never your own wording."),
   })
   .strict();
 export type RuntimeDelegationOutputItem = z.infer<
@@ -392,6 +397,11 @@ export type AgentRunGroupTrace = z.infer<typeof AgentRunGroupTraceSchema>;
 
 /** Content-free discovery and targeted cancellation inside the current Room task. */
 export const AgentListRunsInputSchema = z.object({}).strict();
+/** A requirement the coordinating Agent passes to a Run it delegated, while that Run works. */
+export const AgentMessageRunInputSchema = z.object({
+  run_id: z.string().trim().min(1),
+  message: z.string().trim().min(1).max(20_000),
+}).strict();
 export const AgentCancelRunInputSchema = z.object({
   run_id: z.string().trim().min(1),
   reason: z.string().trim().min(1).max(1000),

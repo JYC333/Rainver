@@ -14,7 +14,7 @@ import { REQUEST_ID_HEADER, resolveRequestId } from "../../gateway/requestContex
 import { HostDaemonFrameSchema, HostHelloInfoSchema, HostRunDiffUploadSchema,
   HostRunOutputsUploadSchema, repositoryAcpAdapter, type HostHelloInfo, LOGIN_CALLBACK_URL_MAX_CHARS, LOGIN_INPUT_MAX_CHARS,
   HOST_RUN_TOOL_IMAGE_FILES, HOST_RUN_TOOL_CAPTURE_POINT,
-  GuidedLoginFlowSchema, isOfficialLoginPrompt, supportsGuidedLogin } from "@rainver/protocol";
+  GuidedLoginFlowSchema, hostOffersGuidedLogin, isOfficialLoginPrompt, supportsGuidedLogin } from "@rainver/protocol";
 import { scheduleAmbientSyncs } from "../importedSessions/syncScheduler.js";
 import { authRepositoryFromConfig, sessionRefreshSink, sessionTokenFromRequest, introspectIdentity, type AuthFailure } from "../auth/identity.js";
 import { hostRepositoryFromConfig, type HostFailure, type DaemonHelloInfo, type HostRow, type HostUploadRefusal } from "./repository.js";
@@ -32,10 +32,11 @@ import { parseFolderWriteResultFrame } from "./folderWriteFrames.js";
 import { hostProviderProxyBaseUrl } from "../runs/hostProviderProxyAddress.js";
 import { assertProjectReadable } from "../projects/access.js";
 import { getDbPool } from "../../db/pool.js";
+import { runAsWork } from "../../db/admission.js";
 import { invalidateHostUsage, listHostRuntimeChanges, readHostUsage } from "./usageService.js";
 import { getAgentRuntimeDefinition, listRuntimeAdapterSpecs } from "../runtimeAdapters/index.js";
 import { acpRuntimeProbe, acpRuntimeProbes, type ProbeHostKind } from "./runtimeProbes.js";
-import { hostInstallationAuthMethods, hostInstallationCliLoginAvailable, normalizeHostCapabilities } from "./capabilities.js";
+import { hostInstallationAuthMethods, hostInstallationCliLoginAvailable, hostInstallationLogoutAvailable, normalizeHostCapabilities } from "./capabilities.js";
 import { PgRuntimeProvisioningRepository } from "./runtimeProvisioningRepository.js";
 import { serverOpenCodeProvisioningStatus } from "./serverOpenCodeProvisioner.js";
 import { sseResponseHeaders } from "../../gateway/sse.js";
@@ -163,6 +164,9 @@ function bearerToken(request: FastifyRequest): string | null {
   return header.slice("Bearer ".length).trim() || null;
 }
 
+
+/** A Host whose liveness is not recorded is dropped with its live Runs, so that one write does not queue behind them. */
+const asLiveness = <T>(write: () => Promise<T>): Promise<T> => runAsWork("critical", write);
 
 const wsUpgradeHosts = new WeakMap<FastifyRequest, string>();
 
@@ -461,11 +465,11 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       return reply.code(422).send({ detail: `Authentication method '${authMethodId}' is not advertised by this installation` });
     }
     if (loginAction === "guided") {
-      if (!supportsGuidedLogin(runtimeKey) || !probe.login) {
+      if (!supportsGuidedLogin(runtimeKey)) {
         return reply.code(422).send({ detail: "This runtime has no guided login; use the terminal login" });
       }
       // An older daemon refuses the whole frame and never answers.
-      if (normalizeHostCapabilities(host.rows[0]?.capabilities_json).guided_login !== 1) {
+      if (!hostOffersGuidedLogin(normalizeHostCapabilities(host.rows[0]?.capabilities_json), runtimeKey)) {
         return reply.code(409).send({ detail: "guided_login_host_update_required" });
       }
     }
@@ -474,8 +478,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
     // Logout is the vendor's own command from the login spec, or — for a
     // registry agent Rainver logs in through its fixed `login` — the same
-    // entry's `logout`. Nothing else is ever run.
-    if (loginAction === "logout" && !probe.login?.logout_command && !cliLoginAvailable) {
+    // entry's `logout`, also where the Host reports that it has one. Nothing else is ever run.
+    if (loginAction === "logout" && !probe.login?.logout_command && !cliLoginAvailable
+      && !hostInstallationLogoutAvailable(host.rows[0]?.capabilities_json, runtimeKey, installation)) {
       return reply.code(422).send({ detail: "This installation does not declare a logout command" });
     }
     if (!probe.login && !authMethod && !loginAction) {
@@ -671,6 +676,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   app.register(async (scoped) => {
     scoped.get("/internal/hosts/ws", {
       websocket: true,
+      config: { work: "critical" },
       preValidation: async (request, reply) => {
         const token = bearerToken(request);
         if (!token) return reply.code(401).send({ detail: "Unauthorized" });
@@ -736,7 +742,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         // Node's default, so a pool exhausted or a failover mid-heartbeat
         // would take the whole control plane down with it: the connection is
         // closed instead, and the daemon reconnects.
-        void (async () => {
+        void runAsWork("callback", async () => {
           if (!hosts) {
             socket.close(1011, "database_unavailable");
             return;
@@ -772,7 +778,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
             helloInProgress = true;
             const token = frame.token || (bearerToken(request) ?? "");
             try {
-              const host = await hosts.authenticate(token);
+              const host = await asLiveness(() => hosts.authenticate(token));
               if (!host || host.id !== upgradeHostId) {
                 frameSink.send({ type: "error", detail: "invalid_token" });
                 socket.close(1008, "invalid_token");
@@ -797,7 +803,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
               // Closed while authenticating: the host was never online on
               // this socket, so its row is not written online either.
               if (socketGone()) return;
-              await hosts.recordHeartbeat(host.id, daemonHelloInfo(frame, "hello"));
+              await asLiveness(() => hosts.recordHeartbeat(host.id, daemonHelloInfo(frame, "hello")));
               // Closed while the heartbeat was being recorded: the `close`
               // handler ran before the row went online, so it is taken back
               // here, and the dead sink is not registered.
@@ -844,12 +850,12 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
               runTools.acknowledge(frame);
               return;
             case "host_liveness":
-              if (!await hosts.recordLiveness(upgradeHostId)) cutOffRevokedHost(upgradeHostId);
+              if (!await asLiveness(() => hosts.recordLiveness(upgradeHostId))) cutOffRevokedHost(upgradeHostId);
               return;
             case "heartbeat": {
               // A revoke this process did not see (or whose immediate cut-off was lost) is
               // enforced here: the row is revoked, so the connection ends.
-              if (!await hosts.recordHeartbeat(upgradeHostId, daemonHelloInfo(frame, "heartbeat"))) {
+              if (!await asLiveness(() => hosts.recordHeartbeat(upgradeHostId, daemonHelloInfo(frame, "heartbeat")))) {
                 cutOffRevokedHost(upgradeHostId);
                 return;
               }
@@ -1013,7 +1019,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
               });
               return;
           }
-        })().catch(() => {
+        }).catch(() => {
           socket.close(1011, "host_frame_failed");
         });
       });

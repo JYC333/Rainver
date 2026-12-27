@@ -1,4 +1,4 @@
-import {isTurnTaken} from '../rooms/messageQueue.js';
+import { isTurnTaken } from "../rooms/messageQueueStore.js";
 import {isConversationTurnInProgressError} from './conversationRuntimeSessionRepository.js';
 import {classifyRoomRefusal} from '../rooms/classifyRefusal.js';
 import {privateProject,transferPrivate,transferScope} from '../agents/privateTransfer.js';
@@ -10,10 +10,8 @@ import {assertDirectInstructionActor} from '../systemActions/operations/actor.js
 import {SESSION_OPERATION_SCHEMAS,SESSION_QUERY_SCHEMAS,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {getDbPool} from '../../db/pool.js';
-import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {hidden,markedRefusal,OperationError,OperationRefusal} from '../systemActions/operations/errors.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
 import {sendPendingManagedWorkspaceArchive} from '../hosts/managedWorkspaceOperations.js';
 import {HostDispatchRefusal} from '../agentGroups/hostDispatchErrors.js';
 import {PgSessionRepository} from './repository.js';
@@ -21,18 +19,12 @@ import {ConversationInputError,ConversationInputService} from './conversationInp
 import {ConversationExecutionContextError,ConversationExecutionContextService} from './executionContextService.js';
 import {archiveDirectSession} from './deleteSession.js';
 import {PgConversationExecutionContextRepository} from './executionContextRepository.js';
+import { nonEmptyString } from '../routeUtils/values.js';
+import { lockProjectPlacement } from '../projects/operationPlacement.js';
 
 type Id=keyof typeof SESSION_OPERATION_SCHEMAS|keyof typeof SESSION_QUERY_SCHEMAS;
 type Input=Record<string,unknown>&{session_id?:string;project_id?:string|null};
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
-const str=(v:unknown)=>typeof v==='string'&&v.length>0?v:null;
-
-async function lockPlacement(db:Queryable,a:OperationActor,projectId:string|null|undefined){
- if(!projectId)return;
- await assertProjectWriter(db,a.space_id,projectId,a.on_behalf_of_user_id!,{allowArchived:true});
- try{await lockActiveProjectForMutation(db,a.space_id,projectId);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'sessions');throw e;}
- await assertProjectWriterForMutation(db,a.space_id,projectId,a.on_behalf_of_user_id!);
-}
 
 /** Direct conversation sessions and their execution context, over the existing session services. */
 export function sessionOperationRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,config:ServerConfig):OperationRegistration[]{
@@ -51,7 +43,7 @@ export function sessionOperationRegistrations(definitions:ReadonlyMap<string,Reg
    if(id.startsWith('assistant.')){
     const home=await lockPersonalReceiptSpace(db,p.userId);
     if(a.principal.kind!=='user'||home!==await personalAssistantSpace(db,p.userId))throw hidden();
-    const source=id==='assistant.thread.create'?str(i.source_id):i.session_id;
+    const source=id==='assistant.thread.create'?nonEmptyString(i.source_id):i.session_id;
     if(source&&!await new PgSessionRepository(db).getWechatPersonalSession(home,p.userId,source))throw hidden();
     if(id==='assistant.thread.link'&&i.project_id)await privateProject(db,p.userId,i.project_id);
     return;
@@ -64,7 +56,7 @@ export function sessionOperationRegistrations(definitions:ReadonlyMap<string,Reg
    }
    if(id==='session.create'){
     if(i.metadata&&(Object.hasOwn(i.metadata,'wechat_personal')||Object.hasOwn(i.metadata,'private_participant')))throw new OperationError('operation_invalid_input',422);
-    await lockPlacement(db,a,i.project_id);return;
+    await lockProjectPlacement(db,a,i.project_id,'sessions');return;
    }
    if(id==='conversation.execution.initialize'||id==='conversation.execution.attachment.mutate'||id==='conversation.execution.preflight'){
     // Room conversations are reached through their Room audience; direct ones are the person's own.
@@ -115,7 +107,7 @@ export function sessionOperationRegistrations(definitions:ReadonlyMap<string,Reg
      return {session_id:created.id,created_at:created.created_at};
     }
     case 'session.create':{
-     const created=await sessions.createSession(a.space_id,p.userId,{projectFolderId:i.project_id?str(i.project_folder_id):null,projectId:i.project_id??null,title:str(i.title),metadata:i.metadata&&typeof i.metadata==='object'?i.metadata as Record<string,unknown>:null});
+     const created=await sessions.createSession(a.space_id,p.userId,{projectFolderId:i.project_id?nonEmptyString(i.project_folder_id):null,projectId:i.project_id??null,title:nonEmptyString(i.title),metadata:i.metadata&&typeof i.metadata==='object'?i.metadata as Record<string,unknown>:null});
      return {id:created.id,space_id:a.space_id,session_id:created.id};
     }
     case 'session.delete':{

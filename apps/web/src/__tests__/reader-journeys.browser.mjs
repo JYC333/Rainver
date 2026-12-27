@@ -78,7 +78,7 @@ function makeServer({ versions = {}, failReadOnce = false, failCreateOnce = fals
       const { source_item_id, ...selection } = body(); state.prepared = selection; state.preparedItem = source_item_id
       return json({ status: 'succeeded', data: { id: source_item_id, space_id: spaceId, status: 'queued', run_id: 'research-run' } })
     }
-    if (path === '/plugins/effective') return json({ plugins: {} })
+    if (path === '/me/plugins/effective') return json({ spaces: [] })
     if (path === '/sources/goals') return json({ goals: [{ id: 'topic-a', space_id: spaceId, project_id: null, status: 'running', display: { version_id: null, title: 'Robot learning', summary: 'Robot learning updates' }, intent_json: { intent: 'Robot learning' }, compatibility_json: {}, follow_state: { intent: 'following', phase: 'scheduled' } }] })
     if (path === `/spaces/${spaceId}/reading`) {
       const q = url.searchParams.get('q')?.toLowerCase(), topic = url.searchParams.get('topic')
@@ -204,7 +204,7 @@ test('Journey 1 — search, topic, keyboard, read, next and back: the list keeps
     // Search and topic filter first (plan journey 1); both are server queries kept in the address.
     await page.goto(`${baseUrl}/spaces/${spaceId}/library/reading`)
     await page.locator('[data-reading-row]').first().waitFor()
-    await page.getByRole('textbox', { name: /Search this list/ }).fill('item-1')
+    await page.getByRole('textbox', { name: /^Search titles, summaries/ }).fill('item-1')
     await page.getByRole('button', { name: 'Search', exact: true }).click()
     await page.waitForURL(/q=item-1/)
     await page.getByRole('button', { name: 'Topic' }).click()
@@ -555,6 +555,8 @@ for (const width of [320, 390, 1280]) {
       assert.match(await dialog.innerText(), /current version is kept/)
       await dialog.getByRole('button', { name: 'Show as Markdown' }).click()
       await page.locator('.reader-surface h1').waitFor()
+      // The dialog's shade fades out over the text; pixels are measured only once it is gone.
+      await dialog.waitFor({ state: 'hidden' })
       assert.equal(requests, 1)
       // The request names the version that was shown.
       assert.deepEqual(asked, { syntax: 'markdown', artifact_id: 'art-literal', source_snapshot_id: null })
@@ -1451,7 +1453,7 @@ test('Topic analysis waits for authorized settings and refreshes finished rounds
    await details.getByText(zh?'检查完成':'Check complete',{exact:true}).waitFor({timeout:12000})
    assert.equal(reads,2);assert.equal(writes,0);assert.equal(await details.evaluate(el=>el.scrollWidth>el.clientWidth+1),false)
    await page.screenshot({path:join(output,`${tag}-complete.png`),animations:'disabled'})
-   retryMode=true;await page.goto(`${baseUrl}/spaces/${spaceId}/projects/layout-project/sources`)
+   retryMode=true;await page.goto(`${baseUrl}/spaces/${spaceId}/projects/layout-project/sources?tab=overview`)
    await page.getByRole('link',{name:zh?'前往主题处理':'Open topic to resolve',exact:true}).waitFor()
    assert.equal(await page.getByRole('button',{name:zh?'仅重试组合':'Retry composition only',exact:true}).count(),0)
    await page.screenshot({path:join(output,`${tag}-overview-blocked.png`),animations:'disabled'})
@@ -1482,7 +1484,7 @@ test('Composition retries only its own failure and reports queued and completed 
   }}
   const page=await newPage(fixture,{width,theme,locale}),tag=`${width}-${theme}-${locale}`
   try{
-   await page.goto(`${baseUrl}/spaces/${spaceId}/projects/layout-project/sources`)
+   await page.goto(`${baseUrl}/spaces/${spaceId}/projects/layout-project/sources?tab=overview`)
    const retry=page.getByRole('button',{name:zh?'仅重试组合':'Retry composition only',exact:true});await retry.waitFor();await retry.scrollIntoViewIfNeeded()
    await page.screenshot({path:join(output,`${tag}-composition-failed.png`),animations:'disabled'})
    await retry.click();await page.getByText(zh?'组合任务已排队。':'Composition is queued.',{exact:true}).waitFor();assert.equal(await retry.count(),0)
@@ -1511,7 +1513,7 @@ test('Analysis without a result keeps its existing retry stable across collapse 
   }}
   const page=await newPage(fixture,{width,theme,locale}),tag=`${width}-${theme}-${locale}`
   try{
-   await page.goto(`${baseUrl}/spaces/${spaceId}/projects/layout-project/sources`)
+   await page.goto(`${baseUrl}/spaces/${spaceId}/projects/layout-project/sources?tab=overview`)
    await page.getByText(zh?'收集已完成，当前没有分析结果。':'Collection is complete. No analysis result is currently available.',{exact:true}).waitFor()
    assert.equal(await page.getByText(zh?'受阻':'Blocked',{exact:true}).count(),0)
    await page.screenshot({path:join(output,`${tag}-overview.png`),animations:'disabled'})
@@ -1537,12 +1539,14 @@ test('Overview sections stay concise and full analyses return to the same topic 
   const sections=goals.slice(0,3).map((g,n)=>({goal_id:g.id,published_at:now,purpose_text:'Frozen purpose for '+g.id,visibility:'visible',briefing:{id:'brief-'+n,status:'ready',scope_type:'project',visibility:'visible',comparison:'baseline',outcome:'briefing',context_outdated:false,hidden_units:0,topic:{quick_line:'REDUNDANT OVERVIEW TEXT',summary:'已有产品开始将任务、资料和执行记录整合到同一个工作区。The retained evidence supports a comparison of workspace design; production reliability remains unmeasured.',stop_reason:'Synthetic evidence only.'},overview:{text:'Complete retained analysis '+g.id,refs:['S1']},
    highlights:[0,1,2,3].map(index=>({index,title:['工作区导航 / Workspace navigation','执行可见性 / Execution visibility','资料关联 / Material links','Hidden fourth finding'][index],what_changed:'这项发现来自保留的产品资料，需要结合实际使用场景判断。This finding comes from retained product material; its effect on this Project is still uncertain.',refs:['S1'],rests_on_unverified:index===0,statements:[],novelty:'baseline',importance:'high',source_domains:1,why_it_matters:'Relates to the configured purpose.',impact:{assessment:'insufficient_context',text:'No production measurements.',context_refs:[]},suggested_action:'watch'})),
    evidence:[{key:'S1',title:'Exact retained source',source_item_id:'item-3',original_snapshot_id:'original-v1',source_domain:'example.test',delta_class:'unknown_time',lenses:[{kind:'following',label:'OLD RAW CONVERSATION — retry again'}],unverified:true}],context:[],open_questions:[],coverage:{included:3,complete:true}}}))
+  // Each older edition has its own finding, so the one still on screen cannot pass for the one asked for.
+  const editionSection=title=>({...sections[0],briefing:{...sections[0].briefing,highlights:[{...sections[0].briefing.highlights[0],title}]}})
   const today=now.slice(0,10),previous=new Date(Date.parse(now)-86400000).toISOString().slice(0,10)
   const value={date:today,today,timezone:'UTC',latest:{id:'edition-1',edition_date:today,timezone:'UTC',day_revision:2,revision:2,created_at:now,sections},history:[{id:'edition-early',revision:1,day_revision:1,created_at:now,edition_date:today}],composition_status:'waiting_for_analysis',rounds:[{goal_id:'topic-b',status:'blocked',error_code:'briefing_output_invalid',coverage:{complete:true}},{goal_id:'topic-d',status:'awaiting_analysis',error_code:null,coverage:{complete:true}}]}
   const fixture={...base,route:async route=>{
    const path=new URL(route.request().url()).pathname.replace('/api/v1','');if(route.request().method()!=='GET')writes++
    if(path.endsWith('/reading-compositions/history')){const cursor=new URL(route.request().url()).searchParams.get('cursor');return route.fulfill({json:{items:cursor?[{id:'previous-day',kind:'edition',date:previous,revision:1,created_at:now}]:[{id:'edition-early',kind:'edition',date:today,revision:1,created_at:now}],next_cursor:cursor?null:'older'}})}
-   if(path.startsWith(`/spaces/${spaceId}/projects/layout-project/reading-compositions`)){if(path.includes('/export'))exports.push(path);const older=path.includes('previous-day'),early=path.includes('edition-early');return route.fulfill({json:older||early?{...value,date:older?previous:today,latest:{...value.latest,id:older?'previous-day':'edition-early',edition_date:older?previous:today,day_revision:1,sections:sections.slice(0,1)},history:[{id:older?'previous-day':'edition-early',day_revision:1,created_at:now}],rounds:[]}:value})}
+   if(path.startsWith(`/spaces/${spaceId}/projects/layout-project/reading-compositions`)){if(path.includes('/export'))exports.push(path);const older=path.includes('previous-day'),early=path.includes('edition-early');return route.fulfill({json:older||early?{...value,date:older?previous:today,latest:{...value.latest,id:older?'previous-day':'edition-early',edition_date:older?previous:today,day_revision:1,sections:[editionSection(older?'Finding kept from the previous day':'Finding kept from the early edition')]},history:[{id:older?'previous-day':'edition-early',day_revision:1,created_at:now}],rounds:[]}:value})}
    if(path==='/sources/goals')return route.fulfill({json:{goals}})
    if(path==='/projects/layout-project')return route.fulfill({json:{id:'layout-project',space_id:spaceId,name:'Layout Project',status:'active'}})
    if(path==='/projects/layout-project/overview')return route.fulfill({json:{attention:[]}})
@@ -1553,7 +1557,7 @@ test('Overview sections stay concise and full analyses return to the same topic 
   }}
   const page=await newPage(fixture,{width,theme,locale}),tag=`${width}-${theme}-${locale}`
   try{
-   await page.goto(`${baseUrl}/spaces/${spaceId}/projects/layout-project/sources`)
+   await page.goto(`${baseUrl}/spaces/${spaceId}/projects/layout-project/sources?tab=overview`)
    const overview=page.locator('[data-reading-overview]'),topics=overview.locator('[data-topic-overview]'),entry=topics.nth(1).getByRole('link',{name:zh?'阅读完整分析':'Read full analysis',exact:true})
    await entry.waitFor();await page.evaluate(()=>document.fonts.ready);await settle(page)
    assert.equal(await topics.count(),4);assert.equal(await overview.locator('details').count(),0);assert.equal(await overview.getByText('REDUNDANT OVERVIEW TEXT').count(),0);assert.equal(await overview.getByText('Hidden fourth finding').count(),0)
@@ -1577,10 +1581,11 @@ test('Overview sections stay concise and full analyses return to the same topic 
    await entry.click();await report.waitFor();await page.goBack();await overview.waitFor();assert.equal(await entry.evaluate(el=>el===document.activeElement),true)
    const source=topics.first().getByRole('link',{name:zh?'查看来源：Exact retained source':'View source: Exact retained source',exact:true}).first();assert.ok(new URL(await source.getAttribute('href'),baseUrl).searchParams.get('version')==='original-v1')
    await overview.getByRole('button',{name:zh?'历史与归档':'History & archive',exact:true}).click();await page.getByRole('dialog').getByRole('link').waitFor();await page.screenshot({path:join(output,`${tag}-daily-history.png`),animations:'disabled'})
-   await page.getByRole('dialog').getByRole('link').click();await overview.getByText(zh?/历史版本 · 只读/:/Historical · read only/).waitFor();assert.equal(await topics.count(),1)
-   await overview.getByRole('button',{name:zh?'历史与归档':'History & archive',exact:true}).click();await page.getByRole('button',{name:zh?'更早记录':'Older records',exact:true}).click();const earlier=page.getByRole('dialog').getByRole('link');await earlier.waitFor();await earlier.click();await page.waitForURL(url=>url.searchParams.get('date')===previous)
-   // The earlier day's edition is read after navigation; wait for it to render before counting.
-   await page.waitForFunction(()=>document.querySelectorAll('[data-reading-overview] [data-topic-overview]').length>0);await settle(page);assert.equal(await topics.count(),1);assert.equal(await overview.getByText(/did not pass format/).count(),0)
+   await page.getByRole('dialog').getByRole('link').click();await overview.getByText(zh?/历史版本 · 只读/:/Historical · read only/).waitFor()
+   await topics.getByText('Finding kept from the early edition',{exact:true}).waitFor();assert.equal(await topics.count(),1)
+   await overview.getByRole('button',{name:zh?'历史与归档':'History & archive',exact:true}).click();await page.getByRole('button',{name:zh?'更早记录':'Older records',exact:true}).click();const earlier=page.getByRole('dialog').getByRole('link');await earlier.waitFor()
+   await earlier.click();await page.waitForURL(url=>url.searchParams.get('date')===previous)
+   await topics.getByText('Finding kept from the previous day',{exact:true}).waitFor();assert.equal(await overview.getByText('Finding kept from the early edition').count(),0);assert.equal(await topics.count(),1);assert.equal(await overview.getByText(/did not pass format/).count(),0)
    await page.screenshot({path:join(output,`${tag}-previous-day.png`),animations:'disabled',fullPage:true})
    assert.equal(writes,0);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)
   }finally{await page.context().close()}

@@ -7,9 +7,9 @@ import {runLocationGit} from '@rainver/folder-read';
 import {configDir} from './config.js';
 import {captureWorkspaceTree} from './gitDiff.js';
 import {executionWorkspacePath} from './executionWorkspace.js';
-import {leaseOwnedByRun,isLeaseBusy} from './locationLease.js';
+import {leaseOwnedByRun} from './locationLease.js';
 import {workspaceWorktreeKey,workspaceRunKey} from './worktreeIdentity.js';
-import {checkLocationRepository,gitOrThrow,isAncestor,readJson,writeCommit,taskBranchRef,taskLeaseKey,withTaskHeld,useTaskWorktree,isTaskWorktreeInUse,WORKTREE_TIMEOUT_MS} from './taskWorktree.js';
+import {checkLocationRepository,gitOrThrow,isAncestor,readJson,writeCommit,taskBranchRef,taskLeaseKey,withTaskHeld,tryUseTaskWorktree,isTaskBusy,WORKTREE_TIMEOUT_MS} from './taskWorktree.js';
 import {mergeTrees,publishWorkspaceCommit,overlappingLocalChanges} from './taskMerge.js';
 import {localPublicationJournalPath,readLocalPublication} from './localChangeReconciliation.js';
 import {assertChainUnchanged,assertPublicationTarget,freezePublicationChain,writeMergeCommit,type FrozenChain} from './publicationChain.js';
@@ -59,8 +59,9 @@ export async function executeNativeWorkspaceIntegration(locationRoot:string|null
  }
  if(!leaseOwnedByRun(lease,frame.run_id))return fail('native_integration_run_not_active');
  if(active.has(lease))return fail('task_busy');
+ const release=tryUseTaskWorktree(lease);
+ if(!release)return fail('task_busy');
  active.add(lease);
- const release=useTaskWorktree(lease);
  try{
   // A second request cannot race preparation/publication. Maintenance and restart
   // also see this short operation; the Agent keeps its original exclusive lease.
@@ -324,7 +325,7 @@ export async function executeNativeWorkspaceIntegration(locationRoot:string|null
      const targetKey=workspaceWorktreeKey(frame.target_workspace);
      if(frame.target_workspace.integration_id||frame.target_ref!==taskBranchRef(targetKey)||targetKey===key)return fail('native_parent_target_mismatch');
      targetLease=taskLeaseKey(locationId,targetKey);
-     if(isLeaseBusy(targetLease)||isTaskWorktreeInUse(targetLease))return fail('task_busy');
+     if(isTaskBusy(targetLease))return fail('task_busy');
      targetRoot=await executionWorkspacePath(locationRoot,locationId,frame.target_workspace);
     }
     const published=await publishWorkspaceCommit(repo,locationId,key,empty.main_branch,stored.onto,candidate,{targetRoot,leaseKey:targetLease,canPublish:()=>leaseOwnedByRun(lease,frame.run_id!)});

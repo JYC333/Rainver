@@ -2,9 +2,7 @@ import type { WechatReplyModel } from "@rainver/protocol";
 import { sql } from "drizzle-orm";
 import { boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, timestamp, unique, varchar } from "drizzle-orm/pg-core";
 import { users } from "./auth.js";
-import { projects } from "./projects.js";
-import { sessions } from "./sessions.js";
-import { roomQueuedMessages } from "./roomDiscussions.js";
+import { projects, roomQueuedMessages, sessions } from "./coreSchemaTables.js";
 
 export const personalNotificationConnectors = pgTable("personal_notification_connectors", {
   userId: varchar("user_id", { length: 36 }).notNull().references(() => users.id, { onDelete: "cascade" }),

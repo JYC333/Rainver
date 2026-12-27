@@ -1,9 +1,8 @@
 import { pgTable, index, uniqueIndex, check, foreignKey, varchar, integer, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
-import { runs } from "./runs.js";
+import { projects, runs } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
 
 /**
  * Data-side consent for an Agent to reach personal or sensitive plugin data
@@ -44,7 +43,8 @@ export const pluginDataGrants = pgTable("plugin_data_grants", {
 	 */
 	connectionId: varchar("connection_id", { length: 36 }),
 	connectionGeneration: integer("connection_generation"),
-	/** `project` scope only: what the consent is for (`on_demand_read`). */
+	/** `project` scope only: what the consent is for. `on_demand_read`: reading into a conversation of the Project. `owner_only_read`: the same
+	 * while the owner alone reads the conversation, which comes with the connection. `project_results`: what is organised from the mail may be the Project's. */
 	purpose: varchar({ length: 32 }),
 	/**
 	 * A task's own consent (ADR 0039 §3): the Gmail digest it authorizes, so several independent digests of one Project,
@@ -81,7 +81,7 @@ export const pluginDataGrants = pgTable("plugin_data_grants", {
 			AND ((scope = 'run' AND target_run_id IS NOT NULL) OR (scope = 'background' AND target_run_id IS NULL AND toolset = 'read')))
 		OR (data_class = 'sensitive' AND scope = 'project' AND data_owner_user_id IS NOT NULL AND data_owner_user_id = granted_by_user_id AND toolset = 'read'
 			AND target_run_id IS NULL AND expires_at IS NULL AND plugin_id LIKE 'core:%' AND project_id IS NOT NULL AND connection_id IS NOT NULL
-			AND connection_generation IS NOT NULL AND connection_generation >= 1 AND purpose IS NOT NULL AND purpose IN ('on_demand_read', 'daily_digest', 'rule_digest', 'application_update'))`),
+			AND connection_generation IS NOT NULL AND connection_generation >= 1 AND purpose IS NOT NULL AND purpose IN ('on_demand_read', 'owner_only_read', 'project_results', 'daily_digest', 'rule_digest', 'application_update'))`),
 	// A task's consent is a Project consent of a scheduled Gmail purpose; the reusable on-demand read consent has no task.
 	check("ck_plugin_data_grants_subject", sql`subject_id IS NULL OR (scope = 'project' AND purpose IS NOT NULL AND purpose IN ('daily_digest', 'rule_digest', 'application_update'))`),
 	check("ck_plugin_data_grants_binding", sql`scope = 'project' OR (project_id IS NULL AND connection_id IS NULL AND connection_generation IS NULL AND purpose IS NULL)`),

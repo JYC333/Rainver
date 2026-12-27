@@ -203,8 +203,8 @@ over-permissive security UI.
   Prompt text grants no authority.
 - In [`runtime.execute` requests](../.agent/modules/policy.md#wired-enforcement-points),
   Run execution and automation preflight omit both `tool_name` and
-  `agent_tool_permissions`. For `agent.wait_for_results`, `agent.list_runs`
-  and `agent.cancel_run`, the Room dispatcher passes the System Action ID
+  `agent_tool_permissions`. For `agent.wait_for_results`, `agent.list_runs`,
+  `agent.cancel_run` and `agent.message_run`, the Room dispatcher passes the System Action ID
   as `tool_name` via `declared_resource` but omits `agent_tool_permissions`.
   [`ruleToolPermission`](../.agent/modules/policy.md#stateless-engine-rules)
   makes no decision on any of these paths. `agent.delegate` uses `run.spawn_child`.

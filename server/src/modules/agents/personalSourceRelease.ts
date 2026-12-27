@@ -1,3 +1,5 @@
+import { grantGenerationSql, itemGenerationSql } from "../access/contentGenerationSql.js";
+import { noteAgentReadableIds } from "../access/noteAgentPrivacy.js";
 import { pluginRoleRootGrants } from "../agentRoles/rolePointer.js";
 import { readableProjectFolders } from "../projectFolders/releaseGate.js";
 import { readableRoomConversationRoots } from "../rooms/releaseGate.js";
@@ -8,11 +10,9 @@ import { readableCalendarEventIds } from "../calendar/releaseGate.js";
 import { pluginOfAgentRole } from "../plugins/agentRoleAdmission.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import type { ServerConfig } from "../../config.js";
-import { domainRunLevel, domainRunProviders, type AgentRunRecord, type RunRecord } from "../runs/repository.js";
-import {
-  holdMaterializedObjects, lineageSpaceObjects, objectSourceLineage, sourcedObjectKey,
-  type ObjectSourceLineage, type ResolvedObjectSourceLineage, type SourcedObjectRef,
-} from "../retrieval/objectSourceConnections.js";
+import { domainRunLevel, type AgentRunRecord, type RunRecord } from "../runs/repository.js";
+import { domainRunProviders } from "../runs/runAccessProjection.js";
+import { holdMaterializedObjects, lineageSpaceObjects, objectSourceLineage, sourcedObjectKey, type ObjectSourceLineage, type ResolvedObjectSourceLineage, type SourcedObjectRef } from "../retrieval/objectLineageRead.js";
 import { canAccessProject } from "../memory/projectAccess.js";
 import { lockReaderProjectMembers, lockReaderRooms, readableProjectIds } from "../access/readerAuthority.js";
 import {
@@ -35,11 +35,12 @@ import { providerProxyLeases, type ProviderProxyLeaseRegistry } from "../provide
 import { providerNetworkBinding } from "../networkProfiles/repository.js";
 import type { SourceRelease, WithheldReason } from "./personalAccountDelivery.js";
 import {
-  OWN_CONTENT_ROOT_TABLES, directContentRootGrants, grantGenerationSql, internalOriginGenerations, isDirectContentRootType,
-  itemGenerationSql, lockInternalOrigins, lockOwnGated, originsGeneration,
+  OWN_CONTENT_ROOT_TABLES, directContentRootGrants, internalOriginGenerations, isDirectContentRootType,
+  lockInternalOrigins, lockOwnGated, originsGeneration,
 } from "./directContentRoots.js";
 import { relationRootGrants } from "./relationRoots.js";
 import { readableTaskInquiryLinks, taskInquiryLinkKey, type TaskInquiryLink } from "../inquiry/taskLinkReleaseGate.js";
+import { isRecord } from "../routeUtils/values.js";
 
 /**
  * What one Space's released rows carried into a model context, beyond the
@@ -849,8 +850,6 @@ export function serializeSourceDependencies(dependencies: SourceDependencies): R
   };
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === "object" && !Array.isArray(value);
 const stringList = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === "string") ? value as string[] : null;
 const isRoot = (value: unknown): value is DeliveredRoot => isRecord(value)
   && typeof value.resource_type === "string" && typeof value.id === "string"
@@ -1457,6 +1456,9 @@ async function deliveredRootsUnreadable(
     for (const root of owned) if (!rootGrantHolds(root, now.get(sourcedObjectKey(root)))) failed.add(rootKey(root));
     for (const root of bareObjects) if (!now.has(sourcedObjectKey(root))) failed.add(rootKey(root));
   }
+  const noteRoots = roots.filter(root => root.resource_type === "space_object" || root.resource_type === "note");
+  const allowedNotes = await noteAgentReadableIds(db, spaceId, noteRoots.map(root => root.id), true, lock);
+  for (const root of noteRoots) if (!allowedNotes.has(root.id)) failed.add(rootKey(root));
   // A discussion thread and a comment of one an annotation's discussion read gave (`reader.annotations.threads`), after
   // the annotations they are on (held above, as their writers take the annotation first): the thread still not archived
   // and the comment still active in it, each at the generation it was given under (`readableReaderDiscussionRoots`; one

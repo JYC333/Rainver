@@ -21,7 +21,7 @@ import {
 } from "./memoryApplyRepository.js";
 import { PgMemoryProposalRepository } from "./proposalRepository.js";
 import { hasProjectBoundRead, hasSensitivePluginRead, readRunContextTaint } from "../runs/contextTaint.js";
-import { projectBoundConsentIds } from "../plugins/coreDataTools.js";
+import { projectBoundConsentIds } from "../plugins/coreDataToolDescriptors.js";
 import { personalContextHoldsOtherSpaces } from "../agents/personalModelSources.js";
 
 /**

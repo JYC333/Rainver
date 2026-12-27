@@ -1,3 +1,4 @@
+import {materialItemContext} from './itemAuthority.js';
 import {deepReadOf} from '../deepReading/contract.js';
 import {z} from 'zod';
 import {createHash} from 'node:crypto';
@@ -12,8 +13,13 @@ import {sourceRetrievalRegistry} from '../retrievalAdapter.js';
 import {sourceItemFullContentReadClause} from '../sourceItemAccess.js';
 import {assertReadingRunEgress} from '../readingMethods/context.js';
 import {agentReadingPolicy} from './policy.js';
-import {assertItemProcessingDispatch,materialItemContext,lockMaterialReadingMutation} from './items.js';
+import { assertItemProcessingDispatch, lockMaterialReadingMutation } from "./itemDispatchAuthority.js";
 import {materialRunExpired} from './executionBudget.js';
+import {sharedOriginalVersions} from '../retainedOriginals.js';
+import {supersededByPdfSql} from '../pdfOriginals.js';
+
+/** One read of the Run's own original; a full paper fits in a few of its twelve calls. */
+const ORIGINAL_WINDOW_CHARACTERS=24000;
 
 export interface ReadingHistoryRef {item_id:string;artifact_id:string;content_hash:string;snapshot_id?:string}
 const historyRefs=z.array(z.object({item_id:z.string().min(1).max(64),artifact_id:z.string().min(1).max(64),content_hash:z.string().min(1).max(128),snapshot_id:z.string().min(1).max(64).optional()}).strict()).max(16);
@@ -89,7 +95,15 @@ export async function investigateMaterial(config:ServerConfig,run:RunRecord,raw:
     }catch(error){if(error instanceof HttpError&&[403,404,409].includes(error.statusCode))continue;throw error;}
    }
    state.searches++; result={items,coverage:'Bounded indexed Source search; not a whole-library scan. Empty means no eligible match in this search, not an empty library.'};
+  }else if(input.operation==='read'&&input.item_id===context.item_id){
+   // The Run's own frozen original, by its exact version: later text of the material is never mixed in.
+   const frozen=deepReadOf(live)?.original;if(!frozen)throw new HttpError(404,'No retained original was frozen for this Run');
+   const original=(await sharedOriginalVersions(tx,run.space_id,[run.instructed_by_user_id!],{snapshotIds:[frozen.snapshot_id],fullText:true})).find(o=>o.item_id===context.item_id&&o.artifact_id===frozen.artifact_id&&o.content_hash===frozen.content_hash);
+   if(!original)throw new HttpError(403,'Frozen original no longer readable');
+   const offset=input.offset??0,end=offset+ORIGINAL_WINDOW_CHARACTERS;
+   result={item_id:context.item_id,snapshot_id:original.snapshot_id,source_uri:original.source_uri,offset,text:original.plain_text.slice(offset,end),total_characters:original.plain_text.length,next_offset:end<original.plain_text.length?end:null,provenance:'frozen_original'};
   }else if(input.operation==='read'){
+   if(input.offset)throw new HttpError(422,'offset applies only to this Run\'s own original');
    if(!state.refs.some(r=>r.item_id===input.item_id))throw new HttpError(403,'Read a candidate from this Run history search first');
    if(!state.read_ids.includes(input.item_id)&&state.read_ids.length>=5)throw new HttpError(429,'At most five retained history documents');
    const doc=await historyDocument(tx,config,live,context.item_id,input.item_id);
@@ -97,7 +111,8 @@ export async function investigateMaterial(config:ServerConfig,run:RunRecord,raw:
    for(const dependency of doc.dependencies)if(!state.refs.some(r=>r.artifact_id===dependency.artifact_id))state.refs.push(dependency);
    if(state.refs.length>16)throw new HttpError(403,'History dependency scope is too large');
    if(!state.read_ids.includes(input.item_id))state.read_ids.push(input.item_id);
-   result={item_id:input.item_id,title:doc.title,source_uri:doc.source_uri,text:doc.plain_text.slice(0,12000),truncated:doc.plain_text.length>12000,provenance:doc.reading_info,read_status:'unknown',acceptance_status:'unknown'};
+   const outdated=(await tx.query<{outdated:boolean}>(`SELECT ${supersededByPdfSql('$1::varchar','$2::varchar','$3::varchar')} AS outdated`,[run.space_id,input.item_id,doc.artifact_id])).rows[0]?.outdated;
+   result={item_id:input.item_id,title:doc.title,source_uri:doc.source_uri,text:doc.plain_text.slice(0,12000),truncated:doc.plain_text.length>12000,...(outdated?{version_note:'A newer PDF of this material is saved without extracted text; this is text of an earlier version.'}:{}),provenance:doc.reading_info,read_status:'unknown',acceptance_status:'unknown'};
   }else{
    const issues=[];
    if(!state.searches)issues.push('Search retained history first; an empty eligible result is acceptable.');

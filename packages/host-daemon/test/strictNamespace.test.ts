@@ -115,6 +115,22 @@ describe("the strict-mode namespace", () => {
     expect(order.indexOf("/tools/opencode")).toBeLessThan(order.indexOf("/tools/opencode/home"));
   });
 
+  it("mounts what the caller found at a path, wherever a link there leads by now", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "strict-source-")));
+    try {
+      const [link, found, later] = ["link", "found", "later"].map((name) => join(root, name)) as [string, string, string];
+      await symlink(later, link);
+      const mounts = (access: "read_only" | "read_write", ...visible: string[]) => buildStrictNamespaceCommand({
+        ...base, binds: [{ path: link, access }, { path: link, source: found, access }, ...visible.map((path) => ({ path, access: "read_only" as const }))],
+      }).args.join(" ");
+      expect(mounts("read_only", later)).toContain(`--ro-bind ${found} ${link}`);
+      expect(mounts("read_write", later)).toContain(`--bind ${found} ${link}`);
+      expect(mounts("read_only", found, later)).toContain(`--symlink ${found} ${link}`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps a bound executable alias a link to its visible real path, so siblings resolve beside it", async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "strict-alias-")));
     try {
@@ -157,6 +173,49 @@ describe("the strict-mode namespace", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("makes such a link to what the system finds, not to what its text names, unless the caller says what it leads to", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "strict-alias-")));
+    try {
+      const [found, named, alias] = ["real/release", "release", "alias"].map((name) => join(root, name)) as [string, string, string];
+      for (const directory of [found, named, join(root, "real/sub")]) await mkdir(directory, { recursive: true });
+      for (const directory of [found, named]) await writeFile(join(directory, "tool"), "");
+      await symlink("real/sub", join(root, "mid"));
+      await symlink("mid/../release/tool", alias);
+      const link = (source?: string) => {
+        const { args } = buildStrictNamespaceCommand({ ...base, binds: [{ path: alias, ...(source ? { source } : {}) }, { path: found }, { path: named }].map((bind) => ({ ...bind, access: "read_only" as const })) });
+        return args.slice(args.indexOf("--symlink"), args.indexOf("--symlink") + 3);
+      };
+      expect(link()).toEqual(["--symlink", join(found, "tool"), alias]);
+      expect(link(join(named, "tool"))).toEqual(["--symlink", join(named, "tool"), alias]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("has the links and empty directories it is given where nothing is mounted, and mounts a bind where such a link leads", () => {
+    const { args } = buildStrictNamespaceCommand({
+      ...base,
+      isolation: { ...base.isolation, sandbox_mode: "read_only" },
+      cwd: "/names/owner/project",
+      binds: [{ path: "/data/tool", access: "read_only" }, { path: "/names/owner/run", access: "read_write" }],
+      links: [
+        { path: "/names", target: "data/../data/names" }, { path: "/bin", target: "usr/bin" }, { path: "/sbin", target: "elsewhere" },
+        { path: "/data/tool/alias", target: "../other" }, { path: "/etc/alternatives/tool", target: "/data/tool/run" },
+      ],
+      directories: ["/data/sub", "/data", "/data/tool", "/data/tool/inner", "/usr/lib", "/data/sub"],
+    });
+    const mounted = binds(args), made = (option: string, count: number) => args.flatMap((arg, i) => (arg === option ? [args.slice(i + 1, i + 1 + count)] : []));
+    expect(mounted.get("/data/names/owner/project")).toBe("read_only");
+    expect(mounted.get("/data/names/owner/run")).toBe("read_write");
+    expect([...mounted.keys()].filter((path) => path.startsWith("/names"))).toEqual([]);
+    // `/bin` is then a link too, as `/usr` is mounted, and `/sbin` is not, as nothing else has what is in it.
+    expect(mounted.has("/bin")).toBe(false);
+    expect(mounted.get("/sbin")).toBe("read_only");
+    expect(made("--symlink", 2)).toEqual([["data/../data/names", "/names"], ["usr/bin", "/bin"]]);
+    expect(made("--dir", 1)).toEqual([["/data/sub"]]);
+    expect(args[args.indexOf("--chdir") + 1]).toBe("/names/owner/project");
   });
 
   it("sets HOME to the namespace's own home and marks the Run as already isolated", () => {
@@ -291,7 +350,7 @@ describe("planning a strict launch", () => {
   });
 
   it('rejects whole-HOME runtime and CA roots in the personal read plan',()=>{
-    for(const overrides of [{runtimeRoot:'/owner'},{readOnlyExecutables:['/owner']}]){
+    for(const overrides of [{runtimeRoot:'/owner'},{readOnlyExecutables:[{path:'/owner'}]}]){
       expect(()=>plan({personalAmbient:{HOME:'/owner'},...overrides})).toThrow(/expose a login HOME/);
     }
   });

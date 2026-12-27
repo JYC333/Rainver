@@ -5,9 +5,10 @@ import type {Queryable} from '../routeUtils/common.js';
 import {hidden, OperationRefusal} from '../systemActions/operations/errors.js';
 import {assertProjectReadableLocked, canReadProject, canWriteProject, isProjectOwnerLevel, lockProjectAudience} from '../projects/access.js';
 import {getOfficialPlugin} from './registry.js';
-import {lockRoomExecutionAuthority, roomAgentUseSql, runExecutionPlacement} from '../rooms/agentUsageSql.js';
+import { lockRoomExecutionAuthority } from "../rooms/agentUsageSql.js";
+import { roomAgentUseSql, runExecutionPlacement } from "../access/roomExecutionAccess.js";
 import {roomConversationAudienceSql} from '../access/contentAccessSql.js';
-import {operationPackageFacts, operationPackages} from './operationRegistry.js';
+import {operationPackageFacts, operationPackages} from './registry.js';
 import {lockOperationPluginScope, operationPluginEnabled} from './operationEnablement.js';
 
 /**
@@ -75,7 +76,7 @@ const archived = () => new OperationRefusal(409, 'plugins', 'Project is archived
  *   for a query, and reads and writes the active Project for a command.
  * - The binding is `bound` now. Plugin enablement is the caller's separate check.
  */
-export async function assertPluginProjectTarget(db: Queryable, manifest: PluginOperationManifest, actor: OperationActor, projectId: unknown, kind: 'query' | 'command', options: {lockBinding?: boolean} = {}): Promise<void> {
+export async function assertPluginProjectTarget(db: Queryable, manifest: PluginOperationManifest, actor: OperationActor, projectId: unknown, kind: 'query' | 'command', options: {lockBinding?: boolean; ruleWrite?: boolean} = {}): Promise<void> {
   const person = actor.on_behalf_of_user_id;
   if (typeof projectId !== 'string' || !projectId || !person) throw hidden();
   if (actor.principal.kind === 'agent') {
@@ -93,11 +94,13 @@ export async function assertPluginProjectTarget(db: Queryable, manifest: PluginO
   // Unlocked first: a person who cannot reach the Project never waits on (or blocks) its row.
   if (!await canReadProject(db, actor.space_id, projectId, person)) throw hidden();
   if (kind === 'command') {
-    if (!await canWriteProject(db, actor.space_id, projectId, person)) throw hidden();
+    // `ruleWrite`: a Project rule's own Run writing its results on the offer it runs on (ADR 0040 §1), already admitted by
+    // its work authority; its mailbox owner (the Run's person) then needs to read the Project, never to edit it.
+    if (!options.ruleWrite && !await canWriteProject(db, actor.space_id, projectId, person)) throw hidden();
     const status = (await db.query<{status: string}>('SELECT status FROM projects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL FOR UPDATE', [projectId, actor.space_id])).rows[0]?.status;
     if (!status) throw hidden();
     await assertProjectReadableLocked(db, actor.space_id, projectId, person).catch(() => { throw hidden(); });
-    if (!await canWriteProject(db, actor.space_id, projectId, person, {lockAuthority: true})) throw hidden();
+    if (!options.ruleWrite && !await canWriteProject(db, actor.space_id, projectId, person, {lockAuthority: true})) throw hidden();
     if (status !== 'active') throw archived();
   }
   if (!await isPluginProjectBound(db, manifest.id, actor.space_id, projectId, kind === 'command' || options.lockBinding)) throw hidden();

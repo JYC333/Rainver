@@ -120,6 +120,6 @@ export function phdWorkbench(locale, { canWrite = true } = {}) {
   cards: cards.map(card => ({ risk_level: 'low', start_after: null, updated_at: stamp(-1), completed_at: null, column_key: 'ready', responsible: { kind: 'user', id: user.id, display_name: user.name }, active_run_count: 0,
     latest_run_status: null, evaluation_recommendation: null, blocked_reason: null, completion: { ok: false, missing: [] }, ...card })),
   updates: [], conversations: [], events: [] }
-  const fixture = { project, records, writes, bound: true, options: { plugins: { plugins: { [phdPluginId]: { enabled: true, visible: true } } }, projects: { phd: project }, data: { [id]: data }, extra } }
+  const fixture = { project, records, writes, bound: true, options: { plugins: { [phdPluginId]: { enabled: true, visible: true } }, projects: { phd: project }, data: { [id]: data }, extra } }
   return fixture
 }

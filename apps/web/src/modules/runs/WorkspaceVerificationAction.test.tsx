@@ -70,3 +70,49 @@ it('queues the exact native batch without sending a message and reuses the key a
  expect(roomsApi.sendMessage).not.toHaveBeenCalled()
  expect(agentsApi.chat).not.toHaveBeenCalled()
 });
+
+it.each([true,false])('chooses Git checks from the merge button without saving a policy (keep choice %s)',async keep=>{
+ vi.mocked(queryOperation).mockResolvedValue({status:'succeeded',data:{revision:7,can_retry:true,state:'open'}} as never)
+ vi.mocked(callOperation).mockResolvedValueOnce({status:'succeeded',data:{state:'integrating'}} as never)
+ render(<WorkspaceVerificationAction changeSetId="saved" label="Merge" options={{default_mode:'inherit',affected:false,full:false,after_merge:false}}/>)
+ const trigger=screen.getByRole('button',{name:'Checks for this merge'})
+ expect(trigger).toHaveTextContent('Folder defaults')
+ fireEvent.click(trigger)
+ expect(screen.queryByRole('option',{name:'Affected tests'})).toBeNull()
+ fireEvent.click(screen.getByRole('option',{name:'Git checks'}))
+ expect(trigger).toHaveTextContent('Git checks')
+ if(!keep){
+  fireEvent.click(trigger)
+  fireEvent.click(screen.getByRole('option',{name:'Folder defaults'}))
+ }
+ expect(callOperation).not.toHaveBeenCalled()
+ fireEvent.click(screen.getByRole('button',{name:'Merge'}))
+ await screen.findByRole('status')
+ expect(callOperation).toHaveBeenCalledExactlyOnceWith('workspace.change.complete',{
+  change_set_id:'saved',background:true,expected_revision:7,summary:'Merge saved changes',...(keep?{merge_mode:'quick'}:{})
+ },expect.any(String),expect.anything())
+})
+
+it('shows deferred checks only when the click does not already include them',()=>{
+ render(<WorkspaceVerificationAction changeSetId="saved" label="Merge" options={{default_mode:'quick',affected:false,full:true,after_merge:true}}/>)
+ expect(screen.getByText(/two minutes after the last merge/)).toBeInTheDocument()
+ fireEvent.click(screen.getByRole('button',{name:'Checks for this merge'}))
+ fireEvent.click(screen.getByRole('option',{name:'Full checks'}))
+ expect(screen.queryByText(/two minutes after the last merge/)).toBeNull()
+})
+
+it('submits the selected mode once and preserves it on ambiguous retry',async()=>{
+ vi.mocked(queryOperation).mockResolvedValue({status:'succeeded',data:{revision:7,can_retry:true,state:'open'}} as never)
+ vi.mocked(callOperation).mockRejectedValueOnce(new Error('connection lost')).mockResolvedValueOnce({status:'succeeded',data:{state:'integrating'}} as never)
+ render(<WorkspaceVerificationAction changeSetId="saved" label="Merge" options={{default_mode:'quick',affected:true,full:false,after_merge:false}}/>)
+ fireEvent.click(screen.getByRole('button',{name:'Checks for this merge'}))
+ expect(screen.queryByRole('option',{name:'Full checks'})).toBeNull()
+ fireEvent.click(screen.getByRole('option',{name:'Affected tests'}))
+ fireEvent.click(screen.getByRole('button',{name:'Merge'}))
+ await screen.findByRole('alert')
+ fireEvent.click(screen.getByRole('button',{name:'Merge'}))
+ await screen.findByRole('status')
+ const calls=vi.mocked(callOperation).mock.calls
+ expect(calls[0]?.[1]).toMatchObject({background:true,merge_mode:'affected'})
+ expect(calls[0]).toEqual(calls[1])
+})

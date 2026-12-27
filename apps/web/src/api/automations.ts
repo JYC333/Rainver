@@ -19,16 +19,16 @@ import type { OperationInput } from '@rainver/protocol'
 export const automationsApi = {
   configureAutonomy: (data: import('@rainver/protocol').AutomationAutonomyBody, key:string = crypto.randomUUID()) =>
     operationAt<AutomationOut>('PUT', `/spaces/${_spaceId}/automations/autonomy`, data, key),
-  list:   (params: { project_id?: string } = {}) => {
+  list:   (params: { project_id?: string } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
     if (params.project_id !== undefined) q.project_id = params.project_id
     const suffix = new URLSearchParams(q).toString()
-    return get<AutomationOut[]>(`/spaces/${_spaceId}/automations${suffix ? `?${suffix}` : ''}`)
+    return get<AutomationOut[]>(`/spaces/${options.spaceId ?? _spaceId}/automations${suffix ? `?${suffix}` : ''}`, options)
   },
-  get:    (id: string)                        => get<AutomationOut>(`/spaces/${_spaceId}/automations/${id}`),
+  get:    (id: string, options: RequestOptions = {}) => get<AutomationOut>(`/spaces/${options.spaceId ?? _spaceId}/automations/${id}`, options),
   create: (data: AutomationCreateBody, key: string = crypto.randomUUID(), options: RequestOptions = {}) =>
     operationAt<AutomationOut>('POST', `/spaces/${options.spaceId ?? _spaceId}/automations`, data, key, options),
-  update: (id: string, data: AutomationUpdateBody, key:string = crypto.randomUUID()) => operationAt<AutomationOut>('PATCH', `/spaces/${_spaceId}/automations/${id}`, data, key),
+  update: (id: string, data: AutomationUpdateBody, key:string = crypto.randomUUID(), options: RequestOptions = {}) => operationAt<AutomationOut>('PATCH', `/spaces/${options.spaceId ?? _spaceId}/automations/${id}`, data, key, options),
   requestFire: (id:string, body:import('@rainver/protocol').AutomationFireBody={}, key:string=crypto.randomUUID(), options: RequestOptions = {}) => {
     const spaceId = options.spaceId ?? _spaceId
     return operationAt<import('@rainver/protocol').AutomationFireReceipt>('POST',
@@ -55,8 +55,8 @@ export const automationsApi = {
       return READ_PENDING
     })
   },
-  workflowExecutions: (id: string) =>
-    get<WorkflowExecutionSummary[]>(`/spaces/${_spaceId}/automations/${encodeURIComponent(id)}/workflow-executions`),
+  workflowExecutions: (id: string, options: RequestOptions = {}) =>
+    get<WorkflowExecutionSummary[]>(`/spaces/${options.spaceId ?? _spaceId}/automations/${encodeURIComponent(id)}/workflow-executions`, options),
 }
 
 export const dailyReportApi = {

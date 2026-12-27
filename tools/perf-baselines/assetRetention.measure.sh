@@ -26,7 +26,7 @@ if [ "${1:-}" != --in-container ]; then
     --mount "$(bind "$repo/apps/web/docker/retain-previous-assets.sh" /retain.sh)" \
     --mount "$(bind "$(cd "$1" && pwd)" /b/1)" --mount "$(bind "$(cd "$2" && pwd)" /b/2)" --mount "$(bind "$(cd "$3" && pwd)" /b/3)" \
     --mount "$(bind "$repo/tools/perf-baselines/assetRetention.measure.sh" /measure.sh)" \
-    --mount "type=volume,src=$volume,dst=/store" nginx:1.27-alpine sh /measure.sh --in-container
+    --mount "type=volume,src=$volume,dst=/store" nginx:1.31-alpine sh /measure.sh --in-container
   exit $?
 fi
 

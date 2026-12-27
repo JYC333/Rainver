@@ -1,3 +1,5 @@
+import { isRecord } from "../routeUtils/values.js";
+
 /**
  * Metadata sanitizer for the durable policy audit record.
  *
@@ -44,14 +46,6 @@ function isDangerousKey(key: string): boolean {
   return DANGEROUS_KEYS.some((dk) => lower.includes(dk));
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value)
-  );
-}
-
 function sanitizeValue(
   value: unknown,
   depth: number,
@@ -60,7 +54,7 @@ function sanitizeValue(
   if (depth > MAX_DEPTH) return REDACTED;
   if (budget.remaining <= 0) return REDACTED;
 
-  if (isPlainObject(value)) {
+  if (isRecord(value)) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
       if (budget.remaining <= 0) break;

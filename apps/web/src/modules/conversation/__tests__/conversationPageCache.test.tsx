@@ -1,3 +1,6 @@
+import { useMemo } from 'react'
+import { useProjectLiveRefresh } from '../../../hooks/useProjectLiveRefresh'
+import { openingRoom } from '../openingHistory'
 import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -11,6 +14,7 @@ import { clearSessionResidue } from '../../../lib/sessionResidue'
 import { deferred, run, turn } from '../../agent_work/fixtures.test-support'
 import { workspaceChange } from '../../runs/workspaceFixtures.test-support'
 import { AgentAttentionProvider } from '../../agent_work/AgentAttentionProvider'
+import { fakeProjectStream } from '../../../test/projectStream'
 
 vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: 'space-a', spaces: [{ id: 'space-a', name: 'A', role: 'member' }] }) }))
 vi.mock('../../../api/client', async original => ({
@@ -36,13 +40,15 @@ const page = (sessionId: string, items: RoomMessage[]): Page => ({
 
 /** Each conversation answers its full-page reads and its one-message probe from queues the test controls. */
 function serve() {
-  const full = new Map<string, Array<Promise<Page>>>()
-  const probe = new Map<string, Array<Promise<Page>>>()
+  type Response = Promise<Page> | Error
+  const full = new Map<string, Response[]>()
+  const probe = new Map<string, Response[]>()
   vi.mocked(roomsApi.messages).mockImplementation(((_room: string, sessionId: string, params: { limit?: number } = {}) => {
     const queue = (params.limit === 1 ? probe : full).get(sessionId) ?? []
-    return queue.shift() ?? new Promise<Page>(() => {})
+    const response = queue.shift()
+    return response instanceof Error ? Promise.reject(response) : response ?? new Promise<Page>(() => {})
   }) as typeof roomsApi.messages)
-  const push = (target: Map<string, Array<Promise<Page>>>) => (sessionId: string, value: Promise<Page>) => {
+  const push = (target: Map<string, Response[]>) => (sessionId: string, value: Response) => {
     target.set(sessionId, [...(target.get(sessionId) ?? []), value])
   }
   return { full: push(full), probe: push(probe) }
@@ -50,6 +56,14 @@ function serve() {
 
 function Surface({ conversationId }: { conversationId: string }) {
   return <MemoryRouter><ConversationSurface roomId="room-a" conversationId={conversationId} spaceId="space-a" variant="panel" detail={detail} readOnly /></MemoryRouter>
+}
+
+/** A page that asks for the messages beside the Room's detail, and mounts the transcript once that has answered. */
+function Gate({ id, authorized }: { id: string; authorized: boolean }) {
+  const opening = useMemo(() => openingRoom({ actionUserId: 'user', spaceId: 'space-a', actionRole: 'member' }, 'room-a', id), [id])
+  useProjectLiveRefresh('project-a', () => {}, true, opening.start, opening, 'space-a')
+  return authorized ? <ConversationSurface roomId="room-a" conversationId={id} spaceId="space-a" variant="panel"
+    detail={detail} readOnly openingHistory={opening.take} /> : null
 }
 
 async function visitOnce(api: ReturnType<typeof serve>, sessionId: string, items: RoomMessage[]) {
@@ -61,12 +75,142 @@ async function visitOnce(api: ReturnType<typeof serve>, sessionId: string, items
 
 const probeCalls = () => vi.mocked(roomsApi.messages).mock.calls.filter(call => call[2]?.limit === 1)
 
+let stream: ReturnType<typeof fakeProjectStream>
 beforeEach(() => {
   vi.clearAllMocks()
+  stream = fakeProjectStream(projectsApi.streamUpdates, { ready: true })
   vi.mocked(agentWorkspacesApi.conversationChanges).mockResolvedValue({ items: [], next_cursor: null })
 })
 
 describe('conversation latest-page cache on the surface', () => {
+  it.each(['unchanged', 'new frame', 'logout'] as const)('hands over the parallel Room read only while current (%s)', async mode => {
+    const api = serve()
+    const id = 'handoff'
+    const first = deferred<Page>()
+    api.full(id, first.promise)
+    api.full(id, Promise.resolve(page(id, [msg(id, 'new', 'Current text')])))
+    const view = render(<MemoryRouter><Gate id={id} authorized={false} /></MemoryRouter>)
+    await waitFor(() => expect(roomsApi.messages).toHaveBeenCalledTimes(1))
+    if (mode === 'new frame') act(() => stream.say('changed'))
+    if (mode === 'logout') act(() => clearSessionResidue())
+    view.rerender(<MemoryRouter><Gate id={id} authorized /></MemoryRouter>)
+    await act(async () => first.resolve(page(id, [msg(id, 'first', 'Original text')])))
+    if (mode === 'unchanged') {
+      expect(await screen.findByText('Original text')).toBeVisible()
+      expect(roomsApi.messages).toHaveBeenCalledTimes(1)
+    } else {
+      expect(await screen.findByText('Current text')).toBeVisible()
+      expect(screen.queryByText('Original text')).toBeNull()
+      expect(roomsApi.messages).toHaveBeenCalledTimes(2)
+    }
+  })
+
+  it('keeps what a delegated Agent said out of the preview, as the page does', async () => {
+    const api = serve()
+    const id = 'delegated'
+    const items = Array.from({ length: 12 }, (_, index) => msg(id, `m-${index}`, `Text ${index}`))
+    items[11] = { ...items[11]!, role: 'assistant', run_id: 'child', content: 'Said by the helper' }
+    const child = { id: 'child', delegation_id: 'd', parent_run_id: 'parent', agent_id: 'helper', instructed_by_agent_id: 'lead', status: 'succeeded', created_at: items[11]!.created_at, ended_at: items[11]!.created_at }
+    vi.mocked(runsApi.get).mockReturnValue(new Promise(() => {}))
+    const answer = { ...page(id, items), delegated_runs: [child] }
+    api.full(id, Promise.resolve(answer))
+    const first = render(<MemoryRouter><Gate id={id} authorized /></MemoryRouter>)
+    // Before the Run itself is read, its reply is one line of the card and no message.
+    expect(await screen.findByTestId('delegation-card')).toHaveTextContent('Said by the helper')
+    expect(document.querySelector('[data-message-id="m-11"]')).toBeNull()
+    first.unmount()
+
+    const full = deferred<Page>()
+    api.full(id, full.promise)
+    api.probe(id, Promise.resolve(page(id, items.slice(-1))))
+    render(<MemoryRouter><Gate id={id} authorized /></MemoryRouter>)
+    expect(await screen.findByText('Text 10')).toBeVisible()
+    expect(screen.queryByText('Said by the helper')).toBeNull()
+    await act(async () => full.resolve(answer))
+    expect(await screen.findByTestId('delegation-card')).toBeVisible()
+  })
+
+  it.each(['before', 'after'] as const)('shows the parallel Room read made without the stream at once, then asks whether it still stands (transcript mounted %s the handshake)', async mounted => {
+    stream = fakeProjectStream(projectsApi.streamUpdates)
+    const api = serve()
+    const id = 'early'
+    const first = deferred<Page>()
+    const next = deferred<Page>()
+    api.full(id, first.promise)
+    api.full(id, next.promise)
+    vi.useFakeTimers()
+    try {
+      const view = render(<MemoryRouter><Gate id={id} authorized={false} /></MemoryRouter>)
+      await act(() => vi.advanceTimersByTimeAsync(250))
+      expect(roomsApi.messages).toHaveBeenCalledTimes(1)
+      if (mounted === 'after') act(() => stream.say('ready'))
+      view.rerender(<MemoryRouter><Gate id={id} authorized /></MemoryRouter>)
+      await act(async () => first.resolve({ ...page(id, [msg(id, 'first', 'Asked for early')]), revision: 'early' }))
+      expect(screen.getByText('Asked for early')).toBeVisible()
+      if (mounted === 'before') {
+        expect(roomsApi.messages).toHaveBeenCalledTimes(1)
+        act(() => stream.say('ready'))
+      }
+      await act(() => vi.advanceTimersByTimeAsync(200))
+      expect(roomsApi.messages).toHaveBeenCalledTimes(2)
+      expect(vi.mocked(roomsApi.messages).mock.lastCall?.[2]).toMatchObject({ knownRevision: 'early' })
+      await act(async () => next.resolve(page(id, [msg(id, 'new', 'Missed before the handshake')])))
+      expect(screen.getByText('Missed before the handshake')).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('lets a slow opening page paint before a queued update and skips the overlapping poll', async () => {
+    const api = serve()
+    const first = deferred<Page>()
+    const next = deferred<Page>()
+    api.full('slow', first.promise)
+    api.full('slow', next.promise)
+    vi.useFakeTimers()
+    try {
+      render(<Surface conversationId="slow" />)
+      await act(() => vi.advanceTimersByTimeAsync(5001))
+      expect(roomsApi.messages).toHaveBeenCalledTimes(1)
+      act(() => stream.say('changed'))
+      await act(() => vi.advanceTimersByTimeAsync(200))
+      expect(roomsApi.messages).toHaveBeenCalledTimes(1)
+      await act(async () => first.resolve(page('slow', [msg('slow', 'first', 'First snapshot')])))
+      expect(screen.getByText('First snapshot')).toBeVisible()
+      expect(roomsApi.messages).toHaveBeenCalledTimes(2)
+      await act(async () => next.resolve(page('slow', [msg('slow', 'new', 'Caught up')])))
+      expect(screen.getByText('Caught up')).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reads the page once on return to the tab when a periodic read from before never ended, which has no say then', async () => {
+    const api = serve(), stuck = deferred<Page>()
+    api.full('back', Promise.resolve(page('back', [msg('back', 'first', 'First snapshot')])))
+    api.full('back', stuck.promise)
+    api.full('back', Promise.resolve(page('back', [msg('back', 'new', 'Caught up')])))
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    const turn = (state: 'visible' | 'hidden') => act(async () => { visibility.mockReturnValue(state); document.dispatchEvent(new Event('visibilitychange')) })
+    vi.useFakeTimers()
+    try {
+      render(<Surface conversationId="back" />)
+      await act(() => vi.advanceTimersByTimeAsync(0))
+      for (let wait = 0; wait < 200 && vi.mocked(roomsApi.messages).mock.calls.length < 2; wait++) await act(() => vi.advanceTimersByTimeAsync(1000))
+      expect(roomsApi.messages).toHaveBeenCalledTimes(2)
+      await turn('hidden')
+      await turn('visible')
+      expect(roomsApi.messages).toHaveBeenCalledTimes(3)
+      expect(screen.getByText('Caught up')).toBeVisible()
+      await act(async () => stuck.resolve(page('back', [msg('back', 'old', 'Out of date')])))
+      expect(screen.queryByText('Out of date')).toBeNull()
+      expect(screen.getByText('Caught up')).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+      visibility.mockRestore()
+    }
+  })
+
   it('reports the exact failed result that the Room renders without an assistant reply', async () => {
     const session = 'failure-view'
     const failed = run({ id: 'failed-run', status: 'failed' })
@@ -118,16 +262,14 @@ describe('conversation latest-page cache on the surface', () => {
     render(<Surface conversationId={session} />)
     expect(await screen.findByTestId('turn-workspace-summary')).toHaveTextContent('Needs your decision')
     expect(await screen.findByTestId('conversation-pending-work')).toHaveTextContent('Needs your decision')
-    fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Load older' }))
     expect(await screen.findByTestId('integration-notice-stale-notice')).toBeVisible()
     expect(screen.getByTestId('integration-notice-unrelated-notice')).toBeVisible()
     expect(screen.getByTestId('conversation-pending-work').parentElement).toContainElement(
       screen.getByRole('button', { name: 'Merge into dev' }))
-    const [project, emit, streamScope] = vi.mocked(projectsApi.streamUpdates).mock.lastCall!
-    expect(project).toBe('project-a')
-    expect(streamScope?.spaceId).toBe('space-a')
+    expect(stream.connections.at(-1)!.watch).toEqual(['space-a:project-a'])
     merged = true
-    act(() => emit({ type: 'changed' }))
+    act(() => stream.say('changed'))
     await waitFor(() => {
       expect(screen.queryByTestId('turn-workspace-summary')).not.toBeInTheDocument()
       expect(screen.queryByTestId('conversation-pending-work')).not.toBeInTheDocument()
@@ -146,13 +288,13 @@ describe('conversation latest-page cache on the surface', () => {
       await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
     }
     try {
-      api.full('c1', Promise.reject(disconnect()))
+      api.full('c1', disconnect())
       render(<Surface conversationId="c1" />)
       await act(async () => {})
       expect(error).not.toHaveBeenCalled()
       for (let attempt = 0; attempt < 4; attempt++) {
         clock.mockReturnValue(attempt * 5000)
-        api.full('c1', Promise.reject(disconnect()))
+        api.full('c1', disconnect())
         await refresh()
         const calls = vi.mocked(roomsApi.messages).mock.calls.length
         clock.mockReturnValue(attempt * 5000 + 4999)
@@ -166,13 +308,36 @@ describe('conversation latest-page cache on the surface', () => {
       await refresh()
       expect(screen.getByText('Recovered message')).toBeVisible()
       clock.mockReturnValue(25000)
-      api.full('c1', Promise.reject(disconnect()))
+      api.full('c1', disconnect())
       await refresh()
       expect(error).toHaveBeenCalledTimes(1)
     } finally {
       clock.mockRestore()
       error.mockRestore()
     }
+  })
+
+  it.each(['before', 'after'] as const)('previews ten messages on a revisit, reports none as read until the whole page is there, and reads it once (the detail answers %s the handshake)', async answers => {
+    const api = serve()
+    const items = Array.from({ length: 12 }, (_, index) => msg('c1', `m${index}`, `Message ${index}.`))
+    await visitOnce(api, 'c1', items)
+    stream = fakeProjectStream(projectsApi.streamUpdates)
+    vi.mocked(roomsApi.messages).mockClear()
+    const full = deferred<Page>()
+    api.probe('c1', Promise.resolve(page('c1', items.slice(-1))))
+    api.full('c1', full.promise)
+    const Visit = ({ authorized }: { authorized: boolean }) => <MemoryRouter><AgentAttentionProvider userId="user"><Gate id="c1" authorized={authorized} /></AgentAttentionProvider></MemoryRouter>
+    const view = render(<Visit authorized={answers === 'before'} />)
+    await act(async () => {})
+    act(() => stream.say('ready'))
+    view.rerender(<Visit authorized />)
+    expect(await screen.findByText('Message 11.')).toBeVisible()
+    expect(screen.getAllByText(/^Message \d+\.$/)).toHaveLength(10)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+    expect(agentAttentionApi.recordViews).not.toHaveBeenCalled()
+    await act(async () => full.resolve(page('c1', items)))
+    expect(screen.getAllByText(/^Message \d+\.$/)).toHaveLength(12)
+    expect(vi.mocked(roomsApi.messages).mock.calls.map(call => call[2]?.limit).sort()).toEqual([1, 50])
   })
 
   it('shows a revisited conversation once a fresh scoped read confirms it, then replaces it with the full page', async () => {
@@ -234,8 +399,8 @@ describe('conversation latest-page cache on the surface', () => {
   it('drops the cache and shows nothing cached when the scoped read is refused', async () => {
     const api = serve()
     await visitOnce(api, 'c1', [msg('c1', 'm1', 'Revoked content')])
-    api.probe('c1', Promise.reject(new ApiRequestError('Room conversation not found', 404)))
-    api.full('c1', Promise.reject(new ApiRequestError('Room conversation not found', 404)))
+    api.probe('c1', new ApiRequestError('Room conversation not found', 404))
+    api.full('c1', new ApiRequestError('Room conversation not found', 404))
     render(<Surface conversationId="c1" />)
     await waitFor(() => expect(conversationPageCacheStats().entries).toBe(0))
     expect(screen.queryByText('Revoked content')).not.toBeInTheDocument()

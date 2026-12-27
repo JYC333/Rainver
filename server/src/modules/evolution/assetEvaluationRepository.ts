@@ -1,3 +1,4 @@
+import type { AssertReadingPromotion } from "./readingPromotionAuthority.js";
 import { EvolutionAssetRefusal } from "./assetRefusal.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -8,6 +9,7 @@ import {
   optionalString,
   type Queryable,
   type SpaceUserIdentity,
+  requiredDateIso,
 } from "../routeUtils/common.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import {
@@ -19,20 +21,10 @@ import {
   versionServesScope,
   type EvolvableAssetAccessRow,
 } from "./assetAccess.js";
+import { enumValue } from "./validation.js";
 
 const EVALUATION_STATUSES = new Set(["queued", "running", "passed", "failed", "blocked", "cancelled"]);
 const EVALUATION_HARD_GATE_CASE_THRESHOLD = 5;
-
-function requiredDateIso(value: unknown): string {
-  return dateIso(value) ?? new Date(0).toISOString();
-}
-
-function enumValue(value: unknown, allowed: Set<string>, field: string): string | null {
-  const text = optionalString(value);
-  if (!text) return null;
-  if (!allowed.has(text)) throw new EvolutionAssetRefusal(422, `${field} must be one of ${[...allowed].join(", ")}`);
-  return text;
-}
 
 interface EvaluationRunRow {
   id: string;
@@ -240,6 +232,7 @@ export class EvolvableAssetEvaluationRepository {
     assetId: string,
     versionId: string,
     body: Record<string, unknown>,
+    assertReadingPromotion: AssertReadingPromotion,
   ): Promise<Record<string, unknown>> {
     const asset = await this.requireWritableAsset(identity, assetId);
     const version = await this.versionRow(assetId, versionId);
@@ -282,7 +275,7 @@ export class EvolvableAssetEvaluationRepository {
     if (evaluationRunIds.length > 0 && evaluationRows.rows.length !== evaluationRunIds.length) {
       throw new EvolutionAssetRefusal(422, "evaluation_run_ids must reference evaluation runs of this candidate version's current content");
     }
-    if(['reading.project_investigation','prompt.revision.method'].includes(String(asset.asset_key)))await (await import('../prompts/reading/workspace.js')).assertReadingPromotion(this.db,identity,versionId,evaluationRunIds,{type:targetScopeType,id:normalizedTargetScopeId});
+    if(['reading.project_investigation','prompt.revision.method'].includes(String(asset.asset_key)))await assertReadingPromotion(this.db,identity,versionId,evaluationRunIds,{type:targetScopeType,id:normalizedTargetScopeId});
     const evaluationSummary = summarizeEvaluationRows(evaluationRows.rows);
     if(['reading.project_investigation','prompt.revision.method'].includes(String(asset.asset_key)))evaluationSummary.latest_metrics={structure_only:true,human_reviewed:true};
     const caseCountResult = await this.db.query<{ count: string }>(

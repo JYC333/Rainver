@@ -4,14 +4,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import FocusAreaList, { FocusAreaDetail } from '../FocusAreasPage'
-import { focusAreasApi, knowledgeApi, notesApi, projectsApi } from '../../../api/client'
+import { allSpacesApi, focusAreasApi, knowledgeApi, notesApi, projectsApi } from '../../../api/client'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+let activeSpaceId: string | null = 'space-a'
+const spaces = [{ id: 'space-a', name: 'Research', type: 'personal', role: 'owner' }, { id: 'space-b', name: 'Research', type: 'team', role: 'member' }]
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId, spaces }) }))
 vi.mock('../../../core/spaceNav', () => ({
-  SpaceLink: ({ to, children, ...props }: { to: string; children: ReactNode }) => <a href={to} {...props}>{children}</a>,
+  SpaceLink: ({ to, children, spaceId, ...props }: { to: string; children: ReactNode; spaceId?: string }) => <a href={spaceId ? `/spaces/${spaceId}${to}` : to} {...props}>{children}</a>,
 }))
 vi.mock('../../knowledge/KnowledgeSectionHeader', () => ({ default: () => null }))
 vi.mock('../../../api/client', () => ({
+  allSpacesApi: { list: vi.fn() },
   focusAreasApi: {
     create: vi.fn(),
     list: vi.fn(),
@@ -239,7 +243,24 @@ it('ignores IME confirmation and concurrent Enter submissions when creating a do
     fireEvent.keyDown(input, { key: 'Enter' })
   })
   expect(focusAreasApi.create).toHaveBeenCalledTimes(1)
-  expect(focusAreasApi.create).toHaveBeenCalledWith({ name: '健康' })
+  expect(focusAreasApi.create).toHaveBeenCalledWith({ name: '健康' }, undefined, { spaceId: 'space-a' })
   await act(async () => { finish() })
   expect(input).toHaveValue('')
+})
+
+it('lists every Space’s Domains and creates one only in the Space chosen for it', async () => {
+  activeSpaceId = null
+  vi.mocked(allSpacesApi.list).mockResolvedValue({ items: [{ id: 'team-area', name: 'Robotics', description: null, space_id: 'space-b' }], total: 1, limit: 100, offset: 0, has_more: false, spaces: [] } as never)
+  try {
+    render(<MemoryRouter><FocusAreaList /></MemoryRouter>)
+    expect((await screen.findByText('Robotics')).closest('a')).toHaveAttribute('href', '/spaces/space-b/knowledge/domains/team-area')
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Health' } })
+    const create = screen.getByRole('button', { name: 'Create' })
+    expect(create).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Space' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Research · Team Space' }))
+    fireEvent.click(create)
+    await waitFor(() => expect(focusAreasApi.create).toHaveBeenCalledWith({ name: 'Health' }, undefined, { spaceId: 'space-b' }))
+    expect(focusAreasApi.list).not.toHaveBeenCalled()
+  } finally { activeSpaceId = 'space-a' }
 })

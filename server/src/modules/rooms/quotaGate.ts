@@ -1,9 +1,11 @@
+import { conversationAgentAccounts } from "./conversationAgentAccounts.js";
 import { enqueueDelegatedAutomaticHandoff } from "../agentGroups/autoHandoff.js";
 import type {ServerConfig} from '../../config.js';
 import {canManageHost} from '../hosts/hostCommands.js';
 import type { QuotaRecovery, RoomConversationQuota, SubscriptionQuotaHold, SubscriptionQuotaWindow } from "@rainver/protocol";
 import type { RunRecord } from "../runs/repository.js";
-import { nextQuotaRecoveryCheck, quotaRecoveryAccountFree, quotaRecoveryPauseReason, quotaRecoveryReady } from "./quotaRecovery.js";
+import { deferQuotaRecovery, quotaReadingClock, quotaRecoveryPauseReason, quotaRecoveryReady } from "./quotaRecovery.js";
+import { moveHeldRun, otherAccountForRun } from "./accountRecovery.js";
 import { quotaModelSwitchReady } from "./quotaModelSwitch.js";
 import type { Pool } from "../../db/pool.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
@@ -13,20 +15,21 @@ import { conversationPlanSources } from "../providers/planUsage/conversationSour
 import { withDbTransaction, type Queryable } from "../routeUtils/common.js";
 import { conversationTurnTaken, PgConversationRuntimeSessionRepository } from "../sessions/conversationRuntimeSessionRepository.js";
 import { PgSessionRepository } from "../sessions/repository.js";
-import { isSpaceOwnerOrAdmin } from "../access/roles.js";
 import { PgRoomDiscussionRepository } from "./discussionRepository.js";
-import { lockRoomConversationQueue } from "./messageQueue.js";
+import { lockRoomConversationQueue } from "./messageQueueState.js";
 import {
   accountLabel,
   cachedLoginReading,
   conversationSubscriptionLogins,
   liveQuotaSource,
   loginKey,
+  recordedQuotaReading,
   subscriptionLoginOfRun,
   type QuotaReading,
   type QuotaSource,
   type SubscriptionLogin,
 } from "./subscriptionLogins.js";
+import { mayContinueLogin } from "../hosts/loginReserveAuthority.js";
 
 /**
  * The subscription quota gate (`modules/rooms.md`, "Subscription quota gate").
@@ -306,18 +309,30 @@ export async function releaseHeldRuns(
       [after?.created_at ?? null, after?.id ?? null, pageSize],
     )).rows;
     for (const run of held) {
-      // Disabled/future recoveries do not probe the account every scheduler tick.
-      if (run.marker.recovery && (!run.marker.recovery.auto_continue
-        || Date.parse(run.marker.recovery.next_check_at) > (options.now ?? new Date()).getTime())) continue;
-      // One Run that cannot be decided never keeps the rest of the pass from theirs.
+      const recovery = run.marker.recovery;
+      // A disabled recovery is not judged again until a person resumes it.
+      if (recovery && !recovery.auto_continue) continue;
+      // Only a due wait may ask the host. One queued behind its own
+      // conversation's turn is judged every pass, and one not yet due only when a
+      // newer reading than it was judged against is on record — both from
+      // the record alone, so waiting never makes the pass probe a host.
+      const due = !recovery || Date.parse(recovery.next_check_at) <= (options.now ?? new Date()).getTime();
+      const recordOnly = recovery !== undefined && (!due || recovery.turn_busy === true);
+      const judge = (reading: QuotaReading): boolean => !recovery || due || recovery.turn_busy === true
+        || Date.parse(quotaReadingClock(reading) ?? "") > Date.parse(recovery.evaluated_at ?? recovery.refused_at);
       const readWindow = async (): Promise<QuotaReading> => {
         const login = await subscriptionLoginOfRun(pool, run.space_id, run.id);
         if (!login) return { window: null, checked_at: null };
-        const key = loginKey(login);
-        if (!readings.has(key)) readings.set(key, await source.read(pool, login, options.now));
+        const key = `${recordOnly ? "record" : "live"}\u0000${loginKey(login)}`;
+        if (!readings.has(key)) {
+          readings.set(key, recordOnly
+            ? await recordedQuotaReading(pool, login, options.now ?? new Date())
+            : await source.read(pool, login, options.now));
+        }
         return readings.get(key)!;
       };
-      const admitted = await readWindow().then((reading) => withDbTransaction(pool, async (client) => {
+      // One Run that cannot be decided never keeps the rest of the pass from theirs.
+      const admitted = await readWindow().then((reading) => !judge(reading) ? false : withDbTransaction(pool, async (client) => {
         // The marker as it is now, under the locks an admission takes: a
         // person may have continued anyway since the page was read.
         const sessionId = (await client.query<{ session_id: string | null }>(
@@ -339,25 +354,38 @@ export async function releaseHeldRuns(
         if (!marker) return false;
         if (marker.recovery) {
           const now = options.now ?? new Date();
-          if (!marker.recovery.auto_continue || Date.parse(marker.recovery.next_check_at) > now.getTime()) return false;
+          if (!marker.recovery.auto_continue) return false;
           const runRow = (await client.query<RunRecord>(`SELECT * FROM runs WHERE space_id = $1 AND id = $2`, [run.space_id, run.id])).rows[0]!;
           const policy = await readSubscriptionQuotaPolicy(client, run.space_id);
           const reason = await quotaRecoveryPauseReason(client, runRow, marker.recovery, now);
           if (reason) {
             marker.recovery.auto_continue = false;
             marker.recovery.pause_reason = reason;
-          } else if (quotaRecoveryReady(marker, reading, now, policy.reserve_pct)
-            && (!marker.recovery.switched_model || await quotaModelSwitchReady(client, runRow))) {
-            if (!await quotaRecoveryAccountFree(client, marker, run.id)) return false;
+            marker.recovery.turn_busy = false;
+            await persistMarker(client, run.space_id, run.id, marker);
+            return false;
+          }
+          // Another account the person allows, or has named since, takes the work now.
+          const other = marker.recovery.switched_account ? null : await otherAccountForRun(client, runRow, now);
+          if (other?.target && await moveHeldRun(client, runRow, other.target)) {
+            marker.login = { host_id: other.target.login.host_id, runtime_key: other.target.login.runtime_key, installation: other.target.installation };
+            marker.account_label = accountLabel(other.target.login);
+            marker.resets_at = null;
+            const { refusal_resets_at: _floor, ...recovery } = marker.recovery;
+            marker.recovery = { ...recovery, switched_account: marker.account_label, turn_busy: false, next_check_at: now.toISOString() };
+            await persistMarker(client, run.space_id, run.id, marker);
+            // Whoever holds the conversation's turn finishes first; the next pass admits this Run.
             return admitHeldRun(client, run.space_id, run.id, true);
           }
-          marker.recovery.next_check_at = nextQuotaRecoveryCheck(reading, now);
-          if (reading.window && reading.checked_at && Date.parse(reading.checked_at) > Date.parse(marker.recovery.refused_at)) {
-            marker.resets_at = reading.window.resets_at;
-            marker.window = reading.window.kind;
-          }
-          await client.query(`UPDATE runs SET output_json = jsonb_set(output_json, '{waiting_for_quota}', $3::jsonb), updated_at = now()
-            WHERE space_id = $1 AND id = $2`, [run.space_id, run.id, JSON.stringify(marker)]);
+          const ready = quotaRecoveryReady(marker, reading, now, policy.reserve_pct)
+            && (!marker.recovery.switched_model || await quotaModelSwitchReady(client, runRow));
+          // Only its own conversation's turn orders it: work of other
+          // conversations on this login runs beside it, as their messages do.
+          if (ready && await admitHeldRun(client, run.space_id, run.id, true)) return true;
+          deferQuotaRecovery(marker, reading, now, policy.reserve_pct, ready);
+          // Another ticked account may open sooner than this one.
+          if (other?.earliest_reset && Date.parse(other.earliest_reset) < Date.parse(marker.recovery.next_check_at)) marker.recovery.next_check_at = other.earliest_reset;
+          await persistMarker(client, run.space_id, run.id, marker);
           return false;
         }
         const context = await runContext(client, run.space_id, run.id);
@@ -405,6 +433,12 @@ async function refreshHold(
     await postHoldNotice(client, spaceId, context, refreshed);
     await touchDiscussionOfGroup(client, spaceId, context.group_id);
   }
+}
+
+/** Write a marker back as it was just judged. */
+async function persistMarker(client: Queryable, spaceId: string, runId: string, marker: WaitingForQuota): Promise<void> {
+  await client.query(`UPDATE runs SET output_json = jsonb_set(output_json, '{waiting_for_quota}', $3::jsonb), updated_at = now()
+    WHERE space_id = $1 AND id = $2`, [spaceId, runId, JSON.stringify(marker)]);
 }
 
 /**
@@ -456,24 +490,6 @@ export async function continueHeldRuns(client: Queryable, input: { spaceId: stri
   return admitted;
 }
 
-/**
- * Whether `userId` may spend past the reserve line on the login of `hostId`.
- * A login is its host owner's to spend; the built-in host's (a host with no
- * owner) belongs to the instance, and so to the Space's owners and admins.
- */
-export async function mayContinueLogin(db: Queryable, spaceId: string, userId: string, hostId: string): Promise<boolean> {
-  const row = (await db.query<{ owner_user_id: string | null; role: string | null }>(
-    `SELECT host.owner_user_id, membership.role
-       FROM hosts host
-       LEFT JOIN space_memberships membership
-         ON membership.space_id = $1 AND membership.user_id = $2 AND membership.status = 'active'
-      WHERE host.id = $3`,
-    [spaceId, userId, hostId],
-  )).rows[0];
-  if (!row) return false;
-  return row.owner_user_id ? row.owner_user_id === userId : isSpaceOwnerOrAdmin(row.role);
-}
-
 /** A discussion continued anyway spares a login from the gate only when the person who continued it may spend that login. */
 async function continuedOnLogin(db: Queryable, spaceId: string, overrideUserId: string | null, hostId: string): Promise<boolean> {
   return overrideUserId !== null && await mayContinueLogin(db, spaceId, overrideUserId, hostId);
@@ -514,10 +530,13 @@ export async function conversationQuota(db: Queryable, spaceId: string, sessionI
       ORDER BY created_at, id`,
     [spaceId, sessionId],
   )).rows;
+  const accounts = await conversationAgentAccounts(db, spaceId, sessionId, viewerUserId, config);
   return {
     warn_pct: policy.warn_pct, reserve_pct: policy.reserve_pct, logins, holds: await holdsOf(db, spaceId, viewerUserId, held),
     // The viewer's own API plan sources, display-only; admission never reads them.
-    ...(config ? { plan_sources: await conversationPlanSources(db, config, spaceId, sessionId, viewerUserId) } : {}),
+    agent_accounts: accounts,
+    ...(config ? { plan_sources: await conversationPlanSources(db, config, spaceId, sessionId, viewerUserId,
+      accounts.flatMap(({ agent_id, host_id, runtime_key, accounts: options }) => options.filter(option => option.in_use).map(({ installation }) => ({ agent_id, host_id, runtime_key, installation })))) } : {}),
   };
 }
 

@@ -1,4 +1,4 @@
-import { adjacentDomainKeys, distantDomainKeys, getDomain } from "../sourceAnnotation/index.js";
+import { adjacentDomainKeys, distantDomainKeys, getDomain } from "../sourceAnnotation/domainSkeleton.js";
 import type { ProfileMaturity } from "../interestProfile/maturity.js";
 import type { ReadingShape, StandbyCandidate } from "./serendipityRepository.js";
 

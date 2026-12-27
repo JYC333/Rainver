@@ -3,6 +3,7 @@ import { ConversationFilePreview } from "./ConversationFilePreview"
 import { MarkdownOutputScope } from "../../components/ai-elements/markdownFileContext"
 import { RunModelLabel } from './RunModelLabel'
 import { AlertTriangle, ChevronRight, Info, ListChecks } from 'lucide-react'
+import { useRef } from 'react'
 import type { RunTurn, TurnPart } from '../../types/api'
 import { Message, MessageContent, MessageResponse } from '../../components/ai-elements/message'
 import {
@@ -54,20 +55,36 @@ export function ConversationTurn({
   turn,
   className,
   paused = false,
+  segment,
+  unread,
 }: {
   turn: RunTurn
   className?: string
   /** The Room is already showing the dependency wait above this turn. */
   paused?: boolean
+  /**
+   * Shows only these of the turn's parts: the transcript places a turn's work
+   * among the messages that arrived meanwhile (`turnTimeline.ts`). Everything
+   * said once per turn — model, state, waiting — is left to its `own` segment.
+   */
+  segment?: { id: string; parts: TurnPart[]; own: boolean }
+  /**
+   * Only the saved reply stands here (`unreadTurn`): its turn is being read, and the line its work folds into is
+   * kept for it, or is not going to be.
+   */
+  unread?: 'reading' | 'not_read'
 }) {
   const { t } = useAppTranslation()
-  const historicalWaits = historicalRetryWaits(turn.parts, turn.state === 'done' || turn.state === 'failed')
-  const presentedParts = presentConversationParts(turn.parts, historicalWaits)
-  const [disclosure, setDisclosure] = useConversationDisclosure(turn.run_id)
+  const [disclosure, setDisclosure] = useConversationDisclosure(segment?.id ?? turn.run_id)
   const { work: showWork, tools: expanded } = disclosure
   const onExpand = (id: string, open: boolean) => {
     setDisclosure(current => ({ ...current, tools: { ...current.tools, [id]: open } }))
   }
+  const own = segment?.own ?? true
+  // The reply stays the element it is when its turn arrives, whichever part of the turn it then is.
+  const stoodFirst = useRef(Boolean(unread)).current
+  const shown = new Set(shownTurnParts(turn, t).map(part => part.index))
+  const presentedParts = (segment?.parts ?? turn.parts).filter(part => shown.has(part.index))
   const subagents = presentedParts.filter(part => part.type === 'subagent')
   const childTools = new Map<string, Extract<TurnPart, { type: 'tool_call' }>[]>()
   for (const part of presentedParts) {
@@ -78,23 +95,12 @@ export function ConversationTurn({
     childTools.set(key, tools)
   }
   const childKeys = new Set(subagents.map(part => part.key))
-  const parentParts = presentedParts.filter(part => part.type !== 'tool_call'
+  const shownParts = presentedParts.filter(part => part.type !== 'tool_call'
     || !part.details?.subagent_key || !childKeys.has(part.details.subagent_key))
-  const told = new Set<string>()
-  const shownParts = parentParts.filter(part => {
-    if (part.type === 'text') return Boolean(part.text.trim())
-    if (part.type !== 'diagnostic') return true
-    const text = diagnosticText(part, t)
-    if (!text || (turn.state === 'working' && part.level === 'error' && part.error_code !== 'runtime_notice')) return false
-    if (part.level !== 'error') return true
-    // Two records of one failure read the same once worded.
-    if (told.has(text)) return false
-    told.add(text)
-    return true
-  })
   const steps = shownParts.filter(isStep)
+  const reply = stoodFirst ? shownParts.filter(part => part.type === 'text').at(-1) : undefined
   const progress = progressTextIndexes(turn.parts)
-  const workCount = steps.length + progress.size
+  const workCount = steps.length + shownParts.filter(part => progress.has(part.index)).length
   const working = turn.state === 'working'
   const blocked = turn.state === 'blocked'
   const stopped = turn.parts.some(part => part.type === 'diagnostic' && part.error_code === 'run_cancelled')
@@ -103,9 +109,9 @@ export function ConversationTurn({
   // what is happening.
   const stepsOpen = working || blocked || turn.state === 'failed' || showWork
   return (
-    <ConversationFilePreview key={turn.run_id} runId={turn.run_id} outputs={turn.outputs ?? (working || blocked ? [] : undefined)} allowLegacyOutputs={!working && !blocked}><Message from="assistant" className={cn('gap-1.5', className)}>
+    <ConversationFilePreview key={turn.run_id} runId={turn.run_id} outputs={turn.outputs ?? (working || blocked ? [] : undefined)} allowLegacyOutputs={!working && !blocked && !unread}><Message from="assistant" className={cn('gap-1.5', className)}>
       <MessageContent className="w-full gap-2">
-        <RunModelLabel model={turn.model_selection} />
+        {own && <RunModelLabel model={turn.model_selection} />}
         {/*
           Offered whenever the work *can* be folded — which is once the turn
           is over and went well. While it runs, and when it failed, the steps
@@ -124,6 +130,13 @@ export function ConversationTurn({
           </Button>
         )}
 
+        {unread === 'reading' && (
+          <Button variant="ghost" size="sm" disabled className="flex w-fit items-center gap-1 text-[11px] text-muted-foreground">
+            <ChevronRight className="size-3" />
+            <span>{t('conversation_ui.turn.reading_work')}</span>
+          </Button>
+        )}
+
         <div className="flex flex-col gap-0.5 empty:hidden">
           {conversationWorkItems(shownParts).map(item => {
             if (item.type === 'tools') return stepsOpen ? <ConversationToolGroup key={item.id} id={item.id} parts={item.parts} expanded={expanded} onExpand={onExpand} settled={turn.state === 'done' || turn.state === 'failed'} /> : null
@@ -135,7 +148,7 @@ export function ConversationTurn({
                   <MarkdownOutputScope outputRef={part.output_ref}><MessageResponse>{part.text}</MessageResponse></MarkdownOutputScope>
                 </div>
               }
-              return <MarkdownOutputScope key={part.index} outputRef={part.output_ref}><MessageResponse>{part.text}</MessageResponse></MarkdownOutputScope>
+              return <MarkdownOutputScope key={part === reply ? 'reply' : part.index} outputRef={part.output_ref}><MessageResponse>{part.text}</MessageResponse></MarkdownOutputScope>
             }
             if (part.type === 'action_preview' || part.type === 'reasoning') return null
             // The runtime's own titled notice is addressed to the reader; a recovered failure is work.
@@ -151,13 +164,13 @@ export function ConversationTurn({
           })}
         </div>
 
-        {turn.state === 'failed' && !stopped && (
+        {own && turn.state === 'failed' && !stopped && (
           <span className="flex w-fit items-center gap-1.5 text-xs text-destructive">
             <AlertTriangle className="size-3" /> {t('conversation_ui.turn.failed')}
           </span>
         )}
 
-        {blocked && (
+        {own && blocked && (
           <div className="flex items-center gap-2 rounded-md bg-warning/10 px-2 py-1.5 text-xs text-foreground">
             <AlertTriangle className="size-3 shrink-0" />
             <span>
@@ -176,11 +189,33 @@ export function ConversationTurn({
           said anything: a reply that has stopped growing and a reply that is
           still arriving look identical without it.
         */}
-        {working && !paused && <Shimmer className="text-sm">{t('conversation_ui.turn.working')}</Shimmer>}
+        {own && working && !paused && <Shimmer className="text-sm">{t('conversation_ui.turn.working')}</Shimmer>}
       </MessageContent>
     </Message></ConversationFilePreview>
   )
 }
+
+/**
+ * The turn's parts a reader is shown, judged over the whole turn: a wait that
+ * ended or a failure told twice is one fact wherever its parts are placed.
+ */
+export function shownTurnParts(turn: RunTurn, t: Translate): TurnPart[] {
+  const historicalWaits = historicalRetryWaits(turn.parts, turn.state === 'done' || turn.state === 'failed')
+  const told = new Set<string>()
+  return presentConversationParts(turn.parts, historicalWaits).filter(part => {
+    if (part.type === 'text') return Boolean(part.text.trim())
+    if (part.type !== 'diagnostic') return true
+    const text = diagnosticText(part, t)
+    if (!text || (turn.state === 'working' && part.level === 'error' && part.error_code !== 'runtime_notice')) return false
+    if (part.level !== 'error') return true
+    // Two records of one failure read the same once worded.
+    if (told.has(text)) return false
+    told.add(text)
+    return true
+  })
+}
+
+type Translate = (key: string, options?: Record<string, string>) => string
 
 /** A part that is work rather than what the Agent said. */
 type StepPart = Extract<TurnPart, { type: 'tool_call' | 'plan' | 'diagnostic' | 'subagent' }>
@@ -254,7 +289,7 @@ const SELF_RETRIED_WARNINGS = new Set(['chat_finalization_failed', 'task_run_set
  * Only the runtime's own titled notice keeps its text: any other unrecognized
  * one is a raw record, which stays in the Run's log.
  */
-function diagnosticText(part: Extract<TurnPart, { type: 'diagnostic' }>, t: (key: string, options?: Record<string, string>) => string): string | null {
+function diagnosticText(part: Extract<TurnPart, { type: 'diagnostic' }>, t: Translate): string | null {
   if (part.error_code === 'runtime_notice') return part.text
   const key = part.error_code ? LOCALIZED_DIAGNOSTIC_KEYS[part.error_code] : undefined
   if (key) return t(key, { time: formatDateTime(part.text), name: part.text })

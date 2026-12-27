@@ -1,3 +1,5 @@
+import { isRecord } from '../../lib/values'
+
 export type ScheduleEditorMode = 'manual' | 'daily' | 'interval' | 'cron'
 
 type IntervalStorage =
@@ -94,8 +96,4 @@ export function isScheduleEditorValueValid(value: ScheduleEditorValue): boolean 
   // `scheduleConfigFromEditor` would store `cron: ''` for it.
   if (value.mode === 'cron') return value.cron.trim().length > 0
   return true
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }

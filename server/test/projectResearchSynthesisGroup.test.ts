@@ -1,3 +1,4 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -466,7 +467,7 @@ describe("projectResearchSynthesisRetryDb", () => {
   });
 
   async function seedSynthesisPrompt(): Promise<void> {
-    const repo = new EvolvableAssetRepository(db.pool);
+    const repo = new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
     const asset = await repo.createAsset(identity, {
       asset_type: "prompt_template",
       asset_key: PROMPT_KEY,

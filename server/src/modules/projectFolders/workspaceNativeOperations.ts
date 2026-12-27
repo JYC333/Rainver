@@ -1,5 +1,6 @@
 import {workspaceRecoveryDiagnostics} from './workspaceRecoveryDiagnostics.js';
-import {workspaceActionApplicability,nativeAdmissionBlocker,workspaceStateRefusal} from './workspaceActionRules.js';
+import { workspaceActionApplicability, nativeAdmissionBlocker } from "./workspaceActionRules.js";
+import { workspaceStateRefusal } from "./workspaceStateRefusal.js";
 import {randomUUID} from 'node:crypto';
 import {WorkspaceChangeCompleteInputSchema,WorkspaceChangeGetInputSchema,WorkspaceNativeProgressSchema,WorkspaceLifecycleSchema,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {OperationActor} from '@rainver/protocol';
@@ -10,8 +11,10 @@ import {dbPool} from '../routeUtils/common.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError} from '../systemActions/operations/errors.js';
-import {authorizedWorkspaceChange} from './workspaceOperations.js';
+import { authorizedWorkspaceChange } from "./workspaceChangeAuthority.js";
 import {processNativeWorkspaceRequest} from '../hosts/workspaceNativeIntegration.js';
+import {systemVerifies} from './workspaceAutomaticMerge.js';
+import {readMergeCheck} from './workspaceMergeCheck.js';
 import {admitPublicationPlan,isPlanSwitch,switchedPlanDetail} from './workspacePublicationPlan.js';
 import {workspaceVerificationPauseSql} from './workspaceIntegrationProgress.js';
 
@@ -34,7 +37,7 @@ export function workspaceChangeGetRegistration(definitions:ReadonlyMap<string,Re
     ...(row.verification_pause?{verification_pause:row.verification_pause}:{}),
     // Delegated and cross-conversation cleanup access are inspection/closure
     // only: the retry hint follows the actual write authorizer.
-    can_retry:['open','blocked'].includes(c.state)&&!['delegated','project_cleanup'].includes(c.access),integration_status:target?.status??null,conversation_id:origin?.session_id??null,room_id:target?.room_id??null,agent_id:origin?.agent_id??null,folder_name:target?.name??'',source_commit:target?.source_commit??null};
+    can_retry:['open','blocked'].includes(c.state)&&!['delegated','project_cleanup'].includes(c.access),integration_status:target?.status??null,conversation_id:origin?.session_id??null,room_id:target?.room_id??null,agent_id:origin?.agent_id??null,folder_name:target?.name??'',source_commit:target?.source_commit??null,merge_check:(await readMergeCheck(db,c.id))?.check??null};
   },
  };
 }
@@ -54,6 +57,7 @@ export function nativeWorkspaceRegistration(definitions:ReadonlyMap<string,Regis
    if(previous?.status==='queued'&&previous.detail_json.background_merge_run_id
     &&!previous.detail_json.native_publication_handoff&&previous.detail_json.background_merge_run_id!==actor.run_id)
     throw workspaceStateRefusal('integration_active');
+   if(action==='publish'&&systemVerifies(previous?.detail_json)&&previous?.detail_json.background_merge_run_id===actor.run_id)throw workspaceStateRefusal('integration_system_verifies');
    if(input.commit&&previous)throw new OperationBusinessError('operation_conflict',409,'workspaces');
    const publication=await admitPublicationPlan(db,c,input.publication,previous,actor);
    // A refused chain switched to rebase or squash: the integration's frozen plan changes with it.
@@ -64,7 +68,7 @@ export function nativeWorkspaceRegistration(definitions:ReadonlyMap<string,Regis
    // publication and lost-receipt inspection must keep using that journal.
    const savedReplay=action==='publish'&&old?.request?.run_id===actor.run_id?old.request.saved_replay_id:undefined;
    await db.query(`UPDATE workspace_change_sets SET state=$5::varchar,revision=revision+1,summary=$2,completion_basis=$3,verification_json=(verification_json-'slot_recovery')||$4::jsonb,updated_at=now() WHERE id=$1`,[c.id,input.summary,privateCheckpoint?null:actor.run_id,JSON.stringify({native_request:{id,action,saved_replay_id:savedReplay,action_id:actionId,run_id:actor.run_id,user_id:actor.on_behalf_of_user_id,verification:input.verification??null,submitted_commit:input.commit??null,...(publication?{publication}:{})},native_progress:progress}),privateCheckpoint?'open':'integrating']);
-   if(previous)await db.query("UPDATE task_merges SET status='verifying',resolution_run_id=NULL,detail_json=CASE WHEN $3::boolean THEN detail_json-'publication' ELSE detail_json END||$2::jsonb WHERE change_set_id=$1",[c.id,JSON.stringify({native_integration:true,reply_owner_run_id:actor.run_id,...(switched?switchedPlanDetail(previous.detail_json,publication!,{user_id:actor.on_behalf_of_user_id!,run_id:actor.run_id}):{})}),switched]);
+   if(previous)await db.query("UPDATE task_merges SET status='verifying',resolution_run_id=NULL,detail_json=(CASE WHEN $3::boolean THEN detail_json-'publication' ELSE detail_json END-CASE WHEN detail_json->>'background_merge_run_id'=$4 THEN '' ELSE 'merge_steps' END)||$2::jsonb WHERE change_set_id=$1",[c.id,JSON.stringify({native_integration:true,reply_owner_run_id:actor.run_id,...(switched?switchedPlanDetail(previous.detail_json,publication!,{user_id:actor.on_behalf_of_user_id!,run_id:actor.run_id}):{})}),switched,actor.run_id]);
    await new PgJobQueueRepository(db).enqueue({job_type:'execution_workspace_native_integrate',space_id:actor.space_id,user_id:actor.on_behalf_of_user_id,payload:{change_set_id:c.id,request_id:id}});
    return {change_set_id:c.id,revision:c.revision+1,state:privateCheckpoint?'open':'integrating',integration_id:null,progress};
   }

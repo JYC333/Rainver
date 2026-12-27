@@ -1,28 +1,16 @@
+import { releaseRefKey, type ReleaseRef } from './releaseRefs.js';
+export { projectSummaryPublication, releaseRefKey, type ReleaseRef } from './releaseRefs.js';
 import {getReportReleasePlan} from "./reportReleasePlan.js";
 import type {RetrievalObjectType} from '@rainver/protocol';
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
 import {lockSourceRetrievalRelease,lockSourceRetrievalReleaseBatch,sourceRetrievalReleaseProjects} from '../sources/retrievalReleaseLocks.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import {contentRowDecision} from '../access/contentRowAccess.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {SOURCE_LINEAGE_READER_ARTIFACT_KEY} from './sourcePolicy.js';
 import type {RetrievalRegistry} from './registry.js';
-import {citedSourceLineages,lineageArtifacts,objectSourceLineage,retrievalLineageRef,sourcedObjectKey,summaryVersionTable,type ObjectSourceLineage} from './objectSourceConnections.js';
+import { citedSourceLineages, lineageArtifacts, objectSourceLineage, retrievalLineageRef, sourcedObjectKey, summaryVersionTable, type ObjectSourceLineage } from "./objectLineageRead.js";
 import type {HeldRooms} from '../contentAccess/demotionReleaseClosure.js';
 
-export type ReleaseRef={object_type:RetrievalObjectType;object_id:string;publication_id?:string;source_draft_version?:number};
-
-export function projectSummaryPublication(value:Record<string,unknown>) {
- const {object_id,publication_id,source_draft_version}=value;
- if(typeof object_id!=='string'||!object_id.trim()||object_id.includes(':')
-   ||typeof publication_id!=='string'||!publication_id.trim()||publication_id.includes(':')
-   ||typeof source_draft_version!=='number'||!Number.isSafeInteger(source_draft_version)||source_draft_version<1
-   ||source_draft_version>2147483647)return null;
- return {publication_id,source_draft_version};
-}
-
-export function releaseRefKey(ref:ReleaseRef):string {
- return JSON.stringify([ref.object_type,ref.object_id,ref.publication_id,ref.source_draft_version]);
-}
 /** Refs owned by one retrieval registry; one release may span several. */
 export interface ReleaseGroup{registry:RetrievalRegistry;refs:readonly ReleaseRef[]}
 type SourceRef=Parameters<typeof lockSourceRetrievalRelease>[3][number];
@@ -398,7 +386,7 @@ const uniqueGroups=(groups:readonly ReleaseGroup[])=>groups.map(g=>({registry:g.
  * (`additional`, `sourceRecords`, `claims`), never its content Projects, and
  * `recheck` compares that lineage again once the closure is held. */
 export type ReleaseLineagePins={additional:readonly SourceRef[];sourceRecords:readonly string[];claims:readonly string[];recheck:()=>Promise<void>};
-export type RetrievalReleaseOptions={rawMemory?:boolean;heldRooms?:HeldRooms;isolatedProjectId?:string;lineagePins?:ReleaseLineagePins};
+export type RetrievalReleaseOptions={rawMemory?:boolean;heldRooms?:HeldRooms;isolatedProjectId?:string;includeOversight?:boolean;lineagePins?:ReleaseLineagePins};
 
 /** The one current-audience check for a released or persisted retrieval
  * result, in the caller's transaction: pins the shared closure, then runs
@@ -426,15 +414,15 @@ export async function withheldReleaseRefs(tx:Queryable,identity:SpaceUserIdentit
  * the canonical lineage without requiring a projection row (stored reports);
  * it records no read, so it requires `auditReason` null. Returns how many refs
  * are not releasable; a partially withheld result records no read. */
-export async function withheldPinnedReleaseRefs(tx:Queryable,identity:SpaceUserIdentity,groups:readonly ReleaseGroup[],auditReason:string|null,options:{rawMemory?:boolean;canonical?:boolean;agentId?:string|null}={}):Promise<number>{
+export async function withheldPinnedReleaseRefs(tx:Queryable,identity:SpaceUserIdentity,groups:readonly ReleaseGroup[],auditReason:string|null,options:{rawMemory?:boolean;canonical?:boolean;agentId?:string|null;includeOversight?:boolean}={}):Promise<number>{
  if(options.canonical&&auditReason!==null)throw new Error('canonical release checks record no read');
  const unique=uniqueGroups(groups);
  let withheld=0;
  for(const g of unique)for(const ref of g.refs){
   const root=releaseRootResource(ref.object_type);
-  if(root&&await contentDecisionFromDb(tx,identity,root,ref.object_id)!=='full'){withheld++;continue;}
+  if(root&&await contentRowDecision(tx,identity,root,ref.object_id,options)!=='full'){withheld++;continue;}
   if(!options.rawMemory){
-   const current=await g.registry.adapterFor(ref.object_type)?.revalidate(tx,identity.spaceId,ref.object_type,ref.object_id,identity.userId);
+   const current=await g.registry.adapterFor(ref.object_type)?.revalidate(tx,identity.spaceId,ref.object_type,ref.object_id,identity.userId,options);
    const wrongPublication=(ref.publication_id!==undefined||ref.source_draft_version!==undefined)
     &&(current?.summaryPublication?.publication_id!==ref.publication_id||current?.summaryPublication?.source_draft_version!==ref.source_draft_version);
    if(!current||current.text===null||wrongPublication)withheld++;
@@ -443,8 +431,8 @@ export async function withheldPinnedReleaseRefs(tx:Queryable,identity:SpaceUserI
  if(withheld||options.rawMemory)return withheld;
  const {RetrievalSearchService}=await import('./searchService.js');
  const viewer={spaceId:identity.spaceId,viewerUserId:identity.userId,agentId:options.agentId};
- for(const g of unique){const search=new RetrievalSearchService(tx,g.registry);const allowed=options.canonical?await search.revalidateCanonicalForRelease(viewer,g.refs):await search.revalidateForRelease(viewer,g.refs,null);withheld+=g.refs.filter(r=>!allowed.has(r.object_type+':'+r.object_id)).length;}
+ for(const g of unique){const search=new RetrievalSearchService(tx,g.registry);const allowed=options.canonical?await search.revalidateCanonicalForRelease(viewer,g.refs,options):await search.revalidateForRelease(viewer,g.refs,null,options);withheld+=g.refs.filter(r=>!allowed.has(r.object_type+':'+r.object_id)).length;}
  if(withheld||auditReason===null)return withheld;
- for(const g of unique)await new RetrievalSearchService(tx,g.registry).revalidateForRelease(viewer,g.refs,auditReason);
+ for(const g of unique)await new RetrievalSearchService(tx,g.registry).revalidateForRelease(viewer,g.refs,auditReason,options);
  return 0;
 }

@@ -5,6 +5,7 @@ import {
   personalResumeStale, recordHistoryRelease, recordModelContextSources,
 } from "../src/modules/agents/personalModelSources.js";
 import { withQueryableTransaction } from "../src/modules/routeUtils/common.js";
+import { releasableModelOutputRuns } from "../src/modules/agents/modelOutputRelease.js";
 import { updateSpaceRetrievalSettings } from "../src/modules/retrieval/settings.js";
 import { emptySourceDependencies, serializeSourceDependencies } from "../src/modules/agents/personalSourceRelease.js";
 import { outputRef } from "../src/modules/hosts/runOutputDelivery.js";
@@ -76,6 +77,41 @@ describe("personal Assistant history sources (real PostgreSQL)", () => {
     }
     await db.pool.query(`INSERT INTO sessions (id,space_id,user_id,agent_id,title,status,metadata_json,created_at,updated_at)
       VALUES ($1,$2,'owner',NULL,'Assistant','active','{"wechat_personal":true}'::jsonb,now(),now())`, [SESSION, PERSONAL]);
+  });
+
+  it("rechecks whether a personal Run can be released as a derivative", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const id = randomUUID();
+    await seedRun(db.pool, { id, space: PERSONAL, owner: "owner", agent: randomUUID(), version: randomUUID() });
+    await db.pool.query(
+      "UPDATE runs SET session_id=$2, model_override_json=$3::jsonb WHERE id=$1",
+      [id, SESSION, JSON.stringify({ wechat_personal_reply: true })],
+    );
+    const releasable = () => releasableModelOutputRuns(db.pool, PERSONAL, [id, id]);
+    expect(await releasable()).toEqual(new Set([id]));
+    expect(await releasableModelOutputRuns(db.pool, TEAM, [id])).toEqual(new Set());
+
+    await db.pool.query("UPDATE runs SET has_context_taint=true WHERE id=$1", [id]);
+    expect(await releasable()).toEqual(new Set());
+    await db.pool.query("UPDATE runs SET has_context_taint=false WHERE id=$1", [id]);
+
+    await setMeta({ wechat_personal: true, personal_model_context_runs: { [id]: [TEAM] } });
+    expect(await releasable()).toEqual(new Set());
+    await setMeta({ wechat_personal: true, scoped_note_runs: { [id]: {} } });
+    expect(await releasable()).toEqual(new Set());
+    await setMeta({ wechat_personal: true });
+    expect(await releasable()).toEqual(new Set([id]));
+
+    await db.pool.query(
+      `INSERT INTO run_events (id,space_id,run_id,event_index,event_type,status,metadata_json,created_at)
+       VALUES ($1,$2,$3,1,'action_completed','succeeded',$4::jsonb,now())`,
+      [randomUUID(), PERSONAL, id, JSON.stringify({
+        action_id: PERSONAL_ACCOUNT_READ_ACTION,
+        account_read: { kind: "notes_search" },
+        model_delivery: { delivered: true },
+      })],
+    );
+    expect(await releasable()).toEqual(new Set());
   });
 
   it("never gives back a Team-sourced reply, and gives back a Personal-sourced one only while it passes, recording it as the receiving Run's source", async (ctx) => {

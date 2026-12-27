@@ -24,7 +24,9 @@ export async function findHistoricalAdoption(git:Git,base:string,source:string,t
  if(!paths)return null;
  if(inTarget)return {at:source,pathCount:paths.length};
  if(await git(['merge-base','--is-ancestor',base,target])===null)return null;
- const history=await git(['--literal-pathspecs','rev-list','--full-history','--max-count=50',target,'--',...paths]);
+ // A version from before the batch's base (for example the old contents
+ // restored by a pending revert) cannot prove the target adopted this delta.
+ const history=await git(['--literal-pathspecs','rev-list','--full-history','--ancestry-path','--max-count=50',`${base}..${target}`,'--',...paths]);
  if(history===null)return null;
  for(const at of [...new Set([target,...history.trim().split(/\s+/).filter(validCommit)])]){
   if(await git(['--literal-pathspecs','diff','--quiet','--no-ext-diff','--no-textconv',source,at,'--',...paths])!==null)return {at,pathCount:paths.length};

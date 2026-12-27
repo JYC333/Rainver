@@ -2,17 +2,18 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { HostRunDiffReceipt, HostRunDiffUpload, HostRunOutputsReceipt, HostRunOutputsUpload } from "@rainver/protocol";
+import { HOST_RUN_DIFF_MAX_CHARS, type HostRunDiffReceipt, type HostRunDiffUpload, type HostRunOutputsReceipt, type HostRunOutputsUpload } from "@rainver/protocol";
 import { ApiError, uploadRunDiff, uploadRunOutputs } from "./api.js";
 import { configDir } from "./config.js";
-import { writeJsonDurable } from "./durableFile.js";
+import { writeJsonDurable, writeTextDurable } from "./durableFile.js";
 import { collectOutputFiles, readOutputEntries } from "./outputFiles.js";
 
 /**
  * A Run's diff or output that the control plane has not confirmed keeping is
  * held under `run-delivery-recovery/attempt-*` (`execution.ts`):
- * `receipt.json` names the Run and launch and carries the diff payload, and
- * `outputs/` is the Run's output directory, moved there intact. A copy is
+ * `receipt.json` names the Run and launch and carries the diff payload (for a
+ * diff longer than an upload takes, what an upload sends of it: the whole text
+ * is beside it in `diff.patch`), and `outputs/` is the Run's output directory, moved there intact. A copy is
  * removed only when every piece of content in it is confirmed kept by an
  * upload receipt — each file by its exact relative path and the digest of the
  * bytes the control plane stored, the diff text by `diff_state` and its
@@ -77,7 +78,7 @@ export async function deliverWithRetry<T>(
 
 /** Whether a diff payload holds change text only this Host may have. */
 export function diffHasContent(diff: HostRunDiffUpload | null | undefined): boolean {
-  return typeof diff?.diff === "string" && diff.diff.trim().length > 0;
+  return typeof diff?.diff === "string" && (diff.truncated === true || diff.diff.trim().length > 0);
 }
 
 export function sha256Hex(bytes: Buffer | string): string {
@@ -88,11 +89,13 @@ export function sha256Hex(bytes: Buffer | string): string {
  * The diff is confirmed kept when there is nothing to keep or the receipt
  * says the stored text's digest is that of this exact text. `stored` alone is not
  * enough: a replay of the same launch answers what its first delivery kept,
- * which can be other text.
+ * which can be other text. A truncated payload is never confirmed: the rest of
+ * the diff was not sent.
  */
 export function diffConfirmed(diff: HostRunDiffUpload | null | undefined, receipt: HostRunDiffReceipt | null | undefined): boolean {
   const content = diff?.diff;
-  if (!content?.trim()) return true;
+  if (!content || !diffHasContent(diff)) return true;
+  if (diff?.truncated) return false;
   return receipt?.diff_state === "stored" && receipt.diff_sha256 === sha256Hex(content);
 }
 
@@ -175,6 +178,16 @@ export interface RecoveryReceipt {
   launch_id: string;
   diff: HostRunDiffUpload | null;
   files: HostRunOutputsUpload["files"] | null;
+}
+
+/** Writes a copy's receipt, and first the whole text of a diff too long to be part of it. */
+export async function saveRecoveryReceipt(dir: string, receipt: RecoveryReceipt): Promise<void> {
+  const text = receipt.diff?.diff;
+  if (receipt.diff && text && text.length > HOST_RUN_DIFF_MAX_CHARS) {
+    await writeTextDurable(join(dir, "diff.patch"), text);
+    receipt = { ...receipt, diff: { ...receipt.diff, diff: text.slice(0, HOST_RUN_DIFF_MAX_CHARS), truncated: true } };
+  }
+  await writeJsonDurable(join(dir, "receipt.json"), receipt);
 }
 
 export const RECOVERY_VERDICT_VERSION = 2;
@@ -279,6 +292,11 @@ export async function retryDeliveryRecovery(options: RecoveryPassOptions): Promi
       const receiptPath = join(dir, "receipt.json");
       const info = await stat(receiptPath).catch(() => null);
       if (!info || now() - info.mtimeMs < minAgeMs) { result.skipped += 1; continue; }
+      // First, without the receipt: nearly every copy here is judged, and a receipt can be hundreds of megabytes.
+      const verdictPath = join(dir, "verdict.json");
+      const judged = await exists(verdictPath);
+      const earlier = judged ? await readJson(verdictPath).catch(() => null) as { version?: unknown; reasons?: unknown } | null : null;
+      if (earlier?.version === RECOVERY_VERDICT_VERSION) { result.skipped += 1; continue; }
       const receipt = parseReceipt(await readJson(receiptPath));
       if (!receipt) { result.skipped += 1; options.log(`delivery recovery ${name}: receipt is unreadable; left in place`); continue; }
       const outputsDir = join(dir, "outputs");
@@ -288,13 +306,10 @@ export async function retryDeliveryRecovery(options: RecoveryPassOptions): Promi
       const receiptFiles = receiptOutputFiles(receipt.files ?? []);
       const kept = [...await listOutputFiles(outputsDir), ...receiptFiles];
       const keptNames = kept.map((file) => file.name);
-      const verdictPath = join(dir, "verdict.json");
-      if (await exists(verdictPath)) {
-        const earlier = await readJson(verdictPath).catch(() => null) as { version?: unknown } | null;
-        if (earlier?.version === RECOVERY_VERDICT_VERSION) { result.skipped += 1; continue; }
+      if (judged) {
         // A verdict from before receipts named what was kept: nothing in the
         // copy was confirmed, so all of its content is still only here.
-        const again = recoveryVerdict({ state: "refused", reasons: Array.isArray((earlier as { reasons?: unknown } | null)?.reasons) ? (earlier as { reasons: string[] }).reasons : [],
+        const again = recoveryVerdict({ state: "refused", reasons: Array.isArray(earlier?.reasons) ? earlier.reasons as string[] : [],
           pendingDiff: diffHasContent(receipt.diff), pendingFiles: keptNames, outputFiles: kept.length, now: now() });
         if (!again) {
           await rm(dir, { recursive: true, force: true });

@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from '../src/composition/databaseReadAuthority.js';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { useTestDatabase } from './support/testDatabase.js';
@@ -147,12 +148,12 @@ describe('reading position rules', () => {
       }
       return db.pool.connect();
     } };
-    const result = await new ReaderPositionStore(delayed as never, config()).write(identity, 'source_item', id, { ...report(0.9, 30, { dwelled: true }), ...old });
+    const result = await new ReaderPositionStore(composeDatabaseReadPort(delayed as unknown as typeof db.pool), config()).write(identity, 'source_item', id, { ...report(0.9, 30, { dwelled: true }), ...old });
     expect(result.accepted).toBe(false);
     expect(await store().get(identity, 'source_item', id)).toMatchObject({ ...versions.get(id)!.c2, furthest: { progress: 0.4 } });
   });
 
-  it('waits for a body rewrite in progress and then judges the report against the new body', async () => {
+  it('waits for a body rewrite in progress, is refused as changed, and then judges the report against the new body', async () => {
     const id = await item();
     const old = versions.get(id)!.c1;
     const writer = await db.pool.connect();
@@ -161,12 +162,15 @@ describe('reading position rules', () => {
       const content = { kind: 'article' as const, format: 'source_text' as const, text: 'Rewritten while a report waits.', sources: [url] };
       await saveSourceReadingDocument(writer, { spaceId: space, itemId: id, document: agentReadingDocument(content, url), agentProvided: true, metadata: agentReadingMetadata(content) });
       let settled = false;
-      const pending = store().write(identity, 'source_item', id, { ...report(0.7, 30, { dwelled: true }), ...old }).finally(() => { settled = true });
+      const write = () => store().write(identity, 'source_item', id, { ...report(0.7, 30, { dwelled: true }), ...old });
+      const pending = write().then(() => 'stored', error => (error as { statusCode?: number }).statusCode).finally(() => { settled = true });
       // The report is blocked on the rewrite's row lock (observed in pg_stat_activity), not finished.
       await waitForLockWaiter(db.pool, { settled: () => settled });
       expect(settled).toBe(false);
       await writer.query('COMMIT');
-      expect((await pending).accepted).toBe(false);
+      // The new body can belong to a Project that would have to be locked before what is held by now.
+      expect(await pending).toBe(409);
+      expect((await write()).accepted).toBe(false);
     } finally { writer.release() }
     expect(await store().get(identity, 'source_item', id)).toBeNull();
   });
@@ -190,8 +194,8 @@ describe('reading position rules', () => {
       };
       return client;
     } };
-    const position = new ReaderPositionStore(paused as never, config()).write(identity, 'source_item', id, { ...report(0.5, 10), ...old });
-    await holding;
+    const position = new ReaderPositionStore(composeDatabaseReadPort(paused as unknown as typeof db.pool), config()).write(identity, 'source_item', id, { ...report(0.5, 10), ...old });
+    await Promise.race([holding, position]);
     let rewritten = false;
     let rewriteFailed = false;
     const rewrite = (async () => {

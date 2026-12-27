@@ -42,7 +42,7 @@ export function WorkspaceRetentionStatus({change,onChanged}:{change:WorkspaceCha
    // applicability and use a new key for a later explicit attempt.
    if(e instanceof ApiRequestError&&e.status===409&&e.code==='operation_conflict'&&(e.payload?.error as {retryable?:boolean}|undefined)?.retryable!==true){command.current=null;onChanged()}
   }}
-  finally{if(!scope.signal?.aborted)setBusy(false)}
+  finally{setBusy(false)}
  }
  return <div className="min-w-0 space-y-1" data-testid={`workspace-retention-${change.workspace_id}`}>
   <p role="status" className="break-words text-xs text-muted-foreground">
@@ -50,7 +50,7 @@ export function WorkspaceRetentionStatus({change,onChanged}:{change:WorkspaceCha
    {reason&&!['reclaimed','reclaiming'].includes(r.state)&&<> · {t('workspace_ui.execution.retention.because',{reason})}</>}
   </p>
   {NO_EXPIRY.has(r.state)&&r.reason!=='primary_conversation'&&<p className="text-xs text-muted-foreground">{t('workspace_ui.execution.retention.no_expiry')}</p>}
-  {blocked&&change.cleanup_retryable===false&&Number(change.inventory?.quarantined_whole)>0&&<p className="text-xs text-muted-foreground">{t('workspace_ui.execution.retention.quarantine_attention')}</p>}
+  {blocked&&change.inventory?.quarantine_review==null&&change.cleanup_retryable===false&&Number(change.inventory?.quarantined_whole)>0&&<p className="text-xs text-muted-foreground">{t('workspace_ui.execution.retention.quarantine_attention')}</p>}
   {error&&<p role="alert" className="break-words text-xs text-destructive">{error}</p>}
   {confirming&&<p role="status" className="break-words text-xs text-muted-foreground">{t('workspace_ui.execution.retention.acknowledge_missing_description')}</p>}
   {actions.length>0&&<div className="flex flex-wrap gap-2">{confirming

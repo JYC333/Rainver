@@ -2,6 +2,7 @@ import type { Queryable } from "../routeUtils/common.js";
 import { HttpError } from "../routeUtils/common.js";
 import { canReadProject, canWriteProject } from "../projects/access.js";
 import type { ContentVisibility } from "./contentAccessTypes.js";
+import { optionalString } from "../routeUtils/values.js";
 
 interface ContentCreationContext {
   spaceId: string;
@@ -48,7 +49,7 @@ async function resolveContentCreationContextImpl(
     wholeSpace?: boolean;
   },
 ): Promise<ContentCreationContext> {
-  const projectId = normalizedId(input.projectId);
+  const projectId = optionalString(input.projectId);
   if (projectId && input.wholeSpace) {
     throw new HttpError(422, "Creation context cannot be both Project-scoped and whole-Space");
   }
@@ -127,9 +128,4 @@ export function applyContentCreationContext(
     delete next.project_folder_id;
   }
   return next;
-}
-
-function normalizedId(value: string | null | undefined): string | null {
-  const id = typeof value === "string" ? value.trim() : "";
-  return id || null;
 }

@@ -1,18 +1,24 @@
+import { listRunProposalSummaries } from "../proposals/runSummaries.js";
 import { stateChangingReadAllowed } from "../../gateway/csrfOrigin.js";
 import { readRunFilePreview } from "./filePreview.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+import { IdSchema, RUN_DETAILS_BATCH, type RunDetailsPage } from "@rainver/protocol";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { checkInternalToken } from "../../gateway/internalAuth.js";
 import { PgActivityRepository } from "../activity/repository.js";
 import { PgArtifactRepository } from "../artifacts/repository.js";
-import { params, query, resolveIdentity as resolveRouteIdentity, dbPool, page, sendRouteError } from "../routeUtils/common.js";
+import { HttpError, params, parseBody, query, resolveIdentity as resolveRouteIdentity, dbPool, page, sendRouteError } from "../routeUtils/common.js";
 import { PgRunRepository, type VisibleRunRecord } from "./repository.js";
 import { bodyWithheld } from "../access/contentAccessTypes.js";
 import { authorizeRunCommand } from "./runCommandAuthority.js";
 import type { RunOrchestrationService } from "./orchestrationService.js";
 import { buildRunOrchestration } from "./orchestrationFactory.js";
-import { readAuthorizedRunTraceBundle } from "../runtimeContext/index.js";
+import { readAuthorizedRunTraceBundle } from "../runtimeContext/contextTrace.js";
+import { currentTurnAccess } from "./turnAccess.js";
 import { loadRunTurn } from "./turnReadModel.js";
+import { followedTurn } from "./followedTurn.js";
+import { bufferedChatText } from "../streaming/conversationDeltaBus.js";
 import { liveInputChannel } from "./liveInput.js";
 import { liveInputDeliveryState } from "./liveInputService.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
@@ -26,17 +32,25 @@ import {
   runStepToOut,
   runToOut,
 } from "./runReadModel.js";
+import { readRunDetails, runDetailOf } from "./runDetails.js";
 import { resolveRunRemoteness } from "./runRemoteness.js";
 import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import {
   boundedInt, runArtifactsPersonRead, runAttemptsPersonRead, runDetailPersonRead, runEvaluationPersonRead, runEvaluationsPersonRead,
   runFinalizationPersonRead, runFinalizationsPersonRead, runListPersonRead, runProposalsPersonRead, runStatusPersonRead, runVerificationsPersonRead,
 } from "./personReads.js";
+import { nonBlankString, objectValue } from "../routeUtils/values.js";
+import { bodyText } from "../routeUtils/common.js";
 
 interface RunsCommandServices {
   orchestration: Pick<RunOrchestrationService, "executeRun" | "cancelRun">;
-  repository: Pick<PgRunRepository, "getVisibleRun">;
+  repository: Pick<PgRunRepository, "getVisibleRun" | "getFollowedRun">;
 }
+
+/** `run_id=<id>`, repeated. */
+const detailsQuery = z.object({
+  run_id: z.preprocess(value => Array.isArray(value) ? value : [value], z.array(IdSchema).min(1).max(RUN_DETAILS_BATCH)),
+}).strict();
 
 type RunsCommandServicesFactory = (context: ModuleContext) => RunsCommandServices;
 type RunsIdentity = { spaceId: string; userId: string };
@@ -55,10 +69,6 @@ export function __setRunsCommandServicesFactoryForTests(
 
 export function __setRunsIdentityForTests(identity: RunsIdentityOverride | null): void {
   identityOverride = identity;
-}
-
-function bodyText(request: FastifyRequest): string {
-  return request.body instanceof Buffer ? request.body.toString("utf8") : "";
 }
 
 function jsonBody(request: FastifyRequest): Record<string, unknown> {
@@ -134,8 +144,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       return reply.code(401).send({ detail: "Unauthorized" });
     }
     const body = jsonBody(request);
-    const runId = stringValue(body.run_id);
-    const spaceId = stringValue(body.space_id);
+    const runId = nonBlankString(body.run_id);
+    const spaceId = nonBlankString(body.space_id);
     if (!runId || !spaceId) {
       return reply.code(422).send({ detail: "run_id and space_id are required" });
     }
@@ -143,7 +153,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const result = await services.orchestration.executeRun({
       run_id: runId,
       space_id: spaceId,
-      worker_id: stringValue(body.worker_id) ?? "internal",
+      worker_id: nonBlankString(body.worker_id) ?? "internal",
       command_source: "internal",
     });
     return reply.send(result);
@@ -169,7 +179,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         { runId: run.id, limit: 200, offset: 0 },
       ),
     ]);
-    const output = recordValue(run.output_json);
+    const output = objectValue(run.output_json);
     return reply.send({
       schema_version: "run_io.v1",
       run_id: run.id,
@@ -215,7 +225,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       repository.listRunSteps(run.space_id, run.id),
       repository.listRunEvents(run.space_id, run.id),
       traceArtifacts(context, run, identity.userId),
-      repository.listProposalSummaries(run.space_id, run.id, identity.userId),
+      listRunProposalSummaries(dbPool(context.config), run.space_id, run.id, identity.userId),
       repository.listChildRuns(run.space_id, run.id, identity.userId),
       repository.getLatestRunFinalization(run.space_id, run.id),
     ]);
@@ -249,21 +259,29 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
    *
    * One shape for every conversation surface, whichever event log this Run
    * wrote to. Always the whole turn: see `loadRunTurn` on why a partial read
-   * is not something a client could use.
+   * is not something a client could use. Only a client that follows the live
+   * turn without its stream (`held`) is spared the parts it says it has.
    */
   app.get("/api/v1/runs/:runId/turn", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
+    const result = await visibleRun(context, request, reply, "followed");
     if (!result) return reply;
     if (bodyWithheld(result.run.effective_access_level)) {
       return reply.code(404).send({ detail: "Run not found" });
     }
+    const { held } = request.query as { held?: unknown };
     const turn = await loadRunTurn(dbPool(context.config), {
       spaceId: result.run.space_id,
       runId: result.run.id,
       viewerUserId: result.identity.userId,
+      includeReadingSubject: true,
     });
     if (!turn) return reply.code(404).send({ detail: "Run not found" });
-    return reply.send(turn);
+    const answer = typeof held === "string"
+      ? followedTurn(turn, held, turn.source === "run_events" ? bufferedChatText(turn.run_id) : null) : turn;
+    // Access can end while the turn is read. As with its stream, nothing is awaited after this check.
+    const access = await currentTurnAccess(context.config, request, result.repository, result.identity, result.run.id);
+    if (!access.ok) return reply.code(access.status).send({ detail: access.status === 401 ? "Authentication required" : "Run not found" });
+    return reply.send(answer);
   });
 
   registerPersonReadRoute(app, runAttemptsPersonRead, (request, reply) => resolveIdentity(context, request, reply),
@@ -287,6 +305,25 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   registerPersonReadRoute(app, runDetailPersonRead, (request, reply) => resolveIdentity(context, request, reply),
     () => runDetailPersonRead.deps(dbPool(context.config), context.config));
 
+  // Several `runs.get` answers in one response, for a page that shows many Runs. The set is bounded and read once.
+  app.get("/api/v1/runs/details", async (request, reply) => {
+    const identity = await resolveIdentity(context, request, reply);
+    if (!identity) return reply;
+    try {
+      const runIds = [...new Set(parseBody(detailsQuery, request.query).run_id)];
+      const reads = await readRunDetails(runDetailPersonRead.deps(dbPool(context.config), context.config), identity, runIds);
+      const answer: RunDetailsPage<Record<string, unknown>> = { items: runIds.map((run_id) => {
+        try {
+          return { run_id, run: runDetailOf(reads, run_id) };
+        } catch (error) {
+          if (error instanceof HttpError && error.statusCode < 500) return { run_id, error: { status: error.statusCode, detail: error.message } };
+          request.log.error({ err: error, run_id }, "run detail read failed");
+          return { run_id, error: { status: 500, detail: "This Run could not be read; the server log has the details." } };
+        }
+      }) };
+      return reply.send(answer);
+    } catch (error) { return sendRouteError(reply, error); }
+  });
 
 
 }
@@ -306,26 +343,18 @@ const LOGICAL_RUNTIME_EVENT_TYPES = new Set([
   "state_transition",
 ]);
 
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
 async function visibleRun(
   context: ModuleContext,
   request: FastifyRequest,
   reply: FastifyReply,
+  as: "shown" | "followed" = "shown",
 ): Promise<{ repository: PgRunRepository; run: VisibleRunRecord; identity: RunsIdentity } | null> {
   const identity = await resolveIdentity(context, request, reply);
   if (!identity) return null;
   const repository = PgRunRepository.fromConfig(context.config);
   const runId = params(request).runId ?? "";
-  const run = await repository.getVisibleRun(identity.spaceId, identity.userId, runId);
+  const run = as === "followed" ? await repository.getFollowedRun(identity.spaceId, identity.userId, runId, { toRead: true })
+    : await repository.getVisibleRun(identity.spaceId, identity.userId, runId);
   if (!run) {
     reply.code(404).send({ detail: "Run not found in this space" });
     return null;
@@ -337,14 +366,14 @@ async function runToOutWithProvider(
   repository: PgRunRepository,
   run: VisibleRunRecord,
 ): Promise<Record<string, unknown>> {
-  const [provider, remote] = await Promise.all([
-    repository.getModelProviderSummary(run.space_id, run.model_provider_id),
+  const [providers, remote] = await Promise.all([
+    repository.getModelProviderSummaries(run.space_id, [run.model_provider_id]),
     // A remote run records a provider it never used, so the read model has to
     // know where this run actually executes before it claims the adapter used
     // one.
     resolveRunRemoteness(repository.queryable, [run]),
   ]);
-  return runToOut(run, provider, { executes_remotely: remote.has(run.id) });
+  return runToOut(run, providers.get(run.model_provider_id ?? "") ?? null, { executes_remotely: remote.has(run.id) });
 }
 
 

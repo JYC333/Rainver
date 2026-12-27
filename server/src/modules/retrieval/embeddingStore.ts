@@ -1,4 +1,6 @@
+import { publicToAgentsNoteSql } from "../access/noteAgentPrivacy.js";
 import type { Queryable } from "../routeUtils/common.js";
+import type { RetrievalObjectRef } from "./types.js";
 
 /**
  * Engine-owned access to the `retrieval_chunks` embedding columns. Like the rest
@@ -42,6 +44,14 @@ export interface EmbeddingPolicyGeneration {
   connectionDigests: Record<string, string>;
 }
 
+/** Only the chunks of these objects; every chunk of the Space without them. */
+function ofObjectsSql(typesParam: string, idsParam: string): string {
+  return `(${typesParam}::retrieval_object_type[] IS NULL OR (chunk.object_type, chunk.object_id) IN (
+             SELECT * FROM unnest(${typesParam}::retrieval_object_type[], ${idsParam}::varchar[])))`;
+}
+const ofObjectsParams = (objects: readonly RetrievalObjectRef[] | null) =>
+  [objects?.map(ref => ref.objectType) ?? null, objects?.map(ref => ref.objectId) ?? null];
+
 export class RetrievalEmbeddingStore {
   constructor(private readonly db: Queryable) {}
 
@@ -51,6 +61,12 @@ export class RetrievalEmbeddingStore {
    * `staleBefore`, so a crashed worker cannot strand chunks forever. Chunks that
    * have already failed `maxAttempts` times are excluded so a permanently
    * un-embeddable chunk is not re-sent to the provider forever.
+   *
+   * Taking over a dead worker's chunk spends one of its attempts: it may be what
+   * ended that worker. Nobody can say which of the batch did, so each time they
+   * are taken in a quarter of the number, at last one by one. The chunk that
+   * ends every worker runs out alone; those it was claimed with get through.
+   * Chunks nobody held come first.
    */
   async claimPendingChunks(
     spaceId: string,
@@ -60,16 +76,21 @@ export class RetrievalEmbeddingStore {
     maxAttempts: number,
     /** Chunks found not sendable are passed over until their own policy state changes. */
     policyGeneration: EmbeddingPolicyGeneration,
+    /** Take only the chunks of these objects, or, with null, of the whole Space. */
+    objects: readonly RetrievalObjectRef[] | null = null,
   ): Promise<PendingChunk[]> {
     const result = await this.db.query<PendingChunk>(
       `WITH candidate AS (
-         SELECT chunk.id
+         SELECT chunk.id, chunk.created_at,
+                CASE WHEN chunk.embedding_claim_id IS NOT NULL THEN chunk.embedding_attempts + 1 ELSE 0 END AS takeover
            FROM retrieval_chunks chunk
            JOIN retrieval_objects chunk_object
              ON chunk_object.id = chunk.retrieval_object_id AND chunk_object.space_id = chunk.space_id
           WHERE chunk.space_id = $1
             AND chunk.embedding IS NULL
             AND chunk.embedding_attempts < $5
+            AND (chunk_object.object_type <> 'note' OR ${publicToAgentsNoteSql("chunk_object.space_id","chunk_object.object_id")})
+            AND ${ofObjectsSql("$8", "$9")}
             AND (
               chunk.embedding_blocked_generation IS NULL
               OR chunk.embedding_blocked_generation IS DISTINCT FROM ${chunkPolicyGenerationSql("chunk_object", "$6", "$7")}
@@ -79,15 +100,19 @@ export class RetrievalEmbeddingStore {
               OR chunk.embedding_claimed_at IS NULL
               OR chunk.embedding_claimed_at < $4
             )
-          ORDER BY chunk.created_at ASC, chunk.id ASC
+          ORDER BY takeover ASC, chunk.created_at ASC, chunk.id ASC
           FOR UPDATE OF chunk SKIP LOCKED
           LIMIT $2
+       ), batch AS (
+         SELECT id, takeover, row_number() OVER (ORDER BY takeover ASC, created_at ASC, id ASC) AS place FROM candidate
        )
        UPDATE retrieval_chunks
           SET embedding_claim_id = $3,
-              embedding_claimed_at = now()
-         FROM candidate, retrieval_objects ro
-        WHERE retrieval_chunks.id = candidate.id
+              embedding_claimed_at = now(),
+              embedding_attempts = embedding_attempts + (batch.takeover > 0)::int
+         FROM batch, retrieval_objects ro
+        WHERE retrieval_chunks.id = batch.id
+          AND batch.place <= greatest(1, $2::int / power(4, batch.takeover)::int)
           AND ro.id = retrieval_chunks.retrieval_object_id
           AND ro.space_id = retrieval_chunks.space_id
         RETURNING retrieval_chunks.id,
@@ -98,10 +123,33 @@ export class RetrievalEmbeddingStore {
                   ro.source_connection_ids_json`,
       [
         spaceId, clampEmbeddingBatchLimit(limit), claimId, staleBefore.toISOString(), Math.max(1, Math.floor(maxAttempts)),
-        policyGeneration.frame, JSON.stringify(policyGeneration.connectionDigests),
+        policyGeneration.frame, JSON.stringify(policyGeneration.connectionDigests), ...ofObjectsParams(objects),
       ],
     );
     return result.rows;
+  }
+
+  /**
+   * When the first chunk another worker holds right now, of these objects or the whole Space, may be claimed again. Null
+   * when none is held. A worker that died holds its chunks until then, and nobody else would come back for them.
+   * `expiredToo`: also those that may be claimed already, as a takeover leaves most of a dead worker's batch.
+   */
+  async claimsEnd(
+    spaceId: string, leaseMs: number, maxAttempts: number, objects: readonly RetrievalObjectRef[] | null = null, expiredToo = false,
+  ): Promise<Date | null> {
+    const result = await this.db.query<{ claimed_at: string | null }>(
+      `SELECT min(chunk.embedding_claimed_at) AS claimed_at
+         FROM retrieval_chunks chunk
+        WHERE chunk.space_id = $1
+          AND chunk.embedding IS NULL
+          AND chunk.embedding_attempts < $2
+          AND chunk.embedding_claim_id IS NOT NULL
+          AND ($3::timestamptz IS NULL OR chunk.embedding_claimed_at >= $3)
+          AND ${ofObjectsSql("$4", "$5")}`,
+      [spaceId, maxAttempts, expiredToo ? null : new Date(Date.now() - leaseMs).toISOString(), ...ofObjectsParams(objects)],
+    );
+    const claimedAt = result.rows[0]?.claimed_at;
+    return claimedAt ? new Date(new Date(claimedAt).getTime() + leaseMs) : null;
   }
 
   /**

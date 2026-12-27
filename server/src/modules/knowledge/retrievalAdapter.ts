@@ -1,3 +1,4 @@
+import { publicToAgentsNoteSql } from "../access/noteAgentPrivacy.js";
 import { independentPoolOrNull, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
@@ -15,9 +16,11 @@ import {
 // module load, so this module must stay outside the import cycle the barrel belongs to.
 import { RetrievalRegistry } from "../retrieval/registry.js";
 import { noteCaptureReadableTargets, sourceConnectionIdsFromMetadata, sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
-import { lineageConnectionsById } from "../retrieval/objectSourceConnections.js";
-import { objectSourceConnections, objectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import { lineageConnectionsById } from "../retrieval/objectLineageRead.js";
+import { objectSourceConnections, objectSourceLineage } from "../retrieval/objectLineageRead.js";
 import { KNOWLEDGE_RETRIEVAL_OBJECT_TYPES } from "./retrievalObjectTypes.js";
+import { nonBlankStrings, isoOrNull } from "../routeUtils/values.js";
+import { joinText } from "../retrieval/adapterText.js";
 
 const SPACE_OBJECT_ACCESS = () => {
   const definition = contentResourceDefinition("space_object");
@@ -25,8 +28,8 @@ const SPACE_OBJECT_ACCESS = () => {
   return definition;
 };
 
-function spaceObjectAccessLevelSql(userExpr: string): string {
-  return contentAccessLevelSql({ definition: SPACE_OBJECT_ACCESS(), alias: "so", userExpr });
+function spaceObjectAccessLevelSql(userExpr: string, options?: { includeOversight?: boolean }): string {
+  return contentAccessLevelSql({ definition: SPACE_OBJECT_ACCESS(), alias: "so", userExpr, ...options });
 }
 
 function summaryOnlyText(
@@ -191,12 +194,12 @@ export const knowledgeRetrievalAdapter: RetrievalDomainAdapter = {
     return null;
   },
 
-  async revalidate(db, spaceId, objectType, objectId, viewerUserId): Promise<RevalidatedObject | null> {
-    return (await revalidateKnowledgeMany(db, spaceId, objectType, [objectId], viewerUserId)).get(objectId) ?? null;
+  async revalidate(db, spaceId, objectType, objectId, viewerUserId, options): Promise<RevalidatedObject | null> {
+    return (await revalidateKnowledgeMany(db, spaceId, objectType, [objectId], viewerUserId, options)).get(objectId) ?? null;
   },
 
-  async revalidateMany(db, spaceId, objectType, objectIds, viewerUserId): Promise<Map<string, RevalidatedObject>> {
-    return revalidateKnowledgeMany(db, spaceId, objectType, objectIds, viewerUserId);
+  async revalidateMany(db, spaceId, objectType, objectIds, viewerUserId, options): Promise<Map<string, RevalidatedObject>> {
+    return revalidateKnowledgeMany(db, spaceId, objectType, objectIds, viewerUserId, options);
   },
 
   async projectEdges(db, spaceId, object): Promise<RetrievalEdge[]> {
@@ -229,7 +232,7 @@ export const knowledgeRetrievalAdapter: RetrievalDomainAdapter = {
          FROM notes n
          JOIN space_objects so ON so.id = n.object_id AND so.space_id = n.space_id
         WHERE n.space_id = $1
-          AND so.object_type = 'note'
+          AND so.object_type = 'note' AND ${publicToAgentsNoteSql('n.space_id','n.object_id')}
           AND n.status = 'active'`,
       [spaceId],
     );
@@ -241,7 +244,7 @@ export const knowledgeRetrievalAdapter: RetrievalDomainAdapter = {
          JOIN space_objects so ON so.id = s.object_id AND so.space_id = s.space_id
         WHERE s.space_id = $1
           AND so.object_type = 'source'
-          AND s.status = 'processed'`,
+          AND s.status <> 'archived'`,
       [spaceId],
     );
     for (const row of sources.rows) refs.push({ objectType: "source", objectId: row.id });
@@ -286,12 +289,13 @@ async function revalidateKnowledgeMany(
   objectType: RetrievalObjectType,
   objectIds: readonly string[],
   viewerUserId: string,
+  options?: { includeOversight?: boolean },
 ): Promise<Map<string, RevalidatedObject>> {
   const pool = independentPoolOrNull(db);
-  if (!pool) return revalidateKnowledgeSnapshot(db, spaceId, objectType, objectIds, viewerUserId);
+  if (!pool) return revalidateKnowledgeSnapshot(db, spaceId, objectType, objectIds, viewerUserId, options);
   return withQueryableTransaction(pool, async (tx) => {
     await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-    return revalidateKnowledgeSnapshot(tx, spaceId, objectType, objectIds, viewerUserId);
+    return revalidateKnowledgeSnapshot(tx, spaceId, objectType, objectIds, viewerUserId, options);
   });
 }
 
@@ -301,12 +305,13 @@ async function revalidateKnowledgeSnapshot(
   objectType: RetrievalObjectType,
   objectIds: readonly string[],
   viewerUserId: string,
+  options?: { includeOversight?: boolean },
 ): Promise<Map<string, RevalidatedObject>> {
-  const rows = await revalidateKnowledgeRows(db, spaceId, objectType, objectIds, viewerUserId);
+  const rows = await revalidateKnowledgeRows(db, spaceId, objectType, objectIds, viewerUserId, options);
   if (!rows.size) return rows;
   const lineage = await objectSourceLineage(db, spaceId, [...rows.keys()].map(id => ({ resource_type: "space_object", id })));
   const notes = [...new Set([...lineage.values()].flatMap(found => found?.notes ?? []))];
-  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId }) : new Set<string>();
+  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId, ...options }) : new Set<string>();
   const live = new Map<string, RevalidatedObject>();
   for (const [id, row] of rows) {
     const found = lineage.get(`space_object:${id}`);
@@ -322,6 +327,7 @@ async function revalidateKnowledgeRows(
   objectType: RetrievalObjectType,
   objectIds: readonly string[],
   viewerUserId: string,
+  options?: { includeOversight?: boolean },
 ): Promise<Map<string, RevalidatedObject>> {
   const ids = uniqueIds(objectIds);
   if (ids.length === 0) return new Map();
@@ -330,14 +336,14 @@ async function revalidateKnowledgeRows(
       `SELECT ki.object_id AS id, so.title, so.visibility, so.owner_user_id,
               so.created_by_user_id, so.summary AS excerpt, ki.plain_text,
               ki.content,
-              ${spaceObjectAccessLevelSql("$3")} AS effective_access_level
+              ${spaceObjectAccessLevelSql("$3", options)} AS effective_access_level
          FROM knowledge_items ki
          JOIN space_objects so ON so.id = ki.object_id AND so.space_id = ki.space_id
         WHERE ki.space_id = $1
           AND ki.object_id = ANY($2::varchar[])
           AND so.object_type = 'knowledge_item'
           AND ki.status = 'active'
-          AND ${contentReadSql("space_object", "so", "$3")}`,
+          AND ${contentReadSql("space_object", "so", "$3", options)}`,
       [spaceId, ids, viewerUserId],
     );
     const rows = new Map<string, RevalidatedObject>();
@@ -354,14 +360,14 @@ async function revalidateKnowledgeRows(
     const result = await db.query<NoteVisibilityRow>(
       `SELECT n.object_id AS id, so.title, so.visibility, so.owner_user_id,
               so.created_by_user_id, so.summary AS excerpt, n.plain_text,
-              ${spaceObjectAccessLevelSql("$3")} AS effective_access_level
+              ${spaceObjectAccessLevelSql("$3", options)} AS effective_access_level
          FROM notes n
          JOIN space_objects so ON so.id = n.object_id AND so.space_id = n.space_id
         WHERE n.space_id = $1
           AND n.object_id = ANY($2::varchar[])
-          AND so.object_type = 'note'
+          AND so.object_type = 'note' AND ${publicToAgentsNoteSql('n.space_id','n.object_id')}
           AND n.status = 'active'
-          AND ${contentReadSql("space_object", "so", "$3")}`,
+          AND ${contentReadSql("space_object", "so", "$3", options)}`,
       [spaceId, ids, viewerUserId],
     );
     const readable = await sourceLineageReadableTargets(
@@ -382,14 +388,14 @@ async function revalidateKnowledgeRows(
     const result = await db.query<ClaimVisibilityRow>(
       `SELECT c.object_id AS id, so.title, so.visibility, so.owner_user_id,
               so.created_by_user_id, c.subject_text, c.claim_text, so.summary AS excerpt,
-              ${spaceObjectAccessLevelSql("$3")} AS effective_access_level
+              ${spaceObjectAccessLevelSql("$3", options)} AS effective_access_level
          FROM claims c
          JOIN space_objects so ON so.id = c.object_id AND so.space_id = c.space_id
         WHERE c.space_id = $1
           AND c.object_id = ANY($2::varchar[])
           AND so.object_type = 'claim'
           AND c.status = 'active'
-          AND ${contentReadSql("space_object", "so", "$3")}`,
+          AND ${contentReadSql("space_object", "so", "$3", options)}`,
       [spaceId, ids, viewerUserId],
     );
     const rows = new Map<string, RevalidatedObject>();
@@ -405,14 +411,14 @@ async function revalidateKnowledgeRows(
   const result = await db.query<SourceVisibilityRow>(
     `SELECT s.object_id AS id, so.title, so.visibility, so.owner_user_id,
             so.created_by_user_id, s.uri, s.raw_text, s.summary,
-            ${spaceObjectAccessLevelSql("$3")} AS effective_access_level
+            ${spaceObjectAccessLevelSql("$3", options)} AS effective_access_level
        FROM sources s
        JOIN space_objects so ON so.id = s.object_id AND so.space_id = s.space_id
       WHERE s.space_id = $1
         AND s.object_id = ANY($2::varchar[])
         AND so.object_type = 'source'
         AND s.status = 'processed'
-        AND ${contentReadSql("space_object", "so", "$3")}`,
+        AND ${contentReadSql("space_object", "so", "$3", options)}`,
     [spaceId, ids, viewerUserId],
   );
   const rows = new Map<string, RevalidatedObject>();
@@ -453,7 +459,7 @@ async function loadKnowledgeItem(db: Queryable, spaceId: string, objectId: strin
     visibility: row.visibility,
     status: row.status,
     objectProfile: row.knowledge_kind,
-    aliases: stringArray(row.aliases_json),
+    aliases: nonBlankStrings(row.aliases_json),
     text,
     sourceConnectionIds,
     updatedAt: isoOrNull(row.updated_at),
@@ -468,7 +474,7 @@ async function loadNote(db: Queryable, spaceId: string, objectId: string): Promi
        JOIN space_objects so ON so.id = n.object_id AND so.space_id = n.space_id
       WHERE n.space_id = $1
         AND n.object_id = $2
-        AND so.object_type = 'note'`,
+        AND so.object_type = 'note' AND ${publicToAgentsNoteSql('n.space_id','n.object_id')}`,
     [spaceId, objectId],
   );
   const row = result.rows[0];
@@ -577,7 +583,7 @@ async function sourceConnectionIdsForTarget(
   return (await lineageConnectionsById(db, spaceId, "space_object", [targetId])).get(targetId) ?? null;
 }
 
-async function itemSourceEdges(db: Queryable, spaceId: string, object: CanonicalObject): Promise<RetrievalEdge[]> {
+async function itemSourceEdges(db: Queryable, spaceId: string, object: RetrievalObjectRef): Promise<RetrievalEdge[]> {
   const where = object.objectType === "knowledge_item" ? "knowledge_item_id = $2" : "source_id = $2";
   const rows = await db.query<ItemSourceProjectionRow>(
     `SELECT knowledge_item_id, source_id, relation_type, confidence
@@ -596,7 +602,7 @@ async function itemSourceEdges(db: Queryable, spaceId: string, object: Canonical
   }));
 }
 
-async function claimSourceEdges(db: Queryable, spaceId: string, object: CanonicalObject): Promise<RetrievalEdge[]> {
+async function claimSourceEdges(db: Queryable, spaceId: string, object: RetrievalObjectRef): Promise<RetrievalEdge[]> {
   const clause = object.objectType === "claim" ? "cs.claim_id = $2" : "cs.source_object_id = $2";
   const rows = await db.query<ClaimSourceProjectionRow>(
     `SELECT cs.claim_id, cs.source_object_id,
@@ -625,7 +631,7 @@ async function claimSourceEdges(db: Queryable, spaceId: string, object: Canonica
   }));
 }
 
-async function objectRelationEdges(db: Queryable, spaceId: string, object: CanonicalObject): Promise<RetrievalEdge[]> {
+async function objectRelationEdges(db: Queryable, spaceId: string, object: RetrievalObjectRef): Promise<RetrievalEdge[]> {
   const rows = await db.query<ObjectRelationProjectionRow>(
     `SELECT r.from_object_id, from_so.object_type AS from_object_type,
             r.to_object_id, to_so.object_type AS to_object_type,
@@ -660,25 +666,6 @@ async function objectRelationEdges(db: Queryable, spaceId: string, object: Canon
       source_claim_id: row.source_claim_id,
     },
   }));
-}
-
-function joinText(parts: Array<string | null>): string {
-  return parts
-    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
-    .join("\n");
-}
-
-function stringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
-}
-
-/** Normalize a pg timestamptz (Date or string) to an ISO string, or null. */
-function isoOrNull(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  if (value instanceof Date) return value.toISOString();
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
 function uniqueIds(ids: readonly string[]): string[] {

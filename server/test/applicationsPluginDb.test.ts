@@ -13,12 +13,13 @@ import {randomUUID} from 'node:crypto';
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import {BROWSER_PAGE_READ,type RainverPlugin} from '@rainver/protocol';
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
-import {PluginHost} from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
+import type { PluginHost } from "../src/modules/plugins/host/index.js";
 import {migrateOperationPlugin} from '../src/modules/plugins/operationMigrations.js';
 import {pluginServiceFor} from '../src/modules/plugins/service.js';
 import {getOfficialPlugin} from '../src/modules/plugins/registry.js';
 import {withTransaction} from '../src/db/tx.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {useTestDatabase} from './support/testDatabase.js';
 import {seedAgentWithVersion, seedRun, seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {seedTestModelProvider} from './support/providerTaskFixture.js';
@@ -29,7 +30,7 @@ import {registerAutomationsProjectIntegration} from '../src/modules/automations/
 import {contentDecisionFromDb} from '../src/modules/access/contentAccessQuery.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
-import {runsModule} from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {listMonitoringStatus} from '../src/modules/monitoringStatus/monitoringStatusTool.js';
 import {CliAgentToolTransport} from '../src/modules/runs/cliToolTransport.js';
@@ -92,7 +93,7 @@ beforeEach(async () => {
   await addPerson(viewer, 'viewer');
   config = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
   app = buildModuleServer(config, [systemActionsModule, runsModule, activityModule, calendarModule]);
-  host = new PluginHost([plugin]);
+  host = createPluginHost([plugin]);
   host.activate(app, config);
   await app.ready();
   await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
@@ -3111,6 +3112,11 @@ describe('PhD opportunity search under schedule control', () => {
     const repository = new PgRunRepository(db.pool, config);
     expect(await repository.checkRunExecutionAuthorization(aRun)).toMatchObject({allowed: false, error_code: 'phd_search_revoked'});
     expect(await repository.checkRunExecutionAuthorization(bRun)).toEqual({allowed: true});
+    // A search Run that names no search is never read as the person's first one.
+    const keyPath = '{workflow_input_json,phd_search,search_key}';
+    await db.pool.query(`UPDATE runs SET contract_snapshot_json=contract_snapshot_json #- '${keyPath}' WHERE id=$1`, [bRun.id]);
+    expect((await repository.checkRunExecutionAuthorization(bRun)).allowed).toBe(false);
+    await db.pool.query(`UPDATE runs SET contract_snapshot_json=jsonb_set(contract_snapshot_json,'${keyPath}',to_jsonb($2::text)) WHERE id=$1`, [bRun.id, bRun.search_key]);
 
     // The second search's Run saves under it; the same opportunity found again by the first search is not duplicated.
     const source = 'https://example.edu/systems-phd';
@@ -3150,6 +3156,7 @@ describe('PhD opportunity search under schedule control', () => {
       const run = (await db.pool.query<AgentRunRecord>('SELECT * FROM runs WHERE id=$1', [chat])).rows[0]!;
       return await new CliAgentToolTransport(config, {actionEventSink: async () => {}}).call(run, {id: randomUUID(), name, arguments: args}) as OperationToolResponse;
     };
+    // A Project id is no search id: refused, never resolved to one of its searches.
     const ambiguousControl = await call('schedule.set_status', {category: 'phd_opportunity_search', id: projectId, status: 'paused'});
     expect(ambiguousControl.httpStatus).toBe(409);
     const byId = await call('schedule.update', {category: 'phd_opportunity_search', id: second.search_id,
@@ -3187,7 +3194,7 @@ describe('PhD opportunity search under schedule control', () => {
 
     // Twice a day on weekdays in Tokyo: the confirmed immediate first round keeps its time.
     const rule = {kind: 'calendar', times: ['08:30', '20:00'], weekdays: [1, 2, 3, 4, 5], timezone: 'Asia/Tokyo'};
-    const changed = await call('schedule.update', {category: 'phd_opportunity_search', id: projectId, schedule: rule});
+    const changed = await call('schedule.update', {category: 'phd_opportunity_search', id: confirmed.search_id, schedule: rule});
     expect(changed.httpStatus, JSON.stringify(changed.body)).toBe(200);
     expect(data(changed)).toMatchObject({status: 'active', schedule_description: 'on weekdays at 08:30, 20:00 (Asia/Tokyo)'});
     const slots = data(changed).upcoming as string[];
@@ -3204,9 +3211,9 @@ describe('PhD opportunity search under schedule control', () => {
     expect(slots).toContain(afterRound.next_run_at);
 
     // Run once now: one extra round; the rule's next slot is unchanged.
-    expect((await call('schedule.run_now', {category: 'phd_opportunity_search', id: projectId})).body).toMatchObject({error: {metadata: {code: 'opportunity_search_busy'}}});
+    expect((await call('schedule.run_now', {category: 'phd_opportunity_search', id: confirmed.search_id})).body).toMatchObject({error: {metadata: {code: 'opportunity_search_busy'}}});
     await db.pool.query("UPDATE runs SET status='failed',ended_at=now() WHERE id=$1", [(await runs())[0]!.id]);
-    const once = await call('schedule.run_now', {category: 'phd_opportunity_search', id: projectId});
+    const once = await call('schedule.run_now', {category: 'phd_opportunity_search', id: confirmed.search_id});
     expect(once.httpStatus, JSON.stringify(once.body)).toBe(200);
     expect(data(once)).toMatchObject({run_request: {status: 'requested'}, next_run_at: afterRound.next_run_at});
     await scanPhdSearchSchedules(config, new Date());
@@ -3215,9 +3222,9 @@ describe('PhD opportunity search under schedule control', () => {
 
     // Pause and resume through the search's own controls; resume returns to the rule.
     await db.pool.query("UPDATE runs SET status='failed',ended_at=now() WHERE project_id=$1 AND ended_at IS NULL AND trigger_origin='automation'", [projectId]);
-    expect(data(await call('schedule.set_status', {category: 'phd_opportunity_search', id: projectId, status: 'paused'})))
+    expect(data(await call('schedule.set_status', {category: 'phd_opportunity_search', id: confirmed.search_id, status: 'paused'})))
       .toMatchObject({status: 'paused', next_run_at: null, upcoming: []});
-    const resumed = data(await call('schedule.set_status', {category: 'phd_opportunity_search', id: projectId, status: 'active'}));
+    const resumed = data(await call('schedule.set_status', {category: 'phd_opportunity_search', id: confirmed.search_id, status: 'active'}));
     expect(resumed).toMatchObject({status: 'active', next_run_at: afterRound.next_run_at});
     expect(await get()).toMatchObject({schedule: rule, status: 'active'});
 
@@ -3230,7 +3237,7 @@ describe('PhD opportunity search under schedule control', () => {
     // Without the package enabled for the person, nothing changes and the reason is relayed.
     const {rows: [install]} = await db.pool.query<{lifecycle_state: string}>(`SELECT lifecycle_state FROM plugin_installs WHERE plugin_id=$1`, [pid]);
     await db.pool.query(`UPDATE plugin_installs SET lifecycle_state='upgrading' WHERE plugin_id=$1`, [pid]);
-    const refused = await call('schedule.set_status', {category: 'phd_opportunity_search', id: projectId, status: 'paused'});
+    const refused = await call('schedule.set_status', {category: 'phd_opportunity_search', id: confirmed.search_id, status: 'paused'});
     expect(refused).toMatchObject({httpStatus: 409, body: {error: {metadata: {code: 'phd_application_not_enabled'}}}});
     await db.pool.query(`UPDATE plugin_installs SET lifecycle_state=$2 WHERE plugin_id=$1`, [pid, install!.lifecycle_state]);
     expect((await get()).status).toBe('active');
@@ -3242,7 +3249,7 @@ describe('PhD opportunity search under schedule control', () => {
     expect((await get()).immediate_pending).toBe(false);
     await db.pool.query("UPDATE runs SET status='failed',ended_at=now() WHERE project_id=$1 AND ended_at IS NULL AND trigger_origin='automation'", [projectId]);
     const at = new Date(Math.ceil(Date.now() / 60_000) * 60_000 + 3_600_000).toISOString();
-    const single = await call('schedule.update', {category: 'phd_opportunity_search', id: projectId, schedule: {kind: 'once', at}});
+    const single = await call('schedule.update', {category: 'phd_opportunity_search', id: confirmed.search_id, schedule: {kind: 'once', at}});
     expect(single.httpStatus, JSON.stringify(single.body)).toBe(200);
     expect(data(single)).toMatchObject({status: 'active', next_run_at: at, upcoming: [at]});
     const before = (await runs()).length;

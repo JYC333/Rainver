@@ -8,7 +8,7 @@ import {
   type BriefingContextEntry, type BriefingScopeAdapter, type BriefingSignalDep, type BriefingWindow,
 } from "./contract.js";
 
-import { goalPresentationTitleSql as TOPIC } from "../../sources/index.js";
+import { goalPresentationTitleSql as TOPIC } from "../../sources/goals/presentation.js";
 /** A lens label names its Project, so one item seen from a topic and from a Project keeps both views. */
 const PROJECT_LABEL = (project: string, what: string) => `'Project "' || left(${project}.name, 120) || '": ' || ${what}`;
 

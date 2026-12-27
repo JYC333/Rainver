@@ -19,6 +19,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { openFileBeneathRoot, readHandleBounded } from "@rainver/folder-read";
 import { basename, dirname, join } from "node:path";
 import { parse } from "yaml";
+import { booleanOrNull } from "../routeUtils/values.js";
 
 export interface CatalogCapabilitySummary {
   id: string;
@@ -53,10 +54,6 @@ function asOptionalString(value: unknown): string | null {
   if (typeof value === "string" && value.trim() !== "") return value.trim();
   if (typeof value === "number") return String(value);
   return null;
-}
-
-function asOptionalBool(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null;
 }
 
 interface ManifestDir {
@@ -137,7 +134,7 @@ export async function listCapabilities(
         name: asOptionalString(doc.name),
         version: asOptionalString(doc.version),
         description: asOptionalString(doc.description),
-        enabled: asOptionalBool(doc.enabled),
+        enabled: booleanOrNull(doc.enabled),
       });
     } catch {
       items.push({

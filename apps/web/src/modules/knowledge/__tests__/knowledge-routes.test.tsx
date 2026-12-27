@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { stubScrollToEnd } from './scrollToEnd'
+import { afterEach, describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Routes, Route, useLocation, useNavigate, useParams } from 'react-router-dom'
@@ -19,12 +20,13 @@ vi.mock('../notes-tree/NotesTree', async importOriginal => {
 })
 
 // ── Mocks (hoisted by vitest above the imports below) ──────────────────────
+const extraSpaces: Array<{ id: string; name: string; type: string; role: string; created_at: string; updated_at: string }> = []
 vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({
-    spaces: [{ id: 'personal-1', name: 'My Personal', type: 'personal', role: 'owner', created_at: '', updated_at: '' }],
+    spaces: [{ id: 'personal-1', name: 'My Personal', type: 'personal', role: 'owner', created_at: '', updated_at: '' }, ...extraSpaces],
     personalSpaceId: 'personal-1',
     userId: 'user-1',
-    activeSpaceId: useParams().spaceId ?? 'personal-1',
+    activeSpaceId: useParams().spaceId ?? null,
     activeSpaceName: 'My Personal',
     preferredSpaceId: 'personal-1',
   }),
@@ -211,6 +213,7 @@ function renderAt(path: string, sourceTree = false) {
     >
       <LocationProbe />
       <Routes>
+        <Route path="/knowledge/*" element={<KnowledgeModule />} />
         <Route path="/spaces/:spaceId/knowledge/*" element={sourceTree
           ? <NoteDock><NotesPage scope={{
               basePath: '/knowledge/notes', tabsScopeKey: 'personal-1',
@@ -365,7 +368,7 @@ describe('Knowledge routing', () => {
       domains.unmount()
 
       renderAt('/spaces/personal-1/knowledge/notes')
-      expect(await screen.findByRole('button', { name: 'Client Research 的目录操作' })).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Client Research 的文件夹操作' })).toBeInTheDocument()
 
       expect(fmt('2026-10-14T12:00:00Z')).toMatch(/2026年10月14日/)
       expect(fmt(null)).toBe('-')
@@ -387,7 +390,7 @@ describe('Knowledge routing', () => {
   it('fails closed on catalog errors, invalid tags and a revoked selected folder', async () => {
     vi.mocked(notesApi.organizer).mockRejectedValueOnce(new Error('offline'))
     renderAt('/spaces/personal-1/knowledge/notes')
-    const create = screen.getByRole('button', { name: 'New private note' })
+    const create = screen.getByRole('button', { name: 'New' })
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load folders')
     expect(create).toBeDisabled()
     expect(notesApi.mine).not.toHaveBeenCalled()
@@ -410,34 +413,51 @@ describe('Knowledge routing', () => {
     expect(notesApi.mine).not.toHaveBeenCalled()
   })
 
-  it('moves across a page boundary in both directions and discards obsolete ranks', async () => {
+  it('reads the next batch as the end comes near, and all that is loaded again in place', async () => {
+    const { scrollToEnd, waiting } = stubScrollToEnd()
+    onTestFinished(() => { vi.unstubAllGlobals() })
     const user = userEvent.setup({ delay: null })
-    const row = (id: string) => ({
-      id, space_id: 'personal-1', title: id, space_name: 'My Personal', updated_at: '2026-01-01T00:00:00.000000Z',
-      project_id: null, status: 'active' as const, restore_status: 'active' as const, favorite: false, can_edit: true, position: 1,
+    const row = (at: number) => ({
+      id: `n${at}`, space_id: 'personal-1', title: `Note ${at}`, space_name: 'My Personal', updated_at: '2026-01-01T00:00:00.000000Z',
+      project_id: null, status: 'active' as const, restore_status: 'active' as const, favorite: false, can_edit: true, position: at,
     })
+    const all = Array.from({ length: 90 }, (_, at) => row(at))
     renderAt('/spaces/personal-1/knowledge/notes')
     const folder = await screen.findByRole('button', { name: 'Client Research' })
     await screen.findByText(/No matching notes/)
-    vi.mocked(notesApi.mine)
-      .mockResolvedValueOnce({ items: [row('First')], has_more: true })
-      .mockResolvedValueOnce({ items: [row('Second')], has_more: true })
-      .mockResolvedValueOnce({ items: [row('First')], has_more: false })
-      .mockResolvedValueOnce({ items: [row('First')], has_more: true })
+    const reads: [number, number][] = []
+    let broken = false
+    vi.mocked(notesApi.mine).mockImplementation(async params => {
+      if (!params.has('personal_folder')) return { items: [], has_more: false }
+      const from = Number(params.get('offset') ?? 0), limit = Number(params.get('limit'))
+      reads.push([from, limit])
+      if (broken) throw new Error('offline')
+      return { items: all.slice(from, from + limit), has_more: all.length > from + limit }
+    })
     await user.click(folder)
-    const actions = () => screen.findByRole('button', { name: 'Actions for First' })
-    await user.click(await actions())
+    await screen.findByText('Note 0')
+    expect(screen.queryByText('Note 40')).toBeNull()
+    expect(screen.queryByRole('button', { name: /^(Next|Previous|Load more)$/ })).toBeNull()
+    broken = true
+    await scrollToEnd()
+    // What is there stays, and nothing asks again by itself.
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load notes.')
+    expect(waiting()).toBe(0)
+    broken = false
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(waiting()).toBe(1))
+    await scrollToEnd()
+    await screen.findByText('Note 79')
+    screen.getByText('Note 0')
+    await user.click(screen.getByRole('button', { name: 'Actions for Note 40' }))
     await user.click(await screen.findByRole('menuitem', { name: 'Move down in this folder' }))
-    await screen.findByText('Second')
-    await user.click(screen.getByRole('button', { name: 'Next' }))
-    await user.click(await actions())
-    expect(vi.mocked(notesApi.mine).mock.calls.at(-1)?.[0].get('after_rank')).toBe('1')
-    await user.click(await screen.findByRole('menuitem', { name: 'Move up in this folder' }))
-    await screen.findByRole('button', { name: 'Next' })
-    expect(vi.mocked(notesApi.mine).mock.calls.at(-1)?.[0].has('after_rank')).toBe(false)
-    expect(vi.mocked(notesApi.organize).mock.calls.map(([input]) => input)).toEqual(['down', 'up'].map(direction => ({
-      kind: 'reorder', note: { id: 'First', space_id: 'personal-1' }, folder: 'col-custom', direction,
-    })))
+    await waitFor(() => expect(reads.at(-1)).toEqual([0, 80]))
+    screen.getByText('Note 79')
+    await scrollToEnd()
+    await screen.findByText('Note 89')
+    expect(waiting()).toBe(0)
+    expect(vi.mocked(notesApi.organize).mock.calls.map(([input]) => input)).toEqual([{
+      kind: 'reorder', note: { id: 'n40', space_id: 'personal-1' }, folder: 'col-custom', direction: 'down' }])
   })
 
   it('manages a personal folder with explicit source scope and restores it through the same manager', async () => {
@@ -455,7 +475,8 @@ describe('Knowledge routing', () => {
     expect(notesCollectionsApi.update).toHaveBeenCalledWith(folder.id, { is_hidden: true }, undefined, { spaceId: 'personal-1' })
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     vi.mocked(notesCollectionsApi.list).mockResolvedValueOnce([hidden])
-    await user.click(screen.getByRole('button', { name: 'Manage source folders' }))
+    await user.click(screen.getByRole('button', { name: 'More note actions' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Manage source folders' }))
     dialog = within(await screen.findByRole('dialog'))
     await user.click(await dialog.findByRole('button', { name: 'Folder name' }))
     await user.click(await screen.findByRole('option', { name: /Client Research.*Hidden/ }))
@@ -520,17 +541,18 @@ describe('Knowledge routing', () => {
   })
 
   it('restores tab handles without opening documents or links', async () => {
-    sessionStorage.setItem('rainver:notes-tabs:workbench:user-1', JSON.stringify(['personal-1/old', 'team/team-note']))
+    sessionStorage.setItem('rainver:notes-tabs:workbench:user-1', JSON.stringify(['personal-1/old', 'personal-1/older', 'team/team-note']))
     const saved = { has_more: false, items: [{
       id: 'old', can_read_content: true, title: 'Saved chapter', space_id: 'personal-1', space_name: 'My Personal', status: 'archived' as const,
       project_id: null, position: null, restore_status: 'active' as const, favorite: false, can_edit: true, updated_at: '',
     }] }
+    saved.items.push({ ...saved.items[0], id: 'older', title: 'Earlier chapter' })
     vi.mocked(notesApi.mine).mockImplementation(async params =>
       params.get('lookup') === 'all_states' ? saved : { items: [], has_more: false })
     renderAt('/spaces/personal-1/knowledge/notes')
     await screen.findByText('Client Research')
     await waitFor(() => expect(screen.getByRole('tab', { name: 'Saved chapter' })).toBeInTheDocument())
-    expect(screen.getAllByRole('tab')).toHaveLength(1)
+    expect(screen.getAllByRole('tab')).toHaveLength(2)
     expect(vi.mocked(notesApi.mine).mock.calls.some(([params]) => params.get('lookup') === 'all_states')).toBe(true)
     vi.mocked(notesApi.mine).mockResolvedValue({ items: [], has_more: false })
     expect(notesApi.get).not.toHaveBeenCalled()
@@ -558,10 +580,11 @@ describe('Knowledge routing', () => {
     })
     const refresh = () => act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
     try {
-      renderAt('/spaces/personal-1/knowledge/notes')
+      // Notes of several Spaces are opened from the list of all of them.
+      renderAt('/knowledge/notes')
       for (const row of rows) {
         vi.mocked(notesApi.get).mockResolvedValueOnce(makeNote(row))
-        fireEvent.click(await screen.findByRole('button', { name: new RegExp('^' + row.title + ' ') }))
+        fireEvent.click(await within(screen.getByRole('region', { name: 'Note search results' })).findByRole('button', { name: new RegExp('^' + row.title + ' ') }))
         await screen.findByDisplayValue(row.id === 'Alpha' ? 'Local Alpha' : row.title)
       }
       vi.mocked(notesApi.get).mockClear()
@@ -599,6 +622,54 @@ describe('Knowledge routing', () => {
       account.mockRestore()
       mine.mockResolvedValue({ items: [], has_more: false })
     }
+  })
+
+  describe('over all Spaces', () => {
+    const team = { id: 'team-1', name: 'My Personal', type: 'team', role: 'member', created_at: '', updated_at: '' }
+    const row = (id: string, space_id: string, title: string) => ({ id, can_read_content: true, title, space_id, space_name: 'My Personal', status: 'active' as const,
+      project_id: null, position: null, restore_status: 'active' as const, favorite: false, can_edit: true, updated_at: '' })
+    let navigate!: ReturnType<typeof useNavigate>
+    let state: unknown
+    function Probe() { navigate = useNavigate(); state = useLocation().state; return null }
+    const renderNotes = (path: string) => render(<MemoryRouter initialEntries={[path]}><LocationProbe /><Probe /><Routes>
+      <Route path="/knowledge/*" element={<KnowledgeModule />} />
+      <Route path="/spaces/:spaceId/knowledge/*" element={<KnowledgeModule />} />
+    </Routes></MemoryRouter>)
+    const lastSource = () => vi.mocked(notesApi.mine).mock.calls.filter(([params]) => !params.has('starred')).at(-1)?.[0].get('source')
+    beforeEach(async () => {
+      extraSpaces.push(team)
+      vi.mocked(notesApi.organizer).mockResolvedValue({ personal_space_id: 'personal-1', spaces: [{ id: 'personal-1', name: 'My Personal' }, { id: 'team-1', name: 'My Personal' }], folders: [], projects: [] })
+      vi.mocked(notesApi.mine).mockResolvedValue({ items: [row('p', 'personal-1', 'Mine'), row('t', 'team-1', 'Ours')], has_more: false } as never)
+      vi.mocked(notesApi.get).mockImplementation(async id => makeNote({ id, title: id === 't' ? 'Ours' : 'Mine', space_id: id === 't' ? 'team-1' : 'personal-1' }))
+    })
+    afterEach(() => { extraSpaces.length = 0 })
+
+    it('keeps the list over all Spaces beside a note opened from it, without remounting the workbench', async () => {
+      renderNotes('/knowledge/notes')
+      const search = await screen.findByRole('searchbox')
+      fireEvent.change(search, { target: { value: 'our' } })
+      fireEvent.click(await screen.findByRole('button', { name: /^Ours / }))
+      await waitFor(() => expect(screen.getByTestId('loc')).toHaveTextContent('/spaces/team-1/knowledge/notes/t'))
+      expect(state).toEqual({ notesAllSpaces: true })
+      expect(screen.getByRole('searchbox')).toBe(search)
+      expect(search).toHaveValue('our')
+      expect(lastSource()).toBeNull()
+      // A link inside that note to another one keeps the list too.
+      act(() => { navigate('/spaces/personal-1/knowledge/notes/p') })
+      await waitFor(() => expect(state).toEqual({ notesAllSpaces: true }))
+      expect(lastSource()).toBeNull()
+    })
+
+    it('lists one Space when it is the chosen one, and its filter moves the same scope', async () => {
+      renderNotes('/spaces/team-1/knowledge/notes')
+      await waitFor(() => expect(lastSource()).toBe('team-1'))
+      fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+      const filter = screen.getAllByRole('button').find(button => button.textContent === 'My Personal · Team Space')!
+      fireEvent.click(filter)
+      fireEvent.click(screen.getByRole('option', { name: 'My Personal · Personal Space' }))
+      expect(screen.getByTestId('loc')).toHaveTextContent('/spaces/personal-1/knowledge/notes')
+      await waitFor(() => expect(lastSource()).toBe('personal-1'))
+    })
   })
 
   it('does not register the legacy redirect in navigation', () => {

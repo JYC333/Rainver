@@ -164,7 +164,9 @@ export function RoomLiveInputStatus({ deliveries, scope, disabled = false, onSta
     setResending(messageId)
     try { await onResend(messageId) } finally { resendingRef.current = false; setResending(null) }
   }, [onResend])
-  const visibleDeliveries = deliveries.filter(item => item.state !== 'injected' && item.state !== 'delivered_with_results')
+  // On its way and arrived are said under the message itself; what needs the person stands here.
+  const visibleDeliveries = deliveries.filter(item => OWED.has(item.state) ? unreadable.has(item.message_id)
+    : item.state === 'not_injected' || item.state === 'unconfirmed')
   if (visibleDeliveries.length === 0) return null
   return (
     <div className="space-y-1">

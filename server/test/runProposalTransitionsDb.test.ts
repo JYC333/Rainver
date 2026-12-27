@@ -1,9 +1,10 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {waitForLockWaiter} from './support/lockWait.js';
 import {registerRunProposalPublication} from '../src/modules/runs/proposalPublicationJob.js';
 import {JobHandlerRegistry} from '../src/modules/jobs/handlerRegistry.js';
 import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
 import {RunMaterializationService} from '../src/modules/runs/materializationService.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import {randomUUID} from 'node:crypto';
 import {beforeEach,describe,it,expect} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
@@ -12,7 +13,7 @@ import {resetTables} from './support/resetTables.js';
 import {linkProposalOperation} from './support/linkedProposalOperation.js';
 import {insertProposalRow} from '../src/modules/proposals/reviewPackets.js';
 import {PgRunRepository} from '../src/modules/runs/repository.js';
-import {lockRequestKey} from '../src/modules/systemActions/operations/repository.js';
+import { lockRequestKey } from "../src/modules/systemActions/operations/requestIdentity.js";
 import {canonicalRunOutput} from '../src/modules/runs/orchestrationResults.js';
 import {lockRunProposalAttachment} from '../src/modules/systemActions/operations/proposalTransitions.js';
 const db=useTestDatabase(import.meta.filename);
@@ -137,7 +138,7 @@ describe('Run composition and materialization audit boundary',()=>{
 describe('unlinked production termination progress',()=>{
  it('cancels the Job Run while staged insertion is uncommitted; required publication intent later converges',async()=>{
   if(!db.available)return;
-  const queue=new PgJobQueueRepository(db.pool);
+  const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const job=await queue.enqueue({job_type:'agent_run',space_id:space,user_id:owner,payload:{run_id:run}});
   const client=await db.pool.connect();
   try{
@@ -197,14 +198,14 @@ describe('R1 concurrent unlinked terminal admission',()=>{
  });
  it.each(['cancel-first','background-first'] as const)('real Job cancel owner races with background terminal (%s)',async order=>{
   if(!db.available)return;
-  const job=await new PgJobQueueRepository(db.pool).enqueue({job_type:'agent_run',space_id:space,user_id:owner,payload:{run_id:run}});
+  const job=await new PgJobQueueRepository(db.pool, settleRunBehindJob).enqueue({job_type:'agent_run',space_id:space,user_id:owner,payload:{run_id:run}});
   const client=await db.pool.connect();let raced:Promise<unknown>|undefined;
   try{
    await client.query('BEGIN');
-   if(order==='cancel-first')expect(await new PgJobQueueRepository(client).cancelJob(job.id,null)).toBe(true);
+   if(order==='cancel-first')expect(await new PgJobQueueRepository(client, settleRunBehindJob).cancelJob(job.id,null)).toBe(true);
    else expect((await new PgRunRepository(client).publishRunTerminal(terminalInput('succeeded')))?.status).toBe('succeeded');
    const snapshot=(await client.query('SELECT status,output_json,ended_at,updated_at FROM runs WHERE id=$1',[run])).rows[0];
-   raced=order==='cancel-first'?new PgRunRepository(db.pool).publishRunTerminal(terminalInput('failed')):new PgJobQueueRepository(db.pool).cancelJob(job.id,null);
+   raced=order==='cancel-first'?new PgRunRepository(db.pool).publishRunTerminal(terminalInput('failed')):new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(job.id,null);
    const outcome=raced.then(value=>({value,error:null}),error=>({value:undefined,error}));
    await waitForLockWaiter(db.pool);await client.query('COMMIT');
    expect(await outcome).toEqual({value:order==='cancel-first'?null:true,error:null});

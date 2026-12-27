@@ -1,4 +1,4 @@
-import { roomAgentUseSql } from "../rooms/agentUsageSql.js";
+import { roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { createHash, randomUUID } from "node:crypto";
 import * as protocol from "@rainver/protocol";
 import type { Pool } from "../../db/pool.js";
@@ -11,6 +11,7 @@ import { projectFolderReadAccessSql } from "../projectFolders/access.js";
 import { resolveRuntimeContextPolicyForExecution } from "../policy/runtimeContextPolicyRepository.js";
 import { ensureRoomConversationScope } from "../policy/executionControlSnapshots.js";
 import { PgSessionRepository } from "../sessions/repository.js";
+import { objectValue } from "../routeUtils/values.js";
 
 interface SetupRow { [key: string]: unknown; id: string; space_id: string; work_context_scope_id: string; scope_kind: string; version: number; user_id: string; project_id: string | null; project_folder_id: string | null; agent_id: string | null; runtime_ref_json: unknown; pinned_refs_json: unknown; excluded_refs_json: unknown; retrieval_preferences_json: unknown; continuity_preferences_json: unknown; project_brief_version_id: string | null; project_instruction_version_id: string | null; project_instruction_enabled: boolean; governing_policy_refs_json: unknown; setup_fingerprint: string; base_version: number | null; typed_diff_json: unknown; reason: string; policy_decision_record_id: string; created_by_user_id: string; created_at: unknown; }
 
@@ -78,7 +79,7 @@ export class WorkContextService {
     }
     const scopeKind = current?.scope_kind as WorkContextSetupWriteRequest["scope_kind"] | undefined
       ?? await inferWorkContextScopeKind(this.db, identity, scopeId);
-    let retrievalPreferences = recordValue(current?.retrieval_preferences_json);
+    let retrievalPreferences = objectValue(current?.retrieval_preferences_json);
     if (scopeKind === "room_recipient") {
       const session = (await this.db.query<{ session_id: string }>(
         "SELECT session_id FROM room_conversation_recipients WHERE id=$1 AND space_id=$2", [scopeId, identity.spaceId],
@@ -87,7 +88,7 @@ export class WorkContextService {
       const choice = await this.getRoomConversationRetrievalSwitch(identity, session.session_id);
       retrievalPreferences = { ...retrievalPreferences, enabled: choice.enabled, preferred_domains: choice.preferred_domains };
     }
-    const retrievalUnchanged = JSON.stringify(retrievalPreferences) === JSON.stringify(recordValue(current?.retrieval_preferences_json));
+    const retrievalUnchanged = JSON.stringify(retrievalPreferences) === JSON.stringify(objectValue(current?.retrieval_preferences_json));
     const runtimeRef = invocation.runtimeProfileId
       ? { type: "runtime_profile" as const, id: invocation.runtimeProfileId }
       : null;
@@ -123,7 +124,7 @@ export class WorkContextService {
         [identity.spaceId, scopeId, identity.userId],
       )).rows[0];
       if (raced
-        && JSON.stringify(recordValue(raced.retrieval_preferences_json)) === JSON.stringify(retrievalPreferences)
+        && JSON.stringify(objectValue(raced.retrieval_preferences_json)) === JSON.stringify(retrievalPreferences)
         && raced.agent_id === invocation.agentId
         && runtimeProfileId(raced.runtime_ref_json) === invocation.runtimeProfileId) {
         return toOut(raced);
@@ -268,7 +269,7 @@ export class WorkContextService {
       ? current.scope_kind as WorkContextSetupWriteRequest["scope_kind"]
       : await inferWorkContextScopeKind(this.db, identity, scopeId);
     const preferences = {
-      ...(recordValue(current?.retrieval_preferences)),
+      ...(objectValue(current?.retrieval_preferences)),
       enabled: parsed.data.enabled,
       ...(parsed.data.preferred_domains ? { preferred_domains: parsed.data.preferred_domains } : {}),
     };
@@ -342,7 +343,7 @@ export async function runRetrievalChoice(
   const row = result.rows[0];
   if (!row) return { switchedOn: options.defaultEnabled || run.session_id === null, domains: [] };
   const choice = retrievalSwitchOut(run.id, row.scope_kind, row.retrieval_preferences_json, null);
-  const preferences = recordValue(row.retrieval_preferences_json);
+  const preferences = objectValue(row.retrieval_preferences_json);
   return { switchedOn: choice.enabled || (options.defaultEnabled === true && !Object.hasOwn(preferences, "enabled")), domains: choice.preferred_domains };
 }
 
@@ -983,7 +984,7 @@ function retrievalSwitchOut(
   rawPreferences: unknown,
   version: number | null,
 ): protocol.WorkRetrievalSwitch {
-  const preferences = recordValue(rawPreferences);
+  const preferences = objectValue(rawPreferences);
   const domains = Array.isArray(preferences.preferred_domains)
     ? preferences.preferred_domains.filter((domain): domain is protocol.WorkRetrievalDomain =>
         (protocol.WORK_RETRIEVAL_DOMAINS as readonly string[]).includes(domain as string))
@@ -994,10 +995,6 @@ function retrievalSwitchOut(
     preferred_domains: domains,
     setup_version: version,
   };
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function toOut(row: SetupRow): Record<string, unknown> { return { id: row.id, space_id: row.space_id, work_context_scope_id: row.work_context_scope_id, scope_kind: row.scope_kind, version: row.version, user_id: row.user_id, project_id: row.project_id, project_folder_id: row.project_folder_id, agent_id: row.agent_id, runtime_ref: row.runtime_ref_json, pinned_refs: row.pinned_refs_json, excluded_refs: row.excluded_refs_json, retrieval_preferences: row.retrieval_preferences_json, continuity_preferences: row.continuity_preferences_json, project_brief_version_id: row.project_brief_version_id, project_instruction_version_id: row.project_instruction_version_id, project_instruction_enabled: row.project_instruction_enabled, governing_policy_refs: row.governing_policy_refs_json, setup_fingerprint: row.setup_fingerprint, base_version: row.base_version, typed_diff: row.typed_diff_json, reason: row.reason, policy_decision_ref: { type: "policy_decision_record", id: row.policy_decision_record_id }, created_by_user_id: row.created_by_user_id, created_at: dateIso(row.created_at) ?? new Date(0).toISOString() }; }

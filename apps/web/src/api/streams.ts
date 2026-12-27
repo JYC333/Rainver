@@ -5,10 +5,12 @@ import { ApiRequestError } from './transport'
  *
  * Shared by the two turn readers below: the chat turn, which waits for the
  * whole thing, and `streamTurnParts`, which hands parts to a renderer as they
- * arrive.
+ * arrive. `heard`: something arrived, a comment too. A comment is all that an
+ * idle stream sends to say that it is still there.
  */
 export async function* readServerSentEvents(
   response: Response,
+  heard?: () => void,
 ): AsyncGenerator<{ event: string | undefined; data: string }> {
   // Callers refuse an unopened response first (`streamRefusal`), so
   // its 401 reaches the session; this is only the type narrowing.
@@ -21,6 +23,7 @@ export async function* readServerSentEvents(
   try {
     while (true) {
       const { done, value } = await reader.read()
+      if (!done) heard?.()
       buffer += decoder.decode(value, { stream: !done })
       const frames = buffer.split(/\r?\n\r?\n/)
       buffer = frames.pop() ?? ''

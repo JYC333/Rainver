@@ -5,6 +5,8 @@ import { loadConfig } from "../src/config.js";
 import { InquiryThreadService } from "../src/modules/inquiry/threadService.js";
 import { ProjectResearchPipelineService } from "../src/modules/projectResearch/pipeline/researchPipelineService.js";
 import type { Queryable, SpaceUserIdentity } from "../src/modules/routeUtils/common.js";
+import { registerProjectResearchExecutionHandlers } from "../src/modules/projectResearch/executionRegistration.js";
+import { syncProjectCorpusDecisionForSourceItem } from "../src/modules/projects/corpusRepository.js";
 import { reconcileProjectResearch } from "../src/modules/scheduler/backgroundServices.js";
 import { isRetryableSourcePostProcessingFailure, sourcePostProcessingFailureCode, SourcePostProcessingRecoveryService } from "../src/modules/sources/postProcessing/recoveryService.js";
 import { normalizeActions, normalizeInputConfig, type SourcePostProcessingRunOut } from "../src/modules/sources/postProcessing/repository.js";
@@ -91,6 +93,9 @@ describe("sourcePostProcessingRecovery", () => {
 });
 
 describe("sourcePostProcessingRecoveryDb", () => {
+  // As a running server has them; otherwise a pass does its work only if an earlier file in this worker started one.
+  registerProjectResearchExecutionHandlers();
+
   // Real-Postgres coverage for ensureItemsProcessed dispatching only the items
   // that still lack a decision. A recovery pass sends only those items.
   // Do not resend already-classified items: evidence extraction has no
@@ -365,6 +370,8 @@ describe("sourcePostProcessingRecoveryDb", () => {
       await db.pool.query("UPDATE extraction_jobs SET status=$2,completed_at=now() WHERE id=$1", [pendingScan, scanStatus]);
       const comparisonId = randomUUID();
       if (scanStatus === "succeeded") {
+        // The other Workflow is busy: its comparison waits for a note to compare with. One with nothing queued ends in this pass.
+        await syncProjectCorpusDecisionForSourceItem(db.pool, { spaceId: SPACE, sourceItemId: ITEM_1, projectId: PROJECT });
         await db.pool.query(
           `INSERT INTO project_operations (
              id,space_id,project_id,kind,title,status,created_by_user_id,progress_json,created_at,updated_at
@@ -372,6 +379,7 @@ describe("sourcePostProcessingRecoveryDb", () => {
           [comparisonId, SPACE, PROJECT, OWNER, JSON.stringify({
             schema_version: "project_research_operation.v1", run_kind: "incremental", workflow_id: otherWorkflow,
             agent_id: AGENT, current_stage: "comparison", stage_state: "running",
+            comparison_pending_source_item_ids: [ITEM_1],
           }), now],
         );
         await new ProjectResearchOrchestrator(db.pool, CONFIG).onSourceScanCompleted({

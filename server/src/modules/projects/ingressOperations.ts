@@ -2,17 +2,18 @@ import {PROJECT_INGRESS_SCHEMAS,type OperationActor,type RegisteredSystemActionD
 import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
+import {OperationBusinessError,hidden} from '../systemActions/operations/errors.js';
 import {SourceChannelMutationError} from '../sources/channels/sourceChannelService.js';
 import {SourceBackfillMutationError} from '../sources/sourceBackfillErrors.js';
 import {SourceMonitorScopeConflict,lockSourceChannelReference} from '../sources/sourceMonitorParent.js';
 import {RetrievalFeedbackService} from '../retrieval/index.js';
 import {projectRetrievalRegistry} from './retrievalAdapter.js';
-import {assertProjectReadable,assertProjectReadableLocked,assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from './access.js';
+import {assertProjectReadable,assertProjectReadableLocked,assertProjectWriter,assertProjectWriterForMutation} from './access.js';
 import {ProjectMonitoringService} from './monitoring/service.js';
 import {MonitoringControlError} from './monitoring/operationErrors.js';
 import {ProjectSourceProposalService} from './projectSourceProposalService.js';
 import {ProjectSourceMutationError} from './projectSourceMutationError.js';
+import { lockActiveProjectForOperation } from './operationPlacement.js';
 
 const IDS=['project.monitoring.source.setup','project.monitoring.proposal.create','project.monitoring.reconcile','project.monitoring.run.start','project.monitoring.feedback','project.source.bind.propose','project.source.setup.propose','project.summary.feedback'] as const satisfies readonly (keyof typeof PROJECT_INGRESS_SCHEMAS)[];
 type Id=typeof IDS[number];
@@ -27,7 +28,7 @@ const setupReceipt=(a:OperationActor,projectId:string,b:SetupBundle)=>({id:Strin
 
 async function lockWriter(db:Queryable,a:OperationActor,projectId:string){
  await assertProjectWriter(db,a.space_id,projectId,a.on_behalf_of_user_id!,{allowArchived:true});
- try{await lockActiveProjectForMutation(db,a.space_id,projectId);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'projects');throw e;}
+ await lockActiveProjectForOperation(db,a.space_id,projectId,'projects');
  await assertProjectWriterForMutation(db,a.space_id,projectId,a.on_behalf_of_user_id!);
 }
 

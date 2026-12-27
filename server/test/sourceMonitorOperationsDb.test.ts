@@ -9,7 +9,7 @@ import {seedSpaceMember} from './support/domainSeeds.js';
 import {waitForLockWaiter} from './support/lockWait.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {SourceRecipeCreateService} from '../src/modules/sources/sourceRecipes/recipeCreateService.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {loadConfig} from '../src/config.js';

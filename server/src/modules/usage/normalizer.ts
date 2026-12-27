@@ -10,6 +10,7 @@ import type {
   UsageAttribution,
   UsageObservation,
 } from "./types.js";
+import { nonNegativeNumber, optionalObject, optionalString } from "../routeUtils/values.js";
 
 const USAGE_NORMALIZATION_VERSION = 1;
 
@@ -66,7 +67,7 @@ export function normalizeUsageObservation(
     input.usage_accuracy ?? inferAccuracy(providerUsage, explicit),
   );
   const catalogCost = normalizeCostAccuracy(input.cost_accuracy) === "catalog"
-    ? nonNegativeFiniteNumber(input.estimated_cost_usd)
+    ? nonNegativeNumber(input.estimated_cost_usd)
     : null;
   const costAccuracy: CostAccuracy = catalogCost === null ? "unknown" : "catalog";
   const totalTokensSource = normalized.totalTokensSource;
@@ -85,7 +86,7 @@ export function normalizeUsageObservation(
     owner_user_id: attribution.owner_user_id,
     visibility: attribution.visibility,
     access_level: attribution.access_level,
-    origin_space_id: trimOrNull(input.origin_space_id),
+    origin_space_id: optionalString(input.origin_space_id),
     event_type: input.event_type,
     source_type: input.source_type,
     source_resource_type: attribution.source_resource_type,
@@ -93,28 +94,28 @@ export function normalizeUsageObservation(
     execution_channel: input.execution_channel,
     meter_subject_type: subject.type,
     meter_subject_id: subject.id,
-    subject_user_id: trimOrNull(input.subject_user_id),
-    subject_team_id: trimOrNull(input.subject_team_id),
-    runtime_key: trimOrNull(input.runtime_key),
-    runtime_tool_version: trimOrNull(input.runtime_tool_version),
-    provider_id: trimOrNull(input.provider_id),
-    provider_type: trimOrNull(input.provider_type),
-    provider_name_snapshot: trimOrNull(input.provider_name_snapshot),
-    vendor: trimOrNull(input.vendor) ?? vendorFromProviderType(input.provider_type),
-    model: trimOrNull(input.model),
-    task: trimOrNull(input.task),
-    run_id: trimOrNull(input.run_id),
-    root_run_id: trimOrNull(input.root_run_id),
-    parent_run_id: trimOrNull(input.parent_run_id),
-    run_group_id: trimOrNull(input.run_group_id),
-    session_id: trimOrNull(input.session_id),
-    external_session_id: trimOrNull(input.external_session_id),
+    subject_user_id: optionalString(input.subject_user_id),
+    subject_team_id: optionalString(input.subject_team_id),
+    runtime_key: optionalString(input.runtime_key),
+    runtime_tool_version: optionalString(input.runtime_tool_version),
+    provider_id: optionalString(input.provider_id),
+    provider_type: optionalString(input.provider_type),
+    provider_name_snapshot: optionalString(input.provider_name_snapshot),
+    vendor: optionalString(input.vendor) ?? vendorFromProviderType(input.provider_type),
+    model: optionalString(input.model),
+    task: optionalString(input.task),
+    run_id: optionalString(input.run_id),
+    root_run_id: optionalString(input.root_run_id),
+    parent_run_id: optionalString(input.parent_run_id),
+    run_group_id: optionalString(input.run_group_id),
+    session_id: optionalString(input.session_id),
+    external_session_id: optionalString(input.external_session_id),
     session_path: safeSessionPath(input.session_path),
-    session_name: trimOrNull(input.session_name),
-    agent_id: trimOrNull(input.agent_id),
+    session_name: optionalString(input.session_name),
+    agent_id: optionalString(input.agent_id),
     project_id: attribution.project_id,
     project_folder_id: attribution.project_folder_id,
-    trigger_origin: trimOrNull(input.trigger_origin),
+    trigger_origin: optionalString(input.trigger_origin),
     occurred_at: occurredAt,
     recorded_at: recordedAt,
     input_tokens: normalized.usageDetails.input ?? 0,
@@ -127,7 +128,7 @@ export function normalizeUsageObservation(
     request_count: nonNegativeInt(input.request_count) ?? (input.execution_channel === "local_cli" ? 0 : 1),
     estimated_cost_usd: catalogCost,
     cost_accuracy: costAccuracy,
-    usage_schema: trimOrNull(input.usage_schema) ?? "rainver_v1",
+    usage_schema: optionalString(input.usage_schema) ?? "rainver_v1",
     usage_details_json: normalized.usageDetails,
     cost_details_json: costAccuracy === "catalog" ? normalizeCostDetails(input.cost_details) : {},
     provider_usage_json: providerUsage,
@@ -136,7 +137,7 @@ export function normalizeUsageObservation(
     dimensions_json: sanitizeDimensions(input.dimensions),
     usage_accuracy: usageAccuracy,
     dedupe_confidence: normalizeDedupeConfidence(input.dedupe_confidence),
-    import_batch_id: trimOrNull(input.import_batch_id),
+    import_batch_id: optionalString(input.import_batch_id),
     idempotency_key: idempotencyKey,
     metadata_json: {
       ...safeTraceObject(input.metadata),
@@ -151,10 +152,6 @@ export function normalizeUsageObservation(
 
 function normalizeCostAccuracy(value: CostAccuracy | null | undefined): CostAccuracy {
   return value === "catalog" ? "catalog" : "unknown";
-}
-
-function nonNegativeFiniteNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function normalizeCostDetails(value: unknown): Record<string, unknown> {
@@ -257,8 +254,8 @@ function addKnownBuckets(target: UsageDetails, source: Record<string, unknown>):
 }
 
 function addOpenAiDetails(target: UsageDetails, usage: Record<string, unknown>): void {
-  const promptDetails = objectValue(usage.prompt_tokens_details) ?? objectValue(usage.input_tokens_details);
-  const completionDetails = objectValue(usage.completion_tokens_details) ?? objectValue(usage.output_tokens_details);
+  const promptDetails = optionalObject(usage.prompt_tokens_details) ?? optionalObject(usage.input_tokens_details);
+  const completionDetails = optionalObject(usage.completion_tokens_details) ?? optionalObject(usage.output_tokens_details);
   const prompt = intFrom(usage.prompt_tokens) ?? (promptDetails ? intFrom(usage.input_tokens) : undefined);
   const completion = intFrom(usage.completion_tokens) ?? (completionDetails ? intFrom(usage.output_tokens) : undefined);
   const cached = intFrom(promptDetails?.cached_tokens) ?? 0;
@@ -281,7 +278,7 @@ function addOpenAiDetails(target: UsageDetails, usage: Record<string, unknown>):
 function addAnthropicDetails(target: UsageDetails, usage: Record<string, unknown>): void {
   const cacheCreation = intFrom(usage.cache_creation_input_tokens);
   const cacheCreation1h = intFrom(usage.cache_creation_1h_input_tokens)
-    ?? intFrom(objectValue(usage.cache_creation)?.ephemeral_1h_input_tokens);
+    ?? intFrom(optionalObject(usage.cache_creation)?.ephemeral_1h_input_tokens);
   const cacheRead = intFrom(usage.cache_read_input_tokens);
   const input = intFrom(usage.input_tokens);
   const output = intFrom(usage.output_tokens);
@@ -293,14 +290,14 @@ function addAnthropicDetails(target: UsageDetails, usage: Record<string, unknown
 }
 
 function addNestedUsageDetails(target: UsageDetails, usage: Record<string, unknown>): void {
-  const billedUnits = objectValue(usage.billed_units);
+  const billedUnits = optionalObject(usage.billed_units);
   if (billedUnits) {
     const input = intFrom(billedUnits.input_tokens) ?? intFrom(billedUnits.search_units);
     const output = intFrom(billedUnits.output_tokens);
     if (input !== undefined && target.input === undefined) target.input = input;
     if (output !== undefined && target.output === undefined) target.output = output;
   }
-  const meta = objectValue(usage.meta);
+  const meta = optionalObject(usage.meta);
   if (meta) addKnownBuckets(target, meta);
 }
 
@@ -379,7 +376,7 @@ function fallbackIdempotencyKey(
 }
 
 function normalizeIdempotencyKey(value: string | null | undefined): string | null {
-  const trimmed = trimOrNull(value);
+  const trimmed = optionalString(value);
   if (!trimmed) return null;
   return trimmed.slice(0, 256);
 }
@@ -461,14 +458,14 @@ function dimensionValue(value: unknown): string | number | boolean | Array<strin
 }
 
 function safeSessionPath(value: string | null | undefined): string | null {
-  const trimmed = trimOrNull(value);
+  const trimmed = optionalString(value);
   if (!trimmed) return null;
   if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) return null;
   return trimmed.slice(0, 1024);
 }
 
 function vendorFromProviderType(value: string | null | undefined): string | null {
-  const providerType = trimOrNull(value);
+  const providerType = optionalString(value);
   if (!providerType) return null;
   if (["openai", "anthropic", "minimax", "openrouter", "deepseek", "ollama", "zeroentropy", "cohere"].includes(providerType)) {
     return providerType;
@@ -480,12 +477,6 @@ function dateIso(value: string | Date): string {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return new Date().toISOString();
   return date.toISOString();
-}
-
-function objectValue(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 }
 
 function intFrom(value: unknown): number | undefined {
@@ -500,12 +491,6 @@ function nonNegativeInt(value: unknown): number | undefined {
     if (parsed >= 0) return Math.trunc(parsed);
   }
   return undefined;
-}
-
-function trimOrNull(value: string | null | undefined): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
 }
 
 export function accuracyMixZero(): Record<UsageAccuracy, number> {

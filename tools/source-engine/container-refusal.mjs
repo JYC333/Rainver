@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {sourceExecutionOffer} from '../../packages/host-daemon/dist/sourceCapability.js';
 import {runSourceExecution} from '../../packages/host-daemon/dist/sourceExecution.js';
-assert.equal(process.getuid(),1000);assert.match(process.version,/^v24\./);
+assert.equal(process.getuid(),1000);assert.match(process.version,/^v26\./);
 await access('/usr/bin/bwrap',constants.X_OK);
 assert.equal(process.env.RAINVER_SOURCE_CGROUP_ROOT,undefined);
 assert.equal(await sourceExecutionOffer(),null);

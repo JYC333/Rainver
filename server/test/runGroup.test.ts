@@ -1,3 +1,4 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -1049,7 +1050,7 @@ describe("runRecoveryLoop", () => {
       listUnsettledFinalizations: async () => { calls.push("settlement"); return [{ run_id: "bad", space_id: "s" }, { run_id: "good", space_id: "s" }]; },
     } as unknown as PgRunRepository;
     const warnings: string[] = [];
-    await new RunRecoveryService(loadConfig({ SERVER_DATABASE_URL: "postgresql://server@localhost:5432/rainver" }), runs, {
+    await new RunRecoveryService(runtimeConfig(loadConfig({ SERVER_DATABASE_URL: "postgresql://server@localhost:5432/rainver" })), runs, {
       discussions: { recoverUnadvancedWaves: async () => { calls.push("room waves"); } },
       experiments: { listRunsAwaitingFinalization: async () => { calls.push("experiments"); return []; } },
     })
@@ -1093,7 +1094,7 @@ describe("runRecoveryLoop", () => {
       listWaitingRoomChatRunsAwaitingReply: waiting,
       listUnsettledFinalizations: settlements,
     } as unknown as PgRunRepository;
-    const recovery = new RunRecoveryService(loadConfig({ SERVER_DATABASE_URL: "postgresql://server@localhost:5432/rainver" }), runs, {
+    const recovery = new RunRecoveryService(runtimeConfig(loadConfig({ SERVER_DATABASE_URL: "postgresql://server@localhost:5432/rainver" })), runs, {
       discussions: { recoverUnadvancedWaves: async () => {} },
       experiments: { listRunsAwaitingFinalization: async () => [] },
     });

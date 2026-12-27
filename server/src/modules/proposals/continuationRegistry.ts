@@ -1,8 +1,4 @@
 import type { Queryable } from "./repository.js";
-import { registerProjectDefinitionContinuation } from "../projects/projectDefinitionProposalApplier.js";
-import { registerAgentDelegationContinuation } from "../agentGroups/delegationContinuation.js";
-import { registerResearchAcquisitionContinuation } from "../projectResearch/researchAcquisitionContinuation.js";
-import { registerRoomDiscussionContinuations } from "../rooms/discussionContinuations.js";
 
 /**
  * The Proposal fields a continuation handler needs — a narrow read view of
@@ -104,15 +100,6 @@ export class ConversationContinuationRegistry {
     if (!handler) throw new Error(`no continuation handler is registered for event kind ${event.kind}`);
     return handler({ db, event });
   }
-}
-
-export function createDefaultConversationContinuationRegistry(): ConversationContinuationRegistry {
-  const registry = new ConversationContinuationRegistry();
-  registerProjectDefinitionContinuation(registry);
-  registerAgentDelegationContinuation(registry);
-  registerResearchAcquisitionContinuation(registry);
-  registerRoomDiscussionContinuations(registry);
-  return registry;
 }
 
 export function isChineseTitle(title: string): boolean {

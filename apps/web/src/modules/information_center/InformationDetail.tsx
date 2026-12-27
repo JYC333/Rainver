@@ -4,6 +4,7 @@ import { ExternalLink, Loader2 } from 'lucide-react'
 import type { InformationFollow, InformationItem, InformationSourceList } from '@rainver/protocol'
 import { informationCenterApi } from '../../api/informationCenter'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { formatDateTime } from '../../i18n/format'
 import { spaceHref } from '../../core/spacePath'
 import { readingGoalPath } from '../sources/sourceGoalNavigation'
@@ -86,7 +87,7 @@ function DetailFailed({ why, onRetry }: { why: ReadFailure; onRetry: () => void 
 type Scope = { spaceId: string; projectId: string } | undefined
 const scopeQuery = (scope: Scope) => scope ? { space_id: scope.spaceId, project_id: scope.projectId } : {}
 
-const placeOf = (copy: InformationItem['provenance'][number]) => copy.project ? `${copy.space_name} / ${copy.project.name}` : copy.space_name
+const placeOf = (copy: InformationItem['provenance'][number], space: string) => copy.project ? `${space} / ${copy.project.name}` : space
 
 /**
  * One result. When the verified list on screen holds it, that copy is shown; otherwise (another tab, a later page, a
@@ -100,6 +101,7 @@ export function ItemDetail({ itemKey, listed, listRefused, refreshRound, scope, 
   follows: Map<string, InformationFollow>; onOpen: (ref: DetailRef) => void; onClose: () => void; keep: (item: InformationItem) => ReactNode
 }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const [own, setOwn] = useState<{ state: 'loading' } | { state: 'ready'; item: InformationItem | null } | { state: ReadFailure }>({ state: 'loading' })
   const [attempt, setAttempt] = useState(0)
   // The list's copy is used only while that list is verified for the view on screen; otherwise (another tab, a later
@@ -145,7 +147,7 @@ export function ItemDetail({ itemKey, listed, listRefused, refreshRound, scope, 
         <ul className="divide-y divide-border rounded-lg border border-border">
           {item.provenance.map(copy => (
             <li key={`${copy.space_id}:${copy.goal_id}:${copy.source_item_id}`} className="space-y-1.5 p-3 text-sm">
-              <p className="font-medium break-words">{placeOf(copy)}</p>
+              <p className="font-medium break-words">{placeOf(copy, spaceLabel(copy.space_id) ?? copy.space_name)}</p>
               <div className="flex flex-wrap gap-1.5">
                 {follows.has(copy.goal_id)
                   ? <Button variant="outline" size="sm" className="h-auto max-w-full whitespace-normal py-1 text-left" onClick={() => onOpen({ kind: 'follow', id: copy.goal_id })}>{t('information_center.detail.topic', { topic: copy.goal_title ?? '—' })}</Button>
@@ -170,6 +172,7 @@ export function FollowDetail({ follow, state, onRetry, follows, onOpen, onClose,
   follow: InformationFollow | undefined; state: 'loading' | 'ready' | ReadFailure; onRetry: () => void; follows: InformationFollow[]; onOpen: (ref: DetailRef) => void; onClose: () => void; onChanged: () => void
 }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const [dialog, setDialog] = useState<'relate' | 'supply' | null>(null)
   if (!follow) {
     const title = t('information_center.detail.follow_title')
@@ -188,7 +191,7 @@ export function FollowDetail({ follow, state, onRetry, follows, onOpen, onClose,
         {follow.can_manage && <Button variant="ghost" size="sm" onClick={() => setDialog('supply')}>{t('information_center.follows.supply')}</Button>}
       </div>
       <Facts rows={[
-        { label: t('information_center.detail.ownership'), text: `${follow.space.name} · ${manager}` },
+        { label: t('information_center.detail.ownership'), text: `${spaceLabel(follow.space.id) ?? follow.space.name} · ${manager}` },
         { label: t('information_center.detail.effect'), text: follow.project ? t('information_center.detail.follow_effect_project', { project: follow.project.name }) : t('information_center.detail.follow_effect_personal') },
         { label: t('information_center.detail.permission'), text: follow.can_manage ? t('information_center.detail.follow_manage') : t('information_center.detail.follow_view_only') },
       ]} />
@@ -221,6 +224,7 @@ export function FollowDetail({ follow, state, onRetry, follows, onOpen, onClose,
  */
 export function SourceDetail({ sourceId, scope, refreshRound = 0, onClose, onChanged }: { sourceId: string; scope?: Scope; refreshRound?: number; onClose: () => void; onChanged: () => void }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const [list, setList] = useState<InformationSourceList | null>(null)
   const [state, setState] = useState<'loading' | 'ready' | ReadFailure>('loading')
   const seq = useRef(0)
@@ -249,7 +253,7 @@ export function SourceDetail({ sourceId, scope, refreshRound = 0, onClose, onCha
   return (
     <DetailSheet title={source.name} description={source.project ? t('information_center.follows.project', { project: source.project.name }) : t('information_center.follows.personal')} onClose={close}>
       <Facts rows={[
-        { label: t('information_center.detail.ownership'), text: `${source.space.name} · ${owner}` },
+        { label: t('information_center.detail.ownership'), text: `${spaceLabel(source.space.id) ?? source.space.name} · ${owner}` },
         { label: t('information_center.detail.effect'), text: t('information_center.detail.source_effect', { count: source.follows.length }) },
         { label: t('information_center.detail.permission'), text: source.manage_path ? t('information_center.detail.source_manage') : t('information_center.detail.source_view_only') },
       ]} />

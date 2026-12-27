@@ -38,7 +38,7 @@ export function ReadingPreferences({ spaceId, onChanged }: { spaceId: string; on
   useEffect(() => {
     let active = true
     setProjects(null); setError(null)
-    void projectsApi.list({ status: 'active', limit: 200 }).then(next => { if (active) setProjects(next.items) }).catch(e => { if (active) setError(e) })
+    void projectsApi.list({ status: 'active', limit: 200 }, { spaceId }).then(next => { if (active) setProjects(next.items) }).catch(e => { if (active) setError(e) })
     return () => { active = false }
   }, [spaceId, attempt])
   return <div className="space-y-4">

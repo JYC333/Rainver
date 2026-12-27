@@ -10,6 +10,7 @@ import type {
   AutonomousAdmissionPolicy,
   AutonomousQuotaSnapshot,
 } from "../runs/autonomousAdmission.js";
+import { nonNegativeNumber, objectValue, optionalString, positiveInteger, positiveNumber } from '../routeUtils/values.js';
 
 export function registerAutonomousTickAutomationTarget(): void {
   automationTargetHandlerRegistry.register("autonomous_tick", {
@@ -109,7 +110,7 @@ async function launchTickConfig(
   const policy = admissionPolicy(automation.config_json);
   if (!policy) throw new HttpError(422, "Autonomous launch policy is invalid");
   const pool = getDbPool(config.databaseUrl);
-  const configuredProfileId = stringValue(automation.config_json?.runtime_profile_id);
+  const configuredProfileId = optionalString(automation.config_json?.runtime_profile_id);
   const profile = await pool.query<{ id: string; runtime_key: string; execution_host_id: string | null; runtime_installation: string | null }>(
     `SELECT id, runtime_key, execution_host_id, runtime_installation
        FROM agent_runtime_profiles
@@ -151,7 +152,7 @@ async function launchTickConfig(
 }
 
 function admissionPolicy(value: Record<string, unknown> | null | undefined): AutonomousAdmissionPolicy | null {
-  const policy = recordValue(value?.autonomy_budget);
+  const policy = objectValue(value?.autonomy_budget);
   const dailyRunLimit = positiveInteger(policy.daily_run_limit);
   const maxUtilization = positiveNumber(policy.max_subscription_utilization_pct);
   const maxAge = positiveInteger(policy.quota_max_age_seconds);
@@ -178,26 +179,4 @@ function unavailableQuota(runtime: string): AutonomousQuotaSnapshot {
     utilization_pct: null,
     checked_at: null,
   };
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function positiveInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
-}
-
-function positiveNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
-}
-
-function nonNegativeNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }

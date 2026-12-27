@@ -4,7 +4,7 @@ import {HttpError} from '../routeUtils/common.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {admitAttention} from './admission.js';
-import {subjectId} from './repository.js';
+import { subjectId } from "./subjectIdentity.js";
 import {changeReadState,recordViews,loadWorksFromAdmitted,findWork} from './readStateService.js';
 
 type Views=OperationInput<'attention.views.record'>;

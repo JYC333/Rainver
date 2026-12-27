@@ -4,8 +4,9 @@ import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { HOST_RUN_DIFF_MAX_CHARS } from "@rainver/protocol";
 import { ApiError, uploadRunDiff, uploadRunOutputs } from "../src/api.js";
-import { deliverWithRetry, diffConfirmed, listOutputFiles, recoveryRoot, retryDeliveryRecovery, sha256Hex, unconfirmedFiles, uploadRefusal } from "../src/deliveryRecovery.js";
+import { deliverWithRetry, diffConfirmed, listOutputFiles, recoveryRoot, retryDeliveryRecovery, saveRecoveryReceipt, sha256Hex, unconfirmedFiles, uploadRefusal } from "../src/deliveryRecovery.js";
 
 let home: string;
 let root: string;
@@ -91,6 +92,48 @@ describe("delivery recovery classification", () => {
     } finally {
       server.close();
     }
+  });
+});
+
+describe("a diff longer than the control plane keeps", () => {
+  const whole = "diff --git a/x b/x\n" + "+line\n".repeat(HOST_RUN_DIFF_MAX_CHARS / 4);
+
+  it("is sent as the part that is kept, and the rest of it is never taken for delivered", async () => {
+    let body = "";
+    const server = createServer((request, response) => {
+      request.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; }).on("end", () => {
+        response.writeHead(201, { "content-type": "application/json" });
+        response.end(JSON.stringify({ artifact_id: "d", diff_state: "truncated", diff_sha256: sha256Hex(whole.slice(0, HOST_RUN_DIFF_MAX_CHARS)) }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("no address");
+      const diff = { launch_id: "l", diff: whole, truncated: false };
+      const receipt = await uploadRunDiff(`http://127.0.0.1:${address.port}`, "t", "run", diff);
+      expect(JSON.parse(body)).toEqual({ launch_id: "l", diff: whole.slice(0, HOST_RUN_DIFF_MAX_CHARS), truncated: true });
+      expect(diffConfirmed(diff, receipt)).toBe(false);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("stays whole beside its receipt, and in place once the kept part is delivered", async () => {
+    const dir = join(root, "attempt-long");
+    await mkdir(dir);
+    await saveRecoveryReceipt(dir, { run_id: "run-l", launch_id: "l", diff: { launch_id: "l", diff: whole, truncated: false }, files: null });
+    const sent: Array<{ length: number; truncated?: boolean }> = [];
+    const stores = async (_url: string, _token: string, _runId: string, input: { diff: string | null; truncated?: boolean }) => {
+      sent.push({ length: input.diff!.length, truncated: input.truncated });
+      // Even an answer that claims the text was stored speaks only of the part it was sent.
+      return { artifact_id: "a", diff_state: "stored" as const, diff_sha256: sha256Hex(input.diff!) };
+    };
+    const result = await retryDeliveryRecovery({ serverUrl: "s", token: "t", log, root, now: LATER, uploadDiff: stores, uploadOutputs: keepsAll });
+    expect(result, logs.join("\n")).toMatchObject({ delivered: 0, refused: 1, transient: 0 });
+    expect(sent).toEqual([{ length: HOST_RUN_DIFF_MAX_CHARS, truncated: true }]);
+    expect(await verdictOf(dir)).toMatchObject({ state: "unconfirmed", pending_diff: true });
+    expect(await readFile(join(dir, "diff.patch"), "utf8")).toBe(whole);
   });
 });
 
@@ -348,6 +391,37 @@ describe("retryDeliveryRecovery", () => {
     expect(await readFile(join(dir, "outputs", "a.txt"), "utf8")).toBe("a");
     const updated = await retryDeliveryRecovery({ serverUrl: "s", token: "t", log, root, now: LATER, uploadDiff: storesDiff, uploadOutputs: keepsAll });
     expect(updated).toMatchObject({ delivered: 1 });
+  });
+
+  it("judges a copy a proxy finds too large by its status, though the answer is a page, and leaves one behind a failing proxy", async () => {
+    const dir = await copy("attempt-p", { run_id: "run-16", launch_id: "launch-16", diff: { launch_id: "launch-16", diff: "+x", truncated: false }, files: null });
+    let status = 502;
+    const server = createServer((request, response) => {
+      request.resume().on("end", () => {
+        response.writeHead(status, { "content-type": "text/html" });
+        response.end("<html>\r\n<head><title>nginx</title></head></html>");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("no address");
+      const pass = () => retryDeliveryRecovery({ serverUrl: `http://127.0.0.1:${address.port}`, token: "t", log, root, now: LATER });
+      expect(await pass()).toMatchObject({ transient: 1, refused: 0 });
+      expect(existsSync(join(dir, "verdict.json"))).toBe(false);
+      status = 413;
+      expect(await pass()).toMatchObject({ transient: 0, refused: 1 });
+      expect(await verdictOf(dir)).toMatchObject({ state: "refused", reasons: ["http_413"], pending_diff: true });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("does not read the receipt of a judged copy again", async () => {
+    const dir = await copy("attempt-j", {});
+    await writeFile(join(dir, "receipt.json"), "not JSON: reading it would leave the copy to retry");
+    await writeFile(join(dir, "verdict.json"), JSON.stringify({ version: 2, state: "refused" }));
+    expect(await retryDeliveryRecovery({ serverUrl: "s", token: "t", log, root, now: LATER })).toMatchObject({ skipped: 1, transient: 0 });
   });
 
   it("does not touch a copy a Run's exit may still be writing", async () => {

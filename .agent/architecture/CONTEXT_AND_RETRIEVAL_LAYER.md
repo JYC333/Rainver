@@ -109,6 +109,24 @@ B33/B34). Projections carry
 `source_updated_at` (the canonical object's last-edit time, distinct from the
 projection's own reindex time) so freshness signals are real.
 
+The projection is kept in place. `retrieval/projectionRows.ts` is the one
+writer, for a single object and for a whole-Space rebuild alike: it locks the
+objects' index rows first and reads the canonical objects after, so of two
+concurrent writes the last to finish has read the newest text; then it writes
+only what differs, one statement per table however many chunks there are.
+Several objects that one change touches are locked together
+(`reindexTogether`), in one order whoever asks. A rebuild writes beside them, a
+batch at a time (below).
+A chunk row never changes its text. Other text is another row, so a vector
+always belongs to the text beside it, a chunk whose text stays keeps its vector
+(also at another place, and across a rebuild), and a vector computed for text
+that was replaced meanwhile finds no row to land on. Chunks are cut every 2,200
+characters of the object's title and text: an edit that changes the length
+gives every chunk after it other text. A changed visibility, owner, folder or
+Source set updates the object row and leaves the vectors, since every search
+still revalidates each hit against the canonical object. Only a changed
+embedding chain or dimension discards all of a Space's vectors.
+
 Adapters are registered into their registries when a module loads
 (`new RetrievalRegistry()` followed by `register(adapter)` at the top of
 `runtimeContext/productionAcquisition.ts`, `runtimeContext/gateway.ts` and
@@ -120,6 +138,46 @@ runtime imports name their own leaf files (`retrieval/registry.js`,
 `retrieval/index.js` barrel, which belongs to the cycle. For the same reason
 the Space role ladder is defined in `access/roles.ts` and the policy core
 imports it from there, not the other way round.
+
+### Rebuilding a Space's index
+
+`POST /knowledge|memory|sources/retrieval/reindex` (Space owner/admin) answers
+`202` with `{id, space_id, job_id, status: "pending"}`. The rebuild is a
+background Job, one Job type per domain (`retrieval/reindexJob.ts`):
+
+- One rebuild of an index runs at a time, in the order asked for. A request
+  reuses the person's own rebuild that has not started; one that has started may
+  be past what the request is about, so another waits behind it. The domains
+  never wait for each other.
+- The Job checks that whoever asked is still an owner or admin when it starts
+  and again before it queues the embedding backfill, which spends as theirs.
+- Its result is `{reindexed: {<object type>: count}, embedding_backfill_job_id}`,
+  read by the requester at `GET /jobs/:job_id`.
+
+`retrieval/spaceRebuild.ts` does the work in batches of 50 objects, each a
+transaction of its own. No lock covers the Space's index: a save waits at most
+for the batch that holds its object.
+
+1. Every object that is to be indexed or is in the index is locked, read and
+   written, or taken out when it is not to be indexed. It is judged under its
+   lock, so one that was archived, restored or created meanwhile ends as it is.
+2. Then every indexed object's edges are written, when each name a link may use
+   is there. The links were kept from the first stage (up to 32 million
+   characters, never the texts). An object that changed since, was created
+   meanwhile or whose links were not kept is read again.
+
+- **Giving way.** A batch waits 100 ms for a lock, less than PostgreSQL's
+  deadlock check, then rolls back and tries again after a pause. So a writer that
+  holds one object and wants another never deadlocks with a rebuild. After eight
+  tries (about 5 seconds) the attempt fails: the Job says it is not finished,
+  waits 30 seconds times the attempt, and goes on where it stopped. It has eight
+  attempts, those of a worker that died included, and then fails. A new request
+  starts from the beginning.
+- **Progress** is kept in the Job's payload after each batch, only for the claim
+  that made it (`PgJobQueueRepository.recordProgress`). A worker that lost the
+  Job stops there.
+- What `listObjectIds` leaves out is not rebuilt, so it lists whatever
+  `loadCanonical` may load.
 
 Source post-processing can use retrieval context as optional judging
 background before LLM screening. Project, Knowledge, Memory, and Sources context
@@ -243,6 +301,37 @@ and model. A failed send ends that stage without trying another provider.
   A full batch yields and durably requeues the same Job for the next batch
   without spending a failure attempt. Each pass rechecks the Space's current
   embedding settings and egress policy.
+- **Embedding after an edit** — saving a Note, Knowledge object, Inquiry Thread
+  or public summary queues a `retrieval_embedding_after_edit` Job through
+  `embedAfterEdit` (`retrieval/embedding/afterEdit.ts`) when it left text
+  without a vector. The Job names the objects the edits changed and embeds only
+  their chunks without a vector. Text elsewhere in the Space that lacks one —
+  from before the service was set up, while egress was off, or after a Job
+  spent its attempts — waits for an explicit backfill or its own next edit.
+  - The service charges per call and an editor saves at every pause in typing.
+    So the Job is due 60 seconds after the last edit, or 10 minutes after the
+    first one it waits for, whichever is earlier. Meanwhile the new text is
+    found by its words.
+  - One Job waits per Space and person, and a further edit adds its objects to
+    it. A Job names 100 objects at most; those past that go to a further Job.
+    An edit made while a Job runs, or while a failed one waits to try again,
+    queues another. The waiting Job stays locked until the edit commits, so it
+    never starts without seeing the text it was given.
+  - It has a Job type of its own, so neither it nor a whole-Space backfill is
+    reused as the other. Whichever runs second finds the text embedded and
+    sends nothing.
+  - After a failed attempt it waits 10 minutes, then 20.
+  - Nothing is queued in a Space with no `retrieval_embedding` provider chain
+    or with external egress off. Authority, egress and spending are judged when
+    it runs, as for every backfill.
+- **Chunks a dead worker holds** — both embedding Jobs, having found nothing
+  more to claim, wait for the claims still held on their chunks to end (15
+  minutes) and look once more, without spending an attempt of the Job. Taking
+  such a chunk over spends one of the chunk's five, because it may be what ended
+  the worker. Each time they are taken in a quarter of the number, at last one
+  by one, so only the chunk that ends every worker runs out; the others claimed
+  with it are embedded. Chunks nobody held come first. A failure that is told,
+  also before anything is sent, releases the claim at once.
 - **Query rewriter** — pre-recall, query-string-only. Rewrite results are returned
   in a **separate** `rewrite_items` list, never blended into or co-ranked with the
   primary (original-query) list, so the primary list is never biased by how many
@@ -565,6 +654,11 @@ running system Run, the Run participates in the existing stale-running recovery
 path (`PgRunRepository.recoverStaleRuns`) on worker startup; the maintenance loop
 is not a fully resumable job.
 
+Stored report lineage and live report release both parse the frozen dependency
+metadata in `retrieval/artifactDependencies.ts` and `reportClosureContract.ts`.
+The live release rechecks those dependencies and the current reader's authority
+without loading report production.
+
 ## Candidate-relation discovery
 
 `server/src/modules/knowledge/relationDiscovery.ts`
@@ -737,6 +831,10 @@ that pass their report operation's current release closure
 ([ARTIFACTS](ARTIFACTS.md#persisted-knowledge-and-memory-reports)). A report
 built from these aggregates (diagnostics, observation) records the reports it
 counted (`source_artifact_ids`) and is rechecked against them on every read.
+The stored-report release walker supplies the Artifact decision for each
+referenced report in the caller's transaction. The path rejects cycles and
+over-depth chains, while each sibling rechecks its own references. An adapter
+that re-enters through a public reader inherits the active report path.
 
 Space-wide review is explicit. The `context_ops_review_mode` field in
 `retrieval.space.settings` defaults to `private_only`; `admins` permits owners/admins to review
@@ -874,7 +972,12 @@ proposal authoring UI.
   Project public summary returns its published version's whole cited lineage
   (`citedSourceLineages` over the `source_refs` read in the revalidating
   statement, through any cited Note, Memory entry or Artifact; unverifiable,
-  or carrying a Note the viewer may not read, drops it). On its own pool,
+  or carrying a Note the viewer may not read, drops it). Brief and summary
+  citations are parsed in `retrieval/briefCitations.ts`. The lineage traversal
+  in `retrieval/objectLineageRead.ts` resolves provenance and producing Runs.
+  Browser readers apply the live connection, Note and internal-origin gates
+  in `retrieval/objectSourceConnections.ts`, and model delivery applies its
+  recipient's release gates in `retrieval/lineageRelease.ts`. On its own pool,
   Knowledge, Memory and Project summary revalidation read each object's text and its
   lineage in one `REPEATABLE READ, READ ONLY` snapshot, so a concurrent claim
   edit never pairs the old text with the new evidence; delivery additionally
@@ -1107,6 +1210,12 @@ ref's canonical root decision `full` (an Inquiry Thread at `summary` is
 search-visible but cannot release a derived body). `releaseContentRequest` and
 the Artifact gate share it. Details: [ARTIFACTS](ARTIFACTS.md#retrieval-derived-briefs-and-explain-reports).
 
+A person-only release propagates the oversight opt-out to report references,
+nested report Artifacts and their retrieval rechecks, including stored cross-Space
+pointers. The limit of eight
+report levels counts the root for both stored Artifacts and unsaved results.
+A repeated report on the current path is withheld.
+
 Captured Reader excerpts keep the original Artifact's release dependencies,
 including its snapshots and any producing Room and Run. The retrieval closure
 combines these Artifacts with report roots before taking the shared locks and
@@ -1167,3 +1276,9 @@ as input. The core transaction and branded savepoints retain optional packet
 failure recovery and atomic report/audit/receipt settlement. B10 writes still
 use the proposal applier. These are implementation guarantees with focused PG
 barriers; whole-batch parent review remains a separate acceptance step.
+
+The server composes lineage, stored report and domain Run authorization in
+`composition/runReadAuthority.ts`. The recursive checks take the active
+authority as callbacks. They use the caller's queryable for origin checks
+and keep report rechecks within the existing transaction and report path.
+The public façades expose the same decisions to the respective read paths.

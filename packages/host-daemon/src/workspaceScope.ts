@@ -1,3 +1,4 @@
+import {lstatSync,realpathSync} from 'node:fs';
 import {realpath} from 'node:fs/promises';
 import {join,relative,sep} from 'node:path';
 import {runLocationGit} from '@rainver/folder-read';
@@ -24,11 +25,13 @@ export async function resolveWorkspaceScope(frame:HostServerFrameOf<'workspace_s
  if(subpath.startsWith('../')||subpath==='..')throw new Error('workspace_scope_outside_root');
  return {ok:true,error:null,root_location_id:rootLocation,cwd_subpath:subpath};
 }
-export async function workspaceScopedCwd(root:string,subpath?:string){
+/** The directory of a worktree that `subpath` names, no link in it: anything else there, as a file, is refused. Answered without a wait, so it holds until the caller next awaits something. */
+export function scopedDirectory(root:string,subpath?:string):string{
  if(!subpath)return root;
  if(subpath.startsWith('/')||subpath.includes('\\')||subpath.split('/').some(s=>s==='..'||s==='.'))throw new Error('workspace_scope_invalid');
- const path=join(root,subpath),physical=await realpath(path);
+ const path=join(root,subpath),physical=realpathSync.native(path);
  if(physical!==path||!physical.startsWith(root+sep))throw new Error('workspace_scope_symlink_or_outside_root');
+ if(!lstatSync(path).isDirectory())throw new Error('workspace_scope_not_a_directory');
  return path;
 }
 
@@ -43,6 +46,7 @@ export function publicWorkspaceError(error:unknown):string{
 export function publicWorkspaceLaunchError(error:unknown):string{
  const code=publicWorkspaceError(error);
  const guidance:Record<string,string>={
+  workspace_location_changed:'The folder of this workspace led somewhere else, or was unregistered, while the Run was being started. Check the folder, then start again.',
   workspace_snapshot_file_too_large:'A changed file exceeds the 16 MiB private snapshot limit. Choose the committed version or reduce the file before including current changes.',
   workspace_snapshot_too_large:'Changed files exceed the 64 MiB private snapshot limit. Choose the committed version or reduce the snapshot before including current changes.',
   workspace_checkout_project_config_not_allowed:'The root project .npmrc contains unsupported settings. Only engine-strict=true/false and comments are supported. Keep authentication settings outside the repository.',

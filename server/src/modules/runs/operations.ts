@@ -43,7 +43,9 @@ export function runOperationRegistrations(definitions:ReadonlyMap<string,Registe
   },
   async authorizeResult(db,raw,a){
    const out=raw as {space_id:string;run_id:string;resume_kind?:'new_attempt'|'same_attempt'};
-   const run=out.space_id===a.space_id?await new PgRunRepository(db,config).getVisibleRun(a.space_id,a.on_behalf_of_user_id!,out.run_id):null;
+   const runs=new PgRunRepository(db,config);
+   const run=out.space_id!==a.space_id?null:id==='run.stop'?await runs.getFollowedRun(a.space_id,a.on_behalf_of_user_id!,out.run_id,{toRead:false})
+    :await runs.getVisibleRun(a.space_id,a.on_behalf_of_user_id!,out.run_id);
    if(!run)throw hidden();
    // A resume receipt is released only to someone who could give that resume now.
    if(id==='run.resume'&&!await mayHoldRunResume(db,run,person(a),out.resume_kind))throw hidden();

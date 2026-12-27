@@ -1,36 +1,41 @@
 import { pathBoundMounts, preparePathBoundLogin, type PathBoundLogin } from "./pathBoundLogin.js";
-import {publicWorkspaceError,publicWorkspaceLaunchError,workspaceScopedCwd} from './workspaceScope.js';
-import {prepareWorkspaceAttachments,attachmentReports,attachmentGitBinds,type PreparedAttachment} from './workspaceAttachments.js';
-import { executionWorkspacePath,prepareExecutionWorkspace,prepareExecutionWorkspaceResolution } from "./executionWorkspace.js";
+import {publicWorkspaceError,publicWorkspaceLaunchError} from './workspaceScope.js';
+import {ownedWorktree,refusedUse,type WorktreePlace} from './worktreePlace.js';
+import {identifyWorkspaceAttachments,prepareWorkspaceAttachments,attachmentReports,attachmentGitBinds,readGrants,repositoryBinds,unlessRead,type AttachmentMount,type NamespaceBind,type PreparedAttachment} from './workspaceAttachments.js';
+import { identifyDirectory, identifyLocation, lookAgain, registeredWorkspaces, LOCATION_CHANGED, type IdentifiedPlace, type PlaceMount } from "./locationPlace.js";
+import { prepareExecutionWorkspace,prepareExecutionWorkspaceResolution } from "./executionWorkspace.js";
 import { workspaceRunKey,workspaceWorktreeKey } from "./worktreeIdentity.js";
-import { isWorkspaceReview, verifyWorkspaceReviewBasis, workspaceReviewCwd, workspaceReviewLeaseKey } from "./workspaceReview.js";
-import {readOnlyIpcFilter} from './readOnlyIpc.js';
-import {probeReadOnlyWorkspace,readOnlyBinary,assertReadOnlyBinds,workspacePathLeaseKeys,workspaceGitDirectory,readOnlyRootGuard,executableRoots,captureReadOnlyBasis} from './readOnlyWorkspace.js';
-import { REMOTE_CWD_PLACEHOLDER, WORK_SKILL_PATH_PLACEHOLDER, type HostDaemonFrame, type HostEgressTransport, type HostLaunchFrame, type HostLaunchIsolation, type HostLaunchProviderBinding, type HostLaunchWorkSurface, type HostServerFrameOf } from "@rainver/protocol";
+import { LAUNCH_PLANS, planLaunch, type LaunchPlan } from "./launchPlan.js";
+import { isWorkspaceReview, REVIEW_UNAVAILABLE, verifyWorkspaceReviewBasis, workspaceReviewLeaseKey, workspaceReviewPaths, type WorkspaceReview } from "./workspaceReview.js";
+import {sendReadOnlyIpcFilter} from './readOnlyIpc.js';
+import {needsReadOnlyNamespace,probeReadOnlyWorkspace,readOnlyBinary,assertReadOnlyBinds,inside,sharedFile,readOnlyRootGuard,captureReadOnlyBasis} from './readOnlyWorkspace.js';
+import { executableRoots, launchRoots, type ReadOnlyPlace } from './readOnlyExecutables.js';
+import { REMOTE_CWD_PLACEHOLDER, baseInstallation, installationAccountId, isOwnInstallation, WORK_SKILL_PATH_PLACEHOLDER, type HostDaemonFrame, type HostEgressTransport, type HostLaunchFrame, type HostLaunchIsolation, type HostLaunchProviderBinding, type HostLaunchWorkSurface, type HostServerFrameOf } from "@rainver/protocol";
 import { spawn, type ChildProcess } from "node:child_process";
+import { endBeforeDaemon } from "./memoryLimit.js";
 import { killProcessGroup, settleProcessGroup } from "./processGroup.js";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
 import { mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { configDir, requireConfig, workspacesRoot } from "./config.js";
-import { buildStrictNamespaceCommand, type StrictBind } from "./strictNamespace.js";
+import { buildStrictNamespaceCommand, onNamespaceReport, type StrictBind } from "./strictNamespace.js";
 import { uploadRunDiff, uploadRunOutputs } from "./api.js";
-import { deliverWithRetry, diffConfirmed, listOutputFiles, recoveryRoot as deliveryRecoveryRoot, recoveryVerdict, unconfirmedFiles } from "./deliveryRecovery.js";
+import { deliverWithRetry, diffConfirmed, listOutputFiles, recoveryRoot as deliveryRecoveryRoot, recoveryVerdict, saveRecoveryReceipt, unconfirmedFiles } from "./deliveryRecovery.js";
 import { captureGitHead, captureWorkspaceDiff, captureWorkspaceTree } from "./gitDiff.js";
-import { repositoryLeaseKey } from "./repositoryGate.js";
 import { admitRepositories, REPOSITORY_RECOVERY_REQUIRED } from "./branchAlignState.js";
-import { acquireLocationLeases, cancelAllLeaseWaits, cancelLeaseWaits, hasLeaseWaiters, releaseLocationLeases } from "./locationLease.js";
-import { checkLocationRepository, hasTaskWorktreeMaintenance, isTaskWorktreeInUse, prepareTaskWorktree, ownEntry, taskLeaseKey, touchTaskRecord, validTaskWorktreeIds, type LocationRepository, type TaskWorktree } from "./taskWorktree.js";
+import { acquireLocationLeases, cancelAllLeaseWaits, hasLeaseWaiters, releaseLocationLeases, type LeaseAttempt } from "./locationLease.js";
+import { hasTaskWorktreeMaintenance, prepareTaskWorktree, taskLeaseKey, touchTaskRecord, type TaskWorktree } from "./taskWorktree.js";
 import { mergeResolutionWorktree } from "./taskMerge.js";
 import { fsyncDirectory, writeJsonDurable } from "./durableFile.js";
 import { collectOutputFiles } from "./outputFiles.js";
 import { clearStateRootEnv, clearVendorCredentialEnv, filterAmbientEnv, materializeProviderBinding, sweepOrphanedRunDirectories } from "./providerBinding.js";
 import { applyRunOrdinaryToolsEnv, prepareRunOrdinaryTools, type RunOrdinaryTools } from "./ordinaryToolRunAccess.js";
-import { managedNativeExecutable, managedToolTree, OWN_INSTALLATION, readToolManifestSync } from "./tools.js";
+import { accountIsolationProblem, accountLoginProblem, holdAccountForRun, nativeAccountLogin, requireNativeAccount } from "./nativeAccounts.js";
+import { loginFilesOf } from "./antigravityLogin.js";
+import { accountProcessEnv, managedNativeExecutable, managedToolTree, OWN_INSTALLATION, installationHome, loggedIn, readToolManifestSync } from "./tools.js";
 import { ensureManagedWorkspace, holdProfileCaches, runtimeProfileContainerPath, type ManagedWorkspaceContainer } from "./managedWorkspaces.js";
 import { isPackagedAdapter, resolvePackagedAdapter } from "./adapterInstallation.js";
 import { prepareAntigravityProfile } from "./antigravity.js";
@@ -73,8 +78,8 @@ function resolveSharedLocationRoot(sharedRoot: string, relativePath: string): st
   if (!isWithinPath(lexicalSharedRoot, lexicalLocationRoot)) {
     throw new Error("conversation input Location escapes the shared workspace root");
   }
-  const canonicalSharedRoot = realpathSync(lexicalSharedRoot);
-  const canonicalLocationRoot = realpathSync(lexicalLocationRoot);
+  const canonicalSharedRoot = realpathSync.native(lexicalSharedRoot);
+  const canonicalLocationRoot = realpathSync.native(lexicalLocationRoot);
   if (!isWithinPath(canonicalSharedRoot, canonicalLocationRoot)) {
     throw new Error("conversation input Location escapes the shared workspace root");
   }
@@ -109,30 +114,16 @@ export function resolveLocationCwd(
 }
 
 /**
- * The canonical Git common directory of every attachment's actual path (its
- * Location or shared-root path), whatever Location id or alias it names. An
- * isolated execution workspace attachment must name a repository: one whose
- * identity cannot be read now is refused rather than prepared ungated.
+ * Each input's path as the Run is to open it.
+ *
+ * It is always looked up, and held to its Location, by physical path on this
+ * machine. That is also what the Run gets, unless its Location is one mounted
+ * in a namespace (a `PlaceMount`): there the physical path need not exist, so
+ * the Run gets the same file below the path the mount is at.
  */
-export async function launchRepositoryDirectories(
-  workspaces: Record<string, string>,
-  sharedRoot: string | null,
-  access: readonly HostWorkspaceAccess[] = [],
-): Promise<{ dirs: string[] } | { refused: string }> {
-  const dirs = new Set<string>();
-  for (const attachment of access) {
-    const path = resolveLocationCwd(workspaces, attachment.workspace_location_id, attachment.workspace_relative_path, sharedRoot);
-    const dir = path ? await workspaceGitDirectory(path) : null;
-    if (dir) dirs.add(dir);
-    else if (attachment.execution_workspace) return { refused: "execution_workspace_attachment_repository_unavailable" };
-  }
-  return { dirs: [...dirs] };
-}
-type HostWorkspaceAccess = NonNullable<HostLaunchFrame["workspace_access"]>[number];
-
 export function resolveInputResourcePaths(
   resources: NonNullable<HostLaunchFrame["input_resources"]> | undefined,
-  workspaces: Record<string, string>,
+  workspaces: Record<string, string | PlaceMount>,
   allowedLocationIds: ReadonlySet<string>,
   sharedWorkspaceRoot: string | null = null,
 ): Record<string, string> {
@@ -141,27 +132,30 @@ export function resolveInputResourcePaths(
     if (!allowedLocationIds.has(resource.workspace_location_id)) {
       throw new Error(`conversation input ${resource.input_id} names a Location outside this Run's access set`);
     }
-    const configuredRoot = workspaces[resource.workspace_location_id];
+    const workspace = workspaces[resource.workspace_location_id];
+    const mount = typeof workspace === "object" ? workspace : null;
+    const configuredRoot = typeof workspace === "object" ? workspace.directory : workspace;
     const root = configuredRoot ?? (
       sharedWorkspaceRoot && resource.workspace_relative_path
         ? resolveSharedLocationRoot(sharedWorkspaceRoot, resource.workspace_relative_path)
         : undefined
     );
     if (!root) throw new Error(`This daemon has no local path registered for input Location ${resource.workspace_location_id}.`);
-    const canonicalRoot = configuredRoot ? realpathSync(root) : root;
+    const canonicalRoot = configuredRoot ? realpathSync.native(root) : root;
+    const asSeen = (path: string) => mount ? join(mount.path, relative(canonicalRoot, path)) : path;
     const target = resolve(canonicalRoot, resource.relative_path);
     if (!isWithinPath(canonicalRoot, target)) {
       throw new Error(`conversation input ${resource.input_id} escapes its registered Location`);
     }
     if (!existsSync(target)) {
-      resolved[resource.input_id] = target;
+      resolved[resource.input_id] = asSeen(target);
       continue;
     }
-    const canonicalTarget = realpathSync(target);
+    const canonicalTarget = realpathSync.native(target);
     if (!isWithinPath(canonicalRoot, canonicalTarget)) {
       throw new Error(`conversation input ${resource.input_id} escapes its registered Location`);
     }
-    resolved[resource.input_id] = canonicalTarget;
+    resolved[resource.input_id] = asSeen(canonicalTarget);
   }
   return resolved;
 }
@@ -244,45 +238,6 @@ function substitutePlaceholders(value: string, placeholders: Record<string, stri
     result = result.split(placeholder).join(replacement);
   }
   return result;
-}
-
-/**
- * Resolve only the ACP ResourceLink URI owned by a conversation input part.
- * CWD and Skill placeholders keep their own substitution; new resources use
- * parsed JSON fields so a filename or snapshot body containing the same token
- * can never be rewritten accidentally.
- */
-export function substituteStructuredInputResources(
-  value: string,
-  paths: Record<string, string>,
-): string {
-  if (Object.keys(paths).length === 0 || !value.trim().startsWith("{")) return value;
-  let parsed: unknown;
-  try { parsed = JSON.parse(value); } catch { return value; }
-  let changed = false;
-  const visit = (node: unknown): void => {
-    if (!node || typeof node !== "object") return;
-    if (Array.isArray(node)) {
-      node.forEach(visit);
-      return;
-    }
-    const object = node as Record<string, unknown>;
-    if (object.type === "resource_link" && typeof object.uri === "string") {
-      const prefix = "rainver:conversation-input:";
-      if (object.uri.startsWith(prefix)) {
-        const path = paths[object.uri.slice(prefix.length)];
-        if (path) {
-          object.uri = pathToFileURL(path).href;
-          changed = true;
-        }
-      }
-    }
-    Object.values(object).forEach(visit);
-  };
-  visit(parsed);
-  if (!changed) return value;
-  const serialized = JSON.stringify(parsed);
-  return value.endsWith("\n") ? `${serialized}\n` : serialized;
 }
 
 /**
@@ -379,6 +334,11 @@ export function resolveAcpLaunch(
   /** Required for a managed copy: the tools directory is keyed by runtime key, not command name (`claude-agent-acp`). */
   runtimeKey: string = rawCommand,
 ): AcpLaunch {
+  if (isOwnInstallation(installation) && installationAccountId(installation)) {
+    // The machine's own program, signed in from the account's directory.
+    const own = resolveAcpLaunch(rawCommand, args, OWN_INSTALLATION, runtimeKey);
+    return { ...own, env: { ...own.env, ...accountProcessEnv(runtimeKey), HOME: installationHome(runtimeKey, installation) } };
+  }
   if (installation !== OWN_INSTALLATION) {
     // A managed copy: launched from its manifest with its own HOME, never
     // looked up on PATH (`tools.ts`).
@@ -432,7 +392,7 @@ export function resolveAcpLaunch(
 
 /** Resolve the separate read-only binary tree needed by a managed strict launch. */
 export function managedToolTreeForLaunch(runtimeKey: string | undefined, installation: string | undefined): string | null {
-  if (!runtimeKey || !installation || installation === OWN_INSTALLATION) return null;
+  if (!runtimeKey || !installation || isOwnInstallation(installation)) return null;
   return managedToolTree(runtimeKey, installation);
 }
 
@@ -457,22 +417,25 @@ export function activeDevelopmentWorkspace(runId: string, launchId: string) {
  * Task worktree, a read-only Run) can still be running beside it.
  */
 const activeLaunches = new Map<string, { runId: string; active: ActiveRun }>();
+/** A launch whose frame has arrived but whose child is not registered yet. */
+interface LaunchAttempt extends Required<LeaseAttempt> {
+  /**
+   * Stops it: a `terminate`, or a revocation. Every wait for a lease it takes
+   * part in, whenever that begins, is given `stopped` and ends with it. Looked
+   * at once more right before it spawns, so a stop at any moment is not lost.
+   */
+  stop: () => void;
+  /** It waits for the leases it is decided on, and has not chosen a copy of its runtime yet. */
+  waiting: boolean;
+}
 /**
- * Launch attempts whose frame has arrived but whose child is not registered
- * yet, by launch id → run id. By attempt, because a retry reuses the run id
- * and one attempt ending must not make an earlier one look finished.
+ * By launch id, because a retry reuses the run id and one attempt ending must
+ * not make an earlier one look finished.
  */
-const launchingRuns = new Map<string, string>();
-/**
- * Launch attempts a `terminate` reached while they were still being prepared.
- * Checked before an attempt waits for its Locations and right before it
- * spawns, so a stop that arrives in between is not lost.
- */
-const stoppedLaunches = new Set<string>();
+const launchAttempts = new Map<string, LaunchAttempt>();
 
 function isLaunching(runId: string): boolean {
-  for (const launching of launchingRuns.values()) if (launching === runId) return true;
-  return false;
+  return [...launchAttempts.values()].some((attempt) => attempt.runId === runId);
 }
 /**
  * Runs whose child has exited but whose directory is still being read.
@@ -508,11 +471,17 @@ function runKeptForRecovery(runId: string): boolean {
 function revokeRunEgress(runId: string): void {
   if (!runKeptForRecovery(runId)) egressProxy?.revoke(runId);
 }
-let registrationRevoked = false;
+const revocation = new AbortController();
+/**
+ * Aborts when this paired Host is revoked, for the rest of the process. Neither
+ * a lost connection nor a built-in Host's replaced token aborts it.
+ */
+export const registrationRevoked: AbortSignal = revocation.signal;
+export const REGISTRATION_REVOKED_ERROR = "This host registration was revoked.";
 
 /** A release updater may restart the daemon only after all Run work is settled. */
 export function hasInFlightRuns(): boolean {
-  return activeLaunches.size > 0 || launchingRuns.size > 0 || finishingRuns.size > 0 || unsettledRuns.size > 0 || hasLeaseWaiters() || hasTaskWorktreeMaintenance();
+  return activeLaunches.size > 0 || launchAttempts.size > 0 || finishingRuns.size > 0 || unsettledRuns.size > 0 || hasLeaseWaiters() || hasTaskWorktreeMaintenance();
 }
 
 /**
@@ -580,9 +549,10 @@ export async function withRuntimeKeyHeld<T>(runtimeKey: string | null | undefine
  * able to start against it.
  *
  * Nothing is killed: a drain that does not converge abandons the replacement,
- * which loses an upgrade rather than someone's work. `launchingRuns` counts as
- * busy across all runtimes — a dispatch whose child is not registered yet is a
- * Run about to use some copy, and which one is not known until it is.
+ * which loses an upgrade rather than someone's work. A launch that is not
+ * `waiting` counts as busy across all runtimes — a dispatch whose child is not
+ * registered yet is a Run about to use some copy, and which one is not known
+ * until it is.
  * Work that is not a Run — verification recipes, usage probes, an open login
  * terminal — registers through `withRuntimeKeyHeld`, so it is drained for as
  * well as refused afterwards.
@@ -610,7 +580,7 @@ export async function withRuntimeKeyDrained<T>(
       }
     };
     refuseIfKept();
-    const busy = () => launchingRuns.size > 0
+    const busy = () => [...launchAttempts.values()].some(({ waiting }) => !waiting)
       || (runtimeKeyHolders.get(runtimeKey) ?? 0) > 0
       || [...activeLaunches.values()].some(({ active }) => active.runtimeKey === runtimeKey);
     while (busy()) {
@@ -632,13 +602,13 @@ export async function withRuntimeKeyDrained<T>(
 
 /** A revoked host must stop every trusted-host process, including its process group, immediately. */
 export function stopAllRunsForRevocation(log: (line: string) => void = () => {}): void {
-  registrationRevoked = true;
-  // A launch still queued for its Location has no process yet; it ends here.
+  // A host command listens for this and stops itself (`commandRun.ts`).
+  revocation.abort();
+  // A launch has no process yet, queued for its Location or still preparing
+  // (capturing a large workspace): it ends its wait, or never spawns.
+  for (const attempt of launchAttempts.values()) attempt.stop();
+  // Whatever else waits for a lease: a command, a registration.
   cancelAllLeaseWaits();
-  // One already past its lease but still preparing (capturing a large
-  // workspace) is not in `activeLaunches` yet; marking it stopped is what the
-  // last check before spawn reads, so it never starts.
-  for (const launchId of launchingRuns.keys()) stoppedLaunches.add(launchId);
   for (const { runId, active } of activeLaunches.values()) {
     log(`run ${runId}: terminating because this host was revoked`);
     // Like every other deliberate stop. Do not omit this: a strict run killed
@@ -656,12 +626,12 @@ export function stopAllRunsForRevocation(log: (line: string) => void = () => {})
  * Nothing else removes one, because the same run id never comes back.
  */
 export async function sweepStaleRunProfiles(): Promise<number> {
-  // `launchingRuns` as well as `activeRuns`: a reconnect can land between a
+  // `launchAttempts` as well as `activeRuns`: a reconnect can land between a
   // launch frame arriving and its child being registered. Do not delete that
   // run's directory mid-launch.
   return sweepOrphanedRunDirectories(
     join(configDir(), "runs"),
-    new Set([...[...activeLaunches.values()].map(({ runId }) => runId), ...launchingRuns.values(), ...finishingRuns.values(),
+    new Set([...[...activeLaunches.values()].map(({ runId }) => runId), ...[...launchAttempts.values()].map(({ runId }) => runId), ...finishingRuns.values(),
       ...[...unsettledRuns.values()].map(({ runId }) => runId)]),
   );
 }
@@ -843,10 +813,11 @@ function providerProfileDir(profileKey: string, runId: string): string {
  * per Room would otherwise multiply logins by Agents × Rooms. `own` is the
  * machine's own home directory — the CLI the user already logged into — and a
  * managed runtime has a stable private HOME so its login never mixes with the
- * machine's.
+ * machine's. An added account is a login of its own, with its own home; when
+ * this Host does not have it, the launch fails here.
  */
 function loginHomeFor(runtimeKey: string, installation: string): string | null {
-  if (installation === OWN_INSTALLATION) return homedir();
+  if (isOwnInstallation(installation) || installationAccountId(installation)) return installationHome(runtimeKey, installation);
   return readToolManifestSync(runtimeKey, installation)?.home ?? null;
 }
 
@@ -1022,9 +993,10 @@ export function planStrictLaunch(input: {
   loginHome: string | null;
   toolTree: string | null;
   runtimeRoot: string;
-  /** Authorized Workspace Locations materialized by launchRun on this host. */
-  workspaceBinds?: ReadonlyArray<{ path: string; access_mode: "read" | "write" }>;
-  readOnlyExecutables?: string[];
+  /** Authorized Workspace Locations materialized by launchRun on this host; `source` as in `StrictBind`. */
+  workspaceBinds?: readonly NamespaceBind[];
+  /** Executables, the way to them, and CA files. */
+  readOnlyExecutables?: ReadOnlyPlace[];
   personalAmbient?: Record<string,string>;
   loginFiles?:string[];
   pathBoundLogin?: PathBoundLogin;
@@ -1035,6 +1007,8 @@ export function planStrictLaunch(input: {
   /** The Node binary the in-namespace forwarder runs on; this daemon's own by default. */
   nodeBinary?: string;
 }): StrictLaunch {
+  const places = input.readOnlyExecutables ?? [];
+  const executables = places.filter(({ link, empty, needed }) => link === undefined && !empty && !needed).map(({ path }) => path);
   // **The container contributes nothing.** A trusted host keeps the machine's
   // environment because it is the owner's machine; a strict host is not
   // anyone's machine, and its environment is the instance's. This filter is
@@ -1046,7 +1020,7 @@ export function planStrictLaunch(input: {
   // B67. Do not pass the container environment through.
   if (input.personalAmbient) {
     const safe = readOnlyRootGuard(input.personalAmbient);
-    for (const root of [input.runtimeRoot, ...(input.readOnlyExecutables ?? []), ...(input.toolTree ? [input.toolTree] : [])]) {
+    for (const root of [input.runtimeRoot, ...executables, ...(input.toolTree ? [input.toolTree] : [])]) {
       if (!safe(root)) throw new Error('Read-only runtime/CA binding would expose a login HOME; configure a dedicated path');
     }
   }
@@ -1068,8 +1042,9 @@ export function planStrictLaunch(input: {
     HOME: home,
   };
   const isolation = input.isolation ?? DEFAULT_STRICT_ISOLATION;
-  const workspaceBinds = (input.workspaceBinds ?? []).map(({ path, access_mode }) => ({
+  const workspaceBinds = (input.workspaceBinds ?? []).map(({ path, source, access_mode }) => ({
     path,
+    ...(source === undefined ? {} : { source }),
     // The Run's isolation policy is the upper bound. An attachment grant can
     // never turn a read-only namespace into a writable one.
     access: isolation.sandbox_mode === "read_write" && access_mode === "write"
@@ -1082,7 +1057,7 @@ export function planStrictLaunch(input: {
     args: input.args,
     cwd: input.cwd,
     home,
-    binds: [...[...(input.readOnlyExecutables??[]),...(input.loginFiles??[])].map(path=>({path,access:"read_only" as const})),...(input.ordinaryToolBinds ?? []),...strictBindsForRun({
+    binds: [...[...executables,...(input.loginFiles??[])].map(path=>({path,access:"read_only" as const})),...(input.ordinaryToolBinds ?? []),...strictBindsForRun({
       runDir: input.runDir,
       profileDir: input.pathBoundLogin ? null : input.profileDir,
       loginHome: input.loginFiles || input.pathBoundLogin ? null : input.loginHome,
@@ -1090,6 +1065,9 @@ export function planStrictLaunch(input: {
       runtimeRoot: input.runtimeRoot,
       workspaceBinds,
     })],
+    links: places.flatMap(({ path, link }) => link === undefined ? [] : [{ path, target: link }]),
+    directories: places.filter(({ empty }) => empty).map(({ path }) => path),
+    needed: places.flatMap(({ needed }) => needed ?? []),
     isolation,
     env,
     ...(input.modelChannel ? { modelChannel: {
@@ -1116,19 +1094,17 @@ export async function handleLaunch(
   log: (line: string) => void,
   runTools?: RunToolChannel,
 ): Promise<void> {
-  if (registrationRevoked) {
-    send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false, error: "This host registration was revoked." });
+  if (registrationRevoked.aborted) {
+    send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false, error: REGISTRATION_REVOKED_ERROR });
     return;
   }
   // Replayed frames are idempotent. A different physical execution of the
   // same logical Run must not queue behind itself or replace its process map.
   if (activeLaunches.get(frame.launch_id)?.runId === frame.run_id
-    || launchingRuns.get(frame.launch_id) === frame.run_id
-    || finishingRuns.get(frame.launch_id) === frame.run_id
-    || hasLeaseWaiters(frame.run_id, frame.launch_id)) return;
+    || launchAttempts.get(frame.launch_id)?.runId === frame.run_id
+    || finishingRuns.get(frame.launch_id) === frame.run_id) return;
   if ([...activeLaunches.values()].some(entry => entry.runId === frame.run_id)
-    || isLaunching(frame.run_id) || [...finishingRuns.values()].includes(frame.run_id)
-    || hasLeaseWaiters(frame.run_id)) {
+    || isLaunching(frame.run_id) || [...finishingRuns.values()].includes(frame.run_id)) {
     send({ type: 'complete', run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
       error: 'run_previous_launch_active: the previous execution of this Run has not exited; no second execution was started.' });
     return;
@@ -1146,17 +1122,19 @@ export async function handleLaunch(
     });
     return;
   }
-  launchingRuns.set(frame.launch_id, frame.run_id);
-  const hold: LaunchHold = { leases: [], worktree: null, resolution: null, spawned: false, toolBridge: null, ordinaryTools: null };
+  const stopping = new AbortController();
+  const attempt: LaunchAttempt = { runId: frame.run_id, launchId: frame.launch_id, stopped: stopping.signal, stop: () => stopping.abort(), waiting: false };
+  launchAttempts.set(frame.launch_id, attempt);
+  const hold: LaunchHold = { leases: [], attachedWorktrees: [], worktree: null, resolution: null, spawned: false, toolBridge: null, ordinaryTools: null };
+  const complete = completionOf(frame, hold, send);
   try {
-    await launchRun(frame, send, log, hold, runTools);
+    await launchRun(frame, attempt, send, complete, log, hold, runTools);
   } catch(error){
     log(`Launch preparation failed: ${String(error)}`);
     if(hold.spawned)handleTerminate({run_id:frame.run_id,launch_id:frame.launch_id,force:true},log);
-    else send({type:'complete',run_id:frame.run_id,launch_id:frame.launch_id,exit_code:1,timed_out:false,error:frame.isolation?.sandbox_mode==='read_only'?'Read-only launch preparation failed; inspect local Host log.':'Host launch preparation failed; inspect local Host log.'});
+    else complete({error:frame.isolation?.sandbox_mode==='read_only'?'Read-only launch preparation failed; inspect local Host log.':'Host launch preparation failed; inspect local Host log.'});
   } finally {
-    launchingRuns.delete(frame.launch_id);
-    stoppedLaunches.delete(frame.launch_id);
+    launchAttempts.delete(frame.launch_id);
     // A launch that never spawned gives back what it took on the way; one
     // that did leaves that to its child's close handler. A Task worktree
     // stays either way: it is the Task's, and settle removes it.
@@ -1184,9 +1162,12 @@ export async function handleLaunch(
 interface LaunchHold {
   claudeAccess?: Awaited<ReturnType<typeof holdClaudeAccess>>;
   releaseProfile?: () => void;
+  /** The added account this Run signs in with; it cannot be removed or signed out meanwhile. */
+  releaseAccount?: () => void;
   leases: string[];
-  attachedWorktrees?:PreparedAttachment[];
-  worktree: (TaskWorktree & {targetRef?:string|null;baselineKind?:string;snapshotHead?:string|null;baselineTree?:string|null;launchSequence?:number}) | null;
+  /** Of its isolated attachments, each from when it is prepared, whatever becomes of the launch after that. */
+  attachedWorktrees: PreparedAttachment[];
+  worktree: (TaskWorktree & {targetRef?:string|null;baselineKind?:string;snapshotHead?:string|null;baselineTree?:string|null;launchSequence?:number;firstLaunch?:import('@rainver/protocol').HostWorkspaceLaunchReport['first_launch']}) | null;
   /** A merge's conflict resolution: the Task worktree as the merge left it, neither prepared nor settled. */
   resolution: { root: string; gitCommonDir: string } | null;
   spawned: boolean;
@@ -1197,8 +1178,63 @@ interface LaunchHold {
   ordinaryTools: RunOrdinaryTools | null;
 }
 
+type CompleteFrame = Extract<HostDaemonFrame, { type: "complete" }>;
+/** Sends how a launch ended. What is not given is as for one that did not start. */
+type CompleteLaunch = (outcome: Partial<Omit<CompleteFrame, "type" | "run_id" | "launch_id" | "execution_workspace_reports">> & Pick<CompleteFrame, "error">) => void;
+/**
+ * The one way a launch answers `complete`, from when it has a `hold` to its
+ * child's exit. The attachments prepared by then are bound to the Run however
+ * it ends, so their receipts are added here and not by who says how it did.
+ */
+function completionOf(frame: Pick<LaunchFrame, "run_id" | "launch_id">, hold: LaunchHold, send: (frame: HostDaemonFrame) => void): CompleteLaunch {
+  return (outcome) => send({
+    type: "complete",
+    run_id: frame.run_id,
+    launch_id: frame.launch_id,
+    exit_code: 1,
+    timed_out: false,
+    ...(hold.attachedWorktrees.length > 0 ? { execution_workspace_reports: attachmentReports(hold.attachedWorktrees) } : {}),
+    ...outcome,
+  });
+}
+const STOPPED_BEFORE_START = "This run was stopped before it started.";
+/** The worktree a Run works in is not its repository's own by a Git entry there. */
+const ENTRY_UNVERIFIED = "execution_workspace_git_entry_unverified";
+
+/**
+ * Holds the selected account for this launch, or says why it cannot run.
+ *
+ * Every refusal ends the launch: another login of the same CLI may be right
+ * there, but whose subscription and history a Run uses is its owner's choice.
+ */
+async function admitAccountLaunch(
+  frame: LaunchFrame,
+  installation: string,
+  hold: LaunchHold,
+): Promise<{ error: string; startup_failure?: "login_required" } | null> {
+  const runtimeKey = frame.runtime_key ?? "";
+  const binding = frame.provider_binding;
+  try {
+    const { record, home } = requireNativeAccount(runtimeKey, installation);
+    if (record.disabled) return { error: `The selected account "${record.label}" is disabled on this Host.` };
+    const shared = accountIsolationProblem(runtimeKey);
+    if (shared) return { error: shared };
+    // The profile holds this account's sessions. A control plane that names another one must not mix them.
+    if (binding?.credential_source !== "host_login" || !binding.login_link || !binding.profile_key.endsWith(`/ambient.${record.id}`)) {
+      return { error: "This launch does not name the selected account's own profile." };
+    }
+    hold.releaseAccount = holdAccountForRun(runtimeKey, installation);
+    const login = await nativeAccountLogin(runtimeKey, installation, await loggedIn(runtimeKey, home, binding.login_link), true);
+    return login === "signed_in" ? null
+      : { startup_failure: "login_required", error: accountLoginProblem(login, `the account "${record.label}"`) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 function releaseHeldLeases(frame: Pick<LaunchFrame, "launch_id">, hold: LaunchHold): void {
   hold.releaseProfile?.();
+  hold.releaseAccount?.();
   const leases = hold.leases;
   hold.leases = [];
   releaseLocationLeases(leases, frame.launch_id);
@@ -1254,84 +1290,22 @@ export function launchLeasePlan(
 
 async function launchRun(
   frame: LaunchFrame,
+  attempt: LaunchAttempt,
   send: (frame: HostDaemonFrame) => void,
+  complete: CompleteLaunch,
   log: (line: string) => void,
   hold: LaunchHold,
   runTools?: RunToolChannel,
 ): Promise<void> {
+  const { stopped } = attempt;
+  const refuse = (error: string) => complete({ error });
   const config = await requireConfig();
   const personalRead=config.trust!=='strict'&&frame.isolation?.sandbox_mode==='read_only';
-  const personalMixed=config.trust!=='strict'&&!personalRead&&Boolean(frame.workspace_access?.some(a=>a.execution_workspace&&a.access_mode==='read'));
-  const personalNamespace=personalRead||personalMixed;
-  if(personalNamespace&&!(await probeReadOnlyWorkspace()).supported){send({type:'complete',run_id:frame.run_id,launch_id:frame.launch_id,exit_code:1,timed_out:false,error:(frame.workspace?.kind==='location' && isWorkspaceReview(frame.workspace.execution_workspace))?'execution_workspace_review_namespace_unavailable':'Read-only workspace unavailable: install bubblewrap and allow mount/PID namespaces on this Linux Host; update/reconnect both sides. No writable fallback.'});return;}
-  let cwd: string | undefined;
-  try {
-    if (frame.workspace?.kind === "managed") {
-      if (!frame.workspace.agent_id || !frame.workspace.container) {
-        throw new Error("managed launch workspace is incomplete");
-      }
-      cwd = await ensureManagedWorkspace(frame.workspace.agent_id, frame.workspace.container);
-    } else if (frame.workspace?.kind === "location" && isWorkspaceReview(frame.workspace.execution_workspace)) {
-      // A read-only delegated review reads its coordinator's existing worktree,
-      // never a writable checkout: only inside a verified read-only namespace.
-      if (!personalRead) throw new Error("execution_workspace_review_requires_read_only");
-      const reviewLocation = frame.workspace.workspace_location_id;
-      const root = reviewLocation ? config.workspaces[reviewLocation] : undefined;
-      if (!reviewLocation || !root) throw new Error("execution_workspace_review_unavailable");
-      cwd = await workspaceReviewCwd(root, reviewLocation, frame.workspace.execution_workspace);
-    } else {
-      cwd = resolveLocationCwd(
-        config.workspaces,
-        frame.workspace?.workspace_location_id ?? frame.workspace_location_id,
-        frame.workspace?.workspace_relative_path,
-        workspacesRoot(),
-      ) ?? undefined;
-    }
-  } catch (error) {
-    send({
-      type: "complete",
-      run_id: frame.run_id,
-      launch_id: frame.launch_id,
-      exit_code: 1,
-      timed_out: false,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return;
-  }
-  if (!cwd && !frame.workspace && !frame.workspace_location_id) {
-    // A Server Agent Run may have neither a Conversation thread nor a
-    // WorkspaceLocation. Give it a private, Run-scoped cwd and let the
-    // existing orphan sweeper remove it with the rest of the Run directory.
-    cwd = join(runDir(frame.run_id), "workspace");
-    await mkdir(cwd, { recursive: true, mode: 0o700 });
-  }
-  if (!cwd) {
-    send({
-      type: "complete",
-      run_id: frame.run_id,
-      launch_id: frame.launch_id,
-      exit_code: 1,
-      timed_out: false,
-      error: "This daemon has no local path registered for that workspace.",
-    });
-    return;
-  }
-  const attachmentRoots=(frame.workspace_access??[]).filter(a=>!a.execution_workspace).map(a=>({path:resolveLocationCwd(config.workspaces,a.workspace_location_id,a.workspace_relative_path,workspacesRoot()),access:a.access_mode})).filter((a):a is {path:string;access:'read'|'write'}=>!!a.path);
-  const commonGit=await workspaceGitDirectory(cwd);
-  const attachedGit=(await Promise.all(attachmentRoots.map(a=>workspaceGitDirectory(a.path)))).filter((p):p is string=>!!p);
-  // Every repository this Run prepares, mounts, reads or writes — its own and
-  // each attachment, isolated execution workspaces included — by canonical
-  // identity, resolved before anything is prepared.
-  const reached=await launchRepositoryDirectories(config.workspaces,workspacesRoot(),frame.workspace_access);
-  if('refused' in reached){send({type:'complete',run_id:frame.run_id,launch_id:frame.launch_id,exit_code:1,timed_out:false,error:reached.refused});return;}
-  if(personalRead){
-    try{assertReadOnlyBinds([cwd,...attachmentRoots.map(a=>a.path),...(commonGit?[commonGit]:[]),...attachedGit],[{path:runDir(frame.run_id),access:'read_write'},...(frame.provider_binding?[{path:providerProfileDir(frame.provider_binding.profile_key,frame.run_id),access:'read_write' as const}]:[])]);}
-    catch(error){send({type:'complete',run_id:frame.run_id,launch_id:frame.launch_id,exit_code:1,timed_out:false,error:'Read-only workspace preparation failed; inspect local Host log.'});log(String(error));return;}
-  }
-  // Who else may be writing this directory (hosts.md, "Location lease"). An
-  // execution Task Run works in its Task's worktree and waits only for an
-  // earlier Run of the same Task; a Location that is not the top level of a
-  // git checkout cannot give it one, so it runs in place like any other writer.
+  const personalNamespace=config.trust!=='strict'&&needsReadOnlyNamespace(frame);
+  if(personalNamespace&&!(await probeReadOnlyWorkspace()).supported){refuse((frame.workspace?.kind==='location' && isWorkspaceReview(frame.workspace.execution_workspace))?'execution_workspace_review_namespace_unavailable':'Read-only workspace unavailable: install bubblewrap and allow mount/PID namespaces on this Linux Host; update/reconnect both sides. No writable fallback.');return;}
+  // Beside the workspace's writers: reads only, claims nothing (`HostLaunchIsolation.observe`).
+  const observing=frame.isolation?.observe===true;
+  if(observing&&(frame.isolation?.sandbox_mode!=='read_only'||config.trust!=='strict'&&!personalRead)){refuse('workspace_observe_requires_read_only');return;}
   const locationId = frame.workspace?.kind === "managed"
     ? null
     : frame.workspace?.workspace_location_id ?? frame.workspace_location_id ?? null;
@@ -1339,164 +1313,191 @@ async function launchRun(
   if(executionRef && frame.workspace?.kind === "location" && frame.workspace.worktree)throw new Error("Ambiguous execution workspace");
   // A review prepares nothing: it holds the worktree's lease shared (below).
   const reviewRef = isWorkspaceReview(executionRef) ? executionRef : undefined;
-  const taskId = executionRef && !reviewRef ? workspaceWorktreeKey(executionRef) : !personalRead&&frame.workspace?.kind === "location" ? frame.workspace.worktree?.task_id ?? null : null;
-  let taskRepository: LocationRepository | null = null;
-  if (locationId && taskId) {
-    // Not a checkout, or one with nothing committed: the Run works in place.
-    // A checkout git refuses fails the launch instead — it is still the
-    // person's checkout, and a Task does not run there.
-    const check = await checkLocationRepository(cwd);
-    const refusal = executionRef && check.kind !== "repository" ? "execution_workspace_repository_unavailable" : check.kind === "unusable"
-      ? `This Location is a git checkout Rainver cannot make a Task worktree of: ${check.reason}`
-      : check.kind === "repository" && !validTaskWorktreeIds(locationId, taskId)
-        ? "This Task's id cannot name a Task worktree on this host."
-        : null;
-    if (refusal) {
-      send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false, error: refusal });
-      return;
+  const taskId = observing ? null : executionRef && !reviewRef ? workspaceWorktreeKey(executionRef) : !personalRead&&frame.workspace?.kind === "location" ? frame.workspace.worktree?.task_id ?? null : null;
+  const getsWorktree = locationId !== null && taskId !== null;
+  // Where the Run works, looked up once. All that follows comes from this one
+  // look — leases, preparation, mounts, inputs, baseline and what is delivered
+  // — and it must still hold when the Run starts (`refusedUse`).
+  let place: IdentifiedPlace;
+  // For a review also the Location its worktree is of, held to the same, and the worktree's paths.
+  let review: WorkspaceReview | null = null;
+  // The worktree an observing Run looks into, while its Agents work there: it
+  // is there already, and this Run neither prepares nor changes it.
+  let observed: Pick<WorktreePlace, "root" | "gitCommonDir"> | null = null;
+  try {
+    if (frame.workspace?.kind === "managed") {
+      if (!frame.workspace.agent_id || !frame.workspace.container) {
+        throw new Error("managed launch workspace is incomplete");
+      }
+      place = await identifyDirectory(await ensureManagedWorkspace(frame.workspace.agent_id, frame.workspace.container));
+    } else if (frame.workspace?.kind === "location" && isWorkspaceReview(frame.workspace.execution_workspace)) {
+      // A read-only delegated review reads its coordinator's existing worktree,
+      // never a writable checkout: only inside a verified read-only namespace.
+      if (!personalRead) throw new Error("execution_workspace_review_requires_read_only");
+      const { workspace_location_id: reviewLocation, execution_workspace: ref } = frame.workspace;
+      if (!reviewLocation || !config.workspaces[reviewLocation]) throw new Error(REVIEW_UNAVAILABLE);
+      const source = await identifyLocation({ workspace_location_id: reviewLocation }, config.workspaces);
+      if (!source.directory) throw new Error(REVIEW_UNAVAILABLE);
+      review = { ref, locationId: reviewLocation, source, ...await workspaceReviewPaths(source.directory, reviewLocation, ref) };
+      place = await identifyDirectory(review.cwd);
+    } else if (observing && frame.workspace?.kind === "location" && frame.workspace.execution_workspace) {
+      const { workspace_location_id: observedLocation, execution_workspace: ref } = frame.workspace;
+      if (!observedLocation || !config.workspaces[observedLocation]) throw new Error("execution_workspace_unavailable");
+      const source = await identifyLocation({ workspace_location_id: observedLocation }, config.workspaces);
+      if (!source.directory || !source.repository) throw new Error("execution_workspace_unavailable");
+      const { root } = await workspaceReviewPaths(source.directory, observedLocation, ref);
+      observed = { root, gitCommonDir: source.repository };
+      // The gate is of the repository that is mounted, the worktree's: a
+      // subdirectory to work in can be a repository of its own by now.
+      place = await identifyDirectory(root);
+    } else {
+      place = await identifyLocation({
+        workspace_location_id: frame.workspace?.workspace_location_id ?? frame.workspace_location_id,
+        workspace_relative_path: frame.workspace?.workspace_relative_path,
+      }, config.workspaces, getsWorktree);
     }
-    taskRepository = check.kind === "repository" ? check.repo : null;
-    // The checkout a Task worktree is made from is the repository gated below.
-    if (taskRepository && taskRepository.gitCommonDir !== commonGit) {
-      send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false, error: "execution_workspace_repository_unavailable" });
-      return;
-    }
-  }
-  const taskKey = locationId && taskId && taskRepository ? taskLeaseKey(locationId, taskId) : null;
-  // Every Location this Run may write — its own, unless it runs in its Task
-  // worktree, and each attachment granted `write` — and the Task worktree's
-  // own lease, exclusively; a read-only Run's Locations shared. Taken
-  // together, in sorted order.
-  const leasePlan = launchLeasePlan(frame, config.trust === "strict"||personalRead, locationId ?? null, taskKey);
-  const reviewKey = reviewRef && locationId ? workspaceReviewLeaseKey(locationId, reviewRef) : null;
-  if (reviewKey) leasePlan.shared.push(reviewKey);
-  // Task code runs in its own checkout, not the original Location. Lock that
-  // physical root (also when registered through an alias) without serializing
-  // independent Tasks on their shared git object store.
-  const leaseCwd=taskKey?join(configDir(),'task-worktrees',locationId!,taskId!):cwd;
-  const pathKeys=workspacePathLeaseKeys(leaseCwd,[...Object.values(config.workspaces),...(frame.workspace_access??[]).map(a=>config.workspaces[a.workspace_location_id]).filter((p):p is string=>!!p)]);
-  if(commonGit&&!taskKey)pathKeys.push('workspace-git:'+commonGit);
-  if(!taskKey&&frame.isolation?.sandbox_mode==='read_only'&&(config.trust==='strict'||personalRead))leasePlan.shared.push(...pathKeys);else leasePlan.exclusive.push(...pathKeys);
-  for(const attachment of attachmentRoots){
-    const keys=workspacePathLeaseKeys(attachment.path,Object.values(config.workspaces));
-    if(personalRead||frame.isolation?.sandbox_mode==='read_only'||attachment.access==='read')leasePlan.shared.push(...keys);else leasePlan.exclusive.push(...keys);
-  }
-  for(const path of attachedGit)(personalRead||frame.isolation?.sandbox_mode==='read_only'?leasePlan.shared:leasePlan.exclusive).push('workspace-git:'+path);
-  // Every repository this Run reaches, shared, by canonical identity: the gate a
-  // branch alignment takes exclusively, whichever Location either came through.
-  const repositories=[...new Set([commonGit,...reached.dirs].filter((p):p is string=>!!p))];
-  leasePlan.shared.push(...repositories.map(repositoryLeaseKey));
-  const leaseIds = [...leasePlan.exclusive, ...leasePlan.shared];
-  if (stoppedLaunches.has(frame.launch_id)) {
-    sendStoppedBeforeStart(frame, send);
+  } catch (error) {
+    refuse(error instanceof Error ? error.message : String(error));
     return;
   }
-  let waitingSent = false;
-  if (leaseIds.length > 0) {
-    // Not "launching" while it waits: an upgrade drain would otherwise stall
-    // behind a Run that has not chosen a copy and may not for a long time. A
-    // stop meanwhile reaches it through the lease queue instead.
-    launchingRuns.delete(frame.launch_id);
-    const outcome = await acquireLocationLeases(leasePlan.exclusive, { runId: frame.run_id, launchId: frame.launch_id }, () => {
-      waitingSent = true;
-      send({ type: "waiting_for_workspace", run_id: frame.run_id, launch_id: frame.launch_id });
-    }, leasePlan.shared);
-    launchingRuns.set(frame.launch_id, frame.run_id);
-    if (outcome === "cancelled") {
-      send({
-        type: "complete",
-        run_id: frame.run_id,
-        launch_id: frame.launch_id,
-        exit_code: 1,
-        timed_out: false,
-        error: "This run was stopped while it waited for its workspace.",
-      });
-      return;
-    }
-    hold.leases = [...new Set(leaseIds)];
-    // Asked once its repositories are held: a quarantine is only recorded under
-    // an alignment's exclusive hold, so none can appear from here on.
-    const quarantined = await admitRepositories(repositories).catch(() => REPOSITORY_RECOVERY_REQUIRED);
-    if (quarantined) {
-      send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
-        error: `${quarantined}: an earlier branch alignment of this repository did not finish cleanly. Make the aligned branch and its checkout consistent (clean, at its recorded commit), then start again.` });
-      return;
-    }
-    // Checked again: both can change during a wait.
-    if (registrationRevoked || isRuntimeKeyBeingReplaced(frame.runtime_key)) {
-      send({
-        type: "complete",
-        run_id: frame.run_id,
-        launch_id: frame.launch_id,
-        exit_code: 1,
-        timed_out: false,
-        error: registrationRevoked
-          ? "This host registration was revoked."
-          : `${frame.runtime_key} is being upgraded on this host; retry in a moment.`,
-      });
-      return;
-    }
+  if (!place.path && !frame.workspace && !frame.workspace_location_id) {
+    // A Server Agent Run may have neither a Conversation thread nor a
+    // WorkspaceLocation. Give it a private, Run-scoped cwd and let the
+    // existing orphan sweeper remove it with the rest of the Run directory.
+    const scratch = join(runDir(frame.run_id), "workspace");
+    await mkdir(scratch, { recursive: true, mode: 0o700 });
+    place = await identifyDirectory(scratch);
   }
+  if (!place.path) {
+    refuse("This daemon has no local path registered for that workspace.");
+    return;
+  }
+  // What the Run is told, and what is at that path (`PlaceMount`): the Host
+  // itself never goes through a link in `cwd` again.
+  let cwd = place.path, directory = place.directory ?? place.path;
+  // Each attachment is looked up once too, before anything is prepared, and keeps its own.
+  const attached=await identifyWorkspaceAttachments(frame.workspace_access??[],config.workspaces,review);
+  if(attached.refused){refuse(attached.refused);return;}
+  let attachments = attached.attachments;
+  const reviewKey = reviewRef && locationId ? workspaceReviewLeaseKey(locationId, reviewRef) : null;
+  // Who else may be writing there (hosts.md, "Location lease"): what to hold is
+  // decided, waited for, and then compared with what is there by now. Only what
+  // Git says of the same directory is ever decided on again.
+  let plan: LaunchPlan, workspaces = config.workspaces, waitingSent = false;
+  for (let round = 1; ; round++) {
+    if(personalRead){
+      try{assertReadOnlyBinds([review?.root??directory,...attachments.flatMap(a=>a.attachment.execution_workspace?[]:[a.directory??a.path,a.repository]),place.repository].filter((p):p is string=>!!p),[{path:runDir(frame.run_id),access:'read_write'},...(frame.provider_binding?[{path:providerProfileDir(frame.provider_binding.profile_key,frame.run_id),access:'read_write' as const}]:[])]);}
+      catch(error){refuse('Read-only workspace preparation failed; inspect local Host log.');log(String(error));return;}
+    }
+    const planned = planLaunch({ frame, namespaced: config.trust === "strict" || personalRead, locationId, taskId, reviewKey, place, directory, attachments, workspaces });
+    if ("refused" in planned) { refuse(planned.refused); return; }
+    plan = planned;
+    if (stopped.aborted) {
+      refuse(STOPPED_BEFORE_START);
+      return;
+    }
+    if (plan.exclusive.length + plan.shared.length > 0) {
+      // An upgrade drain would otherwise stall behind a Run that has not chosen
+      // a copy and may not for a long time.
+      attempt.waiting = true;
+      const outcome = await acquireLocationLeases(plan.exclusive, attempt, () => {
+        if (waitingSent) return;
+        waitingSent = true;
+        send({ type: "waiting_for_workspace", run_id: frame.run_id, launch_id: frame.launch_id });
+      }, plan.shared);
+      attempt.waiting = false;
+      if (outcome === "cancelled") { refuse("This run was stopped while it waited for its workspace."); return; }
+      hold.leases = [...new Set([...plan.exclusive, ...plan.shared])];
+      // Asked once its repositories are held: a quarantine is only recorded under
+      // an alignment's exclusive hold, so none can appear from here on.
+      const quarantined = await admitRepositories(plan.repositories).catch(() => REPOSITORY_RECOVERY_REQUIRED);
+      if (quarantined) {
+        refuse(`${quarantined}: an earlier branch alignment of this repository did not finish cleanly. Make the aligned branch and its checkout consistent (clean, at its recorded commit), then start again.`);
+        return;
+      }
+      // Checked again: both can change during a wait.
+      if (registrationRevoked.aborted || isRuntimeKeyBeingReplaced(frame.runtime_key)) {
+        refuse(registrationRevoked.aborted ? REGISTRATION_REVOKED_ERROR : `${frame.runtime_key} is being upgraded on this host; retry in a moment.`);
+        return;
+      }
+    }
+    // The waits are over and nothing is prepared yet: is this still what the
+    // leases were decided for?
+    const looks = await lookAgain(review ? [place, review.source] : [place]);
+    if (stopped.aborted) {
+      refuse(STOPPED_BEFORE_START);
+      return;
+    }
+    if (!looks.some(({ changed }) => changed)) break;
+    if (review) { refuse(REVIEW_UNAVAILABLE); return; }
+    if (looks[0]!.elsewhere || round === LAUNCH_PLANS) { refuse(publicWorkspaceLaunchError(LOCATION_CHANGED)); return; }
+    // The same directory, but not the same to Git: say the Run it waited for
+    // made it a repository, or its first commit. The repository to hold, and
+    // whether a Task gets a worktree, are decided anew; nothing is taken yet
+    // but the leases. They go to who waits for them, and this launch queues
+    // behind: taking more beside those held could have two wait for each other.
+    releaseHeldLeases(frame, hold);
+    const was = place.repository;
+    place = { ...place, ...looks[0]!.git };
+    // An ordinary attachment that was in the same repository, or like it in
+    // none, and is again, went with it. Any other keeps what it was admitted
+    // with, and is refused before the start if that is not so any more.
+    const now = await lookAgain(attachments);
+    attachments = attachments.map((attachment, index) => !attachment.attachment.execution_workspace && attachment.repository === was
+      && now[index]!.git.repository === place.repository ? { ...attachment, repository: place.repository } : attachment);
+    workspaces = await registeredWorkspaces();
+  }
+  const { taskRepository, taskKey, worktreeKey } = plan;
+  /** A host command may be in the Run's worktree again, or for the first time: it is there, and as the Run is to find it. */
+  const letCommandsIn = () => {
+    if (!worktreeKey) return;
+    hold.leases = hold.leases.filter((key) => key !== worktreeKey);
+    releaseLocationLeases([worktreeKey], frame.launch_id);
+  };
+  const commonGit = place.repository;
+  const attachedGit = attachments.flatMap(a => a.attachment.execution_workspace ? [] : a.repository ?? []);
   // The directory this Host prepared or verified for the Run's execution
   // workspace grant; the only kind a CLI may trust (`workspaceTrust.ts`).
-  let trustRoot: { source: WorkspaceTrustSource; root: string | null } | null = null;
-  if (reviewRef && reviewKey && locationId) {
-    // A command still running in that worktree (a writer's verification) finishes first.
-    let waited = waitingSent;
-    while (isTaskWorktreeInUse(reviewKey)) {
-      if (stoppedLaunches.has(frame.launch_id)) {
-        sendStoppedBeforeStart(frame, send);
-        return;
-      }
-      if (!waited) {
-        waited = true;
-        send({ type: "waiting_for_workspace", run_id: frame.run_id, launch_id: frame.launch_id });
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    const root = config.workspaces[locationId];
-    const refusal = root ? await verifyWorkspaceReviewBasis(root, locationId, reviewRef).catch(() => "execution_workspace_review_unavailable") : "execution_workspace_review_unavailable";
+  let trustRoot: { source: WorkspaceTrustSource; root: string } | null = null;
+  // The worktree the Run works in instead of its Location, prepared or as a
+  // merge left it, or the one it reviews or observes. What is mounted of it, where the Run
+  // works and what must still be so when it starts are all of this one look.
+  let worktree: WorktreePlace | null = null;
+  if (review) {
+    let refusal = await verifyWorkspaceReviewBasis(review.source.directory!, review.locationId, review.ref, commonGit).catch(() => REVIEW_UNAVAILABLE);
+    if (!refusal) try { worktree = ownedWorktree({ root: review.root, gitCommonDir: commonGit! }, review.ref.cwd_subpath, REVIEW_UNAVAILABLE); } catch { refusal = REVIEW_UNAVAILABLE; }
     if (refusal) {
       log(`run ${frame.run_id}: workspace review refused: ${refusal}`);
-      send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false, error: refusal });
+      refuse(refusal);
       return;
     }
-    trustRoot = { source: "execution_workspace_review", root: await executionWorkspacePath(root!, locationId, reviewRef).catch(() => null) };
+    trustRoot = { source: "execution_workspace_review", root: review.root };
+    letCommandsIn();
+  }
+  if (observed) try {
+    worktree = ownedWorktree(observed, executionRef?.cwd_subpath, ENTRY_UNVERIFIED);
+  } catch (error) {
+    refuse(publicWorkspaceLaunchError(error));
+    return;
   }
   if (taskKey && locationId && taskId && taskRepository) {
-    // A verification command still running in the Task's worktree finishes
-    // first (commands are bounded by their own timeout); the lease already
-    // keeps settle, delete and the sweep out.
-    let waited = waitingSent;
-    while (isTaskWorktreeInUse(taskKey)) {
-      if (stoppedLaunches.has(frame.launch_id)) {
-        sendStoppedBeforeStart(frame, send);
-        return;
-      }
-      if (!waited) {
-        waited = true;
-        send({ type: "waiting_for_workspace", run_id: frame.run_id, launch_id: frame.launch_id });
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
     // With the Task's lease held: nothing else touches its worktree now.
     const mergeId = frame.workspace?.kind === "location" ? frame.workspace.worktree?.merge_id ?? executionRef?.integration_id : undefined;
     try {
       if (mergeId) {
         hold.resolution = executionRef?await prepareExecutionWorkspaceResolution(taskRepository,locationId,executionRef):await mergeResolutionWorktree(taskRepository, locationId, taskId, mergeId);
-        cwd = hold.resolution.root;
+        worktree = ownedWorktree(hold.resolution, undefined, ENTRY_UNVERIFIED);
       } else {
-        hold.worktree = executionRef ? await prepareExecutionWorkspace(taskRepository,locationId,executionRef,frame.run_id,{launchId:frame.launch_id,onQueued:()=>send({type:'waiting_for_workspace',run_id:frame.run_id,launch_id:frame.launch_id})}) : await prepareTaskWorktree(taskRepository, locationId, taskId, frame.run_id);
-        cwd = await workspaceScopedCwd(hold.worktree.root,executionRef?.cwd_subpath);
+        hold.worktree = executionRef ? await prepareExecutionWorkspace(taskRepository,locationId,executionRef,frame.run_id,{launchId:frame.launch_id,stopped,worktreeHeld:true,onQueued:()=>send({type:'waiting_for_workspace',run_id:frame.run_id,launch_id:frame.launch_id})}) : await prepareTaskWorktree(taskRepository, locationId, taskId, frame.run_id);
+        worktree = ownedWorktree(hold.worktree, executionRef?.cwd_subpath, ENTRY_UNVERIFIED);
       }
     } catch (error) {
       if(executionRef)log(`run ${frame.run_id}: workspace preparation failed: ${publicWorkspaceLaunchError(error)}`);
-      send({
-        type: "complete",
-        run_id: frame.run_id,
-        launch_id: frame.launch_id,
-        exit_code: 1,
-        timed_out: false,
+      if (stopped.aborted) {
+        refuse(STOPPED_BEFORE_START);
+        return;
+      }
+      complete({
         ...(executionRef&&!mergeId&&publicWorkspaceError(error)==='workspace_checkout_symlink_unsupported'
           ? {workspace_checkout_refusal:'workspace_checkout_symlink_unsupported' as const}:{}),
         error: executionRef?publicWorkspaceLaunchError(error):`Could not prepare this Task's worktree: ${error instanceof Error ? error.message : String(error)}`,
@@ -1504,76 +1505,73 @@ async function launchRun(
       return;
     }
   }
-  if (hold.worktree ?? hold.resolution) {
-    trustRoot = { source: executionRef ? "execution_workspace" : "task_worktree", root: (hold.worktree ?? hold.resolution)!.root };
+  letCommandsIn();
+  const ownWorktree = review ? null : worktree;
+  if (ownWorktree) {
+    directory = cwd = ownWorktree.directory;
+    place = { ...await identifyDirectory(cwd), directory };
+    trustRoot = { source: executionRef ? "execution_workspace" : "task_worktree", root: ownWorktree.root };
   }
-  let attachedWorkspaceEnv: Record<string, string> = {};
-  const attachmentExecutionRoots:Record<string,string>={};
-  let attachedWorkspaceBinds: Array<{ path: string; access_mode: "read" | "write" }> = [];
+  // What the Run is told of its attachments, what is mounted of them and where
+  // its inputs in them are all come from these.
+  let attachmentMounts: AttachmentMount[] = [];
   if(frame.workspace_access?.length){
-    try{
-      const result=await prepareWorkspaceAttachments({attachments:frame.workspace_access,workspaces:config.workspaces,sharedRoot:workspacesRoot(),runId:frame.run_id,launchId:frame.launch_id,
+    // Looked at right before, and again when it fails: a review whose Location is no longer what it was is
+    // refused as that, and not by what could not be prepared for it. A failure where nothing moved keeps its name.
+    const reviewPlaces=review?[place,review.source]:[];
+    const reviewMoved=async()=>review!==null&&await lookAgain(reviewPlaces).then(looks=>looks.some(({changed})=>changed),()=>true);
+    let refusal=await reviewMoved()?REVIEW_UNAVAILABLE:null;
+    if(!refusal)try{
+      const result=await prepareWorkspaceAttachments({attachments,workspaces:await registeredWorkspaces(),sharedRoot:workspacesRoot(),runId:frame.run_id,launchId:frame.launch_id,
         onQueued:()=>send({type:'waiting_for_workspace',run_id:frame.run_id,launch_id:frame.launch_id}),
-        primary:executionRef&&hold.worktree&&locationId?{ref:executionRef,locationId,worktree:hold.worktree}:null,gated:new Set(repositories)});
-      hold.attachedWorktrees=result.prepared;
-      attachedWorkspaceEnv.RAINVER_WORKSPACE_ACCESS=JSON.stringify(result.entries);
-      for(const entry of result.entries)attachmentExecutionRoots[entry.workspace_location_id]=entry.path;
-      attachedWorkspaceBinds=result.entries.map(({path,access_mode})=>({path,access_mode}));
+        primary:executionRef&&hold.worktree&&locationId?{ref:executionRef,locationId,worktree:hold.worktree}:null,review:review&&worktree&&{...review,worktree},
+        reviewPlaces,stopped,prepared:hold.attachedWorktrees});
+      attachmentMounts=result.mounts;
+      refusal=result.refused;
+      for(const {id,error} of result.failures)log(`run ${frame.run_id}: fork ${id} of the refused review was not launched: ${publicWorkspaceLaunchError(error)}`);
     }catch(error){
       const isolated=frame.workspace_access.some(a=>a.execution_workspace);
-      const message=isolated?publicWorkspaceLaunchError(error):String(error);
-      if(isolated)log(`run ${frame.run_id}: workspace attachment preparation failed: ${message}`);
-      send({type:'complete',run_id:frame.run_id,launch_id:frame.launch_id,exit_code:1,timed_out:false,error:message});return;
+      refusal=isolated?publicWorkspaceLaunchError(error):String(error);
+      if(isolated)log(`run ${frame.run_id}: workspace attachment preparation failed: ${refusal}`);
+      if(await reviewMoved())refusal=REVIEW_UNAVAILABLE;
+    }
+    if(refusal){
+      refuse(stopped.aborted?STOPPED_BEFORE_START:refusal);
+      return;
     }
   }
-  let inputResourcePaths: Record<string, string>;
-  try {
-    const allowedLocationIds = new Set([
-      frame.workspace_location_id,
-      frame.workspace?.kind === "location" ? frame.workspace.workspace_location_id : undefined,
-      ...(frame.workspace_access?.flatMap((item) => [item.workspace_location_id,...(item.mount_location_id?[item.mount_location_id]:[])]) ?? []),
-    ].filter((value): value is string => Boolean(value)));
-    const executionRoots={...config.workspaces};
-    if(locationId&&hold.worktree)executionRoots[locationId]=hold.worktree.root;
-    if(frame.workspace_location_id&&hold.worktree)executionRoots[frame.workspace_location_id]=cwd;
-    for(const attachment of hold.attachedWorktrees??[])executionRoots[attachment.locationId]=attachment.worktree.root;
-    Object.assign(executionRoots,attachmentExecutionRoots);
-    inputResourcePaths = resolveInputResourcePaths(frame.input_resources, executionRoots, allowedLocationIds, workspacesRoot());
-  } catch (error) {
-    send({
-      type: "complete",
-      run_id: frame.run_id,
-      launch_id: frame.launch_id,
-      exit_code: 1,
-      timed_out: false,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return;
-  }
+  const attachedWorkspaceEnv: Record<string, string> = attachmentMounts.length
+    ? { RAINVER_WORKSPACE_ACCESS: JSON.stringify(attachmentMounts.map(({ workspace_location_id, access_mode, path }) => ({ workspace_location_id, access_mode, path }))) } : {};
+  const attachedWorkspaceBinds = attachmentMounts.map(({ path, directory, access_mode }) => ({ path, source: directory, access_mode }));
   const [rawCommand, ...args] = frame.argv.map((arg) => substituteCwd(arg, cwd));
   if (!rawCommand) {
-    send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false, error: "Empty command." });
+    refuse("Empty command.");
     return;
+  }
+
+  // A provider-bound Run spends no login of this Host, so an added account has no part in it.
+  const installation = frame.provider_binding?.credential_source === "provider_lease"
+    ? baseInstallation(frame.installation ?? OWN_INSTALLATION)
+    : frame.installation ?? OWN_INSTALLATION;
+  if (installationAccountId(installation)) {
+    const refusal = await admitAccountLaunch(frame, installation, hold);
+    if (refusal) {
+      complete({ ...refusal });
+      return;
+    }
   }
 
   let launch: AcpLaunch;
   try {
-    launch = resolveAcpLaunch(rawCommand, args, frame.installation ?? OWN_INSTALLATION, frame.runtime_key ?? rawCommand);
+    launch = resolveAcpLaunch(rawCommand, args, installation, frame.runtime_key ?? rawCommand);
   } catch (error) {
-    send({
-      type: "complete",
-      run_id: frame.run_id,
-      launch_id: frame.launch_id,
-      exit_code: 1,
-      timed_out: false,
-      error: error instanceof Error ? error.message : String(error),
-    });
+    refuse(error instanceof Error ? error.message : String(error));
     return;
   }
   const { command, args: spawnArgs } = launch;
   const acpAdapterEnv = { ...launch.env };
-  const nativeRuntimeVersion = (frame.installation ?? OWN_INSTALLATION) !== OWN_INSTALLATION
-    ? readToolManifestSync(frame.runtime_key ?? rawCommand, frame.installation!)?.runtime_version ?? null
+  const nativeRuntimeVersion = !isOwnInstallation(installation)
+    ? readToolManifestSync(frame.runtime_key ?? rawCommand, installation)?.runtime_version ?? null
     : launch.env.CODEX_PATH ? await probeVersion(launch.env.CODEX_PATH)
     : launch.env.CLAUDE_CODE_EXECUTABLE ? await probeVersion(launch.env.CLAUDE_CODE_EXECUTABLE)
     : null;
@@ -1581,11 +1579,7 @@ async function launchRun(
   const outputsDir = runOutputsDir(frame.run_id);
   await mkdir(outputsDir, { recursive: true });
   if ((await readdir(outputsDir)).length > 0) {
-    send({
-      type: "complete", run_id: frame.run_id, launch_id: frame.launch_id,
-      exit_code: 1, timed_out: false,
-      error: "An earlier attempt has undelivered output on this Host. Recover those files before retrying.",
-    });
+    refuse("An earlier attempt has undelivered output on this Host. Recover those files before retrying.");
     return;
   }
 
@@ -1628,14 +1622,7 @@ async function launchRun(
       // Without its work surface the agent cannot report anything back, and a
       // run whose result never reaches Rainver is worse than one that did not
       // start: it looks finished and advanced nothing.
-      send({
-        type: "complete",
-        run_id: frame.run_id,
-        launch_id: frame.launch_id,
-        exit_code: 1,
-        timed_out: false,
-        error: `Could not prepare this run's Rainver work surface: ${error instanceof Error ? error.message : String(error)}`,
-      });
+      refuse(`Could not prepare this run's Rainver work surface: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
   }
@@ -1659,9 +1646,8 @@ async function launchRun(
         // Only a frame that shares the installation's login needs its HOME: a
         // strict namespace mounts the whole directory, with every session and
         // account in it. A provider-bound Run carries no link and gets none.
-        if (binding.login_link) loginHome = loginHomeFor(runtimeKey, frame.installation ?? OWN_INSTALLATION);
+        if (binding.login_link) loginHome = loginHomeFor(runtimeKey, installation);
       }
-      const installation = frame.installation ?? OWN_INSTALLATION;
       const loginEmbedded = relocatesState && await copyLoginEmbedded(binding.login_link, runtimeKey, installation, rawCommand);
       if (binding.login_link?.path_bound_login) {
         pathBoundLogin = preparePathBoundLogin(runtimeKey, binding, profileDir!, loginHome);
@@ -1687,22 +1673,15 @@ async function launchRun(
         baseEnv = clearVendorCredentialEnv(process.env, runtimeKey);
       }
     } catch (error) {
-      send({
-        type: "complete",
-        run_id: frame.run_id,
-        launch_id: frame.launch_id,
-        exit_code: 1,
-        timed_out: false,
-        error: `Could not prepare the selected model backend: ${error instanceof Error ? error.message : String(error)}`,
-      });
+      refuse(`Could not prepare the selected model backend: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
   }
 
-  if (registrationRevoked) {
+  if (registrationRevoked.aborted) {
     // Not a directory an earlier attempt of this Run is kept for recovery in.
     if (!runKeptForRecovery(frame.run_id)) await rm(runDir(frame.run_id), { recursive: true, force: true });
-    send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false, error: "This host registration was revoked." });
+    refuse(REGISTRATION_REVOKED_ERROR);
     return;
   }
 
@@ -1717,31 +1696,30 @@ async function launchRun(
   // namespace with a read-only credential mount needs preparation on the Host.
   if (strict && process.platform === "linux" && egressProfile !== "none" && claudeStorage) {
     if (!claudeExecutable) throw new Error("Claude sandbox requires the native executable");
-    if (stoppedLaunches.has(frame.launch_id)) {
-      sendStoppedBeforeStart(frame, send);
+    if (stopped.aborted) {
+      refuse(STOPPED_BEFORE_START);
       return;
     }
     const report: ClaudeLoginReporter = check => {
       log(`claude_oauth_preflight ${JSON.stringify({
-        installation: frame.installation ?? OWN_INSTALLATION,
+        installation,
         run_id: frame.run_id,
         launch_id: frame.launch_id,
         ...check,
       })}`);
     };
     const readiness = await prepareClaudeLogin(claudeStorage, claudeExecutable, report);
-    if (stoppedLaunches.has(frame.launch_id)) {
-      sendStoppedBeforeStart(frame, send);
+    if (stopped.aborted) {
+      refuse(STOPPED_BEFORE_START);
       return;
     }
     if (readiness === "ready") {
       hold.claudeAccess = await holdClaudeAccess(claudeStorage, claudeExecutable, check => {
-        log(`claude_oauth_renewal ${JSON.stringify({ installation: frame.installation ?? OWN_INSTALLATION, ...check })}`);
+        log(`claude_oauth_renewal ${JSON.stringify({ installation, ...check })}`);
       });
       bindingEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR = hold.claudeAccess.directory;
     } else {
-      send({
-        type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
+      complete({
         startup_failure: readiness,
         error: readiness === "login_required"
           ? "Sign in to this Claude Code installation on its Execution Host, then retry."
@@ -1766,8 +1744,7 @@ async function launchRun(
         (request, signal) => runTools.invoke(launch, request, signal), { transform: runToolImageFiles() });
       workSurfaceEnv.RAINVER_TOOL_BRIDGE = hold.toolBridge.endpoint;
     } catch (error) {
-      send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
-        error: `Could not prepare this Run's local tool bridge: ${error instanceof Error ? error.message : String(error)}` });
+      refuse(`Could not prepare this Run's local tool bridge: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
   }
@@ -1793,8 +1770,7 @@ async function launchRun(
     try {
       spawnArgs.push(...await prepareAntigravityProfile(bindingEnv.RAINVER_ANTIGRAVITY_STATE_DIR, workSurfaceEnv.RAINVER_SKILL_ROOT));
     } catch (error) {
-      send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
-        error: `Could not prepare the Antigravity profile: ${error instanceof Error ? error.message : String(error)}` });
+      refuse(`Could not prepare the Antigravity profile: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
   }
@@ -1813,8 +1789,7 @@ async function launchRun(
       if (!consistent) throw new Error("a model channel needs a strict, egress-none, provider-bound launch");
       hold.modelChannel = await startModelChannel(runDir(frame.run_id), frame.model_channel, (line) => log(`run ${frame.run_id}: ${line}`));
     } catch (error) {
-      send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
-        error: `Could not prepare this Run's model channel: ${error instanceof Error ? error.message : String(error)}` });
+      refuse(`Could not prepare this Run's model channel: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
   }
@@ -1823,8 +1798,7 @@ async function launchRun(
   try {
     hold.ordinaryTools = await prepareRunOrdinaryTools(frame.ordinary_tools, strict, { scratchParent: runDir(frame.run_id) });
   } catch (error) {
-    send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
-      error: `Could not prepare this Run's ordinary CLI tools: ${error instanceof Error ? error.message : String(error)}` });
+    refuse(`Could not prepare this Run's ordinary CLI tools: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
   if (config.trust === "strict" && frame.runtime_key === "codex_cli") {
@@ -1838,43 +1812,52 @@ async function launchRun(
       try {
         await ensureCodexStrictSandboxConfig(codexHome);
       } catch (error) {
-        send({
-          type: "complete",
-          run_id: frame.run_id,
-          launch_id: frame.launch_id,
-          exit_code: 1,
-          timed_out: false,
-          error: `Could not relax Codex's vendor sandbox inside this host's namespace: ${error instanceof Error ? error.message : String(error)}`,
-        });
+        refuse(`Could not relax Codex's vendor sandbox inside this host's namespace: ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
     }
   }
-  // fd 3 carries the namespace's readiness handshake; a trusted host has no
-  // fourth stream and keeps the three it always had.
+  // fd 3 carries a namespace's readiness handshake, a paired host's
+  // `personalNamespace` included; that one also takes its seccomp filter on
+  // fd 4. Any other launch keeps the three streams it always had.
   let stdio: Array<"pipe"> = ["pipe", "pipe", "pipe"];
   let namespaceReady = !strict;
   if (strict) {
     try {
-      const tool = frame.installation && frame.installation !== OWN_INSTALLATION
-        ? readToolManifestSync(frame.runtime_key ?? rawCommand, frame.installation)
+      const tool = !isOwnInstallation(installation)
+        ? readToolManifestSync(frame.runtime_key ?? rawCommand, installation)
         : null;
-      const ownedMetadata=hold.worktree??hold.resolution;
-      const workspaceGitEntry=executionRef&&ownedMetadata&&taskRepository
-        ? await ownEntry(taskRepository,ownedMetadata.root):null;
-      if(executionRef&&ownedMetadata&&!workspaceGitEntry)throw new Error('execution_workspace_git_entry_unverified');
+      const attachedGitBinds=attachmentGitBinds(attachmentMounts,worktree,frame.isolation?.sandbox_mode==='read_only');
+      // A worktree's history lives in the repository's own git directory,
+      // outside the worktree; without it git inside the namespace fails.
+      const grants=personalNamespace?readGrants(attachments,attachedWorkspaceBinds):{sources:[],repositories:[]};
+      // `cwd` itself is mounted as the isolation says; without a worktree of its own this says what is mounted there.
+      // A review has the whole worktree it verified: its Git entry and the inputs in it are above a subdirectory it works in.
+      const givenBinds: NamespaceBind[] = [...(ownWorktree
+        ? [{path:ownWorktree.root,access_mode:frame.isolation?.sandbox_mode==='read_only'?'read' as const:'write' as const},{path:ownWorktree.gitCommonDir,access_mode:executionRef?"read" as const:unlessRead("write",ownWorktree.gitCommonDir,grants)},...(executionRef?[{path:ownWorktree.entry,access_mode:frame.isolation?.sandbox_mode==='read_only'?"read" as const:"write" as const}]:[])]
+        : [{path:cwd,source:directory,access_mode:'read' as const},...(review?[{path:review.root,access_mode:'read' as const}]:[])]),...attachedWorkspaceBinds,...attachedGitBinds];
+      const workspaceBinds = personalNamespace
+        ? [...givenBinds,...repositoryBinds({own:ownWorktree?null:place,attachments,mounted:givenBinds,grants,readOnly:personalRead})]
+        : givenBinds;
       let loginFiles: string[] | undefined;
       if (claudeStorage) {
         // No network means no credential and no renewal on behalf of this Run.
         loginFiles = hold.claudeAccess ? [hold.claudeAccess.directory] : [];
       } else if (personalNamespace && profileDir) {
-        loginFiles = login && !login.path_bound_login && loginHome ? [join(loginHome, login.home_subdir, login.credential_file)].filter(existsSync) : [];
+        loginFiles = login && !login.path_bound_login && loginHome ? loginFilesOf(login).map((file) => join(loginHome!, file)).filter(existsSync) : [];
       }
       const plan = planStrictLaunch({
         personalAmbient:personalNamespace?baseEnv:undefined,
         loginFiles,
         pathBoundLogin,
-        readOnlyExecutables:personalNamespace?[...executableRoots(fileURLToPath(import.meta.url),spawnEnv),...executableRoots(command,spawnEnv),...((frame.installation??OWN_INSTALLATION)===OWN_INSTALLATION&&frame.runtime_key==='codex_cli'?executableRoots('codex',spawnEnv):[]),...((frame.installation??OWN_INSTALLATION)===OWN_INSTALLATION&&frame.runtime_key==='claude_code'?executableRoots('claude',spawnEnv):[]),...(spawnArgs[0]?.startsWith('/')&&existsSync(spawnArgs[0])?executableRoots(spawnArgs[0],spawnEnv):[]),...['NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE'].map(key=>baseEnv[key]).filter((p):p is string=>!!p&&existsSync(p))]:undefined,
+        readOnlyExecutables: personalNamespace ? [
+          ...executableRoots(fileURLToPath(import.meta.url), spawnEnv),
+          ...launchRoots(command, spawnArgs, spawnEnv),
+          ...(isOwnInstallation(installation) && frame.runtime_key === "codex_cli" ? executableRoots("codex", spawnEnv) : []),
+          ...(isOwnInstallation(installation) && frame.runtime_key === "claude_code" ? executableRoots("claude", spawnEnv) : []),
+          ...["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"]
+            .map((key) => baseEnv[key]).filter((path): path is string => !!path && existsSync(path)).map((path) => ({ path })),
+        ] : undefined,
         runId: frame.run_id,
         runDir: runDir(frame.run_id),
         command,
@@ -1889,20 +1872,22 @@ async function launchRun(
         ]),
         profileDir,
         loginHome,
-        toolTree: tool ? managedToolTreeForLaunch(frame.runtime_key ?? rawCommand, frame.installation) : null,
+        toolTree: tool ? managedToolTreeForLaunch(frame.runtime_key ?? rawCommand, installation) : null,
         runtimeRoot: daemonRuntimeRoot(undefined, personalNamespace ? baseEnv : null),
-        // A worktree's history lives in the repository's own git directory,
-        // outside the worktree; without it git inside the namespace fails.
         ordinaryToolBinds: hold.ordinaryTools?.binds,
         modelChannel: hold.modelChannel ?? undefined,
-        workspaceBinds: hold.worktree ?? hold.resolution
-          ? [{path:ownedMetadata!.root,access_mode:frame.isolation?.sandbox_mode==='read_only'?'read' as const:'write' as const},...attachedWorkspaceBinds, { path: (hold.worktree ?? hold.resolution)!.gitCommonDir, access_mode: executionRef ? "read" as const : "write" as const },...(workspaceGitEntry?[{path:workspaceGitEntry,access_mode:frame.isolation?.sandbox_mode==='read_only'?"read" as const:"write" as const}]:[]),...await attachmentGitBinds(hold.attachedWorktrees??[],frame.isolation?.sandbox_mode==='read_only')]
-          : [...attachedWorkspaceBinds,...await attachmentGitBinds(hold.attachedWorktrees??[],frame.isolation?.sandbox_mode==='read_only'),...(personalRead?[...(commonGit?[commonGit]:[]),...attachedGit].map(path=>({path,access_mode:"read" as const})):[])],
+        workspaceBinds,
       });
       await mkdir(plan.home, { recursive: true, mode: 0o700 });
       if(personalNamespace){
         const binds:StrictBind[]=[];for(let i=0;i<plan.args.length;i++)if(plan.args[i]==='--bind')binds.push({path:plan.args[i+1]!,access:'read_write'});
-        assertReadOnlyBinds(personalRead?[cwd,...attachedWorkspaceBinds.map(b=>b.path),...(commonGit?[commonGit]:[]),...attachedGit]:attachedWorkspaceBinds.filter(b=>b.access_mode==='read').map(b=>b.path),binds);
+        assertReadOnlyBinds(personalRead?[review?.root??directory,...attachedWorkspaceBinds.map(b=>b.source),...(commonGit?[commonGit]:[]),...attachedGit]:grants.sources,binds,workspaceBinds.map(b=>b.source??b.path));
+        // A mount over it would not do: it can be the same directory, or be reached through the path of the other.
+        const written=launchMayWrite(frame.isolation,strict)?[ownWorktree?.root??directory,...attachedWorkspaceBinds.filter(b=>b.access_mode==='write').map(b=>b.source)]:[];
+        if(grants.repositories.some(repository=>written.some(path=>inside(path,repository)||inside(repository,path))))throw new Error('A workspace this Run may write in overlaps the Git directory of a checkout attached to be read. Attach only one of them, or both with the same access.');
+        // Of the Run's own state nothing has another name: that was just looked for.
+        const shared=await sharedFile(grants.sources,binds.map(b=>b.path));
+        if(shared)throw new Error(`A workspace this Run may write in has a file that is, by hard link, also one of a workspace attached to be read: ${shared}. Install or copy it anew in one of them.`);
       }
       spawnCommand = personalNamespace?readOnlyBinary():plan.command;
       spawnCommandArgs = personalNamespace?["--seccomp","4",...plan.args]:plan.args;
@@ -1915,14 +1900,7 @@ async function launchRun(
       // starts still has to give it back, or the daemon accumulates one entry
       // per failed launch for its whole lifetime.
       revokeRunEgress(frame.run_id);
-      send({
-        type: "complete",
-        run_id: frame.run_id,
-        launch_id: frame.launch_id,
-        exit_code: 1,
-        timed_out: false,
-        error: personalRead?'Read-only namespace preparation failed; inspect local Host log.':`Could not build this run's isolation namespace: ${error instanceof Error ? error.message : String(error)}`,
-      });
+      refuse(personalRead?'Read-only namespace preparation failed; inspect local Host log.':`Could not build this run's isolation namespace: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
   } else if (pathBoundLogin) {
@@ -1930,34 +1908,81 @@ async function launchRun(
     // a mount namespace, never this root bind to a strict/read-only Run.
     spawnCommand = readOnlyBinary();
     spawnCommandArgs = ["--die-with-parent", "--dev-bind", "/", "/", ...pathBoundMounts(pathBoundLogin),
-      "--chdir", cwd, "--", command, ...spawnArgs];
+      "--chdir", directory, "--", command, ...spawnArgs];
   }
 
   if (hold.ordinaryTools) spawnEnv = applyRunOrdinaryToolsEnv(spawnEnv, hold.ordinaryTools);
   const taskWorktree = hold.worktree;
-  const inTaskWorktree = Boolean(hold.worktree ?? hold.resolution);
+  const inTaskWorktree = Boolean(ownWorktree);
   // Where HEAD stands with this Run's leases held and before it runs: what
   // lets the control plane tell whether the HEAD at exit is one this Run
   // moved or one it merely found (`git_before`). Not for a Task worktree.
-  const gitBefore = inTaskWorktree ? null : await captureGitHead(cwd).catch(() => null);
-  // What the directory held before this attempt ran: the `remote_diff`
-  // uploaded at exit is the change between this and the tree at exit, so a
-  // later recipient in the same Conversation reports its own edits and not
-  // every earlier Agent's. A failed capture degrades to the tree-vs-HEAD diff.
-  // In a Task worktree it is the Run's start commit, so the diff also holds
-  // the commits the Agent made, and everything since a retry or resumption
-  // of the same Run first started.
-  const baselineTree = taskWorktree
-    ? taskWorktree.startCommit
-    : personalRead?await captureReadOnlyBasis(cwd,commonGit).catch(error=>{log(`Read-only baseline unavailable: ${String(error)}`);return null;}):await captureWorkspaceTree(cwd).catch((error: unknown) => {
+  const gitBefore = inTaskWorktree || observing ? null : await captureGitHead(directory).catch(() => null);
+  // What the `remote_diff` uploaded at exit compares the workspace with.
+  // - `observing`: nothing. Whatever changes meanwhile is the writers' own.
+  // - `personalRead`: the starting tree, in a worktree of its own too. It
+  //   compares tree ids, and a commit id would always read as a change. A
+  //   failed capture leaves the result null: unknown, not unchanged.
+  // - Otherwise in a worktree (`taskWorktree`): the Run's start commit, so the
+  //   diff also holds the commits the Agent made, and everything since a retry
+  //   or resumption of the same Run first started.
+  // - Otherwise the starting tree, so a later recipient in the same
+  //   Conversation reports its own edits and not every earlier Agent's. After a
+  //   failed capture `captureWorkspaceDiff` falls back to HEAD.
+  // - `readBasis`: where a read-only Run's tree is read. Git needs the top of a
+  //   worktree, not only the subdirectory the Run works in.
+  const readBasis = trustRoot?.root ?? directory;
+  const baselineTree = observing ? null : personalRead
+    ? await captureReadOnlyBasis(readBasis,commonGit).catch(error=>{log(`Read-only baseline unavailable: ${String(error)}`);return null;})
+    : taskWorktree ? taskWorktree.startCommit : await captureWorkspaceTree(directory).catch((error: unknown) => {
       log(`run ${frame.run_id}: workspace baseline capture failed: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     });
+  // The last wait of every launch, native or in a namespace: whatever the
+  // preparation above took, its workspace and all it is given are used as they
+  // are now. A refused review is told of before anything else: the server
+  // records it only by that name.
+  const reviewed = (mount: AttachmentMount) => review !== null && mount.worktree?.root === review.root;
+  const startRefusal = await refusedUse([
+    { places: review ? [place, review.source] : [place], worktree, ...(review ? { refusal: REVIEW_UNAVAILABLE } : { refusal: LOCATION_CHANGED, entryRefusal: ENTRY_UNVERIFIED }) },
+    ...attachmentMounts.filter(reviewed), ...attachmentMounts.filter((mount) => !reviewed(mount)),
+  ]).catch((error: unknown) => review ? REVIEW_UNAVAILABLE : String(error));
   // The last point a stop can arrive without a process to signal; past this
-  // line one exists and the stop reaches it through `activeRuns`.
-  if (stoppedLaunches.has(frame.launch_id)) {
+  // line one exists and the stop reaches it through `activeRuns`. Do not await
+  // anything between this and `spawn`.
+  if (stopped.aborted) {
     if (strict) revokeRunEgress(frame.run_id);
-    sendStoppedBeforeStart(frame, send);
+    refuse(STOPPED_BEFORE_START);
+    return;
+  }
+  let inputResourcePaths: Record<string, string>;
+  try {
+    if (startRefusal) throw new Error(publicWorkspaceLaunchError(startRefusal));
+    const allowedLocationIds = new Set([
+      frame.workspace_location_id,
+      frame.workspace?.kind === "location" ? frame.workspace.workspace_location_id : undefined,
+      ...(frame.workspace_access?.flatMap((item) => [item.workspace_location_id,...(item.mount_location_id?[item.mount_location_id]:[])]) ?? []),
+    ].filter((value): value is string => Boolean(value)));
+    const executionRoots:Parameters<typeof resolveInputResourcePaths>[1]={...config.workspaces};
+    if(ownWorktree){
+      // A worktree, never the checkout it was made from.
+      if(locationId)executionRoots[locationId]=ownWorktree.root;
+      if(frame.workspace_location_id)executionRoots[frame.workspace_location_id]=cwd;
+    }else if(locationId)executionRoots[locationId]=strict?{path:cwd,directory}:directory;
+    for(const attachment of hold.attachedWorktrees)executionRoots[attachment.locationId]=attachment.worktree.root;
+    // A native Run sees this machine as it is; only a namespace has nothing but its mounts.
+    for(const mount of attachmentMounts)executionRoots[mount.workspace_location_id]=strict?mount:mount.directory;
+    // Last: a fork that is prepared for the repository under review is not what the Run gets.
+    if(review){
+      executionRoots[review.locationId]=review.root;
+      if(frame.workspace_location_id)executionRoots[frame.workspace_location_id]=review.cwd;
+    }
+    // Only now: a path found earlier could be of a place an attachment has led to in between.
+    inputResourcePaths = resolveInputResourcePaths(frame.input_resources, executionRoots, allowedLocationIds, workspacesRoot());
+  } catch (error) {
+    if (strict) revokeRunEgress(frame.run_id);
+    if (startRefusal) log(`run ${frame.run_id}: not started: ${startRefusal}`);
+    refuse(error instanceof Error ? error.message : String(error));
     return;
   }
   // Pin the CLI's clock zone as well as reporting it: a daemon's TZ may
@@ -1965,12 +1990,13 @@ async function launchRun(
   const executionTimeZone = spawnEnv.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone;
   spawnEnv.TZ = executionTimeZone;
   const child: ChildProcess = spawn(spawnCommand, spawnCommandArgs, {
-    cwd,
+    cwd: directory,
     env: spawnEnv,
     stdio,
     detached: true,
   });
-  if(personalNamespace){const filter=child.stdio[4] as import('node:stream').Writable;filter.on('error',error=>log(`Local IPC filter pipe closed: ${String(error)}`));filter.end(readOnlyIpcFilter());}
+  endBeforeDaemon(child.pid);
+  if (personalNamespace) sendReadOnlyIpcFilter(child, (error) => log(`Local IPC filter pipe closed: ${String(error)}`));
   // From here the close handler below releases the leases.
   hold.spawned = true;
   // A `stdin` frame that lands as the agent exits fails asynchronously (EPIPE)
@@ -1981,8 +2007,8 @@ async function launchRun(
     // "The namespace could not be built" and "the runtime exited immediately"
     // are the same exit code; this handshake is what tells them apart, and it
     // is the reason the run is started through `sh -c` at all.
-    (child.stdio[3] as NodeJS.ReadableStream | null)?.once("data", (value: Buffer) => {
-      namespaceReady = value.toString("utf8").startsWith("ready");
+    onNamespaceReport(child, (built) => {
+      namespaceReady = built;
       // Anything other than the readiness report is not the launch handshake.
       // Kill it. Letting it run would report a namespace failure about a
       // process that ran.
@@ -2069,7 +2095,7 @@ async function launchRun(
         log(`run ${frame.run_id}: model channel cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
       });
       if (hold.ordinaryTools) {
-        groupSettled = await settleProcessGroup(child.pid, log).then(() => true, (error: unknown) => {
+        groupSettled = await settleProcessGroup(child, log).then(() => true, (error: unknown) => {
           log(`run ${frame.run_id}: could not confirm its remaining processes stopped; keeping its Locations, tool and account held: ${error instanceof Error ? error.message : String(error)}`);
           return false;
         });
@@ -2084,10 +2110,7 @@ async function launchRun(
         if (activeRuns.get(frame.run_id) === active) activeRuns.delete(frame.run_id);
         if (activeLaunches.get(active.launchId)?.active === active) activeLaunches.delete(active.launchId);
         log(`run ${frame.run_id}: kept for recovery — process group ${child.pid ?? "unknown"}, run directory ${runDir(frame.run_id)}; stop those processes, then restart rainver-host`);
-        send({
-          type: "complete",
-          run_id: frame.run_id,
-          launch_id: frame.launch_id,
+        complete({
           exit_code: 1,
           timed_out: active.timedOut,
           error: "Processes this Run started could not be confirmed stopped. Its workspace changes were not captured; its run directory, Locations and tools stay held on the Host. Inspect the local Host log.",
@@ -2108,15 +2131,15 @@ async function launchRun(
       let diff: string | null = null;
       let gitAfter: Awaited<ReturnType<typeof captureGitHead>> = null;
       try {
-        const readAfter=personalRead?await captureReadOnlyBasis(cwd,commonGit).catch(error=>{log(`Read-only exit basis unavailable: ${String(error)}`);return null;}):null;
-        diff = personalRead?(baselineTree&&readAfter?(baselineTree===readAfter?'':'External workspace change during read-only review'):null):await captureWorkspaceDiff(cwd, baselineTree).catch((error: unknown) => {
+        const readAfter=personalRead&&!observing?await captureReadOnlyBasis(readBasis,commonGit).catch(error=>{log(`Read-only exit basis unavailable: ${String(error)}`);return null;}):null;
+        diff = observing?null:personalRead?(baselineTree&&readAfter?(baselineTree===readAfter?'':'External workspace change during read-only review'):null):await captureWorkspaceDiff(directory, baselineTree).catch((error: unknown) => {
           log(`run ${frame.run_id}: diff capture failed: ${error instanceof Error ? error.message : String(error)}`);
           return null;
         });
         // Where the checkout stands now, so the control plane can tell a HEAD
         // this Run moved from one somebody else moved. Not for a Task
         // worktree: its HEAD is the Task branch, never the Location's.
-        gitAfter = inTaskWorktree ? null : await captureGitHead(cwd).catch(() => null);
+        gitAfter = inTaskWorktree || observing ? null : await captureGitHead(directory).catch(() => null);
         // Its sweep counts a day from the Run's end, not its start.
         if (taskWorktree) {
           await touchTaskRecord(taskWorktree, executionRef?workspaceRunKey(frame.run_id,executionRef,taskWorktree.launchSequence):frame.run_id).catch((error: unknown) => {
@@ -2197,7 +2220,7 @@ async function launchRun(
           const recoveryRoot = deliveryRecoveryRoot();
           await mkdir(recoveryRoot, { recursive: true, mode: 0o700 });
           const recovery = await mkdtemp(join(recoveryRoot, "attempt-"));
-          await writeJsonDurable(join(recovery, "receipt.json"), { run_id: frame.run_id, launch_id: frame.launch_id, diff: failedDiff, files: outputFailed ? outputFiles : null });
+          await saveRecoveryReceipt(recovery, { run_id: frame.run_id, launch_id: frame.launch_id, diff: failedDiff, files: outputFailed ? outputFiles : null });
           if (keepOutputs && !activeRuns.has(frame.run_id) && !isLaunching(frame.run_id)) {
             await rename(outputsDir, join(recovery, "outputs")).catch((error: NodeJS.ErrnoException) => {
               if (error.code !== "ENOENT") throw error;
@@ -2248,10 +2271,7 @@ async function launchRun(
           terminationRequested: active.terminationRequested, exitCode, stderrTail });
       // A Task worktree stays: verification runs in it next, and
       // `task_run_settle` commits and removes it.
-      send({
-        type: "complete",
-        run_id: frame.run_id,
-        launch_id: frame.launch_id,
+      complete({
         exit_code: deliveryFailed ? 1 : exitCode,
         timed_out: active.timedOut,
         ...(reapedAfterEof && !deliveryFailed ? { eof_reaped: true } : {}),
@@ -2259,8 +2279,7 @@ async function launchRun(
         ...(nativeRuntimeVersion ? { native_runtime_version: nativeRuntimeVersion } : {}),
         ...(egress.length > 0 ? { egress } : {}),
         ...(taskWorktree && !executionRef ? { task_worktree: { branch: taskWorktree.branch, start_commit: taskWorktree.startCommit } } : {}),
-        ...((hold.attachedWorktrees?.length??0)>0?{execution_workspace_reports:attachmentReports(hold.attachedWorktrees!)}:{}),
-        ...(taskWorktree && executionRef ? {execution_workspace:{id:executionRef.id,generation:executionRef.generation,branch:taskWorktree.branch,start_commit:taskWorktree.startCommit,target_ref:taskWorktree.targetRef??executionRef.target_ref??null,baseline_kind:taskWorktree.baselineKind as "committed"|"snapshot"|undefined,snapshot_head:taskWorktree.snapshotHead??null,baseline_tree:taskWorktree.baselineTree??null,launch_sequence:taskWorktree.launchSequence}}:{}),
+        ...(taskWorktree && executionRef ? {execution_workspace:{id:executionRef.id,generation:executionRef.generation,workspace_location_id:taskWorktree.locationId,branch:taskWorktree.branch,start_commit:taskWorktree.startCommit,target_ref:taskWorktree.targetRef??executionRef.target_ref??null,baseline_kind:taskWorktree.baselineKind as "committed"|"snapshot"|undefined,snapshot_head:taskWorktree.snapshotHead??null,baseline_tree:taskWorktree.baselineTree??null,launch_sequence:taskWorktree.launchSequence,first_launch:taskWorktree.firstLaunch}}:{}),
         error: deliveryFailed ? "Run output or diff delivery failed; check the Host recovery log."
           : reapedAfterEof ? null : launchError,
       });
@@ -2273,35 +2292,21 @@ async function launchRun(
       if(activeRuns.get(frame.run_id)===active)activeRuns.delete(frame.run_id);
       if(activeLaunches.get(frame.launch_id)?.active===active)activeLaunches.delete(frame.launch_id);
       if(groupSettled&&!activeRuns.has(frame.run_id)&&!isLaunching(frame.run_id))revokeRunEgress(frame.run_id);
-      try{send({type:'complete',run_id:frame.run_id,launch_id:frame.launch_id,exit_code:1,timed_out:active.timedOut,error:'Host exit bookkeeping failed; inspect local Host log.'});}catch(sendError){log(`Completion transport unavailable: ${String(sendError)}`);}
+      try{complete({exit_code:1,timed_out:active.timedOut,error:'Host exit bookkeeping failed; inspect local Host log.'});}catch(sendError){log(`Completion transport unavailable: ${String(sendError)}`);}
     });
   });
 }
 
-function sendStoppedBeforeStart(frame: Pick<LaunchFrame, "run_id" | "launch_id">, send: (frame: HostDaemonFrame) => void): void {
-  send({
-    type: "complete",
-    run_id: frame.run_id,
-    launch_id: frame.launch_id,
-    exit_code: 1,
-    timed_out: false,
-    error: "This run was stopped before it started.",
-  });
-}
-
 export function handleTerminate(frame: TerminateFrame, log: (line: string) => void = () => {}, send?: (frame: HostDaemonFrame) => void): void {
-  // A launch queued for its Locations has no process to signal; stopping it
-  // means taking it out of the queue, which completes it. A stop that names
-  // its attempt reaches only that attempt; one that does not reaches every
-  // attempt of the run, queued and running alike.
-  let found = cancelLeaseWaits(frame.run_id, frame.launch_id);
-  // An attempt still being prepared has neither a queue place nor a process:
-  // it is marked, and stops itself before it waits or spawns.
-  for (const [launchId, runId] of launchingRuns) {
-    if (runId === frame.run_id && (!frame.launch_id || launchId === frame.launch_id)) {
-      found = true;
-      stoppedLaunches.add(launchId);
-    }
+  // A stop that names its attempt reaches only that attempt; one that does not
+  // reaches every attempt of the run, queued and running alike.
+  let found = false;
+  // One without a process to signal is taken out of the queue it is in, and
+  // from then on neither waits nor spawns.
+  for (const attempt of launchAttempts.values()) {
+    if (attempt.runId !== frame.run_id || (frame.launch_id && attempt.launchId !== frame.launch_id)) continue;
+    found = true;
+    attempt.stop();
   }
   for (const { runId, active } of activeLaunches.values()) {
     if (runId !== frame.run_id || (frame.launch_id && active.launchId !== frame.launch_id)) continue;

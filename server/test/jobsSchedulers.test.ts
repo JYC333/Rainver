@@ -1,3 +1,5 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { CONTENT_RETRIEVAL_JOB } from "@rainver/protocol";
 import {
@@ -136,6 +138,9 @@ describe("JobWorker", () => {
           }],
         };
       },
+      async isOfWithheldRun() {
+        return false;
+      },
     };
     const worker = new JobWorker(
       queue as never,
@@ -183,6 +188,9 @@ describe("JobWorker", () => {
       async reclaimStuckJobs() {
         return { reclaimed_count: 0 };
       },
+      async isOfWithheldRun() {
+        throw new Error("no answer");
+      },
     };
     const registry = new JobHandlerRegistry();
     const alerts = { emit: vi.fn(async () => undefined) };
@@ -195,6 +203,8 @@ describe("JobWorker", () => {
       kind: "job_exhausted",
       dedupeKey: "job_exhausted:job-1",
       spaceId: "space-1",
+      // Whether the error may be told is not known, so it is not.
+      message: expect.stringMatching(/reached max_attempts \(\d+\)$/),
     }));
   });
 
@@ -397,7 +407,7 @@ describe("PgJobQueueRepository", () => {
       },
     };
 
-    const status = await new PgJobQueueRepository(db).failJob(
+    const status = await new PgJobQueueRepository(db, settleRunBehindJob).failJob(
       "job-1",
       "boom",
       "worker-1",
@@ -421,7 +431,7 @@ describe("PgJobQueueRepository", () => {
       },
     };
     const scheduledAt = new Date("2026-07-26T12:00:02.000Z");
-    await expect(new PgJobQueueRepository(db).deferJob(
+    await expect(new PgJobQueueRepository(db, settleRunBehindJob).deferJob(
       "job-1",
       "lock held",
       "worker-1",
@@ -442,7 +452,7 @@ describe("PgJobQueueRepository", () => {
     };
     const wake = waitForJobWake(1_000);
 
-    await new PgJobQueueRepository(db).enqueue({
+    await new PgJobQueueRepository(db, settleRunBehindJob).enqueue({
       job_type: "agent_run",
       payload: { run_id: "run-1" },
       space_id: "space-1",
@@ -460,7 +470,7 @@ describe("PgJobQueueRepository", () => {
     };
     const wake = waitForJobWake(20);
 
-    await new PgJobQueueRepository(db).enqueue({
+    await new PgJobQueueRepository(db, settleRunBehindJob).enqueue({
       job_type: "agent_run",
       payload: { run_id: "run-1" },
       space_id: "space-1",
@@ -1387,12 +1397,12 @@ class AgentAutomationFireFakePool implements Queryable {
   constructor(private readonly profileMode: "enabled" | "disabled_only" = "enabled") {}
 
   async connect(): Promise<Queryable & { release(): void }> {
-    return {
+    return composeDatabaseReadPort({
       query: this.query.bind(this),
       release() {
         return;
       },
-    };
+    });
   }
 
   async query<Row = Record<string, unknown>>(

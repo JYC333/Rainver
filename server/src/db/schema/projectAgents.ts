@@ -10,9 +10,8 @@ import {
   type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { agents } from "./agents.js";
+import { agents, projects } from "./coreSchemaTables.js";
 import { users } from "./auth.js";
-import { projects } from "./projects.js";
 
 /**
  * Which existing Agents a Project works with — its Agent list.

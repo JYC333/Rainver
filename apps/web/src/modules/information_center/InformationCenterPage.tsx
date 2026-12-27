@@ -7,6 +7,7 @@ import { ApiRequestError, refusalCode } from '../../api/transport'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { useSpace } from '../../contexts/SpaceContext'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
 import { Select } from '../../components/ui/select'
@@ -41,9 +42,11 @@ const LIVE_REFRESH_MS = 60_000
  * Separate from Knowledge: nothing here writes the Knowledge base; reading opens the item's own Reader in its Space.
  */
 export default function InformationCenterPage() {
-  const { userId } = useSpace()
+  const { userId, spaces } = useSpace()
+  const label = useSpaceLabel()
+  const memberships = useMemo(() => spaces.map(space => ({ id: space.id, name: label(space.id) ?? space.name })), [spaces, label])
   // A different account never sees the previous one's results.
-  return <InformationCenter key={userId} />
+  return <InformationCenter key={userId} memberships={memberships} />
 }
 
 /**
@@ -53,7 +56,8 @@ export default function InformationCenterPage() {
  * person's other Projects is fetched and filtered here. The view lives in `viewParam` (`tab` on its own page; the
  * Project page keeps `tab` for its own tabs and uses `info`), and `legacyView` maps an older Project link.
  */
-export function InformationCenter({ scope, viewParam = 'tab', legacyView, onViewChange }: {
+export function InformationCenter({ scope, viewParam = 'tab', legacyView, onViewChange, memberships }: {
+  memberships?: readonly { id: string; name: string }[]
   scope?: InformationScope; viewParam?: string; legacyView?: View; onViewChange?: (params: URLSearchParams) => void
 } = {}) {
   const { t } = useAppTranslation()
@@ -233,7 +237,7 @@ export function InformationCenter({ scope, viewParam = 'tab', legacyView, onView
   usePeriodicRefresh(refreshAll, LIVE_REFRESH_MS)
 
   const shownItems = itemsFor === itemsScope ? items : null
-  const options = useMemo(() => filterOptions(follows?.follows ?? [], shownItems?.items ?? [], t), [follows, shownItems, t])
+  const options = useMemo(() => filterOptions(follows?.follows ?? [], shownItems?.items ?? [], t, memberships), [follows, shownItems, t, memberships])
   const setFilter = (key: keyof Filters) => (value: string) => updateParams(copy => {
     if (value) copy.set(FILTER_PARAMS[key], value); else copy.delete(FILTER_PARAMS[key])
     // Choosing a Project chooses its Space too; choosing another Space drops a Project that is not in it.
@@ -305,11 +309,11 @@ export function InformationCenter({ scope, viewParam = 'tab', legacyView, onView
         {!scope && <AlertsDialog open={alertsOpen} onOpenChange={setAlertsOpen} follows={follows?.follows ?? []} onOpenItem={key => openDetail({ kind: 'item', id: key })} />}
 
         <TabsContent value="sources" className="mt-4">
-          {view === 'sources' && <SourcesPanel projectScope={projectScope} />}
+          {view === 'sources' && <SourcesPanel projectScope={projectScope} spaceId={filters.space_id} />}
         </TabsContent>
 
         <TabsContent value="library" className="mt-4">
-          {view === 'library' && <LibraryPanel projectScope={projectScope} />}
+          {view === 'library' && <LibraryPanel projectScope={projectScope} spaceId={filters.space_id} spaceOptions={options.spaces} onSpaceChange={setFilter('space_id')} />}
         </TabsContent>
 
         <TabsContent value="follows" className="mt-4 space-y-4">
@@ -348,10 +352,11 @@ function appendPage(list: InformationItemList, next: InformationItemList): Infor
   return { ...next, unavailable_spaces: [...new Set([...list.unavailable_spaces, ...next.unavailable_spaces])], items: [...list.items, ...next.items.filter(item => !seen.has(item.key))] }
 }
 
-function filterOptions(follows: InformationFollow[], items: InformationItem[], t: (key: string) => string) {
-  const spaces = new Map<string, string>(), projects = new Map<string, string>(), sources = new Map<string, string>()
+function filterOptions(follows: InformationFollow[], items: InformationItem[], t: (key: string) => string, memberships: readonly { id: string; name: string }[] = []) {
+  const spaces = new Map(memberships.map(space => [space.id, space.name]))
+  const projects = new Map<string, string>(), sources = new Map<string, string>()
   for (const follow of follows) {
-    spaces.set(follow.space.id, follow.space.name)
+    if (!spaces.has(follow.space.id)) spaces.set(follow.space.id, follow.space.name)
     if (follow.project) projects.set(follow.project.id, follow.project.name)
   }
   for (const item of items) for (const copy of item.provenance) if (copy.source_name) sources.set(copy.source_connection_id, copy.source_name)
@@ -419,6 +424,7 @@ function ItemRow({ item, follows, onOpen, recommended, shownRef }: {
   item: InformationItem; follows: Map<string, InformationFollow>; onOpen: (ref: DetailRef) => void; recommended: boolean; shownRef: (node: HTMLElement | null) => void
 }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const first = item.provenance[0]!
   const reason = item.reason ? t(`information_center.item.reason_${item.reason.kind}`, { topic: item.reason.topic ?? '—' }) : null
   const why = item.ranking.factors.map(factor => t(`information_center.item.factors.${factor}`)).join(' · ')
@@ -448,7 +454,7 @@ function ItemRow({ item, follows, onOpen, recommended, shownRef }: {
         </p>
         <div className="flex flex-wrap gap-1.5">
           {item.provenance.map(copy => {
-            const label = <>{t('information_center.item.in_space', { topic: copy.goal_title ?? '—', space: copy.project ? `${copy.space_name} / ${copy.project.name}` : copy.space_name })}{!copy.full_access && ` · ${t('information_center.item.summary_only')}`}</>
+            const label = <>{t('information_center.item.in_space', { topic: copy.goal_title ?? '—', space: copy.project ? `${spaceLabel(copy.space_id) ?? copy.space_name} / ${copy.project.name}` : spaceLabel(copy.space_id) ?? copy.space_name })}{!copy.full_access && ` · ${t('information_center.item.summary_only')}`}</>
             const key = `${copy.space_id}:${copy.goal_id}:${copy.source_item_id}`
             // A topic the person reads opens its follow in place; one they no longer read stays a plain label.
             return follows.has(copy.goal_id)
@@ -482,8 +488,8 @@ export function keepableCopies(item: InformationItem): InformationItem['provenan
 }
 
 /** Where a copy came from, as the person chooses between origins: Space / Project · Source · topic. */
-function copyLabel(copy: InformationItem['provenance'][number]): string {
-  return [copy.project ? `${copy.space_name} / ${copy.project.name}` : copy.space_name, copy.source_name, copy.goal_title].filter(Boolean).join(' · ')
+function copyLabel(copy: InformationItem['provenance'][number], space: string): string {
+  return [copy.project ? `${space} / ${copy.project.name}` : space, copy.source_name, copy.goal_title].filter(Boolean).join(' · ')
 }
 
 /**
@@ -493,6 +499,7 @@ function copyLabel(copy: InformationItem['provenance'][number]): string {
  */
 export function KeepButton({ item }: { item: InformationItem }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const copies = keepableCopies(item)
   const [chosen, setChosen] = useState(() => copies[0] ? `${copies[0].space_id}:${copies[0].source_item_id}` : '')
   const [state, setState] = useState<{ kind: 'idle' | 'busy' | 'kept' } | { kind: 'refused'; text: string }>({ kind: 'idle' })
@@ -512,7 +519,7 @@ export function KeepButton({ item }: { item: InformationItem }) {
     <>
       {copies.length > 1 && (
         <div className="w-full min-w-0 max-w-sm"><Select size="sm" ariaLabel={t('information_center.library.keep_origin')} value={chosen} onChange={value => { setChosen(value); setState({ kind: 'idle' }) }}
-          options={copies.map(c => ({ value: `${c.space_id}:${c.source_item_id}`, label: copyLabel(c) }))} /></div>
+          options={copies.map(c => ({ value: `${c.space_id}:${c.source_item_id}`, label: copyLabel(c, spaceLabel(c.space_id) ?? c.space_name) }))} /></div>
       )}
       <Button variant="ghost" size="sm" disabled={state.kind === 'busy'} onClick={keep}>
         <Archive className="h-4 w-4" aria-hidden />{t(copies.length > 1 ? 'information_center.library.keep_this' : 'information_center.library.keep')}

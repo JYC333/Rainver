@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
 import { HARD_TERMINAL_RUN_STATUSES } from "../runs/orchestrationResults.js";
+import { lastLaunchInterruptedSql, runInterruption } from "../runs/runInterruption.js";
 import { launchRecordResetSql } from "./agentHostResetGeneration.js";
 
 /**
@@ -173,6 +174,45 @@ export class PgHostThreadRepository {
       `UPDATE host_threads SET status='closed', updated_at=now()
        WHERE id=$1 AND container_kind='conversation' AND delegation_id IS NULL
          AND status IN ('active','session_reset') AND dispatch_lock_id IS NULL`,
+      [threadId],
+    );
+    return Boolean(result.rowCount);
+  }
+
+  /**
+   * Takes up the session this conversation's Agent left on an account, so a
+   * return to it continues there and reads what was said since. Only a thread
+   * whose work ended after `since` (the last explicit reset); null when there
+   * is none and a new thread is needed.
+   */
+  async reopenForAccount(input: { spaceId: string; sessionId: string; agentId: string; hostId: string; runtimeKey: string; installation: string; since: string | null }): Promise<HostThread | null> {
+    const result = await this.db.query<HostThread>(
+      `UPDATE host_threads SET status='active', updated_at=now()
+        WHERE id=(SELECT thread.id FROM host_threads thread JOIN runs run ON run.id=thread.last_run_id
+          WHERE thread.space_id=$1 AND thread.session_id=$2 AND thread.agent_id=$3 AND thread.execution_host_id=$4
+            AND thread.runtime_key=$5 AND thread.runtime_installation=$6 AND thread.container_kind='conversation'
+            AND thread.delegation_id IS NULL AND thread.status='closed' AND thread.pending_archive_at IS NULL
+            AND thread.dispatch_lock_id IS NULL AND thread.vendor_session_id IS NOT NULL
+            AND ($7::timestamptz IS NULL OR run.created_at > $7::timestamptz)
+          ORDER BY run.created_at DESC, thread.id LIMIT 1)
+        RETURNING ${COLUMNS}`,
+      [input.spaceId, input.sessionId, input.agentId, input.hostId, input.runtimeKey, input.installation, input.since],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  /**
+   * Ends the thread a person's direct chats with one Agent share when the Agent
+   * now uses another account of the same CLI copy. The vendor session belongs
+   * to the earlier account, so the next turn starts a new one; Runs and managed
+   * files stay. False while a turn or Run still uses it.
+   */
+  async closeDirectForAccountChange(threadId: string): Promise<boolean> {
+    const result = await this.db.query(
+      `UPDATE host_threads t SET status='closed', updated_at=now()
+       WHERE t.id=$1 AND t.container_kind='direct' AND t.status IN ('active','session_reset') AND t.dispatch_lock_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.host_task_thread_id=t.id
+           AND r.status IN ('queued','running','cancelling','waiting_for_review','waiting_for_dependency'))`,
       [threadId],
     );
     return Boolean(result.rowCount);
@@ -944,6 +984,10 @@ export class PgHostThreadRepository {
    *   on this thread. Then the outcome is written only when it is the
    *   thread's latest word (`recordRunOutcome`); a refused outcome does not
    *   affect the claim.
+   * - A Run whose last launch was interrupted (a subscription limit, a server
+   *   restart) and that ended before another one reports no session of its own:
+   *   the session and occupancy recorded then are its outcome. Not `landed`:
+   *   the next turn sends the Agent's identity again.
    * - The Run's own dispatch claim (`dispatch_lock_id` = its id, on its own
    *   thread) is released only while the Run is hard terminal. Another Run's
    *   claim, a pending admission nonce, or a claim the Run holds while not
@@ -954,8 +998,11 @@ export class PgHostThreadRepository {
     threadId: string,
     input: Parameters<PgHostThreadRepository["recordRunOutcome"]>[1],
   ): Promise<{ outcome_recorded: boolean; claim: "released" | "not_held" | "run_not_terminal" }> {
-    const run = await this.db.query<{ status: string; handoff_candidate: string | null; parked_session: string | null; wechat_reply: boolean }>(
-      `SELECT status, model_override_json->'host_thread'->>'handoff_candidate' AS handoff_candidate,
+    const run = await this.db.query<{
+      status: string; handoff_candidate: string | null; parked_session: string | null; wechat_reply: boolean;
+      model_override_json: unknown; interrupted: boolean;
+    }>(
+      `SELECT status, model_override_json, ${lastLaunchInterruptedSql("runs")} AS interrupted, model_override_json->'host_thread'->>'handoff_candidate' AS handoff_candidate,
               model_override_json->'host_thread'->>'runtime_session_id' AS parked_session,
               (model_override_json->'wechat_reply' = 'true'::jsonb
                 AND model_override_json->'wechat_personal_reply' IS DISTINCT FROM 'true'::jsonb) AS wechat_reply
@@ -977,6 +1024,10 @@ export class PgHostThreadRepository {
       [threadId],
     );
     const current = thread.rows[0];
+    const interruption = run.rows[0].interrupted ? runInterruption(run.rows[0].model_override_json) : null;
+    if (interruption && !input.vendorSessionId && !input.sessionReset) {
+      input = { ...input, vendorSessionId: interruption.session_id, contextWindow: interruption.context_window, landed: false };
+    }
     const pendingHandoff = current?.status === "session_reset"
       && current.vendor_session_id !== null && current.handoff_artifact_id !== null;
     let outcomeRecorded = false;

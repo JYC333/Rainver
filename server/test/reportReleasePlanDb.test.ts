@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {beforeEach,expect,it,vi} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
-import {seedSpaceOwnerProject} from './support/domainSeeds.js';
+import {seedSpaceMember,seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {insertArtifactRow} from '../src/modules/artifacts/reviewArtifactWriter.js';
 import {pinReportReleaseBatch} from '../src/modules/retrieval/reportReleaseBatch.js';
 import {lockContextOpsInputs} from '../src/modules/contextOps/inputLocks.js';
@@ -13,7 +13,7 @@ import {knowledgeRetrievalRegistry} from '../src/modules/knowledge/retrievalAdap
 import {withheldReleaseRefs} from '../src/modules/retrieval/releaseClosure.js';
 import {InquiryThreadService} from '../src/modules/inquiry/threadService.js';
 import {ResearchAcquisitionService} from '../src/modules/projectResearch/pipeline/researchAcquisitionService.js';
-import {seedRelevantCorpusItem} from './support/researchSeeds.js';
+import {seedArxivSourceChain,seedRelevantCorpusItem} from './support/researchSeeds.js';
 import {seedSourceConnection} from './support/reviewPacketDatabase.js';
 import {insertKnowledgeItem} from './support/knowledgeFixtures.js';
 const db=useTestDatabase(import.meta.filename,{max:6});
@@ -32,6 +32,27 @@ it('accepts legal limit 200 with more than 200 aggregate roots including nested 
   await lockContextOpsInputs(tx,identity(),'context_ops.review_cycle.run',{artifact_limit:200});
   expect(await retrievalArtifactWithheld(tx,identity(),{id:report,artifact_type:'retrieval_maintenance_report',metadata_json:{findings:[],source_artifact_ids:[nested]}},null)).toBe(false);
  });
+});
+it("uses the reader's own Source consent in nested reports", async () => {
+ const sourceOwner = randomUUID(), connection = randomUUID(), item = randomUUID();
+ await seedSpaceMember(db.pool, {space, user:sourceOwner});
+ await seedArxivSourceChain(db.pool, {space, owner:sourceOwner, connection, connector:randomUUID(), channel:randomUUID(), now:new Date().toISOString()});
+ const material = await seedRelevantCorpusItem(db.pool, {space, project, owner});
+ await db.pool.query("UPDATE source_items SET connection_id=$2 WHERE id=$1", [material.sourceItemId, connection]);
+ await insertKnowledgeItem(db.pool, {id:item, spaceId:space, title:"Derived finding", content:"Finding body", ownerUserId:owner, createdByUserId:owner, projectId:project});
+ await db.pool.query("INSERT INTO provenance_links(id,space_id,target_type,target_id,source_type,source_id,created_at) VALUES($1,$2,'knowledge',$3,'source_item',$4,now())",
+   [randomUUID(), space, item, material.sourceItemId]);
+ const finding = {object_type:"knowledge_item", object_id:item};
+ const nested = await artifact("retrieval_eval_report", {item_refs:[finding]});
+ const metadata = {findings:[], source_artifact_ids:[nested]};
+ const id = await artifact("retrieval_maintenance_report", metadata);
+ const withheld = (includeOversight?:boolean) => retrievalArtifactWithheld(db.pool, identity(),
+   {id, artifact_type:"retrieval_maintenance_report", metadata_json:metadata}, null, {includeOversight});
+
+ expect(await withheld()).toBe(false);
+ expect(await withheld(false)).toBe(true);
+ await db.pool.query("UPDATE source_connections SET consent_json=jsonb_set(consent_json,'{allowed_reader_user_ids}',to_jsonb(ARRAY[$2::text])) WHERE id=$1", [connection, owner]);
+ expect(await withheld(false)).toBe(false);
 });
 it('refuses actual owner overflow instead of lifting the 200-id research bound',async()=>{
  const roots:string[]=[];for(let n=0;n<201;n++)roots.push(await artifact());

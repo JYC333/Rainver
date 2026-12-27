@@ -4,7 +4,8 @@
 The shared web app provides mobile navigation and PWA installation.
 
 The web app ships a PWA manifest. Below `md`, the bottom bar renders
-`MOBILE_TAB_ITEMS` followed by the More menu. See
+`MOBILE_TAB_ITEMS` followed by the More menu, except inside a Project, which
+uses the row for its work and returns the bar on leaving. See
 [Frontend Layout](frontend-layout.md#current-pattern) for the tab order and
 the Home / Space Today layout. Offline editing is limited to
 [personal Notes](#personal-notes-when-disconnected). There is no swipe card
@@ -28,7 +29,8 @@ stylesheet needs them and are cached on first use; the offline shell can use
 system fonts for glyphs whose subsets have not been downloaded. Lazy routes,
 the signed-in chunk and large feature libraries such as Mermaid, CodeMirror and
 xterm download when first needed. The worker stores eligible same-origin hashed
-assets in a bounded cache. A clean installation can reopen the sign-in screen
+assets in a bounded cache (400 entries; one build has about 220 such files, so
+an update does not evict what the current build uses). A clean installation can reopen the sign-in screen
 offline; signing in, product data and the signed-in chunk on a clean
 installation still use the network. The independent viewport diagnostic is
 served separately.
@@ -40,12 +42,14 @@ same tab. A different release gets its own banner. When the running HTML's
 compatibility epoch is below the served minimum, the persistent banner asks
 the person to update. Navigation, saving, and copying drafts stay available.
 
-Only a visible, online tab holds a release stream. Returning to the foreground,
+Only visible, online tabs listen for releases. One of them holds the stream for
+all, whoever is signed in
+([Product Shell](product-shell.md#connections-shared-by-the-tabs-of-a-browser)). Returning to the foreground,
 regaining connectivity, and restoring a page from the back/forward cache each
 enter the same active session. Overlapping lifecycle events share that session's
-first check. The watcher reads the uncached manifest after the stream connects,
-or falls back to one check if that first handshake fails or times out.
-Background tabs release the connection and pending work. Repeated disconnects,
+first check. Each tab reads the uncached manifest itself once the stream connects.
+The holding tab falls back to one check if that first handshake fails or times out.
+Background tabs take no part and drop pending work. Repeated disconnects,
 including successful handshakes followed immediately by closure, back off up
 to 30 seconds and reset after 25 seconds on a stable connection. Heartbeats
 carry no build data. See [Deployment](deployment.md#web-release-notification)
@@ -77,6 +81,10 @@ Settings version check once: a different served build offers Settings' "Update
 and reload"; the same build offers a reload of this tab; an unreachable server
 offers only "Check again". Nothing reloads by itself, and a requested reload
 still goes through the page's own `beforeunload` draft guards.
+
+The worker answers no `/api/` request. A browser activates a waiting worker
+only once the active one has finished the requests it answers, in every tab. One
+open stream would hold that back past the update action's 20 seconds.
 
 The banner, panel, Settings and the viewport probe share one update action
 (`reloadLatestBuild` in `modules/settings/appVersion.ts`). A failed worker
@@ -136,7 +144,8 @@ and Reading. See [Frontend Layout](frontend-layout.md) for the menu behaviour.
 
 The authenticated Shell is fixed by its four viewport edges with a shrinkable main
 scroll area; the document does not scroll behind its bottom navigation. Mobile
-Agent Work uses an accessible red dot only when unread/needs-you is nonzero.
+Agent Work uses an accessible red dot only when unread/needs-you is nonzero
+([when unread counts](agent-attention.md#when-unread-is-prompted)).
 On phones the Agent Work list starts with filters and notification settings
 collapsed; an opened work detail uses the shared mobile conversation viewport
 (see [Agent Attention](agent-attention.md#web-workbench)).

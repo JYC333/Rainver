@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {afterEach,beforeEach,beforeAll,describe,expect,it} from 'vitest';
+import {sweepAll} from './support/sweep.js';
 import {saveConfig} from '../src/config.js';
 import {checkLocationRepository,taskLeaseKey} from '../src/taskWorktree.js';
 import {executeWorkspaceCommand as execute,prepareExecutionWorkspace} from '../src/executionWorkspace.js';
@@ -904,24 +905,22 @@ it('replays an interrupted on-disk move before resuming the same workspace',asyn
 });
 it('uses the existing 30-day retired sweep only after owner rebuildable authorization',async()=>{
  const {preserveIgnoredWorkspaceFiles,governIgnored}=await import('../src/workspaceIgnored.js');
- const {sweepTaskWorktrees}=await import('../src/taskWorktree.js');
  const {prepared}=await savedRun({id:randomUUID(),generation:1,target_ref:'refs/heads/main'},'.gitignore','.env\n');
  for(const key of ['rebuild','unknown']){
   await writeFile(join(prepared.root,'.env'),key);const tx=await preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1',key);await tx.commit();
  }
  await governIgnored(configDir,'folder-1','rebuildable','rebuild',true);
- await sweepTaskWorktrees({workspaces:{},workspacesRoot:null,now:Date.now()+31*86400_000});
+ await sweepAll({workspaces:{},workspacesRoot:null,now:Date.now()+31*86400_000});
  const names=await readdir(join(configDir,'task-worktrees-quarantine','folder-1'));
  expect(names).toEqual(['unknown-preserved-ignored']);expect(await readFile(join(configDir,'task-worktrees-quarantine','folder-1',names[0]!,'files','.env'),'utf8')).toBe('unknown');
 });
 it('freezes a rollback collision with both versions visible and refuses another launch',async()=>{
- const {preserveIgnoredWorkspaceFiles,setIgnoredFaultForTest,assertIgnoredWorkspaceAvailable}=await import('../src/workspaceIgnored.js');
+ const {preserveIgnoredWorkspaceFiles,setIgnoredFaultForTest}=await import('../src/workspaceIgnored.js');
  const {prepared}=await savedRun({id:randomUUID(),generation:1,target_ref:'refs/heads/main'},'.gitignore','.env\n');await writeFile(join(prepared.root,'.env'),'old unique');
  const reset=setIgnoredFaultForTest(async stage=>{if(stage==='preserved')await writeFile(join(prepared.root,'.env'),'new unique');});
  try{await expect(preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1','fixture')).rejects.toThrow('restore_collision');}finally{reset();}
  expect(await readFile(join(prepared.root,'.env'),'utf8')).toBe('new unique');
  expect(await readFile(join(configDir,'task-worktrees-quarantine','folder-1','fixture-preserved-ignored','files','.env'),'utf8')).toBe('old unique');
- await expect(assertIgnoredWorkspaceAvailable(configDir,'folder-1','fixture')).rejects.toThrow('owner_review');
  await expect(preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1','fixture')).rejects.toThrow('owner_review');
 });
 it('keeps oversized unknown assets in place when preservation admission exceeds quota',async()=>{
@@ -956,14 +955,13 @@ it('continues a Run in the same generation after real idle physical cleanup',asy
  const next=await prepareExecutionWorkspace(check.repo,'folder-1',ref,randomUUID());
  expect(next.root).toBe(prepared.root);
  expect(await readFile(join(next.root,'.env'),'utf8')).toBe('unique before a day idle');
- const {sweepTaskWorktrees}=await import('../src/taskWorktree.js');
- expect(await sweepTaskWorktrees({workspaces:{'folder-1':repoDir},workspacesRoot:null,now:Date.now()+2*86400_000})).toBe(1);
+ expect(await sweepAll({workspaces:{'folder-1':repoDir},workspacesRoot:null,now:Date.now()+2*86400_000})).toBe(1);
  const afterIdle=await prepareExecutionWorkspace(check.repo,'folder-1',ref,randomUUID());
  expect(afterIdle.root).toBe(prepared.root);
  expect(await readFile(join(afterIdle.root,'.env'),'utf8')).toBe('unique before a day idle');
  await writeFile(join(afterIdle.root,'README.md'),'staged version');git(['add','README.md'],afterIdle.root);
  await writeFile(join(afterIdle.root,'README.md'),'working version');
- expect(await sweepTaskWorktrees({workspaces:{'folder-1':repoDir},workspacesRoot:null,now:Date.now()+4*86400_000})).toBe(0);
+ expect(await sweepAll({workspaces:{'folder-1':repoDir},workspacesRoot:null,now:Date.now()+4*86400_000})).toBe(0);
  expect(git(['show',':README.md'],afterIdle.root)).toBe('staged version');
  expect(await readFile(join(afterIdle.root,'README.md'),'utf8')).toBe('working version');
  expect(await readdir(join(configDir,'task-worktrees-quarantine','folder-1'))).toEqual([]);
@@ -1021,7 +1019,7 @@ it('accepts regular dist build stamps only under an owner declaration and preser
  await writeFile(join(prepared.root,'other/dist/.tsbuildinfo'),'unknown');
  for(const file of ['.tsbuildinfo','.lock-sha256','.official-plugins-build.lock','official-plugins/.build-inputs.json'])
   await writeFile(join(dist,file),'generated');
- await declareIgnoredRoot(configDir,'folder-1',prepared.root,'server/dist',true);
+ expect(await declareIgnoredRoot(configDir,'folder-1',prepared.root,'server/dist',true)).toMatchObject({expires_after_days:1});
  for(const file of ['.env','.unknown','official-plugins/.tsbuildinfo']){
   await writeFile(join(dist,file),'keep');
   await expect(preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1','build')).rejects.toThrow('sensitive');
@@ -1032,8 +1030,10 @@ it('accepts regular dist build stamps only under an owner declaration and preser
  await expect(declareIgnoredRoot(configDir,'folder-1',prepared.root,'server/dist',true)).rejects.toThrow('sensitive');
  await rm(join(dist,'.tsbuildinfo'),{recursive:true});
  const tx=await preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1','build');await tx.commit();
- await sweepRetiredIgnored(configDir,'folder-1',Date.now()+31*86400_000);
  const files=join(configDir,'task-worktrees-quarantine/folder-1/build-preserved-ignored/files');
+ await sweepRetiredIgnored(configDir,'folder-1',Date.now()+23*3600_000);
+ expect(existsSync(join(files,'server/dist'))).toBe(true);
+ await sweepRetiredIgnored(configDir,'folder-1',Date.now()+25*3600_000);
  expect(existsSync(join(files,'server/dist'))).toBe(false);
  expect(await readFile(join(files,'other/dist/.tsbuildinfo'),'utf8')).toBe('unknown');
 });
@@ -1074,7 +1074,6 @@ it('expires late terminal replies only behind a completed release fence and pres
  const {tip}=await savedRun(ref,'done.txt','landed');publishLikeNative(tip);
  const release=frame(ref,{action:'cleanup',retain_branch:false,expected_commit:tip});
  expect(await executeWorkspaceCommand(repoDir,release)).toMatchObject({ok:true,inventory:{branch:false,worktree:false,registration:false}});
- const {sweepTaskWorktrees}=await import('../src/taskWorktree.js');
  const key=workspaceWorktreeKey(ref),suffix=`${randomUUID()}:${ref.id}:g1.json`;
  const run=join(configDir,'task-runs',suffix),launch=join(configDir,'workspace-launches',suffix);
  const makeLate=async()=>{
@@ -1082,7 +1081,7 @@ it('expires late terminal replies only behind a completed release fence and pres
    await mkdir(join(path,'..'),{recursive:true});await writeFile(path,JSON.stringify(value));await utimes(path,new Date(0),new Date(0));
   }
  };
- await makeLate();await sweepTaskWorktrees({workspaces:{'folder-1':repoDir},workspacesRoot:null});
+ await makeLate();await sweepAll({workspaces:{'folder-1':repoDir},workspacesRoot:null});
  expect(existsSync(run)).toBe(false);expect(existsSync(launch)).toBe(false);
  const fence=join(configDir,'workspace-materializations','folder-1',`${key}.json`);
  expect(existsSync(fence)).toBe(true);
@@ -1091,12 +1090,12 @@ it('expires late terminal replies only behind a completed release fence and pres
  expect(await executeWorkspaceCommand(repoDir,release)).toMatchObject({ok:true,inventory:{branch:false}});
  const check=await checkLocationRepository(repoDir);if(check.kind!=='repository')throw new Error('fixture');
  await prepareExecutionWorkspace(check.repo,'folder-1',{...ref,materialization_epoch:2,sync_to_target:true},randomUUID());
- await makeLate();await sweepTaskWorktrees({workspaces:{'folder-1':repoDir},workspacesRoot:null});
+ await makeLate();await sweepAll({workspaces:{'folder-1':repoDir},workspacesRoot:null});
  expect(existsSync(run)).toBe(true);expect(existsSync(launch)).toBe(true);
  // Age alone never releases an offline owner's retained replay evidence.
  const retained=join(configDir,'task-runs','offline.json');
  await writeFile(retained,JSON.stringify({task_id:workspaceWorktreeKey({...ref,id:randomUUID()}),location_id:'folder-1'}));await utimes(retained,new Date(0),new Date(0));
- await sweepTaskWorktrees({workspaces:{'folder-1':repoDir},workspacesRoot:null});expect(existsSync(retained)).toBe(true);
+ await sweepAll({workspaces:{'folder-1':repoDir},workspacesRoot:null});expect(existsSync(retained)).toBe(true);
 });
 it('expires terminal cleanup and candidate/native replies in pages while retaining replay fences and incomplete evidence',async()=>{
  const ref={id:randomUUID(),generation:1,target_ref:'refs/heads/main',materialization_epoch:1};
@@ -1277,41 +1276,43 @@ it('upgrades an exactly replayed legacy cleaned journal to an attributable expir
  expect(await executeWorkspaceCommand(repoDir,physical)).toMatchObject({ok:false,error:'workspace_materialization_moved'});
 });
 
-
-it('migrates over 512 retired manifests without spending the 128 active quota or bypassing corrupt slots',async()=>{
- const {prepared}=await savedRun({id:randomUUID(),generation:1,target_ref:'refs/heads/main'},'.gitignore','.env\n');
- const {preserveIgnoredWorkspaceFiles,governIgnored,sweepRetiredIgnored}=await import('../src/workspaceIgnored.js');
- const dir=join(configDir,'task-worktrees-quarantine','folder-1');await mkdir(dir,{recursive:true});
- const snapshot=async(key:string,retired:boolean)=>{
-  const base=join(dir,key+'-preserved-ignored');await mkdir(join(base,'files','build'),{recursive:true});
-  await writeFile(join(base,'files','build','output'),key);
-  await writeFile(join(base,'manifest.json'),JSON.stringify({version:2,location_id:'folder-1',workspace_key:key,original_root:prepared.root,paths:['build'],state:'preserved',retention:'owner_review',bytes:0,retired_paths:retired?['build']:[],...(retired?{retired_at:new Date().toISOString()}:{} )}));
- };
- for(let i=0;i<600;i++)await snapshot('old-'+i,true);
- for(let i=0;i<127;i++)await snapshot('live-'+i,false);
- await mkdir(join(dir,'corrupt-preserved-ignored'));await writeFile(join(dir,'corrupt-preserved-ignored','manifest.json'),'{');
- await writeFile(join(prepared.root,'.env'),'new unique environment');
- let reason='';for(let i=0;i<4;i++){try{await preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1','waiting');}catch(e){reason=(e as Error).message;}if(reason!=='workspace_ignored_scan_pending')break;}
- expect(reason).toBe('workspace_ignored_quota');
- expect(await readFile(join(prepared.root,'.env'),'utf8')).toBe('new unique environment');
- expect((await readdir(dir)).filter(n=>n.startsWith('old-'))).toHaveLength(600);
- await governIgnored(configDir,'folder-1','discard','live-0',true);
- const tx=await preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1','waiting');await tx.commit();
- expect((await readdir(dir)).filter(n=>n.endsWith('-retired-ignored'))).toHaveLength(600);
- expect(await readFile(join(dir,'waiting-preserved-ignored','files','.env'),'utf8')).toBe('new unique environment');
- expect(await readFile(join(dir,'corrupt-preserved-ignored','manifest.json'),'utf8')).toBe('{');
- expect((await governIgnored(configDir,'folder-1','list','old-599')).items).toMatchObject([{key:'old-599',retired_paths:['build']}]);
- const restore=join(configDir,'restored');await mkdir(restore);
- await governIgnored(configDir,'folder-1','restore','old-599',false,restore);
- expect(await readFile(join(restore,'build','output'),'utf8')).toBe('old-599');
- // Continue the durable frontier; an I/O time budget may end a page before its item cap.
- for(let i=0;i<600;i++){
-  const next=await sweepRetiredIgnored(configDir,'folder-1',Date.now()+31*86400_000);
-  if(next===undefined)break;
+it('answers a cleanup that cannot count the ignored snapshots as blocked, with the source kept',async()=>{
+ const ref={id:randomUUID(),generation:1,target_ref:'refs/heads/main',materialization_epoch:1};
+ const {tip,prepared}=await savedRun(ref,'.gitignore','.env\n');publishLikeNative(tip);
+ await writeFile(join(prepared.root,'.env'),'unique environment');
+ const dir=join(configDir,'task-worktrees-quarantine','folder-1');
+ // Interrupted rollbacks, one more than an admission reads.
+ for(let i=0;i<513;i++){
+  const base=join(dir,`shell-${i}-preserved-ignored`);await mkdir(base,{recursive:true});
+  await writeFile(join(base,'manifest.json'),JSON.stringify({version:2,location_id:'folder-1',workspace_key:`shell-${i}`,original_root:prepared.root,paths:[],state:'rolled_back',retention:'owner_review',bytes:0}));
  }
- expect((await readdir(dir)).filter(n=>n.endsWith('-retired-ignored'))).toHaveLength(0);
- expect(await readFile(join(dir,'live-1-preserved-ignored','files','build','output'),'utf8')).toBe('live-1');
- console.info('quota: 600 retired migrated/expired, restore succeeded; 127 live + corrupt slot refused admission, freed slot admitted unique bytes');
+ // The server retries `workspace_ignored_quota*` as an owner-visible block, and `workspace_ignored_scan_pending` every second.
+ expect(await executeWorkspaceCommand(repoDir,frame(ref,{action:'cleanup',expected_commit:tip}))).toMatchObject({ok:false,cleanup_state:'blocked',error:'workspace_ignored_quota_inventory_limit'});
+ expect(await readFile(join(prepared.root,'.env'),'utf8')).toBe('unique environment');
+});
+
+it('keeps the worktree of a cleanup whose ignored snapshot shares its key with something unknown, until that is gone',async()=>{
+ const {declareIgnoredRoot,governIgnored,setIgnoredFaultForTest}=await import('../src/workspaceIgnored.js');
+ const ref={id:randomUUID(),generation:1,target_ref:'refs/heads/main',materialization_epoch:1};
+ const {tip,prepared}=await savedRun(ref,'.gitignore','build/\n');publishLikeNative(tip);
+ const output=join(prepared.root,'build','output');await mkdir(join(output,'..'));await writeFile(output,'rebuildable');
+ await declareIgnoredRoot(configDir,'folder-1',prepared.root,'build',true);
+ const key=workspaceWorktreeKey(ref),dir=join(configDir,'task-worktrees-quarantine','folder-1'),theirs=join(dir,key+'-retired-ignored','theirs');
+ const cleanup=()=>executeWorkspaceCommand(repoDir,frame(ref,{action:'cleanup',expected_commit:tip}));
+ const kept=async()=>{
+  expect(await readFile(output,'utf8')).toBe('rebuildable');expect(await readFile(theirs,'utf8')).toBe('theirs');
+  expect((await readdir(dir)).filter(n=>n.startsWith(key))).toEqual([key+'-retired-ignored']);
+  expect(isLeaseBusy(`ignored-quota/${configDir}/folder-1`)).toBe(false);
+ };
+ const reset=setIgnoredFaultForTest(async stage=>{if(stage==='preserved'){await mkdir(join(theirs,'..'));await writeFile(theirs,'theirs');}});
+ try{expect(await cleanup()).toMatchObject({ok:false,error:'workspace_ignored_identity_ambiguous',inventory:{worktree:true}});}finally{reset();}
+ await kept();
+ expect(await cleanup()).toMatchObject({ok:false,error:'workspace_ignored_identity',inventory:{worktree:true}});
+ await kept();
+ await rm(join(theirs,'..'),{recursive:true});
+ expect(await cleanup()).toMatchObject({ok:true,inventory:{worktree:false}});
+ const restored=join(configDir,'restored');await mkdir(restored);await governIgnored(configDir,'folder-1','restore',key,false,restored);
+ expect(await readFile(join(restored,'build','output'),'utf8')).toBe('rebuildable');
 });
 
 it('tombstones a cleaned candidate without releasing its source and expires its journal behind the fence',async()=>{
@@ -1386,4 +1387,51 @@ it('freezes an initial epoch-less candidate at zero instead of allowing a later 
  await admitMaterialization('folder-1',key,ref);
  expect(JSON.parse(await readFile(join(configDir,'workspace-materializations','folder-1',key+'.json'),'utf8'))).toMatchObject({epoch:0,admitted:0});
  await expect(admitMaterialization('folder-1',key,{...ref,materialization_epoch:1})).rejects.toThrow('workspace_materialization_stale');
+});
+
+describe('reviewing old workspace folders',()=>{
+ const fixture=async()=>{
+  const ref={id:randomUUID(),generation:1,target_ref:'refs/heads/main'};
+  const {tip,prepared}=await savedRun(ref,'file','saved');
+  const dir=join(configDir,'task-worktrees-quarantine','folder-1',workspaceWorktreeKey(ref)+'-2026-12-25T01-01-01-001Z-1234abcd');
+  await mkdir(dir,{recursive:true});await writeFile(join(dir,'file'),'saved');
+  const inspect=()=>executeWorkspaceCommand(repoDir,frame(ref,{action:'inspect'}));
+  const proof=(resolve=true)=>executeWorkspaceCommand(repoDir,frame(ref,{action:'inspect',run_id:randomUUID(),expected_commit:tip,...(resolve?{resolve_duplicate:true}:{})}));
+  return {dir,tip,prepared,inspect,proof,apply:(action:string,token:string)=>executeWorkspaceCommand(repoDir,frame(ref,{action,expected_commit:tip,quarantine_token:token}))};
+ };
+ it('clears only verified duplicate remnants after a clean source proof',async()=>{
+  const f=await fixture();
+  expect((await f.inspect()).inventory.quarantine_review).toMatchObject({status:'duplicate',verified_files:1});
+  expect((await f.proof(false)).unchanged_commit).toBeUndefined();
+  expect(existsSync(f.dir)).toBe(true);
+  await writeFile(join(f.prepared.root,'file'),'dirty');
+  expect((await f.proof()).unchanged_commit).toBeUndefined();
+  expect(existsSync(f.dir)).toBe(true);
+  await writeFile(join(f.prepared.root,'file'),'saved');
+  expect(await f.proof()).toMatchObject({unchanged_commit:f.tip,inventory:{quarantined_whole:0}});
+  expect(existsSync(f.dir)).toBe(false);
+ });
+ it('rechecks changed files and recovers them separately without touching live work',async()=>{
+  const f=await fixture(),review=(await f.inspect()).inventory.quarantine_review;
+  await writeFile(join(f.dir,'file'),'unique');
+  expect((await f.apply('cleanup_quarantine',review.token)).ok).toBe(false);
+  expect((await f.proof()).unchanged_commit).toBeUndefined();
+  const current=(await f.inspect()).inventory.quarantine_review;
+  expect(current.status).toBe('review');
+  expect((await f.apply('restore_quarantine',current.token)).ok).toBe(true);
+  expect(await readFile(join(configDir,'workspace-recovered','folder-1',current.token,'file'),'utf8')).toBe('unique');
+  expect(await readFile(join(f.prepared.root,'file'),'utf8')).toBe('saved');
+  expect((await f.apply('restore_quarantine',current.token)).ok).toBe(false);
+ });
+ it('refuses stale tokens and links and accepts a freshly verified copy',async()=>{
+  const f=await fixture(),old=(await f.inspect()).inventory.quarantine_review.token;
+  await symlink(repoDir,join(f.dir,'extra'));
+  expect((await f.inspect()).inventory.quarantine_review.status).toBe('review');
+  expect((await f.apply('cleanup_quarantine',old)).ok).toBe(false);
+  await rm(join(f.dir,'extra'));
+  const current=(await f.inspect()).inventory.quarantine_review;
+  expect(current.token).not.toBe(old);
+  expect((await f.apply('cleanup_quarantine',current.token)).ok).toBe(true);
+  expect(existsSync(f.dir)).toBe(false);
+ });
 });

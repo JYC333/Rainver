@@ -1,18 +1,19 @@
+import { runAsWork } from "../../db/admission.js";
 import type { JobWorker } from "./worker.js";
 import { waitForJobWake, wakeJobWorkers } from "./wakeSignal.js";
 import type { RunRecoveryLoop } from "./runRecoveryLoop.js";
 import { JobReceiptConfirmationError } from "./settleReceipt.js";
 
-/** Stops admitting work and recovery before waiting for both loops to drain. */
+/** Stops admitting work and recovery and tells running handlers, before waiting for both loops to drain. */
 export function startJobWorkerLoops(
-  runBusiness: (stopped: () => boolean) => Promise<void>,
+  runBusiness: (stopped: () => boolean, stopping: AbortSignal) => Promise<void>,
   recovery: Pick<RunRecoveryLoop, "start" | "stop">,
 ): () => Promise<void> {
-  let stopped = false;
+  const stopping = new AbortController();
   recovery.start();
-  const business = runBusiness(() => stopped);
+  const business = runBusiness(() => stopping.signal.aborted, stopping.signal);
   return async () => {
-    stopped = true;
+    stopping.abort();
     wakeJobWorkers();
     const results = await Promise.allSettled([business, recovery.stop()]);
     for (const result of results) {
@@ -26,6 +27,7 @@ export async function runJobWorkerPool(
   workers: readonly (Pick<JobWorker, "processOne"> & Partial<Pick<JobWorker, "wakeGroup" | "acceptsJob">>)[],
   options: {
     stopped: () => boolean;
+    stopping?: AbortSignal;
     pollIntervalMs: number;
     postWakeRecheckMs: number;
     log?: { warn: (message: string) => void; error: (message: string) => void };
@@ -41,7 +43,7 @@ export async function runJobWorkerPool(
     let idleWaitMs = options.pollIntervalMs;
     while (!options.stopped()) {
       try {
-        const result = await worker.processOne(type => wakeJobWorkers(type, pool));
+        const result = await runAsWork("job", () => worker.processOne(type => wakeJobWorkers(type, pool), options.stopping));
         if (result.status === "idle" && !options.stopped()) {
           const wake = await wait(idleWaitMs);
           idleWaitMs = wake === "signalled" ? options.postWakeRecheckMs : options.pollIntervalMs;

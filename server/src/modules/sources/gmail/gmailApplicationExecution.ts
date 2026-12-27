@@ -1,3 +1,4 @@
+import { gmailSetupSummary, applicationUpdatesCardSummary } from "./gmailCardText.js";
 /**
  * The Agent and model an application-update automation runs on, chosen by the mailbox owner on its card (ADR 0036).
  *
@@ -448,7 +449,7 @@ async function assertProjectAccess(db: Queryable, actor: OperationActor, part: G
 async function assertCardScopeCurrent(db: Queryable, actor: OperationActor, part: GmailDigestProposalPayload): Promise<void> {
   await assertProjectAccess(db, actor, part);
   // Imported when needed: the digest module imports this one.
-  const { gmailDigestConversationAdmits } = await import("./gmailDigests.js");
+  const { gmailDigestConversationAdmits } = await import("./gmailDigestRunAdmission.js");
   const shared = part.shared_conversation === true;
   const conversation = await gmailDigestConversationAdmits(db, { spaceId: actor.space_id, ownerUserId: actor.on_behalf_of_user_id!, projectId: part.project_id, sessionId: part.session_id, ownerOnly: !shared });
   if (!conversation || (shared && (!conversation.roomId || !gmailCardAudienceCovers(part.audience, conversation.readers))))
@@ -489,7 +490,6 @@ async function changesExisting(_db: Queryable, part: GmailDigestProposalPayload)
 
 /** The card's text for an application part as it stands, and for a combined card the whole card with that part. */
 async function cardSummaries(db: Queryable, card: Card, part: GmailDigestProposalPayload): Promise<{ part: string; card: string }> {
-  const { applicationUpdatesCardSummary } = await import("./gmailApplicationUpdates.js");
   const { applicationDailyCheck, sameDailyCheck } = await import("./gmailApplicationCatchUp.js");
   const partText = applicationUpdatesCardSummary({
     mailbox_email: part.mailbox_email, effects: part.effects ?? [], include_sent: part.include_sent, project_contacts: part.project_contacts, correspondence_progress: part.correspondence_progress, binding: part.runtime_binding ?? null, change: await changesExisting(db, part), audience: part.audience ?? null,
@@ -497,11 +497,10 @@ async function cardSummaries(db: Queryable, card: Card, part: GmailDigestProposa
     schedule: { check: applicationDailyCheck(part), changed: part.replaces_fallback_check !== undefined ? !sameDailyCheck(part.replaces_fallback_check, applicationDailyCheck(part)) : !part.replaces_digest_id && !!part.local_time },
   });
   if (card.kind === "digest") return { part: partText, card: partText };
-  const { gmailSetupSummary } = await import("./gmailSetupProposal.js");
   const lines = card.payload.parts.map((entry) => entry.kind === "application" ? partText : entry.card_summary ?? null);
   // A combined card drafted before its parts kept their lines cannot be redrawn; it is drafted again instead.
   if (lines.some((line) => line === null)) throw new OperationRefusal(409, "gmail", "This card cannot be changed here. Ask for a new one in conversation.", { code: "gmail_card_outdated" });
-  return { part: partText, card: gmailSetupSummary({ onDemandRead: card.payload.on_demand_read, mailboxEmail: card.payload.mailbox_email, partLines: lines as string[], reused: card.payload.reused, audience: card.payload.audience }) };
+  return { part: partText, card: gmailSetupSummary({ onDemandRead: card.payload.on_demand_read, projectResults: card.payload.project_results, mailboxEmail: card.payload.mailbox_email, partLines: lines as string[], reused: card.payload.reused, audience: card.payload.audience }) };
 }
 
 const scopeFor = (actor: OperationActor, part: GmailDigestProposalPayload): ApplicationExecutionScope =>

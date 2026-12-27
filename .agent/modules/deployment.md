@@ -116,10 +116,21 @@ user (`0755`). Cropped server, web and sandbox-runner dependency layers copy
 `tools/typescript/prepareIncremental.mjs` before their first library
 build, since workspace-library prebuild hooks resolve it from the repository
 root. Only the server/web layers omit Host wrapper packages, so their workspace
-install lifecycle skips Host preparation; sandbox-runner retains its ACP
-preparation tools and wrappers. Host release packs explicitly run the shared Claude
-compatibility preparation after `pnpm deploy`, which otherwise recopies pristine
-package-store files.
+install lifecycle skips Host preparation. The sandbox-runner image installs the
+ACP adapters from `packages/host-adapters`, selected by
+`RAINVER_HOST_ADAPTER_ROOT`, with production dependencies only and without the
+vendor binaries those packages list as optional: a managed Run points its adapter
+at the managed native CLI. This is the selection the Host release packs make. Both
+explicitly run the shared Claude compatibility preparation after installing;
+`pnpm deploy` otherwise recopies pristine package-store files. The image build
+loads the daemon CLI and resolves both adapters as the runtime user.
+
+The three images install through one BuildKit cache mount (`rainver-pnpm`). It
+holds the package downloads and pnpm's record that the lockfile passed the
+supply-chain check, so an unchanged lockfile is checked against the registry once
+rather than in every install stage. No image stage installs a compiler; `ssh2`,
+present for testcontainers, uses its JavaScript implementation there. A dependency
+that needs a native build must bring its toolchain to `pnpm-base`.
 
 The bundled deployer is a separate privileged sidecar with docker.sock, `ops/` mounted
 read-only, and the instance mode root mounted at its host path. docker.sock alone is
@@ -423,7 +434,10 @@ block every later update.
   WebSocket set `gzip off`, so authenticated responses that reflect request
   input are never compressed. The image's own `nginx.conf` leaves gzip off;
   before this, every JS and CSS response, including the service worker's
-  precache, went out uncompressed (`apps/web/nginx.conf`).
+  precache, went out uncompressed (`apps/web/nginx.conf`). WebAssembly is
+  compressed too. `gzip_proxied any` and `gzip_http_version 1.0` keep this true
+  behind a reverse proxy that adds `Via` or speaks HTTP/1.0 to this nginx;
+  without them such a proxy received every file uncompressed.
 - A `map` in `apps/web/nginx.conf` adds `'wasm-unsafe-eval'` to the CSP of the
   offline Notes SQLite worker script only. It matches the request path, so the
   current build and the retained previous build are covered alike. A proxy in
@@ -506,6 +520,40 @@ It passes when the pre-migration dump appears under the host mode root's `db/dum
 and the one-shot server container starts with the instance's own `.server.env` — that is,
 when the container resolved the same directories the host daemon did.
 
+## Checking the path a remote browser uses
+
+What a remote browser gets also depends on the reverse proxy, VPN or tunnel in
+front of this nginx. Rainver works over HTTP/1.1, HTTP/2 and HTTP/3 and does
+not require any of them. Measure from the remote machine, with the address the
+browser uses; nothing here changes the instance.
+
+```bash
+SITE=https://rainver.example.internal
+# Negotiated protocol, connection and first-byte times.
+curl -sS -o /dev/null -w 'HTTP/%{http_version} connect=%{time_connect}s tls=%{time_appconnect}s first-byte=%{time_starttransfer}s\n' "$SITE/version.json"
+# A static file: expect content-encoding, immutable caching and Vary.
+ASSET=$(curl -sS "$SITE/" | grep -o '/assets/app-[^"]*\.js' | head -1)
+curl -sS -o /dev/null -D - -H 'Accept-Encoding: gzip, br, zstd' "$SITE$ASSET" | grep -iE '^(HTTP|content-encoding|cache-control|vary)'
+# A private API answer: expect 401 and no content-encoding.
+curl -sS -o /dev/null -D - -H 'Accept-Encoding: gzip, br, zstd' "$SITE/api/v1/me" | grep -iE '^(HTTP|content-encoding)'
+# A stream: a comment line must appear within 20 s, not when the request ends.
+curl -sSN --max-time 25 -H 'Accept: text/event-stream' "$SITE/web-release/stream"
+```
+
+- The browser's own answer is in its developer tools: Network, Protocol column
+  (`http/1.1`, `h2`, `h3`). `curl` may negotiate a different one.
+- Browsers use HTTP/2 only over HTTPS. Over HTTP/1.1 a browser opens at most six
+  connections per origin for all tabs, and each open live stream holds one. All
+  tabs of one account together keep at most four: alerts, Project updates, the
+  release signal and one reply under way
+  ([Product Shell](product-shell.md#connections-shared-by-the-tabs-of-a-browser)).
+  If the operator already terminates TLS at the proxy, enabling HTTP/2 there helps
+  first loads and removes that limit; this nginx stays on plain HTTP behind it.
+- A proxy may compress static files itself. It must not compress `/api/`, the
+  host WebSocket or `/web-release/stream`, and must not buffer streams.
+- A sign-in proxy answers these requests with its own page. Run them with its
+  session cookie or from inside its boundary.
+
 ## Web release notification
 
 Production and test serve the frontend image through Nginx. Replacing that
@@ -532,8 +580,8 @@ requires an explicit `Accept: text/event-stream` for admission and allows
 the API path combined. Excess requests get a retryable 503. A disconnect or
 server drain releases the slot and timer. The budget uses no address or
 client-supplied identity, so clients sharing a proxy or NAT share the instance
-budget without an address-specific quota. One visible tab uses one slot and
-two Nginx connections (downstream and upstream). At saturation the release
+budget without an address-specific quota. The visible tabs of one browser share
+one slot and two Nginx connections (downstream and upstream). At saturation the release
 watcher still checks the manifest when entering the foreground and backs off
 its stream retries. Health probes should use the health route. Ordinary SSE
 and requests are outside this release-stream budget.

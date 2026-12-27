@@ -2,14 +2,14 @@ import type {OperationActor} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {bodyWithheld} from '../access/contentAccessTypes.js';
-import {loadAuthorizedCurrentContextMessage} from '../runtimeContext/productionAcquisition.js';
+import {loadAuthorizedCurrentContextMessage} from '../runtimeContext/currentMessageRead.js';
 import {visibleMessagePathSql,nonSupersededMessageSql} from '../sessions/messagePath.js';
 
 /** Resolve provenance, never infer semantic approval from matching text.
- * Reviewed closure may continue the same person's earlier visible instruction;
+ * Reviewed closure and parallel clones may continue the same person's earlier visible instruction;
  * other callers (publication) require the current canonical message. Neither
  * accepts assembled context, assigned_task, attachments or assistant quotes. */
-export async function workspaceClosureRequest(db:Queryable,actor:OperationActor,quote:string,allowEarlierMessages=false){
+export async function workspaceClosureRequest(db:Queryable,actor:Pick<OperationActor,'space_id'|'run_id'|'on_behalf_of_user_id'>,quote:string,allowEarlierMessages=false){
  if(!actor.run_id||!actor.on_behalf_of_user_id)return null;
  const run=await new PgRunRepository(db).getVisibleRun(actor.space_id,actor.on_behalf_of_user_id,actor.run_id);
  if(!run||bodyWithheld(run.effective_access_level)||run.trigger_origin!=='manual'

@@ -6,7 +6,7 @@ import { seedSpaceOwnerProject, seedRun } from './support/domainSeeds.js';
 import { insertProposalRow } from '../src/modules/proposals/reviewPackets.js';
 import { PgProposalApplyService } from '../src/modules/proposals/applyService.js';
 import { operationTransaction } from '../src/db/operationTransaction.js';
-import { loadConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 
 const db = useTestDatabase(import.meta.filename);
 const space = randomUUID(), owner = randomUUID(), project = randomUUID(), requester = randomUUID();

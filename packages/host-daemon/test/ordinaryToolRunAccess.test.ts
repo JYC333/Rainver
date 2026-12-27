@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,26 +10,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * Fault injection for the one branch a real process group cannot be made to
  * take on demand: `settleProcessGroup` failing. Test-only module mock; the
- * daemon has no switch for it.
+ * daemon has no switch for it. `next` is asked instead, once, and what it
+ * answers is waited for before the failure (`launchUnsettled`).
  */
-const settleControl = vi.hoisted(() => ({ failNext: false, gate: null as Promise<void> | null }));
+const settleControl = vi.hoisted(() => ({ next: null as (() => Promise<void>) | null }));
 vi.mock("../src/processGroup.js", async (importOriginal) => {
   const original = await importOriginal<typeof import("../src/processGroup.js")>();
   return {
     ...original,
-    settleProcessGroup: (...args: Parameters<typeof original.settleProcessGroup>) => {
-      if (!settleControl.failNext) return original.settleProcessGroup(...args);
-      settleControl.failNext = false;
-      // Optionally held, so a test can have something waiting when it fails.
-      const gate = settleControl.gate ?? Promise.resolve();
-      settleControl.gate = null;
-      return gate.then(() => Promise.reject(new Error("injected: process group state unreadable")));
+    settleProcessGroup: async (...args: Parameters<typeof original.settleProcessGroup>) => {
+      const { next } = settleControl;
+      if (!next) return original.settleProcessGroup(...args);
+      settleControl.next = null;
+      await next();
+      throw new Error("injected: process group state unreadable");
     },
   };
 });
 import { saveConfig } from "../src/config.js";
-import { handleLaunch, hasInFlightRuns, planStrictLaunch, runDirForTests, setEgressProxy, sweepStaleRunProfiles, withRuntimeKeyDrained } from "../src/execution.js";
+import { handleLaunch, hasInFlightRuns, planStrictLaunch, runDirForTests, setEgressProxy, sweepStaleRunProfiles, withRuntimeKeyDrained, type LaunchFrame } from "../src/execution.js";
+import { executeWorkspaceCommand } from "../src/executionWorkspace.js";
 import { startEgressProxy } from "../src/egressProxy.js";
+import * as gitDiff from "../src/gitDiff.js";
 import { connect } from "node:net";
 import { isLeaseBusy } from "../src/locationLease.js";
 import {
@@ -39,9 +41,11 @@ import {
   ordinaryAccountRoot,
 } from "../src/ordinaryToolAccounts.js";
 import { applyRunOrdinaryToolsEnv, prepareRunOrdinaryTools, resolvesWithin } from "../src/ordinaryToolRunAccess.js";
+import { TASK_BUSY } from "../src/taskWorktree.js";
 import { buildStrictNamespaceCommand } from "../src/strictNamespace.js";
 import { symlink } from "node:fs/promises";
-import { __clearOrdinaryToolVersionCache, handleOrdinaryToolAction, ordinaryToolsRoot } from "../src/ordinaryTools.js";
+import { __clearOrdinaryToolVersionCache, handleOrdinaryToolAction } from "../src/ordinaryTools.js";
+import { FAKE_LARK, installManagedLark, seedAccount } from "./support/managedLark.js";
 
 const A = "a".repeat(40);
 const B = "b".repeat(40);
@@ -53,37 +57,13 @@ let scratchCount = 0;
 const scratch = () => join(root, "run-scratch", String(++scratchCount));
 const daemonRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
-/**
- * A `/bin/sh` stand-in for lark-cli that works inside an empty-root namespace:
- * `refresh` rewrites a token file in the data directory the way the real CLI
- * persists a refreshed token, and `whoami` prints the configured user.
- */
-const FAKE_LARK = `#!/bin/sh
-case "$1" in
-  --version) echo "lark-cli version 1.0.99" ;;
-  refresh) n=$(cat "$LARKSUITE_CLI_DATA_DIR/token" 2>/dev/null || echo 0); echo $((n + 1)) > "$LARKSUITE_CLI_DATA_DIR/token" ;;
-  whoami) cat "\${LARKSUITE_CLI_CONFIG_DIR:-$HOME/.lark-cli}/user" 2>/dev/null || echo "(nobody)"; echo ;;
-  auth) while [ -e "$(dirname "$0")/logout-gate" ]; do sleep 0.05; done; echo '{"ok":true,"loggedOut":false,"reason":"not_configured"}' ;;
-  *) exit 2 ;;
-esac
-`;
-
-/** A Rainver-managed copy, as P1 promotes it. */
-async function installManagedLark() {
-  const dir = join(ordinaryToolsRoot(), "managed", "lark_cli", "1.0.99");
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "lark-cli"), FAKE_LARK);
-  await chmod(join(dir, "lark-cli"), 0o755);
-  await writeFile(join(dir, "manifest.json"), JSON.stringify({ tool_id: "lark_cli", version: "1.0.99", cmd: "lark-cli", installed_at: new Date().toISOString() }));
-  return dir;
-}
-
-async function seedAccount(key: string, user: string) {
-  const state = ordinaryAccountRoot("lark_cli", key);
-  await mkdir(join(state, "config"), { recursive: true });
-  await mkdir(join(state, "data"), { recursive: true });
-  await writeFile(join(state, "config", "user"), user);
-  await writeFile(join(state, "data", "token"), "0");
+/** The Host user's HOME, holding their own default lark-cli login, which no Run without a personal account may use. */
+async function hostDefaultLogin() {
+  const hostHome = join(root, "host-home");
+  await mkdir(join(hostHome, ".lark-cli"), { recursive: true });
+  await writeFile(join(hostHome, ".lark-cli", "user"), "HostOwner");
+  process.env.HOME = hostHome;
+  return hostHome;
 }
 
 beforeEach(async () => {
@@ -172,10 +152,17 @@ describe("ordinary tools in a Run", () => {
     await seedAccount(A, "Alice");
     await seedAccount(B, "Bob");
     await writeFile(join(configDir, "config.json"), "{\"token\":\"daemon-registration\"}");
+    await writeFile(join(configDir, "ordinary-tools", "registrations.json"), "{}");
+    const hostHome = await hostDefaultLogin();
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     const probe = async (key: string) => {
       const tools = (await prepareRunOrdinaryTools({ accounts: [{ tool_id: "lark_cli", account_key: key }] }, true, { scratchParent: scratch() }))!;
+      // The other person's state, the daemon's registration and file map, this account's HOME and the Host user's.
+      const hidden = [ordinaryAccountRoot("lark_cli", key === A ? B : A), join(configDir, "config.json"),
+        join(configDir, "ordinary-tools", "registrations.json"), join(ordinaryAccountRoot("lark_cli", key), "home"), hostHome];
+      // All there on the Host: what does not exist is absent from any Run.
+      expect(hidden.filter((path) => !existsSync(path))).toEqual([]);
       const runDir = join(root, "runs", key.slice(0, 4));
       await mkdir(join(runDir, "home"), { recursive: true });
       const plan = planStrictLaunch({
@@ -185,9 +172,7 @@ describe("ordinary tools in a Run", () => {
           'for p in "$@"; do if [ -e "$p" ]; then echo "visible:$p"; else echo "absent:$p"; fi; done',
           "env | grep -E '^(LARKSUITE_CLI_APP_SECRET|OPENCLAW|ANTHROPIC)' || echo no-ambient",
           'echo "home=$HOME"; command -v sh',
-        ].join("; "), "probe",
-        ordinaryAccountRoot("lark_cli", key === A ? B : A), join(configDir, "config.json"),
-        join(configDir, "ordinary-tools", "registrations.json"), join(ordinaryAccountRoot("lark_cli", key), "home"), join(homedir(), ".bashrc")],
+        ].join("; "), "probe", ...hidden],
         cwd: workspace, derivedEnv: {}, ambient: process.env,
         isolation: { sandbox_mode: "read_write", egress_profile: "none" }, egress: {},
         profileDir: null, loginHome: null, toolTree: null, runtimeRoot: daemonRoot,
@@ -202,14 +187,12 @@ describe("ordinary tools in a Run", () => {
         child.on("close", (code) => resolve({ code, out }));
       });
       tools.release();
+      expect(output.out.split("\n").slice(1, 1 + hidden.length)).toEqual(hidden.map((path) => `absent:${path}`));
       return output;
     };
     const alice = await probe(A);
     expect(alice.code).toBe(0);
-    const lines = alice.out.trim().split("\n");
-    expect(lines[0]).toBe("Alice");
-    // Bob's state, the daemon's registration and file map, Alice's account HOME and the Host user's HOME are absent.
-    expect(lines.slice(1, 6).every((line) => line.startsWith("absent:"))).toBe(true);
+    expect(alice.out.split("\n")[0]).toBe("Alice");
     expect(alice.out).toContain("no-ambient");
     expect(alice.out).toContain(`home=${join(root, "runs", "aaaa", "home")}`);
     // The refresh landed in Alice's own data directory, on the Host.
@@ -239,7 +222,7 @@ describe("ordinary tools in a Run", () => {
     const frames: Array<Record<string, unknown>> = [];
     await handleLaunch({
       run_id: "run-trusted", launch_id: "launch-trusted", workspace_location_id: "folder-1",
-      argv: ["sh", "-c", `lark-cli whoami; printenv LARKSUITE_CLI_APP_SECRET || echo no-secret; while [ -e ${gate} ]; do sleep 0.05; done`],
+      argv: ["sh", "-c", 'lark-cli whoami; printenv LARKSUITE_CLI_APP_SECRET || echo no-secret; while [ -e "$1" ]; do sleep 0.05; done', "sh", gate],
       ordinary_tools: { accounts: [{ tool_id: "lark_cli", account_key: A }] },
     }, (frame) => frames.push(frame as Record<string, unknown>), () => {});
     await expect.poll(() => frames.filter((frame) => frame.type === "output").map((frame) => frame.chunk).join("")).toContain("no-secret");
@@ -253,13 +236,6 @@ describe("ordinary tools in a Run", () => {
 });
 
 describe("review fixes", () => {
-  /** The Host user's own default lark-cli login, which no Run without a personal account may use. */
-  async function hostDefaultLogin() {
-    const hostHome = join(root, "host-home");
-    await mkdir(join(hostHome, ".lark-cli"), { recursive: true });
-    await writeFile(join(hostHome, ".lark-cli", "user"), "HostOwner");
-    process.env.HOME = hostHome;
-  }
   const whoami = (tools: Awaited<ReturnType<typeof prepareRunOrdinaryTools>>, command: string) => new Promise<string>((resolveRun) => {
     const child = spawn(command, ["whoami"], { env: applyRunOrdinaryToolsEnv({ ...process.env } as Record<string, string>, tools!) });
     let out = "";
@@ -341,7 +317,7 @@ describe("review fixes", () => {
     // The decision matches a real namespace that binds the stand-in root as a system root.
     const plan = buildStrictNamespaceCommand({
       command: "/bin/sh",
-      args: ["-c", `${join(sysroot, "bin", "jq")}; ${join(sysroot, "bin", "lark-cli")} --version || echo lark-unreachable; ${join(sysroot, "bin", "jq-hop")} || echo hop-unreachable`],
+      args: ["-c", '"$1/jq"; "$1/lark-cli" --version || echo lark-unreachable; "$1/jq-hop" || echo hop-unreachable', "sh", join(sysroot, "bin")],
       cwd: sysroot, home: join(root, "ns-home"), binds: [{ path: sysroot, access: "read_only" }],
       isolation: { sandbox_mode: "read_only", egress_profile: "none" }, env: { PATH: "/usr/bin:/bin" },
     });
@@ -384,7 +360,7 @@ describe("review fixes", () => {
     if (!existsSync("/usr/bin/bwrap")) return;
     const plan = buildStrictNamespaceCommand({
       command: "/bin/sh",
-      args: ["-c", `${join(sysroot, "usr", "local", "bin", "jq")} || echo bridge-unreachable; ${join(sysroot, "usr", "sbin", "jq")}`],
+      args: ["-c", '"$1/local/bin/jq" || echo bridge-unreachable; "$1/sbin/jq"', "sh", join(sysroot, "usr")],
       cwd: sysroot, home: join(root, "ns-home2"), binds: [{ path: sysroot, access: "read_only" }],
       isolation: { sandbox_mode: "read_only", egress_profile: "none" }, env: { PATH: "/usr/bin:/bin" },
     });
@@ -431,79 +407,83 @@ describe("review fixes", () => {
     expect(personal.env.LARKSUITE_CLI_DATA_DIR).toBe(join(ordinaryAccountRoot("lark_cli", A), "data"));
     personal.release();
   });
-
-  it("finishes nothing — diff, Location, run directory, complete, tool or account — until a background command the Run left behind has exited", async () => {
-    const managed = await installManagedLark();
-    await seedAccount(A, "Alice");
-    const workspace = join(root, "workspace");
-    await mkdir(workspace);
-    for (const args of [["init", "-q"], ["config", "user.email", "t@example.test"], ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "base"]]) {
-      execFileSync("git", args, { cwd: workspace });
-    }
-    // Receives the Run's diff upload, as the control plane would.
-    const uploads: string[] = [];
-    const server = createServer((request, response) => {
-      let body = "";
-      request.on("data", (chunk: Buffer) => { body += chunk.toString(); });
-      request.on("end", () => { if (request.url?.endsWith("/diff")) uploads.push(body); response.end("{}"); });
-    });
-    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
-    const port = (server.address() as { port: number }).port;
-    await saveConfig({ server_url: `http://127.0.0.1:${port}`, host_id: "host-1", trust: "trusted", token: "t", workspaces: { "folder-1": workspace } });
-    const alive = join(root, "background-alive");
-    // The runtime starts a command with redirected stdio and exits at once.
-    // Asked to stop, the command takes two seconds and writes into the
-    // workspace on its way out — a write the Run's diff must not miss.
-    const background = `( trap 'sleep 2; echo late > ${join(workspace, "late.txt")}; exit 0' TERM; touch ${alive}; while :; do lark-cli whoami >/dev/null; sleep 0.05; done ) </dev/null >/dev/null 2>&1 & echo started`;
-    const frames: Array<Record<string, unknown>> = [];
-    await handleLaunch({ run_id: "run-bg", launch_id: "launch-bg", workspace_location_id: "folder-1",
-      argv: ["sh", "-c", background], ordinary_tools: { accounts: [{ tool_id: "lark_cli", account_key: A }] } },
-    (frame) => frames.push(frame as Record<string, unknown>), () => {});
-    await expect.poll(() => frames.some((frame) => frame.type === "output" && String(frame.chunk).includes("started"))).toBe(true);
-    await expect.poll(() => existsSync(alive)).toBe(true);
-    await new Promise((resolveWait) => setTimeout(resolveWait, 500));
-    // The runtime has exited; its command has not. Everything is still held.
-    expect(frames.some((frame) => frame.type === "complete")).toBe(false);
-    expect(isLeaseBusy("folder-1")).toBe(true);
-    expect(existsSync(runDirForTests("run-bg"))).toBe(true);
-    expect(existsSync(join(workspace, "late.txt"))).toBe(false);
-    expect(await handleOrdinaryAccountRequest({ tool_id: "lark_cli", account_key: A, action: "logout" })).toMatchObject({ ok: false, error: "account_in_use_by_run" });
-    expect(await handleOrdinaryToolAction({ action: "remove", tool_id: "lark_cli", source: "managed" }, () => {})).toMatchObject({ ok: false, error: expect.stringMatching(/in use/) });
-    // Only once it has gone — its last write included — does the Run finish.
-    await expect.poll(() => frames.some((frame) => frame.type === "complete"), { timeout: 15_000 }).toBe(true);
-    expect(await readFile(join(workspace, "late.txt"), "utf8")).toBe("late\n");
-    expect(frames.find((frame) => frame.type === "complete")).toMatchObject({ exit_code: 0, error: null });
-    expect(isLeaseBusy("folder-1")).toBe(false);
-    expect(existsSync(runDirForTests("run-bg"))).toBe(false);
-    expect((await handleOrdinaryAccountRequest({ tool_id: "lark_cli", account_key: A, action: "logout" })).ok).toBe(true);
-    expect((await handleOrdinaryToolAction({ action: "remove", tool_id: "lark_cli", source: "managed" }, () => {})).ok).toBe(true);
-    // The diff the Run reported includes the write made after its runtime exited.
-    expect(uploads.some((body) => body.includes("late.txt"))).toBe(true);
-    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
-    expect(managed).toBeTruthy();
-  });
 });
 
 // Last in this file on purpose: what it checks is that nothing is released,
-// so its account, Location and tool lease stay held for the rest of this
-// worker. It uses its own account key, Location and run id.
+// so its account, Location, repository and tool lease stay held for the rest
+// of this worker. Each case uses its own Location, repository, runtime and run id.
 describe("a Run whose leftover processes cannot be confirmed stopped", () => {
+  /** How to end what a case began. It is ended also if the case fails, the last first, before the directories go. */
+  const ends: Array<() => unknown> = [];
+  afterEach(async () => {
+    const failed: unknown[] = [];
+    for (const end of ends.splice(0).reverse()) {
+      try { await end(); } catch (error) { failed.push(error); }
+    }
+    expect(failed, "what the case began has ended").toEqual([]);
+  });
+
+  /** Launches a Run on this trusted Host. `completed` answers with all its `complete` frames once there is one. */
+  async function launch(frame: LaunchFrame, letGo = () => {}) {
+    const completes: Array<Record<string, unknown>> = [];
+    const completed = async () => {
+      await expect.poll(() => completes.length, { timeout: 15_000 }).toBeGreaterThan(0);
+      return completes;
+    };
+    ends.push(() => { letGo(); return completed(); });
+    await handleLaunch(frame, (sent) => { if (sent.type === "complete") completes.push(sent as Record<string, unknown>); }, () => {});
+    return { completes, completed };
+  }
+
+  /**
+   * Launches one whose processes cannot be confirmed stopped, and answers when
+   * it asks whether they are: its own process has exited, and until `fail` it
+   * waits for that answer as an attempt that still uses its runtime.
+   */
+  async function launchUnsettled(frame: LaunchFrame) {
+    let asked = false, fail!: () => void;
+    const failing = new Promise<void>((resolve) => { fail = resolve; });
+    settleControl.next = () => { asked = true; return failing; };
+    const run = await launch(frame, () => { settleControl.next = null; fail(); });
+    await expect.poll(() => asked, { timeout: 15_000 }).toBe(true);
+    return { ...run, fail };
+  }
+
+  function repository(name: string) {
+    const directory = join(root, name);
+    execFileSync("git", ["init", "-q", directory]);
+    return directory;
+  }
+
+  /** A control plane that takes every upload; `uploads` says of which attempt each was. */
+  async function controlPlane() {
+    const uploads: Array<{ what: string; launch_id: unknown }> = [];
+    const server = createServer((request, response) => {
+      let body = "";
+      request.setEncoding("utf8").on("data", (chunk) => { body += chunk; }).on("end", () => {
+        const what = /\/(diff|outputs)$/.exec(request.url ?? "")?.[1];
+        if (what) uploads.push({ what, launch_id: JSON.parse(body).launch_id });
+        response.end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    ends.push(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+    return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, uploads };
+  }
+
   it("fails without snapshot, upload or cleanup, and keeps everything it holds", async () => {
     await installManagedLark();
     const key = "e".repeat(40);
     await seedAccount(key, "Erin");
-    const workspace = join(root, "workspace-fail");
-    await mkdir(workspace);
-    const requests: string[] = [];
-    const server = createServer((request, response) => { requests.push(request.url ?? ""); response.end("{}"); });
-    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
-    const port = (server.address() as { port: number }).port;
-    const workspaceB = join(root, "workspace-fail-b");
-    await mkdir(workspaceB);
-    await saveConfig({ server_url: `http://127.0.0.1:${port}`, host_id: "host-1", trust: "trusted", token: "t", workspaces: { "folder-fail": workspace, "folder-fail-b": workspaceB } });
+    const { url, uploads } = await controlPlane();
+    const [workspace, workspaceB, attached] = [repository("workspace-fail"), repository("workspace-fail-b"), repository("workspace-fail-attached")];
+    execFileSync("git", ["-c", "user.name=Person", "-c", "user.email=person@example.test", "commit", "-q", "--allow-empty", "-m", "initial"], { cwd: attached });
+    const execution_workspace = { id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", generation: 1 };
+    await saveConfig({ server_url: url, host_id: "host-1", trust: "trusted", token: "t", workspaces: { "folder-fail": workspace, "folder-fail-b": workspaceB, "folder-fail-attached": attached } });
     // A real egress proxy holding this Run's grant, as a strict Host's would.
     const proxy = await startEgressProxy(() => {});
-    setEgressProxy(proxy, `http://127.0.0.1:${port}`);
+    ends.push(() => { setEgressProxy(null); return proxy.close(); });
+    setEgressProxy(proxy, url);
     const grant = proxy.grant("run-unsettled", "default", { mode: "direct" });
     const refusedThroughGrant = () => new Promise<void>((resolveRefusal) => {
       const [host, proxyPort] = proxy.address.split(":");
@@ -517,16 +497,18 @@ describe("a Run whose leftover processes cannot be confirmed stopped", () => {
         socket.write(`CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
       });
     });
-    settleControl.failNext = true;
-    const frames: Array<Record<string, unknown>> = [];
-    await handleLaunch({ run_id: "run-unsettled", launch_id: "launch-unsettled", workspace_location_id: "folder-fail", runtime_key: "acp_fake",
-      argv: ["sh", "-c", "echo started; echo change > changed.txt"], ordinary_tools: { accounts: [{ tool_id: "lark_cli", account_key: key }] } },
-    (frame) => frames.push(frame as Record<string, unknown>), () => {});
-    await expect.poll(() => frames.some((frame) => frame.type === "complete"), { timeout: 15_000 }).toBe(true);
+    const snapshots = vi.spyOn(gitDiff, "captureWorkspaceDiff");
+    const kept = await launchUnsettled({ run_id: "run-unsettled", launch_id: "launch-unsettled", workspace_location_id: "folder-fail", runtime_key: "acp_fake",
+      argv: ["sh", "-c", "echo change > changed.txt"], workspace_access: [{ workspace_location_id: "folder-fail-attached", access_mode: "write", execution_workspace }], ordinary_tools: { accounts: [{ tool_id: "lark_cli", account_key: key }] } });
+    // Its runtime has exited, but that is no completion while its other processes are looked for.
+    expect(kept.completes).toEqual([]);
+    kept.fail();
     // A failure, never a success, and nothing pretends to be a finished Run.
-    expect(frames.find((frame) => frame.type === "complete")).toMatchObject({ exit_code: 1, error: expect.stringMatching(/could not be confirmed stopped/) });
-    await new Promise((resolveWait) => setTimeout(resolveWait, 300));
-    expect(requests.filter((url) => url.includes("/diff") || url.includes("/outputs"))).toEqual([]);
+    expect(await kept.completed()).toMatchObject([{ exit_code: 1, error: expect.stringMatching(/could not be confirmed stopped/),
+      execution_workspace_reports: [{ id: execution_workspace.id, workspace_location_id: "folder-fail-attached", launch_sequence: 1 }] }]);
+    // The server is told of the attachment's worktree, and still cannot save it while those processes may write there.
+    expect(await executeWorkspaceCommand(attached, { type: "execution_workspace_command", request_id: "request", operation_id: "operation", run_id: "run-unsettled", retain_branch: true, action: "checkpoint", launch_sequence: 1,
+      author: { name: "Agent", email: "agent@example.test" }, workspace: { kind: "location", workspace_location_id: "folder-fail-attached", execution_workspace } })).toMatchObject({ ok: false, error: TASK_BUSY });
     // Kept for recovery: the directory (also through a reconnect sweep), the Location, the tool and the account.
     expect(existsSync(runDirForTests("run-unsettled"))).toBe(true);
     await sweepStaleRunProfiles();
@@ -537,52 +519,43 @@ describe("a Run whose leftover processes cannot be confirmed stopped", () => {
     expect(await handleOrdinaryToolAction({ action: "remove", tool_id: "lark_cli", source: "managed" }, () => {})).toMatchObject({ ok: false, error: expect.stringMatching(/in use/) });
 
     // Its runtime cannot be replaced or removed underneath those processes; another can.
-    let replaced = false;
-    await expect(withRuntimeKeyDrained("acp_fake", 60_000, async () => { replaced = true; })).rejects.toThrow(/could not be confirmed stopped/);
-    expect(replaced).toBe(false);
-    let otherReplaced = false;
-    await withRuntimeKeyDrained("some_other_runtime", 1_000, async () => { otherReplaced = true; });
-    expect(otherReplaced).toBe(true);
+    const replace = vi.fn(async () => "replaced");
+    await expect(withRuntimeKeyDrained("acp_fake", 60_000, replace)).rejects.toThrow(/could not be confirmed stopped/);
+    expect(replace).not.toHaveBeenCalled();
+    expect(await withRuntimeKeyDrained("some_other_runtime", 1_000, replace)).toBe("replaced");
 
     // A later attempt of the same Run, elsewhere, finishes normally — and does
     // not revoke the grant or remove the directory the kept attempt still has.
-    const later: Array<Record<string, unknown>> = [];
-    await handleLaunch({ run_id: "run-unsettled", launch_id: "launch-unsettled-b", workspace_location_id: "folder-fail-b", runtime_key: "acp_other", argv: ["true"] },
-      (frame) => later.push(frame as Record<string, unknown>), () => {});
-    await expect.poll(() => later.some((frame) => frame.type === "complete"), { timeout: 15_000 }).toBe(true);
-    expect(later.find((frame) => frame.type === "complete")).toMatchObject({ exit_code: 0 });
+    const later = await launch({ run_id: "run-unsettled", launch_id: "launch-unsettled-b", workspace_location_id: "folder-fail-b", runtime_key: "acp_other", argv: ["true"] });
+    expect(await later.completed()).toMatchObject([{ exit_code: 0 }]);
     expect(existsSync(runDirForTests("run-unsettled"))).toBe(true);
     await refusedThroughGrant();
     // Still a live grant: the proxy recorded the refusal against this Run.
     expect(proxy.log("run-unsettled").length).toBeGreaterThan(0);
-    setEgressProxy(null);
-    await proxy.close?.();
-    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    // Of the two, only the later one took a snapshot and made uploads: it did so after all of the above, for
+    // which the kept one had its time as well.
+    expect({ snapshots: snapshots.mock.calls.map(([directory]) => directory), uploads })
+      .toEqual({ snapshots: [workspaceB], uploads: ["diff", "outputs"].map((what) => ({ what, launch_id: "launch-unsettled-b" })) });
   });
 
   it("refuses a runtime replacement that was already waiting when the attempt became kept", async () => {
     await installManagedLark();
-    const workspace = join(root, "workspace-race");
-    await mkdir(workspace);
-    await saveConfig({ server_url: "http://127.0.0.1:9", host_id: "host-1", trust: "trusted", token: "t", workspaces: { "folder-race": workspace } });
-    let openGate: () => void = () => {};
-    settleControl.gate = new Promise<void>((resolveGate) => { openGate = resolveGate; });
-    settleControl.failNext = true;
-    const frames: Array<Record<string, unknown>> = [];
-    await handleLaunch({ run_id: "run-race", launch_id: "launch-race", workspace_location_id: "folder-race", runtime_key: "acp_race",
-      argv: ["sh", "-c", "echo started; sleep 0.3"], ordinary_tools: { accounts: [] } },
-    (frame) => frames.push(frame as Record<string, unknown>), () => {});
-    await expect.poll(() => frames.some((frame) => frame.type === "output")).toBe(true);
-    // The drain starts while the attempt is still an active Run of this runtime…
-    let replaced = false;
-    const drain = withRuntimeKeyDrained("acp_race", 30_000, async () => { replaced = true; });
-    const outcome = drain.then(() => "replaced", (error: Error) => error.message);
-    // …and the attempt becomes kept (and stops counting as active) while it waits.
-    await new Promise((resolveWait) => setTimeout(resolveWait, 600));
-    openGate();
-    await expect.poll(() => frames.some((frame) => frame.type === "complete"), { timeout: 15_000 }).toBe(true);
-    expect(frames.find((frame) => frame.type === "complete")).toMatchObject({ exit_code: 1 });
+    await saveConfig({ server_url: "http://127.0.0.1:9", host_id: "host-1", trust: "trusted", token: "t", workspaces: { "folder-race": repository("workspace-race") } });
+    const run = await launchUnsettled({ run_id: "run-race", launch_id: "launch-race", workspace_location_id: "folder-race", runtime_key: "acp_race",
+      argv: ["true"], ordinary_tools: { accounts: [] } });
+    // The replacement starts while the attempt still uses this runtime. Nothing else runs before the call
+    // returns, so the one timer is its wait: it was let in, and found the attempt…
+    const replace = vi.fn(async () => {});
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const outcome = withRuntimeKeyDrained("acp_race", 30_000, replace).then(() => "replaced", (error: Error) => error.message);
+    const waits = timers.mock.calls.length;
+    timers.mockRestore();
+    ends.push(() => { run.fail(); return outcome; });
+    expect(waits).toBe(1);
+    // …which becomes kept, and stops counting as using it, during that wait.
+    run.fail();
+    expect(await run.completed()).toMatchObject([{ exit_code: 1 }]);
     expect(await outcome).toMatch(/could not be confirmed stopped/);
-    expect(replaced).toBe(false);
+    expect(replace).not.toHaveBeenCalled();
   });
 });

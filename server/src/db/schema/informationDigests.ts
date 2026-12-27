@@ -16,9 +16,8 @@ import {
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { interestTopics } from "./interestProfiles.js";
-import { projects } from "./projects.js";
+import { projects, sourceItems } from "./coreSchemaTables.js";
 import { automationRuns } from "./automations.js";
-import { sourceItems } from "./sources.js";
 import { sourceChannels } from "./sourceChannels.js";
 import { spaces } from "./spaces.js";
 

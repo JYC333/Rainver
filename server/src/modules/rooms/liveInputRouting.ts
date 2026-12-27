@@ -67,13 +67,15 @@ export async function hasPotentialRoomLiveInput(db: Queryable, spaceId: string, 
  * The Agent's active Runs in this conversation — its own turns and the ones
  * Rainver delegated to it — that this person may steer and that can take text:
  * a running turn whose live channel accepts input here, or a turn parked on
- * `agent.wait_for_results` whose resume will carry it.
+ * `agent.wait_for_results` whose resume will carry it. A message for the Agent
+ * never goes to one of its own clones: a clone has one task and no conversation.
  */
 export async function roomLiveInputCandidates(db: Queryable, identity: SpaceUserIdentity, roomId: string, sessionId: string, agentId: string): Promise<RoomLiveInputCandidate[]> {
   const rows = await db.query<{ id: string }>(
     `SELECT run.id FROM runs run
        JOIN agent_run_groups grp ON grp.id = run.run_group_id AND grp.space_id = run.space_id
       WHERE run.space_id = $1 AND grp.room_id = $2 AND run.session_id = $3 AND run.agent_id = $4
+        AND run.instructed_by_agent_id IS DISTINCT FROM run.agent_id
         AND run.execution_kind = 'agent' AND run.status IN ('running', 'waiting_for_dependency')
       ORDER BY run.created_at, run.id
       LIMIT 20`,

@@ -160,6 +160,11 @@ explicit `recordIteration` remains the only cognitive writer.
 
 Reads and adoption recheck full Thread, inherited Run, typed input, Source
 connection/item consent/retention, producing Run and Artifact permissions.
+The Artifact-origin walker and the call reader share the Source dependency
+checks in `researchCallSourceAccess.ts`. Channel connections use the canonical
+content row decision and registered policy guard with oversight disabled.
+The Artifact walker still checks all input Artifact bindings and cited evidence
+under the caller's existing database context.
 Report citations are resolved through the existing reference resolver; withheld
 sources do not leak through copied finding text. Agent tool returns separately
 resolve original Source provenance (including report/evidence/artifact inputs)
@@ -352,6 +357,11 @@ A denied leaf withholds derived content, while the current call's own authorized
 metadata and Stop retain their existing behavior. Malformed bindings/oversized
 graphs fail with a reconciliation conflict, not successful partial synthesis.
 The traversal is a read query, not another operation lifecycle or repair writer.
+
+The gate on every Artifact read (`researchArtifactReadableSql`) looks only at
+operations that record a research call, and tells `researchMetadataReadableSql`
+so (`hasCall`): the rule for operations without a call is then not written into
+a statement it could never decide.
 
 Model egress is separate from human read entitlement. Result egress reuses the
 same validated input-Artifact origin set and applies the existing per-operation
@@ -557,9 +567,12 @@ cover both strict keyed entry points.
 
 `research/evaluationJob.ts` owns the shared evaluate/provider-retry Job handler
 and the caller-transaction `requestRunJob` / `auditRunJob` admission helpers.
-`workerRuntime` registers the handler with the canonical jobs worker, and the
-operation runtime registers `research.strategy.evaluate` / `.retry`
-(`evaluationOperations.ts`). Their retained REST entries
+`server/src/composition/jobHandlers.ts` registers the handler for the canonical
+jobs worker. The core Job type catalog uses the same registration and exposes
+its name before plugin contributions. `server/src/composition/operationRegistrations.ts`
+collects `research.strategy.evaluate` / `.retry` from `evaluationOperations.ts`
+into the executor shared by HTTP, CLI and Agent dispatch for that configuration.
+Their retained REST entries
 (`POST /api/v1/research/query-strategies/evaluate` and
 `.../:strategyId/providers/:providerKey/retry`) use keyed OperationExecutor
 admission with domain authorization first and answer `202` with a content-free

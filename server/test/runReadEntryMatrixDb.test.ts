@@ -6,7 +6,7 @@ import { artifactsModule } from "../src/modules/artifacts/index.js";
 import { __setArtifactIdentityForTests } from "../src/modules/artifacts/routes.js";
 import { proposalsModule } from "../src/modules/proposals/index.js";
 import { __setProposalIdentityForTests } from "../src/modules/proposals/routes.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { seedProjectMainlineRoom, seedRun, seedSpaceMember } from "./support/domainSeeds.js";

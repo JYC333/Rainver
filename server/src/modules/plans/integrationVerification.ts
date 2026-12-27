@@ -1,5 +1,6 @@
 import type { Queryable } from "../routeUtils/common.js";
 import { runOutputResult } from "../runs/orchestrationResults.js";
+import { arrayValue, nonBlankStrings, objectValue, optionalString } from "../routeUtils/values.js";
 
 interface PlanIntegrationVerification {
   status: "passed" | "failed";
@@ -181,17 +182,17 @@ async function validateNodeOutput(client: Queryable, spaceId: string, row: PlanN
   const materialization = arrayValue(output.materialization);
   const reasons: string[] = arrayValue(output.materialization_errors).length > 0 ? ["materialization_errors_present"] : [];
   const artifactRefs = materialization.filter((item) => {
-    const value = recordValue(item);
+    const value = objectValue(item);
     return (value.status === "succeeded" || value.status === "warning") && value.kind === "artifact";
   });
   const proposalRefs = materialization.filter((item) => {
-    const value = recordValue(item);
+    const value = objectValue(item);
     return (value.status === "succeeded" || value.status === "warning") && ["proposal", "code_patch"].includes(String(value.kind));
   });
-  const artifactIds = stringArray(artifactRefs.map((item) => recordValue(item).artifact_id));
-  const proposalIds = stringArray(proposalRefs.map((item) => recordValue(item).proposal_id));
-  if (artifactRefs.some((item) => !stringValue(recordValue(item).artifact_id))) reasons.push("artifact_reference_missing");
-  if (proposalRefs.some((item) => !stringValue(recordValue(item).proposal_id))) reasons.push("proposal_reference_missing");
+  const artifactIds = nonBlankStrings(artifactRefs.map((item) => objectValue(item).artifact_id));
+  const proposalIds = nonBlankStrings(proposalRefs.map((item) => objectValue(item).proposal_id));
+  if (artifactRefs.some((item) => !optionalString(objectValue(item).artifact_id))) reasons.push("artifact_reference_missing");
+  if (proposalRefs.some((item) => !optionalString(objectValue(item).proposal_id))) reasons.push("proposal_reference_missing");
   const artifacts = artifactIds.length === 0 ? [] : (await client.query<{ id: string; artifact_type: string; title: string }>(
     `SELECT id, artifact_type, title FROM artifacts WHERE space_id = $1 AND run_id = $2 AND id = ANY($3::varchar[])`,
     [spaceId, row.run_id, artifactIds],
@@ -207,17 +208,17 @@ async function validateNodeOutput(client: Queryable, spaceId: string, row: PlanN
   }
   const outputRefCount = artifacts.length + proposals.length;
   if (!hasRequiredOutputs(row.required_outputs_json) && outputRefCount === 0) reasons.push("no_durable_output_reference");
-  if (materialization.some((item) => ["failed", "skipped"].includes(String(recordValue(item).status)))) reasons.push("materialization_item_not_successful");
+  if (materialization.some((item) => ["failed", "skipped"].includes(String(objectValue(item).status)))) reasons.push("materialization_item_not_successful");
   return { valid: reasons.length === 0, output_ref_count: outputRefCount, reasons: [...new Set(reasons)] };
 }
 
 function requiredOutputsSatisfied(required: unknown, artifacts: Array<{ artifact_type: string; title: string }>, proposals: Array<{ proposal_type: string }>, verificationPassed: boolean): boolean {
   if (required && typeof required === "object" && !Array.isArray(required)) {
-    const value = recordValue(required);
-    const artifactTypes = stringArray(value.artifact_types);
+    const value = objectValue(required);
+    const artifactTypes = nonBlankStrings(value.artifact_types);
     if (artifactTypes.length > 0) return artifactTypes.every((type) => artifacts.some((artifact) => artifact.artifact_type === type));
-    const title = stringValue(value.title);
-    const artifactType = stringValue(value.artifact_type ?? value.artifactType);
+    const title = optionalString(value.title);
+    const artifactType = optionalString(value.artifact_type ?? value.artifactType);
     if (title || artifactType) return artifacts.some((artifact) => (!title || artifact.title === title) && (!artifactType || artifact.artifact_type === artifactType));
     return verificationPassed;
   }
@@ -228,34 +229,18 @@ function requiredOutputsSatisfied(required: unknown, artifacts: Array<{ artifact
       if (item.startsWith("file:")) return verificationPassed;
       return artifacts.some((artifact) => artifact.title === item);
     }
-    const value = recordValue(item);
-    const type = stringValue(value.type ?? value.verifier_type ?? value.kind);
-    if (type === "artifact_exists") return artifacts.some((artifact) => (!stringValue(value.title) || artifact.title === value.title) && (!stringValue(value.artifact_type) || artifact.artifact_type === value.artifact_type));
-    if (type === "proposal_created") return proposals.some((proposal) => !stringValue(value.proposal_type) || proposal.proposal_type === value.proposal_type);
+    const value = objectValue(item);
+    const type = optionalString(value.type ?? value.verifier_type ?? value.kind);
+    if (type === "artifact_exists") return artifacts.some((artifact) => (!optionalString(value.title) || artifact.title === value.title) && (!optionalString(value.artifact_type) || artifact.artifact_type === value.artifact_type));
+    if (type === "proposal_created") return proposals.some((proposal) => !optionalString(value.proposal_type) || proposal.proposal_type === value.proposal_type);
     return verificationPassed;
   });
 }
 
 function hasRequiredOutputs(value: unknown): boolean {
-  return Array.isArray(value) ? value.length > 0 : Boolean(value && typeof value === "object" && !Array.isArray(value) && Object.keys(recordValue(value)).length > 0);
+  return Array.isArray(value) ? value.length > 0 : Boolean(value && typeof value === "object" && !Array.isArray(value) && Object.keys(objectValue(value)).length > 0);
 }
 
 function isNonOutputNode(kind: string): boolean {
   return kind === "approval_checkpoint" || kind === "integration";
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

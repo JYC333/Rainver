@@ -34,6 +34,8 @@ export const ACP_AGENT_STATE_BOUNDARIES: Readonly<Record<string, RuntimeStateBou
     shared_credential_env: "XDG_CONFIG_HOME",
   },
   "antigravity-acp": {
+    // Names the first of the CLI's two token files. A daemon that knows the
+    // second (its `antigravityLogin.ts`) handles both; an older one only this.
     env: { RAINVER_ANTIGRAVITY_STATE_DIR: ".gemini" },
     home_subdir: ".gemini/antigravity-cli",
     credential_file: "antigravity-oauth-token",

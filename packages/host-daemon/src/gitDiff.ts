@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runLocationGit } from "@rainver/folder-read";
 
-// The well-known SHA-1 hash of an empty tree, constant across every git
-// repository — the baseline for a repository with no commits yet.
+// The SHA-1 id of the empty tree: what `captureWorkspaceDiff` compares with
+// when it has no baseline and HEAD cannot be verified, as before a first commit.
 const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 async function isGitWorkTree(cwd: string): Promise<boolean> {
@@ -45,14 +45,14 @@ export async function captureWorkspaceTree(cwd: string, timeoutMs = 30_000, base
 }
 
 /**
- * The Run's bounded review artifact: a unified diff of what changed in the
- * working tree *during this Run*, from the tree captured before its process
- * started (`captureWorkspaceTree`) to the tree now. Without a baseline —
- * a launch that could not capture one — it falls back to the tree against
- * HEAD, which is every uncommitted change in the directory, not this Run's.
+ * A Run's bounded review artifact: a unified diff from its baseline to the
+ * working tree now. The baseline is the tree captured before its process
+ * started (`captureWorkspaceTree`), or its worktree's start commit. Without
+ * one it falls back to HEAD as it stands now: every uncommitted change in the
+ * directory, whoever made it, and none of the Run's own commits. The empty
+ * tree is the base only when HEAD cannot be verified either.
  *
- * Diff the tree captured before the process against the tree now. Do not
- * always `git diff HEAD` through the repository's own index: a later
+ * Do not always `git diff HEAD` through the repository's own index: a later
  * recipient's diff then repeats every earlier change and the person's
  * uncommitted edits, and the capture's `git reset` drops whatever the person
  * had staged. Oversized-file exclusion is not done here — git

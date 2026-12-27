@@ -1,8 +1,5 @@
 import type { ProjectOperation } from '../../types/api'
-
-function objectValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
-}
+import { objectValue } from '../../lib/values'
 
 function researchStageLabel(value: unknown): string {
   switch (value) {

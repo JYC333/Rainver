@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { HttpError } from "../routeUtils/common.js";
-import { READER_BODY_TEXT_LIMIT, READER_BODY_TEXT_MAX, readerPassage } from "../reader/passage.js";
+import { passageNumber, READER_BODY_TEXT_LIMIT, READER_BODY_TEXT_MAX, readerPassage } from "../reader/passage.js";
 import { MODEL_NARROWED } from "./personReadEntry.js";
 
 /**
@@ -30,14 +30,7 @@ export function rowTextWindow(query: Readonly<Record<string, string | undefined>
   const asked = ROW_TEXT_KEYS.some(key => query[key] !== undefined);
   if (!asked) return query[idQuery] ? { offset: 0, limit: READER_BODY_TEXT_LIMIT, version: null } : null;
   if (!query[idQuery]) throw new HttpError(422, `text_offset, text_limit and text_version read on one row: pass its ${idQuery}`);
-  const value = (name: string, fallback: number, min: number, max: number) => {
-    const raw = query[name];
-    if (raw === undefined || raw === "") return fallback;
-    const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
-    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new HttpError(422, `${name} must be a whole number from ${min} to ${max}`);
-    return parsed;
-  };
-  const offset = value("text_offset", 0, 0, Number.MAX_SAFE_INTEGER), limit = value("text_limit", READER_BODY_TEXT_LIMIT, 1, READER_BODY_TEXT_MAX);
+  const offset = passageNumber(query, "text_offset", 0, 0, Number.MAX_SAFE_INTEGER), limit = passageNumber(query, "text_limit", READER_BODY_TEXT_LIMIT, 1, READER_BODY_TEXT_MAX);
   const raw = query.text_version;
   const version = raw === undefined || raw === "" ? null : /^[0-9a-f]{32}$/.test(raw) ? raw : undefined;
   if (version === undefined) throw new HttpError(422, "text_version must be the text_version a previous passage gave, unchanged");

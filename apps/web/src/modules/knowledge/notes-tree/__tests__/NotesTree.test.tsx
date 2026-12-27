@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import type { ComponentProps } from 'react'
 import type { NoteCollection, NoteSummary } from '../../../../types/api'
 import NotesTree from '../NotesTree'
+import { ProjectDocuments } from '../ProjectDocuments'
 
 function makeCollection(overrides: Partial<NoteCollection> = {}): NoteCollection {
   return {
@@ -74,9 +75,9 @@ function renderTree({
   hoistRootId = null,
   onHoist = vi.fn(),
   canExitHoist = true,
-}: Partial<ComponentProps<typeof NotesTree>> = {}) {
+}: Partial<ComponentProps<typeof NotesTree>> = {}, docs: ComponentProps<typeof ProjectDocuments.Provider>['value'] = null) {
   const tree = (nextActiveNoteId = activeNoteId) => (
-    <NotesTree
+    <ProjectDocuments.Provider value={docs}><NotesTree
       collections={collections}
       notes={notes}
       selectedCollectionId={selectedCollectionId}
@@ -103,7 +104,7 @@ function renderTree({
       hoistRootId={hoistRootId}
       onHoist={onHoist}
       canExitHoist={canExitHoist}
-    />
+    /></ProjectDocuments.Provider>
   )
   const rendered = render(tree())
 
@@ -325,7 +326,7 @@ describe('NotesTree', () => {
     ])
   })
 
-  it('draws a note once per placement and marks the ones that appear more than once', () => {
+  it('draws a note once per placement and marks the ones that appear more than once', async () => {
     renderTree({
       collections: [
         makeCollection({ id: 'col-1', name: 'First' }),
@@ -346,8 +347,49 @@ describe('NotesTree', () => {
 
     const shared = screen.getAllByRole('button', { name: /Shared note/ })
     expect(shared).toHaveLength(2)
-    shared.forEach(row => expect(row).toHaveAttribute('title', 'Shared note · also in 1 other folder'))
-    expect(screen.getByRole('button', { name: 'Local note' })).toHaveAttribute('title', 'Local note')
+    fireEvent.focus(shared[0]!)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Shared note · also in 1 other folder')
+    fireEvent.blur(shared[0]!)
+    fireEvent.focus(screen.getByRole('button', { name: 'Local note' }))
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  it('shows a whole folder or note name on focus only while it is cut off', async () => {
+    const clip = (name: string, clipped: boolean) => {
+      const node = screen.getByText(name)
+      Object.defineProperty(node, 'clientWidth', { configurable: true, value: 100 })
+      Object.defineProperty(node, 'scrollWidth', { configurable: true, value: clipped ? 240 : 100 })
+      return node.closest('button')!
+    }
+    renderTree({ collections: [makeCollection({ name: 'A long folder name' })], notes: [makeNote({ title: 'A long note title' })] })
+    for (const name of ['A long folder name', 'A long note title']) {
+      const row = clip(name, false)
+      expect(row).not.toHaveAttribute('title')
+      fireEvent.focus(row)
+      expect(screen.queryByRole('tooltip')).toBeNull()
+      fireEvent.blur(row)
+      clip(name, true)
+      fireEvent.focus(row)
+      expect(await screen.findByRole('tooltip')).toHaveTextContent(name)
+      fireEvent.blur(row)
+      expect(screen.queryByRole('tooltip')).toBeNull()
+    }
+  })
+
+  it('names the root once, and offers the way back only from a focused folder', () => {
+    const collections = [
+      makeCollection({ id: 'col-project', name: 'Project Alpha', system_role: 'project', is_system: true }),
+      makeCollection({ id: 'col-papers', name: 'Papers', parent_id: 'col-project' }),
+    ]
+    const onHoist = vi.fn()
+    renderTree({ collections, hoistRootId: 'col-project', canExitHoist: false })
+    expect(screen.getAllByText('Project Alpha')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: /Exit focus/ })).toBeNull()
+    cleanup()
+    renderTree({ collections, hoistRootId: 'col-papers', onHoist })
+    expect(screen.getAllByText('Papers')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Exit focus on Papers' }))
+    expect(onHoist).toHaveBeenCalledWith(null)
   })
 
   it('offers "remove from this folder" only for a note that is in more than one', () => {
@@ -400,5 +442,52 @@ describe('NotesTree', () => {
     expect(screen.getByRole('button', { name: 'Projects' })).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByRole('button', { name: 'Project Alpha' })).toHaveAttribute('aria-disabled', 'false')
     expect(screen.getByRole('button', { name: 'Research' })).toHaveAttribute('aria-disabled', 'false')
+  })
+
+  describe('a Project’s documents', () => {
+    const at = (id: string, title: string, sort_order: number) => makeNote({ id, title, placements: [{ collection_id: 'docs', sort_order }] })
+    const notes = [at('top', '00. 我的总览', 0), at('lead', '10. 召回：方案总览', 1), at('dated', '261202-评审', 2), at('own', '10. 人写的笔记', 3), at('old', '95. 旧稿：早期方案', 4), { ...makeNote({ id: 'mine', title: '01. 个人清单' }), placements: [{ collection_id: 'col-1', sort_order: 0 }] }]
+    const known: Record<string, { key: string; label: string; current: boolean; folded: boolean }> = {
+      top: { key: 'project', label: 'About', current: false, folded: false }, lead: { key: 'stage:1', label: 'Recall', current: true, folded: false }, dated: { key: 'stage:1', label: 'Recall', current: true, folded: false }, old: { key: 'deprecated', label: 'Old', current: false, folded: true },
+    }
+    const docs = {
+      projectId: 'p1', folderId: 'docs', reviewCount: 0, openReview: vi.fn(), running: false, attention: null, menu: null, emptyPane: null, overview: null,
+      documentState: (id: string) => known[id] ? { number: { top: '00', lead: '10', old: '95' }[id] ?? null, nameOf: (title: string) => title.replace(/^(\d+\. |\d{6}-)/, ''), summaryOf: () => null, section: known[id]!, deprecated: id === 'old' } : null,
+    }
+    const collections = [makeCollection(), makeCollection({ id: 'docs', name: '项目文档' })]
+
+    it('are browsed by number and name under their stages, in the folder’s own order; other notes keep their titles', async () => {
+      const user = userEvent.setup({ delay: null })
+      renderTree({ collections, notes }, docs)
+      const names = ['About', '我的总览', 'Recall', '召回：方案总览', 'Other notes', '10. 人写的笔记', 'Old'].map(name => screen.getByText(name))
+      names.slice(1).forEach((node, index) => appearsBefore(names[index]!, node))
+      // The number is a column of its own: a document without one keeps it empty, and any other note has none.
+      const numberIn = (name: string) => screen.getByRole('button', { name }).querySelector('[data-document-number]')
+      expect(['00 我的总览', '10 召回：方案总览', '评审'].map(name => numberIn(name)?.textContent?.trim())).toEqual(['00', '10', ''])
+      expect(['10. 人写的笔记', '01. 个人清单'].map(numberIn)).toEqual([null, null])
+      fireEvent.contextMenu(screen.getByRole('button', { name: '10 召回：方案总览' }))
+      expect(screen.getByRole('menu', { name: /10 召回：方案总览/ })).toBeInTheDocument()
+      fireEvent.keyDown(document, { key: 'Escape' })
+      // What no longer holds stays folded until asked for; a stage can be folded too.
+      expect(screen.queryByText('旧稿：早期方案')).toBeNull()
+      await user.click(screen.getByRole('button', { name: 'Old', expanded: false }))
+      expect(screen.getByText('旧稿：早期方案')).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: /^Recall/, expanded: true }))
+      expect(screen.queryByText('召回：方案总览')).toBeNull()
+    })
+
+    it('never takes a folded document into a range selection, and always shows the open one', async () => {
+      const user = userEvent.setup({ delay: null })
+      const { onDeleteNotes, rerenderWithActiveNote } = renderTree({ collections, notes }, docs)
+      await user.click(screen.getByRole('button', { name: /^Recall/ }))
+      await user.click(screen.getByRole('button', { name: '00 我的总览' }))
+      await user.keyboard('{Shift>}')
+      await user.click(screen.getByRole('button', { name: '10. 人写的笔记' }))
+      await user.keyboard('{/Shift}')
+      fireEvent.keyDown(screen.getByRole('button', { name: '00 我的总览' }), { key: 'Delete' })
+      expect(vi.mocked(onDeleteNotes).mock.calls[0]![0].map(note => note.id)).toEqual(['top', 'own'])
+      rerenderWithActiveNote('old')
+      expect(screen.getByText('旧稿：早期方案')).toBeInTheDocument()
+    })
   })
 })

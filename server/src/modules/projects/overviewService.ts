@@ -2,7 +2,7 @@ import type { ServerConfig } from "../../config.js";
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { getDbPool } from "../../db/pool.js";
 import { assertProjectReadable } from "./access.js";
-import type { ProjectAttentionAudience } from "./attentionRegistry.js";
+import { ATTENTION_SHOWN, type ProjectAttentionAudience } from "./attentionRegistry.js";
 import { ProjectAttentionService } from "./attentionService.js";
 import { ProjectKernelService } from "./kernelService.js";
 import { listRunningProjectOperations } from "./runningOperations.js";
@@ -81,6 +81,6 @@ export class ProjectOverviewService {
           basis: "missing_published_brief_goal" as const,
           goal_or_problem: null,
         };
-    return { brief, definition_status: projectDefinition, attention: attention.slice(0, 20) };
+    return { brief, definition_status: projectDefinition, attention: attention.slice(0, ATTENTION_SHOWN) };
   }
 }

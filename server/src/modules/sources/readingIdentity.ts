@@ -12,7 +12,7 @@ export function readingIdentitySql(alias: string, family: string): string {
     THEN 'body:' || encode(sha256(convert_to(jsonb_build_array(${alias}.canonical_uri,${alias}.reading_body_hash)::text,'UTF8')),'hex')
     WHEN ${split} THEN 'item:' || ${alias}.id
     WHEN ${family}.shared_body THEN 'body:' || encode(sha256(convert_to(jsonb_build_array(${alias}.canonical_uri,${family}.sole_body)::text,'UTF8')),'hex')
-    ELSE ${readingFamilySql(alias)} END)`;
+    ELSE ${family}.family_key END)`;
 }
 /** NULL is an older writer: its own state timestamp decides whether a genuine
  * body transition occurred after that read. First extraction is revision zero. */

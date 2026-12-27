@@ -9,7 +9,7 @@ import {
   replyWithStructuredOutput,
   seedTestModelProvider,
 } from "./support/providerTaskFixture.js";
-import { buildJobHandlerRegistry } from "../src/modules/jobs/workerRuntime.js";
+import { buildJobHandlerRegistry } from "../src/composition/jobsWorker.js";
 import { __setProviderHttpClientForTests } from "../src/modules/providers/invocation/invocation.js";
 import { openAiChatResponse } from "./support/piAiHttp.js";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -19,7 +19,7 @@ import { loadConfig, type ServerConfig } from "../src/config.js";
 import { ProjectResearchOrchestrator } from "../src/modules/projectResearch/orchestrator.js";
 import { ProjectResearchSynthesisCoordinator } from "../src/modules/projectResearch/pipeline/synthesisCoordinator.js";
 import { ProjectOperationService } from "../src/modules/projects/projectOperationService.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { registerProjectResearchExecutionHandlers } from "../src/modules/projectResearch/executionRegistration.js";

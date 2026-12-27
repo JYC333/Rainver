@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { PoolClient } from "pg";
 import { PgArtifactRepository, type ArtifactPage } from "../src/modules/artifacts/repository.js";
@@ -86,13 +87,13 @@ describe("Artifact list snapshot (real Postgres)", () => {
     if (!db.available) return;
     for (let i = 0; i < 100; i += 1) await insertArtifact(db.pool);
     let queries = 0;
-    const page = await repository({
+    const page = await repository(composeDatabaseReadPort({
       async query<Row>(sql: string, params?: readonly unknown[]) {
         queries += 1;
         const result = await db.pool.query(sql, [...(params ?? [])]);
         return { rows: result.rows as Row[], rowCount: result.rowCount };
       },
-    }).listVisible(SPACE, OWNER, { limit: 100, offset: 0 });
+    })).listVisible(SPACE, OWNER, { limit: 100, offset: 0 });
     expect(page.items).toHaveLength(100);
     expect(page.items.every(row => row.content === null && row.has_inline_content)).toBe(true);
     expect(queries).toBe(2);
@@ -114,13 +115,13 @@ describe("Artifact list snapshot (real Postgres)", () => {
     const second = await insertArtifact(db.pool);
     await db.pool.query("UPDATE artifacts SET run_id=$1 WHERE id IN ($2,$3)", [runId, first, second]);
     let queries = 0;
-    const items = await repository({
+    const items = await repository(composeDatabaseReadPort({
       async query<Row>(sql: string, params?: readonly unknown[]) {
         queries += 1;
         const result = await db.pool.query(sql, [...(params ?? [])]);
         return { rows: result.rows as Row[], rowCount: result.rowCount };
       },
-    }).listVisibleForRun(SPACE, OWNER, runId);
+    })).listVisibleForRun(SPACE, OWNER, runId);
     expect(items.map(item => item.id)).toEqual([first, second]);
     expect(queries).toBe(2);
   });
@@ -182,7 +183,7 @@ describe("Artifact list snapshot (real Postgres)", () => {
           return run as never;
         },
       };
-      const page = await repository(interleaved).listVisible(SPACE, OWNER, { limit: 3, offset });
+      const page = await repository(composeDatabaseReadPort(interleaved)).listVisible(SPACE, OWNER, { limit: 3, offset });
       expect(states.length).toBeGreaterThan(1);
       const matching = states.filter((state) => state.length === page.total
         && JSON.stringify(state.slice(offset, offset + 3)) === JSON.stringify(ids(page)));

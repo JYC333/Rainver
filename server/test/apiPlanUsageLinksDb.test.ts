@@ -179,7 +179,7 @@ it("a copy that leaves a Host report and returns under the same id starts unlink
   expect(await stateOf(host, "acp_minimax_code")).toMatchObject({ state: "unlinked", provider_id: null });
 });
 
-it("a managed copy rolled back to an earlier version id is a new copy to its old link", async () => {
+it("a reported version change and return without verified upgrade commands starts unlinked", async () => {
   await report(host, { acp_minimax_code: [{ id: "managed:1.0.0" }] });
   succeeded(await link(host, "acp_minimax_code", "managed:1.0.0", minimax));
   await report(host, { acp_minimax_code: [{ id: "managed:1.1.0" }] });
@@ -395,4 +395,138 @@ it("a probed reconnect, even with an empty catalog, replaces the provisional cop
   expect(await stateOf(id, "acp_minimax_code")).toBeUndefined();
   await daemonExchange(token, [helloFrame(token, probed(copies.installations), true)]);
   expect(await stateOf(id, "acp_minimax_code")).toMatchObject({ state: "unlinked" });
+});
+
+const runtime = "acp_minimax_code";
+const inventory = (version: string, account = "personal") => ({
+  [runtime]: [{ id: `managed:${version}`, version, logged_in: true, accounts: [{ id: account, kind: "oauth" }] }],
+});
+async function completedChange(h: string, before: string | null, to: string | null, rollback = false, started = new Date().toISOString()) {
+  await db.pool.query(
+    `INSERT INTO host_command_intents(id,space_id,host_id,user_id,kind,scope_key,status,frozen_json,effect_json,result_json,created_at,updated_at)
+     VALUES (gen_random_uuid(),$1,$2,$3,$4,'test','succeeded',$5::jsonb,'{}',$6::jsonb,$7,now())`,
+    [space, h, owner, rollback ? "runtime_rollback" : to ? "runtime_install" : "runtime_uninstall",
+      JSON.stringify({ runtime_key: runtime, before_version: before, ...(rollback ? { variant: "tool" } : {}) }),
+      JSON.stringify({ installation: `managed:${to ?? before}` }), started]);
+}
+
+it("keeps a managed link across verified upgrade, cold restart and rollback, including other link writes and explicit unlink", async () => {
+  const h = randomUUID(), token = randomUUID();
+  await seedDaemonHost(h, token);
+  await report(h, inventory("0.8.8"));
+  succeeded(await link(h, runtime, "managed:0.8.8", minimax));
+  await completedChange(h, "0.8.8", "0.9.1");
+  await report(h, inventory("0.9.1"));
+  const current = await stateOf(h, runtime, "managed:0.9.1");
+  expect(current).toMatchObject({ state: "linked", provider_id: minimax });
+  expect(current).not.toHaveProperty("planEpoch");
+  as(owner, secondSpace);
+  expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "unlinked" });
+  as(owner);
+  succeeded(await link(host, "claude_code", "own", minimaxGlobal));
+  await daemonExchange(token, [helloFrame(token, unprobed, false), heartbeatFrame(probed(inventory("0.9.1")), true)]);
+  expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "linked", provider_id: minimax });
+  await completedChange(h, "0.9.1", "0.8.8", true);
+  await report(h, inventory("0.8.8"));
+  expect(await stateOf(h, runtime, "managed:0.8.8")).toMatchObject({ state: "linked", provider_id: minimax });
+  await completedChange(h, "0.8.8", "0.9.1");
+  await report(h, inventory("0.9.1"));
+  succeeded(await unlink(h, runtime, "managed:0.9.1"));
+  await completedChange(h, "0.9.1", "0.8.8", true);
+  await report(h, inventory("0.8.8"));
+  expect(await stateOf(h, runtime, "managed:0.8.8")).toMatchObject({ state: "unlinked" });
+});
+
+it("recovers a pre-fix saved link without rewriting it and respects an explicit rebind on the new version", async () => {
+  const h = randomUUID();
+  await seedDaemonHost(h, randomUUID());
+  await completedChange(h, "0.8.8", "0.9.1");
+  await db.pool.query("UPDATE hosts SET capabilities_json=$2 WHERE id=$1", [h, { installations: inventory("0.9.1") }]);
+  const legacy = { host_id: h, runtime_key: runtime, installation: "managed:0.8.8", generation: randomUUID(),
+    linked_at: new Date(Date.now() - 60_000).toISOString(), provider_id: minimax };
+  const scope = `${space}:${owner}`;
+  // Seed the old persisted shape, including absence of any continuity metadata.
+  await db.pool.query(`INSERT INTO settings(id,scope_type,scope_id,settings_key,settings_json,created_at,updated_at)
+    VALUES(gen_random_uuid(),'space_user',$1,'usage.cli_plan_links',$2,now(),now())
+    ON CONFLICT(scope_type,scope_id,settings_key) DO UPDATE SET settings_json=excluded.settings_json`, [scope, { links: [legacy] }]);
+  await report(h, inventory("0.9.1"));
+  expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "linked", provider_id: minimax });
+  expect((await db.pool.query("SELECT settings_json FROM settings WHERE scope_id=$1 AND settings_key='usage.cli_plan_links'", [scope])).rows[0].settings_json).toEqual({ links: [legacy] });
+  succeeded(await link(h, runtime, "managed:0.9.1", minimaxGlobal));
+  await completedChange(h, "0.9.1", "0.8.8", true);
+  await report(h, inventory("0.8.8"));
+  expect(await stateOf(h, runtime, "managed:0.8.8")).toMatchObject({ state: "linked", provider_id: minimaxGlobal });
+});
+
+it.each(["gap", "account", "reinstall", "broken chain"])("does not inherit a managed link after a %s", async reason => {
+  const h = randomUUID();
+  await seedDaemonHost(h, randomUUID());
+  await report(h, inventory("0.8.8"));
+  succeeded(await link(h, runtime, "managed:0.8.8", minimax));
+  if (reason === "reinstall") await completedChange(h, "0.8.8", null);
+  await completedChange(h, reason === "broken chain" ? "0.8.7" : "0.8.8", "0.9.1");
+  await report(h, inventory("0.9.1"));
+  if (reason === "gap") await report(h, {});
+  if (reason === "account") await report(h, inventory("0.9.1", "other"));
+  await report(h, inventory("0.9.1"));
+  expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "unlinked", provider_id: null });
+});
+
+it("keeps a managed link while its login cannot be read, and drops it once signed out", async () => {
+  const h = randomUUID();
+  await seedDaemonHost(h, randomUUID());
+  const login = (logged_in: boolean | null) => ({ [runtime]: [{ id: "managed:0.9.1", version: "0.9.1", logged_in }] });
+  await report(h, login(true));
+  succeeded(await link(h, runtime, "managed:0.9.1", minimax));
+  for (const state of [null, true, null]) {
+    await report(h, login(state));
+    expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "linked", provider_id: minimax });
+  }
+  // Signed out behind the unreadable state: whoever signs in next may be billed elsewhere.
+  await report(h, login(false));
+  await report(h, login(true));
+  expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "unlinked", provider_id: null });
+});
+
+it("preserves the old choice while a new inventory is ahead of the upgrade receipt", async () => {
+  const h = randomUUID();
+  await seedDaemonHost(h, randomUUID());
+  await report(h, inventory("0.8.8"));
+  succeeded(await link(h, runtime, "managed:0.8.8", minimax));
+  await report(h, inventory("0.9.1"));
+  expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "unlinked" });
+  succeeded(await link(host, "claude_code", "own", minimaxGlobal));
+  await completedChange(h, "0.8.8", "0.9.1");
+  expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "linked", provider_id: minimax });
+  await db.pool.query("UPDATE model_provider_space_grants SET enabled=false WHERE provider_id=$1 AND space_id=$2", [minimax, space]);
+  try {
+    expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "unavailable", provider_id: null });
+  } finally {
+    await db.pool.query("UPDATE model_provider_space_grants SET enabled=true WHERE provider_id=$1 AND space_id=$2", [minimax, space]);
+  }
+});
+
+it("rejects the same managed version removed and reinstalled between heartbeats", async () => {
+  const h = randomUUID();
+  await seedDaemonHost(h, randomUUID());
+  await report(h, inventory("0.8.8"));
+  succeeded(await link(h, runtime, "managed:0.8.8", minimax));
+  await completedChange(h, "0.8.8", null);
+  await completedChange(h, null, "0.8.8");
+  await report(h, inventory("0.8.8"));
+  expect(await stateOf(h, runtime, "managed:0.8.8")).toMatchObject({ state: "unlinked", provider_id: null });
+  succeeded(await link(h, runtime, "managed:0.8.8", minimaxGlobal));
+  expect(await stateOf(h, runtime, "managed:0.8.8")).toMatchObject({ state: "linked", provider_id: minimaxGlobal });
+});
+
+it("keeps a new selection made after the upgraded inventory but before command settlement", async () => {
+  const h = randomUUID();
+  await seedDaemonHost(h, randomUUID());
+  await report(h, inventory("0.8.8"));
+  succeeded(await link(h, runtime, "managed:0.8.8", minimax));
+  const started = new Date().toISOString();
+  await report(h, inventory("0.9.1"));
+  succeeded(await link(h, runtime, "managed:0.9.1", minimaxGlobal));
+  await completedChange(h, "0.8.8", "0.9.1", false, started);
+  expect(await stateOf(h, runtime, "managed:0.9.1")).toMatchObject({ state: "linked", provider_id: minimaxGlobal });
 });

@@ -204,6 +204,41 @@ export const ProjectBoardCardSchema = z
   .strict();
 export type ProjectBoardCard = z.infer<typeof ProjectBoardCardSchema>;
 
+/** What a front page says of a Task: enough to name it, date it and tell whether it is being worked on. */
+export const ProjectTaskGlanceSchema = ProjectBoardCardSchema.pick({
+  id: true, title: true, status: true, due_at: true, due_date_only: true, updated_at: true, responsible: true, active_run_count: true,
+});
+export type ProjectTaskGlance = z.infer<typeof ProjectTaskGlanceSchema>;
+
+/** The Tasks an Agent holds or somebody has started, the busiest first (`board?view=pulse`). */
+export const ProjectMovingTasksResponseSchema = z.object({
+  cards: z.array(ProjectTaskGlanceSchema.pick({ id: true, title: true, due_at: true, due_date_only: true, responsible: true, active_run_count: true })),
+}).strict();
+export type ProjectMovingTasksResponse = z.infer<typeof ProjectMovingTasksResponseSchema>;
+
+/** The longest range of days a front page may ask for. */
+export const MAX_DAYS_AHEAD = 31;
+
+/**
+ * The days a front page looks ahead (`board?view=ahead`), first and last included, as the reader's calendar has them.
+ * `starts_at` and `ends_at` are when the first begins and the last is over where the reader is: a due with a time is
+ * compared with those, a due that is only a date with the days themselves.
+ */
+export const ProjectTasksAheadQuerySchema = z.object({
+  first_day: z.string().date(), last_day: z.string().date(), starts_at: z.string().datetime({ offset: true }), ends_at: z.string().datetime({ offset: true }),
+}).strict().refine(range => range.first_day <= range.last_day && Date.parse(range.starts_at) < Date.parse(range.ends_at)
+  && (Date.parse(range.last_day) - Date.parse(range.first_day)) / 86_400_000 < MAX_DAYS_AHEAD
+  // An hour more, for a day the clocks go back on.
+  && Date.parse(range.ends_at) - Date.parse(range.starts_at) <= MAX_DAYS_AHEAD * 86_400_000 + 3_600_000, `Days ahead must be a range of at most ${MAX_DAYS_AHEAD} days`);
+export type ProjectTasksAheadQuery = z.infer<typeof ProjectTasksAheadQuerySchema>;
+
+/**
+ * The open Tasks due in those days, and those of the reader's own that they have in progress without a date in them.
+ * `more_ahead`: more are due than are here; the ones left out are due last.
+ */
+export const ProjectTasksAheadResponseSchema = z.object({ cards: z.array(ProjectTaskGlanceSchema), more_ahead: z.boolean() }).strict();
+export type ProjectTasksAheadResponse = z.infer<typeof ProjectTasksAheadResponseSchema>;
+
 export const BoardColumnSelectionSchema=z.object({
   column_key:z.string().min(1).describe("Copy the column key from board.read; never derive it from a name."),
   columns_revision:z.string().min(1).describe("Copy the current columns_revision from board.read."),

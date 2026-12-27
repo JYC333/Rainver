@@ -83,7 +83,6 @@ export const sourcePersonReads = {
     sourceGates: itemGate("library"),
     read: ({ db, config }, identity, { query: q }) => withReadSnapshot(db, tx =>
       new PgSourcesRepository(tx, config).listItems(identity, {
-        libraryStatus: optionalString(q.library_status),
         readStatus: optionalString(q.read_status),
         contentState: optionalString(q.content_state),
         connectionId: optionalString(q.connection_id),

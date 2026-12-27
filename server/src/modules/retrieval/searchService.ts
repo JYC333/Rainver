@@ -8,7 +8,7 @@ import type {
   RetrievalSearchResponse,
   RetrievalSearchResult,
 } from "@rainver/protocol";
-import { escapeLikePattern, independentPoolOrNull, withQueryableTransaction, withReadSnapshot, type Queryable } from "../routeUtils/common.js";
+import { escapeLikePattern, independentPoolOrNull, withReadSnapshot, withScanSettings, type Queryable } from "../routeUtils/common.js";
 import { normalizeAlias, tokenizeSimple } from "./normalize.js";
 import { normalizeTextForSearch } from "./normalize.js";
 import { toVectorLiteral } from "./embeddingStore.js";
@@ -74,6 +74,7 @@ import type {
   ScoredCandidate,
   SearchCandidate,
 } from "./types.js";
+import { uniqueSourceConnectionIds } from "./candidateSources.js";
 
 interface SearchInput {
   spaceId: string;
@@ -155,42 +156,9 @@ const SCOPED_FETCH_MAX_PAGES = 4;
  */
 const ANN_ITERATIVE_SCAN_MAX_TUPLES = 20_000;
 
-async function withIterativeAnnScan<T>(db: Queryable, run: (db: Queryable) => Promise<T>): Promise<T> {
-  const configure = (tx: Queryable) => tx.query(
-    `SELECT set_config('hnsw.iterative_scan', 'strict_order', true), set_config('hnsw.max_scan_tuples', $1, true)`,
-    [String(ANN_ITERATIVE_SCAN_MAX_TUPLES)],
-  );
-  // A pool gets its own short transaction; the settings end with it.
-  if (independentPoolOrNull(db)) {
-    return withQueryableTransaction(db, async (tx) => { await configure(tx); return run(tx); });
-  }
-  // A checked-out client may be idle in autocommit, where a transaction-local
-  // setting would not reach the next statement: open a transaction only then.
-  try {
-    await db.query("SAVEPOINT retrieval_ann_scan");
-  } catch (error) {
-    if ((error as { code?: string }).code !== "25P01") throw error;
-    await db.query("BEGIN");
-    try {
-      await configure(db);
-      const result = await run(db);
-      await db.query("COMMIT");
-      return result;
-    } catch (inner) {
-      await db.query("ROLLBACK").catch(() => undefined);
-      throw inner;
-    }
-  }
-  // Inside a caller's transaction the page is read-only: rolling back to the
-  // savepoint discards its settings so they never outlive this page.
-  try {
-    await configure(db);
-    return await run(db);
-  } finally {
-    await db.query("ROLLBACK TO SAVEPOINT retrieval_ann_scan");
-    await db.query("RELEASE SAVEPOINT retrieval_ann_scan");
-  }
-}
+const withIterativeAnnScan = <T>(db: Queryable, run: (db: Queryable) => Promise<T>): Promise<T> => withScanSettings(db, {
+  "hnsw.iterative_scan": "strict_order", "hnsw.max_scan_tuples": String(ANN_ITERATIVE_SCAN_MAX_TUPLES),
+}, run);
 
 /** One request's scope decisions, asked once per candidate. */
 class CandidateScopeGate {
@@ -698,6 +666,7 @@ export class RetrievalSearchService {
     refs: readonly { object_type: RetrievalObjectType; object_id: string }[],
     /** Null for a decision-only check that releases nothing (no read audit). */
     auditReason: string | null,
+    options?: { includeOversight?: boolean },
   ): Promise<Set<string>> {
     const candidates: SearchCandidate[] = [];
     const seen = new Set<string>();
@@ -713,7 +682,7 @@ export class RetrievalSearchService {
         if(canonical)candidates.push({...candidate,sourceConnectionIds:canonical.sourceConnectionIds});
       }
     }
-    const cache = await this.revalidateCandidates(candidates, input.viewerUserId, input.spaceId, undefined, input.agentId);
+    const cache = await this.revalidateCandidates(candidates, input.viewerUserId, input.spaceId, undefined, input.agentId, this.db, options);
     const released = candidates.filter((candidate) => cache.get(candidateKey(candidate)));
     if (auditReason !== null) await this.recordReturnedReads(
       input,
@@ -735,6 +704,7 @@ export class RetrievalSearchService {
   async revalidateCanonicalForRelease(
     input: Pick<SearchInput, "spaceId" | "viewerUserId" | "agentId">,
     refs: readonly { object_type: RetrievalObjectType; object_id: string }[],
+    options?: { includeOversight?: boolean },
   ): Promise<Set<string>> {
     const candidates: ReleaseCandidate[] = [];
     const seen = new Set<string>();
@@ -745,7 +715,7 @@ export class RetrievalSearchService {
       const canonical = await this.registry.adapterFor(ref.object_type)?.loadCanonical(this.db, input.spaceId, ref.object_type, ref.object_id);
       if (canonical) candidates.push({ objectType: ref.object_type, objectId: ref.object_id, sourceConnectionIds: canonical.sourceConnectionIds });
     }
-    const cache = await this.revalidateCandidates(candidates, input.viewerUserId, input.spaceId, undefined, input.agentId);
+    const cache = await this.revalidateCandidates(candidates, input.viewerUserId, input.spaceId, undefined, input.agentId, this.db, options);
     return new Set(candidates.filter((candidate) => cache.get(candidateKey(candidate))).map(candidateKey));
   }
 
@@ -2227,6 +2197,7 @@ export class RetrievalSearchService {
     cache: Map<string, RevalidatedObject | null> = new Map(),
     agentId?: string | null,
     db = this.db,
+    options?: { includeOversight?: boolean },
   ): Promise<Map<string, RevalidatedObject | null>> {
     const byType = new Map<RetrievalObjectType, string[]>();
     const seen = new Set<string>();
@@ -2255,6 +2226,7 @@ export class RetrievalSearchService {
           objectType,
           objectIds,
           viewerUserId,
+          options,
         );
         for (const objectId of objectIds) {
           cache.set(`${objectType}:${objectId}`, readable.get(objectId) ?? null);
@@ -2265,13 +2237,13 @@ export class RetrievalSearchService {
       for (const objectId of objectIds) {
         cache.set(
           `${objectType}:${objectId}`,
-          await adapter.revalidate(db, spaceId, objectType, objectId, viewerUserId),
+          await adapter.revalidate(db, spaceId, objectType, objectId, viewerUserId, options),
         );
       }
     }
     // The Source read policy judges each object's live lineage when its adapter resolved one.
     const live = pending.map(candidate => ({ ...candidate, sourceConnectionIds: liveSourceConnectionIds(candidate, cache.get(candidateKey(candidate))) }));
-    await this.enforceSourceReadPolicy(live, viewerUserId, spaceId, agentId, cache, db);
+    await this.enforceSourceReadPolicy(live, viewerUserId, spaceId, agentId, cache, db, options);
     return cache;
   }
 
@@ -2282,6 +2254,7 @@ export class RetrievalSearchService {
     agentId: string | null | undefined,
     cache: Map<string, RevalidatedObject | null>,
     db: Queryable,
+    options?: { includeOversight?: boolean },
   ): Promise<void> {
     const sourceIds = uniqueSourceConnectionIds(candidates);
     if (sourceIds.length === 0) return;
@@ -2294,7 +2267,7 @@ export class RetrievalSearchService {
       const allowed = candidateSourceIds.every((sourceId) => {
         const snapshot = snapshots.get(sourceId);
         return snapshot
-          ? sourcePolicyAllowsRead(snapshot, { viewerUserId, agentId, viewerSpaceRole })
+          ? sourcePolicyAllowsRead(snapshot, { viewerUserId, agentId, viewerSpaceRole, ...options })
           : false;
       });
       if (allowed) continue;
@@ -2380,18 +2353,6 @@ function countMoved(
 
 /** What the read gate needs from a candidate: its identity and Source lineage. */
 type ReleaseCandidate = Pick<SearchCandidate, "objectType" | "objectId" | "sourceConnectionIds">;
-
-function uniqueSourceConnectionIds(
-  refs: readonly { sourceConnectionIds?: readonly string[] }[],
-): string[] {
-  const out: string[] = [];
-  for (const ref of refs) {
-    for (const sourceId of ref.sourceConnectionIds ?? []) {
-      if (sourceId && !out.includes(sourceId)) out.push(sourceId);
-    }
-  }
-  return out;
-}
 
 function runtimeMechanicShipped(
   config: RetrievalRuntimeRankingConfig,

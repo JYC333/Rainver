@@ -30,6 +30,7 @@ import type {
   PolicyAuditEnvelope,
   PolicyCheckRequest,
 } from "@rainver/protocol";
+import { normalizeRequiredApproverRole, roleSatisfiesRequiredApprover } from "./approverRole.js";
 
 export type Registry = ReadonlyMap<string, PolicyActionDefinition>;
 
@@ -305,10 +306,9 @@ const PROPOSAL_TYPE_RISK: Record<string, RiskLevel> = {
   gmail_setup: "high",
   gmail_read_delegation: "high",
   project_member_mailbox_approval: "high",
-  gmail_private_read: "high",
-  gmail_private_check: "high",
   schedule_request: "medium",
   information_follow: "medium",
+  file_share: "medium",
   project_resource_grant: "high",
   project_resource_grant_revoke: "high",
   project_resource_request: "high",
@@ -517,23 +517,4 @@ function approveProposal(
   });
 }
 
-function normalizeRequiredApproverRole(role: string | null | undefined): "owner" | "admin" | "reviewer" | null {
-  if (!role) return null;
-  if (role === "owner" || role === "admin" || role === "reviewer") return role;
-  return "owner";
-}
-
-function roleSatisfiesRequiredApprover(
-  actorRole: string,
-  requiredRole: "owner" | "admin" | "reviewer",
-): boolean {
-  return roleRank(actorRole) >= roleRank(requiredRole);
-}
-
-function roleRank(role: string): number {
-  if (role === "owner") return 3;
-  if (role === "admin") return 2;
-  if (role === "reviewer") return 1;
-  return 0;
-}
 export type { Decision };

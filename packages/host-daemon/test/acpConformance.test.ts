@@ -64,9 +64,11 @@ async function nativeFixture(runtime: "codex_cli" | "claude_code", root: string,
       'model/list': {data:models,nextCursor:null},
       'skills/list': {data:[],errors:[]}, 'skills/config/write': {}, 'skills/extraRoots/set': {},
       'collaborationMode/list': {data:[]},
+      'permissionProfile/list': {data:[':read-only', ':workspace', ':danger-full-access'].map(id => ({id,description:null,allowed:true})),nextCursor:null},
       'thread/start': {thread:{id:'fixture-session',cwd:process.cwd(),path:null},model:'fixture-a',modelProvider:'openai',reasoningEffort:'medium',serviceTier:null},
       'thread/resume': {thread:{id:'fixture-session',cwd:process.cwd(),path:null},model:'fixture-a',modelProvider:'openai',reasoningEffort:'medium',serviceTier:null},
       'thread/unsubscribe': {},
+      'thread/backgroundTerminals/list': {data:[],nextCursor:null}, 'thread/settings/update': {},
     }[msg.method];
     process.stdout.write(JSON.stringify({id:msg.id,...(result === undefined ? {error:{code:-32601,message:'Unknown fixture method '+msg.method}} : {result})})+'\\n');
   `;

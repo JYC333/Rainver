@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { persistRunContextTaint } from "../src/modules/runs/contextTaint.js";
 import {createWorkspaceSlotWorker} from "./support/workspaceSlotWorker.js";
 import {workspaceOperationRegistrations} from '../src/modules/projectFolders/workspaceOperations.js';
@@ -10,11 +11,11 @@ import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedAgentWithVersion,seedRun,seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {PgRunRepository} from '../src/modules/runs/repository.js';
-import {ensureExecutionWorkspace,ensurePrimaryExecutionWorkspace} from '../src/modules/projectFolders/executionWorkspaces.js';
+import {bindsUnlaunchedFork,ensureExecutionWorkspace,ensurePrimaryExecutionWorkspace,recordWorkspaceLaunch} from '../src/modules/projectFolders/executionWorkspaces.js';
 import {sharedDelegatedBinding,sharedDelegatedRun} from '../src/modules/projectFolders/delegatedWorkspacePlacement.js';
 import {frozenReview,recordReviewObservation,recordReviewRefusal} from '../src/modules/projectFolders/delegatedWorkspaceReview.js';
 import {reviewBasisLine} from '../src/modules/agentGroups/lifecycleProjector.js';
-import {lockDelegatedContinuation,delegationAudienceDigest} from '../src/modules/agentGroups/delegatedContinuation.js';
+import {resolveDelegatedContinuation,delegationAudienceDigest} from '../src/modules/agentGroups/delegatedContinuation.js';
 import {PgHostThreadRepository} from '../src/modules/hosts/threadRepository.js';
 import {withQueryableTransaction} from '../src/modules/routeUtils/common.js';
 
@@ -27,7 +28,7 @@ import {withQueryableTransaction} from '../src/modules/routeUtils/common.js';
  */
 const SPACE='a3a3a3a3-aaaa-4aaa-8aaa-aaaaaaaaaaaa',OWNER='b3b3b3b3-bbbb-4bbb-8bbb-bbbbbbbbbbbb',PROJECT='c3c3c3c3-cccc-4ccc-8ccc-cccccccccccc';
 const FOLDER='e3e3e3e3-eeee-4eee-8eee-eeeeeeeeeeee',LOCATION='13131313-1111-4111-8111-111111111111',MACHINE='23232323-2222-4222-8222-222222222222';
-const HOST='34343434-3333-4333-8333-333333333333',AGENT='56565656-5555-4555-8555-555555555555',VERSION='67676767-6666-4666-8666-666666666666';
+const HOST='34343434-3333-4333-8333-333333333333',AGENT='56565656-5555-4555-8555-555555555555',COORDINATOR='57575757-5555-4555-8555-555555555555',VERSION='67676767-6666-4666-8666-666666666666';
 const CONVERSATION='89898989-8888-4888-8888-888888888888',OTHER='89898989-9999-4888-8888-888888888888';
 const A='a'.repeat(40),B='b'.repeat(40);
 const db=useTestDatabase(import.meta.filename);
@@ -47,6 +48,7 @@ beforeEach(async()=>{
  await capabilities({execution_workspaces:{version:2,reclaim:5}});
  await db.pool.query(`INSERT INTO workspace_locations(id,space_id,project_folder_id,execution_host_id,execution_host_kind,display_path,execution_ready,status,created_at,updated_at) VALUES($1,$2,$3,$4,'remote','/workspace/repo',true,'active',$5,$5)`,[LOCATION,SPACE,FOLDER,HOST,now]);
  await seedAgentWithVersion(db.pool,{agent:AGENT,version:VERSION,space:SPACE,owner:OWNER,now});
+ await seedAgentWithVersion(db.pool,{agent:COORDINATOR,version:randomUUID(),space:SPACE,owner:OWNER,now});
  const message=randomUUID();groupId=randomUUID();
  await db.pool.query("INSERT INTO messages(id,space_id,session_id,user_id,role,content,path_depth,branch_path,created_at) VALUES($1,$2,$3,$4,'user','Implement then review',0,'/',now())",[message,SPACE,CONVERSATION,OWNER]);
  await db.pool.query('UPDATE sessions SET head_message_id=$2 WHERE id=$1',[CONVERSATION,message]);
@@ -71,9 +73,9 @@ async function coordinator(){
  await db.pool.query("UPDATE runs SET status='succeeded' WHERE id=$1",[parent]);
  return {parent,workspace:bound.workspace.id,changeSet:bound.changeSetId};
 }
-async function child(parent:string,access:'read'|'write'='write',status='queued'){
+async function child(parent:string,access:'read'|'write'='write',status='queued',clone=false){
  const id=await run(status,access),delegation=randomUUID();
- await db.pool.query("INSERT INTO run_delegations(id,space_id,group_id,parent_run_id,child_run_id,requesting_agent_id,target_agent_id,status,instruction,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$6,'queued','Work',now(),now())",[delegation,SPACE,groupId,parent,id,AGENT]);
+ await db.pool.query("INSERT INTO run_delegations(id,space_id,group_id,parent_run_id,child_run_id,requesting_agent_id,target_agent_id,status,instruction,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,'queued','Work',now(),now())",[delegation,SPACE,groupId,parent,id,clone?AGENT:COORDINATOR,AGENT]);
  if(collaborationTask)await db.pool.query("UPDATE run_delegations SET budget_json=jsonb_build_object('collaboration_task_id',$2::text) WHERE id=$1",[delegation,collaborationTask]);
  await db.pool.query("UPDATE runs SET parent_run_id=$2,root_run_id=$2,run_group_id=$3,delegation_id=$4 WHERE id=$1",[id,parent,groupId,delegation]);
  return id;
@@ -94,7 +96,7 @@ describe('delegated workspace placement',()=>{
   const next=await child(c.parent);
   await expect(ensurePrimaryExecutionWorkspace(db.pool,await load(next),HOST,LOCATION)).rejects.toThrow('child_release_hold');
   const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');
-  const queue=new PgJobQueueRepository(db.pool);
+  const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const jobs=[];
   for(let i=0;i<2;i++)jobs.push((await queue.enqueue({job_type:'agent_run',space_id:SPACE,user_id:OWNER,payload:{run_id:next},scheduled_at:new Date(Date.now()+5*86400000)})).id);
   // App claim is an hour ahead of DB time. Timestamp ordering alone loses wake.
@@ -167,8 +169,8 @@ describe('delegated workspace placement',()=>{
   if(!db.available)return ctx.skip();
   const c=await coordinator();
   const {lockUnchangedIdleWorkspace}=await import('../src/modules/hosts/workspaceReconcileFence.js');
-  const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanup.js');
-  const {workspaceChangesForRun}=await import('../src/modules/projectFolders/workspaceReadModel.js');
+  const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanupSummary.js');
+  const {workspaceChangesForRun}=await import('./support/workspaceChanges.js');
   const row=async()=>(await db.pool.query('SELECT * FROM execution_workspaces WHERE id=$1',[c.workspace])).rows[0];
   const old='2026-01-01T00:00:00Z';
   await db.pool.query("UPDATE execution_workspaces SET inventory_json=jsonb_build_object('reconciliation_error','host_inspection_failed','reconciliation_failed_at',$2::text) WHERE id=$1",[c.workspace,old]);
@@ -370,7 +372,7 @@ describe('delegated workspace placement',()=>{
   await expect(pending()).rejects.toThrow('child_release_hold');
   expect((await wait()).waiting_for_workspace_release.since).toBe(heldSince);
   const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');
-  const queue=new PgJobQueueRepository(db.pool);
+  const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const claimed=(await queue.enqueue({space_id:SPACE,user_id:OWNER,job_type:'agent_run',payload:{run_id:next}})).id;
   await db.pool.query("UPDATE jobs SET status='running',claimed_by='hold-race',claimed_at=now()-interval '1 minute',attempts=1 WHERE id=$1",[claimed]);
   const job=(await queue.enqueue({space_id:SPACE,user_id:OWNER,job_type:'agent_run',payload:{run_id:next},scheduled_at:new Date(Date.now()+2*86400000)})).id;
@@ -424,7 +426,7 @@ describe('delegated workspace placement',()=>{
   const c=await coordinator();
   const {lockUnchangedIdleWorkspace}=await import('../src/modules/hosts/workspaceReconcileFence.js');
   const {withQueryableTransaction}=await import('../src/modules/routeUtils/common.js');
-  const {workspaceChangesForRun}=await import('../src/modules/projectFolders/workspaceReadModel.js');
+  const {workspaceChangesForRun}=await import('./support/workspaceChanges.js');
   const row=async()=>(await db.pool.query('SELECT * FROM execution_workspaces WHERE id=$1',[c.workspace])).rows[0];
   const check=async(w?:Awaited<ReturnType<typeof row>>)=>{const current=w??await row();return withQueryableTransaction(db.pool,tx=>lockUnchangedIdleWorkspace(tx,current));};
   await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='pending' WHERE run_id=$1",[c.parent]);
@@ -432,7 +434,7 @@ describe('delegated workspace placement',()=>{
   await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='blocked' WHERE run_id=$1",[c.parent]);
   expect(await check()).toBe(false);
   expect((await workspaceChangesForRun(db.pool,{id:c.parent,space_id:SPACE},OWNER))[0]).toMatchObject({cleanup_state:'blocked',cleanup_errors:['workspace_checkpoint_blocked']});
-  const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanup.js');
+  const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanupSummary.js');
   await refreshCleanupSummary(db.pool,c.workspace);
   expect((await row()).cleanup_state).toBe('blocked');
   const {workspaceRetentionRegistration}=await import('../src/modules/projectFolders/workspaceRetentionOperations.js');
@@ -485,6 +487,21 @@ describe('delegated workspace placement',()=>{
   expect((await db.pool.query('SELECT count(*)::int AS n FROM execution_workspaces')).rows[0].n).toBe(3);
  });
 
+ it('gives clones of the coordinator places of their own beside the declared participants',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const c=await coordinator(),place=async(clone:boolean)=>{const id=await child(c.parent,'write','queued',clone);
+   return ensurePrimaryExecutionWorkspace(db.pool,await load(id),HOST,LOCATION);};
+  collaborationTask=randomUUID();
+  await db.pool.query("UPDATE agent_run_groups SET budget_json=jsonb_build_object('collaboration',jsonb_build_object('task_id',$2::text,'coordinator_agent_id',$3::text,'participant_agent_ids',jsonb_build_array($4::text),'delegations_offset',0,'turns_offset',0,'declared_at',to_json(now())#>>'{}','reminder_notified_through',0)) WHERE id=$1",[groupId,collaborationTask,COORDINATOR,AGENT]);
+  await child(c.parent);
+  // One declared participant is one place; it neither limits clones nor is taken by them.
+  const clones=[];for(let i=0;i<4;i++)clones.push((await place(true)).workspace.id);
+  expect(new Set(clones).size).toBe(4);
+  expect((await place(false)).workspace.owner_kind).toBe('delegation');
+  await expect(place(true)).rejects.toThrow('workspace_slot_capacity');
+  await expect(place(false)).rejects.toThrow('workspace_slot_capacity');
+ });
+
  it('converges real parallel Host trees across five merge/cancel/failure rounds and reuses the same bounded slots',async ctx=>{
   if(!db.available)return ctx.skip();
   const {mkdtemp,mkdir,writeFile,rm,access}=await import('node:fs/promises');
@@ -503,7 +520,8 @@ describe('delegated workspace placement',()=>{
   const {executeWorkspaceIntegration}=await import('../../packages/host-daemon/src/workspaceIntegration.js');
   const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js');
   const {canonicalRunOutput}=await import('../src/modules/runs/orchestrationResults.js');
-  const {enqueueWorkspaceIntegration,advanceWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+  const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrationQueue.js');
+  const {advanceWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
   const {reconcileExecutionWorkspaces}=await import('../src/modules/hosts/workspaceReconcile.js');
   const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');
   const {JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');
@@ -513,7 +531,7 @@ describe('delegated workspace placement',()=>{
   const {registerExecutionWorkspaceJobs}=await import('../src/modules/hosts/executionWorkspaceJobs.js');
   const {executionWorkspacePath}=await import('../../packages/host-daemon/src/executionWorkspace.js');
   const {runActor,sessionActor}=await import('../src/modules/systemActions/operations/actor.js');
-  const {loadConfig}=await import('../src/config.js');
+  const {loadRuntimeConfig:loadConfig}=await import('./support/runtimeConfig.js');
   const {enqueueWorkspaceCleanup,advanceWorkspaceCleanup}=await import('../src/modules/hosts/workspaceCleanup.js');
   const root=await mkdtemp(join(tmpdir(),'parallel-slots-pg-')),repo=join(root,'repo'),previous=process.env.RAINVER_HOST_CONFIG_DIR;
   await mkdir(repo);process.env.RAINVER_HOST_CONFIG_DIR=join(root,'config');
@@ -547,7 +565,7 @@ describe('delegated workspace placement',()=>{
    };
    const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri}),engine=await operationRuntime(config);
    let waitingId:string|undefined,waitingJob:string|undefined,worker:InstanceType<typeof JobWorker>|undefined;let launches=0;
-   const queue=new PgJobQueueRepository(db.pool);
+   const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
    const slots=new Set<string>(),recoveries:string[]=[];let peak=0;
    for(let round=0;round<5;round++){
     await db.pool.query("UPDATE runs SET status='running' WHERE id=$1",[c.parent]);
@@ -628,9 +646,9 @@ describe('delegated workspace placement',()=>{
        git(['diff','--check'],candidate);return {status:'passed',checks:[{key:'git_diff',verifier_type:'test',status:'passed',summary:'Real candidate Git check'}]};
       }})).toEqual({status:'integrated'});
       const legacyHead=git(['rev-parse','HEAD'],main.root);
-      const {registerTaskMergeHandler}=await import('../src/modules/hosts/taskMerges.js');
+      const {registerTaskMergeHandler}=await import('../src/composition/taskMergeHandler.js');
       const legacyRegistry=new JobHandlerRegistry();registerTaskMergeHandler(legacyRegistry,config,{hosts});
-      const legacyWorker=new JobWorker(new PgJobQueueRepository(db.pool),legacyRegistry,'legacy-round-0',['task_merge']);
+      const legacyWorker=new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),legacyRegistry,'legacy-round-0',['task_merge']);
       expect(await legacyWorker.processOne()).toMatchObject({status:'completed'});
       expect((await db.pool.query("SELECT 1 FROM jobs WHERE job_type='task_merge' AND status IN ('pending','claimed','running') AND payload_json->>'merge_id'=$1",[merge])).rowCount).toBe(0);
       expect(git(['rev-parse','HEAD'],main.root)).toBe(legacyHead);
@@ -663,7 +681,7 @@ describe('delegated workspace placement',()=>{
       // worker consumes its durable Job. Replaying delivery must not move HEAD.
       const deliveredHead=git(['rev-parse','HEAD'],main.root);
       const nativeRegistry=new JobHandlerRegistry();registerExecutionWorkspaceJobs(nativeRegistry,config,hosts);
-      const nativeWorker=new JobWorker(new PgJobQueueRepository(db.pool),nativeRegistry,`native-round-${round}-${i}`,['execution_workspace_native_integrate']);
+      const nativeWorker=new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),nativeRegistry,`native-round-${round}-${i}`,['execution_workspace_native_integrate']);
       const activeNative=async()=>Number((await db.pool.query("SELECT count(*) FROM jobs WHERE job_type='execution_workspace_native_integrate' AND status IN ('pending','claimed','running') AND payload_json->>'change_set_id'=$1",[bound.changeSetId])).rows[0].count);
       for(let delivery=0;await activeNative()>0&&delivery<20;delivery++){
        const result=await vi.waitFor(async()=>{
@@ -711,7 +729,7 @@ describe('delegated workspace placement',()=>{
       const blocked=await executeRemoteHostCliAdapter({run:await load(waitingId) as any,prompt:'Read current checkpoint',model:null,resume_session_id:null},HOST,LOCATION,{config,db:db.pool,bindings:NO_PROVIDER_BINDINGS,connectionRegistry:hosts});
       expect(blocked).toMatchObject({success:false,error_code:'execution_workspace_unavailable'});
       expect(blocked.error_message).toContain('child_release_blocked');
-      const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanup.js');await refreshCleanupSummary(db.pool,w.id);
+      const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanupSummary.js');await refreshCleanupSummary(db.pool,w.id);
 
      }
      if((round===0||round===1)&&i===0){
@@ -920,15 +938,37 @@ describe('delegated workspace placement',()=>{
     context_tokens=100,context_window_tokens=4000,execution_workspace_json=$4::jsonb,
     identity_digest=$5,identity_digest_run_id=$2 WHERE id=$1`,
     [thread.id,previous,CONVERSATION,JSON.stringify({id:c.workspace,generation:old.workspace.generation}),identityDigest]);
-  const request={previousRunId:previous,spaceId:SPACE,parentRunId:c.parent,sessionId:CONVERSATION,agentId:AGENT,agentVersionId:VERSION,
+  const request={requested:previous,spaceId:SPACE,parentRunId:c.parent,sessionId:CONVERSATION,agentId:AGENT,agentVersionId:VERSION,
     userId:OWNER,profileId:profile,hostId:HOST,locationId:LOCATION,runtimeKey:'codex_cli',installation:'own',config:[],granteeIds:[],audienceDigest,identityDigest,access:'read' as const};
-  const continuation=(input:Parameters<typeof lockDelegatedContinuation>[1]=request)=>withQueryableTransaction(db.pool,tx=>lockDelegatedContinuation(tx,input));
+  const continuation=(input:Parameters<typeof resolveDelegatedContinuation>[1]=request)=>withQueryableTransaction(db.pool,tx=>resolveDelegatedContinuation(tx,input));
   expect(await continuation()).toMatchObject({thread_id:thread.id,old_commit:B});
   expect(await continuation({...request,granteeIds:[OWNER]})).toBeNull();
   expect(await continuation({...request,audienceDigest:delegationAudienceDigest([])})).toBeNull();
   expect(await continuation({...request,identityDigest:'changed-reviewer-context'})).toBeNull();
   expect(await continuation({...request,sessionId:OTHER})).toBeNull();
   expect(await continuation({...request,config:[{id:'model',value:'different'}]})).toBeNull();
+  // Stopped at a usage limit: the session holds the unfinished review, though nothing says it holds the identity.
+  await db.pool.query("UPDATE host_threads SET identity_digest=NULL,identity_digest_run_id=NULL WHERE id=$1",[thread.id]);
+  await db.pool.query(`UPDATE runs SET status='cancelled',model_override_json=jsonb_set(model_override_json,'{host_thread}','{"runtime_session_id":"vendor-review"}') WHERE id=$1`,[previous]);
+  expect(await continuation()).toBeNull();
+  await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,error_code,launch_id,created_at,updated_at)
+    VALUES($1,$2,$3,1,'failed','subscription_quota_exhausted',$4,now(),now()),($5,$2,$3,2,'cancelled','run_cancelled',NULL,now(),now())`,[randomUUID(),SPACE,previous,randomUUID(),randomUUID()]);
+  expect(await continuation()).toMatchObject({thread_id:thread.id,old_commit:B,interrupted:true});
+  expect(await continuation({...request,identityDigest:'changed-reviewer-context'})).toMatchObject({thread_id:thread.id});
+  expect(await continuation({...request,parentRunId:previous})).toBeNull();
+  expect(await continuation({...request,audienceDigest:delegationAudienceDigest([])})).toBeNull();
+  expect(await continuation({...request,config:[{id:'model',value:'different'}]})).toBeNull();
+  await db.pool.query("UPDATE host_threads SET vendor_session_id='vendor-newer' WHERE id=$1",[thread.id]);
+  expect(await continuation()).toBeNull();
+  await db.pool.query("UPDATE host_threads SET vendor_session_id='vendor-review',context_tokens=2000 WHERE id=$1",[thread.id]);
+  expect(await continuation()).toBeNull();
+  // Its successor attempt launched and was stopped for another reason: no longer an interruption.
+  await db.pool.query("UPDATE host_threads SET context_tokens=100 WHERE id=$1",[thread.id]);
+  await db.pool.query("UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1 AND attempt_number=2",[previous,randomUUID()]);
+  expect(await continuation()).toBeNull();
+  await db.pool.query("DELETE FROM run_attempts WHERE run_id=$1",[previous]);
+  await db.pool.query("UPDATE runs SET status='succeeded',model_override_json=model_override_json-'host_thread' WHERE id=$1",[previous]);
+  await db.pool.query("UPDATE host_threads SET identity_digest=$2,identity_digest_run_id=$3 WHERE id=$1",[thread.id,identityDigest,previous]);
   await db.pool.query("UPDATE host_threads SET context_tokens=2000 WHERE id=$1",[thread.id]);
   expect(await continuation()).toBeNull();
   await db.pool.query("UPDATE host_threads SET context_tokens=100 WHERE id=$1",[thread.id]);
@@ -957,8 +997,39 @@ describe('delegated workspace placement',()=>{
       host_thread:{identity_sent:false,identity_digest:identityDigest,runtime_session_id:'vendor-review'},
     })]);
   await db.pool.query('UPDATE host_threads SET last_run_id=$2 WHERE id=$1',[thread.id,next]);
-  const follow={...request,previousRunId:next};
-  expect(await continuation(follow)).toMatchObject({thread_id:thread.id,old_commit:A});
+  const follow={...request,requested:next};
+  expect(await continuation(follow)).toMatchObject({thread_id:thread.id,old_commit:A,run_id:next});
+  // The earlier review is named, or a follow-up that ended before its prompt: the session's last review is continued.
+  const refused=await child(c.parent,'read');
+  await db.pool.query(`UPDATE runs SET status='failed',started_at=now(),runtime_profile_id=$2,host_task_thread_id=$3,
+    model_override_json='{"host_thread":{"runtime_session_id":"vendor-review"}}' WHERE id=$1`,[refused,profile,thread.id]);
+  await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,error_code,launch_id,created_at,updated_at)
+    VALUES($1,$2,$3,1,'failed','runtime_model_handoff_required',$4,now(),now())`,[randomUUID(),SPACE,refused,randomUUID()]);
+  await db.pool.query('UPDATE host_threads SET last_run_id=$2 WHERE id=$1',[thread.id,refused]);
+  await db.pool.query(`UPDATE runs SET model_override_json=jsonb_set(model_override_json,'{host_thread}','{"runtime_session_id":"vendor-review"}') WHERE id=$1`,[previous]);
+  for(const requested of [next,previous,refused])expect(await continuation({...request,requested})).toMatchObject({thread_id:thread.id,run_id:next});
+  // A follow-up that did reach its prompt is part of the session and ended without a review to build on.
+  await db.pool.query("UPDATE run_attempts SET error_code='runtime_timeout' WHERE run_id=$1",[refused]);
+  expect(await continuation(follow)).toBeNull();
+  await db.pool.query("UPDATE run_attempts SET error_code='runtime_model_handoff_required' WHERE run_id=$1",[refused]);
+  // A later turn of the same coordinator, in the same worktree, continues it too; another person's or a hidden turn's is not.
+  const message=randomUUID();
+  await db.pool.query(`INSERT INTO messages(id,space_id,session_id,role,content,path_depth,branch_path,created_at) VALUES($1,$2,$3,'user','Review it',1,'0',now())`,[message,SPACE,CONVERSATION]);
+  const later=await run('running');
+  await db.pool.query(`INSERT INTO execution_workspace_runs SELECT (jsonb_populate_record(b,jsonb_build_object('run_id',$2::text))).*
+    FROM execution_workspace_runs b WHERE run_id=$1`,[c.parent,later]);
+  const nextTurn={...follow,parentRunId:later};
+  expect(await continuation(nextTurn)).toBeNull();
+  await db.pool.query(`UPDATE runs SET model_override_json=jsonb_build_object('chat_turn',jsonb_build_object('user_message_id',$2::text)),created_at=created_at-interval '1 hour' WHERE id=$1`,[c.parent,message]);
+  await db.pool.query('UPDATE sessions SET head_message_id=$2 WHERE id=$1',[CONVERSATION,message]);
+  expect(await continuation(nextTurn)).toMatchObject({thread_id:thread.id,run_id:next});
+  await db.pool.query("UPDATE runs SET status='running' WHERE id=$1",[c.parent]);
+  expect(await continuation(nextTurn)).toBeNull();
+  await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1",[c.parent]);
+  expect(await continuation(nextTurn)).toMatchObject({thread_id:thread.id});
+  await db.pool.query('UPDATE messages SET path_depth=1000000 WHERE id=$1',[message]);
+  await db.pool.query('UPDATE sessions SET head_message_id=NULL WHERE id=$1',[CONVERSATION]);
+  expect(await continuation(nextTurn)).toBeNull();
   await persistRunContextTaint(db.pool, {
     spaceId:SPACE,runId:previous,runVisibility:'selected_users',instructingUserId:OWNER,
     items:[{visibility:'private',ownerUserId:OWNER}],
@@ -1036,6 +1107,76 @@ describe('frozen delegated review basis',()=>{
   await expect(ensurePrimaryExecutionWorkspace(db.pool,await load(reviewer),HOST,LOCATION)).rejects.toMatchObject({statusCode:409});
   expect(await counts()).toEqual(before);
   expect(await frozenReview(db.pool,reviewer,SPACE)).toMatchObject({expected_commit:B,state:'pending'});
+ });
+
+ /** What a dispatch once left: a fork bound to the review for an attachment of the repository it reviews, in a state of its own. */
+ async function boundFork(reviewer:string,state:string){
+  const fork=await ensureExecutionWorkspace(db.pool,await load(reviewer),HOST,LOCATION,'read');
+  if(state==='launched')await recordWorkspaceLaunch(db.pool,await load(reviewer),{id:fork.workspace.id,generation:fork.workspace.generation,start_commit:B,target_ref:null,launch_sequence:1});
+  else if(state==='closed')await db.pool.query("UPDATE workspace_change_sets SET state='integrated' WHERE id=$1",[fork.changeSetId]);
+  else if(state!=='unlaunched')await db.pool.query('UPDATE execution_workspaces SET state=$2 WHERE id=$1',[fork.workspace.id,state]);
+  return fork.workspace.id;
+ }
+ const bindings=async(runId:string)=>(await db.pool.query('SELECT b.*,w.state,c.state AS change_state FROM execution_workspace_runs b JOIN execution_workspaces w ON w.id=b.workspace_id JOIN workspace_change_sets c ON c.id=b.change_set_id WHERE b.run_id=$1 ORDER BY b.workspace_id',[runId])).rows;
+
+ it.for(['unlaunched','launched','blocked','retired','closed'])('replays the frozen review beside a fork an earlier dispatch bound to it, %s',async(state,ctx)=>{
+  if(!db.available)return ctx.skip();
+  const c=await coordinator(),reviewer=await child(c.parent,'read');
+  await ensurePrimaryExecutionWorkspace(db.pool,await load(reviewer),HOST,LOCATION);
+  expect(await bindsUnlaunchedFork(db.pool,await load(reviewer),LOCATION)).toBe(false);
+  await boundFork(reviewer,state);
+  const before=await counts(),bound=await bindings(reviewer);
+  expect(await ensurePrimaryExecutionWorkspace(db.pool,await load(reviewer),HOST,LOCATION)).toMatchObject({workspace:{id:c.workspace},changeSetId:null,review:{commit:B},ref:{id:c.workspace,review_commit:B}});
+  expect(await bindsUnlaunchedFork(db.pool,await load(reviewer),LOCATION)).toBe(state==='unlaunched');
+  // The fork, its batch and its checkpoint are as they were.
+  expect(await counts()).toEqual(before);
+  expect(await bindings(reviewer)).toEqual(bound);
+  // The checks a replay has always had come before that fork too.
+  await capabilities({execution_workspaces:{version:2,reclaim:5},workspace_read_only:{supported:true}});
+  await expect(ensurePrimaryExecutionWorkspace(db.pool,await load(reviewer),HOST,LOCATION)).rejects.toThrow('execution_workspace_review_unavailable');
+ });
+
+ it.for(['none','unlaunched','launched','blocked'])('dispatches a review with other names of its repository attached as that review alone, and another repository as its own fork (%s bound before)',async(state,ctx)=>{
+  if(!db.available)return ctx.skip();
+  const ALIAS=randomUUID(),ELSEWHERE=randomUUID();
+  for(const [id,path] of [[ALIAS,'/workspace/repo/app'],[ELSEWHERE,'/workspace/elsewhere']]){
+   const folder=randomUUID();
+   await db.pool.query("INSERT INTO project_folders(id,space_id,project_id,name,kind,status,protected,system_managed,created_at,updated_at) VALUES($1,$2,$3,$4,'code','active',false,false,now(),now())",[folder,SPACE,PROJECT,path]);
+   await db.pool.query("INSERT INTO workspace_locations(id,space_id,project_folder_id,execution_host_id,execution_host_kind,display_path,execution_ready,status,created_at,updated_at) VALUES($1,$2,$3,$4,'remote',$5,true,'active',now(),now())",[id,SPACE,folder,HOST,path]);
+  }
+  const c=await coordinator();
+  // The coordinator saved work in the other repository too, which its child's fork starts from.
+  const saved=await ensureExecutionWorkspace(db.pool,await load(c.parent),HOST,ELSEWHERE,'write');
+  await db.pool.query("UPDATE execution_workspace_runs SET start_commit=$3,checkpoint_commit=$3,checkpoint_state='saved',launch_sequence=1 WHERE run_id=$1 AND workspace_id=$2",[c.parent,saved.workspace.id,C]);
+  const reviewer=await child(c.parent,'read');
+  await db.pool.query("UPDATE runs SET runtime_profile_snapshot_json=runtime_profile_snapshot_json||jsonb_build_object('execution_host_id',$3::text,'workspace_access',$2::jsonb) WHERE id=$1",[reviewer,JSON.stringify([LOCATION,ALIAS,ELSEWHERE].map(workspace_location_id=>({workspace_location_id,access_mode:'read'}))),HOST]);
+  let fork:string|null=null;
+  if(state!=='none'){
+   await ensurePrimaryExecutionWorkspace(db.pool,await load(reviewer),HOST,LOCATION);
+   fork=await boundFork(reviewer,state);
+  }
+  const before=await counts(),h=await slotWorker(reviewer);
+  // The Host says which repository a Location is in: the alias is a directory of the one reviewed.
+  const request=h.registry.requestTaskBranch.bind(h.registry);
+  h.registry.requestTaskBranch=(async(...args:Parameters<typeof request>)=>{
+   const reply=await request(...args);
+   return args[1]==='workspace_scope'&&(args[2] as {workspace:{workspace_location_id:string}}).workspace.workspace_location_id===ALIAS?{...reply,root_location_id:LOCATION,cwd_subpath:'app'}:reply;
+  }) as typeof h.registry.requestTaskBranch;
+  try{expect(await h.worker.processOne(),JSON.stringify(await load(reviewer))).toMatchObject({status:'completed'});}finally{h.host.disconnect();}
+  const frame=h.host.launchFrames.get(reviewer) as {workspace:Record<string,unknown>;workspace_access:Array<{mount_location_id:string;access_mode:string;execution_workspace:Record<string,unknown>}>};
+  expect(frame.workspace).toMatchObject({workspace_location_id:LOCATION,execution_workspace:{id:c.workspace,review_commit:B}});
+  // Only a fork that was bound and never launched is still sent, to be launched and so saved.
+  expect(frame.workspace_access.map(a=>[a.mount_location_id,a.execution_workspace.id===fork,a.execution_workspace.cwd_subpath])).toEqual([...(state==='unlaunched'?[[LOCATION,true,undefined],[ALIAS,true,'app']]:[]),[ELSEWHERE,false,undefined]]);
+  for(const attached of frame.workspace_access){expect(attached.access_mode).toBe('read');expect(attached.execution_workspace).not.toHaveProperty('review_commit');}
+  // One workspace, batch and binding, and one checkpoint to make: the other repository's.
+  expect(await counts()).toEqual({w:before.w+1,c:before.c+1,b:before.b+1});
+  expect((await db.pool.query("SELECT DISTINCT payload_json->>'workspace_id' AS id FROM jobs WHERE job_type='execution_workspace_checkpoint' AND payload_json->>'run_id'=$1",[reviewer])).rows.map(r=>r.id).sort()).toEqual((await bindings(reviewer)).map(b=>b.workspace_id).sort());
+  const told=JSON.stringify(h.host.promptsFor(reviewer));
+  expect(told).toContain(`Attached workspace ${LOCATION} is the repository you review`);
+  expect(told).toContain(`Attached workspace ${ALIAS} is the directory`);
+  expect(told).not.toContain(`Attached isolated workspace ${LOCATION}`);
+  expect(told).toContain(`Attached isolated workspace ${ELSEWHERE}`);
+  expect(await frozenReview(db.pool,reviewer,SPACE)).toMatchObject({workspace_id:c.workspace,expected_commit:B});
  });
 
  it.for(['execution_workspace_review_basis_moved','execution_workspace_review_namespace_unavailable'])('records Host refusal %s as not reviewed',async(code,ctx)=>{

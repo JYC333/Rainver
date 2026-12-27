@@ -1,3 +1,5 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
+import { assertReadingPromotion } from "../src/modules/prompts/reading/workspace.js";
 import { proposalRevisionSql } from "../src/modules/proposals/proposalRevision.js";
 import {EvolvableAssetRepository} from '../src/modules/evolution/assetRepository.js';
 import {insertKnowledgeItem} from './support/knowledgeFixtures.js';
@@ -6,14 +8,14 @@ import {RetrievalProjectionService} from '../src/modules/retrieval/projectionSer
 import {knowledgeRetrievalRegistry} from '../src/modules/knowledge/retrievalAdapter.js';
 import {bundleDecisionRegistrations} from '../src/modules/evolution/bundleOperations.js';
 import {EvolutionAssetRefusal} from '../src/modules/evolution/assetRefusal.js';
-import {ProposalApplyHttpError} from '../src/modules/proposals/applyService.js';
+import { ProposalApplyHttpError } from "../src/modules/proposals/applyErrors.js";
 import {HttpError} from '../src/modules/routeUtils/common.js';
 import {EvolvableAssetEvaluationRepository} from '../src/modules/evolution/assetEvaluationRepository.js';
 import {z} from 'zod';
 import {SYSTEM_ACTION_REGISTRY} from '@rainver/protocol';
 import {linkProposalOperation} from './support/linkedProposalOperation.js';
 import {operationProposalService} from '../src/modules/systemActions/operations/approvals.js';
-import {createDefaultProposalApplierRegistry} from '../src/modules/proposals/applierRegistry.js';
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import {proposalApplyRegistrations} from '../src/modules/proposals/operations.js';
 import {OperationExecutor} from '../src/modules/systemActions/operations/executor.js';
 import {sessionActor} from '../src/modules/systemActions/operations/actor.js';
@@ -31,7 +33,7 @@ import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedSpaceOwnerProject,seedSpaceMember} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {proposalsModule} from '../src/modules/proposals/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
@@ -250,11 +252,11 @@ describe('formal external effect and Bundle intents',()=>{
   expect((await db.pool.query('SELECT id FROM tasks WHERE source_proposal_id=$1',[proposal])).rows).toHaveLength(action==='reject'?0:1);
  });
  it('approves and rolls back a versioned asset Bundle through canonical owners and replays both keys',async()=>{
-  const identity={spaceId:space,userId:owner},assets=new EvolvableAssetRepository(db.pool),evaluations=new EvolvableAssetEvaluationRepository(db.pool);
+  const identity={spaceId:space,userId:owner},assets=new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable),evaluations=new EvolvableAssetEvaluationRepository(db.pool);
   const asset=await assets.createAsset(identity,{asset_type:'prompt_template',asset_key:`bundle.${randomUUID()}`,display_name:'Formal rollback'});
   const version=await assets.createVersion(identity,asset.id as string,{scope_type:'space',scope_id:space,content_json:{value:'candidate'}});
   await assets.transitionVersionStatus(identity,asset.id as string,version.id as string,{status:'candidate'});
-  const promotion=await evaluations.createPromotionProposal(identity,asset.id as string,version.id as string,{target_scope_type:'space',target_scope_id:space,pin_after_approval:true});
+  const promotion=await evaluations.createPromotionProposal(identity,asset.id as string,version.id as string,{target_scope_type:'space',target_scope_id:space,pin_after_approval:true}, assertReadingPromotion);
   const bundle=await new EvolutionBundleRepository(db.pool).create(identity,{title:'Version rollback',proposalIds:[promotion.proposal_id as string]});
   await app.close();app=buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri}),[proposalsModule,systemActionsModule,{name:'bundle-test',registerRoutes:registerEvolutionBundleRoutes}]);
   const approve=await app.inject({method:'POST',url:`/api/v1/evolution/bundles/${bundle.id}/approve`,payload:{proposal_ids:[promotion.proposal_id]},headers:{'idempotency-key':randomUUID()}});expect(approve.statusCode,approve.body).toBe(200);

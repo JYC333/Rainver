@@ -101,6 +101,44 @@ describe('Project shared resources', () => {
     expect(vi.mocked(projectResourcesApi.save).mock.calls[0]![0]).toMatchObject({ resource_kind: 'gmail_mailbox', task_ids: null, outputs: ['interview', 'offer'] })
   })
 
+  // ADR 0040: the owner names the one Agent that processes the original mail; the first available is preselected.
+  it('names the Agent that processes the mailbox’s mail on the offer', async () => {
+    vi.mocked(projectResourcesApi.list).mockResolvedValue(list({ grants: [], options: [{ resource_kind: 'gmail_mailbox', resource_id: ID(4), label: 'ada@example.org',
+      purposes: ['application_update'], available: true, reason: null, granted_grant_id: null, channels: [],
+      execution_choices: [{ agent_id: ID(7), label: 'Claude · opus' }, { agent_id: ID(8), label: 'Codex · gpt' }] }] }))
+    vi.mocked(projectResourcesApi.save).mockResolvedValue({} as never)
+    open()
+    fireEvent.click(await screen.findByRole('button', { name: 'Offer a resource' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Agent that processes the mail' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Codex · gpt' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save offer' }))
+    await waitFor(() => expect(projectResourcesApi.save).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(projectResourcesApi.save).mock.calls[0]![0]).toMatchObject({ resource_kind: 'gmail_mailbox', execution_agent_id: ID(8) })
+  })
+
+  // An edit that keeps the Agent names none, so the server does not take the Agent's current model again and stop the
+  // rules running on the offer; only a different choice is sent.
+  it('sends the processing Agent on a change only when the owner picked another one', async () => {
+    const offer = grant({ resource_kind: 'gmail_mailbox', resource_label: 'Gmail (ada@example.org) · a1b2c3', purposes: ['application_update'], member_scope: 'future',
+      member_user_ids: null, task_ids: null, read_scope: {}, outputs: null, execution_agent_id: ID(7), execution_label: 'Claude · opus' })
+    vi.mocked(projectResourcesApi.list).mockResolvedValue(list({ grants: [offer], options: [{ resource_kind: 'gmail_mailbox', resource_id: ID(4), label: 'ada@example.org',
+      purposes: ['application_update'], available: true, reason: null, granted_grant_id: ID(2), channels: [],
+      execution_choices: [{ agent_id: ID(7), label: 'Claude · opus' }, { agent_id: ID(8), label: 'Codex · gpt' }] }] }))
+    vi.mocked(projectResourcesApi.save).mockResolvedValue({} as never)
+    open()
+    fireEvent.click(within(await screen.findByTestId('project-resource-grant')).getByRole('button', { name: 'Change' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save offer' }))
+    await waitFor(() => expect(projectResourcesApi.save).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(projectResourcesApi.save).mock.calls[0]![0]).not.toHaveProperty('execution_agent_id')
+    await waitFor(() => expect(projectResourcesApi.list).toHaveBeenCalledTimes(2))
+    fireEvent.click(within(await screen.findByTestId('project-resource-grant')).getByRole('button', { name: 'Change' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Agent that processes the mail' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Codex · gpt' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save offer' }))
+    await waitFor(() => expect(projectResourcesApi.save).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(projectResourcesApi.save).mock.calls[1]![0]).toMatchObject({ grant_id: ID(2), execution_agent_id: ID(8) })
+  })
+
   it('revokes only after confirming and reports how many tasks ended', async () => {
     vi.mocked(projectResourcesApi.list).mockResolvedValue(list())
     vi.mocked(projectResourcesApi.revoke).mockResolvedValue({ grant_id: ID(2), status: 'revoked', tasks_ended: 1 })

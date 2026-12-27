@@ -17,6 +17,7 @@ import {
   taskWorkspace,
 } from "./taskBranchRequests.js";
 import { enqueueLateTaskMerge, UNDER_WAY_MERGE_STATUSES } from "./taskMerges.js";
+import { nonBlankString } from "../routeUtils/values.js";
 
 /**
  * The Task branch requests that must reach a host that may be offline when
@@ -124,8 +125,8 @@ export function registerTaskBranchJobHandlers(
 ): void {
   if (!config.databaseUrl) return;
   registry.register(TASK_RUN_SETTLE_JOB, async (job) => {
-    const runId = stringValue(job.payload.run_id);
-    const hostId = stringValue(job.payload.host_id);
+    const runId = nonBlankString(job.payload.run_id);
+    const hostId = nonBlankString(job.payload.host_id);
     const parsed = HostTaskRunSettleFrameSchema.omit({ type: true, request_id: true }).safeParse(job.payload.frame);
     if (!runId || !hostId || !parsed.success) throw new Error(`${TASK_RUN_SETTLE_JOB} requires run_id, host_id and a settle frame`);
     const db = getDbPool(config.databaseUrl!);
@@ -157,7 +158,7 @@ export function registerTaskBranchJobHandlers(
         WHERE id = $1 AND space_id = $2 AND output_json ? 'result'`,
       [runId, job.space_id, JSON.stringify(record)],
     );
-    const taskId = stringValue(job.payload.task_id);
+    const taskId = nonBlankString(job.payload.task_id);
     if (record.commit && taskId) {
       await enqueueLateTaskMerge(db, {
         spaceId: job.space_id,
@@ -170,8 +171,8 @@ export function registerTaskBranchJobHandlers(
     return record;
   });
   registry.register(TASK_BRANCH_DELETE_JOB, async (job) => {
-    const taskId = stringValue(job.payload.task_id);
-    const locationId = stringValue(job.payload.workspace_location_id);
+    const taskId = nonBlankString(job.payload.task_id);
+    const locationId = nonBlankString(job.payload.workspace_location_id);
     if (!taskId || !locationId) throw new Error(`${TASK_BRANCH_DELETE_JOB} requires task_id and workspace_location_id`);
     const db = getDbPool(config.databaseUrl!);
     // Reopened since: its branch is its work again.
@@ -221,8 +222,4 @@ export function registerTaskBranchJobHandlers(
     if (taskBranchRequestRetryable(reply.error)) throw deferForHostAnswer(reply.error);
     throw new Error(reply.error ?? "task_branch_delete_failed");
   });
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }

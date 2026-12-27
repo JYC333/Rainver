@@ -1,6 +1,6 @@
 import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
 import {createHash} from 'node:crypto';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {HttpError,type Queryable} from '../routeUtils/common.js';
 import {contentReadSql,contentOwnerFilterSql} from '../access/contentAccessSql.js';
 import {lockSourceRetrievalRelease} from '../sources/retrievalReleaseLocks.js';

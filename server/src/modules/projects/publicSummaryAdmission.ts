@@ -1,6 +1,6 @@
 import type {Queryable,SpaceUserIdentity} from '../routeUtils/common.js';
 import {runReadSql} from '../access/contentAccessSql.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {ProjectManagementMutationError} from './managementErrors.js';
 export async function discoverPublicSummaryRun(db:Queryable,space:string,project:string,runId:string|null){
  if(!runId)return null;

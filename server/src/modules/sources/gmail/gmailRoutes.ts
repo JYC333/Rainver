@@ -8,9 +8,6 @@
  * - `POST /api/v1/sources/gmail/connections/:connectionId/disconnect` — `source.gmail.connection.disconnect`
  * - `DELETE /api/v1/sources/gmail/connections/:connectionId` — `source.gmail.connection.forget`
  *
- * - `DELETE /api/v1/sources/gmail/selections/:selectionId` — `source.gmail.selection.remove` (legacy references)
- * - `GET  /api/v1/sources/gmail/selections[?project_id=&connection_id=]` — the caller's own legacy selections
- * - `POST /api/v1/sources/gmail/selections/:selectionId/read` — one page of a legacy selected thread
  * - `GET  /api/v1/sources/gmail/read-audit` — the caller's own owner-read audit
  *
  * Gmail V2 monitoring:
@@ -22,24 +19,16 @@
  * - `POST /api/v1/sources/gmail/digests/:digestId/end` — `source.gmail.digest.end`
  * - `POST /api/v1/sources/gmail/push` — Pub/Sub push intake (`gmailPush.ts`): OIDC-verified wake-up only
  *
- * The manual thread search and `POST /selections` (add) were retired with
- * Gmail V2; monitors are created only by the owner accepting a proposal.
+ * Monitors are created only by the owner accepting a proposal.
  *
  * Operation adapters are plain: the operation itself (also reachable through
  * `POST /api/v1/actions/:opId`) owns the write, so every entry behaves the
- * same. Nothing here revokes a Google grant.
- *
- * The thread read is POST so cursors never sit in a URL (an exact transport
- * exemption: a core query cannot do external IO or write the audit, and a
- * retained command result would store mail). Its body is serialized only after
- * `gmailMailReads.ts` committed the audit row; errors carry a fixed `gmail_*`
- * code and never echo input, Google ids or upstream text. No route here is an
- * Agent tool; Rooms and Runs cannot reach mail.
+ * same. Nothing here revokes a Google grant. No route here reads mail or is an
+ * Agent tool; mail is read only through the consented read operations.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
-  GmailConnectionListSchema, GmailDigestListSchema, GmailMonitorListSchema, GmailOAuthStartInputSchema, GmailReadAuditListSchema, GmailThreadReadInputSchema,
-  GmailThreadReadOutputSchema, GmailThreadSelectionListSchema, type GmailConnectionList,
+  GmailConnectionListSchema, GmailDigestListSchema, GmailMonitorListSchema, GmailOAuthStartInputSchema, GmailReadAuditListSchema, type GmailConnectionList,
 } from "@rainver/protocol";
 import { GMAIL_OAUTH_CALLBACK_PATH, GMAIL_PUSH_PATH } from "../../../config.js";
 import { withQueryableTransaction } from "../../routeUtils/common.js";
@@ -55,8 +44,7 @@ import { OperationError } from "../../systemActions/operations/errors.js";
 import { registerOperationAdapters } from "../../systemActions/operations/routeAdapter.js";
 import { listGmailConnections } from "./gmailConnections.js";
 import { GmailReadError } from "./gmailReadAuthority.js";
-import { readGmailThread } from "./gmailMailReads.js";
-import { listGmailReadAuditBounded, listGmailSelectionsBounded } from "./gmailSelections.js";
+import { listGmailReadAuditBounded } from "./gmailReadAudit.js";
 import { gmailPageScope } from "./gmailReadDeadline.js";
 import { completeGmailOAuth, GmailLifecycleError, startGmailOAuth } from "./gmailOAuthFlow.js";
 import { registerGmailConnectorRoutes } from "./gmailConnectorRoutes.js";
@@ -89,20 +77,6 @@ export function registerGmailRoutes(app: FastifyInstance, context: ModuleContext
     return reply.code(known.status).send({ error: { code: known.code, request_id: requestId, ...known.retryAt ? { retry_at: known.retryAt } : {} } });
   };
   const invalid = (reply: FastifyReply, requestId: string) => reply.code(422).send(new OperationError("operation_invalid_input", 422).body(requestId));
-
-  app.get("/api/v1/sources/gmail/selections", async (request, reply) => {
-    const requestId = resolveRequestId(request);
-    noStore(reply, requestId);
-    const identity = await identityOr(request, reply, requestId);
-    if (!identity) return reply;
-    const query = (request.query ?? {}) as Record<string, unknown>;
-    const pick = (value: unknown) => typeof value === "string" && ID.test(value) ? value : undefined;
-    if ((query.project_id !== undefined && !pick(query.project_id)) || (query.connection_id !== undefined && !pick(query.connection_id))) return invalid(reply, requestId);
-    try {
-      const selections = await listGmailSelectionsBounded(gmailPageScope(config, dbPool(config), clientSignal(reply)), identity, { projectId: pick(query.project_id), connectionId: pick(query.connection_id) });
-      return reply.send(GmailThreadSelectionListSchema.parse({ selections }));
-    } catch (error) { return readFailure(reply, requestId, error); }
-  });
 
   app.get("/api/v1/sources/gmail/read-audit", async (request, reply) => {
     const requestId = resolveRequestId(request);
@@ -154,23 +128,6 @@ export function registerGmailRoutes(app: FastifyInstance, context: ModuleContext
     }
     // Acknowledged whatever it named: a redelivery could only repeat the same wake-up.
     return reply.code(204).send();
-  });
-
-  app.post("/api/v1/sources/gmail/selections/:selectionId/read", async (request, reply) => {
-    const requestId = resolveRequestId(request);
-    noStore(reply, requestId);
-    const identity = await identityOr(request, reply, requestId);
-    if (!identity) return reply;
-    const selectionId = (request.params as { selectionId?: string }).selectionId ?? "";
-    let parsed;
-    try { parsed = GmailThreadReadInputSchema.safeParse(request.body === undefined ? {} : jsonBody(request)); } catch { return invalid(reply, requestId); }
-    if (!parsed.success || !ID.test(selectionId)) return invalid(reply, requestId);
-    try {
-      const out = await readGmailThread(config, dbPool(config), {
-        spaceId: identity.spaceId, userId: identity.userId, selectionId, cursor: parsed.data.cursor, requestId, signal: clientSignal(reply),
-      });
-      return reply.send(GmailThreadReadOutputSchema.parse(out));
-    } catch (error) { return readFailure(reply, requestId, error); }
   });
 
   app.get("/api/v1/sources/gmail/connections", async (request, reply) => {
@@ -237,8 +194,6 @@ export function registerGmailRoutes(app: FastifyInstance, context: ModuleContext
       params: { connectionId: "connection_id" } },
     { method: "DELETE", url: "/api/v1/sources/gmail/connections/:connectionId", operation: "source.gmail.connection.forget",
       params: { connectionId: "connection_id" } },
-    { method: "DELETE", url: "/api/v1/sources/gmail/selections/:selectionId", operation: "source.gmail.selection.remove",
-      params: { selectionId: "selection_id" } },
     { method: "POST", url: "/api/v1/sources/gmail/monitors/:monitorId/status", operation: "source.gmail.monitor.set_status",
       params: { monitorId: "monitor_id" } },
     { method: "DELETE", url: "/api/v1/sources/gmail/monitors/:monitorId", operation: "source.gmail.monitor.delete",

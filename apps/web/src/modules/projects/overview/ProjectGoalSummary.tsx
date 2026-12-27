@@ -1,3 +1,4 @@
+import { phoneCompact } from '../../../components/ui/phoneCompact'
 import { useState, type ReactNode } from 'react'
 import { ChevronDown, Target } from 'lucide-react'
 import { Button } from '../../../components/ui/button'
@@ -39,7 +40,7 @@ export function ProjectGoalSummary({ project, goal, needsGoal, onDefineGoal, act
     </button>
     {needsGoal && <div data-testid="pulse-needs-goal" className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-3">
       <p className="min-w-0 flex-1 basis-60 text-sm text-muted-foreground">{t('project_ui.overview.needs_goal')}</p>
-      {onDefineGoal && <Button size="sm" className={rowTouch} onClick={onDefineGoal}>{t('project_ui.overview.define_goal')}</Button>}
+      {onDefineGoal && <Button size="sm" className={phoneCompact} onClick={onDefineGoal}>{t('project_ui.overview.define_goal')}</Button>}
     </div>}
     {open && <div className="reading-touch space-y-3 border-t border-border px-4 py-3">
       {project.description && <div className="space-y-0.5">

@@ -37,6 +37,8 @@ describe('test hygiene', () => {
       'modules/projects/QuestionRefinementPanel.test.tsx',
       // Waits out the view-state save debounce three times; same trade.
       'modules/graph/__tests__/GraphPage.test.tsx',
+      // Waits out how long a report of what was shown waits for more; same trade.
+      'modules/projects/__tests__/ProjectChatSidecar.test.tsx',
     ])).toEqual([])
   })
 })

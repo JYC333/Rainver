@@ -1,25 +1,34 @@
+import { MESSAGE_PAGE_SIZE, PREVIEW_MESSAGES, type OpeningRoom } from './openingHistory'
+import { observeReplyHistory } from './observeReplyHistory'
+import { RoomConversationChair } from './ConversationChair'
 import { participantInstruction, prepareParticipantInstruction, type ParticipantChoices } from './participantInstruction'
 import { sessionsApi } from '../../api/client'
 import { Select } from '../../components/ui/select'
 import { roomVoiceDestination } from './roomVoiceDestination'
 import { roomSendWasRefused } from '../../api/rooms'
 import { usePeriodicRefresh } from '../../hooks/usePeriodicRefresh'
-import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
+import { useConversationLiveRefresh, type ReadVersion } from '../../hooks/useProjectLiveRefresh'
 import { useVoiceContinuation, VoiceDestinationContext } from './VoiceContinuation'
 import { sessionEpoch } from '../../lib/sessionResidue'
 import { useConversationSettings } from './useConversationSettings'
+import { useChangesSeen } from './useChangesSeen'
 import type { ConversationExecutionPreflightProps } from './ConversationExecutionPreflight'
 import {ConversationUsage} from './ConversationUsage'
-import { messageRunIds, currentRoomActivity, delegatedChildren, handledFailures, isTerminalRunStatus, roomLiveRunAnchors, roomTurnGroups, retryBatchRunIds, roomRetryBlock } from './roomTimeline'
-import { planTurnSummaries, useBusyChangeSets, useMergeHolds, usePresentedChanges } from './turnWorkspacePresentation'
-import { TurnWorkspaceSummary } from './TurnWorkspaceSummary'
+import {AgentAccountSetting} from './ConversationAccountChoice'
+import { cloneNumbers, messageRunIds, isTerminalRunStatus } from './roomTimeline'
+import { useBusyChangeSets, useMergeHolds, usePresentedChanges } from './turnWorkspacePresentation'
+import { TranscriptRows, TranscriptWorkspace, turnReadable, type TranscriptFrame } from './ConversationTranscript'
+import { readTranscript, runAgentName } from './transcriptView'
+import { useSameValue } from '../../lib/useSameValue'
+import { useLocalClock } from '../../lib/useLocalDay'
 import { ConversationPendingWork, useConversationPendingWork } from './ConversationPendingWork'
-import {WorkspaceIntegrationNotice,isWorkspaceIntegrationNotice} from './WorkspaceIntegrationNotice'
-import { ConversationFilePreview } from "./ConversationFilePreview"
-import { MarkdownOutputScope } from "../../components/ai-elements/markdownFileContext"
+import {isWorkspaceIntegrationNotice} from './WorkspaceIntegrationNotice'
 import { useAttentionViewing } from '../agent_work/AgentAttentionProvider'
+import { nextOrder } from '../agent_work/localActivity'
 import { useLocalActivityReporter } from '../agent_work/useLocalActivity'
-import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
+import { useConversationWindow } from './conversationWindow'
+import { useNamedRuns, useRefusedRuns, useShownRuns } from '../runs/shownRuns'
+import { mergeAbortSignals, untilAborted } from '../../lib/mergeAbortSignals'
 import { ConversationScope, useConversationScope } from './ConversationScope'
 import { localizedWorkspaceReason } from './ConversationEnvironmentSummary'
 import {
@@ -32,14 +41,13 @@ import {
   storeConversationPage,
   type ConversationPageScope,
 } from '../../lib/conversationPageCache'
-import { cloneElement, isValidElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
+import { cloneElement, isValidElement, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { Bot, Loader2, MessagesSquare, Quote, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, ApiRequestError, roomsApi, runsApi } from '../../api/client'
 import { isTurnStreamInterruption } from '../../api/conversation'
 import { useSpace } from '../../contexts/SpaceContext'
 import i18n, { useAppTranslation } from '../../i18n'
-import { formatConversationTimestamp, formatDateTime } from '../../i18n/format'
 import { errMsg } from '../../lib/utils'
 import type {
   ThreadReferencePick,
@@ -50,28 +58,18 @@ import type {
   QueuedRoomMessage,
   RoomConversation as RoomConversationRecord,
   RoomDetail,
-  RoomDiscussion,
-  RoomDiscussionDetail,
-  RoomMessage,
   RunTurn,
   Run,
   SpaceMember,
 } from '../../types/api'
 import { Button } from '../../components/ui/button'
-import { ReferenceMessage, messageReference } from '../agent_groups/conversation/ReferenceMessage'
 import { DisclosureDialog } from '../agent_groups/conversation/DisclosureDialog'
 import { PickToolbar } from '../agent_groups/conversation/PickToolbar'
-import { ActionPreviewCards, decidableByViewer, type ActionDecision } from './ActionPreviewCard'
-import { MessageResponse } from '../../components/ai-elements/message'
-import { AwaitingAnswerMarker } from './AwaitingAnswerMarker'
-import { ConversationTurn } from './ConversationTurn'
-import { messageOutputRef, readBackTurnState, settledTurn } from './settledTurn'
-import { runFailureText, turnFailure } from './runFailureText'
-import {
-  RoomMessageComposer,
-  emptyRoomMessageComposerValue,
-  roomMessageRoute,
-} from '../agent_groups/RoomMessageComposer'
+import type { ActionDecision } from './ActionPreviewCard'
+import { readBackTurnState } from './settledTurn'
+import { emptyRoomMessageComposerValue, roomMessageRoute } from '../agent_groups/roomMessageDraft'
+import { LazyPart } from '../../core/SuspensePage'
+import { RoomMessageComposer } from '../agent_groups/lazyRoomMessageComposer'
 import { roomSendDecision } from './roomSendDecision'
 import {
   ConversationAgentSessionConfigs,
@@ -82,24 +80,16 @@ import {
 } from './ConversationSessionConfig'
 import { isTransientCatalogReadFailure, useBoundedModelListRecovery } from './useModelListRecovery'
 import { ConversationComposer } from './ConversationComposer'
-import { ROOM_LIVE_INPUT_CHOICE_REQUIRED, ROOM_LIVE_INPUT_TARGET_UNAVAILABLE, runNotice, type RunNotice, type ConversationInputPart, type RoomLiveInputCandidate, type RoomLiveTarget } from '@rainver/protocol'
+import { ROOM_LIVE_INPUT_CHOICE_REQUIRED, ROOM_LIVE_INPUT_TARGET_UNAVAILABLE, type ConversationInputPart, type DelegatedRunLink, type RoomLiveInputCandidate, type RoomLiveTarget } from '@rainver/protocol'
 import { RoomLiveInputChoice, RoomLiveInputStatus, type RoomLiveDelivery } from './RoomLiveInputPanel'
-import { ConversationInputPartsView, type ConversationInputFileSource } from './ConversationInputComposer'
+import type { ConversationInputFileSource } from './ConversationInputComposer'
 import type { CurrentFileAttachment } from '../projects/ProjectFolderConversationContext'
 import { clearConversationDraft, readConversationDraft } from './conversationDraft'
 import { ConversationUserText, isLongPaste, withPastedText } from './ConversationDraftEditor'
 import { useConversationDraft } from './useConversationDraft'
-import { ConversationRunControls } from './ConversationRunControls'
 import { ConversationActivity } from './ConversationActivity'
-import { queuedRunLabel } from './queuedRunLabel'
+import { DelegatedRunPane, useDelegatedPaneLayout } from './DelegatedRunPane'
 import { notifyProjectFolderContentChanged } from '../../core/projectFolderEvents'
-import {
-  DiscussionGroup,
-  DiscussionNoticeCard,
-  discussionNoticeOf,
-  groupDiscussionMessages,
-  referencedDiscussionIds,
-} from './DiscussionGroup'
 import { OpenDiscussionDialog } from './OpenDiscussionDialog'
 import { ConversationQuotaLine } from './ConversationQuotaLine'
 import { ConversationCollaborationReminder, isCollaborationReminder } from './ConversationCollaborationReminder'
@@ -142,25 +132,18 @@ function isTransientNetworkFailure(error: unknown): boolean {
 }
 
 /**
- * The Run is not, or no longer, readable in full by this viewer: the session
- * is gone, or the Run was removed, made private or summary-only. Unlike a
- * network failure, reading it again changes nothing.
- */
-function isRunReadRefusal(error: unknown): boolean {
-  return error instanceof ApiRequestError && (error.status === 401 || error.status === 403 || error.status === 404)
-}
-
-/**
  * Polls that may read a succeeded Run's turn as still `working` — its reply
  * not yet published — before the turn is settled as finished anyway. Covers
  * the finalizer's window; a Run whose events were reaped never says more.
  */
 const UNSETTLED_TURN_READS = 6
 
-/** Whether a turn may be read or streamed at all: its body is not withheld. */
-const turnReadable = (run: Run) => run.effective_access_level !== 'summary'
+/** The periodic check of a conversation whose changes are announced and have all been read. */
+const HEARD_CHECK_MS = 20_000
 
-const MESSAGE_PAGE_SIZE = 50
+/** One array each, so a surface given none does not look like one given another on every render. */
+const NO_AGENTS: NonNullable<ConversationSurfaceProps['agents']> = []
+const NO_HUMANS: SpaceMember[] = []
 
 type ComposerValue = ReturnType<typeof emptyRoomMessageComposerValue>
 const composerText = (value: ComposerValue) => value.text
@@ -182,6 +165,7 @@ function sameCurrentFilePart(part: ConversationInputPart, current: CurrentFileAt
 }
 
 interface ConversationSurfaceProps {
+  openingHistory?: OpeningRoom
   voiceTitle?: string
   pendingControls?: ReactNode
   /** Read an authorized transcript without offering conversation mutations. */
@@ -263,6 +247,8 @@ interface ConversationSurfaceProps {
   emptyHint?: ReactNode
   /** Content picked elsewhere to attach before the next message in this thread. */
   references?: ThreadReferencePick[]
+  /** Whether a delegated Agent's process is open here, so the page can lend it a side column's room. */
+  onDelegatedPaneChange?: (open: boolean) => void
 }
 
 export function ConversationSurface(props: ConversationSurfaceProps) {
@@ -321,6 +307,7 @@ export function ConversationSurface(props: ConversationSurfaceProps) {
 }
 
 function ConversationSurfaceContent({
+  openingHistory,
   roomId,
   conversationId,
   draftId,
@@ -328,8 +315,8 @@ function ConversationSurfaceContent({
   permissionEpoch,
   detail: suppliedDetail,
   variant,
-  agents = [],
-  humans = [],
+  agents: suppliedAgents = NO_AGENTS,
+  humans: suppliedHumans = NO_HUMANS,
   focusRefs,
   onConversationUpdated,
   onSent,
@@ -354,15 +341,57 @@ function ConversationSurfaceContent({
   readOnly = false,
   onMessagesDisplayed,
   onReadError,
+  onDelegatedPaneChange,
 }: ConversationSurfaceProps & { permissionEpoch: number; draftPromotedTo: MutableRefObject<string | null> }) {
   const scope = useConversationScope()
   const { userId, activeSpaceId } = useSpace()
   const quotaSpaceId = scope.spaceId ?? activeSpaceId
   const { t } = useAppTranslation()
   const [detail, setDetail] = useState<RoomDetail | null>(suppliedDetail ?? null)
-  const [messages, setMessages] = useState<RoomMessage[]>([])
-  const messagesRef = useRef(messages)
-  messagesRef.current = messages
+  // The Runs themselves are the page's, one of each for the transcript, the activity strip and every control, so
+  // whichever of them reads one or acts on it moves them all. Which of them are this conversation's is its window's to
+  // say, with the messages on screen and the discussions they name (`conversationWindow.ts`).
+  const shownRuns = useShownRuns(scope)
+  // The turn each running Run is producing, so the Agent's work appears as
+  // the Agent speaking rather than as a badge under the person's message.
+  const [liveTurns, setLiveTurns] = useState<Record<string, RunTurn>>({})
+  const liveTurnsRef = useRef(liveTurns)
+  liveTurnsRef.current = liveTurns
+  /** Runs whose turn is in flight or already held, so a render does not re-ask. */
+  const fetchedTurns = useRef(new Map<string, AbortController>())
+  /**
+   * Held turns that are no longer current: their stream broke, or they were
+   * read back before the server had settled them. They stay on screen — what
+   * was already streamed is not taken away by a dropped connection — and are
+   * read or streamed again, which replaces them.
+   */
+  const staleTurns = useRef(new Set<string>())
+  const unsettledReads = useRef(new Map<string, number>())
+  const streamControllers = useRef(new Map<string, AbortController>())
+  /**
+   * What is held and read of a Run beside the Run itself goes with it, when it is refused, by whoever, and when nothing
+   * has it as this conversation's any more: its stream and the read of its turn end at once, and the turn leaves.
+   */
+  const releaseRuns = useCallback((runIds: Iterable<string>) => {
+    const gone = new Set(runIds)
+    for (const id of gone) {
+      fetchedTurns.current.get(id)?.abort()
+      fetchedTurns.current.delete(id)
+      staleTurns.current.delete(id)
+      unsettledReads.current.delete(id)
+      streamControllers.current.get(id)?.abort()
+      streamControllers.current.delete(id)
+    }
+    setLiveTurns(current => Object.keys(current).some(id => gone.has(id))
+      ? Object.fromEntries(Object.entries(current).filter(([id]) => !gone.has(id)))
+      : current)
+  }, [])
+  // A read that failed is made again with the next page read, which then follows soon even while changes are heard.
+  const readMissed = useRef(false)
+  const [behind, setBehind] = useState(false)
+  const missRead = useCallback(() => { readMissed.current = true; setBehind(true) }, [])
+  const [held, { messages, runs: conversationRuns, discussions: { discussions, details: discussionDetails, waves: discussionWaves } }] = useConversationWindow(roomId, conversationId, shownRuns, releaseRuns, missRead)
+  const runs = useNamedRuns(shownRuns, conversationRuns)
   const [workspaceLiveRevision, setWorkspaceLiveRevision] = useState(0)
   const noticesToRecheck = useRef(0)
   // Messages waiting for the conversation's turn, posted by the server at the
@@ -378,43 +407,28 @@ function ConversationSurfaceContent({
   const sendKeyRef = useRef<{ fingerprint: string; key: string } | null>(null)
   const [messagesLoading, setMessagesLoading] = useState(true)
   const [messagesOwner, setMessagesOwner] = useState<string | null>(null)
+  const [delegatedRuns, setDelegatedRuns] = useState<Record<string, DelegatedRunLink>>({})
   const messagesReady = !messagesLoading && messagesOwner === conversationId
-  useAttentionViewing(quotaSpaceId ?? undefined, conversationId, {
+  useAttentionViewing(quotaSpaceId ?? undefined, conversationId, useMemo(() => ({
     messages: messages.map(message => ({ id: message.id, content: message.content, awaitingAnswer: message.metadata_json?.awaiting_answer })),
     ready: messagesReady,
-  })
-  useEffect(() => {
-    if (messagesReady) onMessagesDisplayed?.(messages.map(message => message.id))
-  }, [messagesReady, messages, onMessagesDisplayed])
+  }), [messages, messagesReady]))
   const readErrorRef = useRef(onReadError)
   readErrorRef.current = onReadError
   const [olderPageAvailable, setOlderPageAvailable] = useState(false)
   const [exhaustedBefore, setExhaustedBefore] = useState<string | null>(null)
   const oldestMessageId = messages[0]?.id
   const hasOlderMessages = olderPageAvailable && oldestMessageId !== exhaustedBefore
-  const [runs, setRuns] = useState<Record<string, Run>>({})
-  const runsRef = useRef<Record<string, Run>>({})
-  // The turn each running Run is producing, so the Agent's work appears as
-  // the Agent speaking rather than as a badge under the person's message.
-  const [liveTurns, setLiveTurns] = useState<Record<string, RunTurn>>({})
-  /** Runs whose turn is in flight or already held, so a render does not re-ask. */
-  const fetchedTurns = useRef(new Set<string>())
+  const [turnReadTick, setTurnReadTick] = useState(0)
+  /** Raised with a page read, never by a stream that breaks: a broken one is opened again no sooner than that. */
+  const [streamTick, setStreamTick] = useState(0)
   /**
-   * Held turns that are no longer current: their stream broke, or they were
-   * read back before the server had settled them. They stay on screen — what
-   * was already streamed is not taken away by a dropped connection — and are
-   * read or streamed again, which replaces them.
+   * Runs this viewer was refused (401/403/404), by this surface or a control
+   * on it. One Run being withheld says nothing about the conversation: only
+   * that Run leaves the screen, and nothing here asks for it again.
    */
-  const staleTurns = useRef(new Set<string>())
-  const unsettledReads = useRef(new Map<string, number>())
-  const [, setTurnReadTick] = useState(0)
-  /**
-   * Runs this viewer was refused (401/403/404). One Run being withheld says
-   * nothing about the conversation: only that Run leaves the screen, and it
-   * is not asked for again in this lifetime.
-   */
-  const [refusedRuns, setRefusedRuns] = useState<ReadonlySet<string>>(() => new Set())
-  const refusedRunsRef = useRef<ReadonlySet<string>>(refusedRuns)
+  const refusedRuns = useRefusedRuns(shownRuns)
+  useLayoutEffect(() => { if (refusedRuns.size) releaseRuns(refusedRuns) }, [refusedRuns, releaseRuns])
   /**
    * Settled Runs that can still be read while their turn was refused. The
    * Run stays — it still says which Agent it was and what it was delegated
@@ -428,10 +442,14 @@ function ConversationSurfaceContent({
    */
   const [conversationRefused, setConversationRefused] = useState(false)
   const conversationRefusedRef = useRef(false)
-  const streamControllers = useRef(new Map<string, AbortController>())
   const requestSequence = useRef(0)
+  const pendingPage = useRef<{ sequence: number; started: number; signal?: AbortSignal } | null>(null)
   const refreshFailures = useRef(0)
   const lastRefreshStartedAt = useRef(-Infinity)
+  /** The newest page as last read, for the server to answer that it still stands. */
+  const heldPage = useRef<{ revision: string; page: Awaited<ReturnType<typeof roomsApi.messages>> } | null>(null)
+  /** The conversation whose newest page and the Runs it names have been read once. */
+  const [openedConversation, setOpenedConversation] = useState<string | null>(null)
   // A cached page or an accepted Retry requires a fresh transcript window.
   // The refresh that wins the request race applies the replacement.
   const cacheProbeSupersededRef = useRef(false)
@@ -443,7 +461,17 @@ function ConversationSurfaceContent({
       ? { userId: cacheUserId, spaceId: quotaSpaceId, role: scope.actionRole ?? '', roomId, conversationId, readOnly }
       : null
   ), [cacheUserId, conversationId, quotaSpaceId, readOnly, roomId, scope.actionRole])
-  const scrolling = useConversationScroll(conversationId ? `${scope.spaceId}:${scope.actionUserId}:${scope.actionRole}:${roomId}:${conversationId}:${permissionEpoch}:${readOnly}` : null, messagesReady)
+  // A partial preview can position the viewport before the full window
+  // enables location and reading receipts.
+  const visibleHistory = messagesReady || Boolean(openingHistory && !messagesLoading && messages.length)
+  const scrolling = useConversationScroll(conversationId ? `${scope.spaceId}:${scope.actionUserId}:${scope.actionRole}:${roomId}:${conversationId}:${permissionEpoch}:${readOnly}` : null, visibleHistory)
+  const { scrollToBottom } = scrolling
+  // The end of the conversation is on screen first. What is above it is drawn in slices that let a tap or a scroll
+  // through: a page of long replies takes a phone the better part of a second.
+  const wholeHistory = useDeferredValue(visibleHistory, false) && visibleHistory
+  useEffect(() => {
+    if (messagesReady && wholeHistory) onMessagesDisplayed?.(messages.map(message => message.id))
+  }, [messagesReady, wholeHistory, messages, onMessagesDisplayed])
   const previousConversationId = useRef<string | null | undefined>(undefined)
   const [resetToken, setResetToken] = useState(0)
   const [inputResetToken, setInputResetToken] = useState(0)
@@ -456,12 +484,11 @@ function ConversationSurfaceContent({
   const settingsDraft = useConversationSettings(`${scope.spaceId}:${scope.actionUserId}:${roomId}:${conversationId}:${scope.actionRole}:${detail?.viewer_can_write}:${readOnly}`, previousConversationId.current === null && Boolean(conversationId))
   const [sessionConfig, setSessionConfig] = useState<Record<string, SessionConfigSelection[]>>({})
   const sendingRef = useRef(false)
+  /** The first page read that covers what was announced during a send; 0 when nothing was. */
+  const refreshOwed = useRef(0)
   // The source Space and conversation's Agent Work row shows a send or decision until it is answered.
   const reportActivity = useLocalActivityReporter()
   const [continuation, setContinuation] = useState<PendingProposalContinuation | null>(null)
-  /** The conversation's discussions, by id; read when a message names one. */
-  const [discussions, setDiscussions] = useState<Record<string, RoomDiscussion>>({})
-  const discussionsRef = useRef<Record<string, RoomDiscussion>>({})
   const [discussionDialogOpen, setDiscussionDialogOpen] = useState(false)
   /**
    * Where a message goes while a discussion is active. A recipient chosen
@@ -474,12 +501,6 @@ function ConversationSurfaceContent({
   recipientPresetRef.current = recipientAgentId
   const [discussionSendMode, setDiscussionSendMode] = useState<'join' | 'separate'>(recipientAgentId ? 'separate' : 'join')
   useEffect(() => { if (recipientAgentId) setDiscussionSendMode('separate') }, [recipientAgentId, recipientChoice])
-  /**
-   * Each discussion's cost lines and quota hold, read when
-   * its record changes — once per wave, not on every poll.
-   */
-  const [discussionDetails, setDiscussionDetails] = useState<Record<string, RoomDiscussionDetail>>({})
-  const detailVersions = useRef(new Map<string, string>())
   /** Set when a send was refused for crossing an audience boundary. */
   const [disclosure, setDisclosure] = useState<
     { gainsAccessUserIds: string[]; detail: string; attachTo?: string; transcript?: string } | null
@@ -563,8 +584,6 @@ function ConversationSurfaceContent({
     setDiscussionSendMode(recipientPresetRef.current ? 'separate' : 'join')
   }, [conversationId, setComposer, setInputParts])
 
-  useEffect(() => { runsRef.current = runs }, [runs])
-  useEffect(() => { discussionsRef.current = discussions }, [discussions])
   // Held in a ref, never in a dependency list. `loadMessages` reports the
   // conversation it read, and the mount effect below depends on
   // `loadMessages`. Do not pass an inline arrow. Every report would re-run
@@ -576,6 +595,8 @@ function ConversationSurfaceContent({
   useEffect(() => { conversationUpdatedRef.current = onConversationUpdated }, [onConversationUpdated])
   const onSentRef = useRef(onSent)
   useEffect(() => { onSentRef.current = onSent }, [onSent])
+  const beforeContinueRef = useRef(onBeforeContinue)
+  useEffect(() => { beforeContinueRef.current = onBeforeContinue }, [onBeforeContinue])
   const inputFileSourcesRef = useRef(inputFileSources ?? [])
   useEffect(() => { inputFileSourcesRef.current = inputFileSources ?? [] }, [inputFileSources])
   useEffect(() => { if (suppliedDetail !== undefined) setDetail(suppliedDetail) }, [suppliedDetail])
@@ -585,31 +606,6 @@ function ConversationSurfaceContent({
     roomsApi.get(roomId, scope).then(next => { if (active) setDetail(next) }).catch(() => { /* labels degrade to roles */ })
     return () => { active = false }
   }, [roomId, suppliedDetail, scope])
-
-  /**
-   * Drops what is held of Runs this viewer may no longer read, and remembers
-   * them: the messages still name these Runs, so without that every poll
-   * would ask for them again and their turns would wait on screen for a
-   * status that is never coming.
-   */
-  const forgetRuns = useCallback((runIds: readonly string[]) => {
-    const forgotten = new Set(runIds)
-    const without = <T,>(current: Record<string, T>) => Object.keys(current).some(id => forgotten.has(id))
-      ? Object.fromEntries(Object.entries(current).filter(([id]) => !forgotten.has(id)))
-      : current
-    for (const id of forgotten) {
-      fetchedTurns.current.delete(id)
-      staleTurns.current.delete(id)
-      unsettledReads.current.delete(id)
-      streamControllers.current.get(id)?.abort()
-      streamControllers.current.delete(id)
-    }
-    refusedRunsRef.current = new Set([...refusedRunsRef.current, ...forgotten])
-    setRefusedRuns(refusedRunsRef.current)
-    runsRef.current = without(runsRef.current)
-    setRuns(without)
-    setLiveTurns(without)
-  }, [])
 
   /**
    * The conversation is confirmed unreadable for this viewer: a read of it
@@ -623,182 +619,57 @@ function ConversationSurfaceContent({
     conversationRefusedRef.current = true
     requestSequence.current += 1
     invalidateConversationPages(conversationId ? { roomId, conversationId } : { roomId })
-    for (const controller of streamControllers.current.values()) controller.abort()
-    streamControllers.current.clear()
-    fetchedTurns.current.clear()
-    staleTurns.current.clear()
-    unsettledReads.current.clear()
-    detailVersions.current.clear()
-    runsRef.current = {}
-    discussionsRef.current = {}
     pageReplacementRef.current = { pending: false }
+    heldPage.current = null
+    setOpenedConversation(null)
     setConversationRefused(true)
-    setMessages([])
+    held.refuse()
+    setDelegatedRuns({})
     setMessagesOwner(null)
     setOlderPageAvailable(false)
     setExhaustedBefore(null)
     setQueued([])
-    setRuns({})
-    setLiveTurns({})
-    setDiscussions({})
-    setDiscussionDetails({})
+    shownRuns.refuse()
     setLiveChoice(null)
     setLiveDeliveries([])
     setContinuation(null)
     setPicked([])
     setMessagesLoading(false)
     readErrorRef.current?.(error)
-  }, [conversationId, roomId, scope])
+  }, [conversationId, held, roomId, scope, shownRuns])
 
-  const refreshRuns = useCallback(async (
-    runIds: readonly string[],
-    isCurrent: () => boolean = () => true,
-    readScope = scope,
-  ) => {
-    const idsToRefresh = uniqueIds([...runIds]).filter(id => {
-      if (refusedRunsRef.current.has(id)) return false
-      const held = runsRef.current[id]
-      return !held || !isTerminalRunStatus(held.status) || held.status === 'waiting_for_review'
-    })
-    if (idsToRefresh.length === 0 || conversationRefusedRef.current) return
-    const refused: string[] = []
-    const results = await Promise.all(idsToRefresh.map(async id => {
-      try { return await runsApi.get(id, readScope) } catch (error) {
-        if (isRunReadRefusal(error)) refused.push(id)
-        return null
-      }
-    }))
-    if (readScope.signal?.aborted || !isCurrent() || conversationRefusedRef.current) return
-    // A Run this viewer can no longer read leaves the screen, its turn with
-    // it; a failed read for any other reason keeps what was already shown.
-    if (refused.length) forgetRuns(refused)
-    // Read against the refusals as they stand when the answer lands, not when
-    // it was asked: a stream refused while this read was out has forgotten its
-    // Run, and writing it back would bring a Run nothing reads again back to
-    // the screen for good.
-    setRuns(current => ({
-      ...current,
-      ...Object.fromEntries(results
-        .filter((run): run is Run => Boolean(run) && !refusedRunsRef.current.has(run!.id))
-        .map(run => [run.id, run])),
-    }))
-  }, [forgetRuns, scope])
-
-  const refreshDiscussionDetails = useCallback(async (items: readonly RoomDiscussion[], readScope = scope) => {
-    if (!conversationId) return
-    await Promise.all(items.map(async item => {
-      if ((detailVersions.current.get(item.id) ?? '') >= item.updated_at) return
-      const version = item.updated_at
-      detailVersions.current.set(item.id, version)
-      // Only the read for the latest version lands: an older one resolving
-      // last would otherwise leave a hold that has already lifted on screen.
-      await roomsApi.discussion(roomId, conversationId, item.id, readScope)
-        .then(async next => {
-          readScope.signal?.throwIfAborted()
-          if (detailVersions.current.get(item.id) !== version || conversationRefusedRef.current) return
-          setDiscussionDetails(current => ({ ...current, [item.id]: next }))
-          // Later discussion waves are dispatched by hidden internal messages,
-          // so their Runs do not appear in the visible transcript until they
-          // reply. The detail is the authoritative live wave index: load its
-          // Runs now, and the normal Run effect opens their turn streams.
-          await refreshRuns(
-            next.waves.flatMap(wave => wave.run_ids),
-            () => detailVersions.current.get(item.id) === version,
-            readScope,
-          )
-          readScope.signal?.throwIfAborted()
-        })
-        .catch(() => { if (detailVersions.current.get(item.id) === version) detailVersions.current.delete(item.id) })
-    }))
-  }, [conversationId, refreshRuns, roomId, scope])
-
-  const readDiscussionById = useCallback(async (discussionId: string, readScope = scope) => {
-    if (!conversationId) return
-    const current = () => !readScope.signal?.aborted && !conversationRefusedRef.current
-    const detail = await roomsApi.discussion(roomId, conversationId, discussionId, readScope)
-    if (!current()) return
-    const next = detail.discussion
-    const version = next.updated_at
-    const heldVersion = detailVersions.current.get(discussionId)
-    setDiscussions(previous => previous[discussionId]?.updated_at > version
-      ? previous : { ...previous, [discussionId]: next })
-    if (!heldVersion || heldVersion <= version) {
-      detailVersions.current.set(discussionId, version)
-      setDiscussionDetails(previous => previous[discussionId]?.discussion.updated_at > version
-        ? previous : { ...previous, [discussionId]: detail })
-      await refreshRuns(detail.waves.flatMap(wave => wave.run_ids),
-        () => current() && detailVersions.current.get(discussionId) === version, readScope)
-    }
-  }, [conversationId, refreshRuns, roomId, scope])
-
-  /**
-   * Re-read the discussions these messages name, the way Runs are refreshed:
-   * only while one is unknown or not yet concluded, so a transcript whose
-   * discussions are all closed costs nothing on each poll.
-   */
-  const refreshDiscussions = useCallback(async (items: readonly RoomMessage[], readScope = scope) => {
-    if (!conversationId) return
-    const referenced = referencedDiscussionIds(items)
-    // Re-read while one is unknown or running, and whenever a message of it
-    // is newer than the record held — a closing reply, a wave after another
-    // member added rounds. Otherwise nothing about it has moved.
-    const newest = new Map<string, string>()
-    for (const message of items) {
-      const id = message.discussion_id
-      if (id && (newest.get(id) ?? '') < message.created_at) newest.set(id, message.created_at)
-    }
-    const settled = (id: string) => {
-      const held = discussionsRef.current[id]
-      if (!held || held.status === 'active') return false
-      return (newest.get(id) ?? '') <= held.updated_at
-    }
-    const pending = referenced.filter(id => !settled(id))
-    if (!pending.length) return
-    await roomsApi.discussions(roomId, conversationId, readScope)
-      .then(async list => {
-        if (readScope.signal?.aborted || conversationRefusedRef.current) return
-        setDiscussions(current => {
-          const next = { ...current }
-          // A read that left before a stop or extend landed must not undo it.
-          for (const item of list.items) {
-            if (item.session_id !== conversationId) continue
-            const held = current[item.id]
-            if (!held || held.updated_at <= item.updated_at) next[item.id] = item
-          }
-          return next
-        })
-        const visible = list.items.filter(item => item.session_id === conversationId && referenced.includes(item.id))
-        const listed = new Set(visible.map(item => item.id))
-        await Promise.allSettled([
-          refreshDiscussionDetails(visible, readScope),
-          ...pending.filter(id => !listed.has(id)).map(id => readDiscussionById(id, readScope)),
-        ])
-      })
-      .catch(() => { /* Messages remain visible even when discussion header facts cannot be read. */ })
-  }, [conversationId, readDiscussionById, refreshDiscussionDetails, roomId, scope])
-
-  const loadMessages = useCallback(async (pollSignal?: AbortSignal) => {
+  const loadMessages = useCallback(async (pollSignal?: AbortSignal, openingPage?: ReturnType<typeof roomsApi.messages>) => {
     // Nothing has been said, so there is nothing to read. Returning rather
     // than guarding each caller keeps the polling and stream effects below
     // unaware that a conversation can be absent.
     if (!conversationId || conversationRefusedRef.current) return
-    const sequence = ++requestSequence.current
+    const sequence = ++requestSequence.current, asked = nextOrder()
+    const signal = mergeAbortSignals(scope.signal, pollSignal)
+    pendingPage.current = { sequence, started: performance.now(), signal }
     const noticeRevision = noticesToRecheck.current
     const ticket = conversationPageTicket()
-    const signal = mergeAbortSignals(scope.signal, pollSignal)
     const readScope = pollSignal ? { ...scope, signal } : scope
+    const before = heldPage.current
     let page: Awaited<ReturnType<typeof roomsApi.messages>>
     try {
-      page = await roomsApi.messages(roomId, conversationId, { limit: MESSAGE_PAGE_SIZE, offset: 0 }, readScope)
+      page = await (openingPage ?? roomsApi.messages(roomId, conversationId, { limit: MESSAGE_PAGE_SIZE, offset: 0, knownRevision: before?.revision ?? '' }, readScope))
     } catch (error) {
       // Refused: nothing held of the conversation survives — neither a cached
       // copy nor a page already on screen, however it got there.
       if (!signal?.aborted && isConversationAccessRefusal(error)) refuseConversation(error)
+      else if (sequence === requestSequence.current) missRead()
       throw error
+    } finally {
+      if (pendingPage.current?.sequence === sequence) pendingPage.current = null
     }
     if (signal?.aborted || ticket.epoch !== sessionEpoch() || sequence !== requestSequence.current || conversationRefusedRef.current) return
     refreshFailures.current = 0
+    readMissed.current = false
+    if (sequence >= refreshOwed.current) refreshOwed.current = 0
     cacheProbeSupersededRef.current = true
+    // The server read and judged the page again and would send the one held; what follows applies it like any other.
+    if (page.unchanged && before) page = before.page
+    else heldPage.current = page.revision ? { revision: page.revision, page } : null
     const window = pageReplacementRef.current
     const latestIds = new Set(page.items.map(message => message.id))
     const replacePage = window.pending || page.items.length < MESSAGE_PAGE_SIZE
@@ -809,7 +680,8 @@ function ConversationSurfaceContent({
     } else {
       window.latestIds = latestIds
     }
-    if (cacheScope) storeConversationPage(cacheScope, { items: page.items, hasOlder: page.items.length === MESSAGE_PAGE_SIZE }, ticket)
+    if (cacheScope) storeConversationPage(cacheScope, { items: page.items, hasOlder: page.items.length === MESSAGE_PAGE_SIZE,
+      delegatedRunIds: page.delegated_runs?.map(run => run.id) }, ticket)
     // Only the conversation this instance is reading. A poll issued before the
     // reader switched conversations lands after the switch — this component is
     // keyed by id, so the new instance's sequence guard does not cover the old
@@ -819,27 +691,18 @@ function ConversationSurfaceContent({
       setChairState(page.conversation)
       conversationUpdatedRef.current?.(page.conversation)
     }
-    setMessages(current =>
-      !replacePage && page.items.length === MESSAGE_PAGE_SIZE && current.every(message => message.session_id === conversationId)
-        ? mergeMessages(current, page.items)
-        : page.items)
+    setDelegatedRuns(current => ({ ...replacePage ? {} : current, ...linksOf(page.delegated_runs) }))
+    held.accept(page, asked, replacePage)
     setMessagesOwner(conversationId)
     setOlderPageAvailable(page.items.length === MESSAGE_PAGE_SIZE)
     setQueued(page.queued ?? [])
     setMessagesLoading(false)
-    const discussionRead = refreshDiscussions(page.items, readScope)
-    const runIds = uniqueIds([
-      ...page.items.flatMap(message => messageRunIds(message)),
-      ...(page.active_run_ids ?? []),
-      ...Object.keys(runsRef.current),
-    ])
-    const runRead = refreshRuns(runIds, () => sequence === requestSequence.current, readScope)
+    const { runs: runRead, discussions: discussionRead } = held.round(page.items, readScope)
     // A latest-page read cannot speak for older notices we still have on screen.
     // Check just those notices by ID, through the same authorized transcript.
     const noticeRead = noticeRevision ? (async () => {
-      const held = messagesRef.current
-      const overlap = held.findIndex(message => latestIds.has(message.id))
-      const olderNotices = !replacePage && overlap > 0 ? held.slice(0, overlap).filter(message => {
+      const overlap = held.messages.findIndex(message => latestIds.has(message.id))
+      const olderNotices = !replacePage && overlap > 0 ? held.messages.slice(0, overlap).filter(message => {
         const metadata = message.metadata_json
         if (!isWorkspaceIntegrationNotice(message) || !metadata || !('execution_details' in metadata)) return false
         const outcome = (metadata.execution_details as { outcome?: unknown } | undefined)?.outcome
@@ -862,15 +725,18 @@ function ConversationSurfaceContent({
       if (!removed.size) return
       // Reject an older pagination response that could reinsert a removed notice.
       pageReplacementRef.current = { ...checkedWindow }
-      setMessages(current => current.filter(message => !removed.has(message.id)))
+      held.remove(removed)
     })() : undefined
     if (pollSignal) await Promise.all([discussionRead, runRead, noticeRead])
     else await Promise.all([runRead, noticeRead])
     if (signal?.aborted || sequence !== requestSequence.current) return
+    setOpenedConversation(conversationId)
+    setBehind(readMissed.current)
     // Turns held from a broken stream or an unsettled read are read again now.
     if (staleTurns.current.size) {
       for (const id of staleTurns.current) fetchedTurns.current.delete(id)
       setTurnReadTick(tick => tick + 1)
+      setStreamTick(tick => tick + 1)
     }
     // Whether a turn still belongs on screen is decided in one place, where
     // it is rendered: it stays until its reply is a message of its own.
@@ -879,7 +745,7 @@ function ConversationSurfaceContent({
     // its turn would simply vanish along with the only account of what went
     // wrong, and a succeeded one would blink out until the next poll brought
     // the message back.
-  }, [cacheScope, conversationId, refreshDiscussions, refreshRuns, refuseConversation, roomId, variant, scope])
+  }, [cacheScope, conversationId, held, missRead, refuseConversation, roomId, variant, scope])
 
   const loadOlderMessages = useCallback(async () => {
     const replacement = pageReplacementRef.current
@@ -893,14 +759,11 @@ function ConversationSurfaceContent({
     try {
       const page = await roomsApi.messages(roomId, conversationId, { limit: MESSAGE_PAGE_SIZE, offset: messages.length }, scope)
       if (!isCurrent()) return
-      setMessages(current => {
-        const heldIds = new Set(current.map(message => message.id))
-        return uniqueMessages([...page.items.filter(message => !heldIds.has(message.id)), ...current])
-      })
+      setDelegatedRuns(current => ({ ...linksOf(page.delegated_runs), ...current }))
+      held.older(page.items, scope)
       const fullPage = page.items.length === MESSAGE_PAGE_SIZE
       setOlderPageAvailable(fullPage)
       setExhaustedBefore(fullPage ? null : page.items[0]?.id ?? oldestMessageId ?? null)
-      void refreshDiscussions(page.items)
     } catch (error) {
       if (!canRead()) return
       if (isConversationAccessRefusal(error)) refuseConversation(error)
@@ -908,18 +771,19 @@ function ConversationSurfaceContent({
     } finally {
       if (olderPageRef.current === request) olderPageRef.current = null
     }
-  }, [conversationId, hasOlderMessages, messages.length, oldestMessageId, refreshDiscussions, refuseConversation, roomId, scope])
+  }, [conversationId, hasOlderMessages, held, messages.length, oldestMessageId, refuseConversation, roomId, scope])
 
   const watchRuns = useCallback((runIds: string[]) => {
     if (conversationRefusedRef.current) return
     for (const runId of uniqueIds(runIds)) {
-      if (streamControllers.current.has(runId) || refusedRunsRef.current.has(runId)) continue
+      const access = shownRuns.access(runId)
+      if (streamControllers.current.has(runId) || !access || !held.standing(runId)) continue
       const controller = new AbortController()
       streamControllers.current.set(runId, controller)
       void runsApi.streamTurn(runId, { ...scope,
         signal: mergeAbortSignals(scope.signal, controller.signal),
         onTurn: turn => {
-          if (scope.signal?.aborted || controller.signal.aborted) return
+          if (scope.signal?.aborted || controller.signal.aborted || access.aborted) return
           // A fresh snapshot: whatever was held from a broken stream is replaced.
           staleTurns.current.delete(runId)
           setLiveTurns(current => ({ ...current, [runId]: turn }))
@@ -934,12 +798,13 @@ function ConversationSurfaceContent({
           void loadMessages().catch(() => undefined)
         },
       }).catch(error => {
-        if (controller.signal.aborted || scope.signal?.aborted) return
+        if (controller.signal.aborted || scope.signal?.aborted || access.aborted) return
         // Refused: the turn is no longer this viewer's to read, including one
-        // blocked on a decision. Forgetting the Run also keeps the next poll
-        // from opening the same refused stream again, with a notice each time.
-        if (isRunReadRefusal(error)) {
-          forgetRuns([runId])
+        // blocked on a decision. That refuses the Run to the whole page, also
+        // where the Run itself could still be read: no poll, control or card
+        // asks for it or opens the stream again.
+        if (isConversationAccessRefusal(error)) {
+          shownRuns.refuse([runId])
           return
         }
         // A broken connection is reopened by the next poll; it is not news.
@@ -953,21 +818,30 @@ function ConversationSurfaceContent({
         staleTurns.current.add(runId)
         fetchedTurns.current.delete(runId)
         setTurnReadTick(tick => tick + 1)
+        missRead()
       }).finally(() => {
         controller.abort()
         if (streamControllers.current.get(runId) === controller) streamControllers.current.delete(runId)
       })
     }
-  }, [forgetRuns, loadMessages, scope])
+  }, [held, loadMessages, missRead, scope, shownRuns])
+  /** Follows what a receipt says was started, which is the conversation's until a page read says more. */
+  const watchStarted = useCallback((runIds: string[]) => { held.started(runIds); watchRuns(runIds) }, [held, watchRuns])
 
   const retryRun = useCallback(async (runId: string) => {
     if (!conversationId) throw new Error(t('conversation_ui.surface.unavailable'))
     const retried = await roomsApi.retryMessage(roomId, conversationId, runId, scope)
     if (scope.signal?.aborted || conversationRefusedRef.current) return
     pageReplacementRef.current = { pending: true }
-    watchRuns(retried.run_ids)
+    watchStarted(retried.run_ids)
     await loadMessages()
-  }, [conversationId, loadMessages, roomId, watchRuns, scope])
+  }, [conversationId, loadMessages, roomId, watchStarted, scope, t])
+
+  // Subscribe before requesting a Project's first snapshot. The live reader
+  // starts it on ready (or after its bounded fallback), then queues changes.
+  const initialProject = conversationId && suppliedDetail?.room.project_id
+  /** Shows the newest page. True when it was asked for before changes were heard, so that it has to be read again. */
+  const openPage = useRef<((version?: ReadVersion) => Promise<boolean>) | null>(null)
 
   // A new conversation starts from nothing and follows its tail.
   useEffect(() => {
@@ -975,74 +849,119 @@ function ConversationSurfaceContent({
     setContinuation(null)
     setMessagesLoading(true)
     setMessagesOwner(null)
-    setMessages([])
+    held.clear()
+    setDelegatedRuns({})
     setOlderPageAvailable(false)
     setExhaustedBefore(null)
-    setRuns({})
-    setLiveTurns({})
-    setDiscussions({})
-    discussionsRef.current = {}
-    setDiscussionDetails({})
-    detailVersions.current.clear()
     setQueued([])
     setLiveChoice(null)
     setLiveDeliveries([])
-    fetchedTurns.current.clear()
-    staleTurns.current.clear()
-    unsettledReads.current.clear()
-    refusedRunsRef.current = new Set()
-    setRefusedRuns(refusedRunsRef.current)
+    shownRuns.reopen()
     withheldTurnsRef.current = new Set()
     setWithheldTurns(withheldTurnsRef.current)
     conversationRefusedRef.current = false
     setConversationRefused(false)
     referencesAttachedRef.current = false
+    heldPage.current = null
+    setOpenedConversation(null)
+    refreshOwed.current = 0
     refreshFailures.current = 0
     lastRefreshStartedAt.current = -Infinity
     cacheProbeSupersededRef.current = false
     pageReplacementRef.current = { pending: false }
-    if (cacheScope && conversationId && readConversationPage(cacheScope)) {
-      // A revisit paints the held latest page only once a fresh read through
-      // the same Room/conversation gates has succeeded and still ends at the
-      // same newest message. The full page read below starts at the same
-      // time and replaces it; whichever lands first, the full page wins.
-      const ticket = conversationPageTicket()
-      roomsApi.messages(roomId, conversationId, { limit: 1, offset: 0 }, scope)
-        .then(probe => {
-          if (cancelled || scope.signal?.aborted || cacheProbeSupersededRef.current || conversationRefusedRef.current || !isCurrentConversationPageTicket(ticket)) return
-          const cached = readConversationPage(cacheScope)
-          if (!cached) return
-          if (probe.conversation?.id !== conversationId || messageFingerprint(probe.items.at(-1)) !== cached.newest) {
-            invalidateConversationPages({ roomId, conversationId })
-            return
+    const read = async (version?: ReadVersion) => {
+      if (cancelled || scope.signal?.aborted || conversationRefusedRef.current) return false
+      const opening = cacheScope && openingHistory?.(cacheScope, version)
+      if (cacheScope && conversationId && (opening?.probe || readConversationPage(cacheScope))) {
+        // A revisit paints the held latest page only once a fresh read through
+        // the same Room/conversation gates has succeeded and still ends at the
+        // same newest message. The full page read below starts at the same
+        // time and replaces it; whichever lands first, the full page wins.
+        const ticket = conversationPageTicket()
+        const probeRead = opening?.probe ?? roomsApi.messages(roomId, conversationId, { limit: 1, offset: 0 }, scope)
+        probeRead
+          .then(probe => {
+            if (cancelled || scope.signal?.aborted || cacheProbeSupersededRef.current || conversationRefusedRef.current || !isCurrentConversationPageTicket(ticket)) return
+            const cached = readConversationPage(cacheScope)
+            if (!cached) return
+            if (probe.conversation?.id !== conversationId || messageFingerprint(probe.items.at(-1)) !== cached.newest) {
+              invalidateConversationPages({ roomId, conversationId })
+              return
+            }
+            pageReplacementRef.current = { pending: true }
+            // Keep navigation, location and read receipts on the complete window. So for every transcript that opens
+            // beside its detail, also when the detail answered first and no read was left to hand over.
+            // What a delegated Agent said stands in a card, which the page itself brings.
+            const delegated = new Set(cached.delegatedRunIds)
+            const items = cached.items.filter(message => message.role !== 'assistant' || !message.run_id || !delegated.has(message.run_id))
+            const preview = openingHistory && cached.items.length > PREVIEW_MESSAGES
+            held.preview(preview ? items.slice(-PREVIEW_MESSAGES) : items)
+            if (!preview) setMessagesOwner(conversationId)
+            setMessagesLoading(false)
+          })
+          .catch(error => { if (!cancelled && isConversationAccessRefusal(error)) refuseConversation(error) })
+      }
+      await loadMessages(undefined, opening?.page)
+        .catch(error => {
+          if (!cancelled && !scope.signal?.aborted && !isTransientNetworkFailure(error)) {
+            toast.error(errMsg(error))
+            // A refusal has already been reported, once, when it was confirmed.
+            if (!isConversationAccessRefusal(error)) readErrorRef.current?.(error)
           }
-          pageReplacementRef.current = { pending: true }
-          setMessages(cached.items)
-          setMessagesOwner(conversationId)
-          setMessagesLoading(false)
         })
-        .catch(error => { if (!cancelled && isConversationAccessRefusal(error)) refuseConversation(error) })
+        .finally(() => { if (!cancelled) setMessagesLoading(false) })
+      return !cancelled && opening?.again === true
     }
-    loadMessages()
-      .catch(error => {
-        if (!cancelled && !scope.signal?.aborted && !isTransientNetworkFailure(error)) {
-          toast.error(errMsg(error))
-          // A refusal has already been reported, once, when it was confirmed.
-          if (!isConversationAccessRefusal(error)) readErrorRef.current?.(error)
-        }
-      })
-      .finally(() => { if (!cancelled) setMessagesLoading(false) })
-    return () => { cancelled = true }
-  }, [cacheScope, conversationId, loadMessages, refuseConversation, roomId, scope])
+    openPage.current = read
+    if (!initialProject) void read()
+    return () => { cancelled = true; openPage.current = null }
+  }, [cacheScope, conversationId, held, initialProject, loadMessages, openingHistory, refuseConversation, roomId, scope, shownRuns])
 
-  // Poll faster while a Run is live; never while a send is in flight, or a
-  // poll issued before the send can land after it and hide the message just
-  // written.
+  // Every committed change of the conversation and its Project is announced
+  // while the Project is heard; each one is read here at once.
+  const readChanges = async (projectChanged: boolean) => {
+    if (projectChanged) setWorkspaceLiveRevision(revision => revision + 1)
+    noticesToRecheck.current = requestSequence.current + 1
+    // A read issued before a send answers can hide the message just written.
+    if (sendingRef.current) { refreshOwed.current = requestSequence.current + 1; return }
+    await loadMessages(AbortSignal.timeout(20_000))
+  }
+  const changesHeard = useConversationLiveRefresh(conversationId, initialProject ?? detail?.room.project_id ?? '', readChanges, Boolean(conversationId) && !conversationRefused,
+    initialProject ? async version => { if (await openPage.current?.(version)) await readChanges(false) } : undefined, loadMessages, quotaSpaceId ?? undefined)
+  useEffect(() => {
+    if (!sending && refreshOwed.current) void loadMessages(AbortSignal.timeout(20_000)).catch(() => undefined)
+  }, [sending, loadMessages])
+
+  // The periodic read is then only a check for what no write announces (a
+  // Run's wait for a workspace). It carries the refresh, faster while a Run is
+  // live, until the conversation has opened, while nothing is heard, and after
+  // a read or a turn's stream has failed. Never while a send is in flight.
   const hasRunningRuns = Object.values(runs).some(run => !isTerminalRunStatus(run.status))
-  const refreshIntervalMs = hasRunningRuns ? 2500 : 5000
-  const refreshVisibleConversation = useCallback(async (signal: AbortSignal) => {
+  const opened = messagesReady && openedConversation === conversationId
+  const refreshIntervalMs = changesHeard && opened && !behind ? HEARD_CHECK_MS : hasRunningRuns ? 2500 : 5000
+  // The pace is read when a round begins and is no part of what it reads: a round
+  // that brings a Run at work changes it, and must not end itself by that.
+  const refreshPace = useRef(refreshIntervalMs)
+  useEffect(() => { refreshPace.current = refreshIntervalMs }, [refreshIntervalMs])
+  /**
+   * One round of the periodic read: the page and all that is read for it, which
+   * `usePeriodicRefresh` owns from start to end. A page read somebody else began
+   * (the opening, a change, a command) is not a round's to end or repeat.
+   */
+  const refreshVisibleConversation = useCallback(async (signal: AbortSignal, resumes: boolean) => {
+    if (sendingRef.current) {
+      // The round ended for this one is made up for once the send has ended.
+      if (resumes) refreshOwed.current = requestSequence.current + 1
+      return
+    }
     const now = performance.now()
-    if (sendingRef.current || now - lastRefreshStartedAt.current < refreshIntervalMs) return
+    // A timer must not invalidate a healthy but slow opening read. Keep the
+    // existing retry window for a genuinely stuck request.
+    const pending = pendingPage.current
+    if (pending && !pending.signal?.aborted && pending.sequence === requestSequence.current && now - pending.started < 3 * refreshPace.current) return
+    // Retries are spaced out, also when the tab is switched again and again;
+    // a round that never came to its end was not a try.
+    if (!resumes && now - lastRefreshStartedAt.current < refreshPace.current) return
     lastRefreshStartedAt.current = now
     try {
       await loadMessages(signal)
@@ -1052,23 +971,9 @@ function ConversationSurfaceContent({
       if (signal.aborted || scope.signal?.aborted || document.visibilityState !== 'visible' || !isTurnStreamInterruption(error)) return
       if (++refreshFailures.current === 3) toast.error(t('conversation_ui.surface.refresh_unavailable'))
     }
-  }, [loadMessages, refreshIntervalMs, scope, t])
+  }, [loadMessages, scope, t])
   // A refused conversation is not polled: asking again changes nothing.
   usePeriodicRefresh(refreshVisibleConversation, refreshIntervalMs, Boolean(conversationId) && !conversationRefused)
-  useProjectLiveRefresh(detail?.room.project_id ?? '', async () => {
-    setWorkspaceLiveRevision(revision => revision + 1)
-    noticesToRecheck.current = requestSequence.current + 1
-    if (sendingRef.current) return
-    await loadMessages(AbortSignal.timeout(20_000))
-  }, Boolean(conversationId) && !conversationRefused, undefined, 0, quotaSpaceId ?? undefined)
-
-  useEffect(() => {
-    const controllers = streamControllers.current
-    return () => {
-      for (const controller of controllers.values()) controller.abort()
-      controllers.clear()
-    }
-  }, [conversationId])
 
   useEffect(() => {
     // A paused Run is watched too: it is waiting on a person, not finished,
@@ -1077,15 +982,33 @@ function ConversationSurfaceContent({
     watchRuns(Object.values(runs)
       .filter(run => turnReadable(run) && (!isTerminalRunStatus(run.status) || run.status === 'waiting_for_review'))
       .map(run => run.id))
-  }, [runs, watchRuns])
+  }, [runs, watchRuns, streamTick])
 
   // Runs whose reply is already a message here. Their turn has been said.
-  const repliedRunIds = new Set(messages.flatMap(message =>
-    message.role === 'assistant' && message.run_id ? [message.run_id] : []))
+  const repliedRunIds = useMemo(() => new Set(messages.flatMap(message =>
+    message.role === 'assistant' && message.run_id ? [message.run_id] : [])), [messages])
   const repliedRunIdsRef = useRef(repliedRunIds)
   repliedRunIdsRef.current = repliedRunIds
-  const allDelegatedRunIds = delegatedChildren(messages, runs)
-  const handledRunIds = handledFailures(runs, allDelegatedRunIds)
+  // The delegated Agent whose process is read beside the conversation.
+  const [openedRun, setOpenedRun] = useState<{ conversationId: string | null; runId: string } | null>(null)
+  const openRunId = openedRun && openedRun.conversationId === conversationId && runs[openedRun.runId] ? openedRun.runId : null
+  const paneLayout = useDelegatedPaneLayout()
+  const paneOpen = openRunId !== null && !conversationRefused
+  const paneChangeRef = useRef(onDelegatedPaneChange)
+  paneChangeRef.current = onDelegatedPaneChange
+  useLayoutEffect(() => {
+    if (!paneOpen) return
+    paneChangeRef.current?.(true)
+    return () => paneChangeRef.current?.(false)
+  }, [paneOpen])
+  const openRun = useCallback((runId: string) => setOpenedRun({ conversationId, runId }), [conversationId])
+  const closePane = () => {
+    const closed = openRunId
+    setOpenedRun(null)
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-delegated-run="${CSS.escape(closed ?? '')}"]`)?.focus({ preventScroll: true }))
+  }
+  // A saved reply already says how that work ended; its turn is read once the person opens it.
+  const unreadCardTurnsRef = useRef<ReadonlySet<string>>(new Set())
 
   useEffect(() => {
     // A terminal Run this surface never streamed — it failed, was cancelled
@@ -1094,24 +1017,25 @@ function ConversationSurfaceContent({
     // Every reply on a reloaded page would be a plain bubble with its work gone,
     // and a Run that failed after writing its reply would lose both its steps
     // and the fact that it failed.
-    for (const run of Object.values(runs)) {
-      if (!isTerminalRunStatus(run.status) || run.status === 'waiting_for_review' || !turnReadable(run)) continue
+    const readTurn = (run: Run) => {
+      if (!isTerminalRunStatus(run.status) || run.status === 'waiting_for_review' || !turnReadable(run)) return
       // A held turn is current unless it was marked stale, which is the one
       // case in which a Run a turn is held for is read again.
-      if ((liveTurns[run.id] && !staleTurns.current.has(run.id)) || fetchedTurns.current.has(run.id)) continue
-      if (withheldTurnsRef.current.has(run.id)) continue
+      if ((liveTurnsRef.current[run.id] && !staleTurns.current.has(run.id)) || fetchedTurns.current.has(run.id)) return
+      const access = shownRuns.access(run.id)
+      if (!access || !held.standing(run.id) || withheldTurnsRef.current.has(run.id) || unreadCardTurnsRef.current.has(run.id)) return
       // Marked while the request is open, so a render mid-flight does not ask
       // again — and released if it fails, so the next poll can. Keeping the
       // mark on failure would turn one blip into permanent silence about a
       // Run whose turn is the only account of what went wrong.
-      fetchedTurns.current.add(run.id)
-      void runsApi.turn(run.id, scope)
+      const reading = new AbortController()
+      fetchedTurns.current.set(run.id, reading)
+      void untilAborted([scope.signal, access, reading.signal], signal => runsApi.turn(run.id, { ...scope, signal }),
         // Settled on arrival, for the same reason the chat panel settles its
         // history: the reply is written before `chat_completed`, so a turn
         // read back can still say `working` on finished work — and a read is
         // not a stream, so nothing here would ever correct it.
-        .then(turn => {
-          if (conversationRefusedRef.current || refusedRunsRef.current.has(run.id)) return
+        turn => {
           // Still `working` with no reply on the page: the Run succeeded but
           // its reply is not published yet, and the finalizer can still fail
           // it. Settling it as finished here would be the one answer nothing
@@ -1122,6 +1046,7 @@ function ConversationSurfaceContent({
             unsettledReads.current.set(run.id, reads + 1)
             staleTurns.current.add(run.id)
             setLiveTurns(current => ({ ...current, [run.id]: turn }))
+            missRead()
             return
           }
           staleTurns.current.delete(run.id)
@@ -1133,10 +1058,9 @@ function ConversationSurfaceContent({
               [run.id]: { ...turn, state, blocked_on: state === 'blocked' ? turn.blocked_on : null },
             }
           })
-        })
-        .catch(error => {
+        }, error => {
           fetchedTurns.current.delete(run.id)
-          if (!isRunReadRefusal(error) || conversationRefusedRef.current) return
+          if (!isConversationAccessRefusal(error)) { staleTurns.current.add(run.id); missRead(); return }
           // Refused: this turn is not the viewer's to read, though the Run
           // itself was. Asking again on every render changes nothing, so it
           // is remembered as withheld and whatever was held of it goes. The
@@ -1150,9 +1074,12 @@ function ConversationSurfaceContent({
             const { [run.id]: _withheld, ...rest } = current
             return rest
           })
-        })
+        }).catch(() => undefined)
     }
-  }, [runs, repliedRunIds, liveTurns])
+    // Which replies are far above is known once they are there.
+    if (!wholeHistory) return
+    return observeReplyHistory(scrolling.scrollRef.current, messages, runs, readTurn)
+  }, [held, runs, messages, missRead, scope, scrolling.scrollRef, shownRuns, turnReadTick, openRunId, wholeHistory])
 
   // The continuation status shows until the reply it waits for is visible.
   useEffect(() => {
@@ -1167,30 +1094,21 @@ function ConversationSurfaceContent({
     detail?.agent_members.find(member => member.role === 'manager')?.agent_id
   const choices = participantChoices?.sessionId === conversationId && participantChoices?.text === composer.text
     ? participantChoices : undefined
-  const roomAgents = detail?.agent_members.map(member => ({
+  // Rosters are read again with the Room and its page; one that says the same is the same to every row.
+  const members = useSameValue(detail?.agent_members)
+  const agents = useSameValue(suppliedAgents)
+  const humans = useSameValue(suppliedHumans)
+  const participants = useSameValue(participantAgentIds)
+  const roomAgents = useMemo(() => members?.map(member => ({
     id: member.agent_id, name: member.agent_name, kind: member.agent_kind, status: member.status,
-  })) ?? []
-  const participantIds = participantAgentIds && new Set(participantAgentIds)
-  const participantAgents=roomAgents.filter(agent=>!participantIds||participantIds.has(agent.id))
+  })) ?? [], [members])
+  const participantIds = useMemo(() => participants && new Set(participants), [participants])
+  const participantAgents = useMemo(() => roomAgents.filter(agent => !participantIds || participantIds.has(agent.id)), [participantIds, roomAgents])
   const preferredRecipient = participantAgents.find(agent => agent.id === recipientAgentId && agent.status === 'active')
-  const labelAgents = [...roomAgents, ...agents.filter(agent => !roomAgents.some(item => item.id === agent.id))]
+  const labelAgents = useMemo(() => [...roomAgents, ...agents.filter(agent => !roomAgents.some(item => item.id === agent.id))], [agents, roomAgents])
   // Read at send time only, for naming the Agent an addition went to.
   const labelAgentsRef = useRef(labelAgents)
   labelAgentsRef.current = labelAgents
-  // Who is speaking in a turn that has no reply yet: the Run record names
-  // the Agent, the roster names it for people. Unknown until the Run has
-  // been read once, which the refresh after a send does.
-  const agentNameForRun = (runId: string) => labelAgents.find(agent => agent.id === runs[runId]?.agent_id)?.name
-  // A delegated child Run is its own turn; the line under its name says who
-  // handed it the work — the parent Run's Agent, or the Room's Manager while
-  // that Run has not been read.
-  const delegatorNameForRun = (runId: string) => {
-    const parentRunId = runs[runId]?.parent_run_id
-    if (!parentRunId) return undefined
-    return agentNameForRun(parentRunId)
-      ?? labelAgents.find(agent => agent.id === managerAgentId)?.name
-      ?? 'the Manager'
-  }
   const configurableAgentKey = roomAgents
     .filter(agent => agent.status === 'active' && (!participantIds || participantIds.has(agent.id)))
     .map(agent => agent.id)
@@ -1199,6 +1117,7 @@ function ConversationSurfaceContent({
   // A Conversation's binding is session-owned: its catalogs are read back
   // for the initialized session, never chosen elsewhere.
   const [settingsVersion, setSettingsVersion] = useState(0)
+  const [focusedAgentId, setFocusedAgentId] = useState<string | null>(null)
   const [backendErrors, setBackendErrors] = useState<Record<string, string>>({})
   useEffect(() => {
     const refresh = (event: Event) => {
@@ -1529,7 +1448,7 @@ function ConversationSurfaceContent({
         // The receipt is the authority for what was sent and started. The row hint and the
         // turn watch rest on it now, so a failed reread below leaves neither looking idle.
         activity.confirm({ runIds: receipt.runIds })
-        if (receipt.runIds.length && !scope.signal?.aborted) watchRuns(receipt.runIds)
+        if (receipt.runIds.length && !scope.signal?.aborted) watchStarted(receipt.runIds)
         if (!scope.signal?.aborted) setSendPhase('reading')
         sendKeyRef.current = null
         if (pending.accept()) {
@@ -1552,8 +1471,8 @@ function ConversationSurfaceContent({
       requestSequence.current += 1
       cacheProbeSupersededRef.current = true
       if ('live' in dispatched) {
-        watchRuns([dispatched.live.run_id])
-        setMessages(current => uniqueMessages([...current, dispatched.message]))
+        watchStarted([dispatched.live.run_id])
+        held.add(dispatched.message)
         const agentId = chosen?.agent_id ?? recipientAgentIds[0]
         const agentName = chosen?.agent_name
           ?? detail?.agent_members.find(member => member.agent_id === agentId)?.agent_name
@@ -1567,8 +1486,8 @@ function ConversationSurfaceContent({
         if (queued) setQueued(current => [...current.filter(item => item.id !== queued.id), queued])
         else void loadMessages().catch(() => undefined)
       } else {
-        watchRuns(dispatched.run_ids)
-        setMessages(current => uniqueMessages([...current, dispatched.message]))
+        watchStarted(dispatched.run_ids)
+        held.add(dispatched.message)
       }
       if ('conversation' in dispatched && dispatched.conversation?.id === conversationId) {
         conversationUpdatedRef.current?.(dispatched.conversation)
@@ -1626,7 +1545,7 @@ function ConversationSurfaceContent({
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [choices, detail?.viewer_can_write, reportActivity, quotaSpaceId, activeDiscussion, beginSubmission, composer, composerRoute, configuredBackendsFor, conversationId, newDraftDestination, draftPromotedTo, discussionSendMode, executionReady, focusRefs, implicitInputResource, inputParts, pastedText, draftRef, loadMessages, managerAgentId, recipientPreset, joinDiscussionId, onReferencesRejected, references, detail?.agent_members, roomId, variant, watchRuns, scope, savingSettings, recoverVoiceTranscript, scrolling, settingsDraft, t])
+  }, [choices, detail?.viewer_can_write, reportActivity, quotaSpaceId, activeDiscussion, beginSubmission, composer, composerRoute, configuredBackendsFor, conversationId, newDraftDestination, draftPromotedTo, discussionSendMode, executionReady, focusRefs, implicitInputResource, inputParts, pastedText, draftRef, loadMessages, managerAgentId, recipientPreset, joinDiscussionId, onReferencesRejected, references, detail?.agent_members, roomId, variant, watchStarted, scope, savingSettings, recoverVoiceTranscript, scrolling, settingsDraft, t])
 
   // A changed draft is a different send: a pending choice no longer applies to it. Everything that
   // decides whether and where the text could go counts — its words, route, attachments, references,
@@ -1664,7 +1583,7 @@ function ConversationSurfaceContent({
       if (accepted) return
       accepted = true
       activity.confirm({ runIds })
-      if (runIds.length && !scope.signal?.aborted) watchRuns(runIds)
+      if (runIds.length && !scope.signal?.aborted) watchStarted(runIds)
     }
     try {
       const dispatched = await roomsApi.sendMessage(roomId, conversationId, attempt.body, { ...scope, idempotencyKey: attempt.key, onAccepted })
@@ -1679,8 +1598,8 @@ function ConversationSurfaceContent({
         if (queued) setQueued(current => [...current.filter(item => item.id !== queued.id), queued])
         else void loadMessages().catch(() => undefined)
       } else if (!('live' in dispatched)) {
-        watchRuns(dispatched.run_ids)
-        setMessages(current => uniqueMessages([...current, dispatched.message]))
+        watchStarted(dispatched.run_ids)
+        held.add(dispatched.message)
         if (dispatched.conversation?.id === conversationId) conversationUpdatedRef.current?.(dispatched.conversation)
       }
       onSentRef.current?.()
@@ -1704,7 +1623,7 @@ function ConversationSurfaceContent({
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [reportActivity, quotaSpaceId, configuredBackendsFor, conversationId, dismissLiveDelivery, executionReady, liveDeliveries, loadMessages, roomId, savingSettings, scope, scrolling, settingsDraft, watchRuns, t])
+  }, [reportActivity, quotaSpaceId, configuredBackendsFor, conversationId, dismissLiveDelivery, executionReady, liveDeliveries, loadMessages, roomId, savingSettings, scope, scrolling, settingsDraft, watchStarted, t])
 
   // A decision made here continues the conversation here.
   const continueAfterDecision = useCallback(async (preview: ChatActionPreview, action: ActionDecision) => {
@@ -1712,11 +1631,11 @@ function ConversationSurfaceContent({
     if (sendingRef.current) throw new Error(t('conversation_ui.surface.wait_reply'))
     sendingRef.current = true
     setSendPhase('posting')
-    void scrolling.scrollToBottom()
+    void scrollToBottom()
     setContinuation({ proposalId: preview.proposal_id, action, phase: 'submitting', runIds: [] })
     const activity = reportActivity({ kind: 'approving', spaceId: quotaSpaceId, sessionId: conversationId })
     try {
-      if (action === 'accept') await onBeforeContinue?.(action)
+      if (action === 'accept') await beforeContinueRef.current?.(action)
       if (scope.signal?.aborted) return
       if (!conversationId) throw new Error(t('conversation_ui.surface.unavailable'))
       const receipt = await roomsApi.continueAfterProposal(roomId, conversationId, {
@@ -1729,7 +1648,7 @@ function ConversationSurfaceContent({
       setContinuation(current => current && current.proposalId === preview.proposal_id
         ? { ...current, phase: 'running', runIds: receipt.run_ids }
         : current)
-      watchRuns(receipt.run_ids)
+      watchStarted(receipt.run_ids)
     } catch (error) {
       setContinuation(current => current && current.proposalId === preview.proposal_id
         ? { ...current, phase: 'failed', error: errMsg(error) }
@@ -1740,17 +1659,13 @@ function ConversationSurfaceContent({
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [reportActivity, quotaSpaceId, configuredBackendsFor, conversationId, managerAgentId, onBeforeContinue, roomId, watchRuns, scope])
+  }, [reportActivity, quotaSpaceId, configuredBackendsFor, conversationId, managerAgentId, roomId, scrollToBottom, watchStarted, scope, t])
 
-  const keepDiscussion = useCallback((discussion: RoomDiscussion) => {
-    setDiscussions(current => ({ ...current, [discussion.id]: discussion }))
-  }, [])
-
-  const discussionsVersion = useMemo(
-    () => Object.values(discussions).map(item => `${item.id}@${item.updated_at}`).sort().join('|'),
-    [discussions],
-  )
-  const settledRunCount = Object.values(runs).filter(run => isTerminalRunStatus(run.status)).length
+  // What the lines beside the transcript are read again for: a newer message, a Run that settled here, a discussion
+  // that moved. History read when the conversation opens or an older page loads is none of these.
+  const newestMessageId = messages.at(-1)?.id
+  const settledRuns = useChangesSeen(useMemo(() => Object.fromEntries(Object.values(runs).map(run => [run.id, isTerminalRunStatus(run.status)])), [runs]))
+  const movedDiscussions = useChangesSeen(useMemo(() => Object.fromEntries(Object.values(discussions).map(item => [item.id, item.updated_at])), [discussions]))
   /**
    * The Space's subscription lines, this conversation's logins, and what is
    * held (`modules/rooms.md`, "Subscription quota gate"). A cache read on the
@@ -1760,24 +1675,25 @@ function ConversationSurfaceContent({
    * the page is visible. Not for a conversation refused to this viewer: its
    * line goes with the rest of it, and nothing is read for it again.
    */
-  const { quota, adopt: adoptQuota, refresh: refreshQuota } = useConversationQuota(roomId, conversationRefused ? null : conversationId, scope, { userId, spaceId: quotaSpaceId }, [messages.length, discussionsVersion, settledRunCount])
+  const { quota, adopt: adoptQuota, refresh: refreshQuota } = useConversationQuota(roomId, messagesReady ? conversationId : null, scope, { userId, spaceId: quotaSpaceId }, [newestMessageId, movedDiscussions, settledRuns])
 
   // "Continue anyway": the held turns are admitted now; their Runs arrive on
   // the next read, and each discussion's header re-reads its hold.
   const continuePastQuota = useCallback(async () => {
     if (!conversationId) throw new Error(t('conversation_ui.surface.unavailable'))
     adoptQuota(await roomsApi.continuePastQuota(roomId, conversationId, scope))
-    detailVersions.current.clear()
+    held.discussions.changed()
     await loadMessages()
-  }, [adoptQuota, conversationId, loadMessages, roomId, scope])
+  }, [adoptQuota, conversationId, loadMessages, roomId, scope, held, t])
 
   const refreshDiscussionAfterCommand = useCallback(async (discussionId: string, spaceId: string) => {
     if (!conversationId || scope.signal?.aborted) return
     const current = () => !scope.signal?.aborted && !conversationRefusedRef.current
     let refreshFailed = false
+    // What is read of it from here on counts, and nothing asked for before.
+    held.discussions.changed(discussionId)
     try {
-      const readScope = { ...scope, spaceId }
-      await readDiscussionById(discussionId, readScope)
+      await held.discussions.read(discussionId, { ...scope, spaceId })
     } catch {
       refreshFailed = true
     }
@@ -1788,7 +1704,7 @@ function ConversationSurfaceContent({
       refreshFailed = true
     }
     if (refreshFailed && current()) toast.warning(t('conversation_ui.discussion.command_refresh_failed'))
-  }, [conversationId, loadMessages, readDiscussionById, scope, t])
+  }, [conversationId, loadMessages, scope, held, t])
 
   const stopDiscussion = useCallback(async (discussionId: string) => {
     if (!conversationId) throw new Error(t('conversation_ui.surface.unavailable'))
@@ -1819,12 +1735,12 @@ function ConversationSurfaceContent({
       if (scope.signal?.aborted) return
       requestSequence.current += 1
       cacheProbeSupersededRef.current = true
-      keepDiscussion(opened.discussion)
+      held.discussions.keep(opened.discussion)
       // The person opened it just now, so their next message joins it; the
       // recipient line says so while a chosen recipient is kept.
       setDiscussionSendMode('join')
-      watchRuns(opened.run_ids)
-      setMessages(current => uniqueMessages([...current, opened.message]))
+      watchStarted(opened.run_ids)
+      held.add(opened.message)
       if (opened.conversation?.id === conversationId) conversationUpdatedRef.current?.(opened.conversation)
       onSentRef.current?.()
       setDiscussionDialogOpen(false)
@@ -1833,7 +1749,7 @@ function ConversationSurfaceContent({
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [reportActivity, quotaSpaceId, conversationId, keepDiscussion, roomId, watchRuns, scope])
+  }, [reportActivity, quotaSpaceId, conversationId, roomId, held, watchStarted, scope])
 
   /** The pick, in the shape the server takes. Always from *this* conversation. */
   const picksFromSelection = useCallback((): ThreadReferencePick[] => (
@@ -1883,206 +1799,59 @@ function ConversationSurfaceContent({
   )
 
   const compact = variant === 'panel'
-  const activeRuns = Object.values(runs).filter(run => !isTerminalRunStatus(run.status) || run.status === 'waiting_for_review')
-  const pendingTurnIds = new Set(activeRuns.map(run => run.id))
-  // A Run can settle before the chat finalizer publishes its reply.
-  for (const turn of Object.values(liveTurns)) {
-    if (turn.state === 'working' && runs[turn.run_id]) pendingTurnIds.add(turn.run_id)
-  }
-  // One workspace summary per request group, under its main Agent's final
-  // reply, once every Run in it has settled; each batch once (see
-  // planTurnSummaries). The session owns failed merges and their progress.
   const { presented: presentedChangeSetIds, report: reportPresented } = usePresentedChanges()
-  const collaborationReminder = messagesReady ? messages.filter(isCollaborationReminder).pop() : undefined
+  const latestReminder = useMemo(() => messages.filter(isCollaborationReminder).pop(), [messages])
+  const collaborationReminder = messagesReady ? latestReminder : undefined
   const reminderDismissalKey = `rainver:collaboration-reminder:${JSON.stringify([userId, quotaSpaceId, roomId, conversationId])}`
-  const timelineMessages = messages.filter(message => !isCollaborationReminder(message))
-  const settledReplyRunIds = new Set(timelineMessages.flatMap(message =>
-    message.run_id && isSettledRoomReply(message) ? [message.run_id] : []))
-  const turnGroups = roomTurnGroups(messages, runs)
   const busyChanges = useBusyChangeSets(runs)
-  const pendingConversation = detail?.room.project_id && messagesReady ? conversationId ?? null : null
+  const pendingConversation = detail?.room.project_id && opened ? conversationId ?? null : null
   const pendingWork = useConversationPendingWork(pendingConversation,
-    `${messages.length}:${settledRunCount}:${workspaceLiveRevision}`, presentedChangeSetIds, busyChanges)
+    `${newestMessageId}:${settledRuns}:${workspaceLiveRevision}`, presentedChangeSetIds, busyChanges)
   // A turn regaining ownership must confirm the batch after the handoff,
   // just as it does after a later Run releases the batch.
-  const mergeHolds = useMergeHolds(new Set([...busyChanges, ...(pendingWork.sessionMerges ?? [])]))
-  const summaryByAnchor = planTurnSummaries(turnGroups, runs, pendingWork.sessionMerges)
-  const activityRuns = currentRoomActivity(
-    timelineMessages.filter(message => !discussionNoticeOf(message) && !messageReference(message.metadata_json)),
-    turnGroups, runs, allDelegatedRunIds,
-  ).filter(run => (!isTerminalRunStatus(run.status) || run.status === 'waiting_for_review')
-    && !settledReplyRunIds.has(run.id) && liveTurns[run.id]?.state !== 'done' && liveTurns[run.id]?.state !== 'failed')
-  const timelineItems = groupDiscussionMessages(timelineMessages, discussions)
-  const lastSegment = new Map(timelineItems.flatMap(item =>
-    item.kind === 'discussion' ? [[item.discussionId, item.segment] as const] : []))
-  // A discussion can place Runs started by a hidden trigger inside its own rail.
-  const discussionRunIds = new Set([...lastSegment.keys()].flatMap(id =>
-    discussionDetails[id]?.waves.flatMap(wave => wave.run_ids) ?? []))
-  const liveRunAnchors = roomLiveRunAnchors(
-    timelineMessages.filter(message => !discussionNoticeOf(message) && !messageReference(message.metadata_json)),
-    runs,
-    [...pendingTurnIds].filter(runId => !discussionRunIds.has(runId)),
-    refusedRuns,
-  )
-  const placedRunIds = new Set([...liveRunAnchors.values()].flat())
-  // A late reply from an older request can land after the current request's
-  // anchor. Keep its persisted position and show current work after the history.
-  const currentRunIds = new Set(activityRuns.map(run => run.id))
-  const currentTail = [...placedRunIds].filter(id => currentRunIds.has(id) && !discussionRunIds.has(id))
-  const currentTailIds = new Set(currentTail)
-  const renderAnchoredRuns = (anchor: string | null) => liveRunAnchors.get(anchor)?.filter(id => !currentTailIds.has(id)).map(renderAgentTurn)
+  const mergeHolds = useMergeHolds(useMemo(() => new Set([...busyChanges, ...(pendingWork.sessionMerges ?? [])]), [busyChanges, pendingWork.sessionMerges]))
+  const workspace = useMemo(() => ({ mergeHolds, liveRevision: workspaceLiveRevision }), [mergeHolds, workspaceLiveRevision])
 
-  // Each recipient Run of a person's message, with every Run a retry of it dispatches again.
-  const retryBatches = new Map(timelineMessages.flatMap(message => {
-    if (message.role !== 'user') return []
-    const batch = retryBatchRunIds(message)
-    return batch.map(runId => [runId, batch] as const)
-  }))
-  const retryBlockFor = (runId: string) => roomRetryBlock(runId, retryBatches.get(runId), runs)
-
-  const renderAgentTurn = (runId: string) => (
-    <RoomAgentTurn
-      sessionId={conversationId}
-      spaceId={quotaSpaceId ?? undefined}
-      key={runId}
-      runId={runId}
-      turn={liveTurns[runId]}
-      agentName={agentNameForRun(runId)}
-      delegatedBy={allDelegatedRunIds.has(runId) ? delegatorNameForRun(runId) : undefined}
-      run={runs[runId]}
-      withheld={withheldTurns.has(runId)}
-      projectId={detail?.room.project_id ?? null}
-      onRetry={readOnly || allDelegatedRunIds.has(runId) ? undefined : retryRun}
-      retryBlocked={retryBlockFor(runId)}
-    />
-  )
-
-  const renderWorkspaceSummary = (message: RoomMessage) => {
-    const group = summaryByAnchor.get(message.id)
-    return group && (
-      <TurnWorkspaceSummary
-        runs={group.runs}
-        exclude={group.exclude}
-        onPresented={ids => reportPresented(message.id, ids)}
-        mergeHolds={mergeHolds}
-        liveRevision={workspaceLiveRevision}
-        projectId={detail?.room.project_id ?? null}
-        agentName={run => agentNameForRun(run.id)}
-      />
-    )
-  }
-
-  /** One message as the transcript shows it, inside a discussion or not. */
-  const renderMessage = (message: RoomMessage, includeAnchoredRuns = true, includeSummary = true) => {
-    const notice = discussionNoticeOf(message)
-    if (notice) return (
-      <DiscussionNoticeCard
-        key={message.id}
-        message={message}
-        notice={notice}
-        discussion={discussions[notice.discussion_id]}
-        agents={labelAgents}
-        onExtend={!readOnly && detail?.viewer_can_write ? extendDiscussion : undefined}
-      />
-    )
-    // A reference has no speaker, so it is not rendered as one.
-    const reference = messageReference(message.metadata_json)
-    if (reference) return (
-      <ReferenceMessage
-        key={message.id}
-        message={message}
-        reference={reference}
-        humans={humans}
-        viewerUserId={userId ?? null}
-        projectId={detail?.room.project_id ?? null}
-      />
-    )
-    const summary = includeSummary ? renderWorkspaceSummary(message) : undefined
-    const runIds = message.role === 'assistant' ? messageRunIds(message) : []
-    const liveRunId = runIds.find(id => liveTurns[id])
-    const silent = isSilentFailure(message, runs, liveRunId === undefined ? undefined : liveTurns[liveRunId], handledRunIds)
-    return (
-      <Fragment key={message.id}>
-        {!silent && <RoomMessageView
-          message={message}
-          picked={picked.includes(message.id)}
-          // A notice is the server's record, not something anybody said. One picked before its Run
-          // loaded keeps its control, so the person can take it out; the server refuses it anyway.
-          pickable={canPick && (picked.includes(message.id) || !roomRunNotice(message, runs))}
-          onPickedChange={next => setPicked(current => next
-            ? [...current, message.id]
-            : current.filter(id => id !== message.id))}
-          compact={compact}
-          viewerUserId={userId ?? null}
-          agents={labelAgents}
-          humans={humans}
-          turn={liveRunId === undefined ? undefined : liveTurns[liveRunId]}
-          runIds={runIds}
-          delegatedRunIds={[...allDelegatedRunIds]}
-          handledRunIds={handledRunIds}
-          runs={runs}
-          projectId={detail?.room.project_id ?? null}
-          onRetry={readOnly ? undefined : retryRun}
-          retryBlockFor={retryBlockFor}
-          onActionDecision={readOnly ? undefined : continueAfterDecision}
-          footer={message.role === 'assistant' && summary ? summary : undefined}
-        />}
-        {/*
-          Pending turns in one explicit delegation group share the latest
-          visible group message, independent of Agent role.
-          A turn with its own reply is rendered through that message instead.
-        */}
-        {includeAnchoredRuns && renderAnchoredRuns(message.id)}
-        {/* A turn that wrote no main reply (it failed) keeps its summary after its own turn. */}
-        {summary && (silent || message.role !== 'assistant') && <div className="flex w-full justify-start pr-6">{summary}</div>}
-      </Fragment>
-    )
-  }
-
-  const renderWithDelegatedGroups = <Item,>(
-    items: readonly Item[],
-    messageOf: (item: Item) => RoomMessage | undefined,
-    render: (item: Item) => ReactNode,
-  ) => {
-    const rows: ReactNode[] = []
-    let batch: RoomMessage[] = []
-    const flush = () => {
-      if (batch.length === 1) rows.push(renderMessage(batch[0]!, false))
-      if (batch.length > 1) rows.push(
-        <details key={`delegated-results:${batch[0]!.id}`} className="min-w-0 rounded-lg border border-border bg-muted/30 px-3 py-2">
-          <summary className="cursor-pointer text-xs text-muted-foreground">
-            {t('conversation_ui.surface.delegated_results_group', { count: batch.length })}
-          </summary>
-          <div className="mt-2 flex min-w-0 flex-col gap-2">{batch.map(message => renderMessage(message, false, false))}</div>
-        </details>,
-        ...batch.filter(message => summaryByAnchor.has(message.id)).map(message =>
-          <Fragment key={`workspace-summary:${message.id}`}>{renderWorkspaceSummary(message)}</Fragment>),
-      )
-      batch = []
-    }
-    for (const item of items) {
-      const message = messageOf(item)
-      const ids = message ? messageRunIds(message) : []
-      const liveRunId = ids.find(id => liveTurns[id])
-      const turn = liveRunId === undefined ? undefined : liveTurns[liveRunId]
-      if (message && isSilentFailure(message, runs, turn, handledRunIds) && !summaryByAnchor.has(message.id)
-        && !liveRunAnchors.get(message.id)?.some(id => !currentTailIds.has(id))) continue
-      if (message && canFoldDelegatedReply(message, ids, runs, turn, ids.some(id => allDelegatedRunIds.has(id)), handledRunIds)
-        && !isWorkspaceIntegrationNotice(message) && !discussionNoticeOf(message) && !messageReference(message.metadata_json)
-        && !decidableByViewer(metadataActionPreviews(message.metadata_json), userId).some(isInlineActionPreview)) {
-        batch.push(message)
-        if (liveRunAnchors.get(message.id)?.some(id => !currentTailIds.has(id))) {
-          flush()
-          rows.push(...(renderAnchoredRuns(message.id) ?? []))
-        }
-      } else {
-        flush()
-        rows.push(render(item))
-      }
-    }
-    flush()
-    return rows
-  }
+  // Numbered when a Run is read, not with every streamed frame.
+  const clones = useMemo(() => cloneNumbers({ ...delegatedRuns, ...runs }), [delegatedRuns, runs])
+  // Typing changes none of what the transcript is read from, and a streamed
+  // frame changes one turn: the first reads nothing again, the second draws
+  // only the rows it changed.
+  const transcript = useMemo(() => readTranscript({
+    messages, runs, delegatedRuns, turns: liveTurns, discussions, discussionDetails, discussionWaves, refusedRuns, withheldTurns,
+    sessionMerges: pendingWork.sessionMerges, agents: labelAgents, clones, managerAgentId, viewerUserId: userId, t,
+    loading: messagesLoading, openRunId, deliveries: readOnly ? undefined : liveDeliveries,
+  }), [messages, runs, delegatedRuns, liveTurns, discussions, discussionDetails, discussionWaves, refusedRuns, withheldTurns, pendingWork.sessionMerges, labelAgents, clones, managerAgentId, userId, t,
+    messagesLoading, openRunId, readOnly, liveDeliveries])
+  unreadCardTurnsRef.current = transcript.unreadCardTurns
+  const pickedIds = useMemo(() => new Set(picked), [picked])
+  const pick = useCallback((messageId: string, next: boolean) => setPicked(current => next
+    ? [...current, messageId]
+    : current.filter(id => id !== messageId)), [])
+  const clock = useLocalClock()
+  const canExtend = !readOnly && Boolean(detail?.viewer_can_write)
+  const frame = useMemo<TranscriptFrame>(() => ({
+    sessionId: conversationId,
+    spaceId: quotaSpaceId ?? undefined,
+    projectId: detail?.room.project_id ?? null,
+    compact,
+    viewerUserId: userId ?? null,
+    agents: labelAgents,
+    humans,
+    clock,
+    warnPct: quota?.warn_pct,
+    canPick,
+    onPick: pick,
+    onRetry: readOnly ? undefined : retryRun,
+    onActionDecision: readOnly ? undefined : continueAfterDecision,
+    onStopDiscussion: readOnly ? undefined : stopDiscussion,
+    onExtendDiscussion: canExtend ? extendDiscussion : undefined,
+    onContinueAnyway: canExtend ? continuePastQuota : undefined,
+    onSummaryPresented: reportPresented,
+    onOpenRun: openRun,
+  }), [openRun, conversationId, quotaSpaceId, detail?.room.project_id, compact, userId, labelAgents, humans, clock, quota?.warn_pct, canPick, pick, readOnly,
+    retryRun, continueAfterDecision, stopDiscussion, canExtend, extendDiscussion, continuePastQuota, reportPresented])
+  const agentNameForRun = useCallback((runId: string) => runAgentName(runId, { runs, agents: labelAgents, clones, t }), [labelAgents, runs, clones, t])
 
   const settingsLocked = scope.actionRole === 'worker' || scope.actionRole === 'viewer' || sending
   const executionActive = Object.values(runs).some(run => run.status === 'running')
@@ -2098,13 +1867,40 @@ function ConversationSurfaceContent({
           [id, { ...catalog, allow_quota_auto_continue: enabled }])))
       },
     } : undefined
+  // Another account may list other models, so the settings read theirs again.
+  const accountsSaved = () => { refreshQuota(); setSettingsVersion(current => current + 1) }
+  const changeSettingsOpen = (open: boolean) => { if (!open) setFocusedAgentId(null); settingsDraft.onOpenChange(open) }
   const agentConfigurations = settingsDraft.configure(participantAgents.map(agent => {
     const catalog = backendCatalogs[agent.id]
     const backend = catalog?.binding ?? catalog?.options.find(option => option.usable !== false)
     const option = catalog?.options.find(candidate => candidate.runtime_profile_id === backend?.runtime_profile_id)
+    const accounts = quota?.agent_accounts?.find(entry => entry.agent_id === agent.id)
+    const writable = conversationId && !readOnly && detail?.viewer_can_write && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer'
+    // What the change leaves this Agent on decides the options shown next.
+    const applyBackend = async (change: () => Promise<unknown>) => {
+      const superseded = () => scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId
+      // A list read before the change must not come back over it.
+      backendCatalogSeqRef.current += 1
+      setSavingSettings(current => current + 1)
+      try {
+        await change()
+        if (superseded()) return
+        const next = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId: conversationId! })
+        if (superseded()) return
+        backendCatalogSeqRef.current += 1
+        const bound = next.binding ?? next.options.find(option => option.usable !== false)
+        const options = next.options.find(option => option.runtime_profile_id === bound?.runtime_profile_id)?.session_config_options ?? []
+        setSessionConfig(current => ({ ...current, [agent.id]: mergeSessionConfig(options, next.session_config ?? []) }))
+        setLoadedBackendCatalogs(current => ({ ...current, [agent.id]: next }))
+        window.dispatchEvent(new CustomEvent('conversation-settings-saved', { detail: { sessionId: conversationId, spaceId: scope.spaceId } }))
+      } finally { setSavingSettings(current => current - 1) }
+    }
     return {
       id: agent.id,
       name: agent.name,
+      focused: focusedAgentId === agent.id,
+      accounts: accounts && accounts.accounts.length > 1 && writable
+        ? <AgentAccountSetting key={`${conversationId}:${agent.id}`} entry={accounts} sessionId={conversationId!} scope={{ ...scope, spaceId: quotaSpaceId ?? scope.spaceId }} disabled={savingSettings > 0} onChanged={accountsSaved} /> : undefined,
       options: option?.session_config_options ?? [],
       modelSources: option?.model_sources,
       boundService: Boolean(option?.model_name) || option?.model_sources?.current === 'service',
@@ -2130,32 +1926,18 @@ function ConversationSurfaceContent({
       onChange: (value: SessionConfigSelection[]) => setSessionConfig(current => ({ ...current, [agent.id]: value })),
       backendChange: catalog?.backend_change,
       backendSwitchDisabled: settingsLocked || executionActive,
-      onAdoptBackend: conversationId && backend && !readOnly && detail?.viewer_can_write && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async (adopt_backend: ConversationBackendIdentity) => {
-        setSavingSettings(current => current + 1)
-        try {
-          await agentsApi.adoptConversationBackend(agent.id, { session_id: conversationId, runtime_profile_id: backend.runtime_profile_id, adopt_backend }, scope)
-          if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
-          const next = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId: conversationId })
-          if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
-          const options = next.options.find(option => option.runtime_profile_id === next.binding?.runtime_profile_id)?.session_config_options ?? []
-          setSessionConfig(current => ({ ...current, [agent.id]: mergeSessionConfig(options, next.session_config ?? []) }))
-          setLoadedBackendCatalogs(current => ({ ...current, [agent.id]: next }))
-          window.dispatchEvent(new CustomEvent('conversation-settings-saved', { detail: { sessionId: conversationId, spaceId: scope.spaceId } }))
-        } finally { setSavingSettings(current => current - 1) }
+      cloneConfig: catalog?.clone_config,
+      onSaveCloneConfig: conversationId && !backendErrors[agent.id] && !settingsLocked && !readOnly && detail?.viewer_can_write ? async clone_config => {
+        await agentsApi.saveConversationCloneConfig(agent.id, conversationId, clone_config, scope)
+        if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
+        setLoadedBackendCatalogs(current => current[agent.id] ? { ...current, [agent.id]: { ...current[agent.id]!, clone_config } } : current)
       } : undefined,
-      onSwitchModelSource: conversationId && backend && !readOnly && detail?.viewer_can_write && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async (model_source) => {
-        setSavingSettings(current => current + 1)
-        try {
-          await agentsApi.switchConversationModelSource(agent.id, { session_id: conversationId, runtime_profile_id: backend.runtime_profile_id, model_source }, scope)
-          if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
-          const next = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId: conversationId })
-          if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
-          const options = next.options.find(option => option.runtime_profile_id === next.binding?.runtime_profile_id)?.session_config_options ?? []
-          setSessionConfig(current => ({ ...current, [agent.id]: mergeSessionConfig(options, next.session_config ?? []) }))
-          setLoadedBackendCatalogs(current => ({ ...current, [agent.id]: next }))
-          window.dispatchEvent(new CustomEvent('conversation-settings-saved', { detail: { sessionId: conversationId, spaceId: scope.spaceId } }))
-        } finally { setSavingSettings(current => current - 1) }
-      } : undefined,
+      onAdoptBackend: writable && backend ? (adopt_backend: ConversationBackendIdentity) => applyBackend(() =>
+        agentsApi.adoptConversationBackend(agent.id, { session_id: conversationId!, runtime_profile_id: backend.runtime_profile_id, adopt_backend }, scope)) : undefined,
+      onSwitchModelSource: writable && backend ? model_source => applyBackend(() =>
+        agentsApi.switchConversationModelSource(agent.id, { session_id: conversationId!, runtime_profile_id: backend.runtime_profile_id, model_source }, scope)) : undefined,
+      accountModels: option?.account_models,
+      onSwitchAccountModel: writable ? account_model => applyBackend(() => agentsApi.switchConversationAccountModel(agent.id, conversationId!, account_model, scope)) : undefined,
       onSave: conversationId && backend && option?.usable !== false && !backendErrors[agent.id] && !settingsLocked && !readOnly && detail?.viewer_can_write ? async (value: SessionConfigSelection[], allowQuotaModelSwitch?: boolean) => {
         backendCatalogSeqRef.current += 1
         setSavingSettings(current => current + 1)
@@ -2185,7 +1967,8 @@ function ConversationSurfaceContent({
   )
 
   return (
-    <div data-conversation-shortcut-scope className="flex min-h-0 flex-1 flex-col">
+    <div ref={paneLayout.frameRef} data-conversation-shortcut-scope className="relative flex min-h-0 min-w-0 flex-1">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={paneOpen && !paneLayout.beside}>
       {picked.length > 0 && (
         <PickToolbar
           count={picked.length}
@@ -2202,7 +1985,7 @@ function ConversationSurfaceContent({
           onAttachTo={sessionId => { void attachPickTo(sessionId) }}
         />
       )}
-      <Conversation
+      <TranscriptWorkspace.Provider value={workspace}><Conversation
         key={conversationId ?? roomId}
         instance={scrolling}
         className="min-h-0 flex-1"
@@ -2215,39 +1998,17 @@ function ConversationSurfaceContent({
             <Loader2 className="size-4 animate-spin" />{t('conversation_ui.surface.loading')}
           </div>
         )}
-        {hasOlderMessages && (
+        {wholeHistory && hasOlderMessages && (
           <div className="text-center">
             <Button variant="outline" size="sm" onClick={() => void loadOlderMessages()}>{t('conversation_ui.surface.load_older')}</Button>
           </div>
         )}
-        {!messagesLoading && messages.length === 0 && !liveRunAnchors.has(null) && (
+        {!messagesLoading && messages.length === 0 && !transcript.hasUnanchored && (
           <p className="py-12 text-center text-sm text-muted-foreground">{emptyHint ?? t('conversation_ui.surface.no_messages')}</p>
         )}
-        {renderWithDelegatedGroups(timelineItems, item => item.kind === 'message' ? item.message : undefined, item => item.kind === 'message'
-          ? renderMessage(item.message)
-          : (
-            <DiscussionGroup
-              key={`discussion:${item.discussionId}:${item.messages[0]!.id}`}
-              discussionId={item.discussionId}
-              segment={item.segment}
-              latest={lastSegment.get(item.discussionId) === item.segment}
-              discussion={discussions[item.discussionId]}
-              detail={discussionDetails[item.discussionId]}
-              warnPct={quota?.warn_pct}
-              messages={item.messages}
-              agents={labelAgents}
-              onStop={readOnly ? undefined : stopDiscussion}
-              onExtend={!readOnly && detail?.viewer_can_write ? extendDiscussion : undefined}
-              onContinueAnyway={!readOnly && detail?.viewer_can_write ? continuePastQuota : undefined}
-            >
-              {renderWithDelegatedGroups(item.messages, message => message, renderMessage)}
-              {lastSegment.get(item.discussionId) === item.segment && uniqueIds((discussionDetails[item.discussionId]?.waves ?? [])
-                .flatMap(wave => wave.run_ids))
-                .filter(runId => !repliedRunIds.has(runId) && !placedRunIds.has(runId) && !refusedRuns.has(runId))
-                .map(renderAgentTurn)}
-            </DiscussionGroup>
-          ))}
-        {renderAnchoredRuns(null)}
+        {wholeHistory && <TranscriptRows rows={transcript.opening} frame={frame} picked={pickedIds} />}
+        <TranscriptRows rows={wholeHistory ? transcript.rows : transcript.rows.slice(-PREVIEW_MESSAGES)} frame={frame} picked={pickedIds} />
+        <TranscriptRows rows={transcript.unanchored} frame={frame} picked={pickedIds} />
         {queued.map(item => (
           <QueuedMessageCard
             key={item.id}
@@ -2279,28 +2040,28 @@ function ConversationSurfaceContent({
           }}
         />
           {pendingControls}
-          {currentTail.map(renderAgentTurn)}
+          <TranscriptRows rows={transcript.current} frame={frame} picked={pickedIds} />
           {pendingConversation && (
             <ConversationPendingWork
               work={pendingWork}
-              agentName={agentId => labelAgents.find(agent => agent.id === agentId)?.name}
+              agentName={run => agentNameForRun(run.id) ?? labelAgents.find(agent => agent.id === run.agent_id)?.name}
             />
           )}
         </ConversationContent>
         <ConversationScrollButton className="absolute bottom-3 left-1/2 -translate-x-1/2" />
-      </Conversation>
+      </Conversation></TranscriptWorkspace.Provider>
       <ConversationActivity
         key={`activity:${conversationId ?? roomId}`}
         sessionId={conversationId}
-        runs={activityRuns}
+        runs={transcript.activity}
         turns={liveTurns}
         agentName={agentNameForRun}
+        standing={held.standing}
         allowCommands={!readOnly}
-        onChanged={run => setRuns(current => (conversationId && run.session_id && run.session_id !== conversationId ? current : { ...current, [run.id]: run }))}
       />
       {collaborationReminder && <ConversationCollaborationReminder key={reminderDismissalKey}
         message={collaborationReminder} dismissalKey={reminderDismissalKey} />}
-      {!readOnly && <div data-conversation-composer className={compact ? 'min-h-0 max-h-[calc(45dvh-var(--composer-clearance,0px))] shrink-0 overflow-y-auto overscroll-contain space-y-2 border-t border-border p-3' : 'space-y-1.5 border-t border-border bg-card px-3 py-1.5 lg:space-y-3 lg:px-5 lg:py-3'}>
+      {!readOnly && <div data-conversation-composer className={compact ? 'min-h-0 max-h-[45dvh] shrink-0 overflow-y-auto overscroll-contain space-y-2 border-t border-border p-3' : 'space-y-1.5 border-t border-border bg-card px-3 py-1.5 lg:space-y-3 lg:px-5 lg:py-3'}>
         {/* A draft has to be visible to be a draft. Name the pick and give it
             a way to drop. On the same condition the send uses, not merely
             "there are picks". Do not show a banner for content the send
@@ -2356,11 +2117,12 @@ function ConversationSurfaceContent({
               setLiveChoice(null)
             }} />
         )}
-        {conversationId && (managerAgentId || chair?.chair_unavailable) && <p className="truncate text-xs text-muted-foreground">
-          {chair?.chair_unavailable || !agentName(managerAgentId)
-            ? t('conversation_ui.participants.chair_unavailable')
-            : t('conversation_ui.participants.chair', { name: agentName(managerAgentId) })}
-        </p>}
+        {conversationId && (managerAgentId || chair?.chair_unavailable) && <RoomConversationChair key={`chair:${conversationId}`}
+          sessionId={conversationId} members={detail?.agent_members ?? []} participants={participantAgents}
+          chairId={managerAgentId} unavailable={chair?.chair_unavailable === true}
+          canChange={Boolean(detail?.viewer_can_write) && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer'}
+          disabled={settingsLocked || savingSettings > 0 || !executionReady}
+          onSaving={saving => setSavingSettings(current => current + (saving ? 1 : -1))} onChanged={() => loadMessages()} />}
         {choices && <Select ariaLabel={t('conversation_ui.participants.choose_runtime')}
           options={[{ value: '', label: t('conversation_ui.participants.pick') }, ...choices.choices]}
           value={choices.selected ?? ''} onChange={selected => setParticipantChoices({ ...choices, selected })} />}
@@ -2372,7 +2134,7 @@ function ConversationSurfaceContent({
           onDrop={markNotTyped}
           onVoiceSend={text => void sendMessage(undefined, 'auto', undefined, text)}
           renderInputReferences={false}
-          editor={<RoomMessageComposer
+          editor={<LazyPart fallback={<div aria-hidden className="px-3 py-4 text-sm">&nbsp;</div>}><RoomMessageComposer
             value={composer}
             appendVoiceText={appendVoiceText}
             onChange={setComposer}
@@ -2394,10 +2156,12 @@ function ConversationSurfaceContent({
             managerAgentId={managerAgentId}
             onUntypedInput={markNotTyped}
             embedded
-          />}
+          /></LazyPart>}
           controls={(
             <>
-              <ConversationUsage key={`${userId}:${quotaSpaceId}:${roomId}:${conversationId}`} quota={quota} selectedAgents={addressedAgentIds} agents={participantAgents} scope={{...scope,spaceId:quotaSpaceId??scope.spaceId}} userId={userId??''} onRefresh={refreshQuota}/>
+              <ConversationUsage key={`${userId}:${quotaSpaceId}:${roomId}:${conversationId}`} quota={quota} selectedAgents={addressedAgentIds} agents={participantAgents} scope={{...scope,spaceId:quotaSpaceId??scope.spaceId}} userId={userId??''} onRefresh={refreshQuota}
+                conversation={conversationId&&!readOnly?{roomId,sessionId:conversationId,onSaved:accountsSaved,
+                  onOpenAgent:id=>{setFocusedAgentId(id);settingsDraft.onOpenChange(true)}}:undefined}/>
               <KnowledgeRetrievalToggle sessionId={conversationId} disabled={sending} />
               {activeDiscussion && (
                 <div role="group" aria-label={t('conversation_ui.surface.destination')} className="flex items-center gap-1 text-xs">
@@ -2425,14 +2189,16 @@ function ConversationSurfaceContent({
               {isValidElement<ConversationExecutionPreflightProps>(executionPreflight)
                 ? cloneElement(executionPreflight, {
                     agentConfigurations, disabled: settingsLocked, executionActive, settingsOpen: settingsDraft.open, quotaAutoContinue,
-                    onSettingsOpenChange: settingsDraft.onOpenChange,
+                    onSettingsOpenChange: changeSettingsOpen,
                     draftId: executionPreflight.props.draftId ?? draftId,
+                    // One read of the Room for both.
+                    detail: executionPreflight.props.detail === undefined ? detail : executionPreflight.props.detail,
                     onConversationCreated: conversation => {
                       draftPromotedTo.current = conversation.id
                       executionPreflight.props.onConversationCreated?.(conversation)
                     },
                   })
-                : <ConversationAgentSessionConfigs agents={agentConfigurations} open={settingsDraft.open} onOpenChange={settingsDraft.onOpenChange} disabled={settingsLocked} executionActive={executionActive} quotaAutoContinue={quotaAutoContinue} />}
+                : <ConversationAgentSessionConfigs agents={agentConfigurations} open={settingsDraft.open} onOpenChange={changeSettingsOpen} disabled={settingsLocked} executionActive={executionActive} quotaAutoContinue={quotaAutoContinue} />}
             </>
           )}
           note={!executionReady ? t('conversation_ui.surface.configure_first') : undefined}
@@ -2459,224 +2225,10 @@ function ConversationSurfaceContent({
         />
       )}
     </div>
-  )
-}
-
-function isSettledRoomReply(message: RoomMessage): boolean {
-  const status = message.metadata_json?.status
-  return message.role === 'assistant' && typeof status === 'string'
-    && status !== 'waiting_for_review' && isTerminalRunStatus(status)
-}
-
-function RoomMessageView({
-  message, compact, picked, pickable, onPickedChange,
-  viewerUserId, agents, humans, turn, runIds, delegatedRunIds, handledRunIds, runs, projectId, onRetry, retryBlockFor, onActionDecision, footer,
-}: {
-  message: RoomMessage
-  compact: boolean
-  /** Selected to be copied elsewhere. */
-  picked: boolean
-  /**
-   * Whether it may be picked at all. False for a conversation that does not
-   * exist yet: a reference names the conversation its messages came from, and
-   * there is no transcript to select from before a draft has been opened.
-   * False too for the server's own failure or pause notice.
-   */
-  pickable: boolean
-  onPickedChange: (picked: boolean) => void
-  viewerUserId: string | null
-  agents: Array<{ id: string; name: string; kind?: string }>
-  humans: SpaceMember[]
-  /** The turn this reply came from, when one is held for it. */
-  turn?: RunTurn
-  runIds: string[]
-  runs: Record<string, Run>
-  projectId?: string | null
-  /** Child Runs an Agent delegated: shown live, never retried as a recipient. */
-  delegatedRunIds: string[]
-  /** Failed Runs whose work somebody else has (see handledFailures). */
-  handledRunIds: ReadonlySet<string>
-  onRetry?: (runId: string) => Promise<void>
-  retryBlockFor?: (runId: string) => 'completed' | 'unsettled' | undefined
-  onActionDecision?: (preview: ChatActionPreview, action: ActionDecision) => Promise<void>
-  /** The request group's workspace summary, in this reply's own column. */
-  footer?: ReactNode
-}) {
-  const { t } = useAppTranslation()
-  const mine = message.role === 'user'
-  const system = message.role === 'system'
-  const human = humans.find(member => member.user_id === message.user_id)
-  const label = system
-    ? t('conversation_ui.surface.execution')
-    : mine
-    ? (message.author_display_name || human?.display_name || (message.user_id === viewerUserId ? t('conversation_ui.surface.you') : t('conversation_ui.surface.person')))
-    : agents.find(agent => agent.id === message.sender_agent_id)?.name ?? t('conversation_ui.surface.agent')
-  // Explicit delegation only: parent_run_id alone also marks serial queueing.
-  const delegated = message.role === 'assistant' && runIds.some(id => delegatedRunIds.includes(id))
-  const foldReply = canFoldDelegatedReply(message, runIds, runs, turn, delegated, handledRunIds)
-  const previews = metadataActionPreviews(message.metadata_json)
-  const previewRunId = message.run_id ?? (runIds.length === 1 ? runIds[0] : null)
-  // The reply's producing launch, recorded when it was saved: before its turn
-  // loads, and after the saved text replaces the streamed one, its output
-  // links still open that launch's files only.
-  const replyOutputRef = messageOutputRef(message.metadata_json)
-  const notice = roomRunNotice(message, runs)
-  const reply = notice ? (turn
-    ? <ConversationTurn turn={noticeTurn(turn, notice)} className="max-w-none" />
-    : <p className="text-sm">{notice.kind === 'failed' ? runFailureText(t, notice.error_code, notice.detail)
-      : t(message.metadata_json?.attention_kind === 'authorization' ? 'conversation_ui.turn.review_authorization' : 'conversation_ui.turn.review')}</p>) : <>
-    <ConversationInputPartsView parts={message.input_parts} text={message.content} />
-    {isWorkspaceIntegrationNotice(message)?<WorkspaceIntegrationNotice message={message}/>:turn
-      ? <ConversationTurn turn={settledTurn(turn, turn.state, message.content, replyOutputRef)!} className="max-w-none" />
-      : mine ? <ConversationUserText text={message.content} />
-      : message.content && (previewRunId && !system ? <ConversationFilePreview key={previewRunId} runId={previewRunId}><MarkdownOutputScope outputRef={replyOutputRef ?? undefined}><MessageResponse>{message.content}</MessageResponse></MarkdownOutputScope></ConversationFilePreview> : <MessageResponse>{message.content}</MessageResponse>)}
-  </>
-  return (
-    // Who said it has to be readable at a glance in a column of mixed-language
-    // text, so the two sides differ in alignment, fill and edge at once.
-    <div
-      className={`group ${mine ? 'flex justify-end pl-6' : 'flex w-full justify-start lg:pr-6'} ${picked ? 'bg-accent/40' : ''}`}
-      data-role={system ? 'system' : mine ? 'user' : 'agent'}
-      data-message-id={message.id}
-    >
-      {pickable && (
-        // Shown on hover, or whenever anything is picked, so the transcript
-        // reads as a transcript until somebody wants to take something out of
-        // it. `mine` bubbles sit on the right, so the control leads there too.
-        <label className={`flex shrink-0 items-start pt-2 ${mine ? 'order-last pl-2' : 'pr-2'} ${picked ? '' : 'opacity-0 focus-within:opacity-100 group-hover:opacity-100'}`}>
-          <input
-            type="checkbox"
-            checked={picked}
-            aria-label={t('conversation_ui.surface.pick_message')}
-            onChange={event => onPickedChange(event.target.checked)}
-          />
-        </label>
-      )}
-      <div className={`min-w-0 ${mine ? (compact ? 'max-w-full' : 'max-w-[82%]') : 'w-full max-w-none'}`}>
-        <div className={system
-          ? 'min-w-0 max-w-full rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-muted-foreground'
-          : mine
-          ? 'min-w-0 max-w-full rounded-2xl rounded-br-sm bg-accent px-4 py-3 text-foreground'
-          : 'w-fit min-w-0 max-w-full rounded-2xl rounded-bl-sm bg-muted/40 px-3 py-2'}>
-          <div className="mb-1 flex min-w-0 items-center gap-2 text-[11px] font-medium text-muted-foreground">
-            {!mine && <Bot className="size-3.5 shrink-0" />}
-            <span className="truncate">{label}</span>
-            <time dateTime={message.created_at} title={formatDateTime(message.created_at)} className="min-w-0">
-              {formatConversationTimestamp(message.created_at)}
-            </time>
-          </div>
-          {/*
-            An Agent reply is its turn, when one is held: the reply with the
-            work that produced it folded above. A plain bubble cannot show that.
-
-            The state is the turn's own. The server decides it in one place
-            (`turnReadModel.turnState`) with facts a client does not have — that
-            a `degraded` Run still carries a usable reply, that a chat Run
-            reaches `succeeded` before its reply is written — and re-deriving it
-            here from the Run's status produces a second, worse answer. Only the
-            prose is replaced, with what was actually saved.
-          */}
-          {foldReply ? <details>
-            <summary className="cursor-pointer text-xs text-muted-foreground">{t('conversation_ui.surface.delegated_result')}</summary>
-            <div className="mt-2">
-              {reply}
-              <ActionPreviewCards previews={previews.filter(preview => !isInlineActionPreview(preview))} viewerUserId={viewerUserId} />
-            </div>
-          </details> : reply}
-          {message.metadata_json?.awaiting_answer && <AwaitingAnswerMarker />}
-          <ActionPreviewCards
-            previews={foldReply ? previews.filter(isInlineActionPreview) : previews}
-            viewerUserId={viewerUserId}
-            onDecision={onActionDecision}
-            testId={`previews-${message.id}`}
-          />
-        </div>
-        {runIds.filter(runId => runs[runId] && !handledRunIds.has(runId)).map(runId => (
-          <ConversationRunControls
-            key={runId}
-            runId={runId}
-            run={runs[runId]}
-            projectId={projectId}
-            onRetry={delegatedRunIds.includes(runId) ? undefined : onRetry}
-            retryBlocked={retryBlockFor?.(runId)}
-            showStatus={false}
-            workspaceSummary={false}
-            turnSettled={(message.run_id === runId && isSettledRoomReply(message))
-              || (turn?.run_id === runId && (turn.state === 'done' || turn.state === 'failed'))}
-            // If a saved Agent reply ever names several Runs, keep each
-            // reply-side control explicitly attributed to its Agent.
-            agentLabel={runIds.length > 1 ? agents.find(agent => agent.id === runs[runId]?.agent_id)?.name ?? t('conversation_ui.surface.agent') : undefined}
-          />
-        ))}
-        {footer && <div className="mt-2">{footer}</div>}
-      </div>
-    </div>
-  )
-}
-
-/**
- * An Agent turn in progress, as its own message. The Agent speaks here, not
- * under the person's message. Do not put the Run's badge, link, status, or
- * streaming text under the person: while the Agent works there is then no
- * Agent-side bubble, and after it replies the status stays under the person.
- */
-function RoomAgentTurn({ runId, sessionId, spaceId, turn, agentName, delegatedBy, run, withheld = false, projectId, onRetry, retryBlocked }: {
-  runId: string
-  sessionId: string | null
-  spaceId?: string
-  /** The turn was refused to this viewer, so there is none to wait for. */
-  withheld?: boolean
-  turn?: RunTurn
-  agentName?: string
-  delegatedBy?: string
-  run?: Run
-  projectId?: string | null
-  onRetry?: (runId: string) => Promise<void>
-  retryBlocked?: 'completed' | 'unsettled'
-}) {
-  const { t } = useAppTranslation()
-  const waitingForAgents = run?.status === 'waiting_for_dependency'
-  const waiting = !run || run.status === 'queued' || waitingForAgents
-  useAttentionViewing(spaceId, sessionId, {
-    ready: !waiting && !withheld,
-    results: turn?.result_version ? [{ run_id: runId, ...turn.result_version }] : [],
-  })
-  const hasWork = run?.started_at && turn?.parts.some(part => part.type !== 'reasoning' && part.type !== 'action_preview'
-    && (part.type !== 'text' || Boolean(part.text.trim())))
-  // Until the first output, the name, working indicator and stop action can share a line.
-  const inline = !delegatedBy && !turn?.model_selection && !turn?.parts.length
-    && (run?.status === 'queued' || (run?.status === 'running' && turn?.state === 'working'))
-  return (
-    <div className="group flex w-full justify-start lg:pr-6" data-role="agent" data-testid={`turn-${runId}`}>
-      <div className={`w-full min-w-0 ${inline ? 'max-lg:flex max-lg:flex-wrap max-lg:items-center max-lg:gap-x-2 max-lg:[&>*]:my-0 max-lg:[&>*]:w-auto max-lg:[&>:last-child]:ml-auto' : ''}`}>
-        <div className="mb-1 flex min-w-0 items-center gap-2 text-[11px] font-medium text-muted-foreground">
-          <Bot className="size-3.5 shrink-0" />
-          <span className="truncate">{agentName ?? t('conversation_ui.surface.agent')}</span>
-          {delegatedBy && <span className="shrink-0 font-normal">{t('conversation_ui.surface.delegated_by', { name: delegatedBy })}</span>}
-        </div>
-        {waiting && <p className="text-sm text-muted-foreground">
-          {waitingForAgents ? t(hasWork ? 'conversation_ui.surface.waiting_agents' : 'conversation_ui.surface.waiting_previous')
-            : run?.status === 'queued' ? t(queuedRunLabel(turn)) : t('conversation_ui.surface.checking')}
-        </p>}
-        {waitingForAgents && turn && hasWork && (
-          <details className="mt-1">
-            <summary data-conversation-disclosure className="w-fit cursor-pointer rounded px-1.5 py-1 text-xs text-muted-foreground hover:text-foreground">
-              {t('conversation_ui.surface.work_before_wait')}
-            </summary>
-            <div className="mt-1">
-              <ConversationTurn turn={turn} className="max-w-none" paused />
-            </div>
-          </details>
-        )}
-        {!waiting && (turn
-          ? <ConversationTurn turn={turn} className="max-w-none" />
-          // A summary-only Run's turn is never read, and a refused one is not
-          // read again, so nothing is loading: say that its work is withheld
-          // rather than wait for it forever.
-          : <p className="text-sm text-muted-foreground">{withheld || !turnReadable(run) ? t('conversation_ui.surface.details_withheld')
-            : ['failed', 'succeeded', 'degraded', 'cancelled', 'orphaned'].includes(run.status) ? t('conversation_ui.surface.loading_result') : t('conversation_ui.surface.starting')}</p>)}
-        {run && <ConversationRunControls runId={runId} run={run} projectId={projectId} onRetry={onRetry} retryBlocked={retryBlocked} turnFailed={turn?.state === 'failed'} turnSettled={turn?.state === 'done' || turn?.state === 'failed'} showStatus={false} workspaceSummary={false} />}
-      </div>
+    {paneOpen && transcript.opened && <DelegatedRunPane run={runs[openRunId]!} turn={liveTurns[openRunId]} name={transcript.opened.name}
+      delegatedBy={transcript.opened.delegatedBy} layout={paneLayout} onClose={closePane}>
+      <TranscriptRows rows={transcript.opened.rows} frame={frame} picked={pickedIds} />
+    </DelegatedRunPane>}
     </div>
   )
 }
@@ -2782,67 +2334,7 @@ function QueuedMessageCard({ message, author, canWithdraw, onWithdraw }: {
   )
 }
 
-/**
- * The full newest page is authoritative from its first overlap with the
- * loaded transcript. Keep the older prefix and take the page in server order.
- * A disjoint page starts a fresh window so paging cannot skip a gap.
- */
-export function mergeMessages(current: readonly RoomMessage[], incoming: readonly RoomMessage[]): RoomMessage[] {
-  const freshIds = new Set(incoming.map(message => message.id))
-  const overlap = current.findIndex(message => freshIds.has(message.id))
-  return overlap > 0 ? [...current.slice(0, overlap), ...incoming] : [...incoming]
-}
-
-function uniqueMessages(messages: RoomMessage[]): RoomMessage[] {
-  const seen = new Set<string>()
-  return messages.filter(message => {
-    if (seen.has(message.id)) return false
-    seen.add(message.id)
-    return true
-  })
-}
-
-
-/** Reuse the same settled-reply rule for both levels of disclosure. */
-function canFoldDelegatedReply(message: RoomMessage, runIds: string[], runs: Record<string, Run>, turn: RunTurn | undefined, delegated: boolean, handled: ReadonlySet<string>) {
-  return message.role === 'assistant' && delegated && !message.metadata_json?.awaiting_answer
-    && !runIds.some(id => {
-      const run = runs[id]
-      return run && !handled.has(id) && (!isTerminalRunStatus(run.status) || ['failed', 'cancelled', 'orphaned', 'waiting_for_review'].includes(run.status))
-    })
-    && (runIds.some(id => handled.has(id)) || (turn ? turn.state === 'done' : runIds.some(id => ['succeeded', 'degraded'].includes(runs[id]?.status))))
-}
-
-/** The server's own failure or pause text under this Agent's name, if that is what the message is. */
-function roomRunNotice(message: RoomMessage, runs: Record<string, Run>): RunNotice | null {
-  const run = message.run_id ? runs[message.run_id] : undefined
-  const code = run?.status === 'failed' ? run.error_json?.error_code : null
-  return runNotice(message, typeof code === 'string' ? code : null)
-}
-
-/** A turn that never recorded its failure tells it from the notice; anything else it has is kept. */
-function noticeTurn(turn: RunTurn, notice: RunNotice): RunTurn {
-  if (notice.kind !== 'failed' || turnFailure(turn)) return turn
-  return { ...turn, parts: [...turn.parts, { type: 'diagnostic', level: 'error', text: notice.detail, error_code: notice.error_code,
-    index: turn.parts.reduce((max, part) => Math.max(max, part.index), -1) + 1 }] }
-}
-
-/** A handled failure that left nothing to read: no reply, nothing said, nothing to decide. */
-function isSilentFailure(message: RoomMessage, runs: Record<string, Run>, turn: RunTurn | undefined, handled: ReadonlySet<string>) {
-  return Boolean(message.run_id && handled.has(message.run_id)) && roomRunNotice(message, runs)?.kind === 'failed'
-    && !message.metadata_json?.awaiting_answer && !metadataActionPreviews(message.metadata_json).some(isInlineActionPreview)
-    && !turn?.parts.some(part => part.type === 'text' && part.text.trim())
-}
-
-/** A failed attempt without a proposal can live with the settled reply's execution details. */
-function isInlineActionPreview(preview: ChatActionPreview): boolean {
-  return preview.status !== 'failed' || Boolean(preview.proposal_id)
-}
-
-function metadataActionPreviews(metadata: Record<string, unknown> | null | undefined): ChatActionPreview[] {
-  const value = metadata?.action_previews
-  return Array.isArray(value) ? value as ChatActionPreview[] : []
-}
+const linksOf = (runs: readonly DelegatedRunLink[] = []) => Object.fromEntries(runs.map(run => [run.id, run]))
 
 function uniqueIds(values: string[]): string[] {
   return [...new Set(values.filter(Boolean))]

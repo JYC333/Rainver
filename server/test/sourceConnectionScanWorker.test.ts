@@ -2,7 +2,7 @@ import * as readerDocuments from '../src/modules/sources/materialProcessing/docu
 import { jobOut } from '../src/modules/sources/sourceRepositoryMappers.js';
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
 import { __setArxivThrottleForTests } from "../src/modules/sources/connectors/arxivThrottle.js";
@@ -483,7 +483,7 @@ describe("SourceExtractionWorker connection_scan", () => {
   });
 
   it("runs extract_text follow-up jobs after a successful full-text scan", async () => {
-    const savedDocument = vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash"});
+    const savedDocument = vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash",access:{type:"source_item",id:"item-1",visibility:"private",access_level:"full",owner_user_id:"user-1"}});
     const db = new ScanDb({
       connectorKey: "rss",
       capturePolicy: "extract_text",
@@ -773,7 +773,7 @@ describe("SourceExtractionWorker connection_scan", () => {
   });
 
   it("retries failed extract_text jobs on manual not-modified scans", async () => {
-    vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash"});
+    vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash",access:{type:"source_item",id:"item-1",visibility:"private",access_level:"full",owner_user_id:"user-1"}});
     const db = new ScanDb({
       connectorKey: "rss",
       capturePolicy: "extract_text",

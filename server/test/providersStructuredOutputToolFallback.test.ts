@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { __setProviderHttpClientForTests, completeProviderChat, ProviderInvocationError } from "../src/modules/providers/invocation/invocation.js";
+import { __setProviderHttpClientForTests, completeProviderChat } from "../src/modules/providers/invocation/invocation.js";
+import { ProviderInvocationError } from "../src/modules/providers/invocation/invocationError.js";
 import { type InvocationTarget, type PoolOutcome, type ProviderCommandStore } from "../src/modules/providers/commands/store.js";
 import type { UsageObservation } from "../src/modules/usage/index.js";
 import { openAiChatResponse } from "./support/piAiHttp.js";

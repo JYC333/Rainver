@@ -20,11 +20,13 @@ export const GMAIL_SYNC_JOB = "gmail_mailbox_sync" as const;
 
 /**
  * Whether connection `$conn` needs its mailbox sync: an active monitor, or an active application-update
- * automation (ADR 0034), which records every new inbox message without monitor criteria.
+ * automation (ADR 0034), which records every new inbox message without monitor criteria — one that waits on its mailbox
+ * or offer (`waiting_on`), or on a mailbox whose Agent reads are off, reads nothing and so asks for no sync.
  */
 export function gmailSyncWantedSql(conn: string): string {
   return `(EXISTS (SELECT 1 FROM gmail_monitor_rules r WHERE r.gmail_connection_id=${conn} AND r.status='active')
-    OR EXISTS (SELECT 1 FROM gmail_digests d WHERE d.gmail_connection_id=${conn} AND d.kind='application' AND d.status='active'))`;
+    OR EXISTS (SELECT 1 FROM gmail_digests sw_d JOIN gmail_connections sw_c ON sw_c.id=sw_d.gmail_connection_id
+      WHERE sw_d.gmail_connection_id=${conn} AND sw_d.kind='application' AND sw_d.status='active' AND sw_d.waiting_on IS NULL AND sw_c.agent_read_enabled))`;
 }
 
 /**
@@ -36,9 +38,10 @@ export function gmailSyncWantedSql(conn: string): string {
  */
 export function gmailSyncPollWantedSql(conn: string): string {
   return `(EXISTS (SELECT 1 FROM gmail_monitor_rules r WHERE r.gmail_connection_id=${conn} AND r.status='active')
-    OR EXISTS (SELECT 1 FROM gmail_digests d WHERE d.gmail_connection_id=${conn} AND d.kind='application' AND d.status='active' AND d.local_time IS NULL
+    OR EXISTS (SELECT 1 FROM gmail_digests sw_d JOIN gmail_connections sw_c ON sw_c.id=sw_d.gmail_connection_id
+      WHERE sw_d.gmail_connection_id=${conn} AND sw_d.kind='application' AND sw_d.status='active' AND sw_d.waiting_on IS NULL AND sw_c.agent_read_enabled AND sw_d.local_time IS NULL
       -- A catch-up rule replaces the frequent checks also after its last slot: only the owner's card brings them back.
-      AND d.catch_up_schedule IS NULL))`;
+      AND sw_d.catch_up_schedule IS NULL))`;
 }
 
 // The heartbeat uses this as a candidate filter; enqueue checks it again
@@ -90,7 +93,10 @@ export async function requestGmailMailboxSync(db: Queryable, connectionId: strin
   if (reason === "push" && push?.historyId && row.state === "ok" && row.record_history_id === null
     && row.history_id !== null && !historyIdGreater(push.historyId, row.history_id)) return false;
   if (reason !== "schedule") {
-    await db.query(`UPDATE gmail_mailbox_sync_states SET sync_requested_at=clock_timestamp(),updated_at=clock_timestamp() WHERE gmail_connection_id=$1`, [connectionId]);
+    // What asked for it, kept with the request (a push wins over a rule's own request): the mail the sync then finds
+    // records it as what found it (`found_by`), so a round's trigger is its mail's, never guessed afterwards.
+    await db.query(`UPDATE gmail_mailbox_sync_states SET sync_requested_at=clock_timestamp(),
+        sync_requested_by=CASE WHEN $2='push' THEN 'push' ELSE COALESCE(sync_requested_by,'monitor') END,updated_at=clock_timestamp() WHERE gmail_connection_id=$1`, [connectionId, reason]);
   }
   // Backing off: the mark stays, the heartbeat queues the sync once the floor has passed.
   if (row.waiting) return false;
@@ -147,4 +153,35 @@ export async function resumeGmailSyncAfterReconnect(db: Queryable, connectionId:
         AND ${gmailSyncWantedSql("$1")}
       RETURNING gmail_connection_id`, [connectionId, AUTHORITY_ERROR_CODES])).rows[0];
   if (row) await requestGmailMailboxSync(db, connectionId, "monitor");
+}
+
+/**
+ * The cursor row a monitor needs. When the connection had no other active
+ * monitor, monitoring (re)starts from `baseline`: the current mailbox position
+ * plus only mail received since `activeSince`, never the inbox's history
+ * (`restart`). `resumed` is the wider case, also when the cursor is kept for a
+ * recovery: nothing was checked and pushes were ignored meanwhile, so health is
+ * judged from now and the watch is asked again and has to prove itself. A
+ * further rule on a mailbox already monitored changes neither.
+ */
+export async function ensureGmailSyncState(db: Queryable, input: { connectionId: string; spaceId: string; ownerUserId: string; restart: boolean; resumed?: boolean; now: string }): Promise<void> {
+  await db.query(
+    `INSERT INTO gmail_mailbox_sync_states (gmail_connection_id,space_id,owner_user_id,history_id,state,recovery_after,recovery_partial,
+       sync_requested_at,next_poll_at,failure_count,monitoring_since,created_at,updated_at)
+     VALUES ($1,$2,$3,NULL,'baseline',NULL,false,$4,$4,0,$4,$4,$4)
+     ON CONFLICT (gmail_connection_id) DO UPDATE SET
+       state=CASE WHEN $5 THEN 'baseline' ELSE gmail_mailbox_sync_states.state END,
+       recovery_after=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.recovery_after END,
+       record_history_id=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.record_history_id END,
+       record_offset=CASE WHEN $5 THEN 0 ELSE gmail_mailbox_sync_states.record_offset END,
+       recovery_partial=CASE WHEN $5 THEN false ELSE gmail_mailbox_sync_states.recovery_partial END,
+       scan_history_id=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.scan_history_id END,
+       scan_message_ids=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.scan_message_ids END,
+       monitoring_since=CASE WHEN $6 THEN $4 ELSE gmail_mailbox_sync_states.monitoring_since END,
+       watch_checked_at=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.watch_checked_at END,
+       last_push_at=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.last_push_at END,
+       push_unconfirmed_since=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.push_unconfirmed_since END,
+       sync_requested_at=$4,next_poll_at=LEAST(gmail_mailbox_sync_states.next_poll_at,$4::timestamptz),updated_at=$4`,
+    [input.connectionId, input.spaceId, input.ownerUserId, input.now, input.restart, input.restart || input.resumed === true],
+  );
 }

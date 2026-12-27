@@ -7,7 +7,7 @@ import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { SystemActionDispatcher } from "../src/modules/systemActions/systemActionDispatcher.js";
 import { listAgentMemoryForDispatch } from "../src/modules/memory/agentMemoryDelivery.js";
 import { decidePersonaWrite, PgMemoryApplyRepository } from "../src/modules/memory/memoryApplyRepository.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { PgMemoryProposalRepository } from "../src/modules/memory/proposalRepository.js";
 import { PgMemoryReadRepository } from "../src/modules/memory/repository.js";

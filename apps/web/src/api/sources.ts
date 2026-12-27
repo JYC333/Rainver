@@ -327,7 +327,6 @@ export const sourcesApi = {
   },
 
   items: (params: {
-    library_status?: string
     read_status?: string
     connection_id?: string
     content_state?: string
@@ -336,9 +335,8 @@ export const sourcesApi = {
     created_after?: string
     limit?: number
     offset?: number
-  } = {}) => {
+  } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
-    if (params.library_status !== undefined) q.library_status = params.library_status
     if (params.read_status !== undefined) q.read_status = params.read_status
     if (params.connection_id !== undefined) q.connection_id = params.connection_id
     if (params.content_state !== undefined) q.content_state = params.content_state
@@ -347,7 +345,7 @@ export const sourcesApi = {
     if (params.created_after !== undefined) q.created_after = params.created_after
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<Page<SourceItem>>('/sources/items?' + new URLSearchParams(q))
+    return get<Page<SourceItem>>('/sources/items?' + new URLSearchParams(q), options)
   },
   getItem: (id: string, options?: RequestOptions) =>
     get<SourceItem>(`/sources/items/${id}`, options),
@@ -357,9 +355,12 @@ export const sourcesApi = {
   createManualUrl: async (body: OperationInput<'source.item.save_url'>, options: RequestOptions = {}, key: string = crypto.randomUUID()) =>
     currentSourceItem(await sourceObjectCall('source.item.save_url', body, key, options)),
   itemAction: async (id: string, action: OperationInput<'source.item.queue'>['action'] | OperationInput<'source.item.triage'>['action'], options: RequestOptions = {}, key: string = crypto.randomUUID()) =>
-    currentSourceItem(action === 'queue_content' || action === 'archive_snapshot'
+    currentSourceItem(action === 'queue_content' || action === 'archive_snapshot' || action === 'extract_text'
       ? await sourceObjectCall('source.item.queue', { source_item_id: id, action }, key, options)
       : await sourceObjectCall('source.item.triage', { source_item_id: id, action }, key, options)),
+  /** Takes a saved page out of its own Space's lists, and brings it back. One with a file goes through `fileStorageApi`. */
+  removeItem: (spaceId: string, id: string, key: string) => sourceObjectCall('source.item.remove', { source_item_id: id }, key, { spaceId }),
+  restoreItem: (spaceId: string, id: string, key: string) => sourceObjectCall('source.item.restore', { source_item_id: id }, key, { spaceId }),
   jobs: (params: {
     status?: string
     source_item_id?: string
@@ -508,7 +509,7 @@ export const sourcesApi = {
     review_status?: SourcePostProcessingDecisionReviewStatus
     limit?: number
     offset?: number
-  } = {}) => {
+  } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
     if (params.channel_id !== undefined) q.channel_id = params.channel_id
     if (params.project_id !== undefined) q.project_id = params.project_id
@@ -546,14 +547,14 @@ export const sourcesApi = {
     date?: string
     limit?: number
     offset?: number
-  } = {}) => {
+  } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
     if (params.channel_id !== undefined) q.channel_id = params.channel_id
     if (params.project_id !== undefined) q.project_id = params.project_id
     if (params.date !== undefined) q.date = params.date
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<Page<SourcePostProcessingBriefingDaySummary>>('/sources/briefings?' + new URLSearchParams(q))
+    return get<Page<SourcePostProcessingBriefingDaySummary>>('/sources/briefings?' + new URLSearchParams(q), options)
   },
   briefing: (channelId: string, date: string, options?: RequestOptions) =>
     get<SourcePostProcessingBriefingDetail>(`/sources/briefings/${encodeURIComponent(channelId)}/${encodeURIComponent(date)}`, options),

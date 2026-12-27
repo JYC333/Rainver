@@ -20,7 +20,8 @@ import { createGmailSendBudget, evaluateGrantedGmailScopes, GMAIL_REQUESTED_SCOP
 import { GMAIL_ACCOUNT_QUOTA, GMAIL_OWNER_QUOTA, gmailQuotaGroups } from "./gmailQuota.js";
 import { googleSubjectFromIdToken } from "./gmailIdToken.js";
 import { exchangeGmailAuthorizationCode } from "./gmailOAuthTransport.js";
-import { gmailInstallWindowSql, gmailLockedNow, installGmailConnection, lockConsumedGmailAttempt, lockGmailOwner } from "./gmailConnections.js";
+import { gmailInstallWindowSql, installGmailConnection, lockConsumedGmailAttempt } from "./gmailConnections.js";
+import { gmailLockedNow, lockGmailOwner } from "./gmailOwnerLock.js";
 
 /** State lifetime of an unconsumed attempt (SQL interval, from the locked start instant). */
 const GMAIL_OAUTH_ATTEMPT_TTL_SQL = "interval '10 minutes'";

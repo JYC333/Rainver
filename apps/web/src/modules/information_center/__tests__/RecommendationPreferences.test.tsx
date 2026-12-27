@@ -37,7 +37,7 @@ describe('Recommendation preferences', () => {
   })
 
   it('shows each topic and Source with its evidence and weight, saves a setting and asks Recommended to re-read', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const onChanged = vi.fn()
     render(<RecommendationPreferencesDialog open onOpenChange={() => undefined} onChanged={onChanged} />)
     expect(await screen.findByText('Agent memory')).toBeInTheDocument()
@@ -56,7 +56,7 @@ describe('Recommendation preferences', () => {
   })
 
   it('resets only after confirmation', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<RecommendationPreferencesDialog open onOpenChange={() => undefined} onChanged={() => undefined} />)
     await user.click(await screen.findByRole('button', { name: 'Reset preferences' }))
     expect(informationCenterApi.resetRecommendationPreferences).not.toHaveBeenCalled()
@@ -66,7 +66,7 @@ describe('Recommendation preferences', () => {
   })
 
   it('inside a Project asks for that Project only, says the preferences and a reset are person-wide, and drops them when refused', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const scoped: InformationRecommendationPreferences = { ...prefs, scope: { space_id: 's1', project_id: 'p1' }, sources: [], feedback: [], hidden_feedback: 2 }
     vi.mocked(informationCenterApi.recommendationPreferences).mockResolvedValue(scoped)
     render(<RecommendationPreferencesDialog open onOpenChange={() => undefined} onChanged={() => undefined} scope={{ spaceId: 's1', projectId: 'p1' }} />)
@@ -86,7 +86,7 @@ describe('Recommendation preferences', () => {
   })
 
   it('a failed re-read never leaves the earlier preferences on screen', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<RecommendationPreferencesDialog open onOpenChange={() => undefined} onChanged={() => undefined} />)
     expect(await screen.findByText('Agent memory')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Done' })).toBeInTheDocument()
@@ -97,7 +97,7 @@ describe('Recommendation preferences', () => {
   })
 
   it('explains a personal adjustment and sends, shows and undoes feedback on one result', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     vi.mocked(informationCenterApi.recommendationFeedback).mockImplementation(async input => ({ key: input.key, signal: input.signal }))
     const one = item({ adjustment: 1, feedback: null, reasons: [{ target: 'topic', id: 'g1', name: 'Agent memory', basis: 'learned', weight: 2 }, { target: 'result', id: null, name: null, basis: 'ignored', weight: -1 }] })
     render(<><PersonalWhy item={one} /><FeedbackButtons item={one} /></>)

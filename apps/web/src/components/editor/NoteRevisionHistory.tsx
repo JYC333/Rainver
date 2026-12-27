@@ -1,3 +1,5 @@
+import { noteAtomText } from '@rainver/reader-document'
+import { ReadOnlyTiptapReader } from './ReadOnlyTiptapReader'
 import { sourceWorkPath } from '../../modules/agent_work/workLinks'
 import { useState } from 'react'
 import { History, Undo2 } from 'lucide-react'
@@ -8,7 +10,7 @@ import { SpaceLink as Link } from '../../core/spaceNav'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 
-const SOURCES: readonly NoteRevisionSource[] = ['user_edit', 'ai_monitoring', 'ai_adhoc', 'seed', 'rollback']
+const SOURCES: readonly NoteRevisionSource[] = ['user_edit', 'ai_monitoring', 'ai_adhoc', 'ai_work_docs', 'seed', 'rollback']
 
 /** Plain text of one top-level Tiptap block, list items on `- ` lines. */
 function blockText(block: unknown): string {
@@ -16,9 +18,11 @@ function blockText(block: unknown): string {
   const inline = (value: unknown): string => {
     const record = (value ?? {}) as Record<string, unknown>
     if (typeof record.text === 'string') return record.text
+    const label = noteAtomText(record)
+    if (label !== undefined) return label
     return Array.isArray(record.content) ? record.content.map(inline).join('') : ''
   }
-  if (node.type === 'bulletList' || node.type === 'orderedList') {
+  if (['bulletList', 'orderedList', 'taskList'].includes(String(node.type))) {
     const items = Array.isArray(node.content) ? node.content : []
     return items.map((item, index) => {
       const text = inline(item).trim()
@@ -71,6 +75,7 @@ export function NoteRevisionHistory({
   onRollback: (toVersion: number) => void
 }) {
   const [expandedDiff, setExpandedDiff] = useState<number | null>(null)
+  const [preview, setPreview] = useState<number | null>(null)
   const { t } = useAppTranslation()
 
   return (
@@ -88,11 +93,17 @@ export function NoteRevisionHistory({
               <Button size="sm" variant="ghost" onClick={() => setExpandedDiff(expandedDiff === revision.version ? null : revision.version)}>
                 {expandedDiff === revision.version ? t('core_ui.editor.hide') : t('core_ui.editor.changes')}
               </Button>
+              {revision.content_json?.type === 'doc' && <Button size="sm" variant="ghost" aria-expanded={preview === revision.version}
+                onClick={() => setPreview(preview === revision.version ? null : revision.version)}>
+                {t('knowledge_ui.note_input.view_revision')}
+              </Button>}
               {revision.version !== currentVersion && (
                 <Button size="sm" variant="outline" disabled={busy} onClick={() => onRollback(revision.version)}>{t('core_ui.editor.restore')}</Button>
               )}
             </span>
           </div>
+          {preview === revision.version && revision.content_json?.type === 'doc' &&
+            <ReadOnlyTiptapReader noteBody contentJson={revision.content_json} normalizedText={revision.normalized_text} />}
           {expandedDiff === revision.version && (
             <div className="mt-2"><RevisionDiff revision={revision} previous={revisions[index + 1]} /></div>
           )}

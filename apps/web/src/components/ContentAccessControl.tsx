@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactElement, type ReactNode } from 'react'
 import { ExternalLink, Save, Share2, Shield } from 'lucide-react'
 import { SpaceLink as Link } from '../core/spaceNav'
 import { spacePath } from '../core/navigation'
 import { useAppTranslation } from '../i18n'
+import { useSpaceLabel } from '../core/useSpaceLabel'
 import { toast } from 'sonner'
 import type { PublicationResourceType } from '@rainver/protocol'
 import { contentAccessApi, publicationsApi, spacesApi } from '../api/client'
@@ -43,6 +44,8 @@ interface ContentAccessControlProps {
   spaceId?: string
   /** Shown to a reader who may not manage its access. */
   fallback?: ReactNode
+  /** The control that opens it, in place of the ordinary button. */
+  trigger?: ReactElement
 }
 
 const ACCESS_OPTIONS: ContentAccessLevel[] = ['full', 'summary']
@@ -60,8 +63,10 @@ export function ContentAccessControl({
   onUpdated,
   spaceId,
   fallback = null,
+  trigger,
 }: ContentAccessControlProps) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const { activeSpaceId: pageSpaceId, spaces = [], userId = '' } = useSpace()
   const activeSpaceId = spaceId ?? pageSpaceId
   const scope = useMemo(() => activeSpaceId ? { spaceId: activeSpaceId } : undefined, [activeSpaceId])
@@ -223,9 +228,9 @@ export function ContentAccessControl({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button size="sm" variant="outline">
+        {trigger ?? <Button size="sm" variant="outline">
           <Shield className="size-3.5" /> {t('access_ui.open')}
-        </Button>
+        </Button>}
       </DialogTrigger>
       <DialogContent aria-describedby={undefined} className="max-w-2xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
@@ -405,7 +410,7 @@ export function ContentAccessControl({
                         onChange={() => toggleTarget(space.id)}
                         className="size-4"
                       />
-                      <span className="truncate">{space.name}</span>
+                      <span className="truncate">{spaceLabel(space.id) ?? space.name}</span>
                     </label>
                   ))}
                   {availableTargets.length === 0 && (

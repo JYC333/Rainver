@@ -1,25 +1,23 @@
-import { researchArtifactOriginSql } from '../projectResearch/researchArtifactAccess.js';
+import { hasLineageEdgeSql } from "../access/artifactGateCandidates.js";
+import { hasResearchOriginSql } from "../access/researchArtifactOriginSql.js";
+import { artifactOriginLevelJoin, artifactSelectSql, detailGateSql, loadDetailRow } from "./artifactRowRead.js";
+export { normalizedArtifactBodyReadable } from "./normalizedArtifactAccess.js";
+import { carriesSourceLineage, sourcePostProcessingOutput } from "../access/artifactGateCandidates.js";
 import {assertResearchArtifactReadable} from '../projectResearch/reportAccess.js';
-import {ResearchCallContentUnavailable} from '../projectResearch/researchCallAccess.js';
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
-import { basename, extname, resolve } from "node:path";
-import type { ReadStream } from "node:fs";
+import {ResearchCallContentUnavailable} from '../projectResearch/researchCallSourceAccess.js';
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import type { Queryable } from "../proposals/repository.js";
 import { PROJECT_DOCUMENT_MIME } from "@rainver/protocol";
-import { contentAccessLevelSql, contentReadSql, projectReadAccessSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
-import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { contentFullReadSql, contentReadSql, projectReadAccessSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
 import { bodyWithheld, type WithAccessLevel } from "../access/contentAccessTypes.js";
 import { HttpError, independentPoolOrNull, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { recordDetailRead } from "../contentAccess/audit.js";
-import { evidenceProvenanceReadableClause, sourceDerivedArtifactContextReadableClause, sourceDerivedArtifactOriginLevelSql, sourceItemFullContentReadClause } from "../sources/sourceItemAccess.js";
-import { releaseGatedArtifactType, retrievalArtifactWithheld, withheldArtifactTitle } from "../retrieval/artifactRelease.js";
+import { evidenceProvenanceReadableClause, sourceDerivedArtifactContextReadableClause, sourceItemFullContentReadClause } from "../sources/sourceItemAccess.js";
+import { retrievalArtifactWithheld } from "../retrieval/artifactRelease.js";
+import { releaseGatedArtifactType, withheldArtifactTitle } from "../retrieval/artifactDependencies.js";
 import { readableObjectLineage } from "../retrieval/objectSourceConnections.js";
 
-const ARTIFACT_ACCESS = contentResourceDefinition("artifact")!;
-const EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
 
 export interface ArtifactOut {
   id: string;
@@ -40,6 +38,12 @@ export interface ArtifactOut {
   access_level: string;
   owner_user_id: string | null;
   content: string | null;
+  /** Whether a stored file can be opened (`content`) or, when exportable, downloaded. */
+  has_file: boolean;
+  /** The stored version, in the detail of one that can be opened: what its annotations and reading place belong to. */
+  file_version_id: string | null;
+  /** Whether `cover` shows a picture of its first page. */
+  has_cover: boolean;
   created_at: string;
   updated_at: string;
   project_id: string | null;
@@ -53,7 +57,8 @@ export interface ArtifactPage {
   offset: number;
 }
 
-interface ArtifactRow {
+export interface ArtifactRow {
+  has_cover?: boolean;
   has_inline_content?: boolean;
   id: string;
   space_id: string;
@@ -65,6 +70,8 @@ interface ArtifactRow {
   content: string | null;
   storage_ref: string | null;
   storage_path: string | null;
+  file_version_id: string | null;
+  canonical_format: string | null;
   mime_type: string | null;
   exportable: boolean;
   preview: boolean;
@@ -92,18 +99,19 @@ interface ArtifactListFilters extends ArtifactFilters {
   offset: number;
 }
 
-interface ArtifactExport {
-  artifact: ArtifactOut;
-  filename: string;
-  mediaType: string;
-  body?: Buffer;
-  stream?: ReadStream;
+/** The rows that the detail gate let a person read in full, and whom. A row lives as long as the request that loaded it. */
+const FULL_READS = new WeakMap<object, SpaceUserIdentity>();
+
+/** `proof` as a row of this Artifact that the detail gate, with the Space's oversight, has just let this reader read in full; else null. */
+export function readInFull(proof: unknown, reader: SpaceUserIdentity & { includeOversight: boolean }, artifactId: string): Pick<ArtifactRow, "visibility" | "access_level"> | null {
+  const by = typeof proof === "object" && proof !== null ? FULL_READS.get(proof) : undefined, row = proof as ArtifactRow;
+  return by && reader.includeOversight && by.spaceId === reader.spaceId && by.userId === reader.userId && row.id === artifactId ? row : null;
 }
 
 export class PgArtifactRepository {
   constructor(
-    private readonly db: Queryable,
-    private readonly config: Pick<ServerConfig, "artifactStorageRoot" | "sandboxRoot">,
+    protected readonly db: Queryable,
+    protected readonly config: Pick<ServerConfig, "artifactStorageRoot" | "sandboxRoot">,
   ) {}
 
   static fromConfig(config: ServerConfig): PgArtifactRepository {
@@ -204,8 +212,10 @@ export class PgArtifactRepository {
     _projectFolderId?: string | null,
     /** False when the person's card shows an Artifact it already read. */
     recordRead = true,
+    /** Named: the Artifact must be that Project's and the reader admitted there. */
+    projectId?: string | null,
   ): Promise<ArtifactOut | null> {
-    const row = await this.loadVisibleRow(spaceId, userId, artifactId, { includeContent });
+    const row = await this.loadVisibleRow(spaceId, userId, artifactId, { includeContent, projectId });
     if (!row) return null;
     if (recordRead) await recordDetailRead(this.db, {
       spaceId,
@@ -216,73 +226,23 @@ export class PgArtifactRepository {
     return artifactToOut(row, includeContent);
   }
 
-  async exportVisible(
-    spaceId: string,
-    userId: string,
-    artifactId: string,
-    projectFolderId?: string | null,
-    projectId?: string | null,
-  ): Promise<ArtifactExport | null> {
-    const row = await this.loadVisibleRow(spaceId, userId, artifactId, { projectId, includeContent: true });
-    if (!row || bodyWithheld(row.effective_access_level) || (projectId && !row.exportable)) return null;
-    await recordDetailRead(this.db, {
-      spaceId,
-      viewerUserId: userId,
-      resourceType: "artifact",
-      resourceId: artifactId,
-    });
-    const artifact = artifactToOut(row, true);
-    const documentFormat = projectId ? originalFormat(artifact) : null;
-    if (projectId && !documentFormat) return null;
-    let filename = exportFilename(artifact.title);
-    if (documentFormat && extname(filename).toLowerCase() !== `.${documentFormat}`) filename += `.${documentFormat}`;
-    const mediaType = documentFormat ? PROJECT_DOCUMENT_MIME[documentFormat] : artifact.mime_type ?? "application/octet-stream";
-    if (!documentFormat && artifact.content) {
-      return {
-        artifact,
-        filename,
-        mediaType,
-        body: Buffer.from(artifact.content, "utf8"),
-      };
-    }
-    const path = await this.resolveStoredFile(artifact.storage_path);
-    if (!path) throw new ArtifactNotExportableError("Artifact has no inline content and no valid storage file");
-    return {
-      artifact,
-      filename,
-      mediaType,
-      stream: createReadStream(path),
-    };
-  }
-
-  private async resolveStoredFile(storagePath: string | null): Promise<string | null> {
-    if (!storagePath) return null;
-    if (storagePath.startsWith("/") || storagePath.includes("\0")) return null;
-    const root = resolve(this.config.artifactStorageRoot);
-    const sandboxRoot = resolve(this.config.sandboxRoot);
-    const candidate = resolve(root, storagePath);
-    if (!isInside(candidate, root)) return null;
-    if (isInside(candidate, sandboxRoot)) return null;
-    const info = await stat(candidate).catch(() => null);
-    if (!info?.isFile()) return null;
-    return candidate;
-  }
-
-  private async loadVisibleRow(
+  protected async loadVisibleRow(
     spaceId: string,
     userId: string,
     artifactId: string,
     options: { projectId?: string | null; includeContent?: boolean },
   ): Promise<WithAccessLevel<ArtifactRow> | null> {
     const row = await loadDetailRow(this.db, spaceId, userId, artifactId, options);
-    return row?this.gateResearchOrigin(spaceId,userId,row,"artifact detail read"):null;
+    const gated = row && await this.gateResearchOrigin(spaceId, userId, row, "artifact detail read");
+    if (gated && !bodyWithheld(gated.effective_access_level)) FULL_READS.set(gated, { spaceId, userId });
+    return gated;
   }
   private async gateResearchOrigin(spaceId:string,userId:string,row:WithAccessLevel<ArtifactRow>,auditReason:string,checkResearchOrigin=true):Promise<WithAccessLevel<ArtifactRow>>{
     const withheld=await originWithholding(this.db,spaceId,userId,row,auditReason,checkResearchOrigin);
-    if(withheld==="research")return {...row,title:"Research report artifact",content:null,has_inline_content:false,metadata_json:null,storage_ref:null,storage_path:null,mime_type:null,owner_user_id:null,run_id:null,proposal_id:null,project_folder_id:null,exportable:false,preview:false,access_level:"summary",effective_access_level:"summary"};
-    if(withheld==="lineage")return {...row,title:"Source post-processing output",content:null,has_inline_content:false,metadata_json:null,storage_ref:null,storage_path:null,exportable:false,preview:false,access_level:"summary",effective_access_level:"summary"};
-    if(withheld==="source_lineage")return {...row,title:"Source-derived artifact",content:null,has_inline_content:false,metadata_json:null,storage_ref:null,storage_path:null,exportable:false,preview:false,access_level:"summary",effective_access_level:"summary"};
-    if(withheld==="retrieval")return {...row,title:withheldArtifactTitle(row.artifact_type,row.title),content:null,has_inline_content:false,metadata_json:null,storage_ref:null,storage_path:null,exportable:false,preview:false,access_level:"summary",effective_access_level:"summary"};
+    if(withheld==="research")return {...row,title:"Research report artifact",content:null,has_inline_content:false,metadata_json:null,storage_ref:null,storage_path:null,file_version_id:null,mime_type:null,owner_user_id:null,run_id:null,proposal_id:null,project_folder_id:null,exportable:false,preview:false,access_level:"summary",effective_access_level:"summary"};
+    if(withheld==="lineage")return {...row,title:"Source post-processing output",content:null,has_inline_content:false,metadata_json:null,storage_ref:null,storage_path:null,file_version_id:null,exportable:false,preview:false,access_level:"summary",effective_access_level:"summary"};
+    if(withheld==="source_lineage")return {...row,title:"Source-derived artifact",content:null,has_inline_content:false,metadata_json:null,storage_ref:null,storage_path:null,file_version_id:null,exportable:false,preview:false,access_level:"summary",effective_access_level:"summary"};
+    if(withheld==="retrieval")return {...row,title:withheldArtifactTitle(row.artifact_type,row.title),content:null,has_inline_content:false,metadata_json:null,storage_ref:null,storage_path:null,file_version_id:null,exportable:false,preview:false,access_level:"summary",effective_access_level:"summary"};
     return row;
   }
 }
@@ -317,57 +277,6 @@ export async function listReadableHostOutputs(db: Queryable, spaceId: string, us
   return readable;
 }
 
-/** The detail reader's row gate: content ACL, the producing Run's Room and
- * the Source-derived context and current origin level. With `includeOversight: false` the ACL, the level it serves and
- * the Source-derived origin level are the person's alone: the Space's oversight lends none of them. */
-async function loadDetailRow(
-  db: Queryable, spaceId: string, userId: string, artifactId: string,
-  { projectId, includeContent, includeOversight }: { projectId?: string | null; includeContent?: boolean; includeOversight?: boolean } = {},
-): Promise<WithAccessLevel<ArtifactRow> | null> {
-  const alone = includeOversight === false ? { includeOversight: false as const } : undefined;
-  const result = await db.query<WithAccessLevel<ArtifactRow>>(
-    `${artifactSelectSql("$3", { summary: !includeContent, ...alone })}
-      WHERE a.id = $1
-        AND a.space_id = $2
-        AND ${contentReadSql("artifact", "a", "$3", alone)}
-        AND ${roomRunReadAccessSql("a.run_id", "a.space_id", "$3")}
-        AND ${sourceDerivedArtifactContextReadableClause("a", "$3")} AND source_origin.level > 0
-        ${projectId ? `AND a.project_id = $4 AND ${projectReadAccessSql("a.space_id", "a.project_id", "$3")}` : ""}`,
-    projectId ? [artifactId, spaceId, userId, projectId] : [artifactId, spaceId, userId],
-  );
-  return result.rows[0] ?? null;
-}
-
-/** The independent part of the Artifact body gate for a normalized copy.
- * The caller resolves Source lineage in its bounded walk. Reports with their
- * own release closure can refer back to Evidence, so they cannot use this gate.
- * With `includeOversight: false`, a Source-derived Artifact's body (a Reader
- * document or raw snapshot) also needs its live Source item or snapshot origin
- * read in full as the person alone (`sourceDerivedArtifactOriginLevelSql`): a
- * model release or a member's notice never borrows oversight of the content it copies. */
-export async function normalizedArtifactBodyReadable(
-  db: Queryable, identity: SpaceUserIdentity, id: string, options: { includeOversight?: boolean } = {},
-): Promise<boolean> {
-  // As the person alone, every part of the gate is theirs: the Artifact's own ACL and level, and the research call's
-  // metadata and inputs (`assertResearchArtifactReadable` without oversight), as `artifactReadLevel` judges them.
-  const alone = options.includeOversight === false ? { includeOversight: false } : {};
-  const row = await loadDetailRow(db, identity.spaceId, identity.userId, id, alone);
-  if (!row || bodyWithheld(row.effective_access_level) || releaseGatedArtifactType(row.artifact_type)) return false;
-  if (options.includeOversight === false) {
-    const alone = await db.query<{ level: number }>(
-      `SELECT ${sourceDerivedArtifactOriginLevelSql("a", "$3", { includeOversight: false })} AS level FROM artifacts a WHERE a.id=$1 AND a.space_id=$2`,
-      [id, identity.spaceId, identity.userId]);
-    if (Number(alone.rows[0]?.level ?? 0) < 2) return false;
-  }
-  try {
-    await assertResearchArtifactReadable(db, identity, id, alone);
-    return true;
-  } catch (error) {
-    if (error instanceof ResearchCallContentUnavailable || (error instanceof HttpError && [404, 409].includes(error.statusCode))) return false;
-    throw error;
-  }
-}
-
 /** Which origin gate withholds a readable row's own fields (title included):
  * a research-call output whose chain is no longer readable, a Source
  * post-processing output whose canonical lineage the reader does not read, or a Brief /
@@ -398,33 +307,6 @@ async function originWithholding(
   return await retrievalArtifactWithheld(db,{spaceId,userId},row,auditReason) ? "retrieval" : null;
 }
 
-/** Metadata keys through which an Artifact names Source content it restates (`artifactMetadataLineage`). */
-const SOURCE_LINEAGE_METADATA_KEYS = [
-  "source_connection_id", "source_connection_ids", "deep_read", "reading_history_refs", "source_item_id",
-  "input_item_ids", "input_evidence_ids", "retrieval_context_refs", "project_summary_bindings",
-] as const;
-
-/** Whether an Artifact carries Source lineage: provenance, a Source item's summary, or metadata naming Sources. */
-async function carriesSourceLineage(db: Queryable, spaceId: string, row: ArtifactRow): Promise<boolean> {
-  const metadata = row.metadata_json;
-  if (metadata && typeof metadata === "object" && !Array.isArray(metadata)
-    && SOURCE_LINEAGE_METADATA_KEYS.some(key => Object.hasOwn(metadata, key))) return true;
-  // A list read computes the edge with its page (`hasLineageEdgeSql`).
-  const listed = (row as ArtifactRow & { has_lineage_edge?: unknown }).has_lineage_edge;
-  if (typeof listed === "boolean") return listed;
-  const found = await db.query(
-    `SELECT 1 FROM provenance_links WHERE space_id=$1 AND target_type='artifact' AND target_id=$2
-     UNION ALL SELECT 1 FROM source_items WHERE space_id=$1 AND summary_artifact_id=$2 LIMIT 1`,
-    [spaceId, row.id],
-  );
-  return found.rows.length > 0;
-}
-
-const sourcePostProcessingOutput = (row: ArtifactRow) => {
-  const metadata = row.metadata_json;
-  return !!metadata && typeof metadata === "object" && (metadata as Record<string, unknown>).generated_by === "source_post_processing";
-};
-
 /** Lineage checks connections; generated text also requires each input's own full-content access. */
 async function sourcePostProcessingInputsReadable(db: Queryable, spaceId: string, userId: string, value: unknown): Promise<boolean> {
   const metadata = value as Record<string, unknown>;
@@ -453,8 +335,7 @@ async function sourcePostProcessingInputsReadable(db: Queryable, spaceId: string
         WHERE NOT EXISTS (
           SELECT 1 FROM extracted_evidence ee
            WHERE ee.space_id = $1 AND ee.id = input.id AND ee.deleted_at IS NULL
-             AND ${contentReadSql("extracted_evidence", "ee", "$2", { includeOversight: false })}
-             AND ${contentAccessLevelSql({ definition: EVIDENCE_ACCESS, alias: "ee", userExpr: "$2", includeOversight: false })} = 'full'
+             AND ${contentFullReadSql("extracted_evidence", "ee", "$2", { includeOversight: false })}
              AND ${evidenceProvenanceReadableClause("ee", "$2", true, { includeOversight: false })}
         )
      ) AS readable`,
@@ -471,10 +352,10 @@ export async function artifactExportAvailable(db: Queryable, identity: { spaceId
 }
 
 async function artifactOriginReleased(
-  db: Queryable, identity: { spaceId: string; userId: string }, row: ArtifactRow, options: { includeOversight?: boolean } = {},
+  db: Queryable, identity: { spaceId: string; userId: string }, row: ArtifactRow, options: { includeOversight?: boolean } = {}, checkResearchOrigin = true,
 ): Promise<boolean> {
   try {
-    return await originWithholding(db, identity.spaceId, identity.userId, row, null, true, options) === null;
+    return await originWithholding(db, identity.spaceId, identity.userId, row, null, checkResearchOrigin, options) === null;
   } catch (error) {
     // A missing or unreconciled origin cannot release this artifact's fields.
     if (error instanceof HttpError && (error.statusCode === 404 || error.statusCode === 409)) return false;
@@ -516,6 +397,22 @@ export async function artifactReadLevel(
   return bodyWithheld(row.effective_access_level) ? "summary" : "full";
 }
 
+/** Those of many Artifacts whose `artifactReadLevel` is `full`, asked together as in a list read. */
+export async function artifactsReadInFull(
+  db: Queryable, identity: { spaceId: string; userId: string }, artifactIds: readonly string[], options: { includeOversight?: boolean } = {},
+): Promise<{ id: string; title: string; visibility: string; access_level: string }[]> {
+  const alone = options.includeOversight === false ? { includeOversight: false as const } : undefined;
+  if (!artifactIds.length) return [];
+  const { rows } = await db.query<WithAccessLevel<ArtifactRow> & { has_research_origin: boolean }>(
+    `${artifactSelectSql("$3", { summary: true, research: true, ...alone })} WHERE a.id = ANY($1::varchar[]) AND ${detailGateSql(alone)}`,
+    [artifactIds, identity.spaceId, identity.userId]);
+  const full = [];
+  for (const row of rows) {
+    if (!bodyWithheld(row.effective_access_level) && await artifactOriginReleased(db, identity, row, options, row.has_research_origin)) full.push(row);
+  }
+  return full;
+}
+
 /**
  * The Artifact's inline body as the detail reader would release it to this
  * person now — the same row gate and origin gates (research call with its
@@ -534,26 +431,17 @@ export class ArtifactValidationError extends Error {
   readonly statusCode = 422;
 }
 
-export class ArtifactNotExportableError extends Error {
-  readonly statusCode = 404;
-}
-
+/** Files that open or download as documents: every Project document, and other output only when it is a PDF or Word file. */
 function documentFilter(param: string): string {
-  return `a.storage_path IS NOT NULL AND a.exportable AND (
-    a.mime_type = ANY(${param}::text[])
+  return `(a.file_version_id IS NOT NULL OR a.storage_path IS NOT NULL) AND a.exportable AND (
+    a.artifact_type = 'project_document' OR a.mime_type = ANY(${param}::text[])
     OR (COALESCE(a.mime_type, 'application/octet-stream') = 'application/octet-stream'
-      AND a.storage_path ~* '[.](pdf|docx)$')
+      AND COALESCE(a.storage_path ~* '[.](pdf|docx)$', a.canonical_format IN ('pdf', 'docx'), false))
   )`;
 }
 
-function originalFormat(artifact: ArtifactOut): keyof typeof PROJECT_DOCUMENT_MIME | null {
-  if (!artifact.storage_path) return null;
-  if (artifact.mime_type === PROJECT_DOCUMENT_MIME.pdf) return "pdf";
-  if (artifact.mime_type === PROJECT_DOCUMENT_MIME.docx) return "docx";
-  if (artifact.mime_type && artifact.mime_type !== "application/octet-stream") return null;
-  const extension = extname(artifact.storage_path).toLowerCase();
-  return extension === ".pdf" ? "pdf" : extension === ".docx" ? "docx" : null;
-}
+/** Whether the row keeps a file besides or instead of an inline body: in the file store, or by its path alone. */
+export const hasFile = (row: ArtifactRow) => row.file_version_id !== null || row.storage_path !== null;
 
 function buildWhere(
   spaceId: string,
@@ -607,46 +495,7 @@ function candidateWhere(
   return { whereSql: `WHERE ${clauses.join(" AND ")}`, params };
 }
 
-/** Whether an Artifact has a Source lineage edge: its own provenance, or a Source item whose summary it is. */
-function hasLineageEdgeSql(artifact: string): string {
-  return `(EXISTS (SELECT 1 FROM provenance_links lineage_edge
-                    WHERE lineage_edge.space_id = ${artifact}.space_id AND lineage_edge.target_type = 'artifact' AND lineage_edge.target_id = ${artifact}.id)
-        OR EXISTS (SELECT 1 FROM source_items lineage_item
-                    WHERE lineage_item.space_id = ${artifact}.space_id AND lineage_item.summary_artifact_id = ${artifact}.id))`;
-}
-
-function hasResearchOriginSql(artifact: string): string {
-  return `EXISTS (
-    SELECT 1 FROM project_operations list_origin
-    WHERE list_origin.research_call_json IS NOT NULL
-      AND ${researchArtifactOriginSql(artifact, "list_origin")}
-  )`;
-}
-
-function artifactOriginLevelJoin(userExpr: string, alone?: { includeOversight: false }): string {
-  // Keep the origin result shared by the read filter and the returned access level.
-  return `CROSS JOIN LATERAL (SELECT ${sourceDerivedArtifactOriginLevelSql("a", userExpr, alone)} AS level OFFSET 0) source_origin`;
-}
-
-function artifactEffectiveAccessLevelSql(userExpr: string, sourceLevel: string, alone?: { includeOversight: false }): string {
-  return `CASE WHEN ${contentAccessLevelSql({ definition: ARTIFACT_ACCESS, alias: "a", userExpr, ...alone })} = 'full'
-                        AND ${sourceLevel} = 2
-                      THEN 'full' ELSE 'summary' END`;
-}
-
-/** `includeOversight: false`: the level served and the Source-derived origin level are the person's alone. */
-function artifactSelectSql(userExpr: string, options: { summary?: boolean; research?: boolean; paged?: boolean; includeOversight?: false } = {}): string {
-  const alone = options.includeOversight === false ? { includeOversight: false as const } : undefined;
-  return `SELECT a.id, a.space_id, a.run_id, a.proposal_id, a.artifact_type, a.surface_role,
-                 a.title, ${options.summary ? "NULL::text AS content, COALESCE(octet_length(a.content)>0,false) AS has_inline_content" : "a.content"}, a.storage_ref, a.storage_path, a.mime_type,
-                 a.exportable, a.preview, a.metadata_json, a.visibility, a.access_level,
-                 a.owner_user_id, a.created_at, a.updated_at, a.project_id, a.project_folder_id,
-                 ${artifactEffectiveAccessLevelSql(userExpr, options.paged ? "p.level" : "source_origin.level", alone)} AS effective_access_level
-                 ${options.research ? `, ${hasResearchOriginSql("a")} AS has_research_origin, ${hasLineageEdgeSql("a")} AS has_lineage_edge` : ""}
-            FROM artifacts a ${options.paged ? "" : artifactOriginLevelJoin(userExpr, alone)}`;
-}
-
-function artifactToOut(row: WithAccessLevel<ArtifactRow>, includeContent: boolean): ArtifactOut {
+export function artifactToOut(row: WithAccessLevel<ArtifactRow>, includeContent: boolean): ArtifactOut {
   return {
     id: row.id,
     space_id: row.space_id,
@@ -662,6 +511,9 @@ function artifactToOut(row: WithAccessLevel<ArtifactRow>, includeContent: boolea
     storage_path: row.storage_path,
     metadata_json: row.metadata_json,
     has_inline_content: row.has_inline_content ?? Boolean(row.content),
+    has_file: hasFile(row),
+    file_version_id: includeContent && !bodyWithheld(row.effective_access_level) ? row.file_version_id : null,
+    has_cover: Boolean(row.has_cover) && row.file_version_id !== null && !bodyWithheld(row.effective_access_level),
     visibility: row.visibility,
     access_level: row.access_level,
     owner_user_id: row.owner_user_id,
@@ -671,15 +523,6 @@ function artifactToOut(row: WithAccessLevel<ArtifactRow>, includeContent: boolea
     project_id: row.project_id,
     project_folder_id: row.project_folder_id,
   };
-}
-
-function exportFilename(title: string): string {
-  const safe = title.trim().replace(/[^\w.-]+/g, "_").slice(0, 200);
-  return basename(safe || "artifact");
-}
-
-function isInside(path: string, root: string): boolean {
-  return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
 function numberValue(value: unknown): number | null {

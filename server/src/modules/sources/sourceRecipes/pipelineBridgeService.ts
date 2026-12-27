@@ -22,6 +22,7 @@ import {
   insertSourceRecipeVersion,
   recipeVersionOut,
 } from "./recipeVersionStore.js";
+import { webOrigin } from "../webOrigin.js";
 
 /**
  * Bridges a `declarative_pipeline_v1` handler version into a Level 2 recipe
@@ -70,7 +71,7 @@ export class SourceRecipePipelineBridgeService {
     const policyEnvelope = sourcePolicyEnvelopeFromCustom(customEnvelope);
     const analysis = analyzeSourceRecipe(parsedRecipe.data);
     for (const liveUrl of analysis.live_fetch_urls) {
-      const origin = originOf(liveUrl);
+      const origin = webOrigin(liveUrl);
       if (!origin || !policyEnvelope.allowed_network_origins.includes(origin)) {
         throw new SourceObjectRefusal(422, `pipeline fetches an origin outside the approved handler envelope: ${liveUrl}`);
       }
@@ -178,14 +179,4 @@ function sourcePolicyEnvelopeFromCustom(envelope: CustomSourcePolicyEnvelope): S
     log_redaction_enabled: envelope.log_redaction_enabled ?? true,
     limits: envelope.limits,
   };
-}
-
-function originOf(url: string): string | null {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    return parsed.origin;
-  } catch {
-    return null;
-  }
 }

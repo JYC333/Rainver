@@ -1,14 +1,15 @@
 import {randomUUID} from 'node:crypto';
 import {beforeEach,afterEach,it,expect} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
+import {saturateLockConnections} from './support/lockSaturation.js';
 import {resetTables} from './support/resetTables.js';
 import {seedSpaceOwnerProject,seedSpaceMember,seedRun} from './support/domainSeeds.js';
 import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {waitForLockWaiter} from './support/lockWait.js';
 import {operationRuntime} from '../src/modules/systemActions/operations/runtime.js';
 import {runActor} from '../src/modules/systemActions/operations/actor.js';
@@ -126,6 +127,21 @@ it('cross-user manual intents and the original automatic worker share one real e
   // Withdrawal is still checked for a queued peer intent; never substitute A.
   const other=randomUUID();await db.pool.query("INSERT INTO extraction_jobs(id,space_id,connection_id,job_type,status,metadata_json,created_at) VALUES($1,$2,$3,'connection_scan','pending','{}',now())",[other,space,connection]);const pending=await command('source.extraction.dispatch',{extraction_job_id:other});expect(pending.statusCode,pending.body).toBe(202);const queued=(await db.pool.query('SELECT * FROM jobs WHERE id=$1',[pending.json().data.job_id])).rows[0];await db.pool.query("UPDATE space_memberships SET status='inactive' WHERE space_id=$1 AND user_id=$2",[space,peer]);await claim(queued.id);await expect(registry.dispatch(envelope(queued))).rejects.toMatchObject({statusCode:404});expect(scan).toHaveBeenCalledTimes(1);
  }finally{release();await automatic;scan.mockRestore();}
+});
+
+it('a dispatch that finds no free lock connection keeps no start fence and runs once when one is free',async()=>{
+ const {vi}=await import('vitest');const {SourceExtractionWorker}=await import('../src/modules/sources/extractionWorker.js');const {JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');const {JobWorker}=await import('../src/modules/jobs/worker.js');const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');const {registerSourceExtractionHandler}=await import('../src/modules/sources/extractionJob.js');
+ const id=randomUUID();await db.pool.query("INSERT INTO extraction_jobs(id,space_id,connection_id,job_type,status,metadata_json,created_at) VALUES($1,$2,$3,'connection_scan','pending','{}',now())",[id,space,connection]);
+ const sent=await command('source.extraction.dispatch',{extraction_job_id:id});expect(sent.statusCode,sent.body).toBe(202);const jobId=sent.json().data.job_id;
+ const jobRow=async()=>(await db.pool.query('SELECT status,attempts,result_json FROM jobs WHERE id=$1',[jobId])).rows[0];
+ const registry=new JobHandlerRegistry();registerSourceExtractionHandler(registry,loadConfig({SERVER_DATABASE_URL:db.connectionUri}));const type=(await db.pool.query('SELECT job_type FROM jobs WHERE id=$1',[jobId])).rows[0].job_type;const worker=new JobWorker(new PgJobQueueRepository(db.pool),registry,'capacity',[type]);
+ const scan=vi.spyOn(SourceExtractionWorker.prototype as unknown as {executeConnectionScan:(job:unknown)=>Promise<{seen:number;page_size:number;narrowable:boolean}>},'executeConnectionScan').mockResolvedValue({seen:0,page_size:0,narrowable:false});
+ try{
+  const free=await saturateLockConnections(db.pool,'outermost');
+  try{expect((await worker.processOne()).status).toBe('deferred');expect(await jobRow()).toEqual({status:'pending',attempts:0,result_json:null});expect((await db.pool.query('SELECT status FROM extraction_jobs WHERE id=$1',[id])).rows[0].status).toBe('pending');}finally{await free();}
+  await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[jobId]);
+  expect((await worker.processOne()).status).toBe('completed');expect(await jobRow()).toMatchObject({status:'completed',result_json:{extraction_job_id:id,status:'succeeded'}});expect(scan).toHaveBeenCalledTimes(1);
+ }finally{scan.mockRestore();}
 });
 
 it('manual rule dispatch defers to an automatic rule claim, then runs its distinct intent without duplicate delivery',async()=>{

@@ -9,7 +9,12 @@
 }
 .note-source { width: min(22rem,100%); overflow-wrap:anywhere; }
 @container note-layout (width < 924px) {
-  .note-source { position: absolute; inset: 0 0 0 auto; z-index: 35; box-shadow: var(--shadow-lg); }
+  .note-source:not(.note-panel) { position: absolute; inset: 0 0 0 auto; z-index: 35; box-shadow: var(--shadow-lg); }
+}
+/* The outline, links and history are narrow enough to stay beside the text for longer. */
+.note-panel { flex: none; width: min(17rem,100%); }
+@container note-layout (width < 760px) {
+  .note-panel { position: absolute; inset: 0 0 0 auto; z-index: 35; box-shadow: var(--shadow-lg); }
 }
 @container (width < 890px) {
   .notes-assistant { position:absolute; inset:0 0 0 auto; z-index:35; box-shadow: var(--shadow-lg); }
@@ -32,16 +37,6 @@
   .notes-heading > div > div:last-child { flex: 0 1 auto; }
   .notes-heading button { padding-inline:6px; }
   .notes-heading > div > div:only-child { display:flex; }
-}
-@media (min-width:1024px) {
-  .project-area-layout:has([data-writing]):is(:has(.note-source),:has(.notes-assistant.flex),:has(.project-chat-safe-overlay)) {
-    grid-template-columns:minmax(0,1fr);
-    grid-template-rows:auto minmax(0,1fr);
-    & [data-project-navigation] { padding:4px 10px; max-height:35vh; }
-    & [data-project-navigation] > div:first-child { margin:0; }
-    & [aria-controls="project-navigation-items"] { display:block; }
-    & #project-navigation-items.hidden { display:none; }
-  }
 }
 [data-note-scroll-pane] .rich-text-page .rich-text-editor-surface {
   font-size: 16px;
@@ -94,10 +89,13 @@
   }
 }
 [data-note-tools] { row-gap: 2px; }
-body:has([data-writing]) {
+/* Beside the note, where the Shell knows that one is open (useNoteOpen). */
+div[data-note-open] {
   & [data-floating-launcher] { width:32px; height:32px; bottom:4px; right:calc(8px + var(--project-content-right-inset,0px)); }
   & [data-floating-launcher="personal"] { right:calc(46px + var(--project-content-right-inset,0px)); }
   & [data-project-chat-trigger] { bottom:4px; right:86px; left:auto; height:32px; }
+}
+div[data-writing] {
   & .note-status { padding-right:178px; min-height:40px; }
   & .notes-assistant, & .note-source { padding-bottom:3.5rem; }
   & [data-note-tools] { color:var(--muted-foreground); }
@@ -110,28 +108,32 @@ body:has([data-writing]) {
   [data-writing] .notes-heading { padding:4px 10px; }
   [data-writing] .notes-heading > div { align-items:center; }
   [data-writing] .notes-heading > div > div:last-child > div { gap:3px; }
-  .project-area-layout:has([data-writing]) [data-project-navigation] { padding:5px; }
+  /* An open note has the phone to itself; its own back control returns to the list. */
+  [data-note-open] .project-area-layout [data-project-navigation] { display:none; }
   [data-writing] .note-folders { padding-block:3px; }
   [data-writing] [data-note-tools] {
     order: 1; top: auto; bottom:0; border-top:1px solid var(--border);
     flex-wrap:nowrap; overflow-x:auto;
   }
   [data-writing] [data-note-tools] .reading-touch { flex-wrap:nowrap; }
+  [data-writing] [data-note-bar] ~ div [data-note-tools] button { min-width:44px; min-height:44px; flex:none; }
   [data-writing] [data-note-outline] { top:auto; bottom:100%; }
   [data-writing] [data-note-scroll-pane] { scroll-padding-bottom:5rem; }
-  [data-writing] [data-note-tools]:has([aria-expanded=true]:not([data-note-insert-control])) { overflow:visible; flex-wrap:wrap; }
+  [data-writing] [data-note-tools]:has([aria-expanded=true]:not([data-note-insert-control]):not([role=combobox])) { overflow:visible; flex-wrap:wrap; }
   [data-writing] .note-title { font-size:23px; }
-  body:has([data-writing]) {
-    & [data-floating-launcher], & [data-project-chat-trigger] { bottom:calc(4.5rem + var(--app-safe-bottom)); }
+  div[data-note-open] {
+    & [data-floating-launcher], & [data-project-chat-trigger] { bottom:calc(1rem + var(--shell-tab-bar) + var(--app-safe-bottom)); }
     /* Finger-sized, in the strip the workspace keeps free under its toolbar. */
     & [data-floating-launcher] { width:44px; height:44px; }
     & [data-floating-launcher="personal"] { right:58px; }
     & [data-project-chat-trigger] { left:10px; right:auto; height:44px; }
+  }
+  div[data-writing] {
     & .note-status { padding:2px 5px; }
-    & [data-notes-workspace] { padding-bottom:54px; }
+    &[data-notes-workspace] { padding-bottom:54px; }
   }
 }
 
-[data-note-scroll-pane] .note-folded > :not(:first-child),
+[data-note-scroll-pane] .note-folded:not([data-type=taskItem]) > :not(:first-child),
 [data-note-scroll-pane] .note-branch-hidden { display:none; }
 [data-note-scroll-pane] .note-folded > p:first-child::after { content:' …'; color:var(--muted-foreground); }

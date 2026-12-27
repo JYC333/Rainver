@@ -3,7 +3,7 @@ import { lockPersonalReceiptSpace } from "../../access/personalSpace.js";
 import { HttpError, type Queryable } from "../../routeUtils/common.js";
 import { hidden, markedRefusal } from "../../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../../systemActions/operations/types.js";
-import { readableCopies, type ReadableCopy } from "../readModel.js";
+import { readableCopies, type ReadableCopy } from "../resultCopies.js";
 import { PERSONAL_WEIGHTS, keyHash, readablePreferenceTarget } from "./preferences.js";
 
 type Id = keyof typeof INFORMATION_RECOMMENDATION_OPERATION_SCHEMAS;

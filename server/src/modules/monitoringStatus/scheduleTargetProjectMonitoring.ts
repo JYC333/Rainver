@@ -1,6 +1,6 @@
 /**
  * Schedule control for Project information monitoring (`project_monitoring`, id = the monitoring; ADR 0039 §3: a
- * Project may keep several, each with its own rule, pause and runs, and a Project id still names its only one), through the Project
+ * Project may keep several, each with its own rule, pause and runs, so a Project id names none), through the Project
  * monitoring module's own paths (`projects/monitoring/`, PROJECTS.md "Confirmed information monitoring schedule"):
  *
  * - When it collects is any `ScheduleSpec` (every N minutes, several times a day, weekdays, month days, cron, a start
@@ -39,24 +39,15 @@ const notFound = () => new ScheduleTargetRefusal(409, "schedule_target_not_found
 /** The Information Digest default delivery time, for a monitoring confirmed without a schedule. */
 const DEFAULT_DIGEST_TIME = "07:00";
 
-/**
- * The confirmed monitoring `id` names: a monitoring id, or a Project id while that Project keeps exactly one confirmed
- * monitoring (with several, a Project id is refused with the ids to choose from, never the first of them).
- */
+/** The confirmed monitoring `id` names (its own id, as monitoring.status.list gives it). */
 async function readable(ctx: ScheduleTargetContext, id: string): Promise<Row> {
-  const rows = (await ctx.db.query<Row>(
+  const row = (await ctx.db.query<Row>(
     `SELECT m.id,m.project_id,m.paused,v.id AS version_id,v.config_json,v.config_hash,v.rule_id,t.next_run_at
        FROM project_information_monitorings m JOIN projects p ON p.id=m.project_id AND p.space_id=m.space_id
        JOIN project_information_monitoring_versions v ON v.id=m.active_version_id AND v.space_id=m.space_id
        LEFT JOIN scheduler_tasks t ON t.task_type='project_information_monitoring' AND t.task_key=m.id AND t.space_id=m.space_id
-      WHERE (m.id=$1 OR m.project_id=$1) AND m.space_id=$2 AND p.status='active' AND p.deleted_at IS NULL AND ${projectReadAccessSql("p.space_id", "p.id", "$3")}
-      ORDER BY m.created_at,m.id`,
-    [id, ctx.turn.spaceId, ctx.turn.person])).rows;
-  const own = rows.find((candidate) => candidate.id === id);
-  if (!own && rows.length > 1) {
-    throw new ScheduleTargetRefusal(409, "schedule_target_ambiguous", `This Project has ${rows.length} monitorings; ask the person which one and pass its id (${rows.slice(0, 10).map((candidate) => candidate.id).join(", ")}) from monitoring.status.list.`);
-  }
-  const row = own ?? rows[0];
+      WHERE m.id=$1 AND m.space_id=$2 AND p.status='active' AND p.deleted_at IS NULL AND ${projectReadAccessSql("p.space_id", "p.id", "$3")}`,
+    [id, ctx.turn.spaceId, ctx.turn.person])).rows[0];
   if (!row || (ctx.turn.audience === "project_shared" && row.project_id !== ctx.turn.projectId)) throw notFound();
   if (!await canWriteProject(ctx.db, ctx.turn.spaceId, row.project_id, ctx.turn.person)) {
     throw new ScheduleTargetRefusal(409, "schedule_not_permitted", "Only a writer of this Project changes, pauses or runs its monitoring.");
@@ -205,6 +196,7 @@ function lastSlot(config: ProjectMonitoringConfig): boolean {
 }
 
 async function draftProposal(ctx: ScheduleTargetContext, row: Row, input: ScheduleTargetInput): Promise<ScheduleControlResult> {
+  if (!ctx.actor.run_id) throw new ScheduleTargetRefusal(409, "schedule_owner_card_in_conversation", "This change needs an approval card, which is drafted in a conversation of the Project. Ask for it there; nothing changed.");
   const { config, unchanged } = requestedConfig(row, input);
   if (unchanged) return result(row, "That is already when it collects; nothing needs approving.");
   await assertDrafter(ctx, row);

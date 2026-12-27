@@ -4,6 +4,7 @@ import { roomsApi } from '../../api/client'
 import { LIST_PAGE_SIZE } from '../../lib/loadAllPages'
 import { isConversationAccessRefusal } from '../../lib/conversationPageCache'
 import type { RoomConversation } from '../../types/api'
+import { useOptionalAttention } from '../agent_work/AgentAttentionProvider'
 
 /** Mirrors the server's message-activity order, including stable empty-thread ties. */
 export function sortRoomConversations(items: RoomConversation[]): RoomConversation[] {
@@ -110,7 +111,10 @@ export type RoomConversationRefresh =
   | { state: 'incomplete'; requestedAt: number }
 
 /**
- * Polls `roomId`'s conversation list. `stamp`, when given, is asked when each
+ * Polls `roomId`'s conversation list, for the rows themselves; what each row
+ * shows as its status is pushed (`agent_work/conversationStatusStore.ts`). An
+ * unchanged list is asked for less and less often, until Agent work changes
+ * somewhere. `stamp`, when given, is asked when each
  * read starts, and its answer is handed back with what that read
  * established (`onRefresh`) or its refusal (`onRefused`), so an owner can
  * tell a read asked for before something it did since (a handoff, its own
@@ -127,6 +131,7 @@ export function useRoomConversationRefresh<Stamp = undefined>(
   generation: unknown = null,
   stamp?: () => Stamp,
 ) {
+  const attention = useOptionalAttention()?.store
   const callback = useRef(onRefresh)
   callback.current = onRefresh
   const refused = useRef(onRefused)
@@ -185,16 +190,26 @@ export function useRoomConversationRefresh<Stamp = undefined>(
       if (pending) wakePending = true
       else void poll()
     }
+    // A backed-off poll returns to its base interval, never below it.
+    let version = attention?.state.version
+    const stopListening = attention?.subscribe(() => {
+      if (attention.state.version === version) return
+      version = attention.state.version
+      if (delay === initialDelay || signal.aborted) return
+      delay = initialDelay
+      if (!pending) schedule()
+    })
     window.addEventListener('focus', wake)
     window.addEventListener('conversation-settings-saved', wake)
     document.addEventListener('visibilitychange', wake)
     schedule()
     return () => {
       controller.abort()
+      stopListening?.()
       window.clearTimeout(timer)
       window.removeEventListener('focus', wake)
       window.removeEventListener('conversation-settings-saved', wake)
       document.removeEventListener('visibilitychange', wake)
     }
-  }, [roomId, scope, generation])
+  }, [roomId, scope, generation, attention])
 }

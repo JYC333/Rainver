@@ -115,11 +115,11 @@ export const evolutionApi = {
     return get<EvolutionProposal[]>('/evolution/proposals?' + new URLSearchParams(q))
   },
   validation: () => get<EvolutionValidationResult[]>('/evolution/validation'),
-  assets: (params: { asset_type?: string } = {}) => {
+  assets: (params: { asset_type?: string } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
     if (params.asset_type !== undefined) q.asset_type = params.asset_type
     const query = new URLSearchParams(q).toString()
-    return get<EvolvableAsset[]>(query ? `/evolution/assets?${query}` : '/evolution/assets')
+    return get<EvolvableAsset[]>(query ? `/evolution/assets?${query}` : '/evolution/assets', options)
   },
   /** Keyed command; the asset is read back through its reader. */
   createAsset: async (body: OperationInput<'evolution.asset.create'>, key: string = crypto.randomUUID()): Promise<EvolvableAsset> => {
@@ -128,8 +128,8 @@ export const evolutionApi = {
   },
   asset: (assetId: string) =>
     get<EvolvableAsset>(`/evolution/assets/${encodeURIComponent(assetId)}`),
-  assetVersions: (assetId: string) =>
-    get<EvolvableAssetVersion[]>(`/evolution/assets/${encodeURIComponent(assetId)}/versions`),
+  assetVersions: (assetId: string, options: RequestOptions = {}) =>
+    get<EvolvableAssetVersion[]>(`/evolution/assets/${encodeURIComponent(assetId)}/versions`, options),
   createAssetVersion: async (assetId: string, body: Omit<OperationInput<'evolution.asset.version.create'>, 'asset_id'>, key: string = crypto.randomUUID()): Promise<EvolvableAssetVersion> =>
     assetVersionOf(await commandReceipt('evolution.asset.version.create', { ...body, asset_id: assetId }, key)),
   /** The server's strict schema validates the status. */

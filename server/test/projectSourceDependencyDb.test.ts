@@ -1,10 +1,11 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { SourceChannelService } from "../src/modules/sources/channels/sourceChannelService.js";
 import {assertSourceBindingDependency} from '../src/modules/projects/sourceBindingDependency.js';
 import {PgProposalRepository} from '../src/modules/proposals/repository.js';
 import {ProjectDefinitionProposalService} from '../src/modules/projects/projectDefinitionProposalService.js';
 import {PgProposalApplyService} from '../src/modules/proposals/applyService.js';
 import {linkProposalOperation} from './support/linkedProposalOperation.js';
-import {lockRequestKey} from '../src/modules/systemActions/operations/repository.js';
+import { lockRequestKey } from "../src/modules/systemActions/operations/requestIdentity.js";
 import {describe,it,expect} from 'vitest';
 import {randomUUID} from 'node:crypto';
 import {monitoringFixture} from './support/monitoringFixture.js';
@@ -74,7 +75,7 @@ describe('Project approval writer preflight',()=>{
   const parent=await activation({proposalType:'memory_create'});
   await db.pool.query("UPDATE proposals SET status='accepted' WHERE id=$1",[parent.id]);
   const child=await insertProposalRow(db.pool,{spaceId:space,proposalType:'project_source_bind',title:'Forged dependency',payload:{proposal_type:'project_source_bind',action_id:'project.source.propose_bind',source_channel_id:channel,project_id:project,depends_on_proposal_id:parent.id},rationale:'test',createdByUserId:owner,visibility:'space_shared',projectId:project});
-  await expect(new PgProposalApplyService(config()).accept(child.id,identity)).rejects.toMatchObject({statusCode:404});
+  await expect(new PgProposalApplyService(config(), createDefaultProposalApplierRegistry()).accept(child.id,identity)).rejects.toMatchObject({statusCode:404});
   expect((await db.pool.query('SELECT status FROM proposals WHERE id=$1',[child.id])).rows[0]!.status).toBe('pending');
  });
 });
@@ -118,7 +119,7 @@ it('keeps project source setup drafts independent of an existing provider connec
     query: { search_query: 'all:reasoning' },
   })).rejects.toMatchObject({ statusCode: 404 });
 
-  const approvals = new PgProposalApplyService(config());
+  const approvals = new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
   await approvals.reject(String(first.source_proposal?.id), identity);
   expect(await approvals.accept(String(second.source_proposal?.id), identity)).not.toBeNull();
   const channelResult = await db.pool.query('SELECT status FROM source_channels WHERE id=$1', [second.channel_draft.id]);

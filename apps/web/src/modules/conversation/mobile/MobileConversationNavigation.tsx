@@ -5,15 +5,15 @@ import { ArrowLeft, Menu, MessageSquarePlus } from 'lucide-react'
 import { Button } from '../../../components/ui/button'
 import { Input } from '../../../components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from '../../../components/ui/dialog'
-import { ConversationStatusIndicator } from '../ConversationUnreadDot'
+import { ConversationStatus } from '../ConversationStatus'
 import { useAppTranslation } from '../../../i18n'
 import type { RoomConversation } from '../../../types/api'
 
 /** Navigation only: the transcript stays mounted across drawer/viewport changes. */
-export function MobileConversationNavigation({ title, room, audience, conversationAudience, conversations, selected, unread, onSelect, onNew, back, children, onCarry, carryLabel, action }: {
+export function MobileConversationNavigation({ spaceId, title, room, audience, conversationAudience, conversations, selected, onSelect, onNew, back, children, onCarry, carryLabel, action }: {
   /** `audience` is the Room's (the drawer lists its conversations); `conversationAudience`, when given, is the open conversation's own. */
-  title: string; room: string; audience: string; conversationAudience?: string; conversations: RoomConversation[]; selected: string | null
-  unread: ReadonlySet<string>; onSelect: (id: string) => void; onNew: () => void
+  spaceId: string | null | undefined; title: string; room: string; audience: string; conversationAudience?: string; conversations: RoomConversation[]; selected: string | null
+  onSelect: (id: string) => void; onNew: () => void
   back: ReactNode; children?: ReactNode; onCarry?: () => void; carryLabel?: string
   /** What the open conversation itself offers, beside the drawer. */
   action?: ReactNode
@@ -49,7 +49,7 @@ export function MobileConversationNavigation({ title, room, audience, conversati
         <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-y-contain" aria-label={t('collab_ui.mobile.conversations')}>
           {conversations.filter(item => (item.title ?? t('collab_ui.room.untitled')).toLocaleLowerCase().includes(query.toLocaleLowerCase())).map(item => <Button key={item.id} variant={item.id === selected ? 'secondary' : 'ghost'} className="w-full justify-start" aria-current={item.id === selected ? 'page' : undefined} onClick={() => { close(item.id !== selected ? () => onSelect(item.id) : undefined) }}>
             <span className="min-w-0 flex-1 truncate text-left">{item.title || t('collab_ui.room.untitled')}</span>
-            <ConversationStatusIndicator running={item.is_running} unread={unread.has(item.id)} />
+            <ConversationStatus spaceId={spaceId} sessionId={item.id} />
           </Button>)}
         </nav>
         {onCarry && <Button size="sm" variant="ghost" className="min-h-11 justify-start" onClick={() => close(onCarry)}><MessageSquarePlus className="size-4" />{carryLabel}</Button>}

@@ -6,15 +6,21 @@ import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
 import { useAppTranslation } from '../../i18n'
 import { cn } from '../../lib/utils'
 import { Card } from '../../components/ui/card'
-import { ConversationScope } from '../conversation/ConversationScope'
+import { ConversationScope, useConversationScope } from '../conversation/ConversationScope'
+import { useListedRuns, useShownRuns, type RunListing } from '../runs/shownRuns'
+import { listedRuns } from './listedRuns'
+import { nextOrder } from './localActivity'
 import { ConversationRunControls, PresentedRunDecisions } from '../conversation/ConversationRunControls'
 import { DetailHeader, type DetailLink } from './WorkDetail'
 import { RESULTS_PAGE, ResultsDrawer, type ResultsSource } from './ResultsDrawer'
-import { SessionConversation, type ConversationTarget, type LocateRequest, type LocateResult } from './WorkConversation'
+import type { ConversationTarget, LocateRequest, LocateResult } from './conversationTarget'
 import { WorkReasons } from './WorkReasons'
 import { roomConversationPath } from '../../core/spacePath'
 import { WorkReasonActions } from './WorkReasonActions'
 import { failureKind } from './useAgentWorkList'
+import { LazyPart } from '../../core/SuspensePage'
+import { SessionConversation, preloadSession } from './lazyParts'
+import { preloadNow } from '../../core/preload'
 
 /** The conversation's own page in its source Space; a chat without an Agent opens in Sessions. */
 export function targetHref(target: ConversationTarget): string | null {
@@ -63,9 +69,13 @@ export function ConversationDetail({ onDenied, target, compact, loading, listErr
 }) {
   const { userId, spaces } = useSpace()
   const { t } = useAppTranslation()
+  // The conversation is shown at once; its composer's code comes beside its own.
+  useEffect(() => preloadNow(preloadSession), [])
   const [error, setError] = useState<string | null>(null)
   const [denied, setDenied] = useState(false)
   const [checked, setChecked] = useState<AgentAttentionConversation | null>(null)
+  /** What the last check named: also an unchanged one may give a refused Run back. */
+  const [listings, setListings] = useState<readonly RunListing[]>([])
   const [checking, setChecking] = useState(false)
   /** Remounts the conversation only when access comes back after a refusal. */
   const [surfaceKey, setSurfaceKey] = useState(0)
@@ -75,7 +85,7 @@ export function ConversationDetail({ onDenied, target, compact, loading, listErr
   const [accessRevision, setAccessRevision] = useState(0)
   const accessChanged = useCallback(() => setAccessRevision(value => value + 1), [])
   // A stream that ended in a refusal reconnects once access is back (surfaceKey).
-  useProjectLiveRefresh(target.project_id ?? '', accessChanged, Boolean(target.project_id), undefined, surfaceKey, target.space_id)
+  useProjectLiveRefresh(target.project_id ?? '', accessChanged, Boolean(target.project_id) && (denied ? 'heard' : true), undefined, surfaceKey, target.space_id)
   const removeProtected = useCallback(() => {
     if (!deniedRef.current) onDenied()
     deniedRef.current = true
@@ -86,6 +96,7 @@ export function ConversationDetail({ onDenied, target, compact, loading, listErr
   }, [onDenied])
   useEffect(() => {
     const controller = new AbortController()
+    const asked = nextOrder()
     setChecking(true)
     agentAttentionApi.conversation({ space_id: target.space_id, session_id: target.session_id }, { limit: 1 }, { signal: controller.signal }).then(next => {
       if (controller.signal.aborted) return
@@ -93,6 +104,7 @@ export function ConversationDetail({ onDenied, target, compact, loading, listErr
       deniedRef.current = false
       setDenied(false)
       setError(null)
+      setListings([listedRuns(next, asked)])
       setChecked(current => JSON.stringify(current?.reasons) === JSON.stringify(next.reasons)
         && JSON.stringify(current?.task_ids) === JSON.stringify(next.task_ids) ? current : next)
     }, cause => {
@@ -142,6 +154,7 @@ export function ConversationDetail({ onDenied, target, compact, loading, listErr
   const alert = 'shrink-0 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive'
   const inset = 'mx-2'
   return <ConversationScope spaceId={target.space_id} actionUserId={userId} actionRole={spaces.find(space => space.id === target.space_id)?.role ?? 'member'}>
+    <ListedRuns listings={listings} />
     <PresentedRunDecisions.Provider value={decisionRuns}>
     <div className="flex h-full min-h-0 flex-col">
       {/* A refusal removes the title along with the content, as Work detail does. */}
@@ -156,13 +169,18 @@ export function ConversationDetail({ onDenied, target, compact, loading, listErr
           {located === 'not_loaded' && <p role="status" className="text-xs text-muted-foreground">{t('agent_work.question_not_loaded')}</p>}
           {located === 'located' && <p role="status" className="sr-only">{t('agent_work.question_located')}</p>}
         </div>}
-        {!denied && <SessionConversation key={surfaceKey} target={target} revision={`${revision}:${refreshToken}:${accessRevision}`}
-          onMessagesDisplayed={ignoreDisplayed} onReadError={readError} onChanged={onChanged} pendingControls={pendingControls} locate={locate} onLocate={setLocated} />}
+        {!denied && <LazyPart fallback={<p role="status" className="px-2 text-sm text-muted-foreground">{t('agent_work.loading')}</p>}><SessionConversation key={surfaceKey} target={target} revision={`${revision}:${refreshToken}:${accessRevision}`}
+          onMessagesDisplayed={ignoreDisplayed} onReadError={readError} onChanged={onChanged} pendingControls={pendingControls} locate={locate} onLocate={setLocated} /></LazyPart>}
       </div>
       {!denied && <ResultsDrawer open={resultsOpen} onOpenChange={setResultsOpen} title={target.title} source={resultsSource} />}
     </div>
     </PresentedRunDecisions.Provider>
   </ConversationScope>
+}
+
+function ListedRuns({ listings }: { listings: readonly RunListing[] }) {
+  useListedRuns(useShownRuns(useConversationScope()), listings)
+  return null
 }
 
 /** The surfaces report what they displayed themselves (useAttentionViewing); this detail has no reading lifetime of its own. */

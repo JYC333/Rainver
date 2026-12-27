@@ -60,7 +60,7 @@ async function open({ locale, theme, width }) {
     let data
     if (path === '/me') data = { id: 'u1', name: 'Tester', email: 'test@example.invalid', default_space_id: mine, instance_role: 'member', is_instance_admin: false }
     else if (path === '/me/spaces') data = [{ id: mine, name: 'My Space', type: 'personal', role: 'owner' }, { id: team, name: 'Team Space', type: 'team', role: 'member' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/agents/runtime-default') data = null
     else if (path === '/agents/runtime-default/target') data = presetOf(state)
     else if (path === '/agent-roles') data = [role]

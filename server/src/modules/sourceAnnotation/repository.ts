@@ -13,6 +13,7 @@ import {
   ANNOTATION_RETRY_DELAYS_MS,
   type AnnotationWaitReason,
 } from "./retryPolicy.js";
+import { stringArray } from '../routeUtils/values.js';
 
 export const SOURCE_ANNOTATION_JOB_TYPE = "source_annotation_event";
 
@@ -576,8 +577,4 @@ export class PgSourceAnnotationRepository {
     );
     return result.rows.map((row) => row.space_id);
   }
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }

@@ -9,7 +9,6 @@ import {
   gmailMessageFullUrl,
   gmailProfileUrl,
   gmailSourceRequestRoutes,
-  gmailThreadMetadataUrl,
 } from "../src/modules/sources/gmail/gmailReadContract.js";
 
 const refused = (url: string) => expect(() => assertGmailReadUrl(url), url).toThrow(GmailContractError);
@@ -19,7 +18,6 @@ describe("Gmail read URL allowlist", () => {
   it("accepts exactly the URLs its builders produce", () => {
     const built = [
       gmailProfileUrl(),
-      gmailThreadMetadataUrl("18c2f0a1b2c3d4e5"),
       gmailMessageFullUrl("18c2f0a1b2c3d4e6"),
     ];
     for (const url of built) expect(assertGmailReadUrl(url).toString()).toBe(url);
@@ -27,7 +25,7 @@ describe("Gmail read URL allowlist", () => {
 
   it("matches every built URL to exactly one GET broker route by the broker's prefix rule", () => {
     const routes = gmailSourceRequestRoutes(async () => ({ Authorization: "Bearer unused-test-value" }));
-    for (const raw of [gmailProfileUrl(), gmailThreadMetadataUrl("ab"), gmailMessageFullUrl("cd")]) {
+    for (const raw of [gmailProfileUrl(), gmailMessageFullUrl("cd")]) {
       const url = new URL(raw);
       const matches = routes.filter((r) => r.origin === url.origin
         && (url.pathname === r.path_prefix || url.pathname.startsWith(`${r.path_prefix}/`)));
@@ -52,8 +50,9 @@ describe("Gmail read URL allowlist", () => {
       `${base}/history?startHistoryId=1`,
       `${base}/settings/filters`,
       `${base}/watch`,
-      // Thread search was retired with Gmail V2; the owner-read allowlist no longer admits it.
+      // No reader of this policy searches or reads a thread: every threads request is refused.
       `${base}/threads?q=x&maxResults=20`,
+      `${base}/threads/abc?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Date`,
       `${base}/messages/abc?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=To`,
       `${GMAIL_API_ORIGIN}/gmail/v1/users/someone@example.com/threads?q=x&maxResults=20`,
       `${base}/messages/abc?format=raw`,
@@ -90,7 +89,7 @@ describe("Gmail read URL allowlist", () => {
   });
 
   it("refuses invalid ids before any URL exists", () => {
-    expect(() => gmailThreadMetadataUrl("../drafts")).toThrow(GmailContractError);
+    expect(() => gmailMessageFullUrl("../drafts")).toThrow(GmailContractError);
     expect(() => gmailMessageFullUrl("ABC")).toThrow(GmailContractError);
   });
 });

@@ -20,27 +20,26 @@ import type { ProposalApplierRegistry } from "../../proposals/applierRegistry.js
 import { type Queryable } from "../../routeUtils/common.js";
 import { hidden, OperationError, OperationRefusal } from "../../systemActions/operations/errors.js";
 import { canReadProject } from "../../projects/access.js";
-import { gmailLockedNow, lockGmailOwner } from "./gmailConnections.js";
+import { gmailLockedNow, lockGmailOwner } from "./gmailOwnerLock.js";
 import { gmailWebUrl } from "./gmailMessageText.js";
 import { identicalGmailMonitor, parseGmailMonitorCriteria } from "./gmailMonitorCriteria.js";
 import { gmailMailboxHealthRows, gmailMailboxStatus } from "./gmailMonitoringHealth.js";
 import { GMAIL_SYNC_LIMITS } from "./gmailSyncContract.js";
 import { GMAIL_SYNC_JOB, requestGmailMailboxSync } from "./gmailSyncRequests.js";
+import { ensureGmailSyncState } from "./gmailSyncRequests.js";
 
 export { GMAIL_SYNC_JOB, enqueueDueGmailMailboxSyncs, requestGmailMailboxSync } from "./gmailSyncRequests.js";
 type Identity = { spaceId: string; userId: string };
 
 interface MonitorRow {
   id: string; space_id: string; owner_user_id: string; gmail_connection_id: string; project_id: string | null; purpose: string;
-  criteria: unknown; status: "active" | "paused" | "retired"; active_since: string | Date; match_count: number; last_matched_at: string | Date | null;
+  criteria: unknown; status: "active" | "paused"; active_since: string | Date; match_count: number; last_matched_at: string | Date | null;
   created_at: string | Date; updated_at: string | Date;
 }
 const isoOf = (value: string | Date) => new Date(value).toISOString();
 const isoOrNull = (value: string | Date | null) => value === null ? null : isoOf(value);
 
 function monitorDto(row: MonitorRow): GmailMonitor | null {
-  // A monitor the upgrade retired is history only: its matches stay listed below, the rule itself is gone for the owner.
-  if (row.status === "retired") return null;
   const criteria = parseGmailMonitorCriteria(row.criteria);
   if (!criteria) return null;
   return {
@@ -48,37 +47,6 @@ function monitorDto(row: MonitorRow): GmailMonitor | null {
     active_since: isoOf(row.active_since), match_count: row.match_count, last_matched_at: isoOrNull(row.last_matched_at),
     created_at: isoOf(row.created_at), updated_at: isoOf(row.updated_at),
   };
-}
-
-/**
- * The cursor row a monitor needs. When the connection had no other active
- * monitor, monitoring (re)starts from `baseline`: the current mailbox position
- * plus only mail received since `activeSince`, never the inbox's history
- * (`restart`). `resumed` is the wider case, also when the cursor is kept for a
- * recovery: nothing was checked and pushes were ignored meanwhile, so health is
- * judged from now and the watch is asked again and has to prove itself. A
- * further rule on a mailbox already monitored changes neither.
- */
-export async function ensureGmailSyncState(db: Queryable, input: { connectionId: string; spaceId: string; ownerUserId: string; restart: boolean; resumed?: boolean; now: string }): Promise<void> {
-  await db.query(
-    `INSERT INTO gmail_mailbox_sync_states (gmail_connection_id,space_id,owner_user_id,history_id,state,recovery_after,recovery_partial,
-       sync_requested_at,next_poll_at,failure_count,monitoring_since,created_at,updated_at)
-     VALUES ($1,$2,$3,NULL,'baseline',NULL,false,$4,$4,0,$4,$4,$4)
-     ON CONFLICT (gmail_connection_id) DO UPDATE SET
-       state=CASE WHEN $5 THEN 'baseline' ELSE gmail_mailbox_sync_states.state END,
-       recovery_after=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.recovery_after END,
-       record_history_id=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.record_history_id END,
-       record_offset=CASE WHEN $5 THEN 0 ELSE gmail_mailbox_sync_states.record_offset END,
-       recovery_partial=CASE WHEN $5 THEN false ELSE gmail_mailbox_sync_states.recovery_partial END,
-       scan_history_id=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.scan_history_id END,
-       scan_message_ids=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.scan_message_ids END,
-       monitoring_since=CASE WHEN $6 THEN $4 ELSE gmail_mailbox_sync_states.monitoring_since END,
-       watch_checked_at=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.watch_checked_at END,
-       last_push_at=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.last_push_at END,
-       push_unconfirmed_since=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.push_unconfirmed_since END,
-       sync_requested_at=$4,next_poll_at=LEAST(gmail_mailbox_sync_states.next_poll_at,$4::timestamptz),updated_at=$4`,
-    [input.connectionId, input.spaceId, input.ownerUserId, input.now, input.restart, input.restart || input.resumed === true],
-  );
 }
 
 async function otherActiveMonitors(db: Queryable, connectionId: string, exceptId: string | null): Promise<boolean> {
@@ -110,9 +78,6 @@ export async function authorizeGmailMonitorCommand(db: Queryable, identity: Iden
 export async function setGmailMonitorStatusIn(db: Queryable, identity: Identity, monitorId: string, status: "active" | "paused") {
   await lockOwner(db, identity);
   const row = await lockOwnedMonitor(db, identity, monitorId);
-  if (row.status === "retired") {
-    throw new OperationRefusal(409, "gmail", "This monitor ended with the upgrade and cannot be turned back on; ask for a new one.", { code: "gmail_monitor_retired" });
-  }
   if (row.status !== status) {
     const now = await gmailLockedNow(db);
     if (status === "active") {
@@ -184,7 +149,7 @@ export function registerGmailMonitorProposalApplier(registry: ProposalApplierReg
       }
       return { result_type: "gmail_monitor", result: { monitor_id: same.id, connection_id: connection.id, reused: true } };
     }
-    const count = (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM gmail_monitor_rules WHERE gmail_connection_id=$1 AND status<>'retired'`, [connection.id])).rows[0]!.n;
+    const count = (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM gmail_monitor_rules WHERE gmail_connection_id=$1`, [connection.id])).rows[0]!.n;
     if (count >= GMAIL_MONITOR_LIMITS.rulesPerConnection) throw new OperationError("operation_conflict", 409);
     // The Project is a label the owner can still read; otherwise the monitor simply carries none.
     const projectId = payload.target_project_id && await canReadProject(db, identity.spaceId, payload.target_project_id, userId) ? payload.target_project_id : null;

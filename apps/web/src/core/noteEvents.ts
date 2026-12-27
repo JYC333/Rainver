@@ -67,3 +67,6 @@ export function subscribeNoteChanged(handler: (detail: NoteChangedDetail) => voi
   bus.addEventListener(TOPIC, listener)
   return () => bus.removeEventListener(TOPIC, listener)
 }
+
+/** What was written is the text of one known note, which stays where it is filed. */
+export const isNoteText = (detail: NoteChangedDetail) => detail.reason === 'edit' && detail.noteId !== null

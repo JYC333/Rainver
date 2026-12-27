@@ -5,6 +5,7 @@ import {
   type RichTextDocument,
   type RichTextSnapshot,
 } from './types'
+import { isRecord } from '../../lib/values'
 
 export function emptyRichTextDocument(): RichTextDocument {
   return {
@@ -49,14 +50,10 @@ export function normalizeNoteDocument(note: Pick<Note, 'content_json' | 'plain_t
   return normalizeRichTextDocument(note.content_json, note.plain_text)
 }
 
-export function richTextSnapshotFromDocument(contentJson: RichTextDocument): RichTextSnapshot {
+export function richTextSnapshotFromDocument(contentJson: RichTextDocument, schemaVersion: RichTextSnapshot['content_schema_version'] = RICH_TEXT_SCHEMA_VERSION): RichTextSnapshot {
   return {
     content_json: contentJson,
     content_format: RICH_TEXT_CONTENT_FORMAT,
-    content_schema_version: RICH_TEXT_SCHEMA_VERSION,
+    content_schema_version: schemaVersion,
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }

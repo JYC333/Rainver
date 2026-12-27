@@ -67,7 +67,7 @@ it("explains a same-scope keyword clash in the alerts dialog and saves another k
         const empty = { items: [], total: 0, limit: 100, offset: 0 };
         const data = path === "/me" ? { id: OWNER, name: "Fixture person", email: "person@example.test", default_space_id: HOME, instance_role: "member" }
           : path === "/me/spaces" ? [{ id: HOME, name: "Home", type: "personal", role: "owner" }]
-          : path === "/plugins/effective" ? { plugins: {} }
+          : path === "/me/plugins/effective" ? { spaces: [] }
           : path === "/me/summary" ? { accessible_spaces_count: 1, pending_proposals_count: 0, assigned_tasks_count: 0, recent_failed_runs_count: 0, recent_runs: [], recent_participation: [], spaces: [] }
           : path.endsWith("s") ? empty : [];
         return route.fulfill({ json: data });

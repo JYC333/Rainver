@@ -1,3 +1,5 @@
+import { finiteNumber, optionalObject } from "../routeUtils/values.js";
+
 /**
  * How much of a *managed subscription* is left.
  *
@@ -36,16 +38,6 @@ export function emptyQuota(): QuotaResult {
   };
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function num(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
 function pct(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
@@ -62,13 +54,13 @@ function epochResetText(value: number | null): string | null {
 
 /** Anthropic's OAuth usage response: a five-hour session window and a seven-day one. */
 export function parseClaudeOAuthUsageResponse(value: unknown): QuotaResult {
-  const root = asRecord(value);
+  const root = optionalObject(value);
   const result = emptyQuota();
   if (!root) return result;
-  const session = asRecord(root.five_hour);
-  const week = asRecord(root.seven_day ?? root.seven_day_oauth_apps);
-  const sessionUtilization = num(session?.utilization);
-  const weekUtilization = num(week?.utilization);
+  const session = optionalObject(root.five_hour);
+  const week = optionalObject(root.seven_day ?? root.seven_day_oauth_apps);
+  const sessionUtilization = finiteNumber(session?.utilization);
+  const weekUtilization = finiteNumber(week?.utilization);
   if (sessionUtilization !== null) {
     result.session_pct = pct(sessionUtilization);
     result.session_resets = isoResetText(session?.resets_at);
@@ -102,13 +94,13 @@ export async function probeClaudeOAuthQuotaWithAccessToken(accessToken: string):
 
 /** One window of ChatGPT's `/wham/usage` response, whose windows are named by their length. */
 function parseWhamWindow(value: unknown): { usedPercent: number; resetsAt: number | null; windowMins: number | null } | null {
-  const obj = asRecord(value);
-  const usedPercent = num(obj?.used_percent);
+  const obj = optionalObject(value);
+  const usedPercent = finiteNumber(obj?.used_percent);
   if (usedPercent === null) return null;
-  const windowSeconds = num(obj?.limit_window_seconds);
+  const windowSeconds = finiteNumber(obj?.limit_window_seconds);
   return {
     usedPercent,
-    resetsAt: num(obj?.reset_at),
+    resetsAt: finiteNumber(obj?.reset_at),
     windowMins: windowSeconds === null ? null : Math.round(windowSeconds / 60),
   };
 }
@@ -120,8 +112,8 @@ function parseWhamWindow(value: unknown): { usedPercent: number; resetsAt: numbe
  * changed between releases, so the five-hour and week-long durations decide.
  */
 export function parseCodexManagedUsageResponse(value: unknown): QuotaResult {
-  const root = asRecord(value);
-  const rateLimit = asRecord(root?.rate_limit ?? root?.rateLimit);
+  const root = optionalObject(value);
+  const rateLimit = optionalObject(root?.rate_limit ?? root?.rateLimit);
   const result = emptyQuota();
   if (!rateLimit) return result;
   const windows = [

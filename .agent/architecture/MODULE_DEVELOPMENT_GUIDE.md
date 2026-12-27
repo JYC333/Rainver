@@ -64,35 +64,58 @@ Hosts materialize those original bytes.
 
 ## Public Facades And Imports
 
-Prefer importing package facades:
-
-```ts
-import { getProviderConfig } from "../providers";
-import { runTurnState } from "../runs";
-```
-
-Avoid deep cross-package imports:
-
-```ts
-import { InternalHelper } from "../providers/internalHelper"; // avoid in peer modules
-```
-
-If a needed facade export is missing, add a narrow export instead of adding a deep-import
-allowlist entry. The deep-import allowlist should stay empty by default. Copying the
-implementation into your module to avoid the boundary is never the answer — see
-[`REUSE_AND_DEPENDENCY_POLICY.md`](REUSE_AND_DEPENDENCY_POLICY.md) §6 for the three
-permitted resolutions.
-
-Keep facades narrow so tests and peer modules do not couple to internal helpers.
+Cross a domain boundary through a documented public facade, service, port
+or registration hook ([B33](../BOUNDARIES.md#module--plugin-boundaries)).
+Keep the entry small. If a module index also loads its routes, expose a
+focused contract beside it that consumers can use without loading the routes.
+Keep shared access predicates in `modules/access`. Duplicating an implementation
+to avoid a dependency violates the [reuse policy](REUSE_AND_DEPENDENCY_POLICY.md).
 
 ## Dependency Rules
 
-- Modules should use public facades, ports, registries, or hooks rather than importing peer
-  internals.
-- Do not create package cycles.
-- Kernel modules must not import product modules.
+- The server and gateway assemble modules. Modules must not load server startup
+  files, the route registry, or any runtime import from the top-level
+  `server/src/composition/` directory. This includes re-exports and lazy
+  imports. Domain-local composition follows the regular module rules.
+  Config and database infrastructure must stay below
+  modules. Kernel code must not import product implementations. Module kinds
+  are declared in [MODULES](MODULES.md).
+- Never introduce a runtime cycle, even inside one module or the schema.
+  Re-exports and lazy imports count. Use `import type` and `export type` for
+  types and literal paths for runtime imports.
+- Keep peer routes and internals private. If two owners need the same logic,
+  put it under a shared owner below both. If a lower layer needs a higher
+  layer's behavior, inject a small function or port at composition. For
+  example, a job type query can consume a read-only list supplied by the
+  worker registry without loading worker startup or duplicating the list.
+- Shared Project authority and conversation visibility predicates live in
+  `modules/access/`. Project services and Session readers use the same predicates
+  as the kernel. Run-facing workspace status reads, monitoring execution checks,
+  daily report settings, and Gmail rule write authority use the database authority
+  composed at the server entry. These ports keep each owning implementation on
+  the caller's query connection and transaction.
+- The contributing domain defines each operation or handler. Wire it through
+  the existing [extension point](#extension-points) at assembly. Keep registration
+  out of shared helpers. Preserve the owning authorization and transaction path.
+- The [import check](TESTING_STRATEGY.md#imports-between-modules) requires an
+  acyclic backend runtime graph, including `server/src/db/schema/`. The same
+  graph is checked against the target commit for new cyclic edges and direction
+  violations. Tables that reference each other follow the
+  [schema wiring](DATABASE_AND_TRANSACTIONS.md#schema-runtime-imports).
+  Reviewers verify service ownership, registration, and the documented purpose of each new cross-domain import.
 - Cross-module writes to Memory/Knowledge go through proposal/application flows, not direct
   service calls.
+- `access/contentAccessSql.ts` assembles the shared content, Source subscription
+  and research Artifact SQL read predicates. For a row reached through another one, use
+  `contentReferenceReadSql`, and the
+  [rules for the SQL form](SECURITY_AND_ACCESS_BOUNDARIES.md#how-the-sql-form-is-written). Research metadata uses the same
+  Thread and originating Run predicate for bound calls. Research owns the
+  separate read rule for snapshots with no call.
+  Call sites with a known non-Artifact resource use `contentRowDecision` for
+  the canonical row rule and registered guard. Artifact and polymorphic reads
+  use `contentDecisionFromDb` so the live Artifact release gate also runs.
+  The [database read authority binding](DATABASE_AND_TRANSACTIONS.md#read-authority-at-server-entry-points)
+  supplies the live gates from the server entry to the caller’s transaction.
 - `routing` owns deterministic runtime route selection (adapter resolution).
 - `runs` owns execution lifecycle, run state/events/finalization/output/artifacts.
 - `runtimeAdapters` own adapter execution and use injected ports for run evidence/process handles.
@@ -105,6 +128,12 @@ Keep facades narrow so tests and peer modules do not couple to internal helpers.
 
 `PgProposalApplyService` (`applyService.ts`) and the proposal repository live under
 `server/src/modules/proposals/`, matching their logical ownership.
+
+The gateway registers Sources, Prompts, Information Digest, Runs, Runtime
+Context, Notifications, Reader, Rooms and Project Folders from their
+`routeModule.ts` entry points. Their business exports stay
+available to internal callers without loading the HTTP handlers and their
+registration dependencies.
 
 ## Extension Points
 
@@ -269,7 +298,7 @@ Run these after structural module changes:
 
 ```bash
 cd server
-pnpm exec vitest run test/boundaries.test.ts
+pnpm exec vitest run test/boundaries.test.ts test/importRing.test.ts
 ```
 
 Add or run registry-specific tests when changing scheduler/job/space/run/proposal extension

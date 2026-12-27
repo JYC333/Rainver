@@ -475,6 +475,13 @@ describe("engine + registry default", () => {
     expect(d.decision).toBe("deny");
     expect(d.audit_code).toBe("run_spawn_child_missing_context");
   });
+  it("run.spawn_child admits the requesting Agent as target only as an independent clone, within the same limits", () => {
+    const self = (extra: Record<string, unknown> = {}) => engineCheck(registry, spawnChildContext({ target_agent_id: "agent-manager", ...extra }));
+    expect(self().audit_code).toBe("run_spawn_child_self_target");
+    expect(self({ independent_clone: true })).toMatchObject({ decision: "allow", audit_code: "run_spawn_child_allowed" });
+    expect(self({ independent_clone: true, depth: 4 }).audit_code).toBe("run_spawn_child_depth_limit");
+    expect(self({ independent_clone: true, fanout_count: 9 }).audit_code).toBe("run_spawn_child_capacity_limit");
+  });
   it("run.spawn_child requires explicit budget and capacity proofs", () => {
     const d = engineCheck(registry, {
       action: "run.spawn_child",

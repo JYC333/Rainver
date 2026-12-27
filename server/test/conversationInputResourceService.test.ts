@@ -28,7 +28,7 @@ describe("ConversationInputResourceService", () => {
     expect(sql).toContain("resource.message_id = $4");
     expect(sql).toContain("JOIN sessions session_row");
     expect(sql).toContain("room_user_members resource_room_member");
-    expect(sql).toContain("content_project.deleted_at IS NULL");
+    expect(sql).toContain("access_projects(run_row.instructed_by_user_id)");
     expect(sql).toContain("run_row.instructed_by_user_id");
     expect(params).toEqual(["run-1", "resource-1", "space-1", "message-1"]);
   });

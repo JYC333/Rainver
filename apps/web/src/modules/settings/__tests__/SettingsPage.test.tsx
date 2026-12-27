@@ -23,7 +23,7 @@ vi.mock('../../../contexts/AuthContext', () => ({
 }))
 
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ reloadSpaces: reloadSpacesMock }),
+  useSpace: () => ({ reloadSpaces: reloadSpacesMock, spaces: [] }),
 }))
 
 vi.mock('../../../contexts/ThemeContext', () => ({

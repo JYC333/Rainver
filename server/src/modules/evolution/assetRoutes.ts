@@ -1,12 +1,12 @@
+import type { ReadGeneratedVersion } from "./assetAccess.js";
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
-  HttpError,
   dbPool,
   optionalString,
-  params,
   query,
   resolveIdentity,
+  requireParam,
   sendRouteError,
 } from "../routeUtils/common.js";
 import { EvolvableAssetRepository } from "./assetRepository.js";
@@ -28,9 +28,9 @@ export function __setEvolvableAssetEvaluationRepositoryFactoryForTests(
   evaluationRepositoryFactoryOverride = factory;
 }
 
-function repository(context: ModuleContext): EvolvableAssetRepository {
+function repository(context: ModuleContext, readGeneratedVersion: ReadGeneratedVersion): EvolvableAssetRepository {
   if (repositoryFactoryOverride) return repositoryFactoryOverride(context);
-  return new EvolvableAssetRepository(dbPool(context.config));
+  return new EvolvableAssetRepository(dbPool(context.config), readGeneratedVersion);
 }
 
 function evaluationRepository(context: ModuleContext): EvolvableAssetEvaluationRepository {
@@ -42,13 +42,7 @@ function evaluationHarness(context: ModuleContext): EvaluationHarnessService {
   return new EvaluationHarnessService(dbPool(context.config));
 }
 
-function requireParam(request: Parameters<typeof params>[0], name: string): string {
-  const value = params(request)[name];
-  if (!value) throw new HttpError(422, `${name} is required`);
-  return value;
-}
-
-export function registerEvolvableAssetRoutes(app: FastifyInstance, context: ModuleContext): void {
+export function registerEvolvableAssetRoutes(app: FastifyInstance, context: ModuleContext, readGeneratedVersion: ReadGeneratedVersion): void {
   const base = "/api/v1/evolution/assets";
 
   app.get(base, async (request, reply) => {
@@ -56,7 +50,7 @@ export function registerEvolvableAssetRoutes(app: FastifyInstance, context: Modu
     if (!identity) return reply;
     try {
       const q = query(request);
-      return reply.send(await repository(context).listAssets(identity, { assetType: optionalString(q.asset_type) }));
+      return reply.send(await repository(context, readGeneratedVersion).listAssets(identity, { assetType: optionalString(q.asset_type) }));
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -67,7 +61,7 @@ export function registerEvolvableAssetRoutes(app: FastifyInstance, context: Modu
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {
-      return reply.send(await repository(context).getAsset(identity, requireParam(request, "assetId")));
+      return reply.send(await repository(context, readGeneratedVersion).getAsset(identity, requireParam(request, "assetId")));
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -77,7 +71,7 @@ export function registerEvolvableAssetRoutes(app: FastifyInstance, context: Modu
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {
-      return reply.send(await repository(context).listVersions(identity, requireParam(request, "assetId")));
+      return reply.send(await repository(context, readGeneratedVersion).listVersions(identity, requireParam(request, "assetId")));
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -90,7 +84,7 @@ export function registerEvolvableAssetRoutes(app: FastifyInstance, context: Modu
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {
-      return reply.send(await repository(context).listPins(identity, requireParam(request, "assetId")));
+      return reply.send(await repository(context, readGeneratedVersion).listPins(identity, requireParam(request, "assetId")));
     } catch (error) {
       return sendRouteError(reply, error);
     }

@@ -1,4 +1,4 @@
-import { OUTPUT_MAX_TOTAL_BYTES, rasterImageMime } from "@rainver/protocol";
+import { HOST_RUN_DIFF_MAX_CHARS, OUTPUT_MAX_TOTAL_BYTES, rasterImageMime } from "@rainver/protocol";
 import { recordReviewObservation } from "../projectFolders/delegatedWorkspaceReview.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
@@ -10,7 +10,8 @@ import { PgMachineRepository } from "./machineRepository.js";
 import type { AmbientSessionCount, HostRunDiffReceipt, HostRunDiffUpload, HostRunOutputsReceipt, HostRunGitAfter, HostRunOutputsUpload, ManagedWorkspaceHeartbeat } from "@rainver/protocol";
 import { PgWorkspaceLocationRepository, type WorkspaceLocationHeartbeat } from "../projectFolders/workspaceLocations.js";
 import { isStale } from "./liveness.js";
-import { wakeTaskMergesForLocations } from "./taskMerges.js";
+import { wakeTaskMergesForLocations } from "./taskMergeWake.js";
+import { withManagedPlanBoundaries } from "./managedPlanContinuity.js";
 import { rotateCliCopyGenerationsIn, withPreviousCopyIds } from "./managedCliCopies.js";
 import { syncManagedRuntimeBindings } from "./managedRuntimeBindings.js";
 import { stripServerOnlyHostCapabilities, withCopyAuthChangeWatermarks } from "../sessions/observedSessionOptions.js";
@@ -156,6 +157,14 @@ function hostOut(row: HostRow): HostOut {
 const HOST_COLUMNS = `id, owner_user_id, machine_id, environment_kind, name, kind, status, token_hash, pairing_code_expires_at,
   last_heartbeat_at, platform, arch, daemon_version, provider_proxy_base_url,
   capabilities_json, managed_workspaces_json, created_at, updated_at`;
+
+/**
+ * What a heartbeat sets a large JSON column to. A Host repeats its whole report every 15 seconds and it is nearly always
+ * the same. The column's own value, unlike an equal one from the report, stays where it is stored instead of being
+ * compressed and written again.
+ */
+const reportedOr = (column: string, reported: string): string =>
+  `CASE WHEN ${reported}::jsonb IS NULL OR ${column} = ${reported}::jsonb THEN ${column} ELSE ${reported}::jsonb END`;
 
 export class PgHostRepository {
   constructor(private readonly pool: Queryable) {}
@@ -331,15 +340,16 @@ export class PgHostRepository {
         ? withPreviousCopyIds(info.capabilities_json, previous.capabilities_json)
         : info.capabilities_json;
       const capabilities = withBaseline && previous
-        ? withCopyAuthChangeWatermarks(withBaseline, previous.capabilities_json, unprobed)
+        ? withManagedPlanBoundaries(withCopyAuthChangeWatermarks(withBaseline, previous.capabilities_json, unprobed),
+            previous.capabilities_json, unprobed)
         : withBaseline;
       const updated = await db.query(
         `UPDATE hosts
             SET status = 'online', last_heartbeat_at = now(),
                 platform = COALESCE($2, platform), arch = COALESCE($3, arch),
                 daemon_version = COALESCE($4, daemon_version),
-                capabilities_json = COALESCE($5::jsonb, capabilities_json),
-                managed_workspaces_json = COALESCE($6::jsonb, managed_workspaces_json),
+                capabilities_json = ${reportedOr("capabilities_json", "$5")},
+                managed_workspaces_json = ${reportedOr("managed_workspaces_json", "$6")},
                 updated_at = now()
           WHERE id = $1 AND status <> 'revoked'`,
         [
@@ -545,8 +555,8 @@ export class PgHostRepository {
       if (input.diff === null) return { ok: true, result: { artifact_id: null, diff_state: "absent", diff_sha256: null } };
       const id = randomUUID();
       const now = new Date().toISOString();
-      const diff = input.diff.length > MAX_DIFF_BYTES ? input.diff.slice(0, MAX_DIFF_BYTES) : input.diff;
-      const truncated = input.truncated === true || input.diff.length > MAX_DIFF_BYTES;
+      const diff = input.diff.length > HOST_RUN_DIFF_MAX_CHARS ? input.diff.slice(0, HOST_RUN_DIFF_MAX_CHARS) : input.diff;
+      const truncated = input.truncated === true || input.diff.length > HOST_RUN_DIFF_MAX_CHARS;
       const inserted = await tx.query<{ sha256: string | null }>(
         `INSERT INTO artifacts (
            id, space_id, run_id, artifact_type, title, content, mime_type,
@@ -577,11 +587,14 @@ export class PgHostRepository {
 
   /**
    * The version a read-only review read, on the Run as `output_json.review_basis`:
-   * the HEAD and the whole-directory tree id when it started, and whether the
-   * directory differed when it ended (`changed_during_review`; null when that
-   * could not be read). On the strict Host a review holds its Location shared
-   * for its whole run, so no writer runs beside it and the flag stays false;
-   * it is recorded rather than assumed.
+   * the HEAD, branch and tree id when it started (null where not reported), and
+   * `changed_during_review`, taken from the uploaded diff: null without one,
+   * false when blank, else true. It is recorded rather than assumed false, on
+   * the strict Host too: the lease a review shares keeps out writing Runs, not
+   * a person's edit or a Files save. That Host diffs from the starting tree, or
+   * from a prepared worktree's start commit. Without a baseline it tries HEAD,
+   * then the empty tree if HEAD cannot be verified; that diff can include
+   * changes made before the review.
    */
   private async recordReviewBasis(tx: Queryable, run: RunForUpload, input: HostRunDiffUpload): Promise<void> {
     const basis = {
@@ -763,7 +776,6 @@ async function persistedOutputDigests(tx: Queryable, runId: string, launchId: st
   return rows.rows.flatMap((row) => row.sha256 ? [{ name: row.name, sha256: row.sha256 }] : []);
 }
 
-const MAX_DIFF_BYTES = 1_048_576;
 const MAX_OUTPUT_FILE_BYTES = 2_097_152;
 const MAX_OUTPUT_FILES = 20;
 

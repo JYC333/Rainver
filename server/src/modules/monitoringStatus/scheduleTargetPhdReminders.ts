@@ -22,7 +22,7 @@ const notFound = () => new ScheduleTargetRefusal(409, "schedule_target_not_found
 const DERIVED = "PhD application reminders follow each application item's own due date, and the reminder check itself is internal, so they have no time rule to change or run. Change an item's due date in its application; pause or resume the reminders here.";
 
 async function steps(ctx: ScheduleTargetContext, id: string): Promise<OperationRegistration> {
-  const { pluginOperations } = await import("../plugins/operationRegistry.js");
+  const { pluginOperations } = await import("../plugins/registry.js");
   const found = pluginOperations(ctx.config).find((registration) => registration.definition?.id === id);
   if (!found) throw new ScheduleTargetRefusal(409, "phd_application_not_enabled", "PhD Application is not installed here, so it has no reminders to change.");
   return found;

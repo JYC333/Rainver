@@ -53,7 +53,7 @@ it('shows only the status and overview above Reading until opened, then the cite
   fireEvent.click(screen.getByRole('button', { name: 'Show full briefing' }))
   expect(screen.getByText('Gripper launch')).toBeInTheDocument()
   expect(screen.getByText(/Project "Robotics": Corpus/)).toBeInTheDocument()
-  expect(screen.getByRole('link', { name: 'Launch report' }).getAttribute('href')).toBe(`/library/items/${ITEM}?from=library&returnTo=%2Flibrary%2Freading`)
+  expect(screen.getByRole('link', { name: 'Launch report' }).getAttribute('href')).toBe(`/spaces/s/library/items/${ITEM}?from=library&returnTo=%2Flibrary%2Freading`)
   fireEvent.click(screen.getByRole('button', { name: 'Show less' }))
   expect(screen.queryByText('Gripper launch')).not.toBeInTheDocument()
   expect(api.overview).toHaveBeenCalledWith('s')

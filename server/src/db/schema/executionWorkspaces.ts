@@ -1,11 +1,7 @@
 import {pgTable,varchar,integer,jsonb,timestamp,index,uniqueIndex,unique,check,foreignKey,primaryKey,type PgTableExtraConfigValue} from 'drizzle-orm/pg-core';
 import {sql} from 'drizzle-orm';
 import {spaces} from './spaces.js';
-import {projects} from './projects.js';
-import {workspaceLocations} from './workspaceLocations.js';
-import {sessions} from './sessions.js';
-import {tasks} from './tasks.js';
-import {runDelegations} from './agentGroups.js';
+import { projects, runDelegations, runs, sessions, tasks, workspaceLocations } from "./coreSchemaTables.js";
 
 export const executionWorkspaces=pgTable('execution_workspaces',{
  id:varchar({length:36}).primaryKey(),spaceId:varchar('space_id',{length:36}).notNull(),projectId:varchar('project_id',{length:36}).notNull(),
@@ -56,7 +52,6 @@ export const workspaceChangeSets=pgTable('workspace_change_sets',{
  index('ix_workspace_changes_run').on(t.spaceId,t.originatingRunId),
 ] satisfies PgTableExtraConfigValue[]);
 
-import {runs} from './runs.js';
 export const executionWorkspaceRuns=pgTable('execution_workspace_runs',{
  runId:varchar('run_id',{length:36}).notNull(),workspaceId:varchar('workspace_id',{length:36}).notNull(),spaceId:varchar('space_id',{length:36}).notNull(),changeSetId:varchar('change_set_id',{length:36}).notNull(),
  accessMode:varchar('access_mode',{length:8}).notNull().default('write'),

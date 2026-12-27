@@ -242,7 +242,7 @@ it('lists a limited Room nobody has spoken in, with a way back to its roster', a
   } as never)
   renderPage()
   expect(await screen.findByText('With Bob · 1 agent')).toBeInTheDocument()
-  expect(screen.getByText('Nothing said yet — start the conversation.')).toBeInTheDocument()
+  expect(screen.getByText('Nothing said yet. Start the conversation.')).toBeInTheDocument()
   expect(screen.getByRole('link', { name: 'Manage who can see this group' }))
     .toHaveAttribute('href', expect.stringContaining('/projects/project-1/rooms?room=room-9'))
 })

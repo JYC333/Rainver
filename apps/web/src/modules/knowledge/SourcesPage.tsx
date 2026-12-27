@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
-import { knowledgeSourcesApi } from '../../api/client'
+import type { AllSpacesSource } from '@rainver/protocol'
+import { allSpacesApi, knowledgeSourcesApi } from '../../api/client'
+import { PartialSpacesNotice } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg } from '../../lib/utils'
 import type { KnowledgeSourceSummary } from '../../types/api'
@@ -24,7 +27,10 @@ export default function SourcesPage() {
 
 function ScopedSources() {
   const { activeSpaceId } = useSpace()
-  const [sources, setSources] = useState<KnowledgeSourceSummary[]>([])
+  // Without a Space the page is every Space's sources, merged by the server.
+  const [spaces, setSpaces] = useState<AllSpacesSource[]>()
+  const [attempt, setAttempt] = useState(0)
+  const [sources, setSources] = useState<Array<KnowledgeSourceSummary & { space_id?: string }>>([])
   const [offset, setOffset] = useState(0)
   const [loadedOffset, setLoadedOffset] = useState(0)
   const [total, setTotal] = useState(0)
@@ -33,20 +39,17 @@ function ScopedSources() {
 
   useEffect(() => {
     let active = true
-    if (!activeSpaceId) {
-      setSources([])
-      setLoading(false)
-      return
-    }
     setLoading(true)
     setError(null)
     async function load() {
       try {
-        const page = await knowledgeSourcesApi.list({ limit: PAGE_SIZE, offset })
+        const query = { limit: PAGE_SIZE, offset }
+        const page = activeSpaceId ? await knowledgeSourcesApi.list(query, { spaceId: activeSpaceId }) : await allSpacesApi.list<KnowledgeSourceSummary>('knowledge_sources', query)
         if (!active) return
+        setSpaces('spaces' in page ? page.spaces : undefined)
         setSources(page.items)
         setLoadedOffset(offset)
-        setTotal(page.total)
+        setTotal(page.total ?? 0)
       } catch (e) {
         if (!active) return
         setError(errMsg(e))
@@ -57,7 +60,7 @@ function ScopedSources() {
     }
     void load()
     return () => { active = false }
-  }, [activeSpaceId, offset])
+  }, [activeSpaceId, offset, attempt])
 
   return (
     <div className="p-6 space-y-6">
@@ -66,6 +69,7 @@ function ScopedSources() {
         description="External materials, evidence, and references that can support Notes and Wiki items."
       />
 
+      <PartialSpacesNotice sources={spaces} onRetry={() => setAttempt(n => n + 1)} />
       {loading && sources.length === 0 && <Skeleton className="h-32 w-full" />}
 
       {!loading && error && <Card role="alert">Sources unavailable: {error}</Card>}
@@ -73,12 +77,8 @@ function ScopedSources() {
       {!loading && !error && sources.length === 0 && (
         <Card>
           <EmptyState
-            title={activeSpaceId ? 'No sources yet' : 'Select an operational space'}
-            description={
-              activeSpaceId
-                ? 'Sources are raw references and evidence — captured from source or attached to wiki knowledge.'
-                : 'Choose a space to browse sources.'
-            }
+            title="No sources yet"
+            description="Sources are raw references and evidence — captured from source or attached to wiki knowledge."
           />
         </Card>
       )}
@@ -92,6 +92,7 @@ function ScopedSources() {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5 mb-1">
                       <h2 className="font-medium text-sm">{source.title}</h2>
+                      {!activeSpaceId && <SpaceBadge spaceId={source.space_id} />}
                       <Badge variant="secondary">{source.source_type}</Badge>
                       <Badge variant="outline">{source.status}</Badge>
                     </div>

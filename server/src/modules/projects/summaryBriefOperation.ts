@@ -15,7 +15,8 @@ import {ProviderQueryEmbedder} from '../retrieval/embedding/queryEmbedder.js';
 import {ProviderSynthesizer} from '../retrieval/synthesisProvider/providerSynthesizer.js';
 import {resolveProviderCommandStore} from '../providers/commands/store.js';
 import {projectRetrievalRegistry} from './retrievalAdapter.js';
-import {retrievalContributingRefs,withheldRetrievalRefs} from '../retrieval/artifactRelease.js';
+import { withheldRetrievalRefs } from "../retrieval/artifactRelease.js";
+import { retrievalContributingRefs } from "../retrieval/artifactDependencies.js";
 import {createRetrievalSendAuthority} from '../retrieval/sendAuthority.js';
 import {executeSourceDispatch} from '../sources/sourceDispatchExecution.js';
 

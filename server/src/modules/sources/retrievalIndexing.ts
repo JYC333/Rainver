@@ -1,5 +1,5 @@
 import { PgJobQueueRepository } from "../jobs/repository.js";
-import { RetrievalProjectionService } from "../retrieval/index.js";
+import { RetrievalProjectionService } from "../retrieval/projectionService.js";
 import { enqueueRetrievalEmbeddingBackfillWithQueue } from "../retrieval/embedding/job.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { sourceRetrievalRegistry } from "./retrievalAdapter.js";
@@ -8,11 +8,11 @@ export async function reindexSourceItemAndEvidenceForRetrieval(
   db: Queryable,
   input: { spaceId: string; itemId: string; trigger: string },
 ): Promise<void> {
-  const projection = new RetrievalProjectionService(db, sourceRetrievalRegistry);
-  await projection.reindex(input.spaceId, "source_item", input.itemId);
-  for (const evidenceId of await evidenceIdsForItem(db, input.spaceId, input.itemId)) {
-    await projection.reindex(input.spaceId, "extracted_evidence", evidenceId);
-  }
+  const evidenceIds = await evidenceIdsForItem(db, input.spaceId, input.itemId);
+  await new RetrievalProjectionService(db, sourceRetrievalRegistry).reindexTogether(input.spaceId, [
+    { objectType: "source_item", objectId: input.itemId },
+    ...evidenceIds.map(objectId => ({ objectType: "extracted_evidence" as const, objectId })),
+  ]);
   await enqueueSourceRetrievalEmbeddings(db, input.spaceId, await sourceItemOwner(db, input.spaceId, input.itemId), input.trigger);
 }
 
@@ -20,10 +20,11 @@ export async function reindexExtractedEvidenceAndParentForRetrieval(
   db: Queryable,
   input: { spaceId: string; evidenceId: string; trigger: string },
 ): Promise<void> {
-  const projection = new RetrievalProjectionService(db, sourceRetrievalRegistry);
-  await projection.reindex(input.spaceId, "extracted_evidence", input.evidenceId);
   const itemId = await sourceItemIdForEvidence(db, input.spaceId, input.evidenceId);
-  if (itemId) await projection.reindex(input.spaceId, "source_item", itemId);
+  await new RetrievalProjectionService(db, sourceRetrievalRegistry).reindexTogether(input.spaceId, [
+    { objectType: "extracted_evidence", objectId: input.evidenceId },
+    ...(itemId ? [{ objectType: "source_item" as const, objectId: itemId }] : []),
+  ]);
   const owner = itemId
     ? await sourceItemOwner(db, input.spaceId, itemId)
     : await evidenceOwner(db, input.spaceId, input.evidenceId);

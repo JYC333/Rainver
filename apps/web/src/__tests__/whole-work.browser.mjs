@@ -39,7 +39,7 @@ async function fixtures(page, missed) {
     const [, runId, part] = path.match(/^\/runs\/([^/]+)(?:\/(.+))?$/) ?? []
     if (path === '/me') return json({ id: user, name: 'Reader', display_name: 'Reader', email: 'reader@example.test', default_space_id: space, instance_role: 'user', is_instance_admin: false })
     if (path === '/me/spaces') return json([{ id: space, name: 'Personal', type: 'personal', role: 'owner' }])
-    if (path === '/plugins/effective') return json({ plugins: {} })
+    if (path === '/me/plugins/effective') return json({ spaces: [] })
     if (path === '/me/summary') return json({ pending_proposals_count: 0, assigned_tasks_count: 1, recent_runs: [{ id: ids.first, status: 'failed', run_type: 'agent', space_id: space }], recent_participation: [], accessible_spaces_count: 1,
       spaces: [{ space_id: space, name: 'Personal', type: 'personal', pending_proposals_count: 0, assigned_tasks_count: 1, recent_failed_runs_count: 3 }] })
     if (path.endsWith('/reading')) return json({ items: [], total: 0, next_cursor: null })
@@ -107,7 +107,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       const row = page.getByRole('button', { name: new RegExp(task.title) })
       await row.waitFor()
       assert.equal(await row.count(), 1)
-      assert.match(await row.innerText(), en ? /Needs you/i : /需要你/)
+      assert.match(await row.innerText(), en ? /Needs action/i : /需要行动/)
       await page.getByRole('button', { name: en ? /Morning scout/ : /Morning scout/ }).waitFor()
       await plain(page, `home-${tag}`)
       // Task page: progress, the decision it waits for, and no claim of completion.
@@ -146,6 +146,111 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.deepEqual(errors, [])
     } catch (error) {
       await page.screenshot({ path: `${shots}/failure-${tag}.png`, fullPage: true })
+      console.error([...new Set(missed)].join(' '))
+      throw error
+    } finally { await context.close() }
+  })
+}
+
+for (const [locale, theme, width] of [['en', 'light', 1280], ['zh-CN', 'dark', 390]]) {
+  test(`a work's badge and its controls follow one Run through a Stop: ${locale}/${theme}/${width}`, async () => {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' })
+    await context.addInitScript(({ locale, theme }) => { localStorage.setItem('rainver:locale', locale); localStorage.setItem('rainver:theme', theme) }, { locale, theme })
+    const page = await context.newPage(), missed = [], tag = `${locale}-${theme}-${width}`
+    page.setDefaultTimeout(8_000)
+    let status = 'running'
+    try {
+      await fixtures(page, missed)
+      const live = { ...aloneWork, group: 'working', runs: [workRun({ run_id: ids.alone, agent_name: 'Morning scout', status: 'running', turn_state: 'working', ended_at: null, started_at: now })] }
+      await page.route('**/api/v1/**', route => {
+        const path = new URL(route.request().url()).pathname.replace('/api/v1', '')
+        if (path === '/actions/run.stop') { status = 'cancelling'; return route.fulfill({ json: { status: 'succeeded', data: {} } }) }
+        if (path === `/runs/${ids.alone}`) return route.fulfill({ json: { ...runs[ids.alone], status, ended_at: status === 'cancelled' ? now : null } })
+        if (path === `/runs/${ids.alone}/turn`) return route.fulfill({ json: turn({ run_id: ids.alone, state: 'working', parts: [{ type: 'text', index: 0, text: 'Looking through the papers.' }] }) })
+        if (path === '/me/agent-attention/item') return route.fulfill({ json: live })
+        if (path === '/me/agent-attention/item/results') return route.fulfill({ json: { runs: live.runs, next_cursor: null } })
+        return route.fallback()
+      })
+      await page.goto(`${baseUrl}/spaces/${space}/runs/${ids.alone}`)
+      const en = locale === 'en', controls = page.getByTestId(`conversation-run-controls-${ids.alone}`)
+      const stop = controls.getByRole('button', { name: en ? 'Stop' : '停止', exact: true })
+      const labels = en ? { running: 'Running', cancelling: 'Stopping', cancelled: 'Cancelled' } : { running: '执行中', cancelling: '停止中', cancelled: '已取消' }
+      const badge = label => page.getByText(label, { exact: true }).first()
+      await stop.waitFor()
+      await badge(labels.running).waitFor()
+      await stop.click()
+      await badge(labels.cancelling).waitFor()
+      assert.ok(await stop.isDisabled())
+      await page.screenshot({ path: `${shots}/stopping-${tag}.png`, animations: 'disabled' })
+      status = 'cancelled'
+      await badge(labels.cancelled).waitFor()
+      await controls.getByText(en ? /^Turn cancelled/ : /^回合已取消/).waitFor()
+      assert.equal(await stop.count(), 0)
+      assert.equal(await page.getByText(labels.running, { exact: true }).count(), 0)
+      await page.screenshot({ path: `${shots}/stopped-${tag}.png`, animations: 'disabled' })
+    } catch (error) {
+      await page.screenshot({ path: `${shots}/failure-stop-${tag}.png` })
+      console.error([...new Set(missed)].join(' '))
+      throw error
+    } finally { await context.close() }
+  })
+}
+
+for (const [locale, theme, width] of [['en', 'dark', 390], ['zh-CN', 'light', 1280]]) {
+  test(`a work's result stands on its Run while the turn is slow, and ends with a refusal: ${locale}/${theme}/${width}`, async () => {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' })
+    await context.addInitScript(({ locale, theme }) => { localStorage.setItem('rainver:locale', locale); localStorage.setItem('rainver:theme', theme) }, { locale, theme })
+    const page = await context.newPage(), missed = [], tag = `${locale}-${theme}-${width}`, en = locale === 'en'
+    page.setDefaultTimeout(8_000)
+    let stopped = false, shared = false, reads = 0
+    try {
+      await fixtures(page, missed)
+      const live = { ...aloneWork, group: 'working', runs: [workRun({ run_id: ids.alone, agent_name: 'Morning scout', status: 'running', turn_state: 'working', ended_at: null, started_at: now })] }
+      // Two decisions wait; the second Run is one this person may no longer read.
+      const both = { ...taskWork, reasons: [...taskWork.reasons, { kind: 'run_decision', run_id: ids.child, responsible: { kind: 'user', id: user, display_name: 'Reader' } }] }
+      await page.route('**/api/v1/**', route => {
+        const url = new URL(route.request().url()), path = url.pathname.replace('/api/v1', '')
+        if (path === '/actions/run.stop') { stopped = true; return route.fulfill({ json: { status: 'succeeded', data: {} } }) }
+        if (path === `/runs/${ids.alone}`) { reads++; return stopped ? route.fulfill({ status: 404, json: { detail: 'Run not found' } }) : route.fulfill({ json: { ...runs[ids.alone], status: 'running', ended_at: null } }) }
+        if (path === `/runs/${ids.alone}/turn`) return undefined // Never answered.
+        if (path === `/runs/${ids.child}`) { reads++; return shared ? route.fulfill({ json: { ...runs[ids.retry], id: ids.child, error_message: null, error_json: { supervisor_review: true } } }) : route.fulfill({ status: 403, json: { detail: 'Forbidden' } }) }
+        if (path === `/runs/${ids.child}/authorization-requests`) return route.fulfill({ json: [] })
+        if (path === `/authorization-requests/${request.id}/approve`) return route.fulfill({ json: { status: 'succeeded', data: { run_id: ids.retry, request_id: request.id } } })
+        if (path === '/me/agent-attention/item') return route.fulfill({ json: url.searchParams.get('source_id') === ids.alone ? live : both })
+        return route.fallback()
+      })
+      await page.goto(`${baseUrl}/spaces/${space}/runs/${ids.alone}`)
+      const stop = page.getByTestId(`conversation-run-controls-${ids.alone}`).getByRole('button', { name: en ? 'Stop' : '停止', exact: true })
+      await stop.waitFor()
+      const running = page.getByText(en ? 'Running' : '执行中', { exact: true })
+      await running.waitFor()
+      await plain(page, `slow-turn-${tag}`)
+      await stop.click()
+      const gone = page.getByRole('alert').filter({ hasText: en ? /no longer accessible/ : /已无法访问/ })
+      await gone.waitFor()
+      assert.equal(await stop.count(), 0)
+      assert.equal(await running.count(), 0)
+      const after = reads
+      await page.waitForTimeout(2_500)
+      assert.equal(reads, after, 'a refused Run is not read again')
+      await plain(page, `refused-result-${tag}`)
+
+      await page.goto(`${baseUrl}/spaces/${space}/tasks/${task.id}`)
+      const withheld = page.locator(`[data-decision-run="${ids.child}"]`).getByText(en ? 'The details of this work are not shared with you.' : '这项工作的详细过程未向你开放。', { exact: true })
+      await withheld.waitFor()
+      await page.getByRole('button', { name: en ? 'Approve authorization' : '批准授权', exact: true }).waitFor()
+      const once = reads
+      await page.waitForTimeout(2_500)
+      assert.equal(reads, once, 'nor is one refused to its decision card')
+      await plain(page, `refused-decision-${tag}`)
+      // Shared again, it comes back when the work is next read, here after the decision beside it, though the work says nothing new.
+      shared = true
+      await page.getByRole('button', { name: en ? 'Approve authorization' : '批准授权', exact: true }).click()
+      await page.locator(`[data-decision-run="${ids.child}"]`).getByRole('button', { name: en ? 'Try again' : '重试', exact: true }).waitFor()
+      assert.equal(await withheld.count(), 0)
+      await plain(page, `shared-again-${tag}`)
+    } catch (error) {
+      await page.screenshot({ path: `${shots}/failure-refused-${tag}.png` })
       console.error([...new Set(missed)].join(' '))
       throw error
     } finally { await context.close() }

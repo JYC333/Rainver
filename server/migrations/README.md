@@ -151,6 +151,22 @@ The existing preparation tool preserves SQL order, backfills, search path
 boundaries, the offline gate and the final Drizzle snapshots. No new
 dependency or database operation is required to prepare these files.
 
+## December 27, 2026 migration consolidation
+
+The 36 development steps `0026`–`0061` are composed into
+`0026_project_work_docs_reading_and_execution.sql`. The tool retains the
+published prefix through `0025`, the ordered SQL and backfills, the per-file
+`RESET search_path` boundaries, and the maintenance requirement. The final
+Drizzle snapshot is linked to `0025`. Append the next server step at `0027`.
+
+Databases that applied any of the former suffix need the ADR 0025 offline
+history conversion. The managed source/target pair is
+`16c246d08c7a7c8b21a51ac5cc85be28993aba3d131fdbc89b8904796737bb4f`.
+Fresh databases use the formal chain. Databases through `0025` use the
+maintenance upgrade. The PhD Application plugin has a single new step,
+`0007_application_fact_mailbox.sql`, which follows the published `0006`
+unchanged. Other plugin migration chains are identical to the release prefix.
+
 ## Changing the schema
 
 ```bash
@@ -756,3 +772,64 @@ review the associated trigger tables, watched columns and row filters in a
 new migration. The reader behavior is documented in the
 [Agent Attention](../../.agent/modules/agent-attention.md) and
 [Rooms](../../.agent/modules/rooms.md) guides.
+
+### Room conversations on the Project update channel
+
+`0041_conversation_live_updates.sql` adds triggers to the channel of `0018`
+(`rainver_project_live`). They name the Room conversation whose messages, queue,
+discussions or title moved, the Project when who may read one of its conversations
+moved, and the person whose Space membership ended. There is no new table, column or
+backfill, and no stored row changes. It needs no maintenance window: an ordinary
+start or update applies it, and an older server ignores the notices.
+
+PostgreSQL sends a notice after commit, once for each distinct payload in a
+transaction, so a batch of messages is one notice. Streamed Run output never
+passes the condition of the `runs` trigger. When a conversation gains another fact
+that is shown live, add its table here in a new migration. The reader is documented in
+[Project work](../../.agent/architecture/PROJECT_WORK.md).
+
+Reuse / Dependency Check: the existing notification channel, its one listening
+connection per server and the existing read predicates cover this. A second channel,
+an outbox table or a message broker would only repeat them. No new dependency.
+
+### Notes that hold references
+
+`0042_note_references_index.sql` adds one function, `rainver_note_has_references(jsonb)`,
+and one partial index over it, `ix_notes_with_references` on `notes(space_id, object_id)`.
+The index keeps only the Notes whose body holds a link, a pointer or a block reference, so
+the personal relation graph reads from it alone which Notes cite anything and opens only
+those bodies. The function holds the condition, in this file and nowhere else: the index
+and the graph's query (`NOTE_HAS_REFERENCES_SQL`, `src/db/schema/noteCitationTokens.ts`)
+both call it. It states a high `COST`, because the planner takes looking through a stored
+body for next to nothing and, with the bare condition, sometimes read every Note instead.
+It is PL/pgSQL so that this cost stays: an SQL function is replaced by its body.
+drizzle-kit knows no functions, so that statement is written by hand above the generated
+one. An index does not follow a changed function: another condition is a new function and a
+new index in a later migration.
+
+The function reads its argument only, as any caller. PostgreSQL lets every role execute it,
+and the role reconciler grants it to the application like the others; a dump carries the
+function before the index, and a restore rebuilds the index with it.
+
+There is no new table, column or backfill, and an older server ignores both, so an
+ordinary start or update applies it. `CREATE INDEX` keeps Notes from being written, not
+read, until it has read every body once: measured at 4.6 KB of stored body per Note,
+0.16 seconds for 2,400 Notes, 0.75 for 10,000 and 2.2 for 30,000, in proportion to the
+total size of the bodies (about 16 seconds per GB stored). A save during it waits and
+then goes through. The index itself is small (48 KB for 2,400 Notes) and costs a save
+about 0.1 ms.
+
+Reuse / Dependency Check: PostgreSQL's own partial index and function cost cover this.
+A stored flag or a table of references would be a second copy of what the body says. No
+new dependency.
+
+### Access rules as functions
+
+`0056_access_rule_functions.sql` adds the functions named `access_*` that the content read gates ask, two
+relations that many statements name (`source_goal_memberships`, `space_object_status`), and no table, column or
+index. The first nine are written in the migration. The others are written by the source
+(`src/composition/accessRuleFunctions.ts`): `pnpm run schema:access-rules` prints them, and
+`test/accessRuleFunctionsDb.test.ts` fails when the database holds another text than the source writes now. To
+change such a rule, put its printed `CREATE OR REPLACE FUNCTION` into a new `--custom` migration; a changed parameter
+list needs a new name, because the running release still calls the old function. Every function reads with its
+caller's own rights. An older server ignores them, so an ordinary start or update applies the migration.

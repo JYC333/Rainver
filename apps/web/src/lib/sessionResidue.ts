@@ -10,18 +10,21 @@
  */
 export const API_CACHE_NAME = 'api-cache'
 export const API_KEY_STORAGE = 'rainver:api-key'
+export const MOBILE_SHORTCUTS_STORAGE = 'rainver:mobile-shortcuts'
 const PENDING_LOGOUT = 'rainver:pending-logout'
 
 /**
- * Keys that survive a logout, because they describe the browser rather than
- * the person: appearance, layout, and which panes were open. Nothing here
- * names a Space, a Project, a note, or anything a person wrote.
+ * Keys that survive a logout, because they describe browser appearance,
+ * layout, and which panes were open. Nothing here names a Space, a Project,
+ * a note, or anything a person wrote.
  */
 const KEEP_LOCAL_EXACT = [
   PENDING_LOGOUT,
   'rainver:theme',
   'rainver:locale',
   'rainver:rail-expanded',
+  // Per-account order of static navigation IDs. Contains no Space or content selection.
+  MOBILE_SHORTCUTS_STORAGE,
   // A map keyed by scene id. Safe while scene ids come from the static module
   // registry; if one ever became a Space or Project id, a content key would be
   // on this list with nothing to catch it.
@@ -32,6 +35,10 @@ const KEEP_LOCAL_EXACT = [
   // Which Reader panels were open (two booleans), and the Reading list density.
   'rainver:reader-layout',
   'rainver:reading-density',
+  // Width of the Project notes tree, one number.
+  'rainver:notes-tree-width',
+  // Whether Notes are in the tree or in a list of their own.
+  'rainver:notes-layout',
   // Explicitly trusted Notes store pointers. Account changes and sign-out
   // clear the active pointer, while expiry can still open that local scope.
   'rainver:personal-notes-devices',

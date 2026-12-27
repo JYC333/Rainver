@@ -76,6 +76,13 @@ describe('offline sync scheduling and transport', () => {
     vi.unstubAllGlobals()
   })
 
+  it('offers a recovered body before a recovered title, whatever order the keys are in', async () => {
+    const store = (engine as unknown as { store: { save: (key: string, revision: null, value: unknown) => Promise<string> } }).store
+    await store.save('@draft:note:a', null, { note: 'note', title: 'Kept title' })
+    await store.save('@draft:note:b', null, { note: 'note', body })
+    expect((await engine.recoveries('note')).map(draft => draft.key)).toEqual(['@draft:note:b', '@draft:note:a'])
+  })
+
   it('proves the store can save on resume, syncing only when the session and network allow it', async () => {
     vi.useFakeTimers()
     const fetched = vi.fn(async () => response(inventory))
@@ -101,6 +108,41 @@ describe('offline sync scheduling and transport', () => {
     await engine.resume()
     await vi.advanceTimersByTimeAsync(0)
     expect(fetched.mock.calls.length).toBeGreaterThan(synced)
+  })
+
+  it.each([['note_body_invalid', undefined], ['note_attachment_unavailable', true]])(
+    'replaces an offline edit rejected as %s with corrected content on the same base', async (code, unavailable) => {
+    const note = snapshot(crypto.randomUUID())
+    const state = new Y.Doc()
+    state.getMap('blocks').set('0', body.content[0])
+    note.state = btoa(String.fromCharCode(...Y.encodeStateAsUpdate(state)))
+    const invalidBody = { ...body, content: [{ type: 'blockMath', attrs: { latex: 'x'.repeat(4001) } }] }
+    const fixedBody = { ...body, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Fixed' }] }] }
+    const pushes: Extract<OfflineNoteRequest, { action: 'push' }>[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      const input: OfflineNoteRequest = JSON.parse(String(init.body))
+      if (input.action === 'list') return response({ ...inventory, items: [{ id: note.id, base: note.base }] })
+      if (input.action === 'read') return response({ result: 'read', note })
+      if (input.action !== 'push') throw new Error('Unexpected request')
+      pushes.push(input)
+      if (pushes.length === 1) return new Response(JSON.stringify({ code, detail: 'Cannot save this document' }), { status: 422 })
+      return response({ result: 'applied', note: { ...note, base: { ...note.base, version: 2 },
+        detail: { content_json: fixedBody } } })
+    }))
+    await engine.sync()
+    await engine.enqueue(note.id, (await engine.get(note.id))!.revision, { kind: 'edit', body: invalidBody })
+    await engine.sync()
+    const rejected = (await engine.get(note.id))!
+    expect(rejected.value.rejection).toBe(422)
+    expect(rejected.value.attachmentUnavailable).toBe(unavailable)
+    await engine.sync()
+    expect(pushes).toHaveLength(1)
+    await engine.retry(note.id, rejected.revision, { kind: 'edit', body: fixedBody })
+    await engine.sync()
+    expect(pushes).toHaveLength(2)
+    expect(pushes[1]?.operation).not.toBe(pushes[0]?.operation)
+    expect(pushes[1]?.change).toMatchObject({ base: note.base, slots: { '0': fixedBody.content[0] } })
+    expect((await engine.get(note.id))?.value.attachmentUnavailable).toBeUndefined()
   })
 
   it('holds an attempted placement when the folder disappears and only retries the frozen request on demand', async () => {

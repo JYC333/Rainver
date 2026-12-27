@@ -1,7 +1,7 @@
 import {PUBLICATION_OPERATION_SCHEMAS,type OperationActor,type OperationInput,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {Queryable,SpaceUserIdentity} from '../routeUtils/common.js';
 import {HttpError} from '../routeUtils/common.js';
-import {lockSpaceRole} from '../spaces/writers.js';
+import {lockSpaceRole} from '../spaces/roleLock.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {PublicationService,lockPublicationSource} from './service.js';

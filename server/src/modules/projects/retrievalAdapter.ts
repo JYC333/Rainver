@@ -9,8 +9,10 @@ import {
 // module load, so this module must stay outside the import cycle the barrel belongs to.
 import { RetrievalRegistry } from "../retrieval/registry.js";
 import { noteCaptureReadableTargets } from "../retrieval/sourcePolicy.js";
-import { citedSourceLineages } from "../retrieval/objectSourceConnections.js";
+import { citedSourceLineages } from "../retrieval/objectLineageRead.js";
 import { withReadSnapshot } from "../routeUtils/common.js";
+import { nonBlankStrings, isoOrNull } from "../routeUtils/values.js";
+import { joinText } from "../retrieval/adapterText.js";
 
 const PROJECT_PUBLIC_SUMMARY_OBJECT_TYPES = ["project_public_summary"] as const;
 
@@ -50,8 +52,8 @@ export const projectRetrievalAdapter: RetrievalDomainAdapter = {
     if (!row || row.status !== "active") return null;
     const [lineage] = await citedSourceLineages(db, spaceId, [row.source_refs_json]);
     if (!lineage) return null;
-    const topics = stringArray(row.topics_json);
-    const highlights = stringArray(row.highlights_json);
+    const topics = nonBlankStrings(row.topics_json);
+    const highlights = nonBlankStrings(row.highlights_json);
     return {
       objectType: "project_public_summary",
       objectId: row.project_id,
@@ -77,16 +79,16 @@ export const projectRetrievalAdapter: RetrievalDomainAdapter = {
         publication_id: row.publication_id,
         source_draft_version: Number(row.source_draft_version),
       },
-      updatedAt: summaryIsoOrNull(row.published_at),
+      updatedAt: isoOrNull(row.published_at),
     };
   },
 
-  async revalidate(db, spaceId, _objectType, objectId, viewerUserId): Promise<RevalidatedObject | null> {
-    return (await revalidateProjectSummaries(db, spaceId, [objectId], viewerUserId)).get(objectId) ?? null;
+  async revalidate(db, spaceId, _objectType, objectId, viewerUserId, options): Promise<RevalidatedObject | null> {
+    return (await revalidateProjectSummaries(db, spaceId, [objectId], viewerUserId, options)).get(objectId) ?? null;
   },
 
-  async revalidateMany(db, spaceId, _objectType, objectIds, viewerUserId): Promise<Map<string, RevalidatedObject>> {
-    return revalidateProjectSummaries(db, spaceId, objectIds, viewerUserId);
+  async revalidateMany(db, spaceId, _objectType, objectIds, viewerUserId, options): Promise<Map<string, RevalidatedObject>> {
+    return revalidateProjectSummaries(db, spaceId, objectIds, viewerUserId, options);
   },
 
   async listObjectIds(db, spaceId): Promise<RetrievalObjectRef[]> {
@@ -116,6 +118,7 @@ async function revalidateProjectSummaries(
   spaceId: string,
   projectIds: readonly string[],
   viewerUserId: string,
+  options?: { includeOversight?: boolean },
 ): Promise<Map<string, RevalidatedObject>> {
   const ids = uniqueIds(projectIds);
   if (ids.length === 0) return new Map();
@@ -150,12 +153,12 @@ async function revalidateProjectSummaries(
   // be verified is dropped, and so is one carrying a Note whose captured text the viewer may not read.
   const lineages = await citedSourceLineages(db, spaceId, result.rows.map((row) => row.source_refs_json));
   const notes = [...new Set(lineages.flatMap((found) => found?.notes ?? []))];
-  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId }) : new Set<string>();
+  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId, ...options }) : new Set<string>();
   return new Map(
     result.rows.flatMap((row, index) => {
       const lineage = lineages[index];
       if (!lineage || !lineage.notes.every((note) => readableNotes.has(note))) return [];
-      const topics = stringArray(row.topics_json);
+      const topics = nonBlankStrings(row.topics_json);
       return [[row.project_id, {
         sourceConnectionIds: lineage.connections,
         title: row.name,
@@ -168,7 +171,7 @@ async function revalidateProjectSummaries(
           row.current_focus,
           row.summary_text,
           topics.join("\n"),
-          stringArray(row.highlights_json).join("\n"),
+          nonBlankStrings(row.highlights_json).join("\n"),
         ]),
       }] as const];
     }),
@@ -206,26 +209,6 @@ async function loadSummaryRow(
     [spaceId, projectId],
   );
   return result.rows[0] ?? null;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
-}
-
-function joinText(parts: Array<string | null>): string {
-  return parts
-    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
-    .join("\n");
-}
-
-/** Normalize a pg timestamptz (Date or string) to an ISO string, or null. */
-function summaryIsoOrNull(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  if (value instanceof Date) return value.toISOString();
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
 function uniqueIds(ids: readonly string[]): string[] {

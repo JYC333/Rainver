@@ -1,6 +1,8 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
+import { assertReadingPromotion } from "../src/modules/prompts/reading/workspace.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, inject, it, vi } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { EvolvableAssetEvaluationRepository } from "../src/modules/evolution/assetEvaluationRepository.js";
 import { EvolvableAssetRepository } from "../src/modules/evolution/assetRepository.js";
 import { EvolutionBundleRepository } from "../src/modules/evolution/bundleRepository.js";
@@ -109,7 +111,7 @@ describe("evolutionBundlesDb", () => {
       if (!db.available) {
         throw new Error("evolution bundle integration test requires the shared PostgreSQL Testcontainer");
       }
-      const assets = new EvolvableAssetRepository(db.pool);
+      const assets = new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
       const evaluations = new EvolvableAssetEvaluationRepository(db.pool);
       const bundles = new EvolutionBundleRepository(db.pool);
       const asset = await assets.createAsset(identity, {
@@ -133,13 +135,13 @@ describe("evolutionBundlesDb", () => {
         target_scope_type: "space",
         target_scope_id: SPACE,
         pin_after_approval: true,
-      });
+      }, assertReadingPromotion);
       const secondEval = await evaluations.createPromotionProposal(identity, asset.id as string, second.id as string, {
         target_scope_type: "space",
         target_scope_id: SPACE,
         pin_after_approval: true,
         deprecate_previous: true,
-      });
+      }, assertReadingPromotion);
 
       const created = await bundles.create(identity, {
         title: "Screening prompt release",
@@ -288,7 +290,7 @@ describe("evolutionBundlesDb", () => {
 
     it("rolls back same-asset members approved out of position order", async () => {
       if (!db.available) return;
-      const assets = new EvolvableAssetRepository(db.pool);
+      const assets = new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
       const evaluations = new EvolvableAssetEvaluationRepository(db.pool);
       const bundles = new EvolutionBundleRepository(db.pool);
       const asset = await assets.createAsset(identity, {
@@ -308,7 +310,7 @@ describe("evolutionBundlesDb", () => {
       for (const version of versions) {
         proposals.push(await evaluations.createPromotionProposal(identity, asset.id as string, version.id as string, {
           target_scope_type: "space", target_scope_id: SPACE, pin_after_approval: true,
-        }));
+        }, assertReadingPromotion));
       }
       const created = await bundles.create(identity, {
         title: "Out of order release",
@@ -333,7 +335,7 @@ describe("evolutionBundlesDb", () => {
       if (!db.available) {
         throw new Error("evolution bundle concurrency test requires the shared PostgreSQL Testcontainer");
       }
-      const assets = new EvolvableAssetRepository(db.pool);
+      const assets = new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
       const evaluations = new EvolvableAssetEvaluationRepository(db.pool);
       const bundles = new EvolutionBundleRepository(db.pool);
       const asset = await assets.createAsset(identity, {
@@ -358,7 +360,7 @@ describe("evolutionBundlesDb", () => {
           target_scope_type: "space",
           target_scope_id: SPACE,
           deprecate_previous: deprecatePrevious,
-        });
+        }, assertReadingPromotion);
         return { version, proposalId: proposal.proposal_id as string };
       };
 

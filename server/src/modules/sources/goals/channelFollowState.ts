@@ -31,7 +31,7 @@ export function channelTopicFollowState(g:{status:string},facts:FollowFacts,chan
  const inFlight=channel.queued+channel.running;
  const everSucceeded=!!lastSuccess||counts.total>0;
  const due=schedule?.status==='active'&&!!schedule.next_run_at;
- const blocked_reason=intent==='paused'?channel.hold_reason:refused??(inactive?'source_goal_source_inactive':null);
+ const blocked_reason=intent==='paused'?null:refused??(inactive?'source_goal_source_inactive':null);
  // Excluded for this topic by its owner: not collected and not a failure, as for a planned topic's excluded Source.
  if(channel.excluded&&intent==='following'){
   return {intent,collector:'channel',collections:{queued:channel.queued,running:channel.running},pending_adjustment:false,phase:'stopped',blocked_reason:'source_goal_source_excluded',health:'unknown',

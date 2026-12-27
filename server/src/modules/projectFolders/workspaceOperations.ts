@@ -4,94 +4,41 @@ import {recordWorkspaceLanding,refreshWorkspaceLifecycle} from '../hosts/workspa
 import {wakeJobWorkers} from '../jobs/wakeSignal.js';
 import {wakeSlotHoldWaiters} from './delegatedWorkspaceSlots.js';
 import {allPendingCheckpointsExhaustedSql,checkpointRecoveryPayload,unlaunchedCheckpointSql} from './workspaceCheckpointState.js';
-import {retryAdmissionBlocker,closeAdmissionBlocker,workspaceStateRefusal} from './workspaceActionRules.js';
+import { retryAdmissionBlocker, closeAdmissionBlocker } from "./workspaceActionRules.js";
+import { workspaceStateRefusal } from "./workspaceStateRefusal.js";
 import {admitWorkspaceDiscard} from './workspaceDiscard.js';
 import {workspaceClosureRequest} from './workspaceClosureRequest.js';
-import {projectWorkspaceCleanupAccess} from './workspaceProjectCleanup.js';
 import {workspaceRetentionRegistration} from './workspaceRetentionOperations.js';
+import {confirmWorkspaceSource} from '../hosts/workspaceSourceCheck.js';
+import {getDbPool} from '../../db/pool.js';
 import {workspaceBranchAlignRegistration} from './workspaceBranchAlign.js';
 import {workspaceChangeListRegistration} from './workspaceChangeList.js';
 import {queueWorkspaceBackgroundMerge} from './workspaceBackgroundMerge.js';
+import {automaticMerge,automaticMergeDetail} from './workspaceAutomaticMerge.js';
+import {mergeStepsOfClick} from './workspaceMergeProgress.js';
 import {nativeWorkspaceRegistration,workspaceChangeGetRegistration} from './workspaceNativeOperations.js';
 import type {ServerConfig} from '../../config.js';
 import {workspaceVerificationRegistrations} from './workspaceVerificationOperations.js';
 import {workspaceCheckpointRunSettledSql} from './workspacePolicy.js';
-import {sharedDelegatedBinding,sharedDelegatedRun} from './delegatedWorkspacePlacement.js';
-import {assertWorkspaceContributorsReadable} from './workspaceContributors.js';
 import {admitPublicationPlan,frozenPublicationDetail,frozenPublicationPlan,isPlanSwitch,publicationConflict,requiresNativePublication,switchedPlanDetail} from './workspacePublicationPlan.js';
 import {bodyWithheld} from '../access/contentAccessTypes.js';
 import {randomUUID} from 'node:crypto';
 import {assessWorkspaceRetention,recordRetention} from '../hosts/workspaceRetention.js';
 import {enqueueWorkspaceCleanup} from '../hosts/workspaceCleanup.js';
+import {retirePreverification} from './workspacePreverification.js';
 import type {ExecutionWorkspaceRow} from './executionWorkspaces.js';
 import type {OperationActor,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import {WorkspaceChangeCompleteInputSchema,WorkspaceIntegrationRetryInputSchema,WorkspaceChangeAbandonInputSchema} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
-import {assertProjectWriter,assertProjectWriterForMutation} from '../projects/access.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,OperationRefusal,hidden} from '../systemActions/operations/errors.js';
+import { authorizedWorkspaceChange, refuseSharedDelegatedPublication } from "./workspaceChangeAuthority.js";
 
-export async function authorizedWorkspaceChange(db:Queryable,id:string,actor:OperationActor,lock=false,conversationRecovery=false,readOnly=false,retainedClosure=false,candidateRecovery?:'verification'){
- if(!actor.on_behalf_of_user_id)throw hidden();
- const row=(await db.query<{id:string;workspace_id:string;project_id:string;originating_run_id:string;revision:number;state:string;generation:number;source_commit:string|null;base_commit:string|null;execution_host_id:string;host_owner:string|null;host_kind:string;owner_kind:string;workspace_location_id:string}>(`SELECT c.*,w.project_id,w.execution_host_id,w.owner_kind,w.workspace_location_id,h.owner_user_id AS host_owner,h.kind AS host_kind FROM workspace_change_sets c JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id JOIN hosts h ON h.id=w.execution_host_id WHERE c.id=$1 AND c.space_id=$2 `,[id,actor.space_id])).rows[0];
- if(!row||row.host_kind==='remote'&&row.host_owner!==actor.on_behalf_of_user_id)throw hidden();
- const origin=await new PgRunRepository(db).getVisibleRun(actor.space_id,actor.on_behalf_of_user_id,row.originating_run_id);
- if(!origin||bodyWithheld(origin.effective_access_level))throw hidden();
- // Every Run whose work is in this batch, not only its origin (workspaceContributors).
- await assertWorkspaceContributorsReadable(db,actor.space_id,actor.on_behalf_of_user_id,id,hidden);
- /** `delegated` and `project_cleanup` are inspection/closure-only. */
- let access:'person'|'own'|'recovery'|'candidate'|'delegated'|'project_cleanup'='person';
- if(actor.run_id){
-  const own=(await db.query("SELECT 1 FROM execution_workspace_runs WHERE run_id=$1 AND workspace_id=$2 AND change_set_id=$3 AND space_id=$4 AND access_mode='write'",[actor.run_id,row.workspace_id,id,actor.space_id])).rowCount;
-  const recovery=!own&&conversationRecovery&&(await db.query(`SELECT 1 FROM execution_workspace_runs b JOIN runs r ON r.id=b.run_id AND r.space_id=b.space_id
-   JOIN execution_workspaces w ON w.id=b.workspace_id AND w.space_id=b.space_id
-   WHERE b.run_id=$1 AND (b.workspace_id=$2 OR ($7::boolean AND w.workspace_location_id=$8)) AND b.space_id=$3 AND b.access_mode='write' AND w.owner_kind='conversation'
-    AND r.session_id=w.session_id AND r.session_id=$4 AND r.project_id=$5 AND r.instructed_by_user_id=$6`,[actor.run_id,row.workspace_id,actor.space_id,origin.session_id,row.project_id,actor.on_behalf_of_user_id,retainedClosure&&row.owner_kind==='conversation',row.workspace_location_id])).rowCount;
-  const candidate=!own&&!recovery&&candidateRecovery==='verification'&&(await db.query(`SELECT 1 FROM task_merges m JOIN runs r ON r.id=$3 AND r.space_id=m.space_id
-   WHERE m.change_set_id=$1 AND m.space_id=$2 AND (m.resolution_run_id=$3 OR (m.detail_json->>'reply_owner_run_id'=$3 AND m.detail_json->>'inline_phase_state'='running')) AND m.status='resolving'
-    AND m.detail_json->>'repair_kind' IN ('verification_setup','verification')
-    AND ((r.contract_snapshot_json->>'workspace_integration_id'=m.id AND r.contract_snapshot_json->>'workspace_integration_attempt_id'=m.attempt_id) OR (m.detail_json->>'reply_owner_run_id'=r.id AND m.detail_json->>'inline_phase_state'='running'))`,[id,actor.space_id,actor.run_id])).rowCount;
-  // Closing (abandon) also reaches a delegated workspace forked, at any depth,
-  // below a conversation workspace of the caller's own conversation, when the
-  // caller is that conversation's writer for the same person and Project. It
-  // reaches nothing outside that tree; abandon's own checks still apply.
-  const delegated=!own&&!recovery&&!candidate&&retainedClosure&&row.owner_kind==='delegation'&&(await db.query(`WITH RECURSIVE up AS (
-    SELECT p.id,p.parent_workspace_id,p.owner_kind,p.session_id,p.project_id FROM execution_workspaces p JOIN execution_workspaces child ON child.parent_workspace_id=p.id AND child.space_id=p.space_id WHERE child.id=$2 AND child.space_id=$3
-    UNION SELECT q.id,q.parent_workspace_id,q.owner_kind,q.session_id,q.project_id FROM execution_workspaces q JOIN up ON q.id=up.parent_workspace_id WHERE q.space_id=$3)
-   SELECT 1 FROM up JOIN runs r ON r.id=$1 AND r.space_id=$3 AND r.session_id=up.session_id AND r.project_id=up.project_id AND r.project_id=$4 AND r.instructed_by_user_id=$5
-   WHERE up.owner_kind='conversation' AND EXISTS(SELECT 1 FROM execution_workspace_runs b JOIN execution_workspaces cw ON cw.id=b.workspace_id AND cw.space_id=b.space_id
-     WHERE b.run_id=r.id AND b.space_id=$3 AND b.access_mode='write' AND cw.owner_kind='conversation' AND cw.session_id=r.session_id AND cw.project_id=r.project_id) LIMIT 1`,[actor.run_id,row.workspace_id,actor.space_id,row.project_id,actor.on_behalf_of_user_id])).rowCount;
-  const projectCleanup=!own&&!recovery&&!candidate&&!delegated&&retainedClosure
-   &&await projectWorkspaceCleanupAccess(db,actor,row,origin.instructed_by_user_id??null);
-  if(!own&&!recovery&&!candidate&&!delegated&&!projectCleanup)throw hidden();
-  access=own?'own':recovery?'recovery':candidate?'candidate':delegated?'delegated':'project_cleanup';
-  // A delegated child in its coordinator's workspace acts only on the batch it
-  // is bound to (and only to save it); conversation recovery stays the coordinator's.
-  if((access==='recovery'||access==='delegated')&&await sharedDelegatedRun(db,actor.run_id,actor.space_id))throw hidden();
- }
- if(readOnly)await assertProjectWriter(db,actor.space_id,row.project_id,actor.on_behalf_of_user_id);
- else await assertProjectWriterForMutation(db,actor.space_id,row.project_id,actor.on_behalf_of_user_id);
- if(lock){
-  if(actor.run_id&&(await db.query(`SELECT 1 FROM runs WHERE id=$1 AND space_id=$2
-     AND contract_snapshot_json->>'workspace_merge_change_set_id'<>$3`,[actor.run_id,actor.space_id,id])).rowCount)throw hidden();
-  await db.query('SELECT id FROM execution_workspaces WHERE id=$1 AND space_id=$2 FOR UPDATE',[row.workspace_id,actor.space_id]);
-  const current=(await db.query<{revision:number;generation:number;state:string;source_commit:string|null;base_commit:string|null}>('SELECT revision,generation,state,source_commit,base_commit FROM workspace_change_sets WHERE id=$1 AND space_id=$2 FOR UPDATE',[id,actor.space_id])).rows[0];
-  if(!current)throw hidden();
-  return {...row,...current,access};
- }
- return {...row,access};
-}
-/** A delegated child working in its coordinator's workspace saves (checkpoint)
- * but never prepares, publishes or reconciles the coordinator's batch. */
-export async function refuseSharedDelegatedPublication(db:Queryable,actor:OperationActor,c:{access:string;workspace_id:string},action:string|undefined){
- if(!actor.run_id||c.access!=='own'||action==='checkpoint')return;
- if(await sharedDelegatedBinding(db,actor.run_id,actor.space_id,c.workspace_id))throw workspaceStateRefusal('coordinator_required');
-}
 export function workspaceOperationRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,config?:ServerConfig):OperationRegistration[]{
  const native=config?nativeWorkspaceRegistration(definitions,config):null;
- return [workspaceChangeGetRegistration(definitions),workspaceChangeListRegistration(definitions),workspaceBranchAlignRegistration(definitions),workspaceRetentionRegistration(definitions),...workspaceVerificationRegistrations(definitions),{
+ return [workspaceChangeGetRegistration(definitions),workspaceChangeListRegistration(definitions),workspaceBranchAlignRegistration(definitions),workspaceRetentionRegistration(definitions,config?id=>confirmWorkspaceSource(getDbPool(config.databaseUrl!),id,config.workspaceRoot):undefined),...workspaceVerificationRegistrations(definitions),{
   definition:definitions.get('workspace.change.complete')!,
   ...(native?{async afterCommit(output,actor){wakeJobWorkers();await native.afterCommit?.(output,actor);}}:{}),
   async resolve(db,raw,actor){const input=WorkspaceChangeCompleteInputSchema.parse(raw),c=await authorizedWorkspaceChange(db,input.change_set_id,actor,false,true);return {authority:`workspace:${c.workspace_id}`,targets:{workspace_id:c.workspace_id,change_set_id:c.id},resourceType:'project',resourceId:c.project_id};},
@@ -183,19 +130,30 @@ export function workspaceOperationRegistrations(definitions:ReadonlyMap<string,R
      // controlled integration Job, whose Host finish publishes the recorded chain.
      // Never downgrade it to a squash silently; only an explicit switch of a
      // chain the Host never held is admitted. A rebase is replayed only in an
-     // Agent session, so here it publishes a recorded chain or is refused.
+     // Agent session or an automatic merge, so otherwise it publishes a recorded chain or is refused.
      const admitted=publication?await admitPublicationPlan(db,c,publication,m,actor):null;
      const switched=isPlanSwitch(m,admitted);
-     if(requiresNativePublication(switched?admitted:frozenPublicationPlan(m.detail_json))){
+     // An automatic merge replays its batch again; it does not depend on the chain of the attempt that stopped.
+     const automatic=!actor.run_id&&!switched&&!resolution&&!reconcile_only&&automaticMerge(m.detail_json);
+     if(!reconcile_only&&!automatic&&requiresNativePublication(switched?admitted:frozenPublicationPlan(m.detail_json))){
       const chain=switched?undefined:m.detail_json.publication as {chain_tip?:unknown}|undefined;
       if(typeof chain?.chain_tip!=='string')throw publicationConflict('native_publication_chain_unrecorded');
      }
      const paths=m.detail_json.conflicted_files;
      if((resolution||repair_instruction)&&(m.status!=='conflict'||!Array.isArray(paths)||paths.length===0||paths.length>500||!paths.every(p=>typeof p==='string')))throw new OperationBusinessError('operation_conflict',409,'workspaces');
-     const detail=reconcile_only?{reconcile_only:true}:resolution?{human_resolution:{instruction:resolution,user_id:actor.on_behalf_of_user_id,paths}}
+     // An inconclusive check must not take away the next click's automatic
+     // rebase option. Only a publication retry can use it to run commands.
+     const detail=reconcile_only?{reconcile_only:true,...(automaticMerge(m.detail_json)?{background_merge_auto:true}:{})}:resolution?{human_resolution:{instruction:resolution,user_id:actor.on_behalf_of_user_id,paths}}
       :repair_instruction?{agent_repair:{instruction:repair_instruction,user_id:actor.on_behalf_of_user_id,run_id:actor.run_id,paths}}:{};
-     await db.query(`UPDATE task_merges SET status='queued',revision=revision+1,attempt_id=$2,onto_commit=NULL,task_commit=NULL,resolution_run_id=NULL,detail_json=jsonb_build_object('previous_attempt',attempt_id,'previous_detail',detail_json)||$3::jsonb,updated_at=now() WHERE id=$1`,[m.id,randomUUID(),JSON.stringify({...(switched?switchedPlanDetail(m.detail_json,admitted!,{user_id:actor.on_behalf_of_user_id!,run_id:actor.run_id??null}):frozenPublicationDetail(m.detail_json)),materialization_epoch:(await db.query<{materialization_epoch:number}>('SELECT materialization_epoch FROM execution_workspaces WHERE id=$1',[c.workspace_id])).rows[0]!.materialization_epoch,...detail,...(actor.run_id?{reply_owner_run_id:actor.run_id,verification_request:{run_id:actor.run_id,user_id:actor.on_behalf_of_user_id}}:{})})]);
-     await db.query("UPDATE workspace_change_sets SET state='integrating',revision=revision+1,updated_at=now() WHERE id=$1",[c.id]);
+     await db.query(`UPDATE task_merges SET status='queued',revision=revision+1,attempt_id=$2,onto_commit=NULL,task_commit=NULL,resolution_run_id=NULL,detail_json=jsonb_build_object('previous_attempt',attempt_id,'previous_detail',detail_json)||$3::jsonb,updated_at=now() WHERE id=$1`,[m.id,randomUUID(),JSON.stringify({...(switched?switchedPlanDetail(m.detail_json,admitted!,{user_id:actor.on_behalf_of_user_id!,run_id:actor.run_id??null}):automatic?{...automaticMergeDetail(m.detail_json),...mergeStepsOfClick('system')}:frozenPublicationDetail(m.detail_json)),materialization_epoch:(await db.query<{materialization_epoch:number}>('SELECT materialization_epoch FROM execution_workspaces WHERE id=$1',[c.workspace_id])).rows[0]!.materialization_epoch,...detail,...(actor.run_id?{reply_owner_run_id:actor.run_id,verification_request:{run_id:actor.run_id,user_id:actor.on_behalf_of_user_id}}:{})})]);
+     // A person retrying publication completes the batch as on the original
+     // click. The repair Run may have a binding only to its own later turn.
+     const personalRetry=!actor.run_id&&!reconcile_only&&actor.principal.kind==='user'&&actor.on_behalf_of_user_id===m.requested_by_user_id;
+     await db.query(`UPDATE workspace_change_sets c SET state='integrating',revision=revision+1,
+      completion_basis=CASE WHEN $2::boolean AND EXISTS(SELECT 1 FROM runs preparer
+       WHERE preparer.id=c.completion_basis AND preparer.space_id=c.space_id AND preparer.contract_snapshot_json->>'workspace_merge_change_set_id'=c.id)
+       AND NOT EXISTS(SELECT 1 FROM execution_workspace_runs b WHERE b.change_set_id=c.id AND b.run_id=c.completion_basis)
+       THEN $3::varchar ELSE completion_basis END,updated_at=now() WHERE c.id=$1`,[c.id,personalRetry,`user:${m.requested_by_user_id}`]);
      await new PgJobQueueRepository(db).enqueue({job_type:'task_merge',space_id:actor.space_id,user_id:actor.on_behalf_of_user_id,payload:{merge_id:m.id,workspace_id:c.workspace_id}});
      return {change_set_id:c.id,revision:c.revision+1,state:'integrating',integration_id:m.id};
     }
@@ -245,6 +203,7 @@ export function workspaceOperationRegistrations(definitions:ReadonlyMap<string,R
      await recordRetention(db,w.id,{...await assessWorkspaceRetention(db,w.id)});
     }
     if(m&&publishedWorkspaceState(resultState))await recordWorkspaceLanding(db,m.id);
+    await retirePreverification(db,c.id);
     if(w.head_commit&&(!pendingCheckpoint||deferredProof))await enqueueWorkspaceCleanup(db,w,{id:w.id,generation:w.generation},w.head_commit,true,actor.on_behalf_of_user_id!,undefined,undefined,discard?'now':undefined);
     await refreshWorkspaceLifecycle(db,w.id);
     return {change_set_id:c.id,revision:c.revision+1,state:resultState,integration_id:m?.id??null};

@@ -1,6 +1,10 @@
 import * as readerDocuments from '../src/modules/sources/materialProcessing/documents.js';
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import {
   buildArxivQueryUrl,
   parseArxivFeed,
@@ -12,10 +16,14 @@ import {
 } from "../src/modules/sources/connectors/arxivThrottle.js";
 import { SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
 import { sourceConnectorRegistry } from "../src/modules/sources/catalog/sourceConnectorRegistry.js";
+import { PgSourcesRepository } from "../src/modules/sources/repository.js";
+import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { HttpError } from "../src/modules/routeUtils/common.js";
 import { simplePdfBytes } from "./fixtures/simplePdf.js";
+import { resetTables } from "./support/resetTables.js";
+import { useTestDatabase } from "./support/testDatabase.js";
 import { handleSourceRetrievalTestSql } from "./support/sourceRetrievalTestSql.js";
 
 function config() {
@@ -173,7 +181,7 @@ describe("arXiv polite throttle", () => {
 
 describe("SourceExtractionWorker arXiv HTML-first extraction", () => {
   it("extracts arXiv abs URLs from the HTML rendition first", async () => {
-    const savedDocument = vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash"});
+    const savedDocument = vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash",current:true,access:{type:"source_item",id:"item-1",visibility:"space_shared",access_level:"full",owner_user_id:null}});
     __setArxivThrottleForTests({ sleep: async () => {} });
     const db = new ExtractionDb("extract_text", "https://arxiv.org/abs/2402.08954");
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(
@@ -189,31 +197,33 @@ describe("SourceExtractionWorker arXiv HTML-first extraction", () => {
     expect(savedDocument).toHaveBeenCalledWith(db,expect.objectContaining({document:expect.objectContaining({extraction_method:'structured_html_v1',plain_text:expect.stringContaining('Full paper text.')}),metadata:expect.objectContaining({content_source_format:'html',content_source_url:'https://arxiv.org/html/2402.08954',arxiv_id:'2402.08954'})}));
   });
 
-  const htmlFailure = "HTML fetch failed".padEnd(299, "x");
-  it.each([
-    { reason: "HTTP 404", error: null, expected: "Failed to fetch source URL (404)" },
-    { reason: "a fetch error at the Unicode boundary", error: new Error(htmlFailure + "😀"), expected: htmlFailure },
-  ])("falls back to the PDF rendition after $reason", async ({ error, expected }) => {
-    const savedDocument = vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash"});
+  it("never answers for a named PDF version with anything else when that PDF fails", async () => {
     __setArxivThrottleForTests({ sleep: async () => {} });
-    const db = new ExtractionDb("extract_text", "https://arxiv.org/abs/2402.08954");
-    const fetchMock = vi.spyOn(globalThis, "fetch");
-    if (error) fetchMock.mockRejectedValueOnce(error);
-    else fetchMock.mockResolvedValueOnce(new Response("Not found", { status: 404 }));
-    fetchMock.mockResolvedValueOnce(new Response(simplePdfBytes("Agent Paper PDF"), {
-        status: 200,
-        headers: { "content-type": "application/pdf" },
-      }));
-
+    const db = new ExtractionDb("extract_text", "https://arxiv.org/pdf/2402.08954v1");
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("Not found", { status: 404 }));
     const result = await new SourceExtractionWorker(db, config(), publicAddressGuard).runPendingJob("job-1", "space-1");
+    expect(result.status).toBe("failed");
+    expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(["https://arxiv.org/pdf/2402.08954v1"]);
+    expect(db.calls.some(call => call.sql.includes("INSERT INTO artifacts"))).toBe(false);
+  });
 
-    expect(result.status).toBe("succeeded");
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://arxiv.org/html/2402.08954");
-    expect(String(fetchMock.mock.calls[1]?.[0])).toBe("https://arxiv.org/pdf/2402.08954");
-    const raw = db.calls.find(call=>call.sql.includes("INSERT INTO artifacts"));
-    expect(raw?.sql).toContain("'source_raw_snapshot'");
-    expect(raw?.params[4]).toBe('application/pdf');
-    expect(savedDocument).toHaveBeenCalledWith(db,expect.objectContaining({document:expect.objectContaining({extraction_method:'pdf_text_v1',plain_text:expect.stringContaining('Agent Paper PDF')}),metadata:expect.objectContaining({content_source_format:'pdf',content_source_url:'https://arxiv.org/pdf/2402.08954',fallback_from:'html',fallback_reason:expected,arxiv_id:'2402.08954'})}));
+  it("refuses a redirect from one arXiv version to another", async () => {
+    __setArxivThrottleForTests({ sleep: async () => {} });
+    const db = new ExtractionDb("extract_text", "https://arxiv.org/pdf/2402.08954v1");
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://arxiv.org/pdf/2402.08954v3" } }))
+      .mockResolvedValueOnce(new Response(simplePdfBytes("Version three"), { status: 200, headers: { "content-type": "application/pdf" } }));
+    expect((await new SourceExtractionWorker(db, config(), publicAddressGuard).runPendingJob("job-1", "space-1")).status).toBe("failed");
+    expect(db.calls.find(call => call.sql.includes("SET status = $3"))?.params[5]).toContain("another version");
+  });
+
+  it("refuses to call a page a named version when the final address does not say so", async () => {
+    __setArxivThrottleForTests({ sleep: async () => {} });
+    const db = new ExtractionDb("extract_text", "https://arxiv.org/pdf/2402.08954v1");
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://mirror.example.org/files/paper.pdf" } }))
+      .mockResolvedValueOnce(new Response(simplePdfBytes("Which version"), { status: 200, headers: { "content-type": "application/pdf" } }));
+    expect((await new SourceExtractionWorker(db, config(), publicAddressGuard).runPendingJob("job-1", "space-1")).status).toBe("failed");
+    expect(db.calls.find(call => call.sql.includes("SET status = $3"))?.params[5]).toContain("does not confirm");
+    expect(db.calls.some(call => call.sql.includes("INSERT INTO source_snapshots"))).toBe(false);
   });
 
   it("fails the job with the last meaningful error when every arXiv candidate fails", async () => {
@@ -230,7 +240,7 @@ describe("SourceExtractionWorker arXiv HTML-first extraction", () => {
   });
 
   it("keeps single-fetch behavior for non-arXiv URLs", async () => {
-    const savedDocument = vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash"});
+    const savedDocument = vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash",current:true,access:{type:"source_item",id:"item-1",visibility:"space_shared",access_level:"full",owner_user_id:null}});
     const db = new ExtractionDb("extract_text", "https://example.test/article");
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(
       "<html><body><article><p>Regular article.</p></article></body></html>",
@@ -280,6 +290,8 @@ class ExtractionDb implements Queryable {
     this.calls.push({ sql, params });
     const retrievalResult = handleSourceRetrievalTestSql<Row>(sql, params);
     if (retrievalResult) return retrievalResult;
+    if (sql.includes("WITH raw AS")) return { rows: [] as Row[], rowCount: 0 };
+    if (sql.includes("SELECT id FROM source_items") && sql.includes("FOR UPDATE")) return { rows: [{ id: "item-1" }] as Row[], rowCount: 1 };
     if (sql.includes("SET status = 'running'")) {
       return { rows: [this.jobRow()] as Row[], rowCount: 1 };
     }
@@ -411,3 +423,68 @@ function arxivFeed() {
       </entry>
     </feed>`;
 }
+
+// ── Saved originals (real PostgreSQL and storage) ─────────────────────────────
+
+describe("arXiv originals that are fetched and saved", () => {
+  const db = useTestDatabase(import.meta.filename);
+  const space = randomUUID(), owner = randomUUID();
+  let home: string, config: ReturnType<typeof loadConfig>;
+
+  beforeEach(async () => {
+    await resetTables(db.pool, ["spaces", "users"], { cascade: true });
+    home = await mkdtemp(join(tmpdir(), "arxiv-originals-"));
+    config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home, ARTIFACT_STORAGE_ROOT: join(home, "artifacts") });
+    await seedSpaceOwnerProject(db.pool, { space, owner, project: randomUUID(), spaceType: "team" });
+    __setArxivThrottleForTests({ sleep: async () => {} });
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    __setArxivThrottleForTests(null);
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const thePdf = () => new Response(new Uint8Array(simplePdfBytes("Agent Paper PDF")), { status: 200, headers: { "content-type": "application/pdf" } });
+  const notFound = () => new Response("Not found", { status: 404 });
+
+  /** Saves the address, fetches it with these answers in order, and returns what was asked and captured. */
+  async function capture(address: string, answers: Array<() => Response>) {
+    const { id } = await new PgSourcesRepository(db.pool, config).createManualUrl({ spaceId: space, userId: owner }, { url: address, queue_content: true });
+    const { rows: [job] } = await db.pool.query("SELECT id FROM extraction_jobs WHERE source_item_id = $1", [id]);
+    const fetched = vi.spyOn(globalThis, "fetch").mockImplementation(async () => answers.shift()!());
+    const { status } = await new SourceExtractionWorker(db.pool, config, publicAddressGuard).runPendingJob(job.id, space);
+    const { rows } = await db.pool.query(
+      `SELECT s.snapshot_type, s.metadata_json, a.artifact_type, a.mime_type, a.file_version_id
+         FROM source_snapshots s JOIN artifacts a ON a.id = s.artifact_id WHERE s.source_item_id = $1`, [id]);
+    return { status, asked: fetched.mock.calls.map((call) => String(call[0])), captures: rows };
+  }
+
+  const htmlFailure = "HTML fetch failed".padEnd(299, "x");
+  it.each([
+    { reason: "HTTP 404", first: notFound, expected: "Failed to fetch source URL (404)" },
+    { reason: "a fetch error at the Unicode boundary", first: () => { throw new Error(htmlFailure + "😀"); }, expected: htmlFailure },
+  ])("falls back to the PDF rendition after $reason, saving the original without extracting its text", async ({ first, expected }) => {
+    const { status, asked, captures } = await capture("https://arxiv.org/abs/2402.08954", [first, thePdf]);
+    expect(status).toBe("succeeded");
+    expect(asked).toEqual(["https://arxiv.org/html/2402.08954", "https://arxiv.org/pdf/2402.08954"]);
+    expect(captures).toEqual([expect.objectContaining({
+      snapshot_type: "raw", artifact_type: "source_raw_snapshot", mime_type: "application/pdf", file_version_id: expect.any(String),
+      metadata_json: expect.objectContaining({
+        content_source_format: "pdf", content_source_url: "https://arxiv.org/pdf/2402.08954", fallback_from: "html", fallback_reason: expected, arxiv_id: "2402.08954",
+      }),
+    })]);
+  });
+
+  it("fetches a saved arXiv PDF address as written, version included, before any other rendition", async () => {
+    const { status, asked } = await capture("https://arxiv.org/pdf/2402.08954v1", [thePdf]);
+    expect(status).toBe("succeeded");
+    expect(asked).toEqual(["https://arxiv.org/pdf/2402.08954v1"]);
+  });
+
+  it("keeps an abstract address's version through every fallback", async () => {
+    const { status, asked, captures } = await capture("https://arxiv.org/abs/2402.08954v1", [notFound, thePdf]);
+    expect(status).toBe("succeeded");
+    expect(asked).toEqual(["https://arxiv.org/html/2402.08954v1", "https://arxiv.org/pdf/2402.08954v1"]);
+    expect(captures[0].metadata_json).toMatchObject({ arxiv_id: "2402.08954", arxiv_version: "v1" });
+  });
+});

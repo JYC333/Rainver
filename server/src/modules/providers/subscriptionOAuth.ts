@@ -2,7 +2,7 @@ import type { Queryable } from "../routeUtils/common.js";
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool, type Pool } from "./db.js";
-import { mapProviderRowToDto, type ProviderRow } from "./dbReader.js";
+import { availableModels, mapProviderRowToDto, type ProviderRow } from "./dbReader.js";
 import {
   decryptModelProviderOAuthSecretRefV1,
   encryptModelProviderOAuthSecretRefV1,
@@ -71,17 +71,56 @@ export function parseManagedSubscriptionType(value: string): ManagedSubscription
   return value;
 }
 
+/** The person's own managed subscription Providers of one vendor in one Space, connected or not. */
+const OWN_SUBSCRIPTIONS_SQL = `FROM model_providers p
+        LEFT JOIN credentials c ON c.id=p.credential_id
+       WHERE p.space_id=$1 AND p.owner_user_id=$2 AND p.provider_type=$3
+         AND (c.credential_type='subscription_oauth'
+           OR p.config_json->>'credential_channel'='managed_subscription_oauth')`;
+
+/** `connection` value that adds an account; any other value is the Provider to sign in again. */
+export const NEW_SUBSCRIPTION_CONNECTION = "new";
+
+/**
+ * Refuses a sign-in for a Provider that is not this person's managed
+ * subscription of this vendor in this Space before the vendor is contacted.
+ * The write rechecks it under the row lock (`persistSubscription`).
+ */
+export async function assertManagedSubscriptionTarget(
+  config: ServerConfig,
+  type: ManagedSubscriptionType,
+  spaceId: string,
+  userId: string,
+  connection: string | undefined,
+): Promise<void> {
+  if (connection === undefined || connection === NEW_SUBSCRIPTION_CONNECTION) return;
+  if (!config.databaseUrl) throw new Error("Managed subscription OAuth requires SERVER_DATABASE_URL");
+  const found = await getDbPool(config.databaseUrl).query(
+    `SELECT 1 ${OWN_SUBSCRIPTIONS_SQL} AND p.id=$4`,
+    [spaceId, userId, type, connection],
+  );
+  if (!found.rows.length) throw hidden();
+}
+
+/**
+ * Signs in one account. `connection` names what the sign-in is for: `new`
+ * adds a Provider, a Provider id signs that one in again, and a caller that
+ * names nothing keeps the single-account behaviour (its oldest one, else new).
+ */
 export async function loginManagedSubscription(
   config: ServerConfig,
   type: ManagedSubscriptionType,
   spaceId: string,
   userId: string,
   interaction: ManagedAuthInteraction,
+  connection?: string,
 ): Promise<Record<string, unknown>> {
   if (!config.databaseUrl) throw new Error("Managed subscription OAuth requires SERVER_DATABASE_URL");
   const credential = await (await oauthFlow(type)).login(interaction);
+  interaction.signal?.throwIfAborted();
   const quota = await safeProbeQuota(type, credential);
-  return persistSubscription(config, getDbPool(config.databaseUrl), type, spaceId, userId, credential, quota);
+  interaction.signal?.throwIfAborted();
+  return persistSubscription(config, getDbPool(config.databaseUrl), type, spaceId, userId, credential, quota, connection);
 }
 
 export async function refreshManagedSubscriptionQuota(
@@ -104,8 +143,10 @@ export async function refreshManagedSubscriptionQuota(
     `UPDATE credentials
         SET metadata_json=jsonb_set(COALESCE(metadata_json, '{}'::jsonb), '{quota}', $3::jsonb, true),
             updated_at=$4
-      WHERE id=$1 AND owner_user_id=$2 AND credential_type='subscription_oauth'`,
-    [resolved.credentialId, userId, JSON.stringify(quota), new Date()],
+      WHERE id=$1 AND owner_user_id=$2 AND credential_type='subscription_oauth'
+        -- A sign-in that finished during the read may be another account: its own reading stands.
+        AND metadata_json->>'login_id' IS NOT DISTINCT FROM $5`,
+    [resolved.credentialId, userId, JSON.stringify(quota), new Date(), resolved.loginId],
   );
   return subscriptionProviderDto(pool, spaceId, userId, providerId);
 }
@@ -180,10 +221,11 @@ export function __setManagedSubscriptionRefreshClockForTests(value: (() => numbe
   refreshClock = value ?? (() => Date.now());
 }
 
-type CredentialRow = { credential_id: string; provider_type: string; secret_ref: string; oauth_refresh: OAuthRefreshState | null };
+type CredentialRow = { credential_id: string; login_id: string | null; provider_type: string; secret_ref: string; oauth_refresh: OAuthRefreshState | null };
 async function lockCredential(db: Queryable, spaceId: string, providerId: string, ownerUserId: string | null): Promise<CredentialRow> {
   const row = (await db.query<CredentialRow>(
-    `SELECT c.id AS credential_id,p.provider_type,c.secret_ref,c.metadata_json->'oauth_refresh' AS oauth_refresh
+    `SELECT c.id AS credential_id,p.provider_type,c.secret_ref,c.metadata_json->'oauth_refresh' AS oauth_refresh,
+            c.metadata_json->>'login_id' AS login_id
        FROM model_provider_space_grants g
        JOIN model_providers p ON p.id=g.provider_id
        JOIN credentials c ON c.id=p.credential_id
@@ -224,6 +266,8 @@ export async function resolveManagedSubscriptionCredential(
 ): Promise<{
   type: ManagedSubscriptionType;
   credentialId: string;
+  /** Which sign-in the credential came from; a new one replaces the row's tokens in place. */
+  loginId: string | null;
   credential: ModelProviderOAuthSecretV1;
 }> {
   const masterKey = await loadOrCreateModelProviderApiKeyMasterKey(config.rainverHome);
@@ -246,7 +290,7 @@ export async function resolveManagedSubscriptionCredential(
       if (credential.expires > refreshClock() + REFRESH_EXPIRY_MARGIN_MS) {
         // A state left behind by a credential that was replaced since (a new login) is not this one's.
         if (pending) await writeRefreshState(tx, row.credential_id, null);
-        return { kind: "ready" as const, type, credentialId: row.credential_id, credential };
+        return { kind: "ready" as const, type, credentialId: row.credential_id, loginId: row.login_id, credential };
       }
       const attempt: OAuthRefreshState = {
         state: "in_flight", attempt_id: randomUUID(), from,
@@ -254,9 +298,9 @@ export async function resolveManagedSubscriptionCredential(
         lease_until: new Date(refreshClock() + REFRESH_LEASE_MS).toISOString(),
       };
       await writeRefreshState(tx, row.credential_id, attempt);
-      return { kind: "refresh" as const, type, credentialId: row.credential_id, credential, attempt };
+      return { kind: "refresh" as const, type, credentialId: row.credential_id, loginId: row.login_id, credential, attempt };
     });
-    if (step.kind === "ready") return { type: step.type, credentialId: step.credentialId, credential: step.credential };
+    if (step.kind === "ready") return { type: step.type, credentialId: step.credentialId, loginId: step.loginId, credential: step.credential };
     if (step.kind === "unknown") throw new ManagedSubscriptionRefreshError("subscription_reconnect_required");
     if (step.kind === "wait") {
       if (refreshClock() >= deadline) throw new ManagedSubscriptionRefreshError("subscription_refresh_busy");
@@ -279,7 +323,7 @@ export async function resolveManagedSubscriptionCredential(
     const stored = await settleRefresh(pool, step.credentialId, step.attempt, null, secretRef);
     // Replaced meanwhile (a new login): the new credential is the current one, not this refresh.
     if (!stored) continue;
-    return { type: step.type, credentialId: step.credentialId, credential: refreshed };
+    return { type: step.type, credentialId: step.credentialId, loginId: step.loginId, credential: refreshed };
   }
 }
 
@@ -296,6 +340,44 @@ async function settleRefresh(pool: Pool, credentialId: string, attempt: OAuthRef
   });
 }
 
+interface ExistingSubscription {
+  id: string;
+  name: string;
+  credential_id: string | null;
+  default_model: string | null;
+  capabilities_json: unknown;
+  config_json: Record<string, unknown> | null;
+  secret_ref: string | null;
+}
+
+/** The first name of `base`, `base 2`, `base 3`… none of the person's connections of this vendor carries. */
+function unusedSubscriptionName(base: string, taken: readonly string[]): string {
+  let name = base;
+  for (let n = 2; taken.includes(name); n += 1) name = `${base} ${n}`;
+  return name;
+}
+
+/**
+ * Refuses to put another account behind a connection Agents, tasks and
+ * conversations already chose. Only a definite difference counts: Codex names
+ * its ChatGPT workspace in the credential, Claude names nothing, and a
+ * disconnected connection keeps no credential to compare.
+ */
+function assertSameVendorAccount(secretRef: string | null, next: ManagedOAuthCredential, masterKey: Buffer): void {
+  if (!secretRef) return;
+  let previous: unknown;
+  try {
+    previous = decryptModelProviderOAuthSecretRefV1(secretRef, masterKey).accountId;
+  } catch {
+    return; // An unreadable credential is what a new sign-in repairs.
+  }
+  if (typeof previous === "string" && previous && typeof next.accountId === "string" && next.accountId && previous !== next.accountId) {
+    throw new ProviderCommandValidationError(
+      "You signed in to a different account than this connection uses. Nothing changed. Add it as another account, or disconnect this one first.",
+    );
+  }
+}
+
 async function persistSubscription(
   config: ServerConfig,
   pool: Pool,
@@ -304,6 +386,7 @@ async function persistSubscription(
   userId: string,
   credential: ManagedOAuthCredential,
   quota: QuotaResult,
+  connection?: string,
 ): Promise<Record<string, unknown>> {
   const definition = subscriptionDefinition(type);
   const masterKey = await loadOrCreateModelProviderApiKeyMasterKey(config.rainverHome);
@@ -317,17 +400,26 @@ async function persistSubscription(
     // writes, or nothing (credential, Provider, grant) is written.
     await assertCurrentActor(client, sessionActor({ spaceId, userId }), true);
     if (!(await isInstanceAdminIn(client, config, userId))) throw hidden();
-    const existing = await client.query<{ id: string; credential_id: string | null }>(
-      `SELECT p.id,p.credential_id FROM model_providers p
-        LEFT JOIN credentials c ON c.id=p.credential_id
-        WHERE p.space_id=$1 AND p.owner_user_id=$2 AND p.provider_type=$3
-          AND (c.credential_type='subscription_oauth'
-            OR p.config_json->>'credential_channel'='managed_subscription_oauth')
-        ORDER BY p.created_at ASC LIMIT 1 FOR UPDATE OF p`,
-      [spaceId, userId, type],
-    );
-    providerId = existing.rows[0]?.id ?? randomUUID();
-    const credentialId = existing.rows[0]?.credential_id ?? randomUUID();
+    // One account write at a time per person, Space and vendor: names stay distinct across processes.
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [`managed-subscription:${spaceId}:${userId}:${type}`]);
+    const adding = connection === NEW_SUBSCRIPTION_CONNECTION;
+    const existing = adding ? undefined : (await client.query<ExistingSubscription>(
+      `SELECT p.id,p.name,p.credential_id,p.default_model,p.capabilities_json,p.config_json,c.secret_ref ${OWN_SUBSCRIPTIONS_SQL}
+         AND ($4::text IS NULL OR p.id=$4)
+       ORDER BY p.created_at ASC, p.id ASC LIMIT 1 FOR UPDATE OF p`,
+      [spaceId, userId, type, connection ?? null],
+    )).rows[0];
+    if (connection !== undefined && !adding && !existing) throw hidden();
+    if (connection !== undefined && existing) assertSameVendorAccount(existing.secret_ref, credential, masterKey);
+    providerId = existing?.id ?? randomUUID();
+    const credentialId = existing?.credential_id ?? randomUUID();
+    const name = existing?.name ?? unusedSubscriptionName(definition.name, (await client.query<{ name: string }>(
+      `SELECT p.name ${OWN_SUBSCRIPTIONS_SQL}`, [spaceId, userId, type],
+    )).rows.map((row) => row.name));
+    // Signing in again renews the credential, not the choices made on this connection:
+    // its name and default model stay, and its model list only gains the current ones.
+    const defaultModel = existing?.default_model || definition.defaultModel;
+    const models = [...new Set([...availableModels(existing?.capabilities_json), defaultModel, ...definition.models])];
     const now = new Date();
     await client.query(
       `INSERT INTO credentials
@@ -335,20 +427,20 @@ async function persistSubscription(
        VALUES ($1,$2,$3,$4,'subscription_oauth',$5,'[]'::jsonb,$6::jsonb,$7,$7)
        ON CONFLICT (id) DO UPDATE SET credential_type='subscription_oauth',secret_ref=EXCLUDED.secret_ref,
          metadata_json=EXCLUDED.metadata_json,owner_user_id=EXCLUDED.owner_user_id,updated_at=EXCLUDED.updated_at`,
-      [credentialId, spaceId, userId, `${definition.name} OAuth`, secretRef, JSON.stringify({ quota }), now],
+      [credentialId, spaceId, userId, `${definition.name} OAuth`, secretRef, JSON.stringify({ quota, login_id: randomUUID() }), now],
     );
     await client.query(
       `INSERT INTO model_providers
         (id,space_id,owner_user_id,name,provider_type,base_url,default_model,enabled,
          credential_id,network_profile_id,capabilities_json,config_json,created_at,updated_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,true,$8,NULL,$9::jsonb,$10::jsonb,$11,$11)
-       ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,base_url=EXCLUDED.base_url,
+       ON CONFLICT (id) DO UPDATE SET base_url=EXCLUDED.base_url,
          default_model=EXCLUDED.default_model,enabled=true,credential_id=EXCLUDED.credential_id,
          capabilities_json=EXCLUDED.capabilities_json,config_json=EXCLUDED.config_json,
          updated_at=EXCLUDED.updated_at`,
-      [providerId, spaceId, userId, definition.name, type, definition.baseUrl,
-        definition.defaultModel, credentialId, JSON.stringify({ models: definition.models }),
-        JSON.stringify({ credential_channel: "managed_subscription_oauth" }), now],
+      [providerId, spaceId, userId, name, type, definition.baseUrl,
+        defaultModel, credentialId, JSON.stringify({ models }),
+        JSON.stringify({ ...existing?.config_json, credential_channel: "managed_subscription_oauth" }), now],
     );
     await client.query(
       `INSERT INTO model_provider_space_grants

@@ -1,3 +1,4 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,7 +11,7 @@ import { inquiryRetrievalAdapter } from "../src/modules/inquiry/retrievalAdapter
 import { InquiryThreadService } from "../src/modules/inquiry/threadService.js";
 import { KnowledgePromotionCandidateService } from "../src/modules/knowledgePromotion/candidateService.js";
 import { PgProjectRepository } from "../src/modules/projects/repository.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import { authorizeRunCommand, authorizeRunResume } from "../src/modules/runs/runCommandAuthority.js";
@@ -303,7 +304,7 @@ describe("Role granting (real Postgres)", () => {
       .rejects.toMatchObject({ statusCode: 403 });
     await expect(projects.addMember(admin, PROJECT, { user_id: OWNER, role: "viewer" }))
       .rejects.toMatchObject({ statusCode: 403 });
-    await expect(projects.removeMember(admin, PROJECT, OWNER)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(projects.removeMember(admin, PROJECT, OWNER, endProjectDataConsents)).rejects.toMatchObject({ statusCode: 403 });
     expect(await projects.addMember(admin, PROJECT, { user_id: OTHER, role: "viewer" }))
       .toMatchObject({ role: "viewer" });
     expect(await projects.addMember(owner, PROJECT, { user_id: OTHER, role: "owner" }))

@@ -1,3 +1,5 @@
+import {verificationCommandArgv} from '../runs/verification/commandArgv.js';
+import type {ConversationMergeConfig} from '@rainver/protocol';
 import { PROJECT_FOLDER_SCHEMAS, type RegisteredSystemActionDefinition } from '@rainver/protocol';
 import type { ServerConfig } from '../../config.js';
 import type { OperationRegistration } from '../systemActions/operations/types.js';
@@ -10,7 +12,7 @@ import {lockProjectFileDraftQuota} from './draftRepository.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import {PROJECT_FOLDER_FORGET_JOB} from './forgetWorkspaceJob.js';
 import {closeFailedFolderSave,FolderIoRefusal} from './ioIntentRepository.js';
-type Input = { project_id: string; folder_id: string; location_id?: string; validation_recipe_id?: string | null; workspace_location_id?:string|null;draft_id?:string;draft_version?:number;intent_id?:string };
+type Input = { conversation_merge_json?:ConversationMergeConfig|null; project_id: string; folder_id: string; location_id?: string; validation_recipe_id?: string | null; workspace_location_id?:string|null;draft_id?:string;draft_version?:number;intent_id?:string };
 export function projectFolderRegistrations(definitions: ReadonlyMap<string, RegisteredSystemActionDefinition>, config: ServerConfig): OperationRegistration[] {
   return Object.keys(PROJECT_FOLDER_SCHEMAS).map(id => ({
     definition: definitions.get(id)!, successStatus: id === 'project.folder.execution_config.create' ? 201 : 200,
@@ -37,6 +39,14 @@ export function projectFolderRegistrations(definitions: ReadonlyMap<string, Regi
         await lockProjectFileDraftQuota(db,actor.space_id,user);
         await db.query('SELECT id FROM project_file_drafts WHERE id=$1 AND space_id=$2 AND project_folder_id=$3 AND owner_user_id=$4 FOR UPDATE',[input.draft_id,actor.space_id,input.folder_id,user]);
       }
+      if(input.conversation_merge_json!==undefined&&(actor.run_id||actor.principal.kind!=='user'))throw hidden();
+      if(input.conversation_merge_json){
+        const policy=input.conversation_merge_json;
+        if([...policy.affected_commands,...policy.full_commands].some(cmd=>!verificationCommandArgv(cmd)))throw new OperationBusinessError('operation_invalid_input',422,'project_folders');
+        if(!(await db.query(`SELECT 1 FROM workspace_locations l JOIN hosts h ON h.id=l.execution_host_id
+          WHERE l.id=$1 AND l.space_id=$2 AND l.project_folder_id=$3 AND l.status='active' AND h.status<>'revoked'
+          AND (h.kind<>'remote' OR h.owner_user_id=$4) FOR SHARE OF l,h`,[policy.location_id,actor.space_id,input.folder_id,user])).rowCount)throw hidden();
+      }
       if(input.location_id){
         const location=(await db.query<{execution_host_id:string}>('SELECT execution_host_id FROM workspace_locations WHERE id=$1 AND space_id=$2 AND project_folder_id=$3',[input.location_id,actor.space_id,input.folder_id])).rows[0];
         if(!location)throw hidden();
@@ -49,7 +59,7 @@ export function projectFolderRegistrations(definitions: ReadonlyMap<string, Regi
     },
     async authorizeResult(db, raw, actor){const result=raw as {space_id:string;project_id:string;folder_id:string};if(result.space_id!==actor.space_id)throw hidden();await assertProjectWriterForMutation(db,actor.space_id,result.project_id,actor.on_behalf_of_user_id!);},
     async execute(db,raw,actor){
-      const input=raw as Input,body=raw as Record<string,unknown>,identity={spaceId:actor.space_id,userId:actor.on_behalf_of_user_id!},folders=new PgProjectFolderRepository(db,config),configs=new ProjectFolderExecutionConfigRepository(db);
+      const input=raw as Input,body:Record<string,unknown>=input.conversation_merge_json?{...input,conversation_merge_json:{config:input.conversation_merge_json,user_id:actor.on_behalf_of_user_id}}:raw as Record<string,unknown>,identity={spaceId:actor.space_id,userId:actor.on_behalf_of_user_id!},folders=new PgProjectFolderRepository(db,config),configs=new ProjectFolderExecutionConfigRepository(db);
       let targetId=input.folder_id;
       switch(id){
         case 'project.folder.draft.upsert':{

@@ -1,3 +1,6 @@
+import { assertDomainRunDispatch, assertKnowledgeExtractionRunDispatch } from "./executionPolicyRuntime.js";
+import type { RunExecutionAuthorization, RunExecutionCandidate } from "./executionAuthorization.js";
+import { executionTaskId, taskMergeIdOf } from "./taskWorktreeContract.js";
 import { hasPendingRoomPrompt, hostThreadDispatchInputs } from "../hosts/threadDispatchInputs.js";
 import { ResumeCheckBusy } from "./resumeCheck.js";
 import { RevokedResumeResourceError } from "../runtimeContext/resumedResources.js";
@@ -23,7 +26,9 @@ import type {
 import { RETRIEVAL_INTENT_MAX_CHARS } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
-import { dispatchInstallation, executeRemoteHostCliAdapter, executionTaskId, taskMergeIdOf, withTaskWorktree, type RemoteHostCliAdapterDeps } from "./remoteHostCliAdapter.js";
+import { observingWaitOf } from "./observingWait.js";
+import { appendRunInterimReply } from "./chatTurnFinalizer.js";
+import { dispatchInstallation, executeRemoteHostCliAdapter, withTaskWorktree, type RemoteHostCliAdapterDeps } from "./remoteHostCliAdapter.js";
 import { taskWorkspaceFor, type TaskBranchRecord, type TaskRunSettlerPort } from "./taskRunSettlement.js";
 import { PgHostThreadEventRepository, createSerializedThreadEventSink } from "../hosts/threadEventRepository.js";
 import { serializeCalls } from "../routeUtils/common.js";
@@ -31,7 +36,7 @@ import { AgentGroupRunLifecycleProjector } from "../agentGroups/lifecycleProject
 import type { CliProcessRegistry } from "./localCliExecution.js";
 import { PgRunRepository } from "./repository.js";
 import { RunExecutionControl } from "./executionControl.js";
-import { EXECUTION_CONTROLLER_LOST, TASK_DRY_RUN_UNSUPPORTED } from "./retryPolicy.js";
+import { EXECUTION_CONTROLLER_LOST, SUBSCRIPTION_QUOTA_EXHAUSTED, TASK_DRY_RUN_UNSUPPORTED } from "./retryPolicy.js";
 import { runAssignedTask } from "./runAssignedTask.js";
 import { JobDeferredError } from "../jobs/handlerRegistry.js";
 import { dispatchesToHostDaemon } from "./runRemoteness.js";
@@ -104,11 +109,14 @@ import type {
 } from "./verification/index.js";
 import { assembleRunInputEnvelope } from "./runInputEnvelope.js";
 import { interruptedUsage, usageCheckpointSink } from "./interruptedUsage.js";
+import { interruptedSession, sessionCheckpointSink } from "./sessionCheckpoint.js";
+import type { InterruptionReason } from "./runInterruption.js";
 import { withCliUsageDiagnostics } from "./cliUsageDiagnostics.js";
 import {
   createRunInvocationAttemptLifecycle,
   type RunInvocationAttemptLifecycle,
 } from "./runtimeContextAttempts.js";
+import { readerQuestionOf } from "./readerQuestionContract.js";
 import { publishChatTextDelta } from "../streaming/conversationDeltaBus.js";
 import {
   RunExchangeManager,
@@ -119,7 +127,8 @@ import {
   recordUsageObservation,
 } from "../usage/service.js";
 import type { UsageObservation } from "../usage/types.js";
-import { mergeRunQuota } from "../hosts/usageService.js";
+import { mergeRunQuota, refreshHostUsage } from "../hosts/usageService.js";
+import { RUNTIME_ACCOUNT_VERIFICATION_REQUIRED } from "../runtimeAdapters/acpFailure.js";
 import { redactEvidenceText } from "./evidenceRedaction.js";
 import { resolveExecutionHost } from "./executionHostResolution.js";
 import { finalizedForPostRun } from "./finalizationOutcome.js";
@@ -147,18 +156,7 @@ export interface RunExecutionRepositoryPort {
     pendingRoomPrompt?: boolean;
     required_sandbox_level?: string | null;
   }): Promise<RunExecutionClaim>;
-  checkRunExecutionAuthorization?(run: Pick<
-    RunRecord,
-    | "space_id"
-    | "instructed_by_user_id"
-    | "project_id"
-    | "project_folder_id"
-    | "run_group_id"
-  >): Promise<{
-    allowed: boolean;
-    error_code?: string;
-    error_message?: string;
-  }>;
+  checkRunExecutionAuthorization?(run: RunExecutionCandidate): Promise<RunExecutionAuthorization>;
   checkRunDispatchContract(run: Pick<RunRecord, "space_id" | "id" | "root_run_id" | "contract_snapshot_json">): Promise<{
     allowed: boolean;
     error_code?: string;
@@ -188,12 +186,16 @@ export interface RunExecutionRepositoryPort {
   }): Promise<RunRecord | null>;
   appendRunEvent(input: RunEventInput): Promise<unknown>;
   /** Optional: only a Host-thread Run that parks mid-turn needs it. */
+  /** Returns a Run woken for a person's message to its wait (`agentGroups/observingWait.ts`). */
+  parkObservingRunAgain?(run: RunRecord, input: { answered: boolean; paused_at: string }): Promise<"waiting" | null>;
   recordParkedHostThreadSession?(input: {
     run_id: string;
     space_id: string;
     vendor_session_id: string;
     /** The nonce of the launch that reported it, as the adapter's result names it. */
     launch_id?: string | null;
+    /** Set when the attempt was interrupted (`runInterruption.ts`): the Run is still running, not parked. */
+    interrupted?: { reason: InterruptionReason; context_window: { used: number; size: number } | null } | null;
   }): Promise<void>;
   /**
    * The Run's own event history. Optional because only the terminal-status
@@ -799,6 +801,13 @@ export class RunOrchestrationService {
             }
           } catch { /* A failed measurement must not prevent stop settlement. */ }
         }
+        if (run.status === "running" && run.host_task_thread_id && this.config.databaseUrl && interruptedAttemptNumber !== null) {
+          // Only what the lost launch itself had saved says which session it was in; its result never arrives here.
+          const session = await interruptedSession(getDbPool(this.config.databaseUrl), {
+            spaceId: run.space_id, runId: run.id, number: interruptedAttemptNumber,
+          }).catch(() => null);
+          if (session) await this.recordInterruptedSessionBestEffort(run, EXECUTION_CONTROLLER_LOST, session);
+        }
         throw new RunPreparationError(EXECUTION_CONTROLLER_LOST, "The previous worker lost this Run's execution controller; its Host attempt has stopped.");
       }
       if (run.mode === "dry_run" && run.run_type === "agent" && recordValue(recordValue(run.contract_snapshot_json).source).kind === "task") {
@@ -935,10 +944,9 @@ export class RunOrchestrationService {
           error: dispatchContract.error_message ?? "Run contract rejected dispatch.",
         };
       }
-      await (await import('../sources/index.js')).assertMaterialProcessingDispatch(this.config,run);
-      await (await import('../informationDigest/briefing/settlement.js')).assertBriefingDispatch(this.config, run);
-      await (await import('../prompts/reading/dispatch.js')).assertReadingDispatch(this.config,run);
-      await (await import('../knowledgePromotion/extractionDispatch.js')).assertKnowledgeExtractionDispatch(this.config,run);
+      await assertDomainRunDispatch(this.config, run);
+      await assertKnowledgeExtractionRunDispatch(this.config,run);
+      await (await import('./closedAnswerRun.js')).assertClosedAnswerMayStart(this.config, run);
       // Workspace deferral is queued admission, before attempts or delegation
       // state advance. Never roll an already-started Run back to queued.
       const executionPort = await this.resolveExecutionPort(routedRun);
@@ -1056,7 +1064,7 @@ export class RunOrchestrationService {
           : {}),
         runtime_event_sink: serializedRuntimeEventSink,
         run_attempt_number: runAttemptNumber,
-        ...(isChatTurnRun(effectiveRun)
+        ...(isChatTurnRun(effectiveRun) || readerQuestionOf(effectiveRun)
           ? { text_delta_sink: (delta: string) => publishChatTextDelta(effectiveRun.id, delta) }
           : {}),
       };
@@ -1103,10 +1111,9 @@ export class RunOrchestrationService {
         },
       });
 
-      await (await import('../sources/index.js')).assertMaterialProcessingDispatch(this.config,effectiveRun);
-      await (await import('../informationDigest/briefing/settlement.js')).assertBriefingDispatch(this.config, effectiveRun);
-      await (await import('../prompts/reading/dispatch.js')).assertReadingDispatch(this.config,effectiveRun);
-      await (await import('../knowledgePromotion/extractionDispatch.js')).assertKnowledgeExtractionDispatch(this.config,effectiveRun);
+      await assertDomainRunDispatch(this.config, effectiveRun);
+      await assertKnowledgeExtractionRunDispatch(this.config,effectiveRun);
+      await (await import('./closedAnswerRun.js')).assertClosedAnswerMayStart(this.config, effectiveRun);
       preparedRuntime = await this.prepareRuntimeContext(
         effectiveRun,
         effectiveInput,
@@ -1142,10 +1149,9 @@ export class RunOrchestrationService {
       let workspaceReply:((gate:{allowed:boolean;reason?:string;deadline_signal?:AbortSignal})=>Promise<RunAdapterResultEnvelope>)|undefined;
       let adapterResult: RunAdapterResultEnvelope;
       try {
-        await (await import('../sources/index.js')).assertMaterialProcessingDispatch(this.config,effectiveRun);
-        await (await import('../informationDigest/briefing/settlement.js')).assertBriefingDispatch(this.config, effectiveRun);
-      await (await import('../prompts/reading/dispatch.js')).assertReadingDispatch(this.config,effectiveRun);
-      await (await import('../knowledgePromotion/extractionDispatch.js')).assertKnowledgeExtractionDispatch(this.config,effectiveRun);
+        await assertDomainRunDispatch(this.config, effectiveRun);
+      await assertKnowledgeExtractionRunDispatch(this.config,effectiveRun);
+      await (await import('./closedAnswerRun.js')).assertClosedAnswerMayStart(this.config, effectiveRun);
         adapterResult = await this.invokeAdapter(
           effectiveRun,
           {
@@ -1226,7 +1232,15 @@ export class RunOrchestrationService {
       const executionIdentity = input.job_id ?? step?.id ?? effectiveRun.id;
       let completedAt = adapterResult.completed_at ?? new Date().toISOString();
       let adapterTerminalStatus = terminalStatusFromAdapter(adapterResult);
-      const currentAfterAdapter = await this.repository.getRun(running.space_id, running.id);
+      let currentAfterAdapter = await this.repository.getRun(running.space_id, running.id);
+      // Woken for a person's message only: the Run still waits for its delegated Agents.
+      if (currentAfterAdapter?.status === "running" && await this.repository.parkObservingRunAgain?.(currentAfterAdapter, {
+        answered: adapterResult.success, paused_at: new Date().toISOString() })) {
+        currentAfterAdapter = await this.repository.getRun(running.space_id, running.id);
+      }
+      if (observingWaitOf(effectiveRun) && adapterResult.success && currentAfterAdapter?.status === "waiting_for_dependency") {
+        await this.postObservingAnswer(effectiveRun, adapterResult.output_text);
+      }
       if(workspaceReply&&currentAfterAdapter&&['waiting_for_review','waiting_for_dependency'].includes(currentAfterAdapter.status)&&preparedRuntime.invocation_delivery&&preparedRuntime.invocation_attempts){await preparedRuntime.invocation_attempts.acknowledge(preparedRuntime.invocation_delivery,adapterResult);await preparedRuntime.invocation_attempts.finalize(preparedRuntime.invocation_delivery,adapterResult.error_code??null);}
       // A parked turn is not a free turn. The ACP prompt that produced the
       // delegation or the authorization request spent tokens before the Run
@@ -1249,6 +1263,13 @@ export class RunOrchestrationService {
             launch_id: stringConfigValue(recordValue(adapterResult.metadata_json).launch_id) ?? null,
           });
         }
+      }
+      if (currentAfterAdapter?.status === "running" && adapterResult.error_code === SUBSCRIPTION_QUOTA_EXHAUSTED) {
+        const metadata = recordValue(adapterResult.metadata_json);
+        await this.recordInterruptedSessionBestEffort(running, SUBSCRIPTION_QUOTA_EXHAUSTED, {
+          session_id: stringConfigValue(metadata.external_session_id), launch_id: stringConfigValue(metadata.launch_id),
+          context_window: recordValue(adapterResult.output_json).context_window,
+        });
       }
       if ((currentAfterAdapter?.status === "waiting_for_review" || currentAfterAdapter?.status === "waiting_for_dependency")
         && recordValue(adapterResult.metadata_json).execution_workspace && this.config.databaseUrl) {
@@ -1770,6 +1791,17 @@ export class RunOrchestrationService {
           );
         }
       }
+    }
+  }
+
+  /** What a woken coordinator told the person is said in the conversation now, not folded into the work of a turn that goes on. */
+  private async postObservingAnswer(run: RunRecord, text: string | null | undefined): Promise<void> {
+    if (!text?.trim() || !run.session_id || !run.agent_id || !this.config.databaseUrl) return;
+    try {
+      await appendRunInterimReply(getDbPool(this.config.databaseUrl), {
+        space_id: run.space_id, session_id: run.session_id, sender_agent_id: run.agent_id, run_id: run.id, content: text.trim() });
+    } catch (error) {
+      process.stderr.write(`[runs] a waiting coordinator's answer could not be posted for ${run.id}: ${errorMessage(error)}\n`);
     }
   }
 
@@ -2621,9 +2653,15 @@ export class RunOrchestrationService {
             ? usageCheckpointSink(getDbPool(this.config.databaseUrl), {
                 spaceId: run.space_id, runId: run.id, number: input.run_attempt_number,
               }) : undefined,
+          session_checkpoint_sink: this.config.databaseUrl && input.run_attempt_number && threadId
+            ? sessionCheckpointSink(getDbPool(this.config.databaseUrl), {
+                spaceId: run.space_id, runId: run.id, number: input.run_attempt_number,
+              }) : undefined,
           thread_event_sink: threadEvents
             ? createSerializedThreadEventSink(threadEvents, threadId!, run.id, input.run_attempt_number ?? null)
             : undefined,
+          // A question about a PDF has no thread, and what it says live is kept nowhere.
+          text_delta_sink: readerQuestionOf(run) ? input.text_delta_sink : undefined,
           process_registry: this.adapters.processRegistry,
           workspace: input.execution_port.workspace,
           workspace_access: input.execution_port.workspaceAccess,
@@ -3026,6 +3064,30 @@ export class RunOrchestrationService {
     };
   }
 
+  /**
+   * Keep the session an attempt was in when it was interrupted, for the
+   * attempt the Supervisor may queue behind it (`runInterruption.ts`). Losing
+   * the record costs that attempt its session, not the Run: it then starts a
+   * fresh one.
+   */
+  private async recordInterruptedSessionBestEffort(run: RunRecord, reason: InterruptionReason, from: {
+    session_id: string | null; launch_id: string | null; context_window: unknown;
+  }): Promise<void> {
+    if (!from.session_id || !run.host_task_thread_id) return;
+    const { used, size } = recordValue(from.context_window);
+    try {
+      await this.repository.recordParkedHostThreadSession?.({
+        run_id: run.id,
+        space_id: run.space_id,
+        vendor_session_id: from.session_id,
+        launch_id: from.launch_id,
+        interrupted: { reason, context_window: typeof used === "number" && typeof size === "number" ? { used, size } : null },
+      });
+    } catch (error) {
+      console.warn(`[runs] interrupted session not recorded for ${run.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private async recordLocalCliUsageBestEffort(
     run: RunRecord,
     adapterResult: RunAdapterResultEnvelope,
@@ -3092,6 +3154,11 @@ export class RunOrchestrationService {
     const snapshot = recordValue(run.runtime_profile_snapshot_json);
     const hostId = stringConfigValue(snapshot.execution_host_id);
     const installation = stringConfigValue(snapshot.runtime_installation);
+    if (hostId && installation && adapterResult.error_code === RUNTIME_ACCOUNT_VERIFICATION_REQUIRED) {
+      // The Host reads the vendor's link; from then on automatic choice leaves this account out. The Run does not wait.
+      void refreshHostUsage(getDbPool(this.config.databaseUrl), hostId, adapterResult.runtime_key, installation).catch(() => undefined);
+      return;
+    }
     const rateLimitType = stringConfigValue(quota.rate_limit_type);
     if (!hostId || !installation || !rateLimitType
       || typeof quota.utilization !== "number" || typeof quota.resets_at !== "number") {

@@ -14,9 +14,7 @@ import {
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
-import { projectFolders } from "./projectFolders.js";
-import { workspaceLocations } from "./workspaceLocations.js";
+import { projectFolders, projects, workspaceLocations } from "./coreSchemaTables.js";
 
 /**
  * The one live recovery row for a human File-page edit. The Folder and its

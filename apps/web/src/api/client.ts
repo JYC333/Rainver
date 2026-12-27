@@ -1,6 +1,7 @@
 /** Public API facade. Transport and domain implementations live in their owning modules. */
 export { setSpaceContext, ApiRequestError, refusalCode, refusalMetadata } from './transport'
 export type { RequestOptions } from './transport'
+export { allSpacesApi } from './allSpaces'
 export { agentAttentionApi, homeApi, meApi, spaceEgressApi } from './attention'
 export { conversationInputApi, followTurn, isTurnStreamInterruption, readTurnReply, streamTurnParts, sessionsApi, TurnReplyRefusedError } from './conversation'
 export {
@@ -52,7 +53,11 @@ export type {
 } from './hosts'
 export { captureApi, activityApi, captureFilingApi } from './capture'
 export { readerApi } from './reader'
+export { readerFilesApi } from './readerFiles'
+export { readerQuestionsApi } from './readerQuestions'
+export { readingNotesApi } from './readingNotes'
 export { projectsApi } from './projects'
+export { workDocsApi } from './workDocs'
 export { inquiryApi, experimentsApi, knowledgePromotionApi, projectReviewApi, decisionCasesApi, learningApi } from './inquiry'
 export type { InquiryDeltaBrief, KnowledgePromotionCandidate, ProjectReviewSession, DecisionCase } from './inquiry'
 export { projectResearchApi, researchDiscoveryApi, runtimeContextApi } from './research'

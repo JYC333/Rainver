@@ -1,5 +1,13 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as pdfExtract from "../src/modules/sources/pdfExtract.js";
+import { savePdfVersion } from "./support/savedPdf.js";
+import { fixtureServerGuard } from "./support/outboundGuard.js";
+import { simplePdfBytes } from "./fixtures/simplePdf.js";
+import { startMockUpstream } from "./support/mockUpstream.js";
 import { randomUUID } from "node:crypto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { retainReaderBody } from "./support/readingMaterial.js";
 import { resetTables } from "./support/resetTables.js";
@@ -15,13 +23,14 @@ import {
 } from "../src/modules/sources/postProcessing/repository.js";
 import type { CredentialSpendBasis } from "../src/modules/policy/credentialSpend.js";
 import { withQueryableTransaction } from "../src/modules/routeUtils/common.js";
-import { PgArtifactRepository } from "../src/modules/artifacts/repository.js";
+import { PgArtifactFileReader } from "../src/modules/artifacts/fileReader.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { registerSourcePostProcessingHandler } from "../src/modules/sources/postProcessing/job.js";
 import type { SourceConnectionRow } from "../src/modules/sources/sourceRepositoryRows.js";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import type { ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { SourcePostProcessingService } from "../src/modules/sources/postProcessing/service.js";
 import { SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
 import { PgSourcesRepository } from "../src/modules/sources/repository.js";
@@ -41,6 +50,10 @@ const CONNECTION = "44444444-4444-4444-8444-444444444444";
 
 
 const db = useTestDatabase(import.meta.filename);
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 beforeEach(async () => {
   if (!db.available) return;
@@ -292,8 +305,8 @@ describe("source post-processing repository (real Postgres)", () => {
       }],
     );
     const extraction = vi.spyOn(
-      SourceExtractionWorker.prototype as unknown as { executeTextExtraction: () => Promise<void> },
-      "executeTextExtraction",
+      SourceExtractionWorker.prototype as unknown as { executeItemFetch: () => Promise<{ pdf: boolean }> },
+      "executeItemFetch",
     ).mockImplementationOnce(async () => {
       mergedJobIds = await repo().queueFullTextExtractionForItems({
         spaceId: SPACE,
@@ -303,6 +316,7 @@ describe("source post-processing repository (real Postgres)", () => {
           source_post_processing_followups: [appended],
         },
       });
+      return { pdf: false };
     });
     try {
       const worker = new SourceExtractionWorker(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
@@ -393,6 +407,39 @@ describe("source post-processing repository (real Postgres)", () => {
     } finally {
       collect.mockRestore();
       create.mockRestore();
+    }
+  });
+
+  it("starts no automatic deep analysis of a rule whose Project was archived since its parent run: no batch is collected and nothing runs", async () => {
+    if (!db.available) return;
+    const item = await seedItem("Deep candidate", new Date().toISOString());
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+      name: "Deep rule", triggerType: "schedule",
+      triggerConfig: normalizeTriggerConfig({cron: "0 9 * * *", timezone: "UTC"}, "schedule"),
+      inputConfig: normalizeInputConfig({deep_analysis: {enabled: true}}), actions: normalizeActions(null), createdByUserId: OWNER,
+    });
+    const stored = (await repo().getRule(SPACE, rule.id))!;
+    const parent = await repo().createRun({
+      spaceId: SPACE, ruleId: rule.id, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+      triggeredByUserId: OWNER, triggerType: "schedule", inputItemIds: [item], inputEvidenceIds: [],
+      cursorBefore: null, cursorAfter: null,
+    });
+    await db.pool.query("UPDATE projects SET status='archived' WHERE id=$1", [PROJECT]);
+    const service = new SourcePostProcessingService(db.pool, loadConfig({SERVER_DATABASE_URL: db.connectionUri}));
+    const collect = vi.spyOn(PgSourcePostProcessingRepository.prototype, "collectInputBatch");
+    const create = vi.spyOn(PgRunRepository.prototype, "createQueuedRun");
+    try {
+      await expect(service.runDeepAnalysisForItems({
+        spaceId: SPACE, ruleId: rule.id, itemIds: [item], actorUserId: null, sourceRunId: parent.id,
+        followup: {channelId: CONNECTION, fingerprint: sourceRuleExecutionFingerprint(stored)},
+      })).resolves.toBeNull();
+      expect(collect).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      collect.mockRestore();
+      create.mockRestore();
+      await db.pool.query("UPDATE projects SET status='active' WHERE id=$1", [PROJECT]);
     }
   });
 
@@ -1117,6 +1164,101 @@ describe("source post-processing repository (real Postgres)", () => {
       expect((await repo().getRule(SPACE, rule.id))?.cursor_json ?? null).toBeNull();
     });
 
+  it.each(["readable", "scan"] as const)("prepares the saved PDF's text only for a run that requires it, and never gives the text it replaced (%s)", async (kind) => {
+    if (!db.available) return;
+    const home = await mkdtemp(join(tmpdir(), "post-processing-pdf-"));
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home, ARTIFACT_STORAGE_ROOT: join(home, "artifacts") });
+    const item = await seedItem("Relevant paper", "2026-07-01T00:00:00.000Z");
+    await db.pool.query("UPDATE source_connections SET capture_policy='extract_text',policy_json=policy_json||'{\"retention_policy\":\"full_text\"}'::jsonb WHERE id=$1", [CONNECTION]);
+    await retainReaderBody(db.pool, { space: SPACE, owner: OWNER, item, text: "First edition text" });
+    await savePdfVersion(db.pool, config.artifactStorageRoot, item, "Second edition text");
+    const given: string[] = [];
+    const execute = vi.spyOn(SourcePostProcessingService.prototype as unknown as { createAndExecuteAgentRun: (input: { instruction: string }) => Promise<unknown> }, "createAndExecuteAgentRun")
+      .mockImplementation(async (input) => { given.push(input.instruction); throw new Error("stopped after the input"); });
+    const parse = vi.spyOn(pdfExtract, "extractPdfReaderContent");
+    if (kind === "scan") parse.mockRejectedValue(new Error("no text layer"));
+    try {
+      for (const content_source of ["prefer_extracted_text_for_candidates", "require_extracted_text_for_candidates", "prefer_extracted_text_for_candidates"]) {
+        const rule = await repo().createRule({
+          spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: null, name: content_source, triggerType: "manual",
+          triggerConfig: normalizeTriggerConfig(null, "manual"), inputConfig: normalizeInputConfig({ content_source }),
+          actions: normalizeActions({ batch_digest: true }), createdByUserId: OWNER,
+        });
+        const run = await new SourcePostProcessingService(db.pool, config).runRuleNow({ spaceId: SPACE, userId: OWNER }, CONNECTION, rule.id);
+        if (given.length === 1 && content_source.startsWith("prefer")) expect(parse).not.toHaveBeenCalled();
+        if (kind === "scan" && content_source.startsWith("require")) expect(run.error_json).toMatchObject({ error_message: expect.stringContaining("no text layer") });
+      }
+    } finally { execute.mockRestore(); parse.mockRestore(); await rm(home, { recursive: true, force: true }); }
+    expect(given).toHaveLength(kind === "scan" ? 2 : 3);
+    for (const [at, instruction] of given.entries()) {
+      expect(instruction).not.toContain("First edition text");
+      // Asked for by nobody yet, or a scan: the item's abstract, said to be that.
+      expect(instruction).toContain(kind === "scan" || at === 0 ? "Extracted text: (not available)" : "Extracted text: Second edition text");
+    }
+  });
+
+  it.each([["prefer_extracted_text", "saved"], ["prefer_extracted_text", "to fetch"], ["prefer_extracted_text", "undeclared"], ["require_extracted_text", "saved"], ["require_extracted_text", "to fetch"]] as const)("sends a PDF without text on to deep analysis by the rule's source (%s, %s)", async (content_source, state) => {
+    if (!db.available) return;
+    const home = await mkdtemp(join(tmpdir(), "post-processing-deep-"));
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home, ARTIFACT_STORAGE_ROOT: join(home, "artifacts") });
+    const item = await seedItem("Relevant paper", "2026-07-01T00:00:00.000Z");
+    await db.pool.query("UPDATE source_connections SET capture_policy='extract_text',policy_json=policy_json||'{\"retention_policy\":\"full_text\"}'::jsonb WHERE id=$1", [CONNECTION]);
+    const upstream = await startMockUpstream((_request, response) => { response.writeHead(200, { "content-type": "application/pdf" }); response.end(simplePdfBytes("A scan")); });
+    if (state === "saved") await savePdfVersion(db.pool, config.artifactStorageRoot, item, "A scan");
+    else await db.pool.query("UPDATE source_items SET source_uri=$2,canonical_uri=$2 WHERE id=$1", [item, `${upstream.baseUrl}/${state === "undeclared" ? "paper?file=scan.pdf" : "scan.pdf"}`]);
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: null, name: content_source, triggerType: "manual", triggerConfig: normalizeTriggerConfig(null, "manual"),
+      inputConfig: normalizeInputConfig({ deep_analysis: { enabled: true, content_source, trigger_relevance: ["relevant"], min_confidence: 0 } }),
+      actions: normalizeActions({ batch_digest: true }), createdByUserId: OWNER,
+    });
+    const agentRunId = randomUUID();
+    await seedRun(db.pool, { id: agentRunId, space: SPACE, owner: OWNER, agent: randomUUID(), version: randomUUID() });
+    await db.pool.query("UPDATE runs SET status='succeeded',output_json=$2::jsonb WHERE id=$1", [agentRunId, JSON.stringify({ schema_version: "run_output.v1", result: { output_text: JSON.stringify({
+      schema: "source_post_processing.result.v1", digest_markdown: "# Digest",
+      item_decisions: [{ source_item_id: item, relevance: "relevant", confidence: 0.9, reason: "Match.", matched_context_refs: [] }] }) } })]);
+    const agentRun = (await db.pool.query("SELECT * FROM runs WHERE id=$1", [agentRunId])).rows[0];
+    const execute = vi.spyOn(SourcePostProcessingService.prototype as unknown as { createAndExecuteAgentRun: () => Promise<unknown> }, "createAndExecuteAgentRun").mockResolvedValue(agentRun);
+    const parse = vi.spyOn(pdfExtract, "extractPdfReaderContent").mockRejectedValue(new Error("no text layer"));
+    const deep = async () => (await db.pool.query("SELECT payload_json FROM jobs WHERE payload_json->>'phase'='deep_analysis'")).rows;
+    try {
+      expect((await new SourcePostProcessingService(db.pool, config).runRuleNow({ spaceId: SPACE, userId: OWNER }, CONNECTION, rule.id)).status).toBe("succeeded");
+      const jobs = (await db.pool.query("SELECT id,metadata_json FROM extraction_jobs WHERE source_item_id=$1", [item])).rows;
+      if (content_source === "require_extracted_text" && state === "to fetch") {
+        // Requiring the text still fetches the PDF and asks for it.
+        expect(jobs).toHaveLength(1); expect(jobs[0].metadata_json).toMatchObject({ text_requested: true, text_requesters: [OWNER] }); expect(await deep()).toEqual([]);
+        return;
+      }
+      if (state === "undeclared") {
+        // Nothing says this address is a PDF: it is fetched as any page is.
+        expect(jobs).toHaveLength(1); expect(jobs[0].metadata_json).not.toHaveProperty("text_requested");
+        // Someone else's request for the text joins the fetch and fails: the follow-up goes on all the same, once.
+        await new PgSourcesRepository(db.pool, config).itemAction({ spaceId: SPACE, userId: OWNER }, item, { action: "extract_text" });
+        const { SourceExtractionWorker } = await import("../src/modules/sources/extractionWorker.js");
+        expect((await new SourceExtractionWorker(db.pool, config, fixtureServerGuard).runPendingJob(jobs[0].id, SPACE)).status).toBe("succeeded");
+        expect(parse).toHaveBeenCalledTimes(1);
+        expect(await deep()).toEqual([{ payload_json: expect.objectContaining({ source_item_ids: [item] }) }]);
+        return;
+      }
+      if (content_source === "prefer_extracted_text") {
+        // No text is taken or fetched for a preference, saved PDF or not; the follow-up goes on with the abstract now.
+        expect(upstream.requests).toHaveLength(0);
+        expect(jobs).toEqual([]); expect(parse).not.toHaveBeenCalled();
+        expect(await deep()).toEqual([{ payload_json: expect.objectContaining({ source_item_ids: [item] }) }]);
+        return;
+      }
+      expect(jobs).toHaveLength(1); expect(jobs[0].metadata_json).toMatchObject({ stored_original: true, text_requesters: [OWNER] });
+      // A fetch wanted meanwhile is a job of its own and leaves this one local.
+      const connection = (await db.pool.query("SELECT * FROM source_connections WHERE id=$1", [CONNECTION])).rows[0];
+      await repo().queueFullTextExtractionWithCoverage({ spaceId: SPACE, connection, itemIds: [item], metadata: { source: "test" } });
+      const after = (await db.pool.query("SELECT id,metadata_json FROM extraction_jobs WHERE source_item_id=$1", [item])).rows;
+      expect(after).toHaveLength(2); expect(after).toContainEqual(jobs[0]);
+      const { SourceExtractionWorker } = await import("../src/modules/sources/extractionWorker.js");
+      expect((await new SourceExtractionWorker(db.pool, config).runPendingJob(jobs[0].id, SPACE)).status).toBe("failed");
+      expect((await db.pool.query("SELECT error_message FROM extraction_jobs WHERE id=$1", [jobs[0].id])).rows[0].error_message).toContain("no text layer");
+      expect(await deep()).toEqual([]);
+    } finally { await upstream.close(); execute.mockRestore(); parse.mockRestore(); await rm(home, { recursive: true, force: true }); }
+  });
+
   it("runs a time-window rule once per drain, since its batch does not move", async () => {
     if (!db.available) return;
     const item = await seedItem("Today's paper", new Date().toISOString());
@@ -1697,7 +1839,7 @@ describe("source post-processing repository (real Postgres)", () => {
     expect(readableDecision.reason).toBe("Strong match.");
     const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
     const service = new SourcePostProcessingService(db.pool, config);
-    const artifactRepo = new PgArtifactRepository(db.pool, config);
+    const artifactRepo = new PgArtifactFileReader(db.pool, config);
     const reader = { spaceId: SPACE, userId: OTHER };
     expect((await artifactRepo.getVisible(SPACE, OTHER, digestArtifactId, true, null, false))?.content).toContain("strong match");
     expect((await artifactRepo.exportVisible(SPACE, OTHER, digestArtifactId))?.body).toBeTruthy();
@@ -2175,13 +2317,10 @@ describe("source post-processing repository (real Postgres)", () => {
     await repo().recordRuleRun(SPACE, rule.id);
     expect((await slot()).next_run_at!.toISOString()).toBe(at);
     vi.useFakeTimers({ toFake: ["Date"], now: new Date(Date.parse(at) + 1000) });
-    try {
-      expect(await enqueueDueSourcePostProcessingRules(config)).toBe(1);
-      expect((await slot()).next_run_at).toBeNull();
-      expect(await enqueueDueSourcePostProcessingRules(config)).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(await enqueueDueSourcePostProcessingRules(config)).toBe(1);
+    expect((await slot()).next_run_at).toBeNull();
+    expect(await enqueueDueSourcePostProcessingRules(config)).toBe(0);
+    vi.useRealTimers();
     expect(await jobs()).toBe(2);
   });
 

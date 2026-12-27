@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Archive, FolderMinus, Trash2 } from 'lucide-react'
+import { Archive, FileX, FolderMinus, Trash2 } from 'lucide-react'
 import { useAppTranslation } from '../../../i18n'
 
 export interface TreeContextMenuPosition {
@@ -22,11 +22,13 @@ interface TreeContextMenuProps {
    */
   onRemovePlacement?: () => void
   removePlacementLabel?: string
+  /** Mark a Project work document as deprecated. Absent for every other note. */
+  onDeprecate?: () => void
 }
 
 export function TreeContextMenu({
   label, archiveLabel, deleteLabel, position, onClose, onArchive, onDelete,
-  onRemovePlacement, removePlacementLabel,
+  onRemovePlacement, removePlacementLabel, onDeprecate,
 }: TreeContextMenuProps) {
   const { t } = useAppTranslation()
   useEffect(() => {
@@ -86,6 +88,16 @@ export function TreeContextMenu({
           className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-accent focus:bg-accent focus:outline-none"
         >
           <FolderMinus className="size-4" /> {removePlacementLabel ?? t('knowledge_ui.tree.remove_from_folder')}
+        </button>
+      )}
+      {onDeprecate && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => { onClose(); onDeprecate() }}
+          className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-accent focus:bg-accent focus:outline-none"
+        >
+          <FileX className="size-4" /> {t('work_docs.deprecate')}
         </button>
       )}
       <button

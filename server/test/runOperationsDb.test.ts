@@ -6,7 +6,7 @@ import {seedRun,seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {loadConfig} from '../src/config.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {runsModule} from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {linkProposalOperation} from './support/linkedProposalOperation.js';
 import {insertProposalRow} from '../src/modules/proposals/reviewPackets.js';

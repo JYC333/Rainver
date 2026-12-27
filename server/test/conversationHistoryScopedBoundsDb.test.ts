@@ -1,3 +1,5 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -16,7 +18,7 @@ import type { Queryable } from '../src/modules/routeUtils/common.js'
 import { PgRunRepository, type AgentRunRecord } from '../src/modules/runs/repository.js'
 import { withRunToolRequest } from '../src/modules/runs/runToolRequest.js'
 import { __setConversationHistoryLimitsForTests, HistoryBusy, registerConversationHistoryExecutors } from '../src/modules/sessions/conversationHistorySystemActionExecutors.js'
-import { egressSettingsFence } from '../src/modules/agents/personalModelSources.js'
+import { egressSettingsFence } from "../src/modules/agents/sourceSpaceEgress.js";
 import { CliAgentToolTransport } from '../src/modules/runs/cliToolTransport.js'
 import { dispatchRunTool } from '../src/modules/runs/runToolService.js'
 import { PgSessionRepository } from '../src/modules/sessions/repository.js'
@@ -44,7 +46,7 @@ async function scene() {
   await db.pool.query('UPDATE spaces SET created_by_user_id=$1 WHERE id=$2', [owner, space])
   const home = mkdtempSync(join(tmpdir(), 'history-bounds-'))
   onTestFinished(() => rmSync(home, { recursive: true, force: true }))
-  const config = { ...loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), rainverHome: home }
+  const config = runtimeConfig({ ...loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), rainverHome: home })
   await updateSpaceRetrievalSettings(db.pool, space, { external_egress_enabled: true })
   const session = (await new PgSessionRepository(db.pool).createSession(space, owner, { title: 'Private chat' }))!
   const repo = new PgKnowledgeRepository(db.pool), person = { spaceId: space, userId: owner }
@@ -94,7 +96,7 @@ async function scene() {
 /** Counts the statements a judgement issues through `db`. */
 function counting(db: Queryable) {
   const counter = { n: 0, query: ((sql: string, params?: readonly unknown[]) => { counter.n++; return db.query(sql, params) }) as Queryable['query'] }
-  return counter
+  return composeDatabaseReadPort(counter)
 }
 
 it('judges only the scoped Runs a search can return, and sees a revoked Note grant on the next call', async (ctx) => {

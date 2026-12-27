@@ -8,7 +8,7 @@ import {
   briefingWorld, manual, output, outputValue,
 } from "./support/briefingFixture.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { informationDigestModule } from "../src/modules/informationDigest/index.js";
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 
 import { personalBriefingScope } from "../src/modules/informationDigest/briefing/personalScope.js";
 import { InformationBriefingService } from "../src/modules/informationDigest/briefing/service.js";
@@ -17,7 +17,7 @@ import { buildManifest } from "../src/modules/informationDigest/briefing/manifes
 import { BRIEFING_LIMITS, type BriefingCandidate } from "../src/modules/informationDigest/briefing/contract.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { PostRunFinalizationService } from "../src/modules/runs/finalizationService.js";
-import { runSettlement } from "../src/modules/runs/runSettlement.js";
+import { runSettlement } from "../src/composition/runSettlement.js";
 import { PgAutomationRepository } from "../src/modules/automations/repository.js";
 import { automationTargetHandlerRegistry } from "../src/modules/automations/targetRegistry.js";
 import { registerInformationDigestAutomationTarget } from "../src/modules/informationDigest/automationTarget.js";

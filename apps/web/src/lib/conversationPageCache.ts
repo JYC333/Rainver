@@ -2,13 +2,13 @@ import type { RoomMessage } from '../types/api'
 import { registerInMemoryResidue, sessionEpoch } from './sessionResidue'
 
 /**
- * The latest message page of a few recently read Room conversations, held in
+ * The latest message page of a few recently read conversations, held in
  * this tab's memory only — never in browser storage — so a revisit can paint
  * before the full page read returns.
  *
  * An entry is a display hint, never authority. A cached page is shown only
  * after a fresh, scoped server read of the same conversation succeeded and
- * reported the same newest message (`ConversationSurface`). It is replaced
+ * reported the same newest message. It is replaced
  * by the authoritative page, and dropped on an access refusal, a known
  * access change, logout, a 401 or another tab's logout.
  */
@@ -28,7 +28,8 @@ export type ConversationPageScope = {
   readOnly: boolean
 }
 
-export type CachedConversationPage = { items: RoomMessage[]; hasOlder: boolean; newest: string | null }
+export type CachedConversationPage = { items: RoomMessage[]; hasOlder: boolean; newest: string | null
+  /** Which Runs of the page were delegated work, whose replies are not messages of the transcript. */ delegatedRunIds?: string[] }
 
 /** Taken when a read starts; a store or display after any later invalidation is refused. */
 export type ConversationPageTicket = { epoch: number; generation: number }
@@ -95,6 +96,12 @@ export function isCurrentConversationPageTicket(ticket: ConversationPageTicket):
   return ticket.epoch === sessionEpoch() && ticket.generation === generation
 }
 
+/** Schedule a parallel recheck without decoding or promoting a page before authorization. */
+export function hasConversationPage(scope: ConversationPageScope): boolean {
+  const entry = entries.get(keyOf(scope))
+  return !!entry && Date.now() - entry.storedAt < CONVERSATION_PAGE_CACHE_MAX_AGE_MS
+}
+
 /** A fresh copy of the cached latest page, or null when absent, expired or from an earlier sign-in. */
 export function readConversationPage(scope: ConversationPageScope, now = Date.now()): CachedConversationPage | null {
   pruneExpired(now)
@@ -115,7 +122,7 @@ export function readConversationPage(scope: ConversationPageScope, now = Date.no
  */
 export function storeConversationPage(
   scope: ConversationPageScope,
-  page: { items: readonly RoomMessage[]; hasOlder: boolean },
+  page: { items: readonly RoomMessage[]; hasOlder: boolean; delegatedRunIds?: readonly string[] },
   ticket: ConversationPageTicket,
   now = Date.now(),
 ): boolean {
@@ -126,7 +133,7 @@ export function storeConversationPage(
     scheduleCleanup(now)
     return false
   }
-  const json = JSON.stringify({ items: page.items, hasOlder: page.hasOlder })
+  const json = JSON.stringify({ items: page.items, hasOlder: page.hasOlder, delegatedRunIds: page.delegatedRunIds })
   const bytes = encoder.encode(json).byteLength
   if (bytes > CONVERSATION_PAGE_CACHE_MAX_ENTRY_BYTES) {
     scheduleCleanup(now)

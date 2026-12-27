@@ -2,7 +2,7 @@ import { pgTable, varchar, text, jsonb, timestamp, uniqueIndex, foreignKey, chec
 import { sql } from 'drizzle-orm';
 import { spaces } from './spaces.js';
 import { users } from './auth.js';
-import { proposals } from './proposals.js';
+import { proposals } from "./coreSchemaTables.js";
 export const codePatchDecisions = pgTable('code_patch_decisions', {
   id: varchar({
     length: 36

@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectPulse from '../ProjectPulse'
 import { projectsApi } from '../../../api/client'
 import type { ProjectBoard, ProjectOverview } from '../../../types/api'
+import { fakeProjectStream } from '../../../test/projectStream'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
 const space = vi.hoisted(() => ({ type: 'team' }))
@@ -12,7 +13,7 @@ vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({ activeSpaceId: 'space-1', userId: 'user-1', spaces: [{ id: 'space-1', name: 'Mine', type: space.type, role: 'owner' }] }),
 }))
 vi.mock('../../../api/client', () => ({
-  projectsApi: { streamUpdates:vi.fn(()=>new Promise<void>(()=>{})), getMovingCards: vi.fn(), getBoard: vi.fn(), conversations: vi.fn(), updates: vi.fn() },
+  projectsApi: { streamUpdates:vi.fn(()=>new Promise<void>(()=>{})), getMovingCards: vi.fn(), getTasksAhead: vi.fn(), conversations: vi.fn(), updates: vi.fn() },
   inquiryApi: { adoptAdvice: vi.fn() },
 }))
 
@@ -65,7 +66,7 @@ function renderPulse(over: ProjectOverview | null = overview) {
 beforeEach(() => {
   vi.clearAllMocks()
   space.type = 'team'
-  vi.mocked(projectsApi.getBoard).mockResolvedValue(board)
+  vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards: board.cards, more_ahead: false })
   vi.mocked(projectsApi.conversations).mockResolvedValue({ items: [] } as never)
   vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: [board.cards[0]] })
   vi.mocked(projectsApi.updates).mockResolvedValue({
@@ -82,11 +83,10 @@ beforeEach(() => {
 
 describe('Project Pulse', () => {
   it('re-reads on a Project event without navigating',async()=>{
-    let changed:(frame:{type:'changed'})=>void=()=>{}
-    vi.mocked(projectsApi.streamUpdates).mockImplementation(async(_project,emit)=>{changed=emit;await new Promise<void>(()=>{})})
+    const stream=fakeProjectStream(projectsApi.streamUpdates)
     renderPulse()
     await waitFor(()=>expect(projectsApi.getMovingCards).toHaveBeenCalledTimes(1))
-    changed({type:'changed'})
+    stream.say('changed')
     await waitFor(()=>expect(projectsApi.getMovingCards).toHaveBeenCalledTimes(2))
   })
 
@@ -238,7 +238,7 @@ describe('Project Pulse', () => {
     const tomorrow = new Date(Date.now() + 86_400_000)
     const mine = { kind: 'user', id: 'user-1', display_name: 'Me' }
     const card = (id: string, title: string, fields = {}) => ({ ...board.cards[0], id, title, responsible: mine, active_run_count: 0, ...fields })
-    vi.mocked(projectsApi.getBoard).mockResolvedValue({ ...board, cards: [card('task-1', 'Ship release', { due_at: tomorrow.toISOString() }), card('task-soon', 'Book the room', { due_at: tomorrow.toISOString() }), card('task-mine', 'Write the outline')] } as never)
+    vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards: [card('task-1', 'Ship release', { due_at: tomorrow.toISOString() }), card('task-soon', 'Book the room', { due_at: tomorrow.toISOString() }), card('task-mine', 'Write the outline')] } as never)
     vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: [card('task-1', 'Ship release'), card('task-soon', 'Book the room'), card('task-mine', 'Write the outline')] } as never)
     renderPulse({ ...overview, attention: [{ ...overview.attention[1], source_type: 'task', source_id: 'task-1' }] } as ProjectOverview)
     expect(within(await screen.findByTestId('overview-schedule')).getByText('Book the room')).toBeInTheDocument()
@@ -267,7 +267,7 @@ describe('Project Pulse', () => {
       view.unmount()
     }
     const tomorrow = new Date(Date.now() + 86_400_000)
-    vi.mocked(projectsApi.getBoard).mockResolvedValue({ ...board, cards: [{ ...board.cards[0], id: 'task-real', title: 'Send the survey', active_run_count: 0, due_at: tomorrow.toISOString() }] } as never)
+    vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards: [{ ...board.cards[0], id: 'task-real', title: 'Send the survey', active_run_count: 0, due_at: tomorrow.toISOString() }] } as never)
     vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: [] })
     renderPulse()
     const schedule = await screen.findByTestId('overview-schedule')
@@ -286,8 +286,8 @@ describe('Project Pulse', () => {
       { ...board.cards[0], id: 'task-idle', title: 'Book the room', active_run_count: 0, due_at: inDays(2) },
       { ...board.cards[0], id: 'task-today', title: 'Check the links', responsible: mine, due_at: new Date().toISOString() },
     ]
-    vi.mocked(projectsApi.getBoard).mockResolvedValue({ ...board, cards } as never)
-    vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: cards.map(({ id, title, responsible, active_run_count }) => ({ id, title, responsible, active_run_count })) } as never)
+    vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards } as never)
+    vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: cards.map(({ id, title, due_at, responsible, active_run_count }) => ({ id, title, due_at, responsible, active_run_count })) } as never)
     renderPulse({ ...overview, attention: [] } as ProjectOverview)
     const row = within(await screen.findByTestId('pulse-in-progress')).getByRole('listitem')
     expect(row).toHaveTextContent(/^Render the atlas.*Research specialist.*Running.*Due \w{3}, /)
@@ -297,8 +297,46 @@ describe('Project Pulse', () => {
     for (const card of cards) expect(screen.getAllByText(card.title)).toHaveLength(1)
   })
 
+  it('dates an item that needs attention and says it is running from the item alone, whatever else could be read', async () => {
+    vi.mocked(projectsApi.getTasksAhead).mockRejectedValue(new Error('boom'))
+    renderPulse({ ...overview, attention: [{ ...overview.attention[1], source_type: 'task', source_id: 'task-1', reason: 'overdue', due_at: '2026-08-20T00:00:00.000Z', due_date_only: true, active_run_count: 1 }] } as ProjectOverview)
+    await screen.findByRole('alert')
+    expect(screen.getByTestId('attention-gate')).toHaveTextContent(/Ship release.*Aug 20.*Running/)
+  })
+
+  it('asks for the seven days of whoever is looking, and again when their day changes', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: new Date(2026, 11, 24, 23, 59, 30) })
+    try {
+      const stream = fakeProjectStream(projectsApi.streamUpdates)
+      renderPulse()
+      await act(() => vi.advanceTimersByTimeAsync(1000))
+      stream.say('ready')
+      await act(() => vi.advanceTimersByTimeAsync(1000))
+      expect(projectsApi.getTasksAhead).toHaveBeenLastCalledWith('project-1', { first_day: '2026-12-24', last_day: '2026-12-30',
+        starts_at: new Date(2026, 11, 24).toISOString(), ends_at: new Date(2026, 11, 31).toISOString() })
+      const asked = vi.mocked(projectsApi.getTasksAhead).mock.calls.length
+      await act(() => vi.advanceTimersByTimeAsync(60_000))
+      expect(vi.mocked(projectsApi.getTasksAhead).mock.calls.length).toBe(asked + 1)
+      expect(projectsApi.getTasksAhead).toHaveBeenLastCalledWith('project-1', expect.objectContaining({ first_day: '2026-12-25', last_day: '2026-12-31', ends_at: new Date(2027, 0, 1).toISOString() }))
+    } finally { vi.useRealTimers() }
+  })
+
+  it('says so when more is due than it was given, with the way to the rest', async () => {
+    const cards = [{ ...board.cards[0], active_run_count: 0, due_at: new Date(Date.now() + 2 * 86_400_000).toISOString() }]
+    vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: [] })
+    vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards, more_ahead: true } as never)
+    const cut = renderPulse()
+    const schedule = within(await screen.findByTestId('overview-schedule'))
+    expect(schedule.getByText(/More tasks are due in the next seven days than are listed here/)).toBeVisible()
+    expect(schedule.getByRole('link', { name: 'Open the Board' })).toHaveAttribute('href', '/spaces/space-1/projects/project-1/board')
+    cut.unmount()
+    vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards, more_ahead: false } as never)
+    renderPulse()
+    expect(await screen.findByTestId('overview-schedule')).not.toHaveTextContent('More tasks are due')
+  })
+
   it('still says a dated Task is running when the moving list could not be read', async () => {
-    vi.mocked(projectsApi.getBoard).mockResolvedValue({ ...board, cards: [{ ...board.cards[0], due_at: new Date(Date.now() + 2 * 86_400_000).toISOString() }] } as never)
+    vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards: [{ ...board.cards[0], due_at: new Date(Date.now() + 2 * 86_400_000).toISOString() }] } as never)
     vi.mocked(projectsApi.getMovingCards).mockRejectedValue(new Error('boom'))
     renderPulse()
     expect(await screen.findByTestId('overview-schedule')).toHaveTextContent(/Run the depth repair.*Running/)
@@ -306,7 +344,7 @@ describe('Project Pulse', () => {
 
   it('offers the weekly review in an empty Project, beside one with no updates, and after the updates read failed', async () => {
     const review = () => screen.findByRole('button', { name: 'This week’s review' })
-    vi.mocked(projectsApi.getBoard).mockResolvedValue({ ...board, cards: [] })
+    vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards: [], more_ahead: false })
     vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: [] })
     vi.mocked(projectsApi.updates).mockResolvedValue({ items: [], next_cursor: null, viewer_can_write: true })
     const empty = renderPulse({ ...overview, attention: [] } as ProjectOverview)
@@ -336,7 +374,7 @@ describe('Project Pulse', () => {
   })
 
   it('offers a next step while the Project holds nothing', async () => {
-    vi.mocked(projectsApi.getBoard).mockResolvedValue({ ...board, cards: [] })
+    vi.mocked(projectsApi.getTasksAhead).mockResolvedValue({ cards: [], more_ahead: false })
     vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: [] })
     vi.mocked(projectsApi.updates).mockResolvedValue({ items: [], next_cursor: null, viewer_can_write: true })
     renderPulse({ ...overview, attention: [] } as ProjectOverview)

@@ -1,3 +1,5 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectMonitoringConfig } from '@rainver/protocol';
@@ -34,7 +36,7 @@ const hourly = (): ProjectMonitoringConfig => ({ ...scope(), agent_id: writerAge
   schedule: { digest_time: '07:00', recent_window_candidates: 100, collection: { kind: 'interval', every_minutes: 60 } } });
 const propose = async (key: string, cfg: ProjectMonitoringConfig = daily()) =>
   await service().propose(as(writer), project, { config: cfg, expected_active_version_id: null, idempotency_key: key, create_new: true }) as Proposed;
-const apply = () => new PgProposalApplyService(config());
+const apply = () => new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
 /** The history import the Project owner approves first, as the Proposals page does. */
 async function approveHistory(proposalId: string) {
   const deps = (await db.pool.query<{ id: string }>(`SELECT id FROM proposals WHERE id=(SELECT payload_json->>'history_proposal_id' FROM proposals WHERE id=$1) AND status='pending'`, [proposalId])).rows;
@@ -100,7 +102,7 @@ describe('Approving a monitoring rechecks its proposer\'s own access to another 
       await offerSource({ grant_id: grant.grant_id, expected_revision: grant.revision, member_scope: 'selected', member_user_ids: [other] });
     }],
     ['left by the proposer', async () => offerSource(), async () => {
-      await new PgProjectRepository(db.pool).removeMember(identity, project, writer);
+      await new PgProjectRepository(db.pool).removeMember(identity, project, writer, endProjectDataConsents);
     }],
   ])('leaves a monitoring proposed within the offer pending when the offer is %s before approval', async (_case, offer, change) => {
     if (!db.available) return;

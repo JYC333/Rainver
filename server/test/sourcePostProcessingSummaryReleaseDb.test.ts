@@ -3,7 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import type { ServerConfig } from "../src/config.js";
+import { loadRuntimeConfig } from "./support/runtimeConfig.js";
 import { sharedHostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import { RuntimeContextPolicyRepository } from "../src/modules/policy/runtimeContextPolicyRepository.js";
 import { projectRetrievalRegistry } from "../src/modules/projects/retrievalAdapter.js";
@@ -100,7 +101,7 @@ async function world(summaryConsent: Record<string, unknown> = {}) {
   await new RuntimeContextPolicyRepository(db.pool).write({ spaceId: space, userId: owner }, "space", space, {
     base_version_id: null, policy: { constraints: {}, preferences: {} }, reason: "Synthetic post-processing policy",
   });
-  config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "internal-token", RAINVER_HOME: home });
+  config = loadRuntimeConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "internal-token", RAINVER_HOME: home });
   host = new SyntheticAcpHost(sharedHostConnectionRegistry, hostId, () => ({ text: DIGEST })).connect();
 
   // The rule's own Source: open to every Agent, so the batch itself may always be sent.

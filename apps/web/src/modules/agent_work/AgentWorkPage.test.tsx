@@ -1,10 +1,11 @@
+import { clearConversationPageCache, conversationPageCacheStats, conversationPageTicket, storeConversationPage } from '../../lib/conversationPageCache'
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentAttentionStreamFrame, AgentWorkItem } from '@rainver/protocol'
+import type { AgentAttentionStreamFrame, AgentWorkItem, ConversationStatusPage } from '@rainver/protocol'
 import { agentAttentionApi, agentsApi, authorizationRequestsApi, projectsApi, roomsApi, runsApi, sessionsApi, ApiRequestError } from '../../api/client'
 import { useConversationScope } from '../conversation/ConversationScope'
 import { deferred, page, run, turn, work, workRun } from './fixtures.test-support'
@@ -14,10 +15,10 @@ import i18n from '../../i18n'
 
 vi.mock('../../api/client', async original => {
   const actual = await original<typeof import('../../api/client')>()
-  return { ...actual, queryOperation: vi.fn(async () => ({ status: 'succeeded', data: { items: [], has_more: false } })), agentAttentionApi: { list: vi.fn(), item: vi.fn(), setReadState: vi.fn(), recordViews: vi.fn(), stream: vi.fn(), snapshot: vi.fn() },
+  return { ...actual, queryOperation: vi.fn(async () => ({ status: 'succeeded', data: { items: [], has_more: false } })), agentAttentionApi: { conversationStatuses: vi.fn(), list: vi.fn(), item: vi.fn(), setReadState: vi.fn(), recordViews: vi.fn(), stream: vi.fn(), snapshot: vi.fn() },
     runsApi: { get: vi.fn(), turn: vi.fn(), artifacts: vi.fn(), authorizationRequests: vi.fn(), requestStop: vi.fn(), resume: vi.fn(), abandon: vi.fn() },
     authorizationRequestsApi: { approve: vi.fn(), reject: vi.fn() },
-    roomsApi: { get: vi.fn() },
+    roomsApi: { get: vi.fn(), messages: vi.fn(async () => ({ items: [] })) },
     agentsApi: { get: vi.fn(), conversationBackends: vi.fn() },
     sessionsApi: { messages: vi.fn() },
     projectsApi: { ...actual.projectsApi, list: vi.fn() },
@@ -29,8 +30,11 @@ const membership = vi.hoisted(() => {
   return { standard, spaces: standard }
 })
 vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: null, preferredSpaceId: 'space-a', spaces: membership.spaces }) }))
+/** The conversation is a part of its own, whose code may not have downloaded. */
+const part = vi.hoisted(() => ({ failure: undefined as Error | undefined }))
 // Exercise the workbench's display contract independently of Room's own covered sender.
 vi.mock('../conversation/ConversationSurface', () => ({ ConversationSurface: (props: { spaceId: string; pendingControls?: import('react').ReactNode; onMessagesDisplayed?: (ids: string[]) => void; onReadError?: (error: unknown) => void }) => {
+  if (part.failure) throw part.failure
   const scope = useConversationScope()
   const [shown, setShown] = useState(false)
   useEffect(() => { if (shown) props.onMessagesDisplayed?.(['message-b']) }, [shown, props.onMessagesDisplayed])
@@ -55,7 +59,8 @@ vi.mock('../conversation/ConversationExecutionPreflight', () => ({ ConversationE
 
 let streamSink: (frame: AgentAttentionStreamFrame) => void
 function Probe() { const location = useLocation(); return <span data-testid="location">{location.pathname}</span> }
-function renderPage(path = '/agent-work') { return render(<MemoryRouter initialEntries={[path]} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}><AgentAttentionProvider userId="user"><AgentWorkPage /><Probe /></AgentAttentionProvider></MemoryRouter>) }
+function pageAt(path = '/agent-work') { return <MemoryRouter initialEntries={[path]} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}><AgentAttentionProvider userId="user"><AgentWorkPage /><Probe /></AgentAttentionProvider></MemoryRouter> }
+function renderPage(path = '/agent-work') { return render(pageAt(path)) }
 /** Pick an option in the shared Select: open the labelled trigger, then click the option. */
 function choose(label: string, option: string) {
   const filters = screen.getByRole('button', { name: /Filters/ })
@@ -68,6 +73,8 @@ async function openRun() {
   fireEvent.click(await screen.findByRole('button', { name: /Build the report/ }))
   await screen.findByRole('heading', { name: 'Build the report' })
 }
+/** Stays listed (as Idle) once read; a lone Run leaves the current list then. */
+const taskWork = (overrides: Partial<AgentWorkItem> = {}) => work({ identity: { kind: 'task', source_id: 'task-b' }, ...overrides })
 function roomWork(): AgentWorkItem {
   return work({ identity: { kind: 'session', source_id: 'session-b' }, operations: [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: 'room-b', agent_id: 'agent-b' }],
     read_states: [{ subject: { kind: 'message', schema_version: 1, message_id: 'message-b', revision: 'message-rev' }, unread: true, manual_unread: false, read_at: null, state_version: 2 }] })
@@ -87,9 +94,61 @@ it('shows a background supervisor decision beside its conversation and retries t
  fireEvent.click(await screen.findByRole('button',{name:'Try again'}))
  await waitFor(()=>expect(runsApi.resume).toHaveBeenCalledWith('repair-run',expect.objectContaining({spaceId:'space-b'})))
 })
+it.each(['answers', 'refuses'])('confirms a decision beside its conversation for a new role only once that role has been shown it: the Run read %s', async then => {
+  const source = roomWork()
+  source.reasons = [{ kind: 'run_decision', run_id: 'repair-run', responsible: { kind: 'user', id: 'user', display_name: 'Ada' } }]
+  source.read_states = [{ subject: { kind: 'run_decision', schema_version: 1, run_id: 'repair-run', revision: 'waiting' }, unread: true, manual_unread: false, read_at: null, state_version: 0 }]
+  vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+  vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+  const paused = run({ id: 'repair-run', status: 'waiting_for_review', error_json: { supervisor_review: true } })
+  vi.mocked(runsApi.get).mockResolvedValue(paused)
+  vi.mocked(agentAttentionApi.setReadState).mockImplementationOnce((_input, options) => new Promise((_, reject) => { options!.signal!.addEventListener('abort', () => reject(options!.signal!.reason)) }))
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  const view = renderPage()
+  await openRun()
+  const retry = () => screen.queryByRole('button', { name: 'Try again' })
+  await waitFor(() => expect(retry()).toBeVisible())
+  await waitFor(() => expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(1))
+  const next = deferred<typeof paused>()
+  vi.mocked(runsApi.get).mockReturnValue(next.promise)
+  membership.spaces = membership.standard.map(space => ({ ...space, role: 'admin' }))
+  view.rerender(pageAt())
+  await settle()
+  expect(retry()).toBeNull()
+  expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(1)
+  await act(async () => { if (then === 'answers') next.resolve(paused); else next.reject(new ApiRequestError('gone', 404)) })
+  await settle()
+  if (then === 'answers') expect(retry()).toBeVisible()
+  else expect(retry()).toBeNull()
+  expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(then === 'answers' ? 2 : 1)
+})
+it.each(['shows', 'refuses'])('asks to have a Task state read for a new role only once the work was read with it, which %s it', async then => {
+  const source = taskWork({ read_states: [{ subject: { kind: 'task', schema_version: 1, task_id: 'task-b', revision: 'done' }, unread: true, manual_unread: false, read_at: null, state_version: 0 }] })
+  vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+  vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+  vi.mocked(agentAttentionApi.setReadState).mockImplementationOnce((_input, options) => new Promise((_, reject) => { options!.signal!.addEventListener('abort', () => reject(options!.signal!.reason)) }))
+  const view = renderPage()
+  await openRun()
+  await waitFor(() => expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(1))
+  const next = deferred<AgentWorkItem>()
+  vi.mocked(agentAttentionApi.item).mockReturnValue(next.promise)
+  const reads = vi.mocked(agentAttentionApi.item).mock.calls.length
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  membership.spaces = membership.standard.map(space => ({ ...space, role: 'admin' }))
+  view.rerender(pageAt())
+  await settle()
+  expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(1)
+  expect(agentAttentionApi.item).toHaveBeenCalledTimes(reads + 1)
+  await act(async () => { if (then === 'shows') next.resolve(source); else next.reject(new ApiRequestError('gone', 404)) })
+  await settle()
+  expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(then === 'shows' ? 2 : 1)
+  if (then === 'refuses') expect(screen.queryByRole('region', { name: 'Result' })).toBeNull()
+})
 beforeEach(() => {
+  clearConversationPageCache()
   localStorage.clear()
   vi.clearAllMocks()
+  vi.mocked(agentAttentionApi.conversationStatuses).mockReset().mockRejectedValue(new Error('unavailable'))
   void i18n.changeLanguage('en')
   let initialStream = true
   vi.mocked(agentAttentionApi.stream).mockImplementation(async (onFrame, options) => {
@@ -105,7 +164,7 @@ beforeEach(() => {
   vi.mocked(agentAttentionApi.list).mockResolvedValue(page())
   vi.mocked(agentAttentionApi.item).mockImplementation(async target => work({ identity: { kind: target.kind, source_id: target.source_id } }))
   vi.mocked(agentAttentionApi.setReadState).mockImplementation(async input => ({ subject: input.subject, state_version: input.state_version + 1, unread: input.action === 'unread', manual_unread: input.action === 'unread', read_at: input.action === 'read' ? '2026-10-21T00:00:00Z' : null }))
-  vi.mocked(runsApi.get).mockResolvedValue(run())
+  vi.mocked(runsApi.get).mockImplementation(async id => run({ id }))
   vi.mocked(runsApi.turn).mockResolvedValue(turn())
   vi.mocked(runsApi.artifacts).mockResolvedValue({ items: [], total: 0 } as never)
   vi.mocked(runsApi.authorizationRequests).mockResolvedValue([])
@@ -115,7 +174,7 @@ beforeEach(() => {
   vi.mocked(sessionsApi.messages).mockResolvedValue([])
   Element.prototype.scrollTo = vi.fn()
 })
-afterEach(() => { vi.restoreAllMocks(); membership.spaces = membership.standard })
+afterEach(() => { vi.restoreAllMocks(); membership.spaces = membership.standard; part.failure = undefined })
 
 describe('Agent Work page', () => {
   it('restores the last conversation on re-entry even outside the current list', async () => {
@@ -257,7 +316,10 @@ describe('Agent Work page', () => {
     expect(card).toHaveTextContent('Rainver Development')
     expect(card).not.toHaveTextContent(/Codex, Claude|Antigravity/)
     expect(card).toHaveTextContent('Running: Codex')
-    expect(card).toHaveTextContent('Waiting: Claude')
+    // What runs is the row's activity; what waits behind it is in the work itself.
+    expect(card).not.toHaveTextContent('Waiting: Claude')
+    expect(within(card).getAllByRole('status')).toHaveLength(1)
+    expect(within(card).getByRole('status', { name: 'Conversation running' })).toBeInTheDocument()
     expect(card).not.toHaveTextContent(/project-b|agent-a|Waiting for a resource/)
   })
 
@@ -430,6 +492,19 @@ describe('Agent Work page', () => {
     await waitFor(() => expect(agentAttentionApi.setReadState).toHaveBeenCalledWith({ identity: work().identity, space_id: 'space-b', subject: work().read_states[0]!.subject, state_version: 0, action: 'read' }, expect.objectContaining({ spaceId: 'space-b' })))
     expect(runsApi.turn).toHaveBeenCalledWith('run-b', expect.objectContaining({ spaceId: 'space-b' }))
   })
+  it('reads a proposal it lists that somebody else has to decide, and none it does not list', async () => {
+    const pending = (id: string) => ({ subject: { kind: 'proposal' as const, schema_version: 1 as const, proposal_id: id, revision: 'pending' }, unread: true, manual_unread: false, read_at: null, state_version: 0 })
+    const source = taskWork({ group: 'waiting', read_states: [pending('listed')],
+      reasons: [{ kind: 'proposal', proposal_id: 'listed', responsible: { kind: 'user', id: 'other', display_name: 'Ada' } }] })
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue({ ...source, read_states: [pending('listed'), pending('unlisted')] })
+    renderPage()
+    expect(within(await screen.findByRole('button', { name: /Build the report/ })).getByLabelText('Unread conversation')).toBeInTheDocument()
+    await openRun()
+    await waitFor(() => expect(within(row()).queryByLabelText('Unread conversation')).toBeNull())
+    expect(vi.mocked(agentAttentionApi.setReadState).mock.calls.map(([{ subject, action }]) => [subject, action])).toEqual([[pending('listed').subject, 'read']])
+    expect(within(row()).getByText(/Ada/)).toBeInTheDocument()
+  })
   it('shows a standalone result immediately without an execution list, identifiers or technical details', async () => {
     renderPage()
     await openRun()
@@ -493,7 +568,8 @@ describe('Agent Work page', () => {
     await waitFor(() => expect(agentAttentionApi.setReadState).toHaveBeenCalledWith(expect.objectContaining({ space_id: 'space-b', state_version: 2, action: 'unread', subject: roomWork().read_states[0]!.subject }), expect.objectContaining({ spaceId: 'space-b' })))
   })
   it('does not acknowledge a new result revision while the preserved Turn may still show its older body', async () => {
-    const source = work()
+    const source = taskWork()
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
     renderPage()
     await openRun()
     await waitFor(() => expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(1))
@@ -548,47 +624,126 @@ describe('Agent Work page', () => {
     expect(agentAttentionApi.setReadState).toHaveBeenCalledWith(expect.objectContaining({ state_version: 2, action: 'unread' }), expect.any(Object))
     expect(screen.getByRole('heading', { name: 'Build the report' })).toBeVisible()
   })
-  it.each(['view failure', 'new revision'] as const)('gives immediate unread feedback and restores the badge on %s', async outcome => {
+  it('keeps an opened conversation unread when its part of the page cannot load', async () => {
     const source = roomWork()
-    source.operations = [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: null, agent_id: 'agent-b' }]
-    const pending = deferred<Awaited<ReturnType<typeof agentAttentionApi.recordViews>>>()
     vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
     vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
-    vi.mocked(agentAttentionApi.recordViews).mockReturnValue(pending.promise)
-    vi.mocked(sessionsApi.messages).mockResolvedValue([{ id: 'message-b', session_id: 'session-b', role: 'assistant', content: 'A direct reply', metadata_json: {} }] as never)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    part.failure = new TypeError('Failed to fetch dynamically imported module: /assets/ConversationSurface.js')
     renderPage()
     const row = await screen.findByRole('button', { name: /Build the report/ })
-    expect(within(row).getByText('Unread')).toBeVisible()
     fireEvent.click(row)
-    expect(within(row).queryByText('Unread')).not.toBeInTheDocument()
+    expect(await screen.findByText('This part of Rainver could not be loaded')).toBeVisible()
+    expect(within(row).getByLabelText('Unread conversation')).toBeVisible()
+    expect(screen.getByRole('heading', { name: 'Build the report' })).toBeVisible()
     expect(agentAttentionApi.recordViews).not.toHaveBeenCalled()
-    await waitFor(() => expect(agentAttentionApi.recordViews).toHaveBeenCalledOnce())
-    expect(within(row).queryByText('Unread')).not.toBeInTheDocument()
-    if (outcome === 'view failure') await act(async () => pending.reject(new Error('View response lost')))
-    else {
-      const newer = { ...source, read_states: [{ ...source.read_states[0]!, subject: { ...source.read_states[0]!.subject, revision: 'new-body' } }] }
-      act(() => streamSink?.({ type: 'attention.invalidation', seq: 2, version: 'newer', page: page([newer]), unread_count: 1, notices: [] }))
-      await act(async () => pending.resolve({ read_count: 1, read_states: [{ ...source.read_states[0]!, unread: false, state_version: 3 }] }))
-    }
-    expect(within(row).getByText('Unread')).toBeVisible()
   })
 
-  it('responds to opening a conversation with mixed unread subjects and restores unread for the unseen result', async () => {
-    const source = roomWork()
-    source.operations = [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: null, agent_id: 'agent-b' }]
-    source.read_states.push({ ...source.read_states[0]!, subject: {
-      kind: 'run_result', schema_version: 1, run_id: 'other-run', attempt_id: 'other-attempt', revision: 'other-revision',
-    } })
-    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
-    vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
-    vi.mocked(sessionsApi.messages).mockResolvedValue([{ id: 'message-b', session_id: 'session-b', role: 'assistant', content: 'A direct reply', metadata_json: {} }] as never)
-    renderPage()
-    const row = await screen.findByRole('button', { name: /Build the report/ })
-    expect(within(row).getByText('Unread')).toBeVisible()
-    fireEvent.click(row)
-    expect(within(row).queryByText('Unread')).not.toBeInTheDocument()
-    expect(await within(row).findByText('Unread')).toBeVisible()
-    expect(agentAttentionApi.setReadState).not.toHaveBeenCalled()
+  describe('an opened conversation', () => {
+    const direct = (change: Partial<AgentWorkItem> = {}): AgentWorkItem => ({ ...roomWork(), operations: [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: null, agent_id: 'agent-b' }], ...change })
+    const receipt = (source: AgentWorkItem) => ({ read_count: 1, read_states: [{ ...source.read_states[0]!, unread: false, state_version: 3 }] })
+    /** Which headings hold a row, and the number each says. */
+    const groups = () => [...document.querySelectorAll('section:has([data-work-row]) > h2')].map(heading => heading.textContent)
+    /** What the row's mark and the tab's count say; they are one answer. */
+    const isUnread = () => {
+      const marked = Boolean(within(row()).queryByLabelText('Unread conversation'))
+      expect(screen.queryAllByText('0 need action · 1 unread')).toHaveLength(marked ? 1 : 0)
+      return marked
+    }
+    /** The conversation is open, its reply is on the screen and reported, and the server has not answered yet. */
+    async function report(source: AgentWorkItem) {
+      const reading = deferred<Awaited<ReturnType<typeof agentAttentionApi.recordViews>>>()
+      vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+      vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+      vi.mocked(agentAttentionApi.recordViews).mockReturnValue(reading.promise)
+      vi.mocked(sessionsApi.messages).mockResolvedValue([{ id: 'message-b', session_id: 'session-b', role: 'assistant', content: 'A direct reply', metadata_json: {} }] as never)
+      vi.mocked(agentAttentionApi.stream).mockImplementationOnce(async (onFrame, options) => {
+        streamSink = onFrame
+        onFrame({ type: 'attention.snapshot', seq: 1, version: 'initial', page: page([source]), unread_count: 1, notices: [] })
+        await new Promise<void>(resolve => options?.signal?.addEventListener('abort', () => resolve(), { once: true }))
+      })
+      renderPage()
+      fireEvent.click(await screen.findByRole('button', { name: /Build the report/ }))
+      await waitFor(() => expect(agentAttentionApi.recordViews).toHaveBeenCalledOnce())
+      // Opened, and even displayed, is not read: nothing moves before the server says so.
+      expect(isUnread()).toBe(true)
+      expect(groups()).toEqual(['Recently finished 1'])
+      return reading
+    }
+
+    it('is read when the server confirms what it displayed: mark, number and heading in one step, and no older answer undoes it', async () => {
+      const source = direct(), later = deferred<ConversationStatusPage>()
+      const status = (second: number, unread: boolean): ConversationStatusPage => ({ as_of: `2026-10-20T12:00:0${second}Z`,
+        items: unread ? [{ space_id: 'space-b', session_id: 'session-b', activity: null, needs_you: false, unread }] : [] })
+      vi.mocked(agentAttentionApi.conversationStatuses).mockResolvedValue(status(1, true))
+      const reading = await report(source)
+      vi.mocked(agentAttentionApi.conversationStatuses).mockReturnValue(later.promise)
+      await act(async () => reading.resolve(receipt(source)))
+      expect(isUnread()).toBe(false)
+      expect(groups()).toEqual(['Idle 1'])
+      // The same page again, from before the reading, does not bring it back; nor does the next status change anything.
+      act(() => streamSink({ type: 'attention.invalidation', seq: 2, version: 'older', page: page([source]), unread_count: 1, notices: [] }))
+      expect(isUnread()).toBe(false)
+      expect(groups()).toEqual(['Idle 1'])
+      await act(async () => later.resolve(status(2, false)))
+      expect(isUnread()).toBe(false)
+      expect(groups()).toEqual(['Idle 1'])
+    })
+
+    it('stays unread when the answer to its report is lost', async () => {
+      const reading = await report(direct())
+      await act(async () => reading.reject(new Error('View response lost')))
+      expect(isUnread()).toBe(true)
+      expect(groups()).toEqual(['Recently finished 1'])
+    })
+
+    it('stays unread for a newer version of the reply than the one confirmed', async () => {
+      const source = direct(), reading = await report(source)
+      const newer = { ...source, read_states: [{ ...source.read_states[0]!, subject: { ...source.read_states[0]!.subject, revision: 'new-body' } }] }
+      act(() => streamSink({ type: 'attention.invalidation', seq: 2, version: 'newer', page: page([newer]), unread_count: 1, notices: [] }))
+      await act(async () => reading.resolve(receipt(source)))
+      expect(isUnread()).toBe(true)
+      expect(groups()).toEqual(['Recently finished 1'])
+    })
+
+    it('stays unread for a result it did not display', async () => {
+      const source = direct(), reply = source.read_states[0]!
+      const reading = await report({ ...source, read_states: [reply, { ...reply, subject: { kind: 'run_result', schema_version: 1, run_id: 'other-run', attempt_id: 'other-attempt', revision: 'other-revision' } }] })
+      await act(async () => reading.resolve(receipt(source)))
+      expect(isUnread()).toBe(true)
+      expect(groups()).toEqual(['Recently finished 1'])
+      expect(agentAttentionApi.setReadState).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('what an explicit refresh reads', () => {
+    const chat = (id: string, title: string, change: Partial<AgentWorkItem> = {}) => work({ identity: { kind: 'session', source_id: id }, work_key: id, title, unread: false, read_states: [], group: 'idle', activity: null,
+      unread_session_ids: [], active_session_ids: [], operations: [{ kind: 'open_session', space_id: 'space-b', session_id: id, room_id: null, agent_id: 'agent-b' }], ...change })
+
+    it('brings rows, headings, the count and the personal numbers up to date together while the stream says nothing', async () => {
+      const busy = chat('session-b', 'Build the report', { activity: 'executing', group: 'working', active_session_ids: ['session-b'], runs: [workRun({ status: 'running', turn_state: 'working', ended_at: null })] })
+      const done = { ...roomWork(), activity: null, unread_session_ids: ['session-b'], active_session_ids: [] }
+      const answer = (second: number, facts: object) => ({ as_of: `2026-10-20T12:00:0${second}Z`, items: [{ space_id: 'space-b', session_id: 'session-b', activity: null, needs_you: false, unread: false, ...facts }] })
+      vi.mocked(agentAttentionApi.list).mockResolvedValue(page([busy], { counts: { needs_you: 0, recently_finished: 0, working: 1, waiting: 0, idle: 0 } }))
+      vi.mocked(agentAttentionApi.conversationStatuses).mockResolvedValue(answer(1, { activity: 'executing' }))
+      renderPage()
+      expect(await screen.findByRole('region', { name: 'Working' })).toHaveTextContent('Build the report')
+      // It ended meanwhile and no frame announced it.
+      vi.mocked(agentAttentionApi.list).mockResolvedValue(page([done]))
+      vi.mocked(agentAttentionApi.conversationStatuses).mockResolvedValue(answer(2, { unread: true }))
+      vi.mocked(agentAttentionApi.snapshot).mockResolvedValue({ type: 'attention.snapshot', seq: 1, version: 'ended', page: page([done]), unread_count: 1, notices: [] })
+      vi.mocked(agentAttentionApi.conversationStatuses).mockClear(); vi.mocked(agentAttentionApi.list).mockClear(); vi.mocked(agentAttentionApi.snapshot).mockClear()
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      const region = await screen.findByRole('region', { name: 'Recently finished' })
+      expect(within(region).getByLabelText('Unread conversation')).toBeVisible()
+      expect(row().querySelector('[data-activity]')).toBeNull()
+      expect(screen.queryByRole('region', { name: 'Working' })).not.toBeInTheDocument()
+      expect(await screen.findByText('0 need action · 1 unread')).toBeInTheDocument()
+      // One read of each part, however many rows there are.
+      expect(agentAttentionApi.conversationStatuses).toHaveBeenCalledTimes(1)
+      expect(agentAttentionApi.snapshot).toHaveBeenCalledTimes(1)
+      expect(agentAttentionApi.list).toHaveBeenCalledTimes(1)
+    })
   })
 
   it.each(['success', 'new revision', 'other tab decision', 'view failure', 'account close'] as const)('orders an in-flight conversation view before manual unread: %s', async outcome => {
@@ -942,6 +1097,44 @@ describe('Agent Work page', () => {
     expect(screen.queryByRole('button', { name: 'Approve authorization' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Reject authorization' })).not.toBeInTheDocument()
   })
+  it.each(['match', 'edited', 'late', 'denied'] as const)('checks a direct revisit against both reads (%s)', async outcome => {
+    const source = roomWork()
+    source.operations = [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: null, agent_id: 'agent-b' }]
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+    const detail = deferred<Awaited<ReturnType<typeof agentsApi.get>>>()
+    vi.mocked(agentsApi.get).mockReturnValueOnce(detail.promise)
+    const agent = { id: 'agent-b', space_id: 'space-b', name: 'Agent B' }
+    const probe = deferred<Awaited<ReturnType<typeof sessionsApi.messages>>>()
+    const full = deferred<Awaited<ReturnType<typeof sessionsApi.messages>>>()
+    vi.mocked(sessionsApi.messages).mockImplementation((_id, _scope, view) =>
+      typeof view === 'object' && 'limit' in view ? probe.promise : full.promise)
+    const last = { id: 'last', space_id: 'space-b', session_id: 'session-b', role: 'assistant' as const,
+      content: 'Held direct text', created_at: '2026-12-21T12:00:00Z', metadata_json: null, user_id: 'user', run_id: null, parent_message_id: null }
+    const updated = { ...last, content: 'Authoritative reply' }
+    const key = { userId: 'user', spaceId: 'space-b', role: 'owner', roomId: 'direct:agent-b', conversationId: 'session-b', readOnly: false }
+    storeConversationPage(key, { items: [last], hasOlder: false }, conversationPageTicket())
+    renderPage()
+    await openRun()
+    await waitFor(() => expect(sessionsApi.messages).toHaveBeenCalledTimes(2))
+    if (outcome !== 'late') await act(async () => probe.resolve([outcome === 'edited' ? updated : last]))
+    expect(screen.queryByText(last.content)).not.toBeInTheDocument()
+    await act(async () => detail.resolve(agent as never))
+    if (outcome === 'match' || outcome === 'denied') expect(await screen.findByText(last.content)).toBeVisible()
+    else expect(screen.queryByText(last.content)).not.toBeInTheDocument()
+    expect(agentAttentionApi.recordViews).not.toHaveBeenCalled()
+    if (outcome === 'denied') {
+      await act(async () => full.reject(new ApiRequestError('No access', 403)))
+      expect(conversationPageCacheStats().entries).toBe(0)
+    } else {
+      await act(async () => full.resolve([updated]))
+      if (outcome === 'late') await act(async () => probe.resolve([last]))
+      expect(await screen.findByText(updated.content)).toBeVisible()
+    }
+    expect(screen.queryByText(last.content)).not.toBeInTheDocument()
+    expect(sessionsApi.messages).toHaveBeenCalledTimes(2)
+  })
+
   it('loads direct chat in its source Space and preserves its live draft and focus offline', async () => {
     const source = roomWork()
     source.operations = [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: null, agent_id: 'agent-b' }]
@@ -1034,7 +1227,7 @@ describe('Agent Work page', () => {
     fireEvent.click(more)
     expect(agentAttentionApi.item).toHaveBeenCalledTimes(3)
     await act(async()=>fresh.resolve({...source,runs_next_cursor:'fresh-child'}))
-    fireEvent.click(screen.getByRole('button',{name:'Show more items that need you'}))
+    // The page asked for comes with the new reading of the work, at its own cursor.
     await waitFor(()=>expect(document.querySelector('[data-decision-run="new-child"]')).not.toBeNull())
     expect(agentAttentionApi.item).toHaveBeenLastCalledWith(expect.objectContaining({runs_cursor:'fresh-child'}),expect.any(Object))
   })
@@ -1123,8 +1316,8 @@ describe('Agent Work layout', () => {
 
   it('on a phone moves focus into the opened detail and returns it to the row found again by work key', async () => {
     narrowViewport()
-    const other = work({ title: 'Other work', work_key: 'other-key', identity: { kind: 'run', source_id: 'other-run' } })
-    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work(), other]))
+    const other = taskWork({ title: 'Other work', work_key: 'other-key', identity: { kind: 'task', source_id: 'other-task' } })
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([taskWork(), other]))
     renderPage()
     const opened = await screen.findByRole('button', { name: /Other work/ })
     opened.focus()
@@ -1132,7 +1325,7 @@ describe('Agent Work layout', () => {
     const back = await screen.findByRole('button', { name: 'Back to list' })
     expect(back).toHaveFocus()
     // A refresh replaces the rows while the detail is open; Escape still finds the opened work.
-    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work(), structuredClone(other)]))
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([taskWork(), structuredClone(other)]))
     await userEvent.click(screen.getByRole('button', { name: 'More actions' }))
     await userEvent.click(await screen.findByRole('menuitem', { name: 'Refresh' }))
     await waitFor(() => expect(agentAttentionApi.list).toHaveBeenCalledTimes(2))
@@ -1142,7 +1335,7 @@ describe('Agent Work layout', () => {
     // Opened by touch and removed from the list meanwhile: focus falls back to the list's first row.
     fireEvent.click(screen.getByRole('button', { name: /Other work/ }))
     await screen.findByRole('button', { name: 'Back to list' })
-    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work()]))
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([taskWork()]))
     await userEvent.click(screen.getByRole('button', { name: 'More actions' }))
     await userEvent.click(await screen.findByRole('menuitem', { name: 'Refresh' }))
     await waitFor(() => expect(agentAttentionApi.list).toHaveBeenCalledTimes(3))
@@ -1238,6 +1431,7 @@ describe('Agent Work desktop workspace', () => {
     await waitFor(() => expect(row()).toHaveFocus())
   })
   it('Escape from the detail shows a hidden list and focuses the opened row', async () => {
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([taskWork()]))
     renderPage()
     await openRun()
     await userEvent.click(screen.getByRole('button', { name: 'Hide list' }))
@@ -1332,15 +1526,15 @@ describe('Agent Work Project filter', () => {
     const filters = screen.getByRole('button', { name: /Filters/ })
     fireEvent.click(filters)
     fireEvent.click(screen.getByRole('button', { name: 'Space' }))
-    expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['All Spaces', 'Home (Team Space)', 'Home (Family Space)'])
+    expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['All Spaces', 'Home · Team Space', 'Home · Family Space'])
     fireEvent.keyDown(screen.getAllByRole('option')[0]!, { key: 'Escape' })
     const search = await openPicker()
     await userEvent.type(search, 'shared')
     const options = await screen.findAllByRole('option', { name: /Shared name/ })
-    expect(options.map(option => option.textContent)).toEqual(['Shared nameHome (Family Space) · Read only', 'Shared nameHome (Team Space) · Can edit'])
+    expect(options.map(option => option.textContent)).toEqual(['Shared nameHome · Family Space · Read only', 'Shared nameHome · Team Space · Can edit'])
     await userEvent.keyboard('{ArrowDown}{Enter}')
     await waitFor(() => expect(lastQuery()).toMatchObject({ project_id: 'a-shared' }))
-    expect(screen.getByRole('button', { name: 'Project' })).toHaveTextContent('Shared name · Home (Team Space)')
+    expect(screen.getByRole('button', { name: 'Project' })).toHaveTextContent('Shared name · Home · Team Space')
   })
 
   it('names a Space whose Projects could not be read, offers Retry, and keeps the others', async () => {

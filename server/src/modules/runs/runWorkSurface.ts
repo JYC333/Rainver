@@ -49,6 +49,7 @@ export function workSkillOptionsForRun(run: RunRecord): WorkSkillOptions {
     // Only the signed-in Web personal Assistant's scenario grants this action.
     ...(grants.includes("conversation.notes.read") ? { noteReads: true } : {}),
     ...(grants.includes(PERSONAL_ACCOUNT_READ_ACTION) ? { personalAccountReads: true } : {}),
+    ...(grants.includes("project.work_docs.capture") ? { workDocs: true } : {}),
     conversation: Boolean(run.session_id),
     deliverOutputs: grants.includes('artifact.submit'),
   };

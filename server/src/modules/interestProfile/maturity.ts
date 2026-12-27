@@ -1,4 +1,4 @@
-import { domainDefinitions } from "../sourceAnnotation/index.js";
+import { domainDefinitions } from "../sourceAnnotation/domainSkeleton.js";
 import { DEFAULT_INTEREST_PROFILE_SETTINGS, type InterestProfileSettings } from "./settings.js";
 
 /**

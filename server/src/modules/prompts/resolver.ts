@@ -1,7 +1,7 @@
 import { EvolutionAssetRefusal } from "../evolution/assetRefusal.js";
 import type { PromptResolveResult } from "@rainver/protocol";
 import { PromptAssetContentSchema } from "@rainver/protocol";
-import { assetAllowsUserScope,canViewVersionScope } from "../evolution/assetAccess.js";
+import { assetAllowsUserScope,canViewVersionScope,type ReadGeneratedVersion } from "../evolution/assetAccess.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { sha256, sha256Json } from "./hash.js";
 import { missingRequiredVariables, renderPromptMessages, renderPromptTemplate } from "./renderer.js";
@@ -24,7 +24,9 @@ export interface ResolvePromptInput {
  * prompt deployment refs in project -> agent -> user (opt-in) -> space ->
  * system order. Runtime calls default to the production label.
  */
-export async function resolvePrompt(db: Queryable, input: ResolvePromptInput): Promise<PromptResolveResult> {
+export function resolvePrompt(db: Queryable, input: ResolvePromptInput & { label?: "production" | null }): Promise<PromptResolveResult>;
+export function resolvePrompt(db: Queryable, input: ResolvePromptInput, readGeneratedVersion: ReadGeneratedVersion): Promise<PromptResolveResult>;
+export async function resolvePrompt(db: Queryable, input: ResolvePromptInput, readGeneratedVersion?: ReadGeneratedVersion): Promise<PromptResolveResult> {
   const promptAsset = await findPromptAssetForKey(db, { spaceId: input.spaceId, userId: input.userId }, input.assetKey);
   if (!promptAsset) throw new HttpError(404, `No active prompt asset registered for asset_key '${input.assetKey}'`);
   const label = normalizedLabel(input.label ?? "production");
@@ -36,7 +38,7 @@ export async function resolvePrompt(db: Queryable, input: ResolvePromptInput): P
 
   const resolved = input.explicitVersionId
     ? await resolveExplicitVersion(db, promptAsset.row.id, input.explicitVersionId, input)
-    : await resolveViaDeploymentRefs(db, promptAsset.row.id, label, input, allowUserDeployment);
+    : await resolveViaDeploymentRefs(db, promptAsset.row.id, label, input, allowUserDeployment, readGeneratedVersion);
 
   const { scopeType, scopeId } = resolved;
   const variables = input.variables ?? {};
@@ -134,6 +136,7 @@ async function resolveViaDeploymentRefs(
   label: string,
   input: ResolvePromptInput,
   allowUserDeployment: boolean,
+  readGeneratedVersion?: ReadGeneratedVersion,
 ): Promise<ResolvedPromptVersionRow> {
   const attempts: Array<{ scopeType: "project" | "agent" | "user" | "space" | "system"; scopeId: string | null }> = [];
   if (input.projectId) attempts.push({ scopeType: "project", scopeId: input.projectId });
@@ -162,7 +165,7 @@ async function resolveViaDeploymentRefs(
     if (!version || !canUseVersionForResolution(version, input, allowUserDeployment)) {
       throw new EvolutionAssetRefusal(422, `Active ${label} ${attempt.scopeType} deployment references a missing, non-approved, or non-visible prompt version`);
     }
-    if(version.status!=="approved" && !await canViewVersionScope(db,{spaceId:input.spaceId,userId:input.userId},version))throw new HttpError(404,"Prompt version not found");
+    if(version.status!=="approved" && !await canViewVersionScope(db,{spaceId:input.spaceId,userId:input.userId},version,readGeneratedVersion))throw new HttpError(404,"Prompt version not found");
     return resolved(version, [`${label}:${attempt.scopeType}:${version.id}`], null);
   }
 

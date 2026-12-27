@@ -14,7 +14,7 @@ import {
   type SpaceUserIdentity,
   escapeLikePattern,
 } from "../routeUtils/common.js";
-import { contentReadSql } from "../access/contentAccessSql.js";
+import { contentReadSql, contentReferenceReadSql } from "../access/contentAccessSql.js";
 import { sourceItemReadableClause, sourceSnapshotReadableForEvidenceClause } from "../sources/sourceItemAccess.js";
 import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation } from "./access.js";
 import { materializePassingProjectCorpusItems } from "./corpusMaterialization.js";
@@ -105,8 +105,7 @@ function corpusPrimarySourceJoin(viewerParam: string): string {
        AND source_item.space_id = provenance.space_id
      WHERE provenance.corpus_item_id = pci.id
        AND provenance.space_id = pci.space_id
-       AND source_item.deleted_at IS NULL
-       AND ${sourceItemReadableClause("source_item", viewerParam, false)}
+       AND EXISTS (SELECT 1 FROM access_source_item(${viewerParam}, source_item.space_id, source_item.id, false, true))
      ORDER BY CASE WHEN source_item.id = pci.source_item_id THEN 0 ELSE 1 END,
               source_item.last_seen_at DESC, source_item.id ASC
      LIMIT 1
@@ -135,12 +134,12 @@ function readableCorpusItemFrom(viewerParam: string): string {
             pci.evidence_id IS NULL
             OR (
               ev.id IS NOT NULL
-              AND ${contentReadSql("extracted_evidence", "ev", viewerParam)}
+              AND ${contentReferenceReadSql("extracted_evidence", "ev", viewerParam)}
               AND (
                 COALESCE(ev.source_item_id, ev.origin_source_item_id) IS NULL
                 OR (
                   evidence_source.id IS NOT NULL
-                  AND ${sourceItemReadableClause("evidence_source", viewerParam, false)}
+                  AND EXISTS (SELECT 1 FROM access_source_item(${viewerParam}, evidence_source.space_id, evidence_source.id, false, true))
                 )
               )
               AND ${sourceSnapshotReadableForEvidenceClause("ev", viewerParam)}
@@ -244,12 +243,12 @@ export class ProjectCorpusRepository {
       `(pci.source_item_id IS NULL OR (si.id IS NOT NULL AND ${sourceItemReadableClause("si", "$3", false)}))`,
       `(pci.evidence_id IS NULL OR (
         ev.id IS NOT NULL
-        AND ${contentReadSql("extracted_evidence", "ev", "$3")}
+        AND ${contentReferenceReadSql("extracted_evidence", "ev", "$3")}
         AND (
           COALESCE(ev.source_item_id, ev.origin_source_item_id) IS NULL
           OR (
             evidence_source.id IS NOT NULL
-            AND ${sourceItemReadableClause("evidence_source", "$3", false)}
+            AND EXISTS (SELECT 1 FROM access_source_item($3, evidence_source.space_id, evidence_source.id, false, true))
           )
         )
         AND ${sourceSnapshotReadableForEvidenceClause("ev", "$3")}
@@ -676,7 +675,7 @@ export class ProjectCorpusRepository {
           WHERE ev.space_id = $1
             AND ev.id = $2
             AND ev.deleted_at IS NULL
-            AND ${contentReadSql("extracted_evidence", "ev", "$3")}
+            AND ${contentReferenceReadSql("extracted_evidence", "ev", "$3")}
             AND ${sourceSnapshotReadableForEvidenceClause("ev", "$3")}
             AND (
               (
@@ -786,12 +785,12 @@ export class ProjectCorpusRepository {
             pci.evidence_id IS NULL
             OR (
               ev.id IS NOT NULL
-              AND ${contentReadSql("extracted_evidence", "ev", "$4")}
+              AND ${contentReferenceReadSql("extracted_evidence", "ev", "$4")}
               AND (
                 COALESCE(ev.source_item_id, ev.origin_source_item_id) IS NULL
                 OR (
                   evidence_source.id IS NOT NULL
-                  AND ${sourceItemReadableClause("evidence_source", "$4", false)}
+                  AND EXISTS (SELECT 1 FROM access_source_item($4, evidence_source.space_id, evidence_source.id, false, true))
                 )
               )
               AND ${sourceSnapshotReadableForEvidenceClause("ev", "$4")}

@@ -10,7 +10,7 @@ import { MODEL_NARROWED } from "../systemActions/personReadEntry.js";
  * it is never given to the model.
  */
 const SOURCE_MARKERS = [
-  "gmail_result", "gmail_digest", "gmail_private_read", "shared_from", "source_project_id", "sensitive_reads", "sensitive_reads_version",
+  "gmail_result", "gmail_digest", "shared_from", "source_project_id", "sensitive_reads", "sensitive_reads_version",
 ];
 
 /**

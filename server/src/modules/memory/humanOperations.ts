@@ -4,7 +4,7 @@ import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationRefusal,hidden} from '../systemActions/operations/errors.js';
 import {lockActivePerson} from '../access/activePerson.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import type {Queryable} from '../routeUtils/common.js';
 import {MemoryArchiveConflictError,MemoryProposalValidationError,PgMemoryProposalRepository} from './proposalRepository.js';
 import {MemoryApplyError,MemoryAudienceError,MemoryOperatorEditRequiredError,PgMemoryApplyRepository} from './memoryApplyRepository.js';
@@ -15,7 +15,7 @@ const user=(a:OperationActor)=>a.on_behalf_of_user_id!;
  * scope/visibility/sensitivity); its decision record joins this transaction. */
 const proposals=(db:Queryable,config:ServerConfig)=>new PgMemoryProposalRepository(db,{...config,auditTransaction:db} as ServerConfig);
 const owns=async(db:Queryable,a:OperationActor,id:string)=>(await db.query('SELECT id FROM memory_entries WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 AND deleted_at IS NULL',[id,a.space_id,user(a)])).rows.length>0;
-const proposalVisible=async(db:Queryable,a:OperationActor,id:string)=>(await contentDecisionFromDb(db,{spaceId:a.space_id,userId:user(a)},'proposal',id,{includeOversight:false}))==='full';
+const proposalVisible=async(db:Queryable,a:OperationActor,id:string)=>(await contentRowDecision(db,{spaceId:a.space_id,userId:user(a)},'proposal',id,{includeOversight:false}))==='full';
 /** A person's own Memory commands (ADR 0003 §1–§3, B10). Creating and changing
  * what an entry says stay proposals decided through the canonical applier;
  * archive/restore/undo of the person's own entry apply directly as new versions

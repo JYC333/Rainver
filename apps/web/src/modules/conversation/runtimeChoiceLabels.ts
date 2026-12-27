@@ -1,5 +1,7 @@
 import type { ConversationBackendOption } from '@rainver/protocol'
 import i18n from '../../i18n'
+import { baseInstallation, installationAccountId } from '@rainver/protocol'
+import { installationText } from '../../lib/installationText'
 
 const runtimeNames: Record<string, string> = {
   claude_code: 'Claude Code',
@@ -12,7 +14,11 @@ export function runtimeToolName(key: string, displayName?: string | null) {
   return displayName || runtimeNames[key] || i18n.t('conversation_ui.runtime_choice.tool')
 }
 
-export function runtimeInstallationLabel(installation?: string | null) {
+export function runtimeInstallationLabel(installation?: string | null, accountLabel?: string | null): string | null {
+  if (installationAccountId(installation)) {
+    const base = baseInstallation(installation!)
+    return [runtimeInstallationLabel(base), installationText(installation, accountLabel).slice(base.length + 3)].join(' · ')
+  }
   if (installation === 'own') return i18n.t('conversation_ui.runtime_choice.existing_installation')
   if (installation === 'managed') return i18n.t('conversation_ui.runtime_choice.managed_installation')
   if (installation?.startsWith('managed:')) {
@@ -45,7 +51,7 @@ export function runtimeChoiceOptions(options: ConversationBackendOption[], { sho
     runtimeToolName(option.runtime_key, option.runtime_name),
     option.host_name ? i18n.t('conversation_ui.runtime_choice.host', { name: option.host_name }) : null,
     option.workspace_name,
-    runtimeInstallationLabel(option.runtime_installation),
+    runtimeInstallationLabel(option.runtime_installation, option.account_label),
     option.model_name,
   ].filter(Boolean).filter((label, index, parts) => parts.indexOf(label) === index).join(' · ')))
   return options.map((option, index) => ({

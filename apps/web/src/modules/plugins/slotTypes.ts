@@ -1,6 +1,7 @@
 import type { ComponentType, ReactNode } from 'react';
 import type { PluginViewOps, PluginViewContext, ScheduleSpec } from '@rainver/protocol';
 import { Button } from '../../components/ui/button';
+import { FileCover } from '../../components/file/FileCover';
 import { Input } from '../../components/ui/input';
 import { Textarea } from '../../components/ui/textarea';
 import { DatePicker } from '../../components/ui/date-picker';
@@ -14,6 +15,8 @@ export type PluginOps = PluginViewOps;
 /** Shared controls and translated helpers the host supplies to bundled plugin views; plugins never import app code. */
 export interface PluginUi {
   Button: typeof Button;
+  /** The first page of a PDF beside its title in a list, or an icon without one. */
+  FileCover: typeof FileCover;
   Input: typeof Input;
   Textarea: typeof Textarea;
   Select: typeof Select;

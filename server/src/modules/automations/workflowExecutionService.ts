@@ -18,6 +18,7 @@ import { InputBindingResolutionError, resolveNodeInputs, type ResolvedNodeInputs
 import { executeActionNode } from "../execution/actionNodeExecution.js";
 import { workflowExecutionOutcomeHandlerRegistry, type WorkflowExecutionOutcomeContext } from "./workflowExecutionOutcomeRegistry.js";
 import type { WorkflowNodeInputBinding } from "@rainver/protocol";
+import { nonNegativeNumber, objectValue, optionalString, positiveInteger } from '../routeUtils/values.js';
 
 interface ResolvedWorkflowExecutionTarget {
   versionId: string;
@@ -395,7 +396,7 @@ export class WorkflowExecutionService {
           workflow_input_json: input.inputJson,
           upstream_inputs_json: resolvedInputs,
           route_hints_json: {
-            ...recordValue(workflowContract(node.contract_json).route_hints_json),
+            ...objectValue(workflowContract(node.contract_json).route_hints_json),
             workflow_execution_id: context.executionId,
             node_id: node.id,
             node_key: node.node_key,
@@ -572,7 +573,7 @@ async function projectWorkflowOutcome(
   definitionJson: unknown,
   researchOperationId: string | null,
 ): Promise<void> {
-  const workflowId = stringValue(recordValue(definitionJson).workflow_id);
+  const workflowId = optionalString(objectValue(definitionJson).workflow_id);
   const handler = workflowId
     ? workflowExecutionOutcomeHandlerRegistry.get(workflowId)
     : null;
@@ -582,7 +583,7 @@ async function projectWorkflowOutcome(
 }
 
 function budgetSourcesFromSnapshot(value: unknown): RunBudgetSource[] {
-  const sources = recordValue(value).sources;
+  const sources = objectValue(value).sources;
   return Array.isArray(sources) ? sources as RunBudgetSource[] : [];
 }
 
@@ -597,7 +598,7 @@ async function insertWorkflowNodes(client: Queryable, spaceId: string, execution
          assigned_agent_id, runtime_profile_id, capability_id, prompt_asset_key, risk_level,
          contract_json, input_bindings_json, metadata_json, created_at, updated_at
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'inbox', $8, $9, $10, $11, $12, $13::jsonb, $14::jsonb, $15::jsonb, $16, $16)`,
-      [id, spaceId, executionId, node.key, node.kind, node.title, node.description, node.agentId, node.runtimeProfileId, node.capabilityId, node.promptAssetKey, stringValue(node.contractJson.risk_level) ?? "low", JSON.stringify({ ...node.contractJson, verification_recipe_refs: node.verificationRecipeRefs }), JSON.stringify(node.inputBindings), JSON.stringify(node.metadataJson), now],
+      [id, spaceId, executionId, node.key, node.kind, node.title, node.description, node.agentId, node.runtimeProfileId, node.capabilityId, node.promptAssetKey, optionalString(node.contractJson.risk_level) ?? "low", JSON.stringify({ ...node.contractJson, verification_recipe_refs: node.verificationRecipeRefs }), JSON.stringify(node.inputBindings), JSON.stringify(node.metadataJson), now],
     );
   }
   for (const node of graph.nodes) {
@@ -623,38 +624,22 @@ function workflowContract(value: Record<string, unknown>): Record<string, unknow
     required_outputs_json: value.required_outputs_json ?? null,
     structured_output_json: value.structured_output_json ?? null,
     policy_context_json: value.policy_context_json ?? null,
-    risk_level: stringValue(value.risk_level),
-    max_runs: positiveIntegerOrNull(value.max_runs),
-    max_attempts: positiveIntegerOrNull(value.max_attempts),
-    max_cost: nonNegativeNumberOrNull(value.max_cost),
-    max_duration_seconds: positiveIntegerOrNull(value.max_duration_seconds),
+    risk_level: optionalString(value.risk_level),
+    max_runs: positiveInteger(value.max_runs),
+    max_attempts: positiveInteger(value.max_attempts),
+    max_cost: nonNegativeNumber(value.max_cost),
+    max_duration_seconds: positiveInteger(value.max_duration_seconds),
   };
 }
 
 function automationContractSnapshot(auto: AutomationRow): Record<string, unknown> {
-  const config = recordValue(auto.config_json);
-  return { source: { kind: "automation", id: auto.id }, project_id: auto.project_id, project_folder_id: auto.project_folder_id, contract_json: recordValue(config.contract_json ?? config.contract) };
+  const config = objectValue(auto.config_json);
+  return { source: { kind: "automation", id: auto.id }, project_id: auto.project_id, project_folder_id: auto.project_folder_id, contract_json: objectValue(config.contract_json ?? config.contract) };
 }
 
 function executionRunVisibility(snapshot:unknown):'private'|'space_shared'|undefined{
- const contract=recordValue(snapshot);
+ const contract=objectValue(snapshot);
  if(!Object.hasOwn(contract,'run_visibility'))return undefined;
  if(contract.run_visibility==='private'||contract.run_visibility==='space_shared')return contract.run_visibility;
  throw new HttpError(409,'Workflow Execution Run visibility requires reconciliation');
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function positiveIntegerOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
-}
-
-function nonNegativeNumberOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }

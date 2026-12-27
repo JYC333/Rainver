@@ -1,4 +1,4 @@
-import {reserveWorkspaceLaunch,writeWorkspaceLaunch,readWorkspaceLaunch} from './workspaceLaunchIdentity.js';
+import {reserveWorkspaceLaunch,writeWorkspaceLaunch,readWorkspaceLaunch,readFirstWorkspaceLaunch,recoverFirstWorkspaceLaunch,recoverWorkspaceLaunch,workspaceLaunchSequence,writeFirstWorkspaceLaunch,firstLaunchPath} from './workspaceLaunchIdentity.js';
 import {resumeIgnoredWorkspace} from './workspaceIgnored.js';
 import {cleanupNativeWorkspaceReceipts} from './workspaceNativeCleanup.js';
 import {releasedHistoryCheckpoints} from './workspaceRetention.js';
@@ -12,73 +12,111 @@ import {admitLegacyArchive} from './legacyArchiveDrain.js';
 import {readWorkspaceFile} from './workspaceFileRead.js';
 import {HostWorkspaceLaunchReportSchema} from '@rainver/protocol';
 import {captureSourceBaseline,assertWorkspaceCheckoutAllowed} from './workspaceBaseline.js';
-import {acquireLocationLeases,releaseLocationLeases} from './locationLease.js';
+import {acquireLocationLeases,releaseLocationLeases,worktreeLeaseKey,type LeaseAttempt} from './locationLease.js';
 import {workspacePathLeaseKeys} from './readOnlyWorkspace.js';
 import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ExecutionWorkspaceRef } from '@rainver/protocol';
 import { runLocationGit } from '@rainver/folder-read';
-import { checkLocationRepository, gitOrThrow, prepareTaskWorktree, settleTaskRun, taskBranchRef, worktreesBase, type LocationRepository, type GitIdentity } from './taskWorktree.js';
+import { checkLocationRepository, gitOrThrow, prepareTaskWorktree, isAncestor, settleTaskRunHeld, taskRunSettlementError, taskBranchRef, worktreesBase, ID_SEGMENT, type LocationRepository, type GitIdentity } from './taskWorktree.js';
 import { workspaceWorktreeKey,workspaceRunKey } from './worktreeIdentity.js';
 
-/** Narrow adapter over the single owned-worktree mechanical implementation. */
-export async function prepareExecutionWorkspace(repo:LocationRepository,locationId:string,ref:ExecutionWorkspaceRef,runId:string,attempt?:{launchId:string;onQueued:()=>void}){
+const exists=(path:string)=>lstat(path).then(()=>true,(error:NodeJS.ErrnoException)=>{
+ if(error.code==='ENOENT')return false;
+ throw error;
+});
+
+/**
+ * Narrow adapter over the single owned-worktree mechanical implementation.
+ * It has the lease of the worktree itself (`worktreeLeaseKey`) while it changes
+ * that, and gives it back; `worktreeHeld`: the caller took it for this attempt.
+ * One that is stopped launches nothing it had to wait for (`LeaseAttempt.stopped`).
+ */
+export async function prepareExecutionWorkspace(repo:LocationRepository,locationId:string,ref:ExecutionWorkspaceRef,runId:string,attempt?:Required<Omit<LeaseAttempt,'runId'>>&{onQueued:()=>void;worktreeHeld?:boolean}){
   const latestKey=workspaceRunKey(runId,ref);
-  const sequence=await reserveWorkspaceLaunch(locationId,workspaceWorktreeKey(ref),ref.launch_sequence_floor);
-  const receiptRunId=workspaceRunKey(runId,ref,sequence);
   const key=workspaceWorktreeKey(ref),branchRef=taskBranchRef(key);
   // Same identity after a reclaim: an older epoch's launch cannot rebuild it.
   await admitMaterialization(locationId,key,ref);
   const existing=await runLocationGit(['rev-parse','--verify',branchRef],repo.root);
-  const prior=await readJson(join(configDir(),'workspace-launches',`${latestKey}.json`));
+  const latestPath=join(configDir(),'workspace-launches',`${latestKey}.json`);
   const active=await readJson(join(configDir(),'task-records',locationId,`${key}.json`));
-  const refresh=ref.sync_to_target&&existing.code===0&&!prior&&!active
-    &&(!ref.base_commit||existing.stdout.trim()===ref.base_commit);
+  const refresh=ref.sync_to_target&&existing.code===0&&!active
+    &&!await exists(latestPath)&&!await exists(firstLaunchPath(runId,ref))
+    &&(!ref.base_commit||existing.stdout.trim()===ref.base_commit)
+    &&!(await recoverFirstWorkspaceLaunch(runId,ref,locationId)).prior;
   const symbolic=await runLocationGit(['symbolic-ref','--quiet','HEAD'],repo.root);
   const targetRef=ref.target_ref??(symbolic.code===0?symbolic.stdout.trim():null);
   let base=ref.base_commit,baseline={kind:'committed' as 'committed'|'snapshot',head:null as string|null,tree:null as string|null};
   const receipt=join(configDir(),'workspace-baselines',locationId,`${key}.json`);
-  if((existing.code!==0&&!base)||refresh){
-    const holder=attempt?.launchId??`baseline:${runId}`;
-    // Reading the source checkout only (private index, own branch ref): shared,
-    // so it runs beside other readers and only waits for a writer there.
-    const ids=[locationId,...workspacePathLeaseKeys(repo.root,[repo.root]),`workspace-git:${repo.gitCommonDir}`];
-    const outcome=await acquireLocationLeases([],{runId,launchId:holder},attempt?.onQueued??(()=>{}),ids);
+  const holder=attempt?.launchId??`baseline:${runId}`,fromSource=(existing.code!==0&&!base)||refresh;
+  // Reading the source checkout only (private index, own branch ref): shared,
+  // so it runs beside other readers and only waits for a writer there.
+  const ids=fromSource?[locationId,...workspacePathLeaseKeys(repo.root,[repo.root]),`workspace-git:${repo.gitCommonDir}`]:[];
+  const worktree=worktreeLeaseKey(taskLeaseKey(locationId,key));
+  if(fromSource||!attempt?.worktreeHeld){
+    // The worktree itself last, when that writer is done: a command that waits for it is not to wait for a Run.
+    if(attempt?.worktreeHeld)releaseLocationLeases([worktree],holder);
+    const outcome=await acquireLocationLeases([worktree],{runId,launchId:holder,stopped:attempt?.stopped},attempt?.onQueued??(()=>{}),ids);
     if(outcome!=='acquired')throw new Error('workspace_baseline_cancelled');
-    try{
-      const status=await gitOrThrow(['status','--porcelain','--untracked-files=all'],repo.root);
-      if(status&&!ref.baseline_mode)throw new Error('waiting_for_baseline: source has uncommitted changes; choose committed or snapshot');
-      if(status&&ref.baseline_mode==='snapshot'){
-        if(targetRef&&symbolic.stdout.trim()!==targetRef)throw new Error('waiting_for_baseline: source branch differs from target');
-        const snap=await captureSourceBaseline(repo);base=snap.commit;baseline={kind:'snapshot',head:snap.head,tree:snap.tree};
-      }else base=await gitOrThrow(['rev-parse','--verify',`${targetRef??'HEAD'}^{commit}`],repo.root);
-      await assertWorkspaceCheckoutAllowed(repo.root,base!);
-      if(refresh){
-        const old=existing.stdout.trim();
-        const physical=await executionWorkspacePath(repo.root,locationId,ref).catch(()=>null);
-        if(physical){
-          const dirty=await gitOrThrow(['status','--porcelain','--untracked-files=all'],physical);
-          const overlaps=await overlappingLocalChanges(physical,old,base!);
-          if(dirty||overlaps.length){base=old;}
-          else{await gitOrThrow(['update-index','--refresh'],physical);await gitOrThrow(['read-tree','-m','-u',old,base!],physical,10*60*1000);}
-        }
-        await gitOrThrow(['update-ref',`refs/rainver/recovery/${ref.id}/${old}`,old],repo.root);
-        await gitOrThrow(['update-ref','-m','rainver: sync idle workspace',branchRef,base!,old],repo.root);
-      }
-      await writeJson(receipt,baseline);
-    }finally{releaseLocationLeases(ids,holder);}
-  }else{
-    const stored=await readJson(receipt);
-    if(stored?.kind==='snapshot')baseline={kind:'snapshot',head:typeof stored.head==='string'?stored.head:null,tree:typeof stored.tree==='string'?stored.tree:null};
   }
-  base??=await gitOrThrow(['rev-parse','--verify',`${branchRef}^{commit}`],repo.root);
-  await assertWorkspaceCheckoutAllowed(repo.root,base);
-  const prepared=await prepareTaskWorktree(repo,locationId,key,receiptRunId,{baseCommit:base,keepTree:true});
-  await resumeIgnoredWorkspace(configDir(),locationId,key,prepared.root);
-  const report={id:ref.id,generation:ref.generation,workspace_location_id:locationId,branch:prepared.branch,start_commit:prepared.startCommit,
-    target_ref:targetRef,baseline_kind:baseline.kind,snapshot_head:baseline.head,baseline_tree:baseline.tree,launch_sequence:sequence};
-  await writeWorkspaceLaunch(runId,ref,report);
-  return {...prepared,targetRef,baselineKind:baseline.kind,snapshotHead:baseline.head,baselineTree:baseline.tree,launchSequence:sequence};
+  try{
+    if(fromSource){
+      try{
+        const status=await gitOrThrow(['status','--porcelain','--untracked-files=all'],repo.root);
+        if(status&&!ref.baseline_mode)throw new Error('waiting_for_baseline: source has uncommitted changes; choose committed or snapshot');
+        if(status&&ref.baseline_mode==='snapshot'){
+          if(targetRef&&symbolic.stdout.trim()!==targetRef)throw new Error('waiting_for_baseline: source branch differs from target');
+          const snap=await captureSourceBaseline(repo);base=snap.commit;baseline={kind:'snapshot',head:snap.head,tree:snap.tree};
+        }else base=await gitOrThrow(['rev-parse','--verify',`${targetRef??'HEAD'}^{commit}`],repo.root);
+        await assertWorkspaceCheckoutAllowed(repo.root,base!);
+        if(refresh){
+          const old=existing.stdout.trim();
+          const physical=await executionWorkspacePath(repo.root,locationId,ref).catch(()=>null);
+          if(physical){
+            const dirty=await gitOrThrow(['status','--porcelain','--untracked-files=all'],physical);
+            const overlaps=await overlappingLocalChanges(physical,old,base!);
+            if(dirty||overlaps.length){base=old;}
+            else{await gitOrThrow(['update-index','--refresh'],physical);await gitOrThrow(['read-tree','-m','-u',old,base!],physical,10*60*1000);}
+          }
+          await gitOrThrow(['update-ref',`refs/rainver/recovery/${ref.id}/${old}`,old],repo.root);
+          await gitOrThrow(['update-ref','-m','rainver: sync idle workspace',branchRef,base!,old],repo.root);
+        }
+        await writeJson(receipt,baseline);
+      }finally{releaseLocationLeases(ids,holder);}
+    }else{
+      const stored=await readJson(receipt);
+      if(stored?.kind==='snapshot')baseline={kind:'snapshot',head:typeof stored.head==='string'?stored.head:null,tree:typeof stored.tree==='string'?stored.tree:null};
+    }
+    base??=await gitOrThrow(['rev-parse','--verify',`${branchRef}^{commit}`],repo.root);
+    await assertWorkspaceCheckoutAllowed(repo.root,base);
+    const storedFirst=await readFirstWorkspaceLaunch(runId,ref,locationId);
+    const history=storedFirst?{first:storedFirst,prior:true}:await recoverFirstWorkspaceLaunch(runId,ref,locationId);
+    const pending=await readTaskRecord(locationId,key);
+    const pendingSequence=workspaceLaunchSequence(pending?.run_id,runId,ref);
+    // A record at the first possible sequence was written with the original
+    // start before the first receipt. Save that evidence before takeover.
+    let first=history.first;
+    if(!history.prior&&pending&&pendingSequence===(ref.launch_sequence_floor??0)+1
+      &&pending.location_root===repo.root&&await isAncestor(repo.root,pending.start_commit,branchRef)){
+      first={sequence:pendingSequence,start_commit:pending.start_commit};
+      await writeFirstWorkspaceLaunch(runId,ref,{id:ref.id,generation:ref.generation,workspace_location_id:locationId,
+        branch:branchRef.slice('refs/heads/'.length),target_ref:targetRef,start_commit:first.start_commit,launch_sequence:first.sequence});
+    }
+    const sequence=await reserveWorkspaceLaunch(locationId,key,Math.max(ref.launch_sequence_floor??0,first?.sequence??0));
+    const receiptRunId=workspaceRunKey(runId,ref,sequence);
+    const fresh=!history.prior&&pending?.run_id!==latestKey&&!pending?.run_id.startsWith(`${latestKey}:s`);
+    const prepared=await prepareTaskWorktree(repo,locationId,key,receiptRunId,{baseCommit:base,keepTree:true});
+    const report={id:ref.id,generation:ref.generation,workspace_location_id:locationId,branch:prepared.branch,start_commit:prepared.startCommit,
+      target_ref:targetRef,baseline_kind:baseline.kind,snapshot_head:baseline.head,baseline_tree:baseline.tree,launch_sequence:sequence};
+    if(fresh)await writeFirstWorkspaceLaunch(runId,ref,report);
+    // A rewritten history can still use its explicitly recorded server base,
+    // but cannot use this physical launch to recover an unobserved batch base.
+    const firstLaunch=fresh?{sequence,start_commit:report.start_commit}
+      :first&&first.sequence<sequence&&await isAncestor(repo.root,first.start_commit,report.start_commit)?first:null;
+    await writeWorkspaceLaunch(runId,ref,{...report,first_launch:firstLaunch});
+    await resumeIgnoredWorkspace(configDir(),locationId,key,prepared.root);
+    return {...prepared,targetRef,baselineKind:baseline.kind,snapshotHead:baseline.head,baselineTree:baseline.tree,launchSequence:sequence,firstLaunch};
+  }finally{releaseLocationLeases([worktree],holder);}
 }
 /** A resolution uses the existing conflicted candidate, never re-prepares or
  * resets it. The caller holds that candidate's Task lease, as for admission. */
@@ -89,15 +127,42 @@ export async function prepareExecutionWorkspaceResolution(repo:LocationRepositor
  return mergeResolutionWorktree(repo,locationId,key,ref.integration_id);
 }
 export async function checkpointExecutionWorkspace(input:{locationRoot:string;locationId:string;workspace:ExecutionWorkspaceRef;runId:string;launchSequence?:number;author:GitIdentity;message:string}){
- const launch=await readWorkspaceLaunch(input.runId,input.workspace,input.launchSequence);
- if(!launch||launch.report.workspace_location_id!==input.locationId)return {ok:false,branch:null,commit:null,error:'workspace_checkpoint_launch_moved'};
- const key=workspaceWorktreeKey(input.workspace),result=await settleTaskRun({...input,runId:launch.runKey,taskId:key});
- if(!result.ok||result.commit)return result;
- // No-op and takeover settlements deliberately have no delta commit/branch.
- // Their immutable receipt still names the exact saved tree.
- const settled=await readRunRecord(launch.runKey);
- return settled?.location_id===input.locationId&&settled.task_id===key
-  ?{...result,commit:settled.commit??settled.start_commit}:result;
+ const {runId,workspace,locationId,launchSequence}=input;
+ const key=workspaceWorktreeKey(workspace);
+ const moved={ok:false,branch:null,commit:null,error:'workspace_checkpoint_launch_moved'};
+ if(!ID_SEGMENT.test(runId)||!ID_SEGMENT.test(locationId))return moved;
+ const outcome=await withTaskHeld(taskLeaseKey(locationId,key),async()=>{
+  const launch=await readWorkspaceLaunch(runId,workspace);
+  if(!launch||!ID_SEGMENT.test(launch.runKey)||launch.report.workspace_location_id!==locationId
+    ||launchSequence!==undefined&&launch.report.launch_sequence!==launchSequence)return moved;
+
+  // Older Hosts could stop after changing the owner but before publishing the
+  // launch. Repair that receipt under the lease and let the server retry it.
+  const active=await readTaskRecord(locationId,key);
+  const sequence=workspaceLaunchSequence(active?.run_id,runId,workspace);
+  if(active&&sequence!==null&&sequence>(launch.report.launch_sequence??0)){
+   const prior=await readRunRecord(launch.runKey);
+   const check=await checkLocationRepository(input.locationRoot);
+   if(check.kind==='repository'&&check.repo.root===active.location_root
+     &&prior?.location_id===locationId&&prior.task_id===key&&prior.start_commit===launch.report.start_commit){
+    const branch=taskBranchRef(key),tip=await commitOfRef(check.repo.root,branch);
+    if(tip===active.start_commit&&await isAncestor(check.repo.root,prior.commit??prior.start_commit,tip)){
+     const first=launch.report.first_launch;
+     await recoverWorkspaceLaunch(runId,workspace,{...launch.report,branch:branch.slice('refs/heads/'.length),
+      start_commit:tip,launch_sequence:sequence,first_launch:first&&await isAncestor(check.repo.root,first.start_commit,tip)?first:null});
+    }
+   }
+   return moved;
+  }
+
+  const result=await settleTaskRunHeld({...input,runId:launch.runKey,taskId:key});
+  if(!result.ok||result.commit)return result;
+  // No-op and takeover receipts still name the exact saved tree.
+  const settled=await readRunRecord(launch.runKey);
+  return settled?.location_id===locationId&&settled.task_id===key
+   ?{...result,commit:settled.commit??settled.start_commit}:result;
+ }).catch(taskRunSettlementError);
+ return outcome??{ok:false,branch:null,commit:null,error:TASK_BUSY};
 }
 export async function executionWorkspacePath(locationRoot:string,locationId:string,ref:ExecutionWorkspaceRef):Promise<string>{
   const check=await checkLocationRepository(locationRoot);
@@ -112,7 +177,7 @@ export async function executionWorkspacePath(locationRoot:string,locationId:stri
 
 import { configDir } from './config.js';
 import { executeManagedWorkspaceOperation } from './managedWorkspaceOperations.js';
-import { readJson, writeJson, deleteTaskBranchHeld, ownedWorkspaceInventory, readRunRecord, unchangedWorkspaceWithoutRun, withTaskHeld, taskLeaseKey, TASK_BUSY } from './taskWorktree.js';
+import { readJson, writeJson, deleteTaskBranchHeld, ownedWorkspaceInventory, workspaceQuarantine, readRunRecord, readTaskRecord, unchangedWorkspaceWithoutRun, withTaskHeld, taskLeaseKey, TASK_BUSY } from './taskWorktree.js';
 import type { HostServerFrameOf } from '@rainver/protocol';
 
 /** `hooks`: test seam on the legacy profile archive, as in managedWorkspaceOperations. */
@@ -147,6 +212,20 @@ export async function executeWorkspaceCommand(locationRoot:string|null,frame:Hos
  const branch=taskBranchRef(key).replace('refs/heads/','');
  const current=await runLocationGit(['rev-parse','--verify',taskBranchRef(key)],locationRoot);
  const commit=current.code===0?current.stdout.trim():null;
+ if(frame.action==='restore_quarantine'||frame.action==='cleanup_quarantine'){
+  const action=frame.action;
+  const refused=(error:string)=>({ok:false,branch,commit,error});
+  if(ref.integration_id||!commit||commit!==frame.expected_commit||!frame.quarantine_token)return refused('workspace_quarantine_changed');
+  return await withTaskHeld(taskLeaseKey(locationId,key),async()=>{
+   const state=await ownedWorkspaceInventory(check.repo,locationId,key);
+   if(state.run_record||state.merge_record)return refused('workspace_uncheckpointed');
+   const item=await workspaceQuarantine(check.repo,locationId,key,commit);
+   if(!item||item.review.token!==frame.quarantine_token)return refused('workspace_quarantine_changed');
+   if(action==='cleanup_quarantine'&&item.review.status!=='duplicate')return refused('workspace_quarantine_review_required');
+   await item.resolve(action);
+   return {ok:true,branch,commit,error:null};
+  })??refused(TASK_BUSY);
+ }
  if(frame.action==='mirror'){
   if(!ref.integration_id||!frame.expected_commit)return {ok:false,branch,commit,error:'workspace_mirror_identity_required'};
   await assertWorkspaceCheckoutAllowed(locationRoot,frame.expected_commit);
@@ -163,8 +242,11 @@ export async function executeWorkspaceCommand(locationRoot:string|null,frame:Hos
   const stored=frame.run_id?(await readWorkspaceLaunch(frame.run_id,ref,frame.launch_sequence))?.report:null;
   const launch=HostWorkspaceLaunchReportSchema.safeParse(stored);
   const info=launch.success&&launch.data.id===ref.id&&launch.data.generation===ref.generation&&launch.data.workspace_location_id===locationId?launch.data:null;
-  const unchanged=!stored&&frame.run_id&&frame.expected_commit&&await unchangedWorkspaceWithoutRun(check.repo,locationId,key,workspaceRunKey(frame.run_id,ref),frame.expected_commit);
-  return {ok:true,branch,commit,inventory:{...await inventoryWithRefs(check.repo,locationId,key,ref,frame.list_after,frame.history_after),target_commit:ref.target_ref?await commitOfRef(check.repo.root,ref.target_ref):null},...(info?{launch_info:info}:{}),...(unchanged?{unchanged_commit:frame.expected_commit}:{}),error:null};
+  const unchanged=!stored&&frame.run_id&&frame.expected_commit&&!await exists(firstLaunchPath(frame.run_id,ref))&&await unchangedWorkspaceWithoutRun(check.repo,locationId,key,workspaceRunKey(frame.run_id,ref),frame.expected_commit,frame.resolve_duplicate===true);
+  const inventory=await inventoryWithRefs(check.repo,locationId,key,ref,frame.list_after,frame.history_after);
+  const review=!ref.integration_id&&inventory.quarantined_whole&&!inventory.active&&!frame.list_after&&!frame.history_after
+   ?await withTaskHeld(taskLeaseKey(locationId,key),async()=>(await workspaceQuarantine(check.repo,locationId,key,commit))?.review).catch(()=>null):null;
+  return {ok:true,branch,commit,inventory:{...inventory,...(review?{quarantine_review:review}:{}),target_commit:ref.target_ref?await commitOfRef(check.repo.root,ref.target_ref):null},...(info?{launch_info:info}:{}),...(unchanged?{unchanged_commit:frame.expected_commit}:{}),error:null};
  }
  if(frame.action==='list_refs'){
   const listed=await listRainverRefs(locationRoot,frame.list_after);

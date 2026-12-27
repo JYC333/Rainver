@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { PgProjectAgentRepository } from "../src/modules/projects/projectAgents.js";
 import {canonicalRunOutput} from '../src/modules/runs/orchestrationResults.js';
 import type {LaunchWorkspace,HostLaunchWorkspaceAccess} from '@rainver/protocol';
@@ -5,9 +6,11 @@ import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
-import { seedAgentWithVersion, seedRun, seedSpaceOwnerProject, seedSpaceMember } from "./support/domainSeeds.js";
+import { conversationMarks, openConversation } from "./support/conversationReading.js";
+import { seedAgentWithVersion, seedConversationMessages, seedRun, seedSpaceOwnerProject, seedSpaceMember } from "./support/domainSeeds.js";
+import { attentionBaseline } from "../src/modules/agentAttention/snapshot.js";
 import { PgAgentRepository } from "../src/modules/agents/repository.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgHostThreadRepository } from "../src/modules/hosts/threadRepository.js";
 import { recordHostThreadOutcome } from "../src/modules/hosts/threadOutcome.js";
 import { resolveRuntimeProfileScope, runtimeProfileKey } from "../src/modules/runs/remoteProviderBinding.js";
@@ -19,9 +22,9 @@ import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { isTerminalRunStatus } from "../src/modules/runs/orchestrationResults.js";
 import { buildRunOrchestration } from "../src/modules/runs/orchestrationFactory.js";
 import { PostRunFinalizationService } from "../src/modules/runs/finalizationService.js";
-import { runSettlement } from "../src/modules/runs/runSettlement.js";
+import { runSettlement } from "../src/composition/runSettlement.js";
 import { PgRunSupervisor } from "../src/modules/runs/supervisor.js";
-import { HostThreadClaimHeldError } from "../src/modules/runs/runSettlement.js";
+import { HostThreadClaimHeldError } from "../src/composition/runSettlement.js";
 import { resumeUnsettledRuns, RunRecoveryService } from "../src/modules/runs/recovery.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { RUN_CANCELLATION_RECONCILE_JOB } from "../src/modules/jobs/agentRunGeneration.js";
@@ -1094,7 +1097,7 @@ describe("admitting a Run onto a Task thread", () => {
     const recovery = new RunRecoveryService(config, runs);
     await recovery.recover();
     await recovery.recover();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     expect(await jobs.claimNext("stop-test", ["agent_run"])).toBeNull();
     expect(await jobs.claimNext("stop-test", [RUN_CANCELLATION_RECONCILE_JOB]))
       .toMatchObject({ payload_json: { run_id: runId }, status: "claimed" });
@@ -1586,7 +1589,7 @@ describe('isolated conversation workspaces', () => {
   it('keeps retained changes reachable from a failed turn without its own workspace binding',async ctx=>{
     if(!db.available)return ctx.skip();await capable();
     const {ensureExecutionWorkspace}=await import('../src/modules/projectFolders/executionWorkspaces.js');
-    const {workspaceChangesForRun,conversationWorkspaceChangesForViewer}=await import('../src/modules/projectFolders/workspaceReadModel.js');
+    const {conversationWorkspaceChangesForViewer}=await import('../src/modules/projectFolders/workspaceReadModel.js');const {workspaceChangesForRun}=await import('./support/workspaceChanges.js');
     const first=await ensureExecutionWorkspace(db.pool,await isolatedRun(),HOST,LOCATION);
     await db.pool.query("UPDATE execution_workspaces SET state='blocked' WHERE id=$1",[first.workspace.id]);
     await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1",[first.changeSetId]);
@@ -1794,7 +1797,7 @@ describe('isolated manager delegation', () => {
     const {readFile}=await import('node:fs/promises');
     const {ensureExecutionWorkspace,recordWorkspaceLaunch}=await import('../src/modules/projectFolders/executionWorkspaces.js');
     const {parent,children}=await family(),w=await ensureExecutionWorkspace(db.pool,parent,HOST,LOCATION),old=children[0]!;
-    await recordWorkspaceLaunch(db.pool,parent,{...w.ref,start_commit:'a'.repeat(40),target_ref:'refs/heads/dev',launch_sequence:2});
+    await recordWorkspaceLaunch(db.pool,parent,{...w.ref,workspace_location_id:LOCATION,start_commit:'a'.repeat(40),target_ref:'refs/heads/dev',launch_sequence:2,first_launch:{sequence:2,start_commit:'a'.repeat(40)}});
     await db.pool.query(`INSERT INTO execution_workspace_runs(run_id,workspace_id,space_id,change_set_id,start_commit,launch_sequence) VALUES($1,$2,$3,$4,$5,1)`,[old.id,w.workspace.id,SPACE,w.changeSetId,'a'.repeat(40)]);
     await db.pool.query(`UPDATE workspace_change_sets SET state='blocked',verification_json=$2::jsonb WHERE id=$1`,[w.changeSetId,JSON.stringify({checkpoint_recovery:{state:'exhausted',run_id:old.id,error:mode==='noop'?'workspace_checkpoint_commit_missing':'workspace_host_operation_failed'}})]);
     if(mode==='safety')await db.pool.query("UPDATE execution_workspaces SET state='blocked' WHERE id=$1",[w.workspace.id]);
@@ -1901,7 +1904,7 @@ describe('isolated manager delegation', () => {
     registerExecutionWorkspaceJobs(registry,config,hosts);
     if(kind==='location')await db.pool.query("UPDATE workspace_locations SET status='archived' WHERE id=$1",[LOCATION]);
     hosts.requestTaskBranch=async():Promise<any>=>({ok:false,error:'workspace_host_operation_failed',commit:null});
-    const queue=new PgJobQueueRepository(db.pool),worker=new JobWorker(queue,registry,'checkpoint',['execution_workspace_checkpoint']);
+    const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),worker=new JobWorker(queue,registry,'checkpoint',['execution_workspace_checkpoint']);
     await db.pool.query("DELETE FROM jobs WHERE job_type='execution_workspace_checkpoint' AND payload_json->>'run_id'=$1 AND payload_json->>'launch_sequence'='0'",[parent.id]);
     const job=(await db.pool.query("SELECT id,max_attempts FROM jobs WHERE job_type='execution_workspace_checkpoint' AND payload_json->>'run_id'=$1",[parent.id])).rows[0];
     for(let n=0;n<job.max_attempts;n++){
@@ -1983,7 +1986,7 @@ describe('isolated manager delegation', () => {
 describe('durable workspace integration',()=>{
  async function integration(){
   const {ensureExecutionWorkspace}=await import('../src/modules/projectFolders/executionWorkspaces.js');
-  const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+  const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrationQueue.js');
   await db.pool.query(`UPDATE hosts SET capabilities_json=capabilities_json || '{"execution_workspaces":{"version":2}}'::jsonb WHERE id=$1`,[HOST]);
   const id=randomUUID();await seedRun(db.pool,{id,space:SPACE,owner:OWNER,agent:AGENT,version:VERSION,existingAgent:true});
   await db.pool.query(`UPDATE runs SET project_id=$2,session_id=$3,workspace_location_id=$4,instructed_by_user_id=$5,contract_snapshot_json='{"execution_workspace_version":1}',permission_snapshot_json='{"tool_grants":[{"action_id":"workspace.integration.retry"},{"action_id":"workspace.change.abandon"}]}' WHERE id=$1`,[id,PROJECT,CONVERSATION,LOCATION,OWNER]);
@@ -2180,7 +2183,7 @@ describe('durable workspace integration',()=>{
   const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
   const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js');
   const {sessionActor}=await import('../src/modules/systemActions/operations/actor.js');
-  const {workspaceChangesForRun}=await import('../src/modules/projectFolders/workspaceReadModel.js');
+  const {workspaceChangesForRun}=await import('./support/workspaceChanges.js');
   const engine=await operationRuntime(config),actor=sessionActor({spaceId:SPACE,userId:OWNER});
   const click=()=>engine.execute('workspace.change.complete',{change_set_id:w.changeSetId,expected_revision:revision,summary:'Merge saved changes',background:true},actor,randomUUID(),randomUUID());
   // The finished turn reads the batch through its own Run, which has settled.
@@ -2199,21 +2202,20 @@ describe('durable workspace integration',()=>{
   if (!db.available) return ctx.skip();
   const { run, w, mergeId } = await integration();
   const { loadWorks } = await import('../src/modules/agentAttention/readStateService.js');
-  const { RoomService } = await import('../src/modules/rooms/service.js');
-  const rooms = new RoomService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), db.pool);
+  const { readConversationStatuses } = await import('../src/modules/agentAttention/index.js');
+  const conversationStatus = async () => (await readConversationStatuses(db.pool, OWNER, [{ space_id: SPACE, session_id: CONVERSATION }])).items[0];
   await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1", [run.id]);
   async function expectLists(status: string | undefined, group: string) {
-    const [works, conversations] = await Promise.all([
-      loadWorks(db.pool, OWNER),
-      rooms.listProjectConversations({ spaceId: SPACE, userId: OWNER }, PROJECT, { limit: 20, offset: 0 }),
-    ]);
+    const [works, conversation] = await Promise.all([loadWorks(db.pool, OWNER), conversationStatus()]);
     expect(works.find(item => item.identity.source_id === CONVERSATION)).toMatchObject({
       group,
     });
     expect(works.find(item => item.identity.source_id === CONVERSATION)?.workspace_integration_status).toBe(status);
-    expect(conversations.items.find(item => item.id === CONVERSATION)?.workspace_integration_status).toBe(status);
+    expect(conversation?.workspace_integration_status).toBe(status);
   }
   await expectLists('waiting', 'working');
+  // Every Agent has ended; what is left is the merge.
+  expect(await conversationStatus()).toMatchObject({ activity: 'merging', needs_you: false });
   const target = { space_id: SPACE, identity: { kind: 'session' as const, source_id: CONVERSATION } };
   const [display] = await loadWorks(db.pool, OWNER, undefined, target);
   const [receipt] = await loadWorks(db.pool, OWNER, undefined, target, 'read_state');
@@ -2230,9 +2232,8 @@ describe('durable workspace integration',()=>{
   await expectLists('needs_attention', 'idle');
   await db.pool.query("UPDATE runs SET status='waiting_for_review',ended_at=now(),error_json='{\"error_code\":\"run_timed_out\",\"supervisor_review\":true}' WHERE id=$1",[run.id]);
   await expectLists('review_required', 'needs_you');
-  const reviewing = await rooms.listProjectConversations({ spaceId:SPACE,userId:OWNER }, PROJECT, { limit:20,offset:0 });
-  expect(reviewing.items.find(item => item.id === CONVERSATION)?.is_running).toBe(false);
-  const { workspaceChangesForRun } = await import('../src/modules/projectFolders/workspaceReadModel.js');
+  expect(await conversationStatus()).toMatchObject({ activity: 'awaiting_person', needs_you: true });
+  const {workspaceChangesForRun}=await import('./support/workspaceChanges.js');
   expect(await workspaceChangesForRun(db.pool,run,OWNER)).toEqual([expect.objectContaining({state:'integrating',integration_detail:expect.objectContaining({verification_pause:'review_required'})})]);
   const { operationRuntime } = await import('../src/modules/systemActions/operations/runtime.js');
   const { sessionActor } = await import('../src/modules/systemActions/operations/actor.js');
@@ -2276,6 +2277,28 @@ describe('durable workspace integration',()=>{
   await expectLists('needs_attention', 'idle');
  });
 
+ it.for(['reads','may not read'] as const)('says at once that a merge stopped when only the Run continuing it ended, one the viewer %s',async(mode,ctx)=>{
+  if(!db.available)return ctx.skip();
+  const {run,w,mergeId}=await integration(),continuation=randomUUID();
+  const {readConversationStatuses}=await import('../src/modules/agentAttention/index.js');
+  const {AgentAttentionRepository}=await import('../src/modules/agentAttention/repository.js');
+  const status=async()=>(await readConversationStatuses(db.pool,OWNER,[{space_id:SPACE,session_id:CONVERSATION}])).items[0];
+  await seedSpaceMember(db.pool,{space:SPACE,user:OTHER_TASK});
+  await seedRun(db.pool,{id:continuation,space:SPACE,owner:mode==='reads'?OWNER:OTHER_TASK,agent:AGENT,version:VERSION,existingAgent:true});
+  await db.pool.query("UPDATE runs SET status='queued',visibility='private',project_id=$2,session_id=$3,trigger_origin='continuation',cause_run_id=$4 WHERE id=$1",[continuation,PROJECT,CONVERSATION,run.id]);
+  await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1",[run.id]);
+  await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1",[w.changeSetId]);
+  await db.pool.query("UPDATE task_merges SET status='failed',detail_json=jsonb_build_object('native_target_retry_run_id',$2::text) WHERE id=$1",[mergeId,continuation]);
+  expect(await status()).toMatchObject({workspace_integration_status:'preparing'});
+  const facts=vi.spyOn(AgentAttentionRepository.prototype,'facts');
+  try{
+   await db.pool.query("UPDATE runs SET status='failed',ended_at=now() WHERE id=$1",[continuation]);
+   expect(await status()).toMatchObject({activity:null,workspace_integration_status:'needs_attention'});
+   // From the projection already held: only that Run was read again.
+   expect(facts.mock.calls.map(call=>call[3]?.selectedRunIds)).toEqual([[continuation]]);
+  }finally{facts.mockRestore();}
+ });
+
  it.for(['confirmed','unconfirmed','live_controller'] as const)('recovers the physical launch of a stranded parked parent before checkpointing: %s',async(mode,ctx)=>{
   if(!db.available)return ctx.skip();
   const {run,w}=await integration(),group=randomUUID(),launch=randomUUID(),message=randomUUID(),calls:string[]=[];
@@ -2289,7 +2312,7 @@ describe('durable workspace integration',()=>{
   await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='pending',launch_sequence=1 WHERE run_id=$1",[run.id]);
   if(mode==='live_controller')await new PgRunRepository(db.pool).tryAcquireExecutionLock({run_id:run.id,worker_id:'live-worker'});
   const hosts=await host();
-  hosts.stopAttempt=async(_host,id,nonce)=>{expect(id).toBe(run.id);expect(nonce).toBe(launch);calls.push('stop');return mode==='confirmed';};
+  hosts.stopAttempt=async(_host,id,nonce)=>{expect(id).toBe(run.id);expect(nonce).toBe(launch);calls.push('stop');return {confirmed_exit:mode==='confirmed',force_kill_escalated:false,released:false};};
   hosts.requestTaskBranch=async():Promise<any>=>{calls.push('checkpoint');return {ok:true,commit:'c'.repeat(40),error:null};};
   const {registerExecutionWorkspaceJobs}=await import('../src/modules/hosts/executionWorkspaceJobs.js'),{JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');
   const registry=new JobHandlerRegistry();registerExecutionWorkspaceJobs(registry,loadConfig({SERVER_DATABASE_URL:db.connectionUri}),hosts);
@@ -2299,7 +2322,7 @@ describe('durable workspace integration',()=>{
    expect((await db.pool.query('SELECT checkpoint_state FROM execution_workspace_runs WHERE run_id=$1',[run.id])).rows[0].checkpoint_state).toBe('saved');
   }else{
    await expect(checkpoint).rejects.toMatchObject({name:'JobDeferredError'});
-   expect(calls).toEqual(mode==='live_controller'?[]:['stop','stop']);
+   expect(calls).toEqual(mode==='live_controller'?[]:['stop']);
    expect((await db.pool.query('SELECT checkpoint_state FROM execution_workspace_runs WHERE run_id=$1',[run.id])).rows[0].checkpoint_state).toBe('pending');
   }
  });
@@ -2376,7 +2399,7 @@ describe('durable workspace integration',()=>{
   await db.pool.query("UPDATE execution_workspace_runs SET access_mode='write' WHERE run_id=$1",[nextId]);
   await db.pool.query('UPDATE runs SET session_id=NULL WHERE id=$1',[nextId]);expect((await retry()).http_status).toBe(404);
   await db.pool.query('UPDATE runs SET session_id=$2 WHERE id=$1',[nextId,CONVERSATION]);
-  const {authorizedWorkspaceChange}=await import('../src/modules/projectFolders/workspaceOperations.js');await expect(authorizedWorkspaceChange(db.pool,w.changeSetId,actor)).rejects.toThrow();
+  const {authorizedWorkspaceChange}=await import('../src/modules/projectFolders/workspaceChangeAuthority.js');await expect(authorizedWorkspaceChange(db.pool,w.changeSetId,actor)).rejects.toThrow();
   const {workspaceIntegrationRecoveryHints}=await import('../src/modules/projectFolders/workspaceRecovery.js');
   await expect(workspaceIntegrationRecoveryHints({query:async()=>{throw new Error('injected advisory read failure');}},next,OWNER,w.workspace.id)).resolves.toEqual([]);
   expect(await workspaceIntegrationRecoveryHints(db.pool,next,OWNER,w.workspace.id)).toEqual([expect.objectContaining({integration_id:mergeId,expected_revision:revision,change_set_id:w.changeSetId})]);
@@ -2474,7 +2497,7 @@ describe('durable workspace integration',()=>{
   const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');
   const {JobWorker}=await import('../src/modules/jobs/worker.js');
   await db.pool.query("DELETE FROM jobs WHERE job_type='execution_workspace_checkpoint' AND payload_json->>'run_id'=$1",[run.id]);
-  const queue=new PgJobQueueRepository(db.pool);
+  const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const failedJob=await queue.enqueue({job_type:envelope.job_type,space_id:SPACE,user_id:OWNER,payload:envelope.payload,max_attempts:3});
   const worker=new JobWorker(queue,registry,'test',[envelope.job_type]);
   for(let i=1;i<=3;i++){
@@ -2533,7 +2556,7 @@ describe('durable workspace integration',()=>{
   const engine=await operationRuntime(loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
   expect((await engine.execute('workspace.change.complete',{change_set_id:w.changeSetId,expected_revision:c.revision,summary:'unsafe'},sessionActor({spaceId:SPACE,userId:OWNER}),randomUUID(),randomUUID())).http_status).toBe(409);
   await db.pool.query("UPDATE workspace_change_sets SET state='ready' WHERE id=$1",[w.changeSetId]);
-  const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+  const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrationQueue.js');
   expect(await enqueueWorkspaceIntegration(db.pool,w.changeSetId,SPACE,OWNER)).toBeNull();
   const {JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');
   const {registerExecutionWorkspaceJobs}=await import('../src/modules/hosts/executionWorkspaceJobs.js');
@@ -2635,7 +2658,7 @@ describe('durable workspace integration',()=>{
  it.for(['host','visibility','location'] as const)('keeps candidate capture intent after retries exhaust under lost %s authority',async(reason)=>{
   const {w,mergeId}=await integration(),m=await row(mergeId);
   const {JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');
-  const {registerTaskMergeHandler}=await import('../src/modules/hosts/taskMerges.js');
+  const {registerTaskMergeHandler}=await import('../src/composition/taskMergeHandler.js');
   const hosts=await host();hosts.requestTaskBranch=async():Promise<any>=>{throw new Error('must not execute under revoked authority');};
   await db.pool.query("UPDATE task_merges SET status='verifying',task_commit=$2 WHERE id=$1",[mergeId,'c'.repeat(40)]);
   if(reason==='location')await db.pool.query("UPDATE workspace_locations SET status='archived' WHERE id=$1",[LOCATION]);
@@ -2694,7 +2717,8 @@ describe('durable workspace integration',()=>{
  });
  it('uses the existing merge queue, pins the source, and records successful integration and cleanup independently',async ctx=>{
   if(!db.available)return ctx.skip();
-  const {advanceWorkspaceIntegration,enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+  const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrationQueue.js');
+  const {advanceWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
   const {run,w,mergeId}=await integration(),hosts=await host(),actions:string[]=[];
   expect(await enqueueWorkspaceIntegration(db.pool,w.changeSetId,SPACE,OWNER)).toBeNull();
   expect(await row(mergeId)).toMatchObject({task_id:null,workspace_id:w.workspace.id,source_commit:'b'.repeat(40)});
@@ -3005,6 +3029,62 @@ describe('durable workspace integration',()=>{
   ]);
  });
 
+ it("dates persisted work so an addition to the same Run falls between what it did before and after", async (ctx) => {
+  if (!db.available) return ctx.skip();
+  const { run } = await integration();
+  const thread = await new PgHostThreadRepository(db.pool).getOrCreateForConversationAgent({
+   executionHostId: HOST, workspaceMode: "location", workspaceLocationId: LOCATION,
+   spaceId: SPACE, sessionId: CONVERSATION, agentId: AGENT, runtimeKey: "claude_code", createdByUserId: OWNER,
+  });
+  await db.pool.query("UPDATE runs SET host_task_thread_id=$2,status='running' WHERE id=$1", [run.id, thread.id]);
+  const { loadRunTurn } = await import("../src/modules/runs/turnReadModel.js");
+  const { PgSessionRepository } = await import("../src/modules/sessions/repository.js");
+  const events = new PgHostThreadEventRepository(db.pool);
+  const read = async () => (await loadRunTurn(db.pool, { spaceId: SPACE, runId: run.id }))!.parts;
+  const first = await events.append(thread.id, run.id, [
+   { event_type: "tool_activity_started", tool_call_id: "early", tool_name: "read", status: "in_progress" },
+   { event_type: "assistant_text", text: "Before.\n" },
+  ]);
+  const addition = (await new PgSessionRepository(db.pool as never).addRoomUserMessage(SPACE, OWNER, roomId, CONVERSATION, { content: "Also check this.", run_id: run.id }))!;
+  // Place the two batches one millisecond either side of the persisted message.
+  const said = Date.parse(addition.created_at);
+  const stamp = (batch: typeof first, time: number) => db.pool.query(
+   "UPDATE host_thread_events SET created_at=$1 WHERE id=ANY($2)", [new Date(time), batch.map(event => event.id)],
+  );
+  await stamp(first, said - 1);
+  const before = await read();
+  const second = await events.append(thread.id, run.id, [
+   { event_type: "assistant_text", text: "After.\n" },
+   { event_type: "tool_activity_finished", tool_call_id: "early", status: "completed", tool_result_summary: "Late result" },
+   { event_type: "tool_activity_started", tool_call_id: "later", tool_name: "edit", status: "in_progress" },
+  ]);
+  await stamp(second, said + 1);
+  const [early, prose, later] = await read();
+  // The late update filled in the step without moving it.
+  expect(early).toMatchObject({ type: "tool_call", status: "succeeded", output: "Late result", started_at: before[0]!.started_at });
+  expect(Date.parse(early!.started_at!)).toBeLessThan(said);
+  expect(prose).toMatchObject({ type: "text", text: "Before.\nAfter.\n", started_at: before[1]!.started_at, marks: [{ offset: 8 }] });
+  expect(Date.parse(prose!.type === "text" ? prose!.marks![0]!.at : "")).toBeGreaterThan(said);
+  expect(Date.parse(later!.started_at!)).toBeGreaterThan(said);
+
+  // A managed Run's log dates its steps the same way.
+  await db.pool.query("UPDATE runs SET host_task_thread_id=NULL WHERE id=$1", [run.id]);
+  const runs = new PgRunRepository(db.pool);
+  const step = async (event_type: "tool_call_started" | "tool_call_completed", call_id: string, time: number) => {
+   const event = await runs.appendRunEvent({
+    run_id: run.id, space_id: SPACE, event_type, status: event_type === "tool_call_started" ? "running" : "succeeded", metadata_json: { call_id, tool_name: "query" },
+   });
+   await db.pool.query("UPDATE run_events SET created_at=$1 WHERE id=$2", [new Date(time), event!.id]);
+  };
+  await step("tool_call_started", "one", said - 150);
+  const [started] = await read();
+  await step("tool_call_completed", "one", said);
+  await step("tool_call_started", "two", said + 150);
+  const managed = await read();
+  expect(managed[0]).toMatchObject({ status: "succeeded", started_at: started!.started_at });
+  expect(Date.parse(managed[1]!.started_at!) - Date.parse(started!.started_at!)).toBe(300);
+ });
+
  it.for(['tool', 'plan'] as const)('streams workspace progress before execution ends while gating the final reply: %s', async (boundary, ctx) => {
   if (!db.available) return ctx.skip();
   const { run } = await integration();
@@ -3058,7 +3138,7 @@ describe('durable workspace integration',()=>{
   expect(results).toHaveLength(1);expect(results[0]).toMatchObject({verifier_type:'output_schema',status:'failed'});
  });
 
- it.for(['normal','conflict','target_moved','cancelled','tainted','old_retry','historical_retry','historical_superseded','ended_prepared','private_checkpoint','frozen_chain','lost_receipt','transient_inspect','busy_target','busy_target_no_session','busy_target_moved','busy_target_cancelled','busy_target_tree_changed','busy_target_moved_at_finish','busy_target_moved_retry_admitted','busy_target_moved_background','busy_target_conflict'] as const)('finishes native integration through unified operations in the active session: %s',async(mode,ctx)=>{
+ it.for(['normal','conflict','target_moved','cancelled','tainted','old_retry','historical_retry','historical_superseded','ended_prepared','private_checkpoint','frozen_chain','lost_receipt','lock_capacity','transient_inspect','busy_target','busy_target_no_session','busy_target_moved','busy_target_cancelled','busy_target_tree_changed','busy_target_moved_at_finish','busy_target_moved_retry_admitted','busy_target_moved_background','busy_target_conflict'] as const)('finishes native integration through unified operations in the active session: %s',async(mode,ctx)=>{
   if(!db.available)return ctx.skip();
   const {run,w,mergeId}=await integration(),config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
   await db.pool.query(`UPDATE hosts SET capabilities_json=capabilities_json || '{"execution_workspaces":{"version":2},"native_workspace_integration":true,"native_workspace_rebase":true}'::jsonb WHERE id=$1`,[HOST]);
@@ -3203,6 +3283,29 @@ describe('durable workspace integration',()=>{
     current=await read();
     expect(publishRequests).toEqual([requestId,requestId]);
     expect(actions.slice(firstAction)).toEqual(['inspect','inspect','native_publish','inspect','inspect','inspect','inspect','native_publish']);
+   }else if(mode==='lock_capacity'){
+    const {saturateLockConnections}=await import('./support/lockSaturation.js');
+    const {registerExecutionWorkspaceJobs}=await import('../src/modules/hosts/executionWorkspaceJobs.js');
+    const {JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');
+    const {JobWorker}=await import('../src/modules/jobs/worker.js');
+    const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');
+    const registry=new JobHandlerRegistry();registerExecutionWorkspaceJobs(registry,config,hosts);
+    const worker=new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),registry,'native-capacity',['execution_workspace_native_integrate']);
+    const nativeJob=async()=>(await db.pool.query(`SELECT id,status,attempts FROM jobs WHERE job_type='execution_workspace_native_integrate' AND payload_json->>'request_id'=$1`,[current.progress.request_id])).rows[0];
+    const free=await saturateLockConnections(db.pool,'nested');
+    try{
+     await complete('publish');
+     // Earlier, already delivered requests leave their Jobs ahead of this one.
+     for(let outcome=await worker.processOne();outcome.status==='completed';outcome=await worker.processOne());
+     current=await read();
+     expect(current).toMatchObject({state:'integrating',progress:{status:'pending',error:null}});
+     expect(await nativeJob()).toMatchObject({status:'pending',attempts:0});
+     expect(actions).not.toContain('native_publish');
+    }finally{await free();}
+    await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[(await nativeJob()).id]);
+    expect((await worker.processOne()).status).toBe('completed');
+    current=await read();
+    expect(actions.filter(action=>action==='native_publish')).toHaveLength(1);
    }else await complete('publish');
    if(mode==='lost_receipt')expect(actions.filter(action=>action==='native_publish')).toHaveLength(1);if(mode==='target_moved'){expect(current.progress.status).toBe('target_moved');await complete('prepare');await complete('checkpoint');await complete('publish');}
    if(busyTarget){
@@ -3235,7 +3338,7 @@ describe('durable workspace integration',()=>{
     const jobs=(await db.pool.query("SELECT id,status FROM jobs WHERE job_type='task_merge' AND payload_json->>'merge_id'=$1",[m.id])).rows;
     expect(jobs).toEqual([{id:expect.any(String),status:'pending'}]);
     const jobId=jobs[0].id;
-    const {registerTaskMergeHandler}=await import('../src/modules/hosts/taskMerges.js');
+    const {registerTaskMergeHandler}=await import('../src/composition/taskMergeHandler.js');
     const {JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');
     const {JobWorker}=await import('../src/modules/jobs/worker.js');
     const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');
@@ -3248,7 +3351,7 @@ describe('durable workspace integration',()=>{
      return continuationId;
     });
     registerTaskMergeHandler(registry,config,{hosts,verify,repair});
-    const worker=new JobWorker(new PgJobQueueRepository(db.pool),registry,'test-native-handoff',['task_merge']);
+    const worker=new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),registry,'test-native-handoff',['task_merge']);
     const due=()=>db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[jobId]);
     const jobState=async()=>(await db.pool.query('SELECT status,attempts FROM jobs WHERE id=$1',[jobId])).rows[0];
 
@@ -3499,6 +3602,39 @@ describe('durable workspace integration',()=>{
   expect(cleanup.profile_run_ids).toContain(assigned.id);
   if(mode==='repair'){expect(cleanup.profile_run_ids).toHaveLength(2);expect(done.detail_json.verification_repairs).toBe(1);}
  });
+ it('leaves nothing to read in the conversation whose changes an Agent repairs: it only says that the merge goes on, while it does',async ctx=>{
+  if(!db.available)return ctx.skip();
+  await attentionBaseline(db.pool,OWNER);
+  const {run,w,mergeId}=await integration(),hosts=await host(),config=loadConfig({SERVER_DATABASE_URL:db.connectionUri}),here={space:SPACE,session:CONVERSATION,viewer:OWNER};
+  await db.pool.query(`UPDATE agent_runtime_profiles SET runtime_key='claude_code',backend_mode='runtime_native',model_provider_id=NULL,model_name=NULL,execution_host_id=$2,workspace_mode='location',workspace_location_id=$3,runtime_installation='own' WHERE id=$1`,[run.runtime_profile_id,HOST,LOCATION]);
+  const end=async(id:string)=>{
+   await db.pool.query("UPDATE runs SET runtime_key='claude_code',status='succeeded',ended_at=clock_timestamp() WHERE id=$1",[id]);
+   await db.pool.query("INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,ended_at,created_at,updated_at) VALUES($1,$2,$3,9,'succeeded',clock_timestamp(),now(),now())",[randomUUID(),SPACE,id]);
+  };
+  await seedConversationMessages(db.pool,{space:SPACE,session:CONVERSATION,messages:[{id:randomUUID(),role:'assistant',content:'Done.',senderAgentId:run.agent_id,runId:run.id}]});
+  await end(run.id);
+  expect(await openConversation(db.pool,here)).toBe(1);
+  const read={activity:'merging',unread:false,for_me:0,rows:1,notices:1};
+  expect(await conversationMarks(db.pool,here)).toEqual(read);
+  hosts.requestTaskBranch=async(_host,_type,frame):Promise<any>=>{const repairing=(frame as any).action==='repair';return {ok:true,outcome:repairing?'conflict':'rebased',onto_commit:'a'.repeat(40),candidate_commit:'c'.repeat(40),conflicted_files:repairing?['src/index.ts']:[],automatic_repair_allowed:true,error:null};};
+  const {advanceWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+  const {PgVerificationRepository}=await import('../src/modules/runs/verification/repository.js');
+  const {verifyTaskWorkspace}=await import('../src/modules/runs/verification/engine.js');
+  const verify=(input:Parameters<typeof verifyTaskWorkspace>[2])=>verifyTaskWorkspace(new PgVerificationRepository(db.pool),{run:async()=>({returncode:0,stdout:'passed',stderr:'',timed_out:false})},input);
+  await expect(advanceWorkspaceIntegration(db.pool,config,mergeId,SPACE,{hosts,verify})).rejects.toThrow('integration_agent_verification_dispatched');
+  const repair=(await row(mergeId)).resolution_run_id,assigned=(await new PgRunRepository(db.pool).getRun(SPACE,repair))!;
+  expect(assigned).toMatchObject({session_id:CONVERSATION,parent_run_id:run.id,trigger_origin:'system'});
+  const {PgRouteDecisionRepository}=await import('../src/modules/routing/repository.js');
+  await new PgRouteDecisionRepository(db.pool).routeRun({...assigned,execution_kind:'agent',agent_id:AGENT,agent_version_id:VERSION});
+  expect(await conversationMarks(db.pool,here)).toEqual(read);
+  await end(repair);
+  expect(await conversationMarks(db.pool,here)).toEqual(read);
+  // With the merge over, what is left of the repair is the conversation's history.
+  await db.pool.query("UPDATE task_merges SET status='merged',resolution_run_id=NULL WHERE id=$1",[mergeId]);
+  await db.pool.query("UPDATE workspace_change_sets SET state='integrated' WHERE id=$1",[w.changeSetId]);
+  expect(await conversationMarks(db.pool,here)).toEqual({...read,activity:null});
+  expect(await openConversation(db.pool,here)).toBe(0);
+ });
  it('repairs semantic conflicts with the same Agent before project verification and publication',async ctx=>{
   if(!db.available)return ctx.skip();const {run,mergeId}=await integration(),hosts=await host(),actions:string[]=[],repairId=randomUUID();
   const {advanceWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
@@ -3552,7 +3688,7 @@ describe('durable workspace integration',()=>{
   const deps={hosts,verify:async()=>{verified=true;return {status:'passed' as const,checks:[]};},repair:async(_db:unknown,_pool:unknown,_config:unknown,m:any)=>{expect(m.detail_json[agentRepair?'agent_repair':'human_resolution'].instruction).toBe('Keep the target plan.');await seedRun(db.pool,{id:repairId,space:SPACE,owner:OWNER,agent:AGENT,version:VERSION,existingAgent:true});return repairId;}};
   if(changedScope){expect(await advanceWorkspaceIntegration(db.pool,config,mergeId,SPACE,deps)).toEqual({status:'conflict'});expect(actions).not.toContain('repair');expect((await row(mergeId)).detail_json.error).toBe('integration_resolution_scope_changed');return;}
   await expect(advanceWorkspaceIntegration(db.pool,config,mergeId,SPACE,deps)).rejects.toThrow('integration_repair_dispatched');
-  const {workspaceChangesForRun}=await import('../src/modules/projectFolders/workspaceReadModel.js');expect((await workspaceChangesForRun(db.pool,run,OWNER)).find(c=>c.change_set_id===w.changeSetId)?.resolution_run_id).toBe(repairId);
+  const {workspaceChangesForRun}=await import('./support/workspaceChanges.js');expect((await workspaceChangesForRun(db.pool,run,OWNER)).find(c=>c.change_set_id===w.changeSetId)?.resolution_run_id).toBe(repairId);
   await seedSpaceMember(db.pool,{space:SPACE,user:OTHER_TASK});
   await db.pool.query("UPDATE runs SET owner_user_id=$2,instructed_by_user_id=$2,visibility='private' WHERE id=$1",[repairId,OTHER_TASK]);
   expect((await workspaceChangesForRun(db.pool,run,OWNER)).find(c=>c.change_set_id===w.changeSetId)?.resolution_run_id).toBeNull();
@@ -3579,7 +3715,7 @@ describe('durable workspace integration',()=>{
   let {run,w,mergeId}=await integration();const hosts=await host();
   if(attachmentTarget){
    const {ensureExecutionWorkspace}=await import('../src/modules/projectFolders/executionWorkspaces.js');
-   const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+   const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrationQueue.js');
    const folder=randomUUID(),location=randomUUID(),primary=w;
    await db.pool.query(`INSERT INTO project_folders(id,space_id,project_id,name,kind,status,protected,system_managed,created_at,updated_at) VALUES($1,$2,$3,'repair attachment','code','active',false,false,now(),now())`,[folder,SPACE,PROJECT]);
    await db.pool.query(`INSERT INTO workspace_locations(id,space_id,project_folder_id,execution_host_id,execution_host_kind,execution_ready,status,created_at,updated_at) VALUES($1,$2,$3,$4,'remote',true,'active',now(),now())`,[location,SPACE,folder,HOST]);
@@ -3634,7 +3770,7 @@ describe('durable workspace integration',()=>{
   const input={integration_id:mergeId,expected_revision:(await row(mergeId)).revision,repair_instruction:'Keep the dev plan and preserve the feature changes.'},actor=await runActor(db.pool,next);
   expect((await engine.execute('workspace.integration.retry',input,actor,randomUUID(),key)).http_status).toBe(200);
   expect((await engine.execute('workspace.integration.retry',input,actor,randomUUID(),key)).replayed).toBe(true);
-  const {workspaceChangesForRun}=await import('../src/modules/projectFolders/workspaceReadModel.js');
+  const {workspaceChangesForRun}=await import('./support/workspaceChanges.js');
   const progress=(await workspaceChangesForRun(db.pool,run,OWNER)).find(c=>c.change_set_id===w.changeSetId)!;
   expect(progress.integration_detail).not.toHaveProperty('agent_repair');
   expect(progress.integration_detail).not.toHaveProperty('previous_detail');
@@ -3714,7 +3850,7 @@ describe('durable workspace integration',()=>{
   const registry=new JobHandlerRegistry();registerExecutionWorkspaceJobs(registry,loadConfig({SERVER_DATABASE_URL:db.connectionUri}),hosts);
   expect(await registry.dispatch({job_type:'execution_workspace_complete',job_id:randomUUID(),space_id:SPACE,user_id:OWNER,attempts:1,max_attempts:8,worker_id:'test',payload:{change_set_id:w.changeSetId}})).toEqual({state:'blocked'});
   expect((await db.pool.query('SELECT state,verification_json FROM workspace_change_sets WHERE id=$1',[w.changeSetId])).rows[0]).toMatchObject({state:'blocked',verification_json:{error:'workspace_publish_basis_unavailable'}});
-  const {workspaceChangesForRun}=await import('../src/modules/projectFolders/workspaceReadModel.js');
+  const {workspaceChangesForRun}=await import('./support/workspaceChanges.js');
   const run=(await db.pool.query<{run_id:string}>('SELECT run_id FROM execution_workspace_runs WHERE workspace_id=$1',[w.workspace.id])).rows[0]!;
   expect((await workspaceChangesForRun(db.pool,{id:run.run_id,space_id:SPACE},OWNER))[0]?.integration_detail).toMatchObject({error:'workspace_publish_basis_unavailable'});
  });
@@ -3761,7 +3897,8 @@ describe('durable workspace integration',()=>{
  });
  it('publishes an attachment using its own recipe, candidate aliases and frozen original Primary',async ctx=>{
   if(!db.available)return ctx.skip();
-  const {advanceWorkspaceIntegration,enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+  const {enqueueWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrationQueue.js');
+  const {advanceWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
   const {ensureExecutionWorkspace}=await import('../src/modules/projectFolders/executionWorkspaces.js');
   const {run,w}=await integration(),hosts=await host(),folder=randomUUID(),location=randomUUID(),rootAlias=randomUUID();
   await db.pool.query(`INSERT INTO project_folders(id,space_id,project_id,name,kind,status,protected,system_managed,created_at,updated_at) VALUES($1,$2,$3,'attachment','code','active',false,false,now(),now())`,[folder,SPACE,PROJECT]);
@@ -3799,7 +3936,7 @@ describe('durable workspace integration',()=>{
  it('requires full origin content access for operations and background publication',async ctx=>{
   if(!db.available)return ctx.skip();
   const {advanceWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
-  const {authorizedWorkspaceChange}=await import('../src/modules/projectFolders/workspaceOperations.js');
+  const {authorizedWorkspaceChange}=await import('../src/modules/projectFolders/workspaceChangeAuthority.js');
   const {sessionActor}=await import('../src/modules/systemActions/operations/actor.js');
   const {run,w,mergeId}=await integration(),hosts=await host();
   await db.pool.query("INSERT INTO users(id,display_name,status,email,registration_source,created_at,updated_at) VALUES($1,'Other','active','summary-origin@test.invalid','system',now(),now())",[OTHER_TASK]);

@@ -1,11 +1,12 @@
 import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import {resolveContentCreationContext} from '../access/creationContext.js';
 import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {assertWritableSpaceObject} from '../knowledge/knowledgeWriteAccess.js';
 import {assertProjectWriterForMutation,holdProjects,lockActiveProjectForMutation,lockProjectAudience} from '../projects/access.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
 import {lockSourceRetrievalRelease,sourceRetrievalReleaseProjects} from '../sources/retrievalReleaseLocks.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {hidden,markedRefusal,OperationError} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {captureMarginaliaNoteIds} from './createOperation.js';
@@ -55,8 +56,8 @@ async function admit(db:Queryable,i:Input,a:OperationActor,key:string|null){
   },[],[],g.exclusive,g.written);
   if((await discover(db,i,a,key)).fingerprint!==before.fingerprint)throw new OperationError('operation_conflict',409);
   const identity={spaceId:before.source.space_id,userId:a.on_behalf_of_user_id!};
-  if(await contentDecisionFromDb(db,identity,'activity',i.activity_id,{includeOversight:false})!=='full')throw hidden();
-  if(before.source.note_id&&await contentDecisionFromDb(db,identity,'space_object',before.source.note_id,{includeOversight:false})!=='full')throw hidden();
+  if(await contentRowDecision(db,identity,'activity',i.activity_id,{includeOversight:false})!=='full')throw hidden();
+  if(before.source.note_id&&await contentRowDecision(db,identity,'space_object',before.source.note_id,{includeOversight:false})!=='full')throw hidden();
   if(i.mode==='move'){
    if(!await canMoveCapture(db,before.source,identity.userId))throw hidden();
    if(before.source.note_id)await assertWritableSpaceObject(db,identity,before.source.note_id,'Capture note is not writable',403);

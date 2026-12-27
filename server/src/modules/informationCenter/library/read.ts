@@ -2,6 +2,7 @@ import {
   InformationLibraryQuerySchema, libraryLinkReaderPath,
   type InformationLibraryEntryDetail, type InformationLibraryEntrySummary, type InformationLibraryList, type InformationLibraryOrigin,
 } from "@rainver/protocol";
+import type { PoolClient } from "../../../db/pool.js";
 import { contentReadSql, projectReadAccessSql } from "../../access/contentAccessSql.js";
 import { spaceAllowsCopyOut } from "../../capture/relocation.js";
 import { ContentAccessAuditService } from "../../contentAccess/audit.js";
@@ -11,6 +12,7 @@ import { goalItemReadableSql, goalVisibleSql } from "../../sources/goals/itemVis
 import { ACTIVE_MEMBER_SQL, sameTextGroup } from "./intake.js";
 import { assertInformationScope } from "../readModel.js";
 import { diffLines } from "./diff.js";
+import { matchedTextSql, typedWordPatterns } from "./typedWords.js";
 
 /**
  * Person-scoped reads of the Information Library (SECURITY_AND_ACCESS_BOUNDARIES §8b). The only gate on the retained
@@ -33,7 +35,6 @@ const ENTRY_COLUMNS = `e.id,e.space_id,sp.name AS space_name,sp.type AS space_ki
   left(btrim(regexp_replace(substr(b.body_text,1,600),'[[:space:]]+',' ','g')),280) AS excerpt,
   (SELECT count(*)::int FROM information_library_versions vc WHERE vc.entry_id=e.id) AS version_count`;
 
-const likePattern = (q: string) => `%${q.replace(/[\\%_]/g, m => `\\${m}`)}%`;
 const encodeCursor = (at: string, id: string) => Buffer.from(JSON.stringify([at, id])).toString("base64url");
 const cursorInvalid = () => new HttpError(422, "Start the list again", { error: "information_library_cursor_invalid", code: "information_library_cursor_invalid" });
 function decodeCursor(cursor: string | undefined): [string, string] | null {
@@ -130,10 +131,10 @@ export async function readLibrary(db: Queryable, userId: string, raw: Record<str
                 AND ($4::varchar IS NULL OR EXISTS (SELECT 1 FROM information_library_origins po WHERE po.entry_id=e.id AND po.project_id=$4
                       AND ${projectReadAccessSql("po.space_id", "$4", "$1")}))
                 AND ($5::text IS NULL OR e.retention_basis=$5 OR EXISTS (SELECT 1 FROM information_library_origins bo WHERE bo.entry_id=e.id AND bo.basis=$5))
-                AND ($6::text IS NULL OR e.title ILIKE $6 OR e.canonical_url ILIKE $6
+                AND ($6::text[] IS NULL OR e.title ILIKE ANY($6::text[]) OR e.canonical_url ILIKE ANY($6::text[])
                       -- any retained version: a text that changed since is still found by what it said then
                       OR EXISTS (SELECT 1 FROM information_library_versions hv JOIN information_library_bodies hb ON hb.id=hv.body_id AND hb.space_id=hv.space_id
-                                  WHERE hv.entry_id=e.id AND hb.body_text ILIKE $6))) AS matched
+                                  WHERE hv.entry_id=e.id AND ${matchedTextSql("hb.body_text")} ILIKE ANY($6::text[])))) AS matched
          FROM information_library_entries e
          JOIN spaces sp ON sp.id=e.space_id
          LEFT JOIN information_library_versions v ON v.id=e.current_version_id AND v.space_id=e.space_id
@@ -153,7 +154,7 @@ export async function readLibrary(db: Queryable, userId: string, raw: Record<str
      SELECT *, sort_ts::text AS sort_at FROM grouped
       WHERE id=rep_id AND in_scope AND group_matched AND ($7::timestamptz IS NULL OR (sort_ts, id) < ($7::timestamptz, $8::varchar))
       ORDER BY sort_ts DESC, id DESC LIMIT $9`,
-    [userId, q.status, q.space_id ?? null, q.project_id ?? null, q.basis ?? null, q.q ? likePattern(q.q) : null,
+    [userId, q.status, q.space_id ?? null, q.project_id ?? null, q.basis ?? null, q.q ? typedWordPatterns(q.q) : null,
       cursor?.[0] ?? null, cursor?.[1] ?? null, q.limit + 1])).rows;
   const page = rows.slice(0, q.limit);
   // Usage describes the same scope as the list: a Project's (or one Space's) view counts only the copies with an origin
@@ -255,7 +256,7 @@ export async function exportLibrary(db: Queryable, userId: string, raw: Record<s
 }
 
 async function withSnapshot<T>(db: Queryable, fn: (db: Queryable) => Promise<T>): Promise<T> {
-  const pool = db as Queryable & { connect?: () => Promise<import("pg").PoolClient>; release?: () => void };
+  const pool = db as Queryable & { connect?: () => Promise<PoolClient>; release?: () => void };
   // Already inside a caller's transaction (or a checked-out client): that transaction is the snapshot.
   if (typeof pool.release === "function" || typeof pool.connect !== "function") return withQueryableTransaction(db, fn);
   const client = await pool.connect();

@@ -2,7 +2,7 @@ import { HttpError, type Queryable, type SpaceUserIdentity } from '../routeUtils
 import { sourceRetrievalReleaseProjects, lockSourceRetrievalRelease } from './retrievalReleaseLocks.js';
 import { projectReaderIds, assertProjectReadable } from '../projects/access.js';
 import { lockReadingPreferencesShared } from '../informationDigest/readingPreferences.js';
-import { canonical } from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 
 type Row = { id: string; project_id?: string | null; source_connection_id?: string | null; [key: string]: unknown };
 /** Authority-free discovery. Include every equivalent revision and every

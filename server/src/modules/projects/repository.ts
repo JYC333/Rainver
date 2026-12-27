@@ -23,14 +23,16 @@ import {
   type SpaceUserIdentity,
 } from "../routeUtils/common.js";
 import { getDbPool } from "../../db/pool.js";
+import { embedAfterEdit } from "../retrieval/embedding/afterEdit.js";
 import { RetrievalProjectionService } from "../retrieval/index.js";
-import { endProjectDataConsents } from "../plugins/dataGrantRepository.js";
+import type { EndProjectDataConsents } from "../auth/projectConsentPort.js";
 import { noticeSuppliesStoppedByProjectAccess } from "../informationCenter/supplyAccessNotice.js";
 import { assertProjectOwnerLevelForMutation, assertProjectWriter, canWriteProject, isProjectOwnerLevel, lockProjectAudienceForChange } from "./access.js";
 import { accessibleProjectIds, canReadProject, assertProjectReadable } from "./access.js";
 import { projectRetrievalRegistry } from "./retrievalAdapter.js";
-import { citedSourceLineages, publicSummaryCitationBudgetExceeded, readableLineages } from "../retrieval/objectSourceConnections.js";
-import { isSourceDecisionProposalSql } from "../retrieval/proposalReportRelease.js";
+import { readableLineages } from "../retrieval/objectSourceConnections.js";
+import { citedSourceLineages, publicSummaryCitationBudgetExceeded } from "../retrieval/objectLineageRead.js";
+import { isSourceDecisionProposalSql } from "../retrieval/sourceDecisionProposalSql.js";
 import { contentReadSql, projectListAccessSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
 import { assertCanGrantRole } from "../access/roles.js";
 import { projectFolderReadAccessSql } from "../projectFolders/access.js";
@@ -40,6 +42,7 @@ import { PgJobQueueRepository } from "../jobs/repository.js";
 import { PgRoomRepository } from "../rooms/repository.js";
 import { canonicalRunOutput } from "../runs/orchestrationResults.js";
 import { lockSpacePublicSummaryPublications, publicSummaryCitationPublications } from "./summaryPublicationVersions.js";
+import { stringArray } from "../routeUtils/values.js";
 
 interface ProjectRow {
   id: string;
@@ -711,7 +714,7 @@ export class PgProjectRepository {
           { code: "project_public_summary_citation_budget_exceeded" },
         );
       }
-      await new PgProjectRepository(tx).reindexPublicSummary(identity.spaceId, projectId);
+      await new PgProjectRepository(tx).reindexPublicSummary(identity, projectId);
       return publication;
     });
     return projectPublicSummaryToOut(published);
@@ -731,7 +734,7 @@ export class PgProjectRepository {
         [identity.spaceId, projectId],
       );
       if ((removed.rowCount ?? 0) === 0) throw new HttpError(404, "Project public summary is not published");
-      await new PgProjectRepository(tx).reindexPublicSummary(identity.spaceId, projectId);
+      await new PgProjectRepository(tx).reindexPublicSummary(identity, projectId);
     });
   }
 
@@ -819,7 +822,7 @@ export class PgProjectRepository {
     return result;
   }
 
-  async removeMember(identity: SpaceUserIdentity, projectId: string, userId: string): Promise<void> {
+  async removeMember(identity: SpaceUserIdentity, projectId: string, userId: string, endProjectDataConsents: EndProjectDataConsents): Promise<void> {
     await withQueryableTransaction(this.db, async (tx) => {
       await lockProjectAudienceForChange(tx, identity.spaceId, projectId);
       await new PgProjectRepository(tx).authorizeMemberChange(identity, projectId, userId);
@@ -1054,8 +1057,9 @@ export class PgProjectRepository {
     };
   }
 
-  private async reindexPublicSummary(spaceId: string, projectId: string): Promise<void> {
-    await new RetrievalProjectionService(this.db, projectRetrievalRegistry).reindex(spaceId, "project_public_summary", projectId);
+  private async reindexPublicSummary(identity: SpaceUserIdentity, projectId: string): Promise<void> {
+    const indexed = await new RetrievalProjectionService(this.db, projectRetrievalRegistry).reindex(identity.spaceId, "project_public_summary", projectId);
+    await embedAfterEdit(this.db, identity.spaceId, identity.userId, "project_public_summary_publish", [indexed]);
   }
 
   private async countVisible(
@@ -1336,12 +1340,6 @@ function publicSummaryUsesSourceReviewsSql(draft: string): string {
     WHERE ${type} = 'proposal'
       AND ${isSourceDecisionProposalSql("p")}
   )`;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string")
-    : [];
 }
 
 /** Exact Workflow Run closure of Project archive, discovered before Project locks. */

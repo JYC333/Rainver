@@ -1,4 +1,5 @@
 import { namedOnly, pointerAt, type DeliveredSourceGate, type ReadPointer } from "../systemActions/personReadEntry.js";
+import { nonEmptyString, optionalObject } from "../routeUtils/values.js";
 
 /**
  * The Web personal Assistant's model receives a Run row (`runs.list`, `tasks.runs`, `runs.get`) as this explicit
@@ -37,11 +38,9 @@ export interface RunModelInputs {
   batches?: Record<string, { items: string[]; evidence: string[] }>;
 }
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 /** A contract field that carries nothing: absent, null, or an empty list or object. */
 const empty = (value: unknown) => value === undefined || value === null
-  || (Array.isArray(value) && value.length === 0) || (!!record(value) && Object.keys(value as object).length === 0);
+  || (Array.isArray(value) && value.length === 0) || (!!optionalObject(value) && Object.keys(value as object).length === 0);
 
 /** Whether the browser row carries any of the Run's own text. */
 export function hasRunBody(run: Record<string, unknown>): boolean {
@@ -114,82 +113,82 @@ const SUPPLIED_INPUT_SOURCES = new Set(["plan", "workflow"]);
  * The Task's contract text (done definition, acceptance criteria) is the Task's own.
  */
 export function runDirectInputs(run: Record<string, unknown>): RunDirectInputs | null {
-  const contract = record(run.contract_snapshot_json) ?? {};
+  const contract = optionalObject(run.contract_snapshot_json) ?? {};
   const out: RunDirectInputs = { items: [], snapshots: [], connections: [], artifacts: [], versions: [], runs: [], investigation: null, supplied: null };
   if (!empty(contract.workflow_input_json)) {
-    const workflow = record(contract.workflow_input_json);
+    const workflow = optionalObject(contract.workflow_input_json);
     if (!workflow) return null;
     const keys = Object.keys(workflow);
     if ("material_processing" in workflow && keys.every(key => MATERIAL_INPUT_KEYS.has(key))) {
-      const material = record(workflow.material_processing);
-      const item = text(material?.item_id);
+      const material = optionalObject(workflow.material_processing);
+      const item = nonEmptyString(material?.item_id);
       if (!material || !item) return null;
       out.items.push(item);
       if (material.investigation === true) {
-        const job = text(material.id);
+        const job = nonEmptyString(material.id);
         if (!job) return null;
         out.investigation = { job, item };
       } else if (material.investigation !== undefined && material.investigation !== false) return null;
       if ("deep_read" in workflow) {
-        const deep = record(workflow.deep_read);
+        const deep = optionalObject(workflow.deep_read);
         if (!deep) return null;
         if (!empty(deep.original)) {
-          const original = record(deep.original);
-          const snapshot = text(original?.snapshot_id), artifact = text(original?.artifact_id), hash = text(original?.content_hash);
+          const original = optionalObject(deep.original);
+          const snapshot = nonEmptyString(original?.snapshot_id), artifact = nonEmptyString(original?.artifact_id), hash = nonEmptyString(original?.content_hash);
           if (!snapshot || !artifact || !hash) return null;
           // The retained original: its snapshot of this item, carrying the body Artifact and hash the read froze.
           out.snapshots.push({ id: snapshot, item, artifact, hash });
           out.artifacts.push(artifact);
         }
         if (!empty(deep.following)) {
-          const connection = text(record(deep.following)?.connection_id);
+          const connection = nonEmptyString(optionalObject(deep.following)?.connection_id);
           if (!connection) return null;
           out.connections.push(connection);
         }
       }
       if (!empty(workflow.reading_following)) {
-        const connection = text(record(workflow.reading_following)?.connection_id);
+        const connection = nonEmptyString(optionalObject(workflow.reading_following)?.connection_id);
         if (!connection) return null;
         out.connections.push(connection);
       }
     } else if (keys.length === 1 && keys[0] === "project_research") {
-      const research = record(workflow.project_research);
-      const stage = text(research?.stage_key);
+      const research = optionalObject(workflow.project_research);
+      const stage = nonEmptyString(research?.stage_key);
       if (stage === "synthesis") {
         // The matrix is rewritten in place by every later synthesis queue: the version this Run was given is the
         // one its writer froze (a contract without it cannot say which it read).
-        const matrix = text(research?.evidence_matrix_artifact_id), sha256 = text(research?.evidence_matrix_sha256);
+        const matrix = nonEmptyString(research?.evidence_matrix_artifact_id), sha256 = nonEmptyString(research?.evidence_matrix_sha256);
         const connections = research?.evidence_matrix_source_connection_ids;
         if (!matrix || !sha256 || !Array.isArray(connections) || !connections.every(id => typeof id === "string")) return null;
         out.artifacts.push(matrix);
         out.versions.push({ artifact: matrix, sha256, connections: connections as string[] });
       } else if (stage === "synthesis_critique") {
         // The critique renders the report Archive it read, at the version its writer froze, from the report Run.
-        const report = text(research?.report_run_id), archive = text(research?.archive_artifact_id);
-        const sha256 = text(research?.archive_sha256), self = text(run.id);
+        const report = nonEmptyString(research?.report_run_id), archive = nonEmptyString(research?.archive_artifact_id);
+        const sha256 = nonEmptyString(research?.archive_sha256), self = nonEmptyString(run.id);
         if (!report || !archive || !sha256 || !self) return null;
         out.runs.push(report);
         out.artifacts.push(archive);
         out.versions.push({ artifact: archive, sha256, appendedBy: self });
       } else return null;
     } else {
-      const source = record(contract.source);
-      const kind = text(source?.kind), id = text(source?.id);
+      const source = optionalObject(contract.source);
+      const kind = nonEmptyString(source?.kind), id = nonEmptyString(source?.id);
       // A domain key beside a supplied source is a domain's frozen input, never what a person supplied.
       if (!kind || !id || !SUPPLIED_INPUT_SOURCES.has(kind) || keys.some(key => MATERIAL_INPUT_KEYS.has(key) || key === "project_research")) return null;
       out.supplied = {
         kind: kind as "plan" | "workflow", id,
-        execution: text(record(contract.route_hints_json)?.workflow_execution_id), input: workflow,
+        execution: nonEmptyString(optionalObject(contract.route_hints_json)?.workflow_execution_id), input: workflow,
       };
     }
   }
   if (!empty(contract.upstream_inputs_json)) {
-    const bindings = record(contract.upstream_inputs_json)?.bindings;
+    const bindings = optionalObject(contract.upstream_inputs_json)?.bindings;
     if (!Array.isArray(bindings)) return null;
     for (const binding of bindings) {
-      const value = record(binding);
+      const value = optionalObject(binding);
       if (!value) return null;
-      const upstream = text(value.source_run_id), artifact = text(value.artifact_id);
+      const upstream = nonEmptyString(value.source_run_id), artifact = nonEmptyString(value.artifact_id);
       if (upstream) out.runs.push(upstream);
       if (artifact) out.artifacts.push(artifact);
       if (!upstream && !artifact && value.value !== null && value.value !== undefined) return null;
@@ -201,7 +200,7 @@ export function runDirectInputs(run: Record<string, unknown>): RunDirectInputs |
 
 /** The closure the model channel recorded on a browser Run row, or null when there is none or it is not one. */
 function modelInputs(row: Record<string, unknown>): RunModelInputs | null {
-  const inputs = record(row[RUN_MODEL_INPUTS]);
+  const inputs = optionalObject(row[RUN_MODEL_INPUTS]);
   return inputs && Array.isArray(inputs.pointers) && Array.isArray(inputs.gates) ? inputs as unknown as RunModelInputs : null;
 }
 
@@ -214,7 +213,7 @@ function modelInputs(row: Record<string, unknown>): RunModelInputs | null {
  * as it does each upstream Run whose output the text was derived from (`input`: carried, never the row's root).
  */
 export function runModelPointers(run: unknown): Array<ReadPointer | null> {
-  const row = record(run);
+  const row = optionalObject(run);
   const self = pointerAt("run", row);
   if (!row || !self) return [null];
   const inputs = hasRunBody(row) ? modelInputs(row) : null;
@@ -223,7 +222,7 @@ export function runModelPointers(run: unknown): Array<ReadPointer | null> {
 
 /** How the row delivers the Source items its text was derived from: each through its own read gate, in full. */
 export function runModelGates(run: unknown): DeliveredSourceGate[] {
-  const row = record(run);
+  const row = optionalObject(run);
   return row && hasRunBody(row) ? modelInputs(row)?.gates ?? [] : [];
 }
 
@@ -233,7 +232,7 @@ export function runModelGates(run: unknown): DeliveredSourceGate[] {
  * (`runModelPointers`) and `runModelRow` withholds the text while keeping the Run's own status and timing.
  */
 export function runWithoutBody(run: unknown): unknown {
-  const row = record(run);
+  const row = optionalObject(run);
   return row ? { ...row, [RUN_MODEL_INPUTS]: null } : run;
 }
 
@@ -242,7 +241,7 @@ export function runWithoutBody(run: unknown): unknown {
  * inputs were shown (`runModelPointers`); otherwise `body_withheld` says the text stayed on the card.
  */
 export function runModelRow(run: unknown): unknown {
-  const row = record(run);
+  const row = optionalObject(run);
   if (!row) return run;
   const out: Record<string, unknown> = {};
   for (const field of RUN_MODEL_FIELDS) if (field in row) out[field] = row[field];

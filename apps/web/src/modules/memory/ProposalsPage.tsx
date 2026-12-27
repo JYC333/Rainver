@@ -4,7 +4,12 @@ import { useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { FileCheck, FolderKanban, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { proposalsApi } from '../../api/client'
+import type { AllSpacesSource } from '@rainver/protocol'
+import { allSpacesApi, proposalsApi } from '../../api/client'
+import { PartialSpacesNotice } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
+import { refusalCode } from '../../api/transport'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { notifyReviewAttentionChanged } from '../../core/reviewAttention'
 import { useSpace } from '../../contexts/SpaceContext'
 import { sessionEpoch } from '../../lib/sessionResidue'
@@ -20,7 +25,7 @@ import { ScopeBadge } from '../../components/ScopeBadge'
 import { EgressReviewNotice, isGrantDerivedProposal } from './EgressReviewNotice'
 import { codePatchAcceptOptions } from './codePatchConfirm'
 import { cardChoiceKind } from './cardChoice'
-import { acceptRefusalKey, decisionOpenOutsideConversation } from './acceptOutcome'
+import { acceptRefusalKey, decisionOpen } from './acceptOutcome'
 import {
   TYPE_FILTERS,
   apiTypesForFilter,
@@ -29,6 +34,7 @@ import {
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { proposalTitle } from './proposalTitle'
+import { FileShareCardDetails, fileShareRefusal } from '../conversation/FileShareCardDetails'
 
 const PAGE_SIZE = 80
 
@@ -58,6 +64,7 @@ function SourceActionReviewDetails({ proposal }: { proposal: Proposal }) {
 export default function ProposalsPage() {
   const { t } = useAppTranslation()
   const { activeSpaceId, activeSpaceName, userId } = useSpace()
+  const spaceLabel = useSpaceLabel()
   const [searchParams, setSearchParams] = useSearchParams()
   const projectFilter = searchParams.get('project_id') ?? ''
 
@@ -65,9 +72,9 @@ export default function ProposalsPage() {
   const filterUrgency = searchParams.get('urgency') ?? ''
   const filterExpired = searchParams.get('expired') ?? ''
   const [approvingId, setApprovingId] = useState<string | null>(null)
-  const detailState = { proposalList: { activeSpaceId, userId, epoch: sessionEpoch(), search: searchParams.toString() } }
+  const detailState = { proposalList: { activeSpaceId, allSpaces: !activeSpaceId, userId, epoch: sessionEpoch(), search: searchParams.toString() } }
   const [revision, refresh] = useState(0)
-  const [result, setResult] = useState<{ key: string; items: Proposal[]; total: number; failed?: boolean }>()
+  const [result, setResult] = useState<{ key: string; items: Proposal[]; total: number; failed?: boolean; spaces?: AllSpacesSource[] }>()
 
   // Proposal type grouping is local to this page; the Review sidebar only switches
   // between real review surfaces (Proposals and Memory).
@@ -92,24 +99,29 @@ export default function ProposalsPage() {
   }, [setSearchParams])
 
   useEffect(() => {
-    if (!activeSpaceId) return
     const controller = new AbortController()
     const types = apiTypesForFilter(urlType)
-    void proposalsApi.list({
+    const filters = {
       status: filterStatus,
-      ...(types.length > 1 ? { types } : { type: types[0] }),
+      types: types.length > 1 ? types : undefined,
+      type: types.length > 1 ? undefined : types[0],
       urgency: filterUrgency || undefined,
       expired: filterExpired === '' ? undefined : filterExpired === 'true',
       project_id: projectFilter || undefined,
       limit: PAGE_SIZE,
       offset,
-    }, { spaceId: activeSpaceId, signal: controller.signal }).then(page => {
+    }
+    void (activeSpaceId
+      ? proposalsApi.list(filters, { spaceId: activeSpaceId, signal: controller.signal }).then(page => ({ ...page, spaces: undefined }))
+      : allSpacesApi.list<Proposal>('proposals', { ...filters, types: filters.types?.join(','), expired: filters.expired?.toString() }, { signal: controller.signal })
+        .then(page => ({ ...page, total: page.total ?? page.items.length }))
+    ).then(page => {
       if (controller.signal.aborted) return
       if (offset > 0 && offset >= page.total) {
         changeQuery('offset', String(Math.max(0, Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE)))
         return
       }
-      setResult({ key: requestKey, items: page.items, total: page.total })
+      setResult({ key: requestKey, items: page.items, total: page.total, spaces: page.spaces })
     }).catch(error => {
       if (controller.signal.aborted) return
       setResult({ key: requestKey, items: [], total: 0, failed: true })
@@ -118,13 +130,15 @@ export default function ProposalsPage() {
     return () => controller.abort()
   }, [activeSpaceId, changeQuery, filterExpired, filterKey, filterStatus, filterUrgency, offset, projectFilter, requestKey, urlType])
 
-  async function decide(id: string, action: 'accept' | 'reject') {
+  async function decide({ id, space_id, file_share }: Proposal, action: 'accept' | 'reject') {
+    // A review is decided in the Space it was made in, whichever Spaces the page shows.
+    const spaceId = space_id
     try {
       if (action === 'accept') {
-        const proposal = proposals.find(p => p.id === id) ?? await proposalsApi.get(id, { spaceId: activeSpaceId ?? undefined })
+        const proposal = proposals.find(p => p.id === id && p.space_id === spaceId) ?? await proposalsApi.get(id, { spaceId })
         const options = codePatchAcceptOptions(proposal)
         if (options === null || proposal.chosen_on_card) return
-        const out: ProposalAcceptOut = await proposalsApi.accept(id, { ...options, spaceId: activeSpaceId ?? undefined })
+        const out: ProposalAcceptOut = await proposalsApi.accept(id, { ...options, spaceId })
         const refusal = acceptRefusalKey(out)
         if (refusal) toast.error(t(refusal))
         else if(out.result_type==='code_patch_pending'){toast.info(t(`mixed_surfaces.code_patch_${out.result.status === 'pending' ? 'queued' : out.result.status}`));}
@@ -148,14 +162,16 @@ export default function ProposalsPage() {
           toast.success('Proposal accepted.')
         }
       } else {
-        await proposalsApi.reject(id, { spaceId: activeSpaceId ?? undefined })
+        await proposalsApi.reject(id, { spaceId })
         toast.success('Proposal rejected.')
       }
       notifyReviewAttentionChanged()
       reload()
     } catch (e) {
-      const message = errMsg(e)
-      if (message.includes('GrantingUserApprovalRequired') || message.includes('egress_granting_user')) {
+      const message = errMsg(e), shareRefusal = file_share ? fileShareRefusal(refusalCode(e), t) : null
+      if (shareRefusal) {
+        toast.error(shareRefusal)
+      } else if (message.includes('GrantingUserApprovalRequired') || message.includes('egress_granting_user')) {
         toast.error('Granting-user approval is required before this can be applied.')
       } else if (
         message.includes('not_implemented') ||
@@ -175,7 +191,7 @@ export default function ProposalsPage() {
   async function approveEgress(p: Proposal) {
     setApprovingId(p.id)
     try {
-      await proposalsApi.approveEgressGrantingUserProposal(p.id, { grant_id: p.grant_id ?? undefined }, { spaceId: activeSpaceId ?? undefined })
+      await proposalsApi.approveEgressGrantingUserProposal(p.id, { grant_id: p.grant_id ?? undefined }, { spaceId: p.space_id })
       toast.success('Egress review approval recorded')
       notifyReviewAttentionChanged()
       reload()
@@ -186,7 +202,7 @@ export default function ProposalsPage() {
     }
   }
 
-  const canDecide = (p: Proposal) => decisionOpenOutsideConversation(p)
+  const canDecide = (p: Proposal) => decisionOpen(p)
   // A maintenance update the person has not revised yet is accepted only
   // after the revision, which is made on its own page.
   const awaitingRevision = (p: Proposal) => Boolean(p.operator_revision && !p.operator_revision.edited_by_user_id)
@@ -207,10 +223,9 @@ export default function ProposalsPage() {
           <div>
             <h1 className="text-xl font-semibold tracking-tight">Proposals</h1>
             <p className="text-sm text-muted-foreground">
-              Canonical list from <code className="text-xs bg-muted px-1 rounded">GET /api/v1/proposals</code>
-              {' '}— accept/reject use <code className="text-xs bg-muted px-1 rounded">POST /api/v1/proposals/…</code>.
+              {t('mixed_surfaces.proposals_intro')}
             </p>
-            <p className="text-xs text-muted-foreground">Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}</p>
+            <p className="text-xs text-muted-foreground">{t('space.viewing', { name: activeSpaceId ? activeSpaceName ?? activeSpaceId : t('space.all') })}</p>
             {projectFilter && (
               <span className="inline-flex items-center gap-1 mt-0.5 px-2 py-0.5 rounded-full bg-accent/40 text-xs text-accent-foreground">
                 <FolderKanban className="size-3" />
@@ -289,34 +304,37 @@ export default function ProposalsPage() {
         })}
       </div>
 
+      <PartialSpacesNotice sources={current?.spaces} onRetry={reload} />
+
       {current?.failed ? (
         <Button size="sm" variant="outline" onClick={reload}>{t('pagination.retry')}</Button>
-      ) : activeSpaceId && !current ? (
+      ) : !current ? (
         <p role="status" className="text-sm text-muted-foreground">{t('pagination.loading')}</p>
       ) : proposals.length === 0
         ? <Card><p className="text-muted-foreground text-center py-10 text-sm">
-            {activeSpaceId ? 'No proposals for these filters.' : 'Select an operational space to browse proposals.'}
+            No proposals for these filters.
           </p></Card>
         : proposals.map(p => (
           <Card key={p.id}>
             <div className="flex items-start justify-between gap-4 mb-3 flex-wrap">
-              <Link to={`/proposals/${p.id}`} state={detailState} className="font-medium text-sm text-accent-foreground hover:underline">
+              <Link spaceId={p.space_id} to={`/proposals/${p.id}`} state={detailState} className="font-medium text-sm text-accent-foreground hover:underline">
                 {proposalTitle(p.proposed_title, p.title_parts)}
               </Link>
               {canDecide(p) && (
                 <div className="flex gap-1.5 shrink-0">
                   {awaitingRevision(p)
-                    ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`} state={detailState}>{t('knowledge_ui.memory_revision.revise_link')}</Link></Button>
+                    ? <Button size="sm" variant="outline" asChild><Link spaceId={p.space_id} to={`/proposals/${p.id}`} state={detailState}>{t('knowledge_ui.memory_revision.revise_link')}</Link></Button>
                     // Something is chosen on the card (ADR 0036) — a monitor's mailbox, or an Agent and model: accepted
                     // on its detail, where that choice is shown.
                     : cardChoiceKind(p)
-                      ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`} state={detailState}>{t(cardChoiceKind(p) === 'mailbox' ? 'gmail_ui.monitors.choose_link' : 'gmail_ui.execution.choose_link')}</Link></Button>
-                      : <Button size="sm" variant="success" onClick={() => decide(p.id, 'accept')}>Accept</Button>}
-                  <Button size="sm" variant="destructive" onClick={() => decide(p.id, 'reject')}>Reject</Button>
+                      ? <Button size="sm" variant="outline" asChild><Link spaceId={p.space_id} to={`/proposals/${p.id}`} state={detailState}>{t(cardChoiceKind(p) === 'mailbox' ? 'gmail_ui.monitors.choose_link' : 'gmail_ui.execution.choose_link')}</Link></Button>
+                      : <Button size="sm" variant="success" onClick={() => decide(p, 'accept')}>Accept</Button>}
+                  <Button size="sm" variant="destructive" onClick={() => decide(p, 'reject')}>Reject</Button>
                 </div>
               )}
             </div>
             <div className="flex gap-1.5 mb-3 flex-wrap items-center">
+              {!activeSpaceId && <SpaceBadge spaceId={p.space_id} />}
               <Badge variant="secondary">{p.proposal_type}</Badge>
               <Badge variant="outline">{p.status}</Badge>
               <Badge variant={RISK_VARIANT[p.risk_level] ?? 'muted'}>{p.risk_level} risk</Badge>
@@ -330,7 +348,7 @@ export default function ProposalsPage() {
               {p.preview && <PreviewBadge />}
               {p.expired && <Badge variant="destructive">{t('knowledge_ui.proposal_card.expired')}</Badge>}
               {p.created_by_run_id && (
-                <Link to={sourceWorkPath(p.created_by_run_id)} className="text-xs text-accent-foreground hover:underline">
+                <Link spaceId={p.space_id} to={sourceWorkPath(p.created_by_run_id)} className="text-xs text-accent-foreground hover:underline">
                   {t('work_ui.view_source')}
                 </Link>
               )}
@@ -341,13 +359,13 @@ export default function ProposalsPage() {
             <EgressReviewNotice
               proposal={p}
               currentUserId={userId}
-              targetSpaceName={activeSpaceName ?? activeSpaceId ?? 'this space'}
+              targetSpaceName={spaceLabel(p.space_id) ?? activeSpaceName ?? 'this space'}
               approving={approvingId === p.id}
               compact
               onApprove={() => approveEgress(p)}
             />
             <SourceActionReviewDetails proposal={p} />
-            <p className="text-sm mb-2">{p.proposed_content}</p>
+            {p.file_share ? <div className="mb-2"><FileShareCardDetails card={p.file_share} pending={decisionOpen(p)} superseded={p.status === 'superseded'} /></div> : <p className="text-sm mb-2">{p.proposed_content}</p>}
             <p className="text-xs text-muted-foreground italic">{t('knowledge_ui.proposal_card.rationale', { reason: p.rationale })}</p>
             <p className="text-xs text-muted-foreground mt-2">
               {formatDateTime(p.created_at)}

@@ -2,7 +2,7 @@ import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { objectValue, optionalString } from "../routeUtils/common.js";
 import { parseExecutionConstraints } from "../agents/agentRouteInputs.js";
-import { operationPackages } from "../plugins/operationRegistry.js";
+import { operationPackages } from "../plugins/registry.js";
 import { operationPluginEnabled } from "../plugins/operationEnablement.js";
 import { isPluginProjectBound, projectBoundManifest } from "../plugins/projectBindings.js";
 import { canReadProject } from "../projects/access.js";

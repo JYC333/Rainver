@@ -8,6 +8,7 @@ import { getContainerRuntimeClient } from "testcontainers";
 import { Pool } from "pg";
 import { loadMigrations, migrate } from "../src/db/migrator.js";
 import type { SharedPostgresContext } from "./support/sharedPostgres.js";
+import { dropIdleTemplates, markTemplateUsed, TEMPLATE_PREFIX } from "./support/templateDatabases.js";
 import { verificationPostgres } from "./support/verificationPostgres.js";
 
 interface GlobalSetupProject {
@@ -36,8 +37,6 @@ function quoteIdentifier(identifier: string): string {
 
 /** How old a leftover run's databases must be before setup reclaims them. */
 const STALE_RUN_MAX_AGE_MS = 2 * 60 * 60 * 1000;
-
-const TEMPLATE_PREFIX = "rainver_test_tpl_";
 
 /** Serializes template creation between Vitest runs sharing one container. */
 const TEMPLATE_LOCK_KEY = 7263123498013;
@@ -71,7 +70,12 @@ async function ensureTemplateDatabase(
         "SELECT 1 FROM pg_database WHERE datname = $1",
         [templateDatabase],
       );
-      if (existing.rowCount) return;
+      if (existing.rowCount) {
+        await markTemplateUsed(client, templateDatabase);
+        await dropIdleTemplates(client);
+        return;
+      }
+      await dropIdleTemplates(client);
       await client.query(`CREATE DATABASE ${quoteIdentifier(templateDatabase)} TEMPLATE template0`);
       const templatePool = new Pool({ connectionString: databaseUri(adminUri, templateDatabase), max: 1 });
       try {
@@ -83,6 +87,7 @@ async function ensureTemplateDatabase(
         throw error;
       }
       await templatePool.end();
+      await markTemplateUsed(client, templateDatabase);
     } finally {
       await client.query("SELECT pg_advisory_unlock($1)", [TEMPLATE_LOCK_KEY]);
     }
@@ -222,13 +227,15 @@ export default async function setup(project: GlobalSetupProject): Promise<() => 
     // Throughput settings for a throwaway instance serving a dozen workers:
     // durability off (tmpfs anyway), no autovacuum churn behind per-test
     // DELETEs, no WAL beyond crash recovery, no JIT on thousands of tiny
-    // statements, and a checkpoint horizon the whole run fits under.
+    // statements, and a checkpoint horizon the whole run fits under. WAL is
+    // memory here (tmpfs), so its size stays bounded.
     .withCommand([
       "postgres",
       "-c", "fsync=off",
       "-c", "synchronous_commit=off",
       "-c", "full_page_writes=off",
-      "-c", "max_connections=300",
+      // Runs of several checkouts share this one instance.
+      "-c", "max_connections=600",
       // The shared lock table holds max_locks_per_transaction x max_connections
       // entries. Applying the baseline (~330 tables, ~1000 indexes) in one
       // transaction takes thousands, so the default 64 runs out ("out of shared
@@ -240,13 +247,20 @@ export default async function setup(project: GlobalSetupProject): Promise<() => 
       "-c", "jit=off",
       "-c", "wal_level=minimal",
       "-c", "max_wal_senders=0",
-      "-c", "max_wal_size=4GB",
+      "-c", "max_wal_size=1GB",
       "-c", "checkpoint_timeout=1h",
-    ]);
-  // Testcontainers includes labels in the reuse identity. Older checkouts
-  // without this label cannot reclaim a template in this container.
+    ])
+    // The library's default runs `pg_isready` four times a second for as long as
+    // the reused container lives: a fifth of a core, idle.
+    .withHealthCheck({
+      test: ["CMD-SHELL", "PGPASSWORD=test pg_isready --host localhost --username test --dbname test"],
+      interval: 2_000, timeout: 1_000, retries: 1_000,
+    });
+  // One container for every checkout: templates are named by their migrations, so
+  // different baselines live side by side. Testcontainers includes labels in the
+  // reuse identity, which keeps checkouts from before this rule out.
   if (reuse) {
-    configured = configured.withLabels({ "rainver.test.migrations": fingerprint }).withReuse();
+    configured = configured.withLabels({ "rainver.test.postgres": "shared" }).withReuse();
   }
 
   try {

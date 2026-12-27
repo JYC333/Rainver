@@ -1,3 +1,4 @@
+import { summarizeRunUsage } from './runUsage.js';
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool, type Pool } from "../../db/pool.js";
@@ -7,6 +8,7 @@ import {
   contentAccessSql,
   contentOwnerFilterSql,
   contentVisibilityFilterSql,
+  contentWithheldSql,
 } from "../access/contentAccessSql.js";
 import { countFromRow, type Queryable } from "../routeUtils/common.js";
 import { IMPORTED_USAGE_SOURCE_TYPES, type NormalizedUsageObservation } from "./types.js";
@@ -494,81 +496,12 @@ export class PgUsageRepository {
     return numberOrNull(result.rows[0]?.estimated_cost_usd);
   }
 
-  /**
-   * Read the canonical usage ledger for a project-scoped set of runs.
-   *
-   * Run rows provide lifecycle counts; token_usage_events is the accounting
-   * authority for token and cost totals. Keeping the join here prevents
-   * product read models from treating a run-level snapshot as a second ledger.
-   */
   async summarizeRunUsage(
     spaceId: string,
     projectId: string | null,
     runIds: readonly string[],
   ): Promise<UsageRunSummaryRecord> {
-    if (runIds.length === 0) {
-      return {
-        agent_run_count: 0,
-        completed_agent_run_count: 0,
-        input_tokens: null,
-        output_tokens: null,
-        total_tokens: null,
-        estimated_cost_usd: null,
-        model_names: [],
-      };
-    }
-
-    const result = await this.db.query<UsageRunSummaryRecord>(
-      `WITH scoped_runs AS (
-          SELECT r.id, r.status
-           FROM runs r
-          WHERE r.space_id = $1
-            AND ($3::text IS NULL OR r.project_id = $3)
-            AND r.id = ANY($2::text[])
-       ), usage_by_run AS (
-         SELECT e.run_id,
-                sum(e.input_tokens)::numeric AS input_tokens,
-                sum(e.output_tokens)::numeric AS output_tokens,
-                sum(COALESCE(
-                  e.total_tokens,
-                  e.input_tokens + e.output_tokens + e.cache_creation_input_tokens +
-                    e.cache_read_input_tokens + e.reasoning_tokens
-                ))::numeric AS total_tokens,
-                sum(e.estimated_cost_usd)::numeric AS estimated_cost_usd
-           FROM token_usage_events e
-           JOIN scoped_runs sr ON sr.id = e.run_id
-          WHERE e.space_id = $1
-          GROUP BY e.run_id
-       )
-       SELECT count(sr.id)::int AS agent_run_count,
-              count(sr.id) FILTER (WHERE sr.status IN ('succeeded','degraded'))::int AS completed_agent_run_count,
-              sum(ur.input_tokens)::numeric AS input_tokens,
-              sum(ur.output_tokens)::numeric AS output_tokens,
-              sum(ur.total_tokens)::numeric AS total_tokens,
-              sum(ur.estimated_cost_usd)::numeric AS estimated_cost_usd,
-              ARRAY(
-                SELECT model_name
-                  FROM (
-                    SELECT DISTINCT COALESCE(e.model, e.provider_name_snapshot, e.provider_type, 'Unknown provider') AS model_name
-                      FROM token_usage_events e
-                      JOIN scoped_runs sr_models ON sr_models.id = e.run_id
-                     WHERE e.space_id = $1
-                  ) model_names_sorted
-                 ORDER BY model_name
-              ) AS model_names
-         FROM scoped_runs sr
-         LEFT JOIN usage_by_run ur ON ur.run_id = sr.id`,
-      [spaceId, runIds, projectId],
-    );
-    return result.rows[0] ?? {
-      agent_run_count: 0,
-      completed_agent_run_count: 0,
-      input_tokens: null,
-      output_tokens: null,
-      total_tokens: null,
-      estimated_cost_usd: null,
-      model_names: [],
-    };
+    return summarizeRunUsage(this.db, spaceId, projectId, runIds);
   }
 
   async summarizeRunUsageByRunIds(
@@ -622,12 +555,12 @@ export class PgUsageRepository {
   }
 
   async aggregate(filters: UsageQueryFilters): Promise<{ totals: UsageTotals; items: UsageBreakdownRow[]; total: number }> {
-    const group = groupExpression(filters.groupBy ?? "provider", effectiveAccessLevelSql(filters));
+    const group = groupExpression(filters.groupBy ?? "provider", "viewer.level");
     const where = buildWhere(filters);
     const { rows } = await this.db.query<{ page: AggregateRow[]; totals: AggregateRow; total: number }>(
       `WITH visible AS (
          SELECT e.*, ${group.keySql} AS group_key, ${group.labelSql} AS group_label
-         FROM token_usage_events e ${where.sql}
+         FROM ${viewedUsageSql()} e CROSS JOIN LATERAL (SELECT ${effectiveAccessLevelSql()} AS level) viewer ${where.sql}
        ), grouped AS MATERIALIZED (
          SELECT group_key,group_label,GROUPING(group_key) AS rollup, ${aggregateSelectSql()}
            FROM visible e GROUP BY GROUPING SETS ((group_key,group_label), ())
@@ -649,7 +582,7 @@ export class PgUsageRepository {
   async timeseries(
     filters: UsageQueryFilters & { granularity: "day" | "week" | "month" },
   ): Promise<UsageTimeseriesRow[]> {
-    const group = groupExpression(filters.groupBy ?? "provider", effectiveAccessLevelSql(filters));
+    const group = groupExpression(filters.groupBy ?? "provider", "viewer.level");
     const where = buildWhere(filters);
     const bucket = filters.granularity === "week"
       ? "week"
@@ -662,7 +595,8 @@ export class PgUsageRepository {
         ${group.keySql} AS group_key,
         ${group.labelSql} AS group_label,
         ${aggregateSelectSql()}
-       FROM token_usage_events e
+       FROM ${viewedUsageSql()} e
+       CROSS JOIN LATERAL (SELECT ${effectiveAccessLevelSql()} AS level) viewer
        ${where.sql}
        GROUP BY 1, 2, 3
        ORDER BY bucket_start ASC, total_tokens DESC`,
@@ -692,7 +626,7 @@ export class PgUsageRepository {
         request_count, estimated_cost_usd, cost_accuracy,
         usage_details_json, total_tokens_source, usage_accuracy, dimensions_json,
         metadata_json, created_at
-       FROM token_usage_events e
+       FROM ${viewedUsageSql()} e
        ${where.sql}
        ORDER BY occurred_at DESC, created_at DESC, id DESC
        LIMIT ${limit} OFFSET ${offset}`,
@@ -705,7 +639,7 @@ export class PgUsageRepository {
     const items = await this.eventPage(filters);
     const where = buildWhere(filters, { fullOnly: true });
     const total = await this.db.query<{ total: string | number }>(
-      `SELECT count(*)::int AS total FROM token_usage_events e ${where.sql}`,
+      `SELECT count(*)::int AS total FROM ${viewedUsageSql()} e ${where.sql}`,
       where.params,
     );
     return { items, total: countFromRow(total.rows[0]) };
@@ -718,7 +652,7 @@ export class PgUsageRepository {
         SELECT ${usageProviderSourceSql.keySql} AS id,${usageProviderSourceSql.labelSql} AS label,
           COALESCE(model,'unknown') AS model,COALESCE(task,'unknown') AS task,
           execution_channel,usage_accuracy,dimensions_json,${effectiveTotalSql()} AS tokens
-        FROM token_usage_events e ${where.sql}
+        FROM ${viewedUsageSql()} e ${where.sql}
        ), grouped AS MATERIALIZED (
          SELECT id,label,model,task,execution_channel,usage_accuracy,
                 GROUPING(id,model,task,execution_channel,usage_accuracy) AS mask,
@@ -774,7 +708,7 @@ export class PgUsageRepository {
       `WITH grouped AS MATERIALIZED (
          SELECT session_id, external_session_id, session_path, session_name,
                 array_remove(array_agg(DISTINCT run_id), NULL) AS run_ids, ${aggregateSelectSql()}
-           FROM token_usage_events e ${where.sql}
+           FROM ${viewedUsageSql()} e ${where.sql}
           GROUP BY session_id, external_session_id, session_path, session_name
        ), page AS (
          SELECT * FROM grouped ORDER BY ${order}
@@ -830,7 +764,7 @@ export class PgUsageRepository {
         e.meter_subject_type || ' ' || e.meter_subject_id AS group_label,
         count(*) FILTER (WHERE e.estimated_cost_usd IS NOT NULL)::int AS costed_events,
         ${aggregateSelectSql()}
-       FROM token_usage_events e
+       FROM ${viewedUsageSql()} e
        ${where.sql}
        GROUP BY e.meter_subject_type, e.meter_subject_id
        ), page AS (
@@ -886,6 +820,33 @@ export class PgUsageRepository {
 export function usageRepositoryFromPool(pool: Pool): PgUsageRepository {
   return new PgUsageRepository(pool);
 }
+
+/** Everything of a usage row by which its Run could be named, found or joined, with what stands there for somebody who may not know which Run it was. */
+const NAMING_COLUMNS: Readonly<Record<string, string>> = {
+  ...Object.fromEntries("run_id root_run_id parent_run_id run_group_id session_id external_session_id session_path session_name source_resource_type source_resource_id".split(" ").map((name) => [name, "NULL"])),
+  // It is still metered to somebody: to whose it is.
+  meter_subject_type: "CASE WHEN u.owner_user_id IS NULL THEN 'space' ELSE 'user' END",
+  meter_subject_id: "COALESCE(u.owner_user_id, u.space_id)",
+  dimensions_json: "'{}'::jsonb",
+  metadata_json: "jsonb_strip_nulls(jsonb_build_object('request_count_known', u.metadata_json->'request_count_known'))",
+};
+/** The columns of the rows below, in their order. */
+export const VIEWED_USAGE_COLUMNS = (): string[] => [...PLAIN_COLUMNS, ...Object.keys(NAMING_COLUMNS)];
+const PLAIN_COLUMNS = ("id space_id owner_user_id visibility access_level event_type source_type execution_channel runtime_key provider_id provider_type provider_name_snapshot vendor model task agent_id project_id "
+  + "project_folder_id occurred_at recorded_at input_tokens output_tokens total_tokens cache_creation_input_tokens cache_creation_1h_input_tokens cache_read_input_tokens reasoning_tokens request_count "
+  + "estimated_cost_usd cost_accuracy usage_details_json total_tokens_source usage_accuracy created_at").split(" ");
+/**
+ * The usage rows as the person `$4` may see them (`buildWhere`). What a Run cost is spending, which whoever oversees it
+ * sees and which counts in every total, also of a Run that no read shows (`contentWithheldSql`). But only who asked for
+ * such a Run learns from the row which one it was; for anybody else nothing in it, and so no filter or group, names it.
+ */
+const viewedUsageSql = (): string => "access_usage($4)";
+
+/** The relation itself: the body of that database function (`composition/accessRuleFunctions.ts`). */
+export const viewedUsageRuleSql = (userExpr: string): string => `SELECT ${PLAIN_COLUMNS.map((name) => `u.${name}`).join(", ")},
+    ${Object.entries(NAMING_COLUMNS).map(([name, instead]) => `CASE WHEN withheld_run.id IS NULL THEN u.${name} ELSE ${instead} END AS ${name}`).join(",\n    ")}
+  FROM token_usage_events u
+  LEFT JOIN runs withheld_run ON withheld_run.id = u.run_id AND withheld_run.instructed_by_user_id IS DISTINCT FROM ${userExpr} AND ${contentWithheldSql("run", "withheld_run")}`;
 
 function buildWhere(
   filters: UsageQueryFilters,
@@ -1044,8 +1005,7 @@ function usageResourceDefinition() {
   return definition;
 }
 
-function effectiveAccessLevelSql(filters: UsageQueryFilters): string {
-  void filters;
+function effectiveAccessLevelSql(): string {
   return contentAccessLevelSql({ definition: usageResourceDefinition(), alias: "e", userExpr: "$4" });
 }
 

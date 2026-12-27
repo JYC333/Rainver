@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { seedNoteTypes } from "../../db/noteTypeSeeds.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { seedBuiltinSkillPackages } from "../skills/builtinPackages.js";
 
@@ -17,6 +18,7 @@ const DEFAULT_NOTE_COLLECTIONS: readonly [string, string, number, boolean][] = [
 export async function seedSpaceDefaults(client: Queryable, spaceId: string, userId: string): Promise<void> {
   await seedBuiltinSkillPackages(client, spaceId);
   await seedNoteCollections(client, spaceId);
+  await seedNoteTypes(client, spaceId);
   await seedRuntimeContextPolicy(client, spaceId, userId);
 }
 

@@ -5,9 +5,10 @@ import {optionalString} from '../routeUtils/common.js';
 import type {JobHandlerRegistry} from '../jobs/handlerRegistry.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {OperationError,hidden} from '../systemActions/operations/errors.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
+import {hidden} from '../systemActions/operations/errors.js';
+import {assertProjectWriter,assertProjectWriterForMutation} from '../projects/access.js';
 import {ImportedHistoryExtractionService} from './extraction.js';
+import { lockActiveProjectForOperation } from '../projects/operationPlacement.js';
 
 const OPERATION='project.imported_sessions.extract';
 /** One claimed batch; the payload names only the claim, never record content. */
@@ -24,7 +25,7 @@ export function importedHistoryExtractionRegistration(definitions:ReadonlyMap<st
  async resolve(_db,raw){const i=raw as Input;return {authority:`project:${i.project_id}`,targets:{project_id:i.project_id},resourceType:'project',resourceId:i.project_id};},
  async authorize(db,raw,a){const i=raw as Input;
   await assertProjectWriter(db,a.space_id,i.project_id,a.on_behalf_of_user_id!,{allowArchived:true});
-  try{await lockActiveProjectForMutation(db,a.space_id,i.project_id);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'projects');throw e;}
+  await lockActiveProjectForOperation(db,a.space_id,i.project_id,'projects');
   await assertProjectWriterForMutation(db,a.space_id,i.project_id,a.on_behalf_of_user_id!);
  },
  async authorizeResult(db,raw,a){const out=raw as {space_id:string;project_id:string;job_id:string|null};if(out.space_id!==a.space_id)throw hidden();

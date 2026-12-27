@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
+  ConversationAccountModels,
   ConversationBackendBinding,
   ConversationBackendOption,
   ConversationGitSnapshot,
@@ -15,11 +16,11 @@ import {
   providerCredentialEligibilitySql,
 } from "../providers/eligibility.js";
 import { isStale } from "../hosts/liveness.js";
-import { hostInstallationIds, hostInstallationOptions, hostInstallationPromptCapabilities } from "../hosts/capabilities.js";
+import { hostInstallationIds, hostInstallationOptions, hostInstallationPromptCapabilities, nativeAccountProblem, normalizeHostCapabilities, reportedAccountLabel } from "../hosts/capabilities.js";
 import type { ServerConfig } from "../../config.js";
 import { withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { hostProviderProxyBaseUrl, PROVIDER_PROXY_UNREACHABLE } from "../runs/hostProviderProxyAddress.js";
-import { decorateOpenCodeModelSources } from "./conversationModelSource.js";
+import { decorateOpenCodeModelSources } from "./conversationModelSourceRead.js";
 import {
   liveMiniMaxConversationModels,
   modelsFromCapabilities,
@@ -27,7 +28,9 @@ import {
   sessionOptionsForBackend,
 } from "./providerConversationModels.js";
 import { loadRuntimeProfileSnapshot, projectRuntimeProfileSnapshot } from "./runtimeProfileSnapshot.js";
-import {rebindConversationRuntime} from '../hosts/conversationRuntimeBindings.js';
+import {rebindConversationRuntime} from '../hosts/conversationAccountBinding.js';
+import { conversationAccountModels } from "../hosts/accountModels.js";
+import { chosenInstallation, effectiveAccountChoice, type ConversationAgent } from "./accountChoice.js";
 import { hasSelectableModelOptions, readObservedSessionConfigOptions } from "./observedSessionOptions.js";
 
 interface BackendRow {
@@ -100,6 +103,8 @@ export interface ResolvedConversationBackend extends ConversationBackendBinding 
   workspace_mode?: "location" | "managed" | null;
   runtime_installation: string | null;
   session_config_options?: RuntimeSessionConfigOption[];
+  /** Where this conversation's accounts list different models (`hosts/accountModels.ts`). */
+  account_models?: ConversationAccountModels;
   prompt_capabilities?: RuntimePromptCapabilities | null;
   /** Git snapshot captured with the backend's current execution target. */
   git_snapshot?: RunGitSnapshot | null;
@@ -210,6 +215,7 @@ export class PgConversationBackendRepository {
           WHERE run.space_id = binding.space_id AND run.session_id = binding.session_id
             AND run.agent_id = binding.agent_id AND run.model_override_json ? 'acp_session_config'
             AND run.model_override_json->'wechat_reply' IS DISTINCT FROM 'true'::jsonb
+            AND run.instructed_by_agent_id IS DISTINCT FROM run.agent_id
           ORDER BY run.created_at DESC, run.id DESC LIMIT 1
        )) AS config FROM session_conversation_backends binding
         WHERE binding.space_id = $1 AND binding.session_id = $2 AND binding.agent_id = $3`,
@@ -224,6 +230,26 @@ export class PgConversationBackendRepository {
       `UPDATE session_conversation_backends SET session_config_json = $4::jsonb, updated_at = now()
         WHERE space_id = $1 AND session_id = $2 AND agent_id = $3 RETURNING id`,
       [spaceId, sessionId, agentId, JSON.stringify(selections)],
+    );
+    if (!result.rows[0]) throw new ConversationBackendError("Conversation Agent binding not found", 404);
+  }
+
+  /** What this Agent's clones use here; null follows the Agent. */
+  async cloneConfig(spaceId: string, sessionId: string, agentId: string): Promise<RuntimeSessionConfigSelection[] | null> {
+    const result = await this.db.query<{ config: RuntimeSessionConfigSelection[] | null }>(
+      `SELECT clone_config_json AS config FROM session_conversation_backends
+        WHERE space_id = $1 AND session_id = $2 AND agent_id = $3`,
+      [spaceId, sessionId, agentId],
+    );
+    return result.rows[0]?.config ?? null;
+  }
+
+  async saveCloneConfig(spaceId: string, sessionId: string, agentId: string,
+    selections: RuntimeSessionConfigSelection[] | null): Promise<void> {
+    const result = await this.db.query(
+      `UPDATE session_conversation_backends SET clone_config_json = $4::jsonb, updated_at = now()
+        WHERE space_id = $1 AND session_id = $2 AND agent_id = $3 RETURNING id`,
+      [spaceId, sessionId, agentId, selections ? JSON.stringify(selections) : null],
     );
     if (!result.rows[0]) throw new ConversationBackendError("Conversation Agent binding not found", 404);
   }
@@ -364,6 +390,10 @@ export class PgConversationBackendRepository {
         && hostInstallationIds(profile.host_capabilities_json, profile.runtime_key).includes(
           profile.runtime_installation!,
         );
+      const accountProblem = hostBound && profile.model_provider_id === null
+        ? nativeAccountProblem(normalizeHostCapabilities(profile.host_capabilities_json).installations[profile.runtime_key]
+          ?.find((copy) => copy.id === profile.runtime_installation)?.native_account)
+        : null;
       let usable = true;
       let reason: string | null = null;
       if (hostBound && !hostOwnerIsMe) {
@@ -381,6 +411,9 @@ export class PgConversationBackendRepository {
       } else if (hostBound && !installationAvailable) {
         usable = false;
         reason = "The selected runtime installation is unavailable on the Host.";
+      } else if (accountProblem) {
+        usable = false;
+        reason = accountProblem;
       } else if (hostBound && profile.model_provider_id !== null && !providerAvailable) {
         usable = false;
         reason = "The bound model Provider is unavailable in this Space.";
@@ -394,13 +427,24 @@ export class PgConversationBackendRepository {
         usable = false;
         reason = PROVIDER_PROXY_UNREACHABLE;
       }
+      const native = hostBound && profile.model_provider_id === null && profile.runtime_installation !== null;
+      // Before the first message no thread holds the account a person named; their choice does.
+      const account = native && !pinned && !runtimeOnly && modelSourceSessionId
+        ? await this.nextInstallation({ spaceId, sessionId: modelSourceSessionId, agentId }, profile, profile) : null;
+      const answering = account ? { ...profile, runtime_installation: account } : profile;
       const sessionOptions = hostBound && profile.runtime_installation
-        ? await this.sessionOptions(profile, spaceId, userId, agentId, modelSourceSessionId ?? null, hostOwnerIsMe, providerAvailable, catalogConfig)
+        ? await this.sessionOptions(answering, spaceId, userId, agentId, modelSourceSessionId ?? null, hostOwnerIsMe, providerAvailable, catalogConfig)
         : [];
       const decorated = modelSourceSessionId
         ? await decorateOpenCodeModelSources(this.db, catalogConfig, {
           spaceId, userId, sessionId: modelSourceSessionId, agentId, profile,
           options: sessionOptions, providerAvailable, snapshotKnown,
+        })
+        : null;
+      const accountModels = native && modelSourceSessionId && !decorated
+        ? await conversationAccountModels(this.db, {
+          spaceId, sessionId: modelSourceSessionId, agentId, userId, hostId: profile.execution_host_id!, runtimeKey: profile.runtime_key,
+          installation: answering.runtime_installation!, capabilities: profile.host_capabilities_json, options: sessionOptions,
         })
         : null;
       return [{
@@ -409,6 +453,7 @@ export class PgConversationBackendRepository {
         is_default: profile.is_default,
         runtime_name: spec.display_name,
         runtime_installation: hostBound ? profile.runtime_installation : null,
+        ...(hostBound ? reportedAccountLabel(profile.host_capabilities_json, profile.runtime_key, profile.runtime_installation) : {}),
         workspace_name: usesProfileLocation ? profile.location_folder_name : null,
         runtime_key: profile.runtime_key,
         model_name: profile.model_name,
@@ -425,10 +470,27 @@ export class PgConversationBackendRepository {
         git: runtimeOnly ? null : backendGitSnapshot(profile, hostBound),
         session_config_options: decorated?.options ?? sessionOptions,
         ...(decorated ? { model_sources: decorated.model_sources } : {}),
+        ...(accountModels ? { account_models: accountModels } : {}),
         prompt_capabilities: effectivePromptCapabilities(profile),
       }];
     }));
     return described.flat();
+  }
+
+  /** A named account takes effect at the next turn; settings already list and accept what that turn can use. */
+  private async answerForNextTurn(pinned: ResolvedConversationBackend, target: ConversationAgent): Promise<void> {
+    if (!pinned.model_provider_id) pinned.runtime_installation = await this.nextInstallation(target, pinned, pinned);
+  }
+
+  /** The copy and account the next turn uses, where the person's choice already settles it. */
+  private async nextInstallation(
+    target: ConversationAgent,
+    profile: { runtime_key: string; runtime_installation: string | null; execution_host_id: string | null },
+    thread: { runtime_key: string; runtime_installation: string | null },
+  ): Promise<string | null> {
+    if (!profile.execution_host_id) return thread.runtime_installation;
+    const { choice } = await effectiveAccountChoice(this.db, { ...target, hostId: profile.execution_host_id, runtimeKey: thread.runtime_key });
+    return choice ? chosenInstallation(profile, thread, choice) : thread.runtime_installation;
   }
 
   private async sessionOptions(
@@ -491,6 +553,7 @@ export class PgConversationBackendRepository {
     const pinned = sessionId
       ? await this.findConversationResolvedBinding(spaceId, sessionId, agentId, this.db, { allowPendingRebind: true })
       : null;
+    if (pinned && sessionId) await this.answerForNextTurn(pinned, { spaceId, sessionId, agentId });
     return this.listOptions(spaceId, userId, agentId, projectId, pinned ?? undefined, undefined, sessionId ?? undefined, pinned ? catalog : "live");
   }
 
@@ -501,6 +564,12 @@ export class PgConversationBackendRepository {
     agent_id: string;
     requested?: { runtime_profile_id: string } | null;
     usePinnedRuntime?: true;
+    /** A turn is about to start on this binding (`rebindConversationRuntime`). */
+    turn?: true;
+    /** With `turn`: the model asked for this turn alone, by id or name; automatic account choice goes by it. */
+    model?: string;
+    /** With `usePinnedRuntime`: what is saved now is for later turns, so it answers as the settings menu does. */
+    forNextTurn?: true;
   }): Promise<ResolvedConversationBackend> {
     const session = await this.db.query<{ project_id: string | null; initialized: boolean; excluded: boolean }>(
       `SELECT s.project_id, COALESCE(ctx.state = 'initialized', false) AS initialized,
@@ -518,7 +587,7 @@ export class PgConversationBackendRepository {
     if (placement.excluded) throw new ConversationBackendError("Agent is not participating in this Conversation; explicitly add it in Conversation settings first",409);
     const projectId = placement.project_id;
     const initialized = placement.initialized;
-    if(initialized && !input.usePinnedRuntime)await rebindConversationRuntime(this.db,{spaceId:input.space_id,userId:input.user_id,sessionId:input.session_id,agentId:input.agent_id,requestedProfileId:input.requested?.runtime_profile_id});
+    if(initialized && !input.usePinnedRuntime)await rebindConversationRuntime(this.db,{spaceId:input.space_id,userId:input.user_id,sessionId:input.session_id,agentId:input.agent_id,requestedProfileId:input.requested?.runtime_profile_id,turn:input.turn,model:input.model});
     // Once initialized, the Conversation-scoped binding is authoritative.
     // Never let a member's user-scoped Room binding shadow the pinned runtime.
     const existing = initialized
@@ -546,6 +615,7 @@ export class PgConversationBackendRepository {
           409,
         );
       }
+      if (input.forNextTurn) await this.answerForNextTurn(existing, { spaceId: input.space_id, sessionId: input.session_id, agentId: input.agent_id });
       // Explicit CLI/copy changes have been reconciled above. An initialized
       // Conversation never re-resolves mutable profile defaults
       // or silently switches to a fallback. Read ACP metadata for its pinned
@@ -559,6 +629,7 @@ export class PgConversationBackendRepository {
       return {
         ...existing,
         session_config_options: option?.session_config_options ?? [],
+        ...(option?.account_models ? { account_models: option.account_models } : {}),
         prompt_capabilities: option?.prompt_capabilities ?? null,
         ...(provider_access ? { provider_access } : {}),
       };
@@ -641,7 +712,8 @@ export class PgConversationBackendRepository {
       runtime_key: option.runtime_key,
     };
     const resolved = await this.upsertBinding(input, binding);
-    return { ...resolved, session_config_options: option.session_config_options ?? [], prompt_capabilities: option.prompt_capabilities ?? null };
+    return { ...resolved, session_config_options: option.session_config_options ?? [],
+      ...(option.account_models ? { account_models: option.account_models } : {}), prompt_capabilities: option.prompt_capabilities ?? null };
   }
 
   async findBinding(
@@ -775,7 +847,10 @@ export class PgConversationBackendRepository {
           AND thread.workspace_location_id IS NOT DISTINCT FROM context.primary_workspace_location_id
           AND thread.runtime_key = binding.runtime_key_snapshot
           AND (($4::boolean AND thread.container_kind = 'conversation')
-            OR thread.runtime_installation = profile.runtime_installation)
+            OR thread.runtime_installation = profile.runtime_installation
+            -- The conversation chose another account of the same copy.
+            OR (thread.container_kind = 'conversation'
+              AND split_part(thread.runtime_installation, '~', 1) = split_part(profile.runtime_installation, '~', 1)))
          JOIN agents agent
            ON agent.id = binding.agent_id
           AND agent.space_id = binding.space_id
@@ -832,6 +907,10 @@ export class PgConversationBackendRepository {
            session_config_json = CASE
              WHEN session_conversation_backends.runtime_profile_id = EXCLUDED.runtime_profile_id
              THEN session_conversation_backends.session_config_json ELSE NULL
+           END,
+           clone_config_json = CASE
+             WHEN session_conversation_backends.runtime_profile_id = EXCLUDED.runtime_profile_id
+             THEN session_conversation_backends.clone_config_json ELSE NULL
            END,
            updated_at = EXCLUDED.updated_at
          RETURNING id AS binding_id`,

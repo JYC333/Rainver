@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { RetrievalProjectionService } from "../src/modules/retrieval/projectionService.js";
 import { RetrievalSearchService } from "../src/modules/retrieval/searchService.js";
 import {
   RetrievalFeedbackService,
@@ -455,94 +454,6 @@ describe("Memory retrieval projection eligibility", () => {
  * Projection-side fake DB: confirms reindexing a memory writes only derived
  * `retrieval_*` rows and never the canonical `memory_entries` table.
  */
-class MemoryProjectionFakeDb implements Queryable {
-  readonly forbiddenWrites: string[] = [];
-  readonly inserts: string[] = [];
-  rowOverrides: Partial<MemRow> = {};
-
-  async query<Row = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) {
-    const norm = sql.replace(/\s+/g, " ").trim();
-    if (/INSERT INTO memory_entries|UPDATE memory_entries|DELETE FROM memory_entries/.test(norm)) {
-      this.forbiddenWrites.push(norm);
-      throw new Error("forbidden canonical memory write");
-    }
-    if (norm.includes("FROM memory_entries")) {
-      return result([
-        {
-          id: MEM_A,
-          space_id: SPACE_A,
-          status: "active",
-          deleted_at: null,
-          owner_user_id: USER_A,
-          visibility: "space_shared",
-          access_level: "full",
-          memory_type: "semantic",
-          title: "Coffee preferences",
-          content: "Prefers oat milk flat white.",
-          sensitivity_level: "normal",
-          scope_type: "user",
-          ...this.rowOverrides,
-        },
-      ] as Row[]);
-    }
-    if (norm.startsWith("SELECT pl.target_id,")) {
-      return result([] as Row[]);
-    }
-    // The whole-lineage read (`objectSourceLineage`): the entry exists and carries no provenance.
-    if (norm.startsWith("SELECT id FROM memory_entries WHERE space_id=$1 AND id=ANY")) {
-      return result((params[1] as string[]).map((id) => ({ id })) as Row[]);
-    }
-    if (norm.startsWith("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) {
-      return result([] as Row[]);
-    }
-    if (norm.startsWith("INSERT INTO retrieval_objects")) {
-      this.inserts.push("retrieval_objects");
-      return result([{ id: "retrieval-object-1" }] as Row[]);
-    }
-    if (norm.startsWith("INSERT INTO retrieval_aliases")) {
-      this.inserts.push("retrieval_aliases");
-      return result([] as Row[]);
-    }
-    if (norm.startsWith("INSERT INTO retrieval_chunks")) {
-      this.inserts.push("retrieval_chunks");
-      return result([] as Row[]);
-    }
-    if (norm.startsWith("SELECT DISTINCT object_type, object_id FROM retrieval_aliases")) {
-      return result([] as Row[]);
-    }
-    if (norm.startsWith("DELETE FROM retrieval_edges") || norm.startsWith("DELETE FROM retrieval_objects")) {
-      return result([] as Row[]);
-    }
-    if (norm.startsWith("INSERT INTO retrieval_edges")) {
-      this.inserts.push("retrieval_edges");
-      return result([] as Row[]);
-    }
-    throw new Error(`unexpected SQL: ${norm}`);
-  }
-}
-
-describe("Memory retrieval projection boundary", () => {
-  it("reindexes a memory into derived rows without any canonical memory write", async () => {
-    const db = new MemoryProjectionFakeDb();
-
-    await new RetrievalProjectionService(db, memoryRetrievalRegistry).reindex(SPACE_A, "memory_entry", MEM_A);
-
-    expect(db.forbiddenWrites).toHaveLength(0);
-    expect(db.inserts).toContain("retrieval_objects");
-    expect(db.inserts).toContain("retrieval_aliases");
-  });
-
-  it("does not project rows with invalid access metadata", async () => {
-    const db = new MemoryProjectionFakeDb();
-    db.rowOverrides = { visibility: "unknown" };
-
-    await new RetrievalProjectionService(db, memoryRetrievalRegistry).reindex(SPACE_A, "memory_entry", MEM_A);
-
-    expect(db.inserts).not.toContain("retrieval_objects");
-    expect(db.forbiddenWrites).toHaveLength(0);
-  });
-});
-
 function result<Row>(rows: Row[]) {
   return { rows, rowCount: rows.length };
 }

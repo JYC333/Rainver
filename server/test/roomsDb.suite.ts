@@ -1,20 +1,27 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
+import { composeServerRuntime } from "../src/composition/runtime.js";
+import { readVisibleProposal } from "../src/modules/proposals/repository.js";
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
+import { dispatchIsolation } from "../src/modules/runs/remoteHostCliAdapter.js";
+import { readConversationStatuses } from "../src/modules/agentAttention/snapshot.js";
 import { noteDelegationSpend } from "../src/modules/agentGroups/collaborationReminder.js";
 import { hostThreadDispatchInputs } from "../src/modules/hosts/threadDispatchInputs.js";
 import { runRequestText as delegatedRequestText } from "../src/modules/runtimeContext/runRequest.js";
 import { containerProgress } from "../src/modules/rooms/delegationBudget.js";
-import {recordScopedNotes} from "../src/modules/agents/scopedNoteContext.js";
+import {recordScopedNotes, stageScopedPrompt, stagedPromptReserve} from "../src/modules/agents/scopedNoteContext.js";
 import {assertParticipantInstruction} from "../src/modules/sessions/participantAuthority.js";
 import {assertDirectInstructionActor,runActor} from "../src/modules/systemActions/operations/actor.js";
 import {registerPersonalRelease} from "../src/modules/agents/personalConversationQueue.js";
 import { runTool } from "./support/runTool.js";
 import { PgRunToolIdentityRepository } from "../src/modules/runs/runToolIdentityRepository.js";
 import { withRunToolRequest } from "../src/modules/runs/runToolRequest.js";
-import { createPersonalAssistantSession, PersonalAssistantWebOnlyError, queuePersonalAssistantText } from "../src/modules/agents/personalAssistant.js";
+import { createPersonalAssistantSession, lockPersonalAssistant, PersonalAssistantWebOnlyError, queuePersonalAssistantText } from "../src/modules/agents/personalAssistant.js";
 import { ConversationTurnInProgressError } from "../src/modules/sessions/conversationRuntimeSessionRepository.js";
 import { loadConversationContinuityThroughMessage } from "../src/modules/runtimeContext/conversationContinuity.js";
 import { readWechatPersonalReply } from "../src/modules/notifications/wechatPersonalReply.js";
 import { SystemActionDispatcher } from "../src/modules/systemActions/systemActionDispatcher.js";
-import { CrossSpaceRetrievalService, personalAggregatedRetrievalRegistry } from "../src/modules/crossSpaceRetrieval/service.js";
+import { personalAggregatedRetrievalRegistry } from "../src/composition/runReadAuthority.js";
+import { CrossSpaceRetrievalService } from "../src/modules/crossSpaceRetrieval/requestService.js";
 import { RetrievalSearchService } from "../src/modules/retrieval/searchService.js";
 import { SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
 import { normalizeActions, normalizeInputConfig, normalizeTriggerConfig, PgSourcePostProcessingRepository } from "../src/modules/sources/postProcessing/repository.js";
@@ -34,7 +41,7 @@ import { authorizeCredentialSpend } from "../src/modules/policy/credentialSpend.
 import { seedSourceConnection, setSourceConnectionPolicy } from "./support/sourceConnectionSeed.js";
 import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
 import { sessionsModule } from "../src/modules/sessions/index.js";
-import { notificationsModule } from "../src/modules/notifications/index.js";
+import { notificationsModule } from "../src/modules/notifications/routeModule.js";
 import { registerAutomationsProjectIntegration } from "../src/modules/automations/projectIntegration.js";
 import { OperationalAlertService } from "../src/modules/notifications/operationalAlerts.js";
 import { ExecutionControlSnapshotRepository } from "../src/modules/policy/executionControlSnapshots.js";
@@ -44,18 +51,19 @@ import { WorkContextService } from "../src/modules/runtimeContext/workContextSer
 import { createProductionRuntimeContextInvocationGateway } from "../src/modules/runtimeContext/gateway.js";
 import { currentRuntimeContextInputRef, RunOrchestrationService } from "../src/modules/runs/orchestrationService.js";
 import { persistRunContextTaint } from "../src/modules/runs/contextTaint.js";
-import { resolveRemoteRunBinding } from "../src/modules/runs/remoteProviderBinding.js";
+import { resolveRemoteRunBinding, runtimeProfileKey } from "../src/modules/runs/remoteProviderBinding.js";
 import { ILinkClient } from "../src/modules/notifications/ilink.js";
 import { WechatConnector } from "../src/modules/notifications/wechatConnector.js";
 import { WechatRoomBridge } from "../src/modules/notifications/wechatRoomBridge.js";
 import { WECHAT_LOOKUP_CONFIRMATION } from "../src/modules/notifications/wechatLookup.js";
 import { lockProjectAudienceForChange } from "../src/modules/projects/access.js";
 import { seedAgentWithVersion, seedSpaceMember } from "./support/domainSeeds.js";
-import { enqueueRoomMessage, lockRoomConversationQueue } from "../src/modules/rooms/messageQueue.js";
+import { enqueueRoomMessage } from "../src/modules/rooms/messageQueueStore.js";
+import { lockRoomConversationQueue } from "../src/modules/rooms/messageQueueState.js";
 import { startRacing, waitForBlockedBy, waitForLockWaiter } from "./support/lockWait.js";
 import { LegacyStoredCollaborationSchema } from "./support/legacyCollaborationSchema.js";
 import type { FastifyInstance } from "fastify";
-import {lockRequestKey} from '../src/modules/systemActions/operations/repository.js';
+import { lockRequestKey } from "../src/modules/systemActions/operations/requestIdentity.js";
 import {linkProposalOperation} from './support/linkedProposalOperation.js';
 import {insertProposalRow} from '../src/modules/proposals/reviewPackets.js';
 import { operationRuntime } from '../src/modules/systemActions/operations/runtime.js';
@@ -69,19 +77,21 @@ import type { ApplyProposal } from "../src/modules/memory/memoryApplyRepository.
 import { type AssistantTransfer, transferText, SYSTEM_ACTION_REGISTRY, SkillPackageSchema, agentMentionRoute, normalizeMentionText, renderMentionTokens, type AgentMentionToken } from "@rainver/protocol";
 import { agentsModule } from "../src/modules/agents/index.js";
 import { PgConversationBackendRepository } from "../src/modules/sessions/conversationBackendRepository.js";
-import { MODEL_ROUTE_UNSETTLED, SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
+import { EXECUTION_CONTROLLER_LOST, MODEL_ROUTE_UNSETTLED, SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
 import { semanticFailureErrorJson, terminalStatusFromAdapter } from "../src/modules/runs/orchestrationResults.js";
 import { recordHostThreadOutcome } from "../src/modules/hosts/threadOutcome.js";
 import { PgRunSupervisor } from "../src/modules/runs/supervisor.js";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import {afterAll,beforeAll,beforeEach,expect,vi} from "vitest";
 import { HostConnectionRegistry, sharedHostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import { processRoomAgentWorkspaceRestore, ROOM_AGENT_WORKSPACE_RESTORE_JOB } from "../src/modules/rooms/workspaceRestoreJob.js";
-import { AGENT_GROUP_RESUME_WAKE_JOB, registerAgentGroupResumeWakeHandler } from "../src/modules/agentGroups/resumeWakeJob.js";
-import { loadConfig } from "../src/config.js";
+import { registerAgentGroupResumeWakeHandler } from "../src/modules/agentGroups/resumeWakeJob.js";
+import { AGENT_GROUP_RESUME_WAKE_JOB } from "../src/modules/agentGroups/resumeWakeRequest.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { RoomService } from "../src/modules/rooms/service.js";
 import { COMPLETED_TURN_NOT_RETRIED, ROOM_TURN_PARTLY_COMPLETED_NOT_RETRIED } from "../src/modules/runs/turnReadModel.js";
 import { PgFrontendSupportService } from "../src/modules/frontendSupport/service.js";
@@ -89,7 +99,7 @@ import { registerProposalDecisionExecutor } from "../src/modules/proposals/propo
 import { registerProposalsProjectIntegration } from "../src/modules/proposals/projectIntegration.js";
 import { ProjectAttentionService } from "../src/modules/projects/attentionService.js";
 import type { SystemActionId } from "@rainver/protocol";
-import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION, PERSONAL_ACCOUNT_READ_ACTION, PERSONAL_ASSISTANT_PUBLIC_FAILURE_CODES, POLICY_ACTION_REGISTRY, ROOM_MESSAGE_PROJECTION, ProjectConversationsResponseSchema, type RunAdapterResultEnvelope } from "@rainver/protocol";
+import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION, BROWSER_PAGE_READ, PERSONAL_ACCOUNT_READ_ACTION, PERSONAL_ASSISTANT_PUBLIC_FAILURE_CODES, POLICY_ACTION_REGISTRY, ROOM_MESSAGE_PROJECTION, ProjectConversationsResponseSchema, type RunAdapterResultEnvelope } from "@rainver/protocol";
 import { readPersonalAccountResults } from "../src/modules/agents/personalAccountRead.js";
 import { engineCheck } from "../src/modules/policy/decisionCore.js";
 import type { SystemActionExecutor } from "../src/modules/systemActions/gateway.js";
@@ -118,7 +128,7 @@ import { conversationTurnTaken } from "../src/modules/sessions/conversationRunti
 import { buildModuleServer } from "./support/moduleServer.js";
 import { registerResearchOperationFailureNotifyHandler, RESEARCH_OPERATION_FAILURE_NOTIFY_JOB } from "../src/modules/projectResearch/pipeline/researchOperationFailureNotifyJob.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { roomsModule } from "../src/modules/rooms/index.js";
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { agentGroupsModule } from "../src/modules/agentGroups/index.js";
 import { providersModule } from "../src/modules/providers/index.js";
@@ -126,6 +136,13 @@ import { withDbTransaction, withQueryableTransaction } from "../src/modules/rout
 import type { QuotaSource } from "../src/modules/rooms/subscriptionLogins.js";
 import { latestSummaryArtifactId, registerAgentHandoffExecutors, reusableModelHandoff } from "../src/modules/agentGroups/sessionHandoff.js";
 import { settleAutomaticHandoff } from "../src/modules/agentGroups/autoHandoff.js";
+import { replacementInputs } from "../src/modules/agentGroups/replacementInputs.js";
+import { roomExecutionRules } from "../src/modules/agentGroups/roomStandingContext.js";
+import { modelSpec } from "../src/modules/providers/modelSpecs.js";
+import { ConversationInputService, loadConversationMessageContext, type PreparedConversationFile } from "../src/modules/sessions/conversationInputService.js";
+import { estimateModelTokens, plannableInputTokens, RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET } from "../src/modules/usage/modelCatalog.js";
+import { serializeTransferData } from "@rainver/protocol";
+import { roomLiveInputCandidates } from "../src/modules/rooms/liveInputRouting.js";
 import { resolveAgentDelegationToolBinding, runAgentRoomToolCall } from "../src/modules/runs/managedAgentDelegationTools.js";
 import {
   ROOM_DELEGATION_COMPLETION_RETRY_JOB,
@@ -133,7 +150,7 @@ import {
 } from "../src/modules/agentGroups/delegationCompletionRetryJob.js";
 import { instructionInRunRequest, RUN_REQUEST_INCLUDES_INSTRUCTION } from "../src/modules/runtimeContext/runRequest.js";
 import { PgAgentGroupRepository } from "../src/modules/agentGroups/repository.js";
-import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
+import { JobDeferredError, JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { JobWorker } from "../src/modules/jobs/worker.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { getDbPool } from "../src/db/pool.js";
@@ -454,7 +471,9 @@ beforeEach(async () => {
 });
 
 async function dispatchQueuedRoomRuns(runIds: readonly string[], spaceId = "space-1"): Promise<void> {
-  const repository = new PgRunRepository(db.pool!);
+  const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+  composeServerRuntime(config);
+  const repository = new PgRunRepository(db.pool!, config);
   const routing = new PgRouteDecisionRepository(db.pool!);
   for (const runId of runIds) {
     const run = await repository.getAgentRun(spaceId, runId);
@@ -1719,10 +1738,13 @@ describe("WeChat Room bridge", () => {
     }, [{ id: "model", category: "model", type: "select", currentValue: "opencode/big-pickle", options: [{ value: "opencode/big-pickle" }] }]).connect();
     const handlers = new JobHandlerRegistry();
     const { registerAgentRunHandler } = await import("../src/modules/runs/agentRunHandler.js");
-    registerAgentRunHandler(handlers, config);
-    const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "personal-two-turn", ["agent_run"], 0);
+    registerAgentRunHandler(handlers, config, settleRunBehindJob);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), handlers, "personal-two-turn", ["agent_run"], 0);
+    // The daemon beats while it runs. Without that a run of this long test slower than the liveness window has its turns refused.
+    const beat = () => db.pool.query("UPDATE hosts SET last_heartbeat_at=now() WHERE id='host-1'");
     const execute = async (runId: string) => {
       for (let job = 0; job < 8; job += 1) {
+        await beat();
         const state = (await db.pool.query("SELECT status FROM runs WHERE id=$1", [runId])).rows[0];
         if (["succeeded", "failed", "cancelled", "orphaned"].includes(state.status)) break;
         if (!await worker.processOne()) break;
@@ -1736,9 +1758,9 @@ describe("WeChat Room bridge", () => {
         expect.objectContaining({ space_id: home, kind: "personal" }),
         expect.objectContaining({ space_id: f.owner.spaceId, kind: "team", notifies_members: false }),
       ]);
-      const turn = (text: string) => app.inject({ method: "POST", url: base + "/turns", payload: {
+      const turn = async (text: string) => { await beat(); return app.inject({ method: "POST", url: base + "/turns", payload: {
         text, request_id: randomUUID(), model_sources: disclosed.map(({ space_id, notifies_members }: { space_id: string; notifies_members: boolean }) => ({ space_id, notifies_members })),
-      } });
+      } }); };
       const first = await turn("梳理一下博士那个项目的情况");
       expect(first.statusCode, first.body).toBe(202);
       const firstRun = await execute(first.json().run_id);
@@ -1833,9 +1855,10 @@ describe("WeChat Room bridge", () => {
 
       // Revoked after the turn is queued and before it launches: the vendor
       // session holding the Team's rows is not resumed, and nothing is sent.
-      const send = (text: string, sources: Array<{ space_id: string; notifies_members: boolean }>) => app.inject({ method: "POST", url: base + "/turns", payload: {
+      const sendUnbeaten = async (text: string, sources: Array<{ space_id: string; notifies_members: boolean }>) => app.inject({ method: "POST", url: base + "/turns", payload: {
         text, request_id: randomUUID(), model_sources: sources.map(({ space_id, notifies_members }) => ({ space_id, notifies_members })),
       } });
+      const send = async (...args: Parameters<typeof sendUnbeaten>) => { await beat(); return sendUnbeaten(...args); };
       const threadState = async () => (await db.pool.query<{ retired: string[]; current: string | null }>(
         "SELECT retired_vendor_session_ids AS retired, vendor_session_id AS current FROM host_threads WHERE session_id=$1", [firstRun.session_id],
       )).rows[0]!;
@@ -2020,10 +2043,28 @@ describe("WeChat Room bridge", () => {
       // Ordinary chat written after the mark, in a session that holds no account
       // rows, continues that session and is given back as history; the
       // restating reply still is not.
+      const accepted = (response: Awaited<ReturnType<typeof send>>): string => {
+        expect(response.statusCode, response.body).toBe(202);
+        expect(response.json().run_id, response.body).toEqual(expect.stringMatching(/\S/));
+        return response.json().run_id;
+      };
+      // A Host silent past the liveness window leaves the Assistant no usable model: the turn is refused and nothing of it is kept.
+      await db.pool.query("UPDATE hosts SET last_heartbeat_at=now()-interval '46 seconds' WHERE id='host-1'");
+      const kept = async () => (await db.pool.query("SELECT (SELECT count(*)::int FROM messages WHERE session_id=$1) AS messages, (SELECT count(*)::int FROM runs WHERE session_id=$1) AS runs", [firstRun.session_id])).rows[0];
+      const keptBefore = await kept();
+      const { agent_id: assistantId } = (await db.pool.query<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id=$1", [first.json().run_id])).rows[0]!;
+      const refusals = async () => [...new Set((await new PgConversationBackendRepository(db.pool).listOptions(home, f.owner.userId, assistantId))
+        .filter(option => option.host_id === "host-1").map(option => option.reason))];
+      expect(await refusals()).toEqual(["The execution Host is offline."]);
+      const stale = await sendUnbeaten("闲聊#没有心跳#", disclosed);
+      expect({ status: stale.statusCode, body: stale.json() }).toEqual({ status: 422, body: { detail: "No eligible personal assistant model is available" } });
+      expect(await kept()).toEqual(keptBefore);
+      // The same Host beats again and the next turn is accepted.
       const chatA = await send("闲聊#天气不错#", disclosed);
-      expect(await execute(chatA.json().run_id)).toMatchObject({ status: "succeeded" });
+      expect(await refusals()).toEqual([null]);
+      expect(await execute(accepted(chatA))).toMatchObject({ status: "succeeded" });
       const chatB = await send("闲聊#再聊一句#", disclosed);
-      expect(await execute(chatB.json().run_id)).toMatchObject({ status: "succeeded" });
+      expect(await execute(accepted(chatB))).toMatchObject({ status: "succeeded" });
       const lastLookupSession = host.promptsFor(lookups.at(-1)!)[0]!.sessionId;
       expect([...host.promptsFor(chatA.json().run_id), ...host.promptsFor(chatB.json().run_id)].map(item => item.sessionId))
         .toEqual([lastLookupSession, lastLookupSession]);
@@ -2033,7 +2074,7 @@ describe("WeChat Room bridge", () => {
       expect(cleanRuns).not.toHaveProperty(chatB.json().run_id);
       const chatReply = await replyOf(chatA.json().run_id);
       const recall = await send(`搜索历史#闲聊回复# 读取消息#${restatedReply.id}#`, disclosed);
-      expect(await execute(recall.json().run_id)).toMatchObject({ status: "succeeded" });
+      expect(await execute(accepted(recall))).toMatchObject({ status: "succeeded" });
       expect(host.promptsFor(recall.json().run_id)[0]!.sessionId).toBe(lastLookupSession);
       const recalled = historyLookups.filter(item => item.run === recall.json().run_id);
       expect(recalled[0]!.hits.filter(hit => hit.role === "assistant").map(hit => hit.id)).toEqual(expect.arrayContaining([chatReply.id]));
@@ -2079,7 +2120,7 @@ describe("WeChat Room bridge", () => {
       await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: false });
       const runs = new PgRunRepository(db.pool);
       expect(await runs.requeueRunForRetry({ run_id: retriedId, space_id: home, updated_at: new Date().toISOString(), reason_code: "runtime_nonzero_exit", attempt_number: 2 })).not.toBeNull();
-      await new PgJobQueueRepository(db.pool).ensureAgentRunJob({
+      await new PgJobQueueRepository(db.pool, settleRunBehindJob).ensureAgentRunJob({
         job_type: "agent_run", space_id: home, user_id: f.owner.userId, agent_id: (await runs.getRun(home, retriedId))!.agent_id,
         project_folder_id: null, max_attempts: 3, payload: { run_id: retriedId, supervisor_attempt: 2 },
       });
@@ -2266,6 +2307,52 @@ describe("WeChat Room bridge", () => {
         .toEqual([{content:transferText(input)}]);
       expect((await db.pool.query("SELECT space_id,agent_id FROM runs WHERE session_id=$1",[f.first.id])).rows)
         .toEqual([{space_id:f.owner.spaceId,agent_id:"agent-1"}]);
+    } finally { __setAuthIdentityForTests(null); await app.close(); }
+  });
+
+  it("bounds a contended personal send and its queued release; the same request then sends once", async () => {
+    const f = await setupBridge(false, false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [agentsModule, systemActionsModule]);
+    const base = "/api/v1/me/assistant";
+    const contended = async <T>(work: () => Promise<T>) => {
+      const holder = await db.pool.connect();
+      try {
+        await holder.query("BEGIN");
+        await lockPersonalAssistant(holder, f.owner.userId);
+        return await work();
+      } finally {
+        await holder.query("ROLLBACK");
+        holder.release();
+      }
+    };
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const created = await app.inject({ method: "POST", url: base + "/threads", headers: { "idempotency-key": randomUUID() }, payload: {} });
+      const session_id = created.json().data.session_id as string;
+      const counts = async () => (await db.pool.query(
+        `SELECT (SELECT count(*)::int FROM messages WHERE session_id=$1) AS messages, (SELECT count(*)::int FROM runs WHERE session_id=$1) AS runs,
+                (SELECT count(*)::int FROM personal_conversation_sends WHERE session_id=$1) AS receipts`, [session_id])).rows[0];
+      const post = (payload: object) => app.inject({ method: "POST", url: base + "/turns", payload: { session_id, ...payload } });
+      const message = { text: "once", request_id: randomUUID() };
+      const blocked = await contended(() => post(message));
+      expect(blocked.statusCode, blocked.body).toBe(503);
+      expect(blocked.json()).toMatchObject({ code: "operation_temporarily_unavailable", retryable: true });
+      expect(await counts()).toEqual({ messages: 0, runs: 0, receipts: 0 });
+      const sent = await post(message);
+      expect(sent.statusCode, sent.body).toBe(202);
+      expect((await post(message)).json()).toEqual(sent.json());
+      expect(await counts()).toEqual({ messages: 1, runs: 1, receipts: 1 });
+
+      const queued = { text: "after", queue: true, request_id: randomUUID() };
+      expect((await post(queued)).json()).toEqual({ status: "queued" });
+      const registry = new JobHandlerRegistry();
+      registerPersonalRelease(registry, config);
+      const job = (await db.pool.query("SELECT * FROM jobs WHERE job_type='personal_conversation_release' AND space_id=$1", [home])).rows[0];
+      await contended(() => expect(registry.dispatch({ ...job, job_id: job.id, payload: job.payload_json, worker_id: "test" }))
+        .rejects.toBeInstanceOf(JobDeferredError));
+      expect((await app.inject({ url: `${base}?session_id=${session_id}` })).json().queue).toMatchObject([{ text: "after", status: "queued" }]);
     } finally { __setAuthIdentityForTests(null); await app.close(); }
   });
 
@@ -4390,7 +4477,7 @@ describe("Room workflow (real Postgres)", () => {
     const profile = (await db.pool.query("SELECT runtime_profile_id FROM session_conversation_backends WHERE session_id=$1 AND agent_id='agent-2'", [conversation.id])).rows[0];
     const first = await service.continueAfterProposal(owner, created.room.id, conversation.id, {
       proposal_id: proposalId, backends: [{agent_id:"agent-2",runtime_profile_id:profile.runtime_profile_id}],
-    });
+    }, readVisibleProposal);
     expect((await new PgRunRepository(db.pool).getRun(owner.spaceId,first.run_ids[0]!))?.agent_id).toBe("agent-2");
     expect(first.message).toMatchObject({
       role: "system",
@@ -4430,7 +4517,7 @@ describe("Room workflow (real Postgres)", () => {
 
     const repeated = await service.continueAfterProposal(owner, created.room.id, conversation.id, {
       proposal_id: proposalId,
-    });
+    }, readVisibleProposal);
     expect(repeated.message.id).toBe(first.message.id);
     expect(repeated.run_ids).toEqual(first.run_ids);
     await expect(db.pool.query<{ count: string }>(
@@ -4459,7 +4546,7 @@ describe("Room workflow (real Postgres)", () => {
         agent_id: "agent-1",
         runtime_profile_id: "runtime-cli",
       }],
-    });
+    }, readVisibleProposal);
     expect(retried.message.id).toBe(first.message.id);
     expect(retried.run_ids).not.toEqual(first.run_ids);
     await dispatchQueuedRoomRuns(retried.run_ids);
@@ -4476,7 +4563,7 @@ describe("Room workflow (real Postgres)", () => {
     const otherConversation = await seedConversation(owner, created.room.id, "Other");
     await expect(service.continueAfterProposal(owner, created.room.id, otherConversation.id, {
       proposal_id: proposalId,
-    })).rejects.toMatchObject({
+    }, readVisibleProposal)).rejects.toMatchObject({
       statusCode: 409,
       message: "Proposal belongs to a different conversation",
     });
@@ -4796,8 +4883,8 @@ describe("Room workflow (real Postgres)", () => {
     // A second Agent in the same collaboration group still waits: the conversation has not ended.
     await expect(service.listConversations(owner, created.room.id, { limit: 1, offset: 0 }))
       .resolves.toMatchObject({ items: [{ id: older.id, is_running: true }] });
-    expect((await service.listProjectConversations(owner, 'project-1', { limit: 20, offset: 0 }))
-      .items.find(item => item.id === older.id)?.is_running).toBe(true);
+    expect((await readConversationStatuses(db.pool, owner.userId, [{ space_id: owner.spaceId, session_id: older.id }])).items)
+      .toMatchObject([{ session_id: older.id, activity: 'waiting' }]);
     await db.pool.query("UPDATE runs SET status='failed',ended_at=now() WHERE id=$1", [secondRun]);
     await db.pool.query("UPDATE sessions SET updated_at='2026-02-01T00:00:00Z' WHERE id=$1", [newer.id]);
     await expect(service.listConversations(owner, created.room.id, { limit: 1, offset: 0 }))
@@ -6403,7 +6490,278 @@ describe("Room workflow (real Postgres)", () => {
       }
     });
 
-    it("schedules one summary at delegated admission before creating any child execution job", async (ctx) => {
+    /** A turn that asks the live Opus session's Agent, whose role is `role`, to go on with `model`. */
+    async function switchModel(role: string, model: string, content = "Continue the parser with regression tests.", attachedPath?: string) {
+      const live = await liveSessionTurn();
+      // Only the read of the file is replaced: the message, its parts and the measurement are the real ones.
+      const file: PreparedConversationFile | null = attachedPath ? {
+        kind: "file_reference", project_folder_id: "folder-1", workspace_location_id: "location-1", relative_path: attachedPath,
+        display_name: "notes.md", media_type: "text/markdown", byte_size: 5, sha256: createHash("sha256").update("draft").digest("hex"), content: "draft",
+      } : null;
+      const prepared = file ? vi.spyOn(ConversationInputService.prototype, "prepareMessageParts").mockResolvedValueOnce([file]) : null;
+      const source = "claude-opus-4-6";
+      await db.pool.query(
+        `UPDATE runs SET model_override_json = model_override_json || jsonb_build_object('runtime_reported_model', $2::text)
+           WHERE id = (SELECT last_run_id FROM host_threads WHERE id = $1)`, [live.thread.id, source],
+      );
+      await db.pool.query(
+        `UPDATE hosts SET capabilities_json = jsonb_set(capabilities_json, '{installations,claude_code,0,options}', $1::jsonb)
+          WHERE id = 'host-summary'`, [JSON.stringify({config_options: [{
+          id: "model", name: "Model", category: "model", type: "select", description: null, current_value: source,
+          options: [model, source].map(value => ({ value, name: value, description: null, group: null })),
+        }]})],
+      );
+      await db.pool.query("UPDATE agents SET role_instruction = $1 WHERE id = 'agent-1'", [role]);
+      const sent = await service!.sendMessage(live.owner, live.created.room.id, live.conversation.id, {
+        content,
+        ...(file ? { input_parts: [{ kind: "file_reference" as const, project_folder_id: file.project_folder_id, workspace_location_id: file.workspace_location_id,
+          relative_path: file.relative_path, display_name: file.display_name, media_type: file.media_type, byte_size: file.byte_size, sha256: file.sha256 }] } : {}),
+        backends: [{ agent_id: "agent-1", runtime_profile_id: "runtime-cli",
+          session_config: [{ id: "model", type: "select", category: "model", value: model }] }],
+      }).finally(() => prepared?.mockRestore());
+      const runs = new PgRunRepository(db.pool);
+      return { ...live, runs, originalId: sent.run_ids[0]!, original: (await runs.getRun(live.owner.spaceId, sent.run_ids[0]!))! };
+    }
+
+    /** The summary Run that `original` waits for, with its document written and its turn settled. */
+    async function writeSummary(turn: Awaited<ReturnType<typeof switchModel>>) {
+      const [summaryId] = recordOf(recordOf(turn.original.output_json).waiting_for_results).depends_on_run_ids as string[];
+      const summary = (await turn.runs.getRun(turn.owner.spaceId, summaryId!))!;
+      const executors = new Map<SystemActionId, SystemActionExecutor>();
+      registerAgentHandoffExecutors(executors, loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }), summary);
+      await executors.get("handoff.write" as SystemActionId)!(
+        { goal: "Refactor the parser.", decisions: "Keep the public API.", next_step: "Write the tests." },
+        { actor: { type: "agent", space_id: turn.owner.spaceId }, visibility: "agent_tool" },
+      );
+      await dispatchQueuedRoomRuns([summary.id]);
+      await db.pool.query("UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = $1", [summary.id]);
+      await settleThreadTurn(turn.thread.id, { lastRunId: summary.id, vendorSessionId: "vendor-live", sessionReset: false, landed: true });
+      return (await turn.runs.getRun(turn.owner.spaceId, summary.id))!;
+    }
+
+    it("hands off to a smaller model with standing rules far over the summary budget, and sends them once", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      // Changed since the session last received it, so the waiting request itself carries the standing context.
+      const role = "Answer in French. " + "规".repeat(60_000);
+      const turn = await switchModel(role, "claude-haiku-4-5");
+      expect(turn.original.status).toBe("waiting_for_dependency");
+      const summary = await writeSummary(turn);
+      await db.pool.query("UPDATE agents SET role_instruction = $1 WHERE id = 'agent-1'", [role.replace("French", "German")]);
+      await settleAutomaticHandoff(db.pool, summary);
+      const next = (await turn.runs.getRun(turn.owner.spaceId, turn.originalId))!;
+      expect(next.status).toBe("queued");
+      expect(next.prompt).toContain("Answer in German.");
+      expect(next.prompt).not.toContain("Answer in French.");
+      expect(next.prompt!.split("[Room execution rules]")).toHaveLength(2);
+      expect(next.prompt).toContain("Keep the public API.");
+      // The message is the turn's current input, delivered beside the prompt.
+      expect(recordOf(recordOf(next.model_override_json).chat_turn).assigned_task).toBe("Continue the parser with regression tests.");
+    });
+
+    it("keeps the source session when the standing context alone would overfill the target model's window", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const turn = await switchModel("规".repeat(170_000), "claude-haiku-4-5");
+      expect(turn.original.status).toBe("queued");
+      expect(recordOf(turn.original.model_override_json)).toMatchObject({ host_thread: { runtime_session_id: "vendor-live", fresh: false } });
+      expect((await db.pool.query("SELECT 1 FROM runs WHERE model_override_json->>'automatic_handoff_for' = $1", [turn.originalId])).rows).toEqual([]);
+      expect((await new PgHostThreadRepository(db.pool).getById(turn.thread.id))).toMatchObject({ vendor_session_id: "vendor-live", handoff_artifact_id: null });
+    });
+
+    // A Room message is delivered apart from the prompt; the summary budget still holds it, however large the window.
+    it.for([["within", 3_000, "waiting_for_dependency"], ["over", 4_500, "queued"]] as const)(
+      "holds a message %s the summary budget to it when the target model's window has room", async ([, length, status], ctx) => {
+        if (!db.available || !service) return ctx.skip();
+        const turn = await switchModel("Answer in French.", "claude-sonnet-4-6", "继".repeat(length));
+        expect(turn.original.status).toBe(status);
+        expect((await db.pool.query("SELECT 1 FROM runs WHERE model_override_json->>'automatic_handoff_for' = $1", [turn.originalId])).rows).toHaveLength(status === "queued" ? 0 : 1);
+        expect((await new PgHostThreadRepository(db.pool).getById(turn.thread.id))).toMatchObject({ vendor_session_id: "vendor-live", handoff_artifact_id: null });
+      });
+
+    /** Path segments a Linux filesystem accepts, `length` characters in all. */
+    const longPath = (length: number) => Array.from({ length }, (_, index) => index % 60 === 59 ? "/" : "目").join("") + "x/notes.md";
+
+    // The launch names a referenced file by its whole path, three times: the link's name, its URL and a line of text.
+    it.for([["short", "docs/notes.md", "waiting_for_dependency"], ["long", longPath(900), "queued"]] as const)(
+      "holds the %s path of a referenced file to the summary budget", async ([, path, status], ctx) => {
+        if (!db.available || !service) return ctx.skip();
+        const turn = await switchModel("Answer in French.", "claude-sonnet-4-6", "继".repeat(1_500), path);
+        expect(turn.original.status).toBe(status);
+        expect((await db.pool.query("SELECT 1 FROM runs WHERE model_override_json->>'automatic_handoff_for' = $1", [turn.originalId])).rows).toHaveLength(status === "queued" ? 0 : 1);
+        expect((await new PgHostThreadRepository(db.pool).getById(turn.thread.id))).toMatchObject({ vendor_session_id: "vendor-live", handoff_artifact_id: null });
+        if (status !== "queued") return;
+        // Retried, the launch attaches the stored snapshot instead: the retry stays in the source session, unmeasured.
+        await dispatchQueuedRoomRuns([turn.originalId]);
+        await db.pool.query("UPDATE runs SET status = 'failed', ended_at = now() WHERE id = $1", [turn.originalId]);
+        await settleThreadTurn(turn.thread.id, { lastRunId: turn.originalId, vendorSessionId: "vendor-live", sessionReset: false, landed: false });
+        await seedChatCompletion(turn.originalId);
+        const retried = await service.retryMessage(turn.owner, turn.created.room.id, turn.conversation.id, { run_id: turn.originalId });
+        const retry = (await turn.runs.getRun(turn.owner.spaceId, retried.run_id))!;
+        expect(retry.status).toBe("queued");
+        expect(recordOf(recordOf(retry.model_override_json).chat_turn).retry_of_run_id).toBe(turn.originalId);
+        expect((await new PgHostThreadRepository(db.pool).getById(turn.thread.id))).toMatchObject({ vendor_session_id: "vendor-live", handoff_artifact_id: null });
+      });
+
+    // Both messages fit the summary budget. Only the longer one, together with the standing rules, overfills the window.
+    it.for([["short", 100, "waiting_for_dependency"], ["long", 3_500, "queued"]] as const)(
+      "counts a %s message beside large standing rules toward the target model's window", async ([, length, status], ctx) => {
+        if (!db.available || !service) return ctx.skip();
+        const target = modelSpec("claude-haiku-4-5")!;
+        // The window less the optional context, the launch framing, the longest summary and the Room's own rules, with 2,000 to spare.
+        const role = plannableInputTokens(target, target.defaultOutputReserveTokens) - RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET
+          - 8_192 - 4_096 - estimateModelTokens(roomExecutionRules()) - 2_000;
+        expect((await switchModel("规".repeat(role), "claude-haiku-4-5", "继".repeat(length))).original.status).toBe(status);
+      });
+
+    // Either path fits the summary budget. Only the long one, together with the standing rules, overfills the window.
+    it.for([["short", "docs/notes.md", "waiting_for_dependency"], ["long", longPath(400), "queued"]] as const)(
+      "counts the %s path of a referenced file toward the target model's window", async ([, path, status], ctx) => {
+        if (!db.available || !service) return ctx.skip();
+        const target = modelSpec("claude-haiku-4-5")!;
+        const role = plannableInputTokens(target, target.defaultOutputReserveTokens) - RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET
+          - 8_192 - 4_096 - estimateModelTokens(roomExecutionRules()) - 2_000;
+        expect((await switchModel("规".repeat(role), "claude-haiku-4-5", "Read it.", path)).original.status).toBe(status);
+      });
+
+    it("does not leave the source session when the standing context outgrows the window while the summary is written", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const turn = await switchModel("Answer in French.", "claude-haiku-4-5");
+      expect(turn.original.status).toBe("waiting_for_dependency");
+      const summary = await writeSummary(turn);
+      await db.pool.query("UPDATE agents SET role_instruction = $1 WHERE id = 'agent-1'", ["规".repeat(170_000)]);
+      await settleAutomaticHandoff(db.pool, summary);
+      expect(await turn.runs.getRun(turn.owner.spaceId, turn.originalId)).toMatchObject({
+        status: "failed", error_json: { error_code: "model_handoff_unavailable" },
+      });
+      expect((await new PgHostThreadRepository(db.pool).getById(turn.thread.id))).toMatchObject({ status: "active", vendor_session_id: "vendor-live", handoff_artifact_id: null });
+      // The same finished summary is reused only by a turn whose whole opening fits.
+      const thread = (await new PgHostThreadRepository(db.pool).getById(turn.thread.id))!;
+      const reuse = (opening: string | null) => reusableModelHandoff(db.pool, {
+        thread: { ...thread, last_run_id: summary.id }, model: "claude-haiku-4-5", userIds: [turn.owner.userId], opening: async () => opening === null ? null : estimateModelTokens(opening),
+      });
+      await db.pool.query(`UPDATE runs SET model_override_json = model_override_json || '{"runtime_reported_model":"claude-opus-4-6"}' WHERE id = $1`, [summary.id]);
+      await expect(reuse("Continue.")).resolves.toEqual(expect.any(String));
+      await expect(reuse("规".repeat(170_000))).resolves.toBeNull();
+      await expect(reuse(null)).resolves.toBeNull();
+    });
+
+    /** Makes `text` the published Project Instruction, which every fresh session is sent. */
+    async function publishInstruction(text: string) {
+      await db.pool.query(
+        `INSERT INTO project_instruction_versions (id, space_id, project_id, version, title, instruction_text, status, published_at, created_by_user_id, created_at)
+         VALUES ('instruction-handoff', 'space-1', 'project-1', 'v1', 'Rules', $1, 'published', now(), 'user-1', now())`, [text]);
+      await db.pool.query("UPDATE projects SET active_instruction_version_id = 'instruction-handoff' WHERE id = 'project-1'");
+    }
+
+    it("counts the Project Instruction a fresh session is sent toward the target model's window", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      await publishInstruction("则".repeat(40_000));
+      // The same rules and message are handed over without it, above.
+      expect((await switchModel("规".repeat(110_000), "claude-haiku-4-5", "继".repeat(100))).original.status).toBe("queued");
+    });
+
+    it("measures a turn's message as its launch delivers it, and does not bound what is resolved only there", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const turn = await switchModel("Answer briefly.", "claude-sonnet-4-6", "Read the attached files.");
+      const messageId = recordOf(recordOf(turn.original.model_override_json).chat_turn).user_message_id as string;
+      const scope = { spaceId: turn.owner.spaceId, sessionId: turn.conversation.id, userId: turn.owner.userId, agentId: "agent-1", projectId: "project-1" };
+      const measure = (message: string | null = messageId, userId = scope.userId) => replacementInputs(db.pool, { ...scope, userId, messageId: message });
+      const plain = (await measure())!;
+      expect(plain.message).toBe(estimateModelTokens("Read the attached files."));
+      const hash = createHash("sha256").update("draft").digest("hex");
+      await db.pool.query(
+        `INSERT INTO conversation_input_resource_blobs (id, space_id, owner_user_id, sha256, byte_size, line_count, content, created_at)
+         VALUES ('blob-handoff', 'space-1', 'user-1', $1, 5, 1, 'draft', now())`, [hash]);
+      for (const position of [0, 1]) {
+        const resourceId = randomUUID();
+        await db.pool.query(
+          `INSERT INTO conversation_input_resources (id, space_id, session_id, message_id, blob_id, source_kind, source_state,
+             project_id, project_folder_id, workspace_location_id, relative_path, display_name, media_type, byte_size, sha256, draft_id, draft_version, captured_at)
+           VALUES ($1, 'space-1', $2, $3, 'blob-handoff', 'project_file_draft', 'draft', 'project-1', 'folder-1', 'location-1', $4, 'draft.md', 'text/markdown', 5, $5, $6, 1, now())`,
+          [resourceId, turn.conversation.id, messageId, `notes/${position}.md`, hash, randomUUID()]);
+        await db.pool.query(
+          `INSERT INTO message_input_parts (id, space_id, session_id, message_id, position, kind, resource_id, display_name, media_type, byte_size, sha256)
+           VALUES ($1, 'space-1', $2, $3, $4, 'input_resource', $5, 'draft.md', 'text/markdown', 5, $6)`,
+          [randomUUID(), turn.conversation.id, messageId, position, resourceId, hash]);
+      }
+      const delivered = await loadConversationMessageContext(db.pool, { spaceId: "space-1", messageId, content: "Read the attached files." });
+      expect(delivered.text).toContain("notes/1.md");
+      const inputs = new ConversationInputService(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }));
+      const attached = async () => (await inputs.loadPromptParts({ spaceId: "space-1", messageId, embeddedContext: false, descriptorsInDelivery: true })).blocks;
+      const tokens = (blocks: Array<Record<string, unknown>>) => blocks.reduce((sum, block) => sum + estimateModelTokens(JSON.stringify(block)), 0);
+      expect(await attached()).toHaveLength(2);
+      expect((await measure())!.message).toBe(estimateModelTokens(delivered.text) + tokens(await attached()));
+      expect((await measure())!.message).toBeGreaterThan(plain.message + 200);
+
+      // A referenced file's link is rewritten by the Host to its own copy, here in a worktree it manages; the measure still covers it.
+      const beforeFile = (await measure())!.message;
+      const path = `${"目录/".repeat(80)}预算 说明.md`;
+      await db.pool.query("UPDATE message_input_parts SET position = position + 10 WHERE message_id = $1", [messageId]);
+      await inputs.attachMessageParts({ spaceId: "space-1", userId: "user-1", sessionId: turn.conversation.id, messageId, parts: [{
+        kind: "file_reference", project_folder_id: "folder-1", workspace_location_id: "location-1", relative_path: path,
+        display_name: "说明.md", media_type: "text/markdown", byte_size: 5, sha256: hash, content: "draft" }] });
+      const withFile = await loadConversationMessageContext(db.pool, { spaceId: "space-1", messageId, content: "Read the attached files." });
+      const worktree = `/home/person/.rainver-host/task-worktrees/${randomUUID()}/workspace:${randomUUID()}:1`;
+      const launched = (await attached()).map(block => String(block.uri).startsWith("rainver:conversation-input:")
+        ? { ...block, uri: pathToFileURL(`${worktree}/${path}`).href } : block);
+      expect(JSON.stringify(launched)).toContain(`[Referenced file: ${path}]`);
+      expect((await measure())!.message).toBeGreaterThanOrEqual(estimateModelTokens(withFile.text) + tokens(launched));
+      expect((await measure())!.message).toBeGreaterThan(beforeFile + 3 * estimateModelTokens(path));
+
+      // A delegation's prompt is its whole request; its record still names the parent's message.
+      expect((await measure(null))!.message).toBe(0);
+      // Not this person's message: nothing is read for them, and nothing is assumed.
+      expect(await measure(messageId, "user-2")).toBeNull();
+
+      // Quoted history travels with the message as a separate required reference.
+      await db.pool.query(
+        `UPDATE messages SET content = $2, metadata_json = metadata_json || '{"shared_from":"private_assistant_excerpt"}'::jsonb WHERE id = $1`,
+        [messageId, serializeTransferData({ request: "Read the attached files.", quoted_history_data_only: [{ role: "user", content: "引".repeat(2_000) }] })]);
+      expect((await measure())!.message).toBeGreaterThan(estimateModelTokens(delivered.text) + 2_000);
+      await db.pool.query("UPDATE messages SET content = 'not an excerpt' WHERE id = $1", [messageId]);
+      expect(await measure()).toBeNull();
+      await db.pool.query("UPDATE messages SET content = 'Read them.', metadata_json = metadata_json - 'shared_from' WHERE id = $1", [messageId]);
+
+      // An image has no cost its text shows. Its media row is not this test's concern.
+      expect(await measure()).not.toBeNull();
+      const image = randomUUID();
+      await withQueryableTransaction(db.pool, async client => {
+        await client.query("SET LOCAL session_replication_role = replica");
+        await client.query(
+          `INSERT INTO message_input_parts (id, space_id, session_id, message_id, position, kind, media_id, display_name, media_type, byte_size, sha256)
+           VALUES ($1, 'space-1', $2, $3, 2, 'image', $4, 'plan.png', 'image/png', 1, $5)`,
+          [image, turn.conversation.id, messageId, randomUUID(), hash]);
+      });
+      expect(await measure()).toBeNull();
+      await db.pool.query("DELETE FROM message_input_parts WHERE id = $1", [image]);
+
+      // References pinned in the Setup are resolved only at launch.
+      const run = (await turn.runs.getRun(turn.owner.spaceId, turn.originalId))!;
+      const bindings = await new ExecutionControlSnapshotRepository(db.pool).resolveEffectiveBindingsForRun(run);
+      await new WorkContextService(db.pool).ensureForInvocation(turn.owner, bindings.workContextScopeId, { agentId: "agent-1", runtimeProfileId: "runtime-cli" });
+      expect(await measure()).not.toBeNull();
+      await db.pool.query(`UPDATE work_context_setups SET pinned_refs_json = '[{"type":"task","id":"task-pinned"}]' WHERE work_context_scope_id = $1`, [bindings.workContextScopeId]);
+      expect(await measure()).toBeNull();
+    });
+
+    it("reserves room for staged Note material from its stored length, without releasing it", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const { owner, conversation, thread } = await liveSessionTurn();
+      const producer = (await new PgHostThreadRepository(db.pool).getById(thread.id))!.last_run_id!;
+      await recordScopedNotes(db.pool, conversation.id, owner.spaceId, producer);
+      const inner = await stageScopedPrompt(db.pool, owner.spaceId, producer, "密".repeat(900));
+      const outer = await stageScopedPrompt(db.pool, owner.spaceId, producer, `Report: ${inner} and again ${inner}`);
+      const session = async () => (await db.pool.query("SELECT metadata_json FROM sessions WHERE id = $1", [conversation.id])).rows[0];
+      const before = await session();
+      const run = { space_id: owner.spaceId, session_id: conversation.id };
+      expect(await stagedPromptReserve(db.pool, run, "Continue.")).toBe(0);
+      expect(await stagedPromptReserve(db.pool, run, `Use ${inner}`)).toBe(900);
+      expect(await stagedPromptReserve(db.pool, run, `Use ${outer}`)).toBeGreaterThanOrEqual(estimateModelTokens("密".repeat(1_800)));
+      // An unknown reference becomes the withheld notice, which is shorter than the reference.
+      expect(await stagedPromptReserve(db.pool, run, `[rainver-note-context:${"0".repeat(64)}]`)).toBe(0);
+      expect(await session()).toEqual(before);
+    });
+
+    it.for(["plain", "staged"] as const)("admits a delegated handoff with a %s instruction by the size its launch delivers", async (instruction, ctx) => {
       if (!db.available || !service) return ctx.skip();
       const { owner, created, conversation, thread } = await liveSessionTurn();
       const runs = new PgRunRepository(db.pool);
@@ -6416,6 +6774,11 @@ describe("Room workflow (real Postgres)", () => {
         "UPDATE runs SET model_override_json = model_override_json || jsonb_build_object('runtime_reported_model', $2::text) WHERE id = $1",
         [sourceRun.id, sourceModel],
       );
+      // Staged, the instruction is a short reference in the prompt and 5,000 characters once the launch releases it.
+      if (instruction === "staged") await recordScopedNotes(db.pool, conversation.id, owner.spaceId, sourceRun.id);
+      const prompt = await stageScopedPrompt(db.pool, owner.spaceId, sourceRun.id,
+        instruction === "staged" ? "续".repeat(5_000) : "Continue the parser.");
+      expect(prompt.length).toBeLessThan(200);
       const groups = new PgAgentGroupRepository(db.pool);
       const delegation = await groups.createDelegation({
         space_id: owner.spaceId, group_id: sourceRun.run_group_id!, parent_run_id: sourceRun.id,
@@ -6428,7 +6791,7 @@ describe("Room workflow (real Postgres)", () => {
         agent_id: "agent-1", space_id: owner.spaceId, user_id: owner.userId,
         session_id: conversation.id, project_id: sourceRun.project_id, host_task_thread_id: thread.id,
         run_group_id: sourceRun.run_group_id!, delegation_id: delegation.id, parent_run_id: sourceRun.id,
-        prompt: "Continue the parser.",
+        prompt,
         model_override_json: {
           workspace: recordOf(sourceRun.model_override_json).workspace,
           chat_turn: { schema_version: "chat_turn.v1", room_id: created.room.id },
@@ -6451,6 +6814,13 @@ describe("Room workflow (real Postgres)", () => {
           payload: { run_id: child.id, trigger_origin: "delegation" } },
       }));
       const waiting = (await runs.getRun(owner.spaceId, child.id))!;
+      if (instruction === "staged") {
+        expect(waiting.status).toBe("queued");
+        expect((await db.pool.query("SELECT 1 FROM runs WHERE model_override_json->>'automatic_handoff_for' = $1", [child.id])).rows).toEqual([]);
+        expect((await db.pool.query("SELECT 1 FROM jobs WHERE payload_json->>'run_id' = $1", [child.id])).rows).toHaveLength(1);
+        expect(await threads.getById(thread.id)).toMatchObject({ vendor_session_id: "vendor-live", handoff_artifact_id: null });
+        return;
+      }
       expect(waiting.status).toBe("waiting_for_dependency");
       const summaryId = ((recordOf(recordOf(waiting.output_json).waiting_for_results).depends_on_run_ids) as string[])[0]!;
       const jobs = await db.pool.query("SELECT payload_json->>'run_id' AS run_id FROM jobs WHERE payload_json->>'run_id' = ANY($1)", [[child.id, summaryId]]);
@@ -6771,46 +7141,52 @@ describe("Room workflow (real Postgres)", () => {
       expect(older.items.find(message => message.id === sent.message.id))
         .toMatchObject({ metadata_json: { delegated_run_ids: [child] } });
       expect(older.active_run_ids).toBeUndefined();
+      // A page says which of the Runs its messages name were delegated, so their replies are never drawn as messages first.
+      expect(page.delegated_runs).toEqual([]);
+      expect(older.delegated_runs).toEqual([expect.objectContaining({
+        id: child, parent_run_id: parent, agent_id: "agent-2", instructed_by_agent_id: "agent-1", delegation_id: expect.any(String), status: expect.any(String),
+      })]);
 
       const other = await seedConversation(owner, created.room.id, "Other conversation");
       await expect(service.listMessages(owner, created.room.id, other.id, { limit: 50, offset: 0 }))
         .resolves.toMatchObject({ active_run_ids: [] });
 
-      // The Project directory names the Runs its is_running rests on, with their status versions, from the same read.
-      const directoryRow = async (viewer: typeof owner) => (await service!.listProjectConversations(
-        viewer, created.room.project_id, { limit: 50, offset: 0, enrol: false },
-      )).items.find(item => item.id === conversation.id);
+      // The one conversation status, which says what is happening and never which Run or Agent.
+      const status = async (viewer: typeof owner) => (await readConversationStatuses(
+        db.pool, viewer.userId, [{ space_id: viewer.spaceId, session_id: conversation.id }],
+      )).items;
+      const active = (activity: string) => [{ space_id: owner.spaceId, session_id: conversation.id, activity, needs_you: false, unread: false }];
       const statusVersion = async (runId: string) => Number((await db.pool.query<{ status_version: number }>(
         "SELECT status_version FROM runs WHERE id = $1", [runId],
       )).rows[0]!.status_version);
-      const named = async (viewer: typeof owner) => new Map(((await directoryRow(viewer))?.running_runs ?? []).map(run => [run.run_id, run.status_version]));
-      expect(await named(member)).toEqual(new Map([[parent, await statusVersion(parent)], [child, await statusVersion(child)]]));
-      expect(await directoryRow(member)).toMatchObject({ is_running: true });
+      // The delegated child runs while its parent waits for it: the stronger one is the conversation's.
+      expect(await status(member)).toEqual(active("executing"));
 
       await db.pool.query("UPDATE runs SET visibility = 'private' WHERE id = $1", [child]);
       await expect(service.listMessages(member, created.room.id, conversation.id, { limit: 50, offset: 0 }))
         .resolves.toMatchObject({ active_run_ids: [parent] });
-      // A Run the viewer cannot read is never named; the row says only that it is running.
-      expect(await directoryRow(member)).toMatchObject({ is_running: true, running_runs: null });
-      expect(new Set((await directoryRow(owner))?.running_runs?.map(run => run.run_id))).toEqual(new Set([parent, child]));
+      await expect(service.listMessages(member, created.room.id, conversation.id, { limit: 50, offset: 50 }))
+        .resolves.toMatchObject({ delegated_runs: [] });
+      // The hidden child contributes only "active", weaker than the visible parent's wait.
+      expect(await status(member)).toEqual(active("waiting"));
+      await db.pool.query("UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = $1", [parent]);
+      expect(await status(member)).toEqual(active("executing"));
+      await db.pool.query("UPDATE runs SET status = 'waiting_for_dependency', ended_at = NULL WHERE id = $1", [parent]);
       await db.pool.query("UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = $1", [child]);
       await expect(service.listMessages(owner, created.room.id, conversation.id, { limit: 50, offset: 0 }))
         .resolves.toMatchObject({ active_run_ids: [parent] });
-      expect(await directoryRow(member)).toMatchObject({ is_running: true, running_runs: [{ run_id: parent, status_version: await statusVersion(parent) }] });
-      // Held for review is not running in the directory, and names nothing.
+      expect(await status(member)).toEqual(active("waiting"));
+      // A review hold is unfinished: still active, whoever has to decide.
       const beforeHold = await statusVersion(parent);
       await db.pool.query("UPDATE runs SET status = 'waiting_for_review' WHERE id = $1", [parent]);
-      expect(await statusVersion(parent)).toBe(beforeHold + 1);
-      expect(await directoryRow(member)).toMatchObject({ is_running: false, running_runs: [] });
-      // Resumed after review under the same id: a later version than the hold, so a late
-      // projection of the hold can never answer this read.
+      expect(await status(member)).toMatchObject([{ activity: "awaiting_person" }]);
       await db.pool.query("UPDATE runs SET status = 'running' WHERE id = $1", [parent]);
-      expect(await directoryRow(member)).toMatchObject({ is_running: true, running_runs: [{ run_id: parent, status_version: beforeHold + 2 }] });
-      // Failed, then requeued under the same id: again a later version than the failure.
+      expect(await status(member)).toEqual(active("executing"));
       await db.pool.query("UPDATE runs SET status = 'failed', ended_at = now() WHERE id = $1", [parent]);
       await db.pool.query("UPDATE runs SET status = 'queued', ended_at = NULL WHERE id = $1", [parent]);
-      expect(await directoryRow(member)).toMatchObject({ is_running: true, running_runs: [{ run_id: parent, status_version: beforeHold + 4 }] });
-      // Only a status change moves it, and no writer sets it.
+      expect(await status(member)).toEqual(active("queued"));
+      // Only a status change moves the version, and no writer sets it.
+      expect(await statusVersion(parent)).toBe(beforeHold + 4);
       await db.pool.query("UPDATE runs SET status = 'queued', updated_at = now() WHERE id = $1", [parent]);
       await db.pool.query("UPDATE runs SET status_version = 0 WHERE id = $1", [parent]);
       expect(await statusVersion(parent)).toBe(beforeHold + 4);
@@ -6840,6 +7216,29 @@ describe("Room workflow (real Postgres)", () => {
       } finally {
         await holder.query("ROLLBACK").finally(() => holder.release());
         await sending;
+      }
+    });
+
+    it("sends the message when a Project state read is slow, and says it was left out", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const { owner, created, conversation } = await roomWithSpecialist("Slow context");
+      const runtime = await operationRuntime(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }));
+      // Longer than the send's own statement bound: unbudgeted, it ended the whole send with a 503.
+      projectAttentionRegistry.replace({
+        areaKind: "slow_sql",
+        async listAttentionItems(client) { await client.query("SELECT pg_sleep(4)"); return []; },
+      });
+      try {
+        const receipt = await runtime.execute("room.message.send", {
+          room_id: created.room.id, session_id: conversation.id, queue: true, content: "Still delivered.",
+        }, sessionActor(owner), randomUUID(), randomUUID());
+        expect(receipt.http_status, JSON.stringify(receipt.body)).toBe(201);
+        const instruction = await db.pool.query<{ failures: unknown }>(
+          `SELECT m.metadata_json->'project_context_failures' AS failures FROM agent_run_messages m
+             JOIN agent_run_groups g ON g.id = m.group_id WHERE g.session_id = $1 ORDER BY m.created_at LIMIT 1`, [conversation.id]);
+        expect(instruction.rows[0]?.failures).toEqual([expect.stringMatching(/^overview: not answered within/)]);
+      } finally {
+        projectAttentionRegistry.replace({ areaKind: "slow_sql", async listAttentionItems() { return []; } });
       }
     });
 
@@ -7198,6 +7597,90 @@ describe("Room workflow (real Postgres)", () => {
       expect(await settleOrphanedRunLiveInputs(db.pool, config)).toBe(0);
     });
 
+    it("wakes a waiting coordinator for a person's message, relays it to the working Agent and returns it to the same wait", async (ctx) => {
+      if (!db.available || !service || !groupService) return ctx.skip();
+      const { owner, created, conversation } = await roomWithSpecialist("Message to a waiting coordinator");
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+      const runs = new PgRunRepository(db.pool), projector = new AgentGroupRunLifecycleProjector(db.pool, config);
+      const sent = await service.sendMessage(owner, created.room.id, conversation.id, { content: "Build it." });
+      const parent = sent.run_ids[0]!;
+      const child = (await groupService.spawnChildRun(owner, {
+        space_id: owner.spaceId, group_id: sent.task_group_ids[0]!, parent_run_id: parent, root_run_id: parent,
+        requesting_agent_id: "agent-1", target_agent_id: "agent-2", manager_user_id: owner.userId,
+        workspace_access: "write", instruction: "Build the page.",
+      })).child_run_id!;
+      await dispatchQueuedRoomRuns([parent, child]);
+      const say = (content: string) => withDbTransaction(db.pool, client => recordDeferredRunLiveInput(client, config, owner, parent, content));
+      const reconcile = async () => projector.reconcileWaitingRun((await runs.getRun(owner.spaceId, parent))!);
+      const wait = async () => ((await runs.getRun(owner.spaceId, parent))!.output_json as { waiting_for_results: Record<string, unknown> }).waiting_for_results;
+      const unlock = () => db.pool.query("DELETE FROM run_execution_locks WHERE run_id = $1", [parent]);
+      // Claimed again by a worker: the state an adapter returns to.
+      const claimed = () => db.pool.query("UPDATE runs SET status = 'running' WHERE id = $1", [parent])
+        .then(() => db.pool.query("UPDATE run_attempts SET status = 'running' WHERE run_id = $1", [parent]));
+      await claimed();
+      expect(await runs.parkRunForDependencyResults({ run_id: parent, space_id: owner.spaceId, run_group_id: sent.task_group_ids[0]!,
+        scope: "own_delegations", reason: "Wait for the page", resume_instruction: "Review it", depends_on_run_ids: [child], paused_at: new Date().toISOString() }))
+        .toMatchObject({ status: "waiting" });
+      await unlock();
+
+      // A Host that cannot start it beside its working Agents: the words wait for the results.
+      const first = await say("Make it blue.");
+      expect((await db.pool.query("SELECT 1 FROM jobs WHERE job_type = 'run_live_input_wake' AND payload_json->>'run_id' = $1", [parent])).rowCount).toBe(1);
+      await reconcile();
+      expect((await runs.getRun(owner.spaceId, parent))?.status).toBe("waiting_for_dependency");
+      expect(await liveInputDeliveryState(db.pool, owner.spaceId, parent, first.message_id)).toBe("deferred");
+
+      await db.pool.query(`UPDATE hosts SET capabilities_json = capabilities_json || '{"workspace_read_only":{"supported":true,"mechanism":"bwrap-v1","reason":null,"observe":1}}'::jsonb`);
+      await reconcile();
+      const awake = (await runs.getRun(owner.spaceId, parent))!;
+      expect(awake.status).toBe("queued");
+      expect(awake.prompt).toContain("Make it blue.");
+      expect(awake.prompt).toContain(child);
+      expect(awake.prompt).toContain("agent.message_run");
+      expect(await liveInputDeliveryState(db.pool, owner.spaceId, parent, first.message_id)).toBe("injected");
+      expect(dispatchIsolation(awake)).toMatchObject({ sandbox_mode: "read_only", observe: true });
+      expect((await runs.getRun(owner.spaceId, child))?.status).toBe("running");
+      expect(await new PgAgentGroupRepository(db.pool).hasResumedWithDependency(owner.spaceId, sent.task_group_ids[0]!, child)).toBe(true);
+
+      // It passes the requirement on to the Agent at work: that Agent's own live turn gets it, as the coordinator's words.
+      await claimed();
+      const caller = (await runs.getAgentRun(owner.spaceId, parent))!;
+      const binding = (await resolveAgentDelegationToolBinding(config, caller, { pool: db.pool }))!;
+      const relay = (run_id: string) => runAgentRoomToolCall({ id: randomUUID(), name: "agent.message_run",
+        arguments_json: JSON.stringify({ run_id, message: "The page must be blue." }) }, binding, caller);
+      expect((await relay(child)).modelResult).toMatchObject({ ok: false });
+      expect((await relay(parent)).modelResult).toMatchObject({ ok: false });
+
+      // Its turn ends without waiting again: Rainver returns it to the same wait, with the child it started meanwhile kept too.
+      expect(await runs.parkObservingRunAgain((await runs.getRun(owner.spaceId, parent))!, { answered: true, paused_at: new Date().toISOString() })).toBe("waiting");
+      expect(await wait()).toMatchObject({ status: "waiting", scope: "own_delegations", reason: "Wait for the page", resume_instruction: "Review it", depends_on_run_ids: [child] });
+      expect(await wait()).not.toHaveProperty("observe");
+      // What it answered is a message of its own; the Run's reply stays unwritten until it ends.
+      await new PgSessionRepository(db.pool).addRoomAgentInterimMessage({ space_id: owner.spaceId, session_id: conversation.id,
+        sender_agent_id: "agent-1", run_id: parent, content: "Passed on: blue." });
+      const said = (await service.listMessages(owner, created.room.id, conversation.id, { limit: 100, offset: 0 })).items;
+      expect(said.at(-1)).toMatchObject({ role: "assistant", sender_agent_id: "agent-1", run_id: null, content: "Passed on: blue.", metadata_json: { interim_run_id: parent } });
+      expect(said.some(message => message.content.includes("The page must be blue."))).toBe(false);
+
+      // A wake that failed keeps the words for the next resume, together with the results.
+      const second = await say("And round.");
+      await reconcile();
+      await claimed();
+      await db.pool.query("UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = $1", [child]);
+      // Even with every result in, a read-only turn waits: only the resume gives it the results and write access.
+      expect(await runs.parkObservingRunAgain((await runs.getRun(owner.spaceId, parent))!, { answered: false, paused_at: new Date().toISOString() })).toBe("waiting");
+      expect(await wait()).toMatchObject({ unanswered_message_ids: [second.message_id] });
+      await reconcile();
+      const resumed = (await runs.getRun(owner.spaceId, parent))!;
+      expect(resumed.status).toBe("queued");
+      expect(resumed.prompt).toContain("Completed agent results");
+      expect(resumed.prompt).toContain("And round.");
+      expect(resumed.prompt).not.toContain("Make it blue.");
+      expect(await wait()).not.toHaveProperty("unanswered_message_ids");
+      expect(dispatchIsolation(resumed)).not.toHaveProperty("observe");
+      expect(await runs.parkObservingRunAgain(resumed, { answered: true, paused_at: new Date().toISOString() })).toBeNull();
+    });
+
     it.for(["Room", "Run", "group"])("projects delegated completion after a concurrent send holding the %s lock", async (lock, ctx) => {
       if (!db.available || !service || !groupService) return ctx.skip();
       const { owner, created, conversation } = await roomWithSpecialist("Concurrent delegated completion");
@@ -7542,6 +8025,133 @@ describe("Room workflow (real Postgres)", () => {
         .toEqual([modelSelection("fable"), { id: "mode", type: "select", category: "mode", value: "review" }]);
     });
 
+    it("lets an Agent delegate to independent clones of itself with the model named, saved for clones, or its own", async (ctx) => {
+      if (!db.available || !service || !groupService) return ctx.skip();
+      const select = (id: string, category: string, values: string[]) => ({ id, name: id, category, type: "select", description: null,
+        current_value: values[0], options: values.map(value => ({ value, name: value === "sonnet" ? "Sonnet 5.6" : value, description: null, group: null })) });
+      await db.pool.query(
+        `UPDATE hosts SET capabilities_json = jsonb_set(capabilities_json || '{"execution_workspaces":{"version":2}}'::jsonb,
+          '{installations,claude_code,0,options}', $1::jsonb) WHERE id = 'host-1'`,
+        [JSON.stringify({ config_options: [select("model", "model", ["default", "opus", "sonnet", "haiku"]),
+          select("effort", "thought_level", ["medium", "high"]), select("mode", "mode", ["default", "review"])] })],
+      );
+      await db.pool.query(`UPDATE agent_runtime_profiles SET workspace_mode='location',workspace_location_id='location-1' WHERE id='runtime-cli'`);
+      const { owner, created, conversation } = await roomWithSpecialist("Clones", "Implementer", [], {
+        hostId: "host-1", primary: { kind: "location", workspace_location_id: "location-1" },
+      });
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+      const backends = new PgConversationBackendRepository(db.pool), threads = new PgHostThreadRepository(db.pool);
+      const runs = new PgRunRepository(db.pool);
+      const choice = (id: string, category: string, value: string) => ({ id, type: "select" as const, category, value });
+      const mode = choice("mode", "mode", "review");
+      const app = await buildModuleServer(config, [agentsModule]);
+      const saveClone = (clone_config: unknown, agent = "agent-1") => app.inject({ method: "PUT", url: `/api/v1/agents/${agent}/conversation-session-config`,
+        headers: { "idempotency-key": randomUUID() }, payload: { session_id: conversation.id, clone_config } });
+      try {
+        __setAuthIdentityForTests(owner);
+        await backends.saveSessionConfig("space-1", conversation.id, "agent-1", [choice("model", "model", "opus"), choice("effort", "thought_level", "high"), mode]);
+        const sent = await service.sendMessage(owner, created.room.id, conversation.id, { content: "Split this up between several clones." });
+        const parentId = sent.run_ids[0]!;
+        await dispatchQueuedRoomRuns([parentId]);
+        const parent = (await runs.getAgentRun("space-1", parentId))!;
+        const binding = (await resolveAgentDelegationToolBinding(config, parent, { pool: db.pool }))!;
+        expect(binding.targets.map(target => [target.agent_id, Boolean(target.own_clone)])).toEqual([["agent-2", false], ["agent-1", true]]);
+        const delegate = async (extra: Record<string, unknown>) => (await runAgentRoomToolCall({ id: randomUUID(), name: "agent.delegate",
+          arguments_json: JSON.stringify({ target_agent_id: "agent-1", instruction: "Fix the tests.", workspace_access: "write", several_clones_quote: "several clones", ...extra }) }, binding, parent)).modelResult as { ok: boolean; child_run_id: string; error?: string };
+        const clone = async (extra: Record<string, unknown> = {}) => {
+          const result = await delegate(extra);
+          expect(result, result.error).toMatchObject({ ok: true });
+          return (await runs.getRun("space-1", result.child_run_id))!;
+        };
+
+        // Nothing is set for clones: the Agent's own model, effort and mode.
+        const own = await clone();
+        expect(own.model_override_json).toMatchObject({ acp_session_config: [{ value: "opus" }, { value: "high" }, { value: "review" }], acp_session_config_source: "saved" });
+        expect(own).toMatchObject({ agent_id: "agent-1", instructed_by_agent_id: "agent-1", parent_run_id: parentId });
+        expect(own.prompt).toContain("[Clone]");
+        const mine = (await threads.getForConversationAgent("space-1", conversation.id, "agent-1"))!;
+        expect(own.host_task_thread_id).not.toBe(mine.id);
+
+        // One clone works at a time unless the person's own words ask for more.
+        const alone = await db.pool.query("SELECT count(*) FROM run_delegations");
+        for (const quote of [undefined, "start two clones"]) {
+          expect(await delegate({ several_clones_quote: quote })).toMatchObject({ ok: false, error: expect.stringContaining("Nothing was started") });
+        }
+        expect((await db.pool.query("SELECT count(*) FROM run_delegations")).rows).toEqual(alone.rows);
+
+        // The saved setting replaces what belongs to the model and keeps the rest.
+        expect((await app.inject({ method: "GET", url: `/api/v1/agents/agent-1/conversation-backends?session_id=${conversation.id}` })).json().clone_config).toBeNull();
+        expect((await saveClone([choice("model", "model", "missing")])).statusCode).toBe(422);
+        expect((await saveClone([choice("model", "model", "haiku"), choice("effort", "thought_level", "medium")])).statusCode).toBe(200);
+        const saved = await clone();
+        expect((saved.model_override_json as { acp_session_config: unknown }).acp_session_config)
+          .toEqual([mode, choice("model", "model", "haiku"), choice("effort", "thought_level", "medium")]);
+        expect(saved.host_task_thread_id).not.toBe(own.host_task_thread_id);
+
+        // A model named for one delegation wins, strictly, and changes no setting.
+        const named = await clone({ model: "Sonnet 5.6" });
+        expect((named.model_override_json as { acp_session_config: unknown }).acp_session_config).toEqual([mode, choice("model", "model", "sonnet")]);
+        expect(named.model_override_json).not.toHaveProperty("acp_session_config_source");
+        expect(await backends.cloneConfig("space-1", conversation.id, "agent-1")).toEqual([choice("model", "model", "haiku"), choice("effort", "thought_level", "medium")]);
+        const counts = () => db.pool.query("SELECT (SELECT count(*) FROM runs) runs, (SELECT count(*) FROM run_delegations) delegations").then(result => result.rows[0]);
+        const before = await counts();
+        const refused = await delegate({ model: "Sonnet" });
+        expect(refused).toMatchObject({ ok: false });
+        expect(refused.error).toContain("Sonnet 5.6 (sonnet)");
+        expect(await counts()).toEqual(before);
+
+        // Another Agent keeps its own settings; the clone setting is not for it.
+        const other = await clone({ target_agent_id: "agent-2", model: "haiku" });
+        expect(other.model_override_json).toMatchObject({ acp_session_config: [{ value: "haiku" }] });
+        const plain = await clone({ target_agent_id: "agent-2", several_clones_quote: undefined });
+        expect(plain.model_override_json).not.toHaveProperty("acp_session_config");
+
+        // A clone is offered no clone of itself, and a message for the Agent does not go to one.
+        const cloneBinding = (await resolveAgentDelegationToolBinding(config, (await runs.getAgentRun("space-1", own.id))!, { pool: db.pool }))!;
+        expect(cloneBinding.targets.map(target => target.agent_id)).toEqual(["agent-2"]);
+        const commit = "a".repeat(40);
+        const workspace = await ensureExecutionWorkspace(db.pool, (await runs.getRun("space-1", parentId))!, "host-1", "location-1");
+        await db.pool.query("UPDATE execution_workspaces SET state='ready',base_commit=$2,head_commit=$2 WHERE id=$1", [workspace.workspace.id, commit]);
+        await db.pool.query("UPDATE execution_workspace_runs SET start_commit=$2,checkpoint_commit=$2,checkpoint_state='saved' WHERE run_id=$1", [parentId, commit]);
+        await runAgentRoomToolCall({ id: randomUUID(), name: "agent.wait_for_results", arguments_json: "{}" }, binding, parent);
+        await new AgentGroupRunLifecycleProjector(db.pool, config, fixedQuota(0)).queueDelegatedChildren((await runs.getRun("space-1", parentId))!);
+        await dispatchQueuedRoomRuns([own.id]);
+        await dispatchQueuedRoomRuns([named.id]);
+        const status = async (id: string) => (await runs.getRun("space-1", id))!.status;
+        expect([await status(parentId), await status(own.id), await status(named.id)]).toEqual(["waiting_for_dependency", "running", "running"]);
+        // Each clone is stopped by itself.
+        const { buildRunOrchestration } = await import("../src/modules/runs/orchestrationFactory.js");
+        await buildRunOrchestration(config).orchestration.cancelRun({ space_id: "space-1", run_id: own.id, requested_by_user_id: "user-1" });
+        expect(["cancelling", "cancelled"]).toContain(await status(own.id));
+        expect([await status(parentId), await status(named.id)]).toEqual(["waiting_for_dependency", "running"]);
+        const live = await roomLiveInputCandidates(db.pool, owner, created.room.id, conversation.id, "agent-1");
+        expect(live.map(item => item.run_id)).toEqual([parentId]);
+
+        // The conversation's own thread and settings are untouched by its clones.
+        expect((await threads.getForConversationAgent("space-1", conversation.id, "agent-1"))!.id).toBe(mine.id);
+        expect(await backends.sessionConfig("space-1", conversation.id, "agent-1")).toEqual([choice("model", "model", "opus"), choice("effort", "thought_level", "high"), mode]);
+        expect((await saveClone(null)).statusCode).toBe(200);
+        expect(await backends.cloneConfig("space-1", conversation.id, "agent-1")).toBeNull();
+        __setAuthIdentityForTests({ spaceId: "space-1", userId: "user-2" });
+        expect((await saveClone(null)).statusCode).toBe(404);
+      } finally { __setAuthIdentityForTests(null); await app.close(); }
+    });
+
+    it("offers and starts no clone where the conversation has no project folder", async (ctx) => {
+      if (!db.available || !service || !groupService) return ctx.skip();
+      const { owner, created, conversation } = await roomWithSpecialist("Managed clones");
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+      const sent = await service.sendMessage(owner, created.room.id, conversation.id, { content: "Split this up." });
+      const parentId = sent.run_ids[0]!;
+      await dispatchQueuedRoomRuns([parentId]);
+      const parent = (await new PgRunRepository(db.pool).getAgentRun("space-1", parentId))!;
+      const binding = (await resolveAgentDelegationToolBinding(config, parent, { pool: db.pool }))!;
+      expect(binding.targets.map(target => target.agent_id)).toEqual(["agent-2"]);
+      await expect(groupService.spawnChildRun(owner, { space_id: "space-1", group_id: parent.run_group_id!, parent_run_id: parentId, root_run_id: parent.root_run_id!,
+        requesting_agent_id: "agent-1", target_agent_id: "agent-1", manager_user_id: "user-1", workspace_access: "write", instruction: "Fix it." }))
+        .rejects.toMatchObject({ statusCode: 422 });
+    });
+
     for (const parentAccess of ["read", "write"] as const) it(`rejects an undeclared delegation before policy or durable side effects (${parentAccess} parent)`, async (ctx) => {
       if (!db.available || !service || !groupService) return ctx.skip();
       const { owner, created, conversation } = await roomWithSpecialist("Required execution contract");
@@ -7747,7 +8357,8 @@ describe("Room workflow (real Postgres)", () => {
       expect(run.prompt).toContain("[Read-only review]");
     });
 
-    it.for(["resume", "earlier plugin read", "task progress", "different task", "later turn", "cold hour", "cold short", "warm", "unknown cache", "large context", "changed runtime", "changed audience", "parallel placement", "plugin read", "private content", "unknown provenance"] as const)("continues a saved writer with %s", async (scenario, ctx) => {
+    it.for(["resume", "earlier plugin read", "task progress", "different task", "later turn", "cold hour", "cold short", "warm", "unknown cache", "large context", "changed runtime", "changed audience", "parallel placement", "plugin read", "private content", "unknown provenance", "usage limit", "server restart", "stopped",
+      "browser page read", "failed follow-up", "failed follow-up named", "named in a later turn", "usage limit, later turn", "hidden turn"] as const)("continues a saved writer with %s", async (scenario, ctx) => {
       if (!db.available || !service || !groupService) return ctx.skip();
       const basis = "a".repeat(40), checkpoint = "b".repeat(40);
       await db.pool.query(`UPDATE hosts SET capabilities_json=capabilities_json||'{"execution_workspaces":{"version":2}}'::jsonb WHERE id='host-1'`);
@@ -7792,7 +8403,8 @@ describe("Room workflow (real Postgres)", () => {
         spaceId: owner.spaceId, runId: first, runVisibility: "selected_users", instructingUserId: owner.userId,
         items: [{ visibility: "private", ownerUserId: owner.userId,
           ...(scenario === "private content" ? {} : { turnFraming: true as const }) }],
-        ...(scenario === "plugin read" ? { pluginReads: [{plugin_id:"gmail",data_class:"sensitive" as const,owner_user_id: owner.userId}] } : {}),
+        ...(scenario === "plugin read" || scenario === "browser page read" ? { pluginReads: [{
+          plugin_id: scenario === "plugin read" ? "gmail" : BROWSER_PAGE_READ, data_class: "sensitive" as const, owner_user_id: owner.userId }] } : {}),
       });
       if (scenario === "unknown provenance") await db.pool.query(
         "UPDATE runs SET context_taint_json=context_taint_json-'ordinary_source_owners_version' WHERE id=$1", [first]);
@@ -7807,7 +8419,35 @@ describe("Room workflow (real Postgres)", () => {
       await db.pool.query(`UPDATE host_threads SET execution_workspace_json=$2::jsonb WHERE id=$1`, [threadId, JSON.stringify({
         id: workspace.workspace.id, generation: workspace.workspace.generation,
       })]);
-      await settleThreadTurn(threadId, {
+      const interrupted = scenario.startsWith("usage limit") || scenario === "server restart";
+      const reason = scenario === "server restart" ? EXECUTION_CONTROLLER_LOST : SUBSCRIPTION_QUOTA_EXHAUSTED;
+      if (interrupted || scenario === "stopped") {
+        // Its last launch ended there; the attempt queued behind it never launched, and the person stopped the Run.
+        await db.pool.query("UPDATE runs SET status='running',output_json=NULL,ended_at=NULL WHERE id=$1", [first]);
+        await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,attempt_number,status,error_code,launch_id,launch_isolation_json,created_at,updated_at)
+          VALUES ($1,$2,$3,1,'failed',$4,$5,$6::jsonb,now(),now()) ON CONFLICT (space_id,run_id,attempt_number)
+          DO UPDATE SET status=EXCLUDED.status,error_code=EXCLUDED.error_code,launch_id=EXCLUDED.launch_id,launch_isolation_json=EXCLUDED.launch_isolation_json`,
+        [randomUUID(), owner.spaceId, first, interrupted ? reason : "run_cancelled", "writer-launch",
+          // The new Run resumes it only because this record names the very directory it launches in.
+          JSON.stringify({ launch_id: "writer-launch", host_id: "host-1", model_channel: null, profile_key: runtimeProfileKey(
+            { agent_id: "agent-2", container_kind: "workspace", container_id: workspace.workspace.id }, "claude_code", null) })]);
+        await runs.recordParkedHostThreadSession({ run_id: first, space_id: owner.spaceId, vendor_session_id: "writer-session",
+          launch_id: "writer-launch", interrupted: { reason, context_window: { size: 100_000, used: 10_000 } } });
+        await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,attempt_number,status,error_code,created_at,updated_at)
+          VALUES ($1,$2,$3,2,'cancelled','run_cancelled',now(),now())`, [randomUUID(), owner.spaceId, first]);
+        await db.pool.query("UPDATE runs SET status='cancelled',ended_at=now() WHERE id=$1", [first]);
+        await db.pool.query(`UPDATE runs SET output_json=$2::jsonb WHERE id=$1`, [parentId, JSON.stringify({ waiting_for_results: {
+          status: "waiting", scope: "run_ids", depends_on_run_ids: [first] } })]);
+        await settleThreadTurn(threadId, { lastRunId: first, vendorSessionId: null, sessionReset: false, landed: false,
+          identity: { digest: firstOverride.host_thread.identity_digest, sent: true } });
+        const settled = await new PgHostThreadRepository(db.pool).getById(threadId);
+        expect(settled).toMatchObject(interrupted
+          ? { vendor_session_id: "writer-session", identity_digest: null, context_tokens: 10_000 } : { vendor_session_id: null });
+        await new AgentGroupRunLifecycleProjector(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot })).markDelegatedRunTerminal(await load(first));
+        const resumed = (await load(parentId)).prompt!;
+        expect(resumed).toContain(`run_id: ${first}`);
+        expect(resumed.includes(`continuation.previous_run_id = ${first}`)).toBe(interrupted);
+      } else await settleThreadTurn(threadId, {
         lastRunId: first, vendorSessionId: "writer-session", sessionReset: false, landed: true,
         identity: { digest: firstOverride.host_thread.identity_digest, sent: true },
         contextWindow: scenario.startsWith("cold") || scenario === "warm" || scenario === "unknown cache"
@@ -7835,8 +8475,9 @@ describe("Room workflow (real Postgres)", () => {
         await db.pool.query(`UPDATE runs SET model_override_json=jsonb_set(model_override_json,
           '{delegated_write,task_id}',to_jsonb('other-task'::text)) WHERE id=$1`, [first]);
       }
-      if (scenario === "later turn") {
-        await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1", [parentId]);
+      const laterTurn = ["later turn", "named in a later turn", "usage limit, later turn", "hidden turn"].includes(scenario);
+      if (laterTurn) {
+        await db.pool.query("UPDATE runs SET status=$2,ended_at=now() WHERE id=$1", [parentId, interrupted ? "cancelled" : "succeeded"]);
         await releaseConversationTurn(parentId);
         await seedChatCompletion(parentId);
         await seedChatCompletion(first);
@@ -7847,9 +8488,32 @@ describe("Room workflow (real Postgres)", () => {
         await dispatchQueuedRoomRuns([parentId]);
         await ensureExecutionWorkspace(db.pool, await load(parentId), "host-1", "location-1");
         await db.pool.query("UPDATE execution_workspace_runs SET start_commit=$2,checkpoint_commit=$2,checkpoint_state='saved' WHERE run_id=$1", [parentId, checkpoint]);
+        // An edited or retried message leaves the visible path; what was delegated for it is not carried on.
+        if (scenario === "hidden turn") await db.pool.query("UPDATE messages SET path_depth=1000000 WHERE id=$1", [
+          ((await load(previous.parent_run_id!)).model_override_json as { chat_turn: { user_message_id: string } }).chat_turn.user_message_id]);
+      }
+      let named = first;
+      if (scenario.startsWith("failed follow-up")) {
+        const failed = (await groupService.spawnChildRun(owner, { ...input, instruction: "Address finding A.",
+          continuation: { previous_run_id: first }, tool_call_id: "failed" })).child_run_id!;
+        expect((await load(failed)).host_task_thread_id).toBe(threadId);
+        await parkParent();
+        await markWaiting();
+        await ensurePrimaryExecutionWorkspace(db.pool, await load(failed), "host-1", "location-1");
+        await dispatchQueuedRoomRuns([failed]);
+        await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,attempt_number,status,error_code,launch_id,launch_isolation_json,created_at,updated_at)
+          VALUES ($1,$2,$3,1,'failed','runtime_model_handoff_required','failed-launch',$4::jsonb,now(),now())
+          ON CONFLICT (space_id,run_id,attempt_number) DO UPDATE SET status=EXCLUDED.status,error_code=EXCLUDED.error_code,
+            launch_id=EXCLUDED.launch_id,launch_isolation_json=EXCLUDED.launch_isolation_json`, [randomUUID(), owner.spaceId, failed,
+          JSON.stringify({ launch_id: "failed-launch", host_id: "host-1", model_channel: null, profile_key: runtimeProfileKey(
+            { agent_id: "agent-2", container_kind: "workspace", container_id: workspace.workspace.id }, "claude_code", null) })]);
+        await db.pool.query("UPDATE runs SET status='failed',started_at=now(),ended_at=now() WHERE id=$1", [failed]);
+        await settleThreadTurn(threadId, { lastRunId: failed, vendorSessionId: "writer-session", sessionReset: false, landed: false });
+        await db.pool.query("UPDATE runs SET status='running',output_json=NULL WHERE id=$1", [parentId]);
+        if (scenario === "failed follow-up named") named = failed;
       }
       const request = { ...input, instruction: "Address finding B and recheck it.",
-        ...(task ? { budget_json: budget } : { continuation: { previous_run_id: first } }), tool_call_id: "follow-up" };
+        ...(task ? { budget_json: budget } : { continuation: { previous_run_id: named } }), tool_call_id: "follow-up" };
       if (scenario === "changed runtime") {
         // The previous Run retains its routed config even when the pinned backend snapshot changes.
         await db.pool.query(`UPDATE runs SET runtime_profile_snapshot_json=runtime_profile_snapshot_json||'{"runtime_config_json":{"previous":true}}' WHERE id=$1`, [first]);
@@ -7859,18 +8523,25 @@ describe("Room workflow (real Postgres)", () => {
       const next = await groupService.spawnChildRun(owner, request);
       const result = await load(next.child_run_id!);
       expect((await groupService.spawnChildRun(owner, request)).child_run_id).toBe(result.id);
-      const resume = ["resume", "earlier plugin read", "warm", "unknown cache"].includes(scenario);
-      const requestedResume = resume || scenario === "parallel placement";
-      if (scenario.startsWith("cold")) expect(result.model_override_json).toMatchObject({ delegated_write: { handoff: "aged_cache" } });
-      const progress = task && scenario !== "different task";
-      if (progress) expect(result.model_override_json).toMatchObject({ delegated_write: { handoff: "saved_progress" } });
+      const resume = ["resume", "earlier plugin read", "warm", "unknown cache", "task progress", "later turn", "browser page read",
+        "failed follow-up", "failed follow-up named", "named in a later turn"].includes(scenario);
+      const requestedResume = resume || interrupted || scenario === "parallel placement";
+      if (scenario.startsWith("cold")) expect(result.model_override_json).toMatchObject({ delegated_write: { handoff: "aged_cache", reason: "aged_cache" } });
+      if (scenario === "large context") expect(result.model_override_json).toMatchObject({ delegated_write: { handoff: "saved_progress", reason: "context_too_large" } });
+      if (scenario === "plugin read" || scenario === "hidden turn") {
+        expect(result.model_override_json).toMatchObject({ delegated_write: { reason: "previous_write_not_continuable" } });
+      }
+      if (named !== first) expect(result.model_override_json).toMatchObject({ delegated_write: { continued_run_id: first } });
       expect(result.model_override_json).toMatchObject({
-        delegated_write: { previous_run_id: scenario === "different task" ? null : first, session: requestedResume ? "resume_requested" : "fresh" },
+        delegated_write: { previous_run_id: scenario === "different task" ? null : named, session: requestedResume ? "resume_requested" : "fresh" },
         host_thread: { runtime_session_id: requestedResume ? "writer-session" : null },
       });
       expect(result.host_task_thread_id === threadId).toBe(requestedResume);
       expect(result.prompt).toContain(request.instruction);
-      if (!requestedResume && scenario !== "large context" && !scenario.startsWith("cold") && !progress) {
+      if (interrupted) {
+        expect(result.prompt).toContain(checkpoint);
+        expect(result.prompt).toContain("was interrupted by a usage limit or a server restart before it finished");
+      } else if (!requestedResume && scenario !== "large context" && !scenario.startsWith("cold")) {
         expect(result.prompt).not.toContain("Targeted check A passed.");
       } else {
         expect(result.prompt).toContain(checkpoint);
@@ -7916,8 +8587,9 @@ describe("Room workflow (real Postgres)", () => {
         if (resume) expect(launched.metadata_json).toMatchObject({
           cli_usage: { omitted_prefix_chars: routed.prompt!.length - request.instruction.length },
         });
-        const expectedMethod = resume ? "session/resume" : "session/new";
+        const expectedMethod = resume || interrupted ? "session/resume" : "session/new";
         expect(host.promptsFor(result.id)).toMatchObject([{ sessionMethod: expectedMethod }]);
+        if (interrupted) expect(host.promptsFor(result.id)[0]?.sessionId).toBe("writer-session");
         if (scenario === "resume" || scenario === "earlier plugin read") {
           // Re-enter through a Run that inherited its identity. The original
           // Run, now in thread history, also has a restricted framing summary.
@@ -8148,7 +8820,7 @@ describe("Room workflow (real Postgres)", () => {
         }
         return (realQuery as (...args: unknown[]) => unknown)(text, ...rest);
       }) as never);
-      const worker = new JobWorker(new PgJobQueueRepository(db.pool), registry, "wake-test", [AGENT_GROUP_RESUME_WAKE_JOB]);
+      const worker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), registry, "wake-test", [AGENT_GROUP_RESUME_WAKE_JOB]);
       try {
         const [job] = await wakeJobs(faulted.groupId);
         // The real worker claims and runs it: a thrown read fails this attempt and leaves the Job pending.
@@ -9267,7 +9939,7 @@ describe("Room workflow (real Postgres)", () => {
       const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
       const jobRegistry = new JobHandlerRegistry();
       registerRoomDelegationCompletionRetryHandler(jobRegistry, config);
-      const completionWorker = new JobWorker(new PgJobQueueRepository(db.pool), jobRegistry, "budget-completion", [ROOM_DELEGATION_COMPLETION_RETRY_JOB]);
+      const completionWorker = new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), jobRegistry, "budget-completion", [ROOM_DELEGATION_COMPLETION_RETRY_JOB]);
       const completionGroup = async (delegationId: string) => (await db.pool.query<{ id: string; root_run_id: string }>(`SELECT g.id,g.root_run_id FROM agent_run_groups g
         JOIN messages m ON m.id=g.trigger_message_id AND m.space_id=g.space_id
         WHERE g.budget_json->>'container_group_id'=$1 AND m.metadata_json->>'continuation_event_kind'='agent_delegation_result'
@@ -9557,6 +10229,14 @@ describe("Room workflow (real Postgres)", () => {
         .toMatchObject({ turns_offset: 2 });
       // No total: the original turn keeps its own group bound once the participant is free.
       if (turn === "original") expect((await groupService.spawnChildRun(owner, input)).child_run_id).toBeTruthy();
+      // An unfinished clone of the coordinator does not take the declared participant's place.
+      if (turn === "completion") {
+        await db.pool.query("UPDATE run_delegations SET status='succeeded' WHERE id=$1", [next.delegation.id]);
+        await db.pool.query(`INSERT INTO run_delegations(id,space_id,group_id,parent_run_id,requesting_agent_id,target_agent_id,status,instruction,created_at,updated_at)
+          VALUES($1,'space-1',$2,$3,'agent-1','agent-1','queued','Clone work',now(),now())`, [randomUUID(), continuation.id, continuation.root_run_id]);
+        expect((await groupService.spawnChildRun(owner, { ...input, group_id: continuation.id,
+          parent_run_id: continuation.root_run_id, root_run_id: continuation.root_run_id })).child_run_id).toBeTruthy();
+      }
     });
 
     it.for(["unbounded", "failures", "degraded", "task_closed", "task_missing", "task_review", "reset", "origin", "participants", "stop", "turns"])("bounds task collaboration by %s, never by a total", async (mode, ctx) => {
@@ -9651,7 +10331,11 @@ describe("Room workflow (real Postgres)", () => {
       const input = { workspace_access: "write" as const, space_id: "space-1", group_id: group.id, parent_run_id: sent.run_ids[0]!,
         root_run_id: group.root_run_id!, requesting_agent_id: "agent-1", target_agent_id: "agent-2", manager_user_id: "user-1",
         instruction: "Implement or review the current stage." };
-      const spawn = (extra: Record<string, unknown> = {}) => groupService!.spawnChildRun(owner, { ...input, ...extra });
+      const spawn = async (extra: Record<string, unknown> = {}) => {
+        // The daemon beats while it runs: over a hundred handoffs can outlast the liveness window.
+        await db.pool.query("UPDATE hosts SET last_heartbeat_at=now() WHERE id='host-1'");
+        return groupService!.spawnChildRun(owner, { ...input, ...extra });
+      };
       const finish = async (child: { child_run_id: string | null; delegation: { id: string } }, status = "succeeded") => {
         await dispatchQueuedRoomRuns([child.child_run_id!]);
         await db.pool.query("UPDATE run_delegations SET status=$2, updated_at=now() WHERE id=$1", [child.delegation.id, status]);
@@ -11241,8 +11925,8 @@ describe("Room workflow (real Postgres)", () => {
       // cancellation protocol then settles without inventing execution ownership.
       await runs.releaseExecutionLock(closing!.id,'held-owner');
       const {registerAgentRunHandler}=await import('../src/modules/runs/agentRunHandler.js');
-      const registry=new JobHandlerRegistry();registerAgentRunHandler(registry,config);
-      const worker=new JobWorker(new PgJobQueueRepository(db.pool),registry,'stop-recovery-test',[RUN_CANCELLATION_RECONCILE_JOB]);
+      const registry=new JobHandlerRegistry();registerAgentRunHandler(registry,config, settleRunBehindJob);
+      const worker=new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),registry,'stop-recovery-test',[RUN_CANCELLATION_RECONCILE_JOB]);
       expect((await worker.processOne()).status).toBe('completed');
       expect((await runs.getRun(owner.spaceId,closing!.id))!.status).toBe('cancelled');
     });
@@ -11319,9 +12003,13 @@ describe("Room workflow (real Postgres)", () => {
         topic: "Who owns the migration?", participant_agent_ids: ["agent-2"], shape: "open",
       });
       // The last reading was well below the line; the refusal came after it.
-      const resetsAt = new Date(Date.now() + 3600_000).toISOString();
-      await seedQuota(40, resetsAt);
-      await failTurn(opened.run_ids[0]!, "subscription_quota_exhausted", "Claude AI usage limit reached|1790000000");
+      // A window that is not exhausted never sets the wait, so the reset the
+      // refusal itself named is the trusted one — not the reading's window.
+      const readingResetsAt = new Date(Date.now() + 3600_000).toISOString();
+      const refusalEpoch = Math.floor((Date.now() + 7200_000) / 1000);
+      const refusalResetsAt = new Date(refusalEpoch * 1000).toISOString();
+      await seedQuota(40, readingResetsAt);
+      await failTurn(opened.run_ids[0]!, "subscription_quota_exhausted", `Claude AI usage limit reached|${refusalEpoch}`);
 
       await expect(discussionFor(conversation.id)).resolves.toMatchObject({ status: "cap_reached", stop_reason: "quota_exhausted" });
       const notice = await db.pool.query<{ notice: { kind: string; reason: string; resets_at: string }; content: string }>(
@@ -11330,13 +12018,13 @@ describe("Room workflow (real Postgres)", () => {
         [opened.discussion.id],
       );
       expect(notice.rows).toHaveLength(1);
-      expect(notice.rows[0]!.notice).toMatchObject({ reason: "quota_exhausted", resets_at: resetsAt });
+      expect(notice.rows[0]!.notice).toMatchObject({ reason: "quota_exhausted", resets_at: refusalResetsAt });
       expect(notice.rows[0]!.content).toContain("usage limit is reached");
       // The Manager runs on the login that refused: its closing turn waits for the window.
       const [closing] = await queuedRunsFor(conversation.id, "agent-1");
       expect(closing!.assigned_task).toContain("write the conclusion");
       expect(await hasRunJob(closing!.id)).toBe(false);
-      expect(await quotaMarker(closing!.id)).toMatchObject({ utilization: 100, resets_at: resetsAt });
+      expect(await quotaMarker(closing!.id)).toMatchObject({ utilization: 100, resets_at: refusalResetsAt });
 
       // The refused Specialist is what adding rounds continues with.
       expect((await discussionFor(conversation.id))!.held_mentions_json.map((held) => held.agent_id)).toEqual(["agent-2"]);
@@ -11696,6 +12384,8 @@ describe("Room workflow (real Postgres)", () => {
 
   it("dispatches a Room host-bound Agent only for its owner and manages its thread lifecycle", async (ctx) => {
     if (!db.available || !service) return ctx.skip();
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const runs = new PgRunRepository(db.pool, config);
     const owner = { spaceId: "space-1", userId: "user-1" };
     const member = { spaceId: "space-1", userId: "user-2" };
     const created = await service.createRoom(owner, { project_id: "project-1", title: "Host conversation" });
@@ -11841,11 +12531,11 @@ describe("Room workflow (real Postgres)", () => {
       ...ROOM_CONVERSATION_TOOL_ALLOWANCE.filter((id) => id !== "source.gmail.mail.read" && id !== "source.gmail.delegated.read")]));
     // The on-demand Gmail read is offered in a Room only to a person whose Gmail allows Agent reads (ADR 0033 §6), and nobody here has Gmail;
     // a delegated read only to a member someone delegated a mailbox to for this Project (ADR 0035 §4).
-    const firstRunRecord = await new PgRunRepository(db.pool).getAgentRun("space-1", first.run_ids[0]!);
+    const firstRunRecord = await runs.getAgentRun("space-1", first.run_ids[0]!);
     if (!firstRunRecord) throw new Error("host-bound Room Run was not persisted");
     await expect(new PgRouteDecisionRepository(db.pool).routeRun(firstRunRecord))
       .resolves.toMatchObject({ runtime_profile_id: profile.rows[0]!.id });
-    await new PgRunRepository(db.pool).markRunRunning({
+    await runs.markRunRunning({
       run_id: first.run_ids[0]!,
       space_id: "space-1",
       started_at: new Date().toISOString(),
@@ -11959,7 +12649,7 @@ describe("Room workflow (real Postgres)", () => {
       `UPDATE runs SET model_override_json = jsonb_set(model_override_json, '{execution_mode}', '"conversation_lightweight.v1"') WHERE id = $1`,
       [second.run_ids[0]],
     );
-    const secondRunRecord = await new PgRunRepository(db.pool).getAgentRun("space-1", second.run_ids[0]!);
+    const secondRunRecord = await runs.getAgentRun("space-1", second.run_ids[0]!);
     if (!secondRunRecord) throw new Error("second host-bound Run was not persisted");
     await expect(new PgRouteDecisionRepository(db.pool).routeRun(secondRunRecord))
       .resolves.toMatchObject({ runtime_profile_id: profile.rows[0]!.id });
@@ -11969,7 +12659,7 @@ describe("Room workflow (real Postgres)", () => {
       `UPDATE runs SET model_override_json = jsonb_set(model_override_json, '{execution_mode}', '"room_conversation.v1"') WHERE id = $1`,
       [second.run_ids[0]],
     );
-    const secondRun = await new PgRunRepository(db.pool).markRunRunning({
+    const secondRun = await runs.markRunRunning({
       run_id: second.run_ids[0]!,
       space_id: "space-1",
       started_at: new Date().toISOString(),
@@ -12122,7 +12812,7 @@ describe("Room workflow (real Postgres)", () => {
         await tx.query("BEGIN");
         const pid = (await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
         expect((await new RoomRosterService(tx).decideInvitation(admin, room, invitation.id, { agent_id: local, decision: "approved" })).status).toBe("active");
-        const removal = projects.removeMember(admin, "project-1", issuer.userId);
+        const removal = projects.removeMember(admin, "project-1", issuer.userId, endProjectDataConsents);
         await waitForBlockedBy(db.pool, pid);
         await tx.query("COMMIT"); await removal;
       } finally { await tx.query("ROLLBACK"); tx.release(); }
@@ -12132,7 +12822,7 @@ describe("Room workflow (real Postgres)", () => {
       try {
         await tx.query("BEGIN");
         const pid = (await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-        await new PgProjectRepository(tx).removeMember(admin, "project-1", issuer.userId);
+        await new PgProjectRepository(tx).removeMember(admin, "project-1", issuer.userId, endProjectDataConsents);
         activation = activate();
         const observed = activation.then(value => ({ value }), error => ({ error }));
         await waitForBlockedBy(db.pool, pid);
@@ -12145,7 +12835,7 @@ describe("Room workflow (real Postgres)", () => {
       else if (loss === "agent-disabled") await db.pool.query("UPDATE agents SET status='disabled' WHERE id=$1", [cross]);
       else if (loss === "room") await service.removeUser(admin, room, issuer.userId);
       else if (loss === "demotion") await projects.addMember(admin, "project-1", { user_id: issuer.userId, role: "viewer" });
-      else await projects.removeMember(admin, "project-1", issuer.userId);
+      else await projects.removeMember(admin, "project-1", issuer.userId, endProjectDataConsents);
       if (loss === "owner-changed" || loss === "inactive-space-owner" || loss === "unmanaged-owner") {
         expect((await new PgRoomRepository(db.pool).listAgentMembers("space-1", room, admin.userId)).find(row => row.agent_id === cross)?.private_shared_user_ids).toEqual([]);
         if (loss === "owner-changed") {

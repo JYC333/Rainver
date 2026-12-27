@@ -1,7 +1,7 @@
 import type { Queryable } from "../routeUtils/common.js";
 import { lockProjectAudience } from "../projects/access.js";
 import { PgRoomRepository } from "../rooms/repository.js";
-import { lockRoomConversationQueue } from "../rooms/messageQueue.js";
+import { lockRoomConversationQueue } from "../rooms/messageQueueState.js";
 import { PgConversationRuntimeSessionRepository } from "../sessions/conversationRuntimeSessionRepository.js";
 import type { PgAgentGroupRepository } from "./repository.js";
 

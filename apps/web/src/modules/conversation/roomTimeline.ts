@@ -78,6 +78,26 @@ function runGroups() {
 
 type RunLinks = Pick<Run, 'parent_run_id'> & { delegation_id?: string | null }
 
+type CloneRun = RunLinks & Pick<Run, 'id' | 'agent_id' | 'instructed_by_agent_id' | 'created_at'>
+
+/**
+ * Which clone each Run is among those the same turn started of its own Agent,
+ * in the order they were started; any other Run has no number. One pass over
+ * every loaded Run: a sibling that is read late moves the ones after it.
+ */
+export function cloneNumbers(runs: Record<string, CloneRun | undefined>): ReadonlyMap<string, number> {
+  const turns = new Map<string, CloneRun[]>()
+  for (const run of Object.values(runs)) {
+    if (!run?.delegation_id || !run.parent_run_id || !run.agent_id || run.instructed_by_agent_id !== run.agent_id) continue
+    const siblings = turns.get(run.parent_run_id)
+    if (siblings) siblings.push(run)
+    else turns.set(run.parent_run_id, [run])
+  }
+  const order = (run: CloneRun) => `${run.created_at}\u0000${run.id}`
+  return new Map([...turns.values()].flatMap(siblings => siblings
+    .sort((a, b) => order(a) < order(b) ? -1 : 1).map((run, index) => [run.id, index + 1] as const)))
+}
+
 /**
  * Explicitly delegated children among the loaded messages and Runs: those a
  * loaded message announces, and those the server marks with a delegation

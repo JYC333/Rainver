@@ -1,18 +1,22 @@
 import { AgentAttentionQuerySchema } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { sharedHostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { changeReadState } from "../src/modules/agentAttention/readStateService.js";
 import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
-import { acquireAttentionSnapshotCache, attentionBaseline, readAttentionPage, readAttentionSnapshot, type AttentionSnapshotCache } from "../src/modules/agentAttention/snapshot.js";
+import { acquireAttentionSnapshotCache } from "../src/modules/agentAttention/viewerProjections.js";
+import { attentionBaseline, readAttentionPage, readAttentionSnapshot, type AttentionSnapshotCache } from "../src/modules/agentAttention/snapshot.js";
 import { conversationIntegrationSummaries } from "../src/modules/projectFolders/workspaceIntegrationSummary.js";
-import { seedAttentionRun } from "./support/agentAttentionSeeds.js";
+import { seedAttentionRun, seedReplies } from "./support/agentAttentionSeeds.js";
 import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 
 const db = useTestDatabase(import.meta.filename, { max: 5 });
-const space = randomUUID(), user = randomUUID(), project = randomUUID();
+const space = randomUUID(), project = randomUUID();
+/** Another person in every test: a projection outlives its readers. */
+let user: string;
 let run: string;
 let baseline: string;
 let cache: AttentionSnapshotCache;
@@ -21,6 +25,7 @@ const read = () => readAttentionSnapshot(db.pool, user, baseline, cache);
 beforeEach(async () => {
   if (!db.available) return;
   await resetTables(db.pool, ["users", "spaces"], { cascade: true });
+  user = randomUUID();
   await seedSpaceOwnerProject(db.pool, { space, owner: user, project });
   run = await seedAttentionRun(db.pool, { space, owner: user });
   baseline = await attentionBaseline(db.pool, user);
@@ -164,7 +169,7 @@ describe("transactional Attention source invalidation", () => {
     const builds = vi.spyOn(AgentAttentionRepository.prototype, "facts");
     try {
       const restored = await cold();
-      expect(restored.page.items).toEqual(initial.page.items);
+      expect(restored.page).toEqual({ ...initial.page, as_of: restored.page.as_of });
       expect(restored.version).toBe(initial.version);
       expect(restored.signals).toEqual(initial.signals);
       expect(restored.unread_count).toBe(initial.unread_count);
@@ -220,7 +225,7 @@ describe("transactional Attention source invalidation", () => {
       await writer.query("UPDATE runs SET status='failed' WHERE id=$1", [run]);
       const skipped = await read();
       expect(skipped.page.items.find(i => i.identity.source_id === second)?.runs[0]?.agent_name).toBe("Missed source");
-      expect(builds.mock.calls.at(-1)![3]).toBeUndefined();
+      expect(builds.mock.calls.at(-1)![3]?.selectedRunIds).toBeUndefined();
       for (const broadFirst of [true, false]) {
         const label = broadFirst ? "Before" : "After";
         await writer.query("BEGIN");
@@ -229,11 +234,11 @@ describe("transactional Attention source invalidation", () => {
         if (!broadFirst) await writer.query(rename, [second, label]);
         await writer.query("COMMIT");
         expect((await read()).page.items.find(i => i.identity.source_id === second)?.runs[0]?.agent_name).toBe(label);
-        expect(builds.mock.calls.at(-1)![3]).toBeUndefined();
+        expect(builds.mock.calls.at(-1)![3]?.selectedRunIds).toBeUndefined();
       }
       await writer.query("UPDATE runs SET status='running' WHERE id=ANY($1::varchar[])", [[run,second]]);
       expect((await read()).page.counts.working).toBe(2);
-      expect(builds.mock.calls.at(-1)![3]).toBeUndefined();
+      expect(builds.mock.calls.at(-1)![3]?.selectedRunIds).toBeUndefined();
     } finally {
       builds.mockRestore();
       await writer.query("ROLLBACK");
@@ -261,6 +266,234 @@ describe("transactional Attention source invalidation", () => {
       expect(first.signals).toBe(second.signals);
       expect(builds).toHaveBeenCalledTimes(1);
     } finally { finish(); builds.mockRestore(); }
+  });
+
+  /** Holds the first build inside its own transaction until `release`. */
+  function holdFirstBuild(fail = false) {
+    let begin!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { begin = resolve; });
+    const proceed = new Promise<void>(resolve => { release = resolve; });
+    const facts = AgentAttentionRepository.prototype.facts;
+    const builds = vi.spyOn(AgentAttentionRepository.prototype, "facts");
+    builds.mockImplementationOnce(async function(this: AgentAttentionRepository, ...args) {
+      begin(); await proceed;
+      if (fail) throw new Error("build interrupted");
+      return facts.apply(this, args);
+    });
+    return { entered, release, builds };
+  }
+  /** Every joined reader has ended its transaction: only the builder still has a connection. */
+  const onlyBuilderConnected = () => vi.waitFor(() => {
+    expect(db.pool.waitingCount).toBe(0);
+    expect(db.pool.totalCount - db.pool.idleCount).toBe(1);
+  });
+
+  it("holds no connection while many readers wait for one build, then rechecks a revocation made meanwhile", async ctx => {
+    if (!db.available) return ctx.skip();
+    const { entered, release, builds } = holdFirstBuild();
+    try {
+      const builder = read();
+      await entered;
+      const waiting = Promise.all(Array.from({ length: 20 }, () => read()));
+      await onlyBuilderConnected();
+      await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+      release();
+      // The builder answers from the snapshot it opened before the revocation.
+      expect((await builder).page.items).toHaveLength(1);
+      for (const result of await waiting) {
+        expect(result.page.items).toEqual([]);
+        expect(result.signals.size).toBe(0);
+      }
+      expect(builds).toHaveBeenCalledTimes(2);
+    } finally { release(); builds.mockRestore(); }
+  });
+
+  it("rechecks a live workspace wait that changed while a reader waited for the build", async ctx => {
+    if (!db.available) return ctx.skip();
+    await db.pool.query("UPDATE runs SET status='running' WHERE id=$1", [run]);
+    const waits = vi.spyOn(sharedHostConnectionRegistry, "isWaitingForWorkspace").mockReturnValue(false);
+    // Everything after the facts is synchronous up to the page query, so change the wait there.
+    const page = AgentAttentionRepository.prototype.pageWithSignals;
+    const { entered, release, builds } = holdFirstBuild();
+    const paging = vi.spyOn(AgentAttentionRepository.prototype, "pageWithSignals")
+      .mockImplementationOnce(async function(this: AgentAttentionRepository, ...args) {
+        waits.mockReturnValue(true);
+        return page.apply(this, args);
+      });
+    try {
+      const builder = read();
+      await entered;
+      const joined = read();
+      await onlyBuilderConnected();
+      release();
+      expect((await builder).page.items[0]!.runs[0]!.blocked_on).toBeNull();
+      expect((await joined).page.items[0]!.runs[0]!.blocked_on).toBe("workspace");
+      expect(builds).toHaveBeenCalledTimes(1);
+    } finally { release(); builds.mockRestore(); paging.mockRestore(); waits.mockRestore(); }
+  });
+
+  it("lets waiting readers rebuild after the build they joined fails", async ctx => {
+    if (!db.available) return ctx.skip();
+    const { entered, release, builds } = holdFirstBuild(true);
+    try {
+      const builder = read();
+      const failure = expect(builder).rejects.toThrow("build interrupted");
+      await entered;
+      const waiting = Promise.all(Array.from({ length: 8 }, () => read()));
+      await onlyBuilderConnected();
+      release();
+      await failure;
+      for (const result of await waiting) expect(result.page.items).toHaveLength(1);
+      expect(builds).toHaveBeenCalledTimes(2);
+    } finally { release(); builds.mockRestore(); }
+  });
+
+  it("keeps a caller's transaction and snapshot open while it waits for a build", async ctx => {
+    if (!db.available) return ctx.skip();
+    const caller = await db.pool.connect();
+    const { entered, release, builds } = holdFirstBuild();
+    try {
+      await caller.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      const began = (await caller.query("SELECT transaction_timestamp()::text AS at")).rows[0].at;
+      const builder = read();
+      await entered;
+      const joined = readAttentionSnapshot(caller, user, baseline, cache);
+      await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+      release();
+      await builder;
+      // The caller pinned its snapshot before the revocation and keeps reading it.
+      expect((await joined).page.items).toHaveLength(1);
+      expect((await caller.query("SELECT transaction_timestamp()::text AS at")).rows[0].at).toBe(began);
+      expect((await read()).page.items).toEqual([]);
+    } finally {
+      release(); builds.mockRestore();
+      await caller.query("ROLLBACK"); caller.release();
+    }
+  });
+
+  it("reuses untouched works for a reading decision or a hidden Run, and still equals a full rebuild", async ctx => {
+    if (!db.available) return ctx.skip();
+    const second = await seedAttentionRun(db.pool, {space, owner: user}), hidden = await seedAttentionRun(db.pool, {space, owner: user});
+    const owner = (await anotherSpace()).owner;
+    await db.pool.query("UPDATE runs SET owner_user_id=$2,visibility='private' WHERE id=$1", [hidden, owner]);
+    await read();
+    const work = (id: string) => cache.current!.projections!.get(`${space}:run:${id}`)?.item;
+    const decide = async (id: string, action: "read" | "unread", state_version: number) => {
+      const item = work(id)!;
+      await changeReadState(db.pool, user, { space_id: space, identity: item.identity, subject: item.read_states[0]!.subject, state_version, action });
+    };
+    const equalsFullRebuild = async () => {
+      const incremental = await read();
+      await db.pool.query("DELETE FROM agent_attention_work_summaries WHERE user_id=$1", [user]);
+      const full = await readAttentionSnapshot(db.pool, user, baseline, {});
+      expect(incremental.version).toBe(full.version);
+      expect(incremental.signals).toEqual(full.signals);
+      expect(incremental.unread_count).toBe(full.unread_count);
+      expect(incremental.page.items).toEqual(full.page.items);
+    };
+    expect(work(hidden)).toBeUndefined();
+    const untouched = work(second);
+    await decide(run, "read", 0);
+    const builds = vi.spyOn(AgentAttentionRepository.prototype, "facts");
+    try {
+      expect((await read()).unread_count).toBe(1);
+      expect(builds).not.toHaveBeenCalled();
+      expect(work(second)).toBe(untouched);
+      await equalsFullRebuild();
+
+      // A decision and one Run's progress between two polls.
+      await decide(run, "unread", 1);
+      await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1", [second]);
+      builds.mockClear();
+      expect((await read()).unread_count).toBe(2);
+      expect(builds.mock.calls.map(call => call[3]?.selectedRunIds)).toEqual([[second]]);
+      await equalsFullRebuild();
+
+      // Withdrawing a stored decision restores the default.
+      await db.pool.query("DELETE FROM agent_attention_read_states WHERE user_id=$1", [user]);
+      await equalsFullRebuild();
+
+      const kept = work(second);
+      await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1", [hidden]);
+      builds.mockClear();
+      expect((await read()).page.items).toHaveLength(2);
+      expect(builds.mock.calls.map(call => call[3]?.selectedRunIds)).toEqual([[hidden]]);
+      expect(work(second)).toBe(kept);
+      await equalsFullRebuild();
+
+      // Sharing it is a broad change; the next read loads it with its lineage.
+      await db.pool.query("UPDATE runs SET visibility='space_shared' WHERE id=$1", [hidden]);
+      await read();
+      expect(work(hidden)).toBeDefined();
+      await equalsFullRebuild();
+    } finally { builds.mockRestore(); }
+  });
+
+  it("loads only the Runs that differ on a broad change, under every access rule, and still equals a full rebuild", async ctx => {
+    if (!db.available) return ctx.skip();
+    const second = await seedAttentionRun(db.pool, {space, owner: user}), bystander = await seedAttentionRun(db.pool, {space, owner: user}), other = (await anotherSpace()).owner;
+    const rename = (name: string) => db.pool.query("UPDATE agents SET name=$2 WHERE id=(SELECT agent_id FROM runs WHERE id=$1)", [second, name]);
+    await read();
+    const loads = vi.spyOn(AgentAttentionRepository.prototype, "facts");
+    const work = (id: string) => cache.current!.projections!.get(`${space}:run:${id}`)?.item;
+    const kept = work(bystander), fact = (id: string) => cache.current!.facts!.runs.find(item => item.id === id);
+    const keptFact = fact(bystander);
+    const steps: [string, () => Promise<unknown>][] = [
+      ["a changed name", () => rename("Renamed")],
+      ["a new lineage", () => db.pool.query("UPDATE runs SET parent_run_id=$2 WHERE id=$1", [second, run])],
+      ["a dependency", () => db.pool.query("UPDATE runs SET status='waiting_for_dependency',ended_at=NULL,output_json=jsonb_build_object('waiting_for_results',jsonb_build_object('scope','runs','depends_on_run_ids',jsonb_build_array($2::text))) WHERE id=$1", [second, run])],
+      ["a parent and dependency hidden from the viewer", () => db.pool.query("UPDATE runs SET owner_user_id=$2,visibility='private' WHERE id=$1", [run, other])],
+      ["both visible again", () => db.pool.query("UPDATE runs SET visibility='space_shared' WHERE id=$1", [run])],
+      ["a finished Run", () => db.pool.query("UPDATE runs SET status='failed',ended_at=now(),output_json=NULL WHERE id=$1", [second])],
+    ];
+    try {
+      for (const [label, change] of steps) {
+        await change();
+        await rename(`After ${label}`);
+        loads.mockClear();
+        const incremental = await read();
+        expect(loads.mock.calls.map(call => call[3]?.previousRuns?.length), label).toEqual([expect.any(Number)]);
+        if (label.startsWith("a dependency")) expect(fact(second)!.dependency_run_ids).toEqual([run]);
+        if (label.includes("hidden")) {
+          expect(fact(second)!.dependency_run_ids).toEqual([]);
+          expect(work(run)).toBeUndefined();
+          expect(work(second)!.runs[0]!.parent_run_id).toBeNull();
+        }
+        if (label.includes("again")) expect(fact(second)!.dependency_run_ids).toEqual([run]);
+        const full = await readAttentionSnapshot(db.pool, user, baseline, {});
+        expect(incremental.version, label).toBe(full.version);
+        expect(incremental.signals, label).toEqual(full.signals);
+        expect(incremental.page.items, label).toEqual(full.page.items);
+        expect([work(bystander) === kept, fact(bystander) === keptFact], label).toEqual([true, true]);
+      }
+      await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+      expect((await read()).page.items).toEqual([]);
+      expect(cache.current!.facts!.runs).toEqual([]);
+    } finally { loads.mockRestore(); }
+  });
+
+  it("stores the durable summary for the first build, then only for a projection that lasts", async ctx => {
+    if (!db.available) return ctx.skip();
+    const stored = async () => (await db.pool.query<{ at: string }>(
+      "SELECT read_at_us::text AS at FROM agent_attention_work_summaries WHERE user_id=$1", [user])).rows[0]?.at;
+    await read();
+    const first = await stored();
+    expect(first).toBeDefined();
+    await db.pool.query("UPDATE runs SET status='running' WHERE id=$1", [run]);
+    await read();
+    expect(await stored()).toBe(first);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => start + 31_000);
+    const builds = vi.spyOn(AgentAttentionRepository.prototype, "facts");
+    try {
+      await read();
+      const settled = await stored();
+      expect(settled).not.toBe(first);
+      await read();
+      expect(await stored()).toBe(settled);
+      expect((await readAttentionSnapshot(db.pool, user, baseline, {})).page.counts.working).toBe(1);
+      expect(builds).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); builds.mockRestore(); }
   });
 
   it("observes writers that commit out of transaction-ID order and leaves a rolled-back mutation invisible", async ctx => {
@@ -324,6 +557,7 @@ describe("transactional Attention source invalidation", () => {
         UPDATE runs SET created_at=boundary.at,started_at=boundary.at,ended_at=boundary.at
         FROM boundary WHERE id=$1`, [run]);
       await db.pool.query("UPDATE run_attempts a SET ended_at=r.ended_at FROM runs r WHERE r.id=$1 AND a.run_id=r.id", [run]);
+      await seedReplies(db.pool, [run]);
       const item = (await read()).page.items.find(work => work.identity.source_id === session)!;
       const state = item.read_states[0]!;
       await changeReadState(db.pool, user, { space_id: space, identity: item.identity, subject: state.subject,

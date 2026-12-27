@@ -5,7 +5,7 @@ import {resetTables} from './support/resetTables.js';
 import {seedConversationMessages,seedSpaceMember} from './support/domainSeeds.js';
 import {waitForBlockedBy} from './support/lockWait.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {runtimeContextModule} from '../src/modules/runtimeContext/index.js';
+import { runtimeContextModule } from "../src/modules/runtimeContext/routeModule.js";
 import {policyModule} from '../src/modules/policy/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';

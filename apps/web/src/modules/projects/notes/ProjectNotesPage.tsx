@@ -9,6 +9,7 @@ import { errMsg } from '../../../lib/utils'
 import NotesPage from '../../knowledge/NotesPage'
 import type { NotesSurfaceScope } from '../../knowledge/notesPageModel'
 import { NotebookChatPanel } from './NotebookChatPanel'
+import { WorkDocsPanel } from './WorkDocsPanel'
 
 /**
  * The Project's notes. Notes are a Project-level surface, reachable from
@@ -74,11 +75,15 @@ export default function ProjectNotesPage() {
       pinnedRootCollectionId: rootCollectionId,
       renderHeader: (actions: ReactNode) => (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <h1 className="text-lg font-semibold">{t('knowledge_ui.desk.notes')}</h1>
-          </div>
+          <h1 className="text-lg font-semibold">{t('knowledge_ui.desk.notes')}</h1>
           {actions}
         </div>
+      ),
+      wrapWorkspace: (workspace, onNotesChanged) => (
+        <WorkDocsPanel key={JSON.stringify([activeSpaceId, projectId])}
+          projectId={projectId} providers={providers} onNotesChanged={onNotesChanged}>
+          {workspace}
+        </WorkDocsPanel>
       ),
       renderAside: ({ noteTitleById, onNotesChanged }) => (
         <NotebookChatPanel
@@ -107,8 +112,8 @@ export default function ProjectNotesPage() {
     return (
       <div className="p-6">
         <EmptyState
-          title="Project notes unavailable"
-          description={error ?? 'A project writer opens this page once to create the notes folder.'}
+          title={t('knowledge_ui.desk.project_unavailable')}
+          description={error ?? t('knowledge_ui.desk.project_unavailable_help')}
         />
       </div>
     )

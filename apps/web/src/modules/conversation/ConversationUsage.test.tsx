@@ -47,7 +47,7 @@ it('keeps usage reachable after warnings are closed and shows one row per accoun
  fireEvent.click(screen.getByRole('button',{name:'Usage: 80% used'}))
  const selected=await screen.findByText('Shared account')
  expect(selected.compareDocumentPosition(screen.getByText('Unrelated account')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
- expect(screen.getByText('2 Agents share this account')).toBeInTheDocument()
+ expect(screen.getAllByText('Agent').length).toBeGreaterThan(1)
  expect(screen.getByText('80% used')).toBeInTheDocument();expect(screen.queryByRole('button',{name:'Refresh account'})).toBeNull()
  fireEvent.click(screen.getByRole('button',{name:'Hide percentage on the button'}));expect(screen.getByRole('button',{name:'Usage: 80% used'})).not.toHaveTextContent('80%')
  expect(refresh).toHaveBeenCalledTimes(1)
@@ -123,8 +123,8 @@ it('renders only measured windows, keeps zero and removes the visible Usage labe
  const trigger=screen.getByRole('button',{name:'Usage: 0% used'})
  expect(trigger).toHaveTextContent('0%');expect(trigger).not.toHaveTextContent('Usage')
  fireEvent.click(trigger)
- expect(await screen.findByText('Weekly window')).toBeInTheDocument()
- expect(screen.queryByText('Short window')).toBeNull()
+ expect(await screen.findByText('Weekly')).toBeInTheDocument()
+ expect(screen.queryByText('Short')).toBeNull()
 })
 it('keeps the entry reading unknown when a shared window has no measurement',()=>{
  const display_windows=[
@@ -145,13 +145,48 @@ it('keeps native and shared third-party buckets separate without inventing an ac
  const grouped=usageAccounts([agy,{...agy,login_key:'second',display_windows:[{...windows[1],utilization:70,checked_at:new Date(Date.parse(now)-1000).toISOString()}]}])
  expect(grouped).toHaveLength(1);expect(grouped[0].windows.size).toBe(3);expect(grouped[0].windows.get('3p-weekly')?.utilization).toBe(95)
  render(<MemoryRouter><ConversationUsage quota={{...quota,logins:[agy]}} selectedAgents={['a']} agents={[]} scope={{}} userId="u" onRefresh={()=>{}}/></MemoryRouter>)
- fireEvent.click(screen.getByRole('button',{name:'Usage: Gemini weekly: 20% used'}))
- expect(await screen.findByText('Gemini weekly')).toBeInTheDocument()
- const third=screen.getByText(/Third-party model allowances/).closest('details')!
- expect(third.open).toBe(false);expect(third).toHaveTextContent('Limit approaching')
- fireEvent.click(third.querySelector('summary')!)
- expect(third).toHaveTextContent('Claude / GPT weekly');expect(third).toHaveTextContent('95% used')
- expect(screen.queryByText('Short window')).toBeNull()
+ fireEvent.click(screen.getByRole('button',{name:'Usage: Gemini · Weekly window: 20% used'}))
+ // One line per allowance, none of them folded.
+ const line=(name:string)=>within(screen.getByText(name).parentElement!)
+ expect(await screen.findByText('Gemini')).toBeVisible()
+ expect(line('Gemini').getByText('20% used')).toBeInTheDocument()
+ expect(line('Claude / GPT').getByText('95%').parentElement).toHaveClass('text-destructive')
+ expect(line('New allowance').getByText('—')).toBeInTheDocument()
+ expect(screen.queryByText('Short')).toBeNull()
+})
+
+it('keeps exact times and the explanation behind a click, and old or ended readings in view',async()=>{
+ const ago=(minutes:number)=>new Date(Date.now()-minutes*60_000).toISOString(),ahead=(minutes:number)=>new Date(Date.now()+minutes*60_000).toISOString()
+ const windows=(checked:string)=>[
+  {id:'five_hour',label:'Session',group:'account' as const,utilization:30,resets:ago(1),checked_at:checked},
+  {id:'seven_day',label:'Weekly',group:'account' as const,utilization:91,resets:ahead(3*1440+120),checked_at:checked},
+  {id:'seven_day_fable',label:'Fable weekly',group:'other' as const,utilization:12,resets:ahead(1440),checked_at:ago(0)},
+  {id:'gemini-argon-wtu-weekly',label:'Gemini 4 Argon · Weekly',group:'other' as const,utilization:7,resets:null,checked_at:ago(0)},
+ ]
+ const at=(checked:string)=><MemoryRouter><ConversationUsage quota={{...quota,logins:[{...login('claude',['a'],0),display_windows:windows(checked)}]}} selectedAgents={['a']} agents={[]} scope={{}} userId="u" onRefresh={()=>{}}/></MemoryRouter>
+ const view=render(at(ago(0)))
+ fireEvent.click(screen.getByRole('button',{name:'Usage: 91% used'}))
+ expect(await screen.findByText('· awaiting a reading')).toBeVisible()
+ expect(screen.getByText('· 3d 2h')).toBeVisible()
+ // Usage and time passed side by side: 3 d 22 h of the week's 7 d; none for a window that has ended.
+ expect(within(screen.getByText('· 3d 2h').parentElement!).getByText('Time 56%')).toBeVisible()
+ expect(screen.getAllByText(/^Time \d+%$/)).toHaveLength(2)
+ expect(within(screen.getByText('Fable').parentElement!).getByText('12% used')).toBeInTheDocument()
+ expect(within(screen.getByText('Gemini 4 Argon').parentElement!).getByText('Weekly')).toBeVisible()
+ for(const hidden of [/^Updated/,/Resets/,/Outer ring/,/May be out of date/])expect(screen.queryByText(hidden)).toBeNull()
+ fireEvent.click(screen.getByRole('button',{name:'About these figures'}))
+ expect(screen.getByText(/Outer ring/)).toBeVisible()
+ const name=screen.getByRole('button',{name:'Shared account'})
+ fireEvent.click(name)
+ expect(name).toHaveAttribute('aria-expanded','true')
+ expect(screen.getAllByText(/Resets/)).toHaveLength(2)
+ expect(screen.getByText(/Previous: 30% used · Reset time passed/)).toBeVisible()
+ expect(screen.getAllByText(/Updated/)).toHaveLength(1)
+ // An old reading is said without opening anything, by the windows it concerns.
+ fireEvent.click(name);view.rerender(at(ago(600)))
+ expect(screen.getByText('Short window, Weekly window · May be out of date')).toBeVisible()
+ fireEvent.click(name)
+ expect(screen.getAllByText(/Updated/)).toHaveLength(4)
 })
 
 afterEach(async()=>{await i18n.changeLanguage('en')})
@@ -163,8 +198,8 @@ it('localizes canonical named Claude windows in the new display DTO',async()=>{
  ]}
  render(<MemoryRouter><ConversationUsage quota={{...quota,logins:[reading]}} selectedAgents={['a']} agents={[]} scope={{}} userId="u" onRefresh={()=>{}}/></MemoryRouter>)
  fireEvent.click(screen.getByRole('button',{name:'用量: 已用 80%'}))
- expect(await screen.findByText('短期窗口')).toBeInTheDocument()
- expect(screen.getByText('每周窗口')).toBeInTheDocument()
+ expect(await screen.findByText('短期')).toBeInTheDocument()
+ expect(screen.getByText('每周')).toBeInTheDocument()
  expect(screen.queryByText('Session')).toBeNull();expect(screen.queryByText('Weekly')).toBeNull()
 })
 it('localizes the percentage toggle action in both states',async()=>{
@@ -192,9 +227,10 @@ it('reads each plan the conversation uses once on entry, in its Space, and share
  view.rerender(usageView({...q},['a'],'space-2'))
  fireEvent.click(trigger)
  expect(await screen.findByText('Plan p1')).toBeInTheDocument()
+ expect(screen.getByRole('group',{name:'Used by'})).toHaveTextContent('WriterReviewer')
+ expect(screen.getByText('Short')).toBeInTheDocument();expect(screen.getByText('Weekly')).toBeInTheDocument()
+ fireEvent.click(screen.getByRole('button',{name:'Plan p1'}))
  expect(screen.getByText(/API plan · your CLI copy's linked source · used by the Agents' model service/)).toBeInTheDocument()
- expect(screen.getByText('2 Agents share this account')).toBeInTheDocument()
- expect(screen.getByText('Short window')).toBeInTheDocument();expect(screen.getByText('Weekly window')).toBeInTheDocument()
  // Refresh pressed right after the entry reading reuses it; later it asks again.
  fireEvent.click(screen.getByRole('button',{name:'Refresh plan'}))
  await waitFor(()=>expect(screen.getByRole('button',{name:'Refresh plan'})).toBeEnabled())
@@ -219,6 +255,9 @@ it('shows failure, a lost link and a manual-link hint without inventing a readin
  expect(await screen.findByRole('alert')).toHaveTextContent('Plan reading failed')
  expect(screen.getByText(/no longer available/)).toBeInTheDocument()
  expect(screen.getByText(/has no quota reader/)).toBeInTheDocument()
+ // Without a reading there is nothing behind the name; a linked plan is named as one beside it.
+ expect(screen.queryByRole('button',{name:'MiniMax Code · Desk'})).toBeNull()
+ expect(screen.getAllByText('API plan')).toHaveLength(2)
  expect(screen.getAllByRole('link',{name:'Manage on the Usage page'})[0]).toHaveAttribute('href','/spaces/space-1/usage')
  expect(screen.queryByText(/% used/)).toBeNull()
 })

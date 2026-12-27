@@ -29,7 +29,7 @@ import {
 } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
 import { getDbPool } from "../../../db/pool.js";
-import { assertProjectReadableLocked } from "../../projects/access.js";
+import { assertProjectReadableLocked, projectReaderIds } from "../../projects/access.js";
 import type { ProposalApplierRegistry } from "../../proposals/applierRegistry.js";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
@@ -37,8 +37,9 @@ import type { RunRecord } from "../../runs/repository.js";
 import { hidden, OperationError } from "../../systemActions/operations/errors.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
 import { lockActivePerson } from "../../access/activePerson.js";
-import { lockGmailOwner } from "./gmailConnections.js";
-import { GMAIL_AGENT_READ_PURPOSE, GMAIL_CONSENT_ID } from "./gmailAgentReadGrants.js";
+import { lockGmailOwner } from "./gmailOwnerLock.js";
+import { GMAIL_AGENT_READ_PURPOSE, GMAIL_CONSENT_ID, gmailStoppedInProject } from "./gmailAgentReadGrants.js";
+import { allowProjectResults, mailboxesSharingResults } from "./gmailProjectResults.js";
 import { applyGmailDigestCard, gmailDigestConversationAdmits, type DigestRow } from "./gmailDigests.js";
 import { gmailTaskChoice, resolveGmailTaskTarget } from "./gmailTaskTarget.js";
 import { proposeGmailDigest } from "./gmailDigestProposal.js";
@@ -50,7 +51,8 @@ import { applicationDailyCheck, fallbackCheckSetting, sameDailyCheck, type Daily
 function sameRequestedCheck(requested: Parameters<typeof fallbackCheckSetting>[0], current: DailyCheck | null): boolean {
   try { return sameDailyCheck(fallbackCheckSetting(requested, new Date(), current), current); } catch { return false; }
 }
-import { applyConflict, gmailCardAudience, gmailCardAudienceCovers, gmailCardAudienceText } from "./gmailApplicationSharedConversation.js";
+import { applyConflict, gmailCardAudience, gmailCardAudienceCovers } from "./gmailApplicationSharedConversation.js";
+import { gmailSetupSummary } from "./gmailCardText.js";
 
 const TOOL = "source.gmail.setup.propose" as const;
 type Purpose = GmailSetupProposalPayload["reused"][number];
@@ -73,26 +75,6 @@ async function inForce(db: Queryable, row: DigestRow, generation: number): Promi
 
 const sortedEffects = (effects: readonly string[]) => [...new Set(effects)].sort((a, b) =>
   GMAIL_APPLICATION_UPDATE_EFFECTS.indexOf(a as never) - GMAIL_APPLICATION_UPDATE_EFFECTS.indexOf(b as never));
-
-/**
- * The combined card's text: one line per part (on-demand reading, each digest part's own line), what is reused, and
- * the audience whenever reading is new — unless a part's own line already states that same audience (a shared digest
- * or full application part does; a schedule-only part or a kept line does not). Also redrawn when the owner chooses the
- * application part's Agent and model on the card (`gmailApplicationExecution.ts`).
- */
-export function gmailSetupSummary(input: {
-  onDemandRead: boolean; mailboxEmail: string; partLines: readonly string[]; reused: readonly string[]; audience: GmailSetupProposalPayload["audience"];
-}): string {
-  const lines = [
-    ...(input.onDemandRead ? [`On request: Agents may read and search ${input.mailboxEmail} in every conversation of this Project (your private conversations, its Rooms and the mainline), 5 messages per page by default and up to 500, until you revoke it; never in another Project. Answers are visible to whoever reads the conversation you asked in, including people who join later and can read its history.`] : []),
-    ...input.partLines,
-    ...(input.reused.length ? [`Already allowed and kept as is: ${input.reused.join(", ")}.`] : []),
-    "Each part is kept, paused and ended on its own under Connectors → Gmail.",
-  ];
-  const audience = input.audience && input.onDemandRead ? gmailCardAudienceText(input.audience) : null;
-  const stated = audience !== null && input.partLines.some((line) => line.includes(audience));
-  return lines.map((line) => `• ${line}`).join("\n") + (audience && !stated ? `\n${audience}` : "");
-}
 
 export async function proposeGmailSetup(db: Queryable, config: ServerConfig, runId: string, spaceId: string, input: GmailSetupProposeInput, idempotencyKey: string | null) {
   return withQueryableTransaction(db, async (tx) => {
@@ -119,9 +101,16 @@ export async function proposeGmailSetup(db: Queryable, config: ServerConfig, run
     const kept: string[] = [];
     const parts: GmailSetupDraftPart[] = [];
     let onDemandRead = false;
-    if (input.read) {
-      if (await liveReadConsent(tx, { spaceId, ownerUserId: owner, projectId, connectionId: connection.id, generation: connection.generation })) reused.push("read");
-      else onDemandRead = true;
+    let projectResults = false;
+    if (input.read || input.share_results) {
+      const readers = await projectReaderIds(tx, spaceId, projectId);
+      const live = await liveReadConsent(tx, { spaceId, ownerUserId: owner, projectId, connectionId: connection.id, generation: connection.generation });
+      const results = (await mailboxesSharingResults(tx, { spaceId, projectId, ownerUserId: owner })).has(connection.id);
+      // Reading for the owner's own eyes comes with the connection: alone in the Project, there is nothing to confirm.
+      const covered = readers.length === 1 && !shared && !await gmailStoppedInProject(tx, { spaceId, ownerUserId: owner, projectId, connectionId: connection.id });
+      if (live || covered && !input.share_results) reused.push("read"); else onDemandRead = true;
+      if (results) { if (input.share_results) reused.push("share_results"); }
+      else projectResults = !!input.share_results || onDemandRead && readers.length > 1;
     }
     // Each digest part is drafted by its own code, which refuses exactly what its own card would.
     const scope = (kind: "daily" | "rule" | "application") => ({ spaceId, owner, connectionId: connection.id, projectId, kind, here: run.session_id!, shared });
@@ -203,17 +192,17 @@ export async function proposeGmailSetup(db: Queryable, config: ServerConfig, run
         else parts.push(part);
       }
     }
-    if (!onDemandRead && !parts.length) {
+    if (!onDemandRead && !projectResults && !parts.length) {
       return result({ ok: true, already_allowed: reused, ...(kept.length ? { not_changed: kept } : {}),
         next_step: kept.length ? `Nothing new needs confirming. ${kept.join(" ")} Tell the owner exactly this; do not call anything resumed or in force that is not.`
           : "Everything asked for is already allowed in this Project for this mailbox; nothing new needs confirming. Use it directly." });
     }
     const audience = shared ? await gmailCardAudience(tx, { spaceId, sessionId: run.session_id!, readers: turn.conversation.readers, isMainline: turn.conversation.isMainline }) : null;
-    const summary = gmailSetupSummary({ onDemandRead, mailboxEmail: connection.mailbox_email, partLines: [...parts.map((part) => part.summary), ...kept], reused, audience });
+    const summary = gmailSetupSummary({ onDemandRead, projectResults, mailboxEmail: connection.mailbox_email, partLines: [...parts.map((part) => part.summary), ...kept], reused, audience });
     const payload: GmailSetupProposalPayload = {
       proposal_type: "gmail_setup", action_id: TOOL, connection_id: connection.id, connection_generation: connection.generation, mailbox_email: connection.mailbox_email,
       project_id: projectId, session_id: run.session_id!, agent_id: run.agent_id!, shared_conversation: shared, audience,
-      on_demand_read: onDemandRead, parts: parts.map((part) => ({ ...GmailDigestProposalPayloadSchema.parse(part.payload), card_summary: part.summary })), reused,
+      on_demand_read: onDemandRead, ...(projectResults ? { project_results: true as const } : {}), parts: parts.map((part) => ({ ...GmailDigestProposalPayloadSchema.parse(part.payload), card_summary: part.summary })), reused,
     };
     const proposal = await insertProposalRow(tx, {
       spaceId, proposalType: "gmail_setup",
@@ -251,7 +240,7 @@ export function registerGmailSetupProposalApplier(registry: ProposalApplierRegis
     }
     const identity = { spaceId: proposal.space_id, userId };
     let readGrantId: string | null = null;
-    if (payload.on_demand_read) {
+    if (payload.on_demand_read || payload.project_results) {
       try { await assertProjectReadableLocked(db, identity.spaceId, payload.project_id, userId); } catch { throw new OperationError("operation_conflict", 409); }
       try { await lockActivePerson(db, identity.spaceId, userId); } catch { throw hidden(); }
       await lockGmailOwner(db, identity);
@@ -263,13 +252,18 @@ export function registerGmailSetupProposalApplier(registry: ProposalApplierRegis
       const conversation = await gmailDigestConversationAdmits(db, { spaceId: identity.spaceId, ownerUserId: userId, projectId: payload.project_id, sessionId: payload.session_id, ownerOnly: !payload.shared_conversation });
       if (!conversation) throw new OperationError("operation_conflict", 409);
       if (payload.shared_conversation && !gmailCardAudienceCovers(payload.audience, conversation.readers))
-        throw await applyConflict("gmail_digest_audience_changed", "Someone can read this conversation who was not shown on the card. Draft a new card here so it names everyone who will read the answers.");
+        throw applyConflict("gmail_digest_audience_changed", "Someone can read this conversation who was not shown on the card. Draft a new card here so it names everyone who will read the answers.");
       if (!await liveReadConsent(db, { spaceId: identity.spaceId, ownerUserId: userId, projectId: payload.project_id, connectionId: payload.connection_id, generation: payload.connection_generation, lock: true })) {
         const { PluginDataGrantRepository } = await import("../../plugins/dataGrantRepository.js");
         readGrantId = await new PluginDataGrantRepository(db, config).createCoreProjectConsent(identity, {
           consentId: GMAIL_CONSENT_ID, projectId: payload.project_id, connectionId: payload.connection_id,
           generation: payload.connection_generation, purpose: GMAIL_AGENT_READ_PURPOSE,
         });
+      }
+      if (payload.project_results) {
+        const { PluginDataGrantRepository } = await import("../../plugins/dataGrantRepository.js");
+        await allowProjectResults(db, { ...identity, ownerUserId: userId, projectId: payload.project_id, connectionId: payload.connection_id }, purpose =>
+          new PluginDataGrantRepository(db, config).createCoreProjectConsent(identity, { consentId: GMAIL_CONSENT_ID, projectId: payload.project_id, connectionId: payload.connection_id, generation: payload.connection_generation, purpose }));
       }
     }
     const digests: string[] = [];

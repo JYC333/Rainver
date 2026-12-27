@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, inject, it, vi } from "vitest";
 import { Pool } from "pg";
@@ -593,12 +594,56 @@ describeWithPostgres("Automation × Project binding (real Postgres)", () => {
     const runsAfter = await db.pool.query(`SELECT count(*)::int AS n FROM automation_runs WHERE automation_id = $1`, [bound.id]);
     expect(runsAfter.rows[0]).toEqual(runsBefore.rows[0]);
     expect(await db.pool.query(`SELECT 1 FROM jobs WHERE job_type = 'automation_fire'`)).toMatchObject({ rowCount: 0 });
+    // A lost basis is permanent: the slot is consumed once (not refused again on every sweep), the fault is routed
+    // content-free to the work's managers, and nobody gets a private alert with its name or the raw error.
+    const slot = await db.pool.query<{ due: boolean }>(`SELECT next_run_at <= now() AS due FROM scheduler_tasks WHERE task_type='automation' AND task_key=$1`, [bound.id]);
+    expect(slot.rows[0]?.due).toBe(false);
+    expect((await db.pool.query(`SELECT code FROM work_failure_states WHERE category='automation' AND item_id=$1`, [bound.id])).rows)
+      .toEqual([{ code: "automation_authority_changed" }]);
+    expect((await db.pool.query(`SELECT 1 FROM activity_records WHERE payload_json->>'alert_kind'='automation_fire_failed'`)).rowCount).toBe(0);
+    // The real notification chain: its current managers hear of it (content-free, by role); the person who left does not.
+    const routed = (await db.pool.query<{ user_id: string; title: string; content: string; payload_json: Record<string, unknown> }>(
+      `SELECT user_id,title,content,payload_json FROM activity_records WHERE payload_json->>'alert_kind'='work_failure' AND payload_json->>'work_id'=$1`, [bound.id])).rows;
+    expect(routed.map((row) => row.user_id)).toContain(OWNER);
+    expect(routed.map((row) => row.user_id)).not.toContain(MEMBER);
+    expect(JSON.stringify(routed)).not.toMatch(/Weekly review|Review the week/);
     // Another writer takes it over by confirming its schedule; the creator is still recorded.
     const takenOver = await service().update({
       spaceId: SPACE, automationId: bound.id, actorUserId: OWNER,
       body: { config_json: { target_type: "agent_run", prompt: "Review the week", schedule: { kind: "calendar", times: ["07:00"], timezone: "UTC" } } },
     });
     expect(takenOver).toMatchObject({ owner_user_id: OWNER, created_by_user_id: OWNER, status: "active" });
+  });
+
+  it("a creator who handed it over and left stops nothing; an archived Project's Automation is not due", async () => {
+    if (!db.available) return;
+    const now = new Date().toISOString();
+    await db.pool.query(
+      `INSERT INTO project_members (id, space_id, project_id, user_id, role, status, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,'member','active',$5,$5)`, [randomUUID(), SPACE, PROJECT, MEMBER, now]);
+    const schedule = { kind: "calendar", times: ["07:00"], timezone: "UTC" };
+    const created = await createAutomation({ spaceId: SPACE, ownerUserId: MEMBER, body: {
+      name: "Handed over", agent_id: AGENT, project_id: PROJECT, trigger_type: "schedule",
+      config_json: { target_type: "agent_run", prompt: "Review", schedule } } });
+    // The Project owner changes when it runs and so becomes its responsible person; the creator stays provenance.
+    await service().update({ spaceId: SPACE, automationId: created.id, actorUserId: OWNER,
+      body: { config_json: { target_type: "agent_run", prompt: "Review", schedule: { ...schedule, times: ["08:00"] } } } });
+    await db.pool.query(`DELETE FROM project_members WHERE project_id = $1 AND user_id = $2`, [PROJECT, MEMBER]);
+    const due = () => db.pool.query(`UPDATE scheduler_tasks SET next_run_at = now() - interval '1 minute' WHERE task_type = 'automation' AND task_key = $1`, [created.id]);
+    await due();
+    expect(await new PgAutomationRepository(db.pool).get(SPACE, created.id)).toMatchObject({ owner_user_id: OWNER, created_by_user_id: MEMBER });
+    await expect(service().scanAndFire()).resolves.toBe(1);
+    expect((await db.pool.query(`SELECT 1 FROM jobs WHERE job_type = 'automation_fire'`)).rowCount).toBe(1);
+
+    // Archived: not due at all — nothing fired, refused or alerted, its slot left where it is.
+    await db.pool.query(`DELETE FROM jobs WHERE job_type = 'automation_fire'`);
+    await db.pool.query(`UPDATE projects SET status='archived', archived_at=now() WHERE id=$1`, [PROJECT]);
+    await due();
+    const before = (await db.pool.query<{ next_run_at: string }>(`SELECT next_run_at::text FROM scheduler_tasks WHERE task_type='automation' AND task_key=$1`, [created.id])).rows[0];
+    await expect(service().scanAndFire()).resolves.toBe(0);
+    expect((await db.pool.query(`SELECT 1 FROM jobs WHERE job_type = 'automation_fire'`)).rowCount).toBe(0);
+    expect((await db.pool.query(`SELECT next_run_at::text FROM scheduler_tasks WHERE task_type='automation' AND task_key=$1`, [created.id])).rows[0]).toEqual(before);
+    expect((await db.pool.query(`SELECT 1 FROM work_failure_states WHERE item_id=$1`, [created.id])).rowCount).toBe(0);
   });
 
   it("keeps identical Project Automations independent: each has its own schedule, state and history", async () => {
@@ -920,7 +965,7 @@ describeWithPostgres("Automation × Project binding (real Postgres)", () => {
     await expect(service().scanAndFire()).resolves.toBe(1);
     const registry = new JobHandlerRegistry();
     registerAutomationFireJob(registry, config);
-    const worked = await new JobWorker(new PgJobQueueRepository(db.pool), registry, "schedule-test", [AUTOMATION_FIRE_JOB]).processOne();
+    const worked = await new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), registry, "schedule-test", [AUTOMATION_FIRE_JOB]).processOne();
     expect(worked.status).toBe("completed");
 
     const fired = await db.pool.query<{ trigger_type: string; triggered_by_user_id: string; prompt: string | null; trigger_origin: string; instructed_by_user_id: string }>(

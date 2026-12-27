@@ -1,14 +1,9 @@
 import { HttpError, objectValue, type Queryable } from "../routeUtils/common.js";
-import { provenanceEntriesFromPayload } from "../proposals/repository.js";
-import { legacyDefinitionCitations } from "./legacyDefinitionRelease.js";
-import {
-  lineageSourceRows,
-  objectSourceLineage,
-  PROVENANCE_EDGE,
-  sourcedObjectKey,
-  type SourcedObjectRef,
-} from "../retrieval/objectSourceConnections.js";
-import { isSourceDecisionProposalSql, proposalReportDependencies } from "../retrieval/proposalReportRelease.js";
+import { provenanceEntriesFromPayload } from "../proposals/rowProjection.js";
+import { legacyDefinitionCitations } from "./legacyDefinitionCitations.js";
+import { lineageSourceRows, objectSourceLineage, PROVENANCE_EDGE, sourcedObjectKey, type SourcedObjectRef } from "../retrieval/objectLineageRead.js";
+import { isSourceDecisionProposalSql } from "../retrieval/sourceDecisionProposalSql.js";
+import { proposalReportDependencies } from "../retrieval/proposalReportDependencies.js";
 import { sourceConnectionIdsFromMetadata } from "../retrieval/sourcePolicy.js";
 import type { PublicSummarySourceRef } from "./publicSummaryPrompt.js";
 

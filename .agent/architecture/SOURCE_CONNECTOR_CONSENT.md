@@ -294,6 +294,9 @@ Required checks:
   share them).
 - `allow_space_admins = true` plus current space owner/admin authority may allow
   administrative review; `allow_space_admins = false` blocks that path.
+  Release checks with `includeOversight: false` disable this branch, including
+  canonical Source lineage rechecked through nested reports. Source owners and
+  explicitly named readers retain their own authority.
 - `allowed_agent_ids`, when non-empty, must contain the run agent before a
   managed-run tool or context assembly path can use the content.
 - The source connection must belong to the same `space_id` as the requested

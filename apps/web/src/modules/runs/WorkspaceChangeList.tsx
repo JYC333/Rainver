@@ -1,5 +1,7 @@
 import {WorkspaceVerificationAction} from './WorkspaceVerificationAction'
+import {checkpointPaused,WorkspaceRecoveryControls} from './WorkspaceRecoveryControls'
 import {WorkspaceRetentionStatus} from './WorkspaceRetentionStatus'
+import {WorkspaceMergeCheckStatus,WorkspaceMergeSteps} from './WorkspaceMergeProgress'
 import {Fragment,useContext,useEffect,useRef,useState} from 'react'
 import type {WorkspaceChangeView} from '@rainver/protocol'
 import {callOperation} from '../../api/client'
@@ -22,7 +24,7 @@ export const workspaceRunActive=(status:string)=>ACTIVE_RUN_STATUSES.has(status)
 /** The batch's own facts admit a background merge. Callers also hold it while a
  * Run they know is using the batch works (`runActive`); the server rechecks. */
 export function canRequestNativeIntegration(c:WorkspaceChangeView){
- return c.can_manage&&c.native_integration&&!c.parent_workspace_id&&!c.merge_blocker&&c.integration_detail?.checkpoint_blocked!==true&&c.integration_detail?.continuation_active!==true
+ return !checkpointPaused(c)&&c.can_manage&&c.native_integration&&!c.parent_workspace_id&&!c.merge_blocker&&c.integration_detail?.checkpoint_blocked!==true&&c.integration_detail?.continuation_active!==true
   &&c.workspace_state!=='blocked'&&c.retention?.state!=='missing'
   &&(c.state==='blocked'||c.state==='open'&&Boolean(c.source_commit&&c.source_commit!==c.base_commit))
 }
@@ -39,13 +41,15 @@ export function primaryMergeChange(entries:WorkspaceChangeEntryView[]){
 export function WorkspaceMergeAction({change,onChanged}:{change:WorkspaceChangeView;onChanged:()=>void}){
  const {t}=useAppTranslation()
  const target=change.target_ref?.replace(/^refs\/heads\//,'')
- return <WorkspaceVerificationAction changeSetId={change.change_set_id} onRetried={onChanged}
+ return <WorkspaceVerificationAction options={change.merge_options} changeSetId={change.change_set_id} onRetried={onChanged}
   label={target?t('agent_workspaces_ui.turn_summary.merge_target',{target}):t('agent_workspaces_ui.turn_summary.merge')}/>
 }
 
 export const TERMINAL_CHANGE_STATES=['integrated','no_changes','abandoned']
 
 export function workspaceIntegrationAttentionKey(change:WorkspaceChangeView):string|null{
+ if(checkpointPaused(change))return 'workspace_ui.execution.retention.check_paused'
+ if(Number(change.inventory?.quarantined_whole)>0)return 'workspace_ui.execution.retention.folder_attention'
  const pause=change.integration_detail?.verification_pause
  return pause==='review_required'||pause==='needs_attention'?`agent_workspaces_ui.integration_status.${pause}`:null
 }
@@ -70,6 +74,8 @@ export function workspaceChangeLabelKey(c:WorkspaceChangeView,runActive=false){
  // A branch removed outside Rainver no longer holds a private save to merge. The
  // record is a past reading: a merging or blocked batch, or one whose Run is
  // working now, shows that live state instead.
+ if(checkpointPaused(c))return 'workspace_ui.execution.retention.check_paused'
+ if(Number(c.inventory?.quarantined_whole)>0)return 'workspace_ui.execution.retention.folder_attention'
  if(c.state==='open'&&!runActive&&c.retention?.state==='missing')return 'workspace_ui.execution.retention.state.missing'
  if(c.state==='open'&&!c.source_commit)return 'workspace_ui.execution.unsaved'
  // An open batch whose saved source equals its base holds nothing private to merge.
@@ -123,7 +129,7 @@ export function WorkspaceChangeList({entries,onChanged,showClosure=true,primaryC
    if(action==='reconcile'){reconciliation.current={id:change.change_set_id,revision:change.integration_revision??0};setReconcileNotice(t('workspace_ui.execution.reconcile_checking'))}
    command.current=null;setDialog(null);onChanged()
   }catch(e){if(generation.current===current&&!scope.signal?.aborted)setError(errMsg(e))}
-  finally{if(generation.current===current&&!scope.signal?.aborted)setBusy(false)}
+  finally{if(generation.current===current)setBusy(false)}
  }
  const changes=entries.map(e=>e.change)
  return <div className="min-w-0 space-y-3">
@@ -135,17 +141,18 @@ export function WorkspaceChangeList({entries,onChanged,showClosure=true,primaryC
    const continuing=c.integration_detail?.continuation_active===true
    // Retention belongs to the workspace generation: show it once, on its newest batch.
    const firstOfWorkspace=changes.findIndex(other=>other.workspace_id===c.workspace_id&&other.generation===c.generation)===index
+   const paused=checkpointPaused(c)
    const checkpointBlocked=c.integration_detail?.checkpoint_blocked===true||c.workspace_state==='blocked'
    const conflictPaths=c.integration_detail?.conflicted_files
    const canResolve=c.integration_status==='conflict'&&Array.isArray(conflictPaths)&&conflictPaths.length>0&&conflictPaths.every(path=>typeof path==='string')
    const saved=c.source_commit!==null,terminal=TERMINAL_CHANGE_STATES.includes(c.state)
-   const message=continuing?null:checkpointBlocked?'workspace_checkpoint_blocked':typeof c.integration_detail?.error==='string'?c.integration_detail.error:c.integration_status==='waiting_local_changes'?'integration_waiting_local_changes':null
+   const message=continuing||paused?null:checkpointBlocked?'workspace_checkpoint_blocked':typeof c.integration_detail?.error==='string'?c.integration_detail.error:c.integration_status==='waiting_local_changes'?'integration_waiting_local_changes':null
    const target=c.target_ref&&!c.parent_workspace_id?c.target_ref.replace(/^refs\/heads\//,''):null
    return <Fragment key={c.change_set_id}><div className="min-w-0 space-y-2 border-t border-border pt-3 first:border-t-0 first:pt-0" data-testid={`workspace-change-${c.change_set_id}`}>
     <div className="flex flex-wrap items-center gap-2">
      {entry.agentLabel&&<span className="text-xs font-medium text-muted-foreground">{entry.agentLabel}</span>}
      <Badge variant={workspaceIntegrationAttentionKey(c)||c.state==='blocked'&&!continuing?'warning':'default'}>{t(workspaceChangeLabelKey(c,entry.runActive))}</Badge>
-     {!saved&&!checkpointBlocked&&!terminal&&<span className="text-xs text-muted-foreground">{t('workspace_ui.execution.checkpoint_pending')}</span>}
+     {!saved&&!paused&&!checkpointBlocked&&!terminal&&<span className="text-xs text-muted-foreground">{t('workspace_ui.execution.checkpoint_pending')}</span>}
      {c.integration_at&&<time dateTime={c.integration_at} className="text-xs text-muted-foreground">{formatDateTime(c.integration_at)}</time>}
      {target&&<span className="min-w-0 break-all text-xs text-muted-foreground">{t('workspace_ui.execution.target',{target})}</span>}
     </div>
@@ -154,15 +161,18 @@ export function WorkspaceChangeList({entries,onChanged,showClosure=true,primaryC
     {typeof c.integration_detail?.continuation_from_workspace_id==='string'&&<p role="status" className="text-xs text-muted-foreground">{t('workspace_ui.execution.continued')}</p>}
     {message&&<p role="status" className="break-words text-xs text-muted-foreground">{t('workspace_ui.execution.blocked_detail',{reason:t(`workspace_ui.execution.reason.${message}`,{defaultValue:t('conversation_ui.integration.unknown_reason')})})}</p>}
     {c.integration_status==='conflict'&&Array.isArray(c.integration_detail?.conflicted_files)&&<ul className="break-words pl-4 text-xs text-muted-foreground">{c.integration_detail.conflicted_files.filter((path):path is string=>typeof path==='string').slice(0,50).map(path=><li key={path}>{path}</li>)}</ul>}
-    {firstOfWorkspace&&!c.lifecycle&&(terminal||c.cleanup_state==='blocked')&&c.retention?.state!=='reclaimed'&&<p className="text-xs text-muted-foreground">{t(c.integration_detail?.pending_checkpoint_retained===true?'workspace_ui.execution.retained_pending_checkpoint':`workspace_ui.execution.cleanup.${c.cleanup_state}`)}</p>}
-    {firstOfWorkspace&&(Number(c.inventory?.quarantined_whole??0)>0||Number(c.inventory?.retained_quarantine??0)>0)&&<p className="text-xs text-muted-foreground">{t('workspace_ui.execution.retained_evidence',{whole:Number(c.inventory?.quarantined_whole??0),captured:Number(c.inventory?.retained_quarantine??0)})}</p>}
+    <WorkspaceRecoveryControls key={c.change_set_id} change={c} paused={paused} showFolder={firstOfWorkspace} onChanged={onChanged}/>
+    <WorkspaceMergeSteps change={c}/>
+    <WorkspaceMergeCheckStatus change={c}/>
+    {firstOfWorkspace&&!c.lifecycle&&c.inventory?.quarantine_review==null&&(terminal||c.cleanup_state==='blocked')&&c.retention?.state!=='reclaimed'&&<p className="text-xs text-muted-foreground">{t(c.integration_detail?.pending_checkpoint_retained===true?'workspace_ui.execution.retained_pending_checkpoint':`workspace_ui.execution.cleanup.${c.cleanup_state}`)}</p>}
+    {firstOfWorkspace&&(Number(c.inventory?.quarantined_whole??0)>1||Number(c.inventory?.quarantined_whole??0)>0&&!c.inventory?.quarantine_review||Number(c.inventory?.retained_quarantine??0)>0)&&<p className="text-xs text-muted-foreground">{t('workspace_ui.execution.retained_evidence',{whole:Number(c.inventory?.quarantined_whole??0),captured:Number(c.inventory?.retained_quarantine??0)})}</p>}
     {/* A missing-branch reading is not repeated while the batch is merging or its Run is working: the live state above outranks it. */}
     {firstOfWorkspace&&!(c.retention?.state==='missing'&&(entry.runActive||['ready','integrating'].includes(c.state)))&&<WorkspaceRetentionStatus change={c} onChanged={onChanged}/>}
     <div className="flex flex-wrap gap-2 empty:hidden">
      {c.can_manage&&c.state==='blocked'&&!continuing&&c.integration_id&&!checkpointBlocked&&<Button size="sm" variant="outline" disabled={busy} onClick={()=>void execute(entry,'reconcile')}>{t('workspace_ui.execution.reconcile')}</Button>}
      {c.can_manage&&c.native_integration&&c.state==='blocked'&&c.integration_id&&c.candidate_commit&&message==='location_busy'&&<Button size="sm" variant="outline" disabled={busy} onClick={()=>void execute(entry,'retry')}>{t('workspace_ui.execution.retry')}</Button>}
-     {c.change_set_id!==primaryChangeId&&!entry.runActive&&canRequestNativeIntegration(c)&&<WorkspaceVerificationAction changeSetId={c.change_set_id} onRetried={onChanged}/>}
-     {c.can_manage&&!c.native_integration&&saved&&(c.state==='open'||c.state==='blocked'&&!c.integration_id)&&entry.runSucceeded&&<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>{setText(c.summary??t('workspace_ui.execution.default_summary'));setDialog({entry,action:'complete'})}}>{t('workspace_ui.execution.complete')}</Button>}
+     {c.change_set_id!==primaryChangeId&&!entry.runActive&&canRequestNativeIntegration(c)&&<WorkspaceVerificationAction options={c.merge_options} changeSetId={c.change_set_id} onRetried={onChanged}/>}
+     {!paused&&c.can_manage&&!c.native_integration&&saved&&(c.state==='open'||c.state==='blocked'&&!c.integration_id)&&entry.runSucceeded&&<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>{setText(c.summary??t('workspace_ui.execution.default_summary'));setDialog({entry,action:'complete'})}}>{t('workspace_ui.execution.complete')}</Button>}
      {c.can_manage&&!c.native_integration&&c.integration_id&&(c.integration_detail?.error==='verification_unconfigured'||['verification_failed','conflict'].includes(c.integration_status??''))&&<WorkspaceVerificationAction integrationId={c.integration_id} onRetried={onChanged}/>}
      {c.can_manage&&!c.native_integration&&c.state==='blocked'&&c.integration_id&&(c.integration_detail?.error==='verification_unconfigured'||c.integration_status==='verification_failed'?null:canResolve?<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>{setText('');setDialog({entry,action:'resolve'})}}>{t('workspace_ui.execution.resolve')}</Button>:<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>void execute(entry,'retry')}>{t('workspace_ui.execution.retry')}</Button>)}
      {showClosure&&c.can_manage&&!continuing&&['open','ready','blocked'].includes(c.state)&&<Button size="sm" variant="ghost" disabled={busy} onClick={()=>{setText('');setDialog({entry,action:'abandon'})}}>{t('workspace_ui.execution.abandon')}</Button>}

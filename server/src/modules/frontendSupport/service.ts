@@ -1,12 +1,14 @@
 import { countDueSourceConnections } from "../sources/sourceConnectionScheduler.js";
 import type { ServerConfig } from "../../config.js";
-import { sourceDecisionProposalPayloadSql, sourceDecisionProposalWithheld, withheldProposalTitle } from "../retrieval/proposalReportRelease.js";
+import { sourceDecisionProposalPayloadSql } from "../retrieval/sourceDecisionProposalSql.js";
+import { sourceDecisionProposalWithheld, withheldProposalTitle } from "../retrieval/proposalReportRelease.js";
 import { proposalChosenOnCardSql } from "../proposals/cardChoice.js";
 import { dbPool, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { artifactReadSql, contentOwnerOnlySql, contentReadSql, proposalReadSql, runReadSql } from "../access/contentAccessSql.js";
 import { sourceJobReadableClause } from "../sources/sourceJobAccess.js";
 import { evidenceProvenanceReadableClause, sourceItemReadableClause } from "../sources/sourceItemAccess.js";
 import { JOB_RETRY_DUE_SQL } from "../jobs/repository.js";
+import { jobOfWithheldRunSql } from "../jobs/withheldJobs.js";
 import {
   ACTIVE_RUN_STATUSES,
   DONE_TASK_STATUSES,
@@ -546,7 +548,8 @@ export class PgFrontendSupportService {
   private async jobQueueStatus(identity: SpaceUserIdentity): Promise<HomeSummaryOut["job_queue_status"]> {
     // The counts are Space-wide, an accepted oracle (SECURITY_AND_ACCESS_BOUNDARIES).
     // The error text is not a count: a Job is its submitter's (`GET /jobs/:id`
-    // answers 404 to anyone else), so the preview shows only the viewer's own.
+    // answers 404 to anyone else), so the preview shows only the viewer's own,
+    // and none of a Run that no read shows.
     const result = await this.db.query<{
       queued: string | number;
       running: string | number;
@@ -559,10 +562,10 @@ export class PgFrontendSupportService {
          count(*) FILTER (WHERE status IN ('claimed', 'running'))::text AS running,
          count(*) FILTER (WHERE status = 'failed')::text AS failed,
          count(*) FILTER (WHERE ${JOB_RETRY_DUE_SQL})::text AS retryable,
-         (SELECT error
-            FROM jobs
-           WHERE space_id = $1 AND user_id = $2 AND status = 'failed' AND error IS NOT NULL
-           ORDER BY updated_at DESC, id DESC
+         (SELECT own.error
+            FROM jobs own
+           WHERE own.space_id = $1 AND own.user_id = $2 AND own.status = 'failed' AND own.error IS NOT NULL AND NOT ${jobOfWithheldRunSql("own")}
+           ORDER BY own.updated_at DESC, own.id DESC
            LIMIT 1) AS recent_error_preview
        FROM jobs
        WHERE space_id = $1`,
@@ -631,38 +634,33 @@ export class PgFrontendSupportService {
       candidate_evidence: string | number;
       active_evidence: string | number;
     }>(
-      `SELECT
+      `SELECT items.pending::text AS pending_reading_items, items.today::text AS new_items_today,
+              jobs.pending::text AS pending_extraction_jobs, jobs.failed::text AS failed_extraction_jobs,
+              evidence.candidate::text AS candidate_evidence, evidence.active::text AS active_evidence
          -- This person's reading, not the Space's: items they may read in the
-         -- Library that they have neither opened nor set aside. Another
-         -- member's read, ignore or archive changes nothing here (B56).
-         (SELECT count(*)::text FROM source_items si
+         -- Library that they have neither opened nor set aside. What another
+         -- member reads or sets aside changes nothing here (B56).
+         FROM (SELECT count(*) FILTER (WHERE item.unread) AS pending, count(*) FILTER (WHERE item.today) AS today
+           FROM source_items si
            LEFT JOIN source_item_user_states suis
              ON suis.space_id = si.space_id AND suis.source_item_id = si.id AND suis.user_id = $2
-           WHERE si.space_id = $1 AND si.deleted_at IS NULL
-             AND COALESCE(suis.read_status, 'unread') = 'unread'
-             AND COALESCE(suis.library_status, 'new') NOT IN ('ignored', 'archived')
+           CROSS JOIN LATERAL (SELECT si.created_at >= date_trunc('day', now()) AS today,
+             COALESCE(suis.read_status, 'unread') = 'unread' AND NOT COALESCE((suis.progress_json->>'reading_dismissed')::boolean, false) AS unread) item
+           WHERE si.space_id = $1 AND si.deleted_at IS NULL AND (item.unread OR item.today)
              -- Personal reading: a Space admin's oversight of other members'
              -- private items is not their reading list.
-             AND ${sourceItemReadableClause("si", "$2", true, { includeOversight: false })}) AS pending_reading_items,
-         (SELECT count(*)::text FROM source_items si
-           WHERE si.space_id = $1 AND si.deleted_at IS NULL AND si.created_at >= date_trunc('day', now())
-             AND ${sourceItemReadableClause("si", "$2", true, { includeOversight: false })}) AS new_items_today,
-         (SELECT count(*)::text FROM extraction_jobs ej
-           WHERE ej.space_id = $1 AND ej.status = 'pending'
-             AND ${sourceJobReadableClause("ej", "$2")}) AS pending_extraction_jobs,
-         (SELECT count(*)::text FROM extraction_jobs ej
-           WHERE ej.space_id = $1 AND ej.status = 'failed'
-             AND ${sourceJobReadableClause("ej", "$2")}
-             AND ej.error_code IS DISTINCT FROM 'source_material_cancelled'
-             AND COALESCE(ej.completed_at, ej.created_at) >= now() - interval '24 hours') AS failed_extraction_jobs,
-         (SELECT count(*)::text FROM extracted_evidence ee
-           WHERE ee.space_id = $1 AND ee.deleted_at IS NULL AND ee.status = 'candidate'
+             AND ${sourceItemReadableClause("si", "$2", true, { includeOversight: false })}) items,
+         (SELECT count(*) FILTER (WHERE ej.status = 'pending') AS pending, count(*) FILTER (WHERE ej.status = 'failed') AS failed
+           FROM extraction_jobs ej
+           WHERE ej.space_id = $1 AND (ej.status = 'pending' OR (ej.status = 'failed'
+               AND ej.error_code IS DISTINCT FROM 'source_material_cancelled'
+               AND COALESCE(ej.completed_at, ej.created_at) >= now() - interval '24 hours'))
+             AND ${sourceJobReadableClause("ej", "$2")}) jobs,
+         (SELECT count(*) FILTER (WHERE ee.status = 'candidate') AS candidate, count(*) FILTER (WHERE ee.status = 'active') AS active
+           FROM extracted_evidence ee
+           WHERE ee.space_id = $1 AND ee.deleted_at IS NULL AND ee.status IN ('candidate', 'active')
              AND ${contentReadSql("extracted_evidence", "ee", "$2")}
-             AND ${evidenceProvenanceReadableClause("ee", "$2")}) AS candidate_evidence,
-         (SELECT count(*)::text FROM extracted_evidence ee
-           WHERE ee.space_id = $1 AND ee.deleted_at IS NULL AND ee.status = 'active'
-             AND ${contentReadSql("extracted_evidence", "ee", "$2")}
-             AND ${evidenceProvenanceReadableClause("ee", "$2")}) AS active_evidence`,
+             AND ${evidenceProvenanceReadableClause("ee", "$2")}) evidence`,
       [identity.spaceId, identity.userId],
     ), countDueSourceConnections(this.db, identity)]);
     const row = result.rows[0];

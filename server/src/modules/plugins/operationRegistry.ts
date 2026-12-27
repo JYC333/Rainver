@@ -1,6 +1,8 @@
+import { requireDatabaseReadAuthority } from "../../db/readAuthority.js";
+import { invalidateOperationRuntime } from "../systemActions/operations/runtime.js";
 import { runOriginalEvidence } from '../sources/runOriginalEvidence.js';
 import { operationPackageIdentity } from './packageIdentity.js';
-import { GMAIL_APPLICATION_FACT_ACTION, GMAIL_APPLICATION_FACTS_LIST_ACTION, pluginFrontendEntries, pluginRefusalOf, PluginOperationManifestSchema, type OperationActor, type RainverPlugin, type OfficialPluginDescriptor, type PolicyActionDefinition, type RegisteredSystemActionDefinition as SystemActionDefinition, type PluginOperationId, type PluginOperationContext, type PluginOperationExecutor, type PluginOperationManifest } from '@rainver/protocol';
+import { GMAIL_APPLICATION_FACT_ACTION, GMAIL_APPLICATION_FACTS_LIST_ACTION, pluginFrontendEntries, pluginRefusalOf, PluginOperationManifestSchema, type OperationActor, type RainverPlugin, type OfficialPluginDescriptor, type PolicyActionDefinition, type RegisteredSystemActionDefinition as SystemActionDefinition, type PluginOperationId, type PluginOperationContext, type PluginOperationExecutor } from '@rainver/protocol';
 import { proposalApproval } from './proposalContributions.js';
 import type { PluginBackground } from './background.js';
 import { pluginServiceFor } from './service.js';
@@ -9,46 +11,19 @@ import type { OperationRegistration } from '../systemActions/operations/types.js
 import { operationPluginEnabled, lockOperationPluginScope } from './operationEnablement.js';
 import { hidden, OperationError, OperationRefusal } from '../systemActions/operations/errors.js';
 import { phdSearchNotices } from './phdSearchNotices.js';
-import { requestOfficialCheck, configurePhdSearchSchedule, controlPhdSearchSchedule, listPhdSearchSchedules, phdSearchReadiness, readPhdSearchSchedule, scheduledPhdSearchSave, SEARCH_SAVE } from './phdSearchSchedule.js';
+import { requestOfficialCheck, configurePhdSearchSchedule, controlPhdSearchSchedule, listPhdSearchSchedules, phdSearchReadiness, phdSearchRunAdmission, readPhdSearchSchedule, scheduledPhdSearchSave, SEARCH_SAVE } from './phdSearchSchedule.js';
 import { pluginHostWrite, withPluginDb } from './operationDb.js';
 import type { Queryable } from '../routeUtils/common.js';
-import { registerOperationDescriptors } from './registry.js';
+import { registerOperationDescriptors, registerOperationCatalog, hasOperationCatalog } from './registry.js';
 import { applicationProjectContactReads, perReaderRead, pluginDataFacts, runScenario, sharedAudience, UNKNOWN_AUDIENCE } from './dataAccess.js';
-import { pluginCorePorts, mailItemPort } from './corePorts.js';
+import { pluginCorePorts, mailItemPort, type NoteDraftPort } from './corePorts.js';
 import { APPLICATION_DRAFT_PREVIEW, assertOutputWithinClass, attachReleaseFacts, isApplicationDraftAction, readReleaseFacts, releasePluginResult, type PluginReference } from './releaseGate.js';
-import { canonical } from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import { assertPluginProjectAudience, assertPluginProjectTarget } from './projectBindings.js';
 import { assertProjectReadableLocked, canReadProject, canWriteProject, lockAgentProjectBeforeActor } from '../projects/access.js';
 import { notifyProjectChanged } from '../projects/liveUpdates.js';
 import { suppressApplicationHistory } from './applicationHistoryPrivacy.js';
 import { applicationProjectQueries, releaseApplicationReads } from './applicationReadRelease.js';
-const packages = new WeakMap<ServerConfig, readonly RainverPlugin[]>();
-export function operationPackages(config?: ServerConfig) {
-  return config ? packages.get(config) ?? [] : [];
-}
-/** Immutable package facts of one composed operation package: its parsed, frozen manifest and admission identity. */
-export interface OperationPackageFacts {
-  readonly plugin: RainverPlugin;
-  readonly manifest: PluginOperationManifest;
-  readonly identity: string;
-}
-const packageFacts = new WeakMap<ServerConfig, ReadonlyMap<string, OperationPackageFacts>>();
-/**
- * The composed package's facts, computed once when the composition is
- * installed and released with it, per config. Only immutable package facts are
- * cached; installs, enablement, consent and revocation are always read live.
- */
-export function operationPackageFacts(config: ServerConfig | undefined, pluginId: string): OperationPackageFacts | undefined {
-  return config ? packageFacts.get(config)?.get(pluginId) : undefined;
-}
-const contributions = new WeakMap<ServerConfig, readonly OperationRegistration[]>();
-const policies = new WeakMap<ServerConfig, readonly PolicyActionDefinition[]>();
-export function pluginOperations(config?: ServerConfig): readonly OperationRegistration[] {
-  return config ? contributions.get(config) ?? [] : [];
-}
-export function pluginPolicies(config?: ServerConfig): readonly PolicyActionDefinition[] {
-  return config ? policies.get(config) ?? [] : [];
-}
 export function validateOperationPlugin(plugin: RainverPlugin) {
   const manifest = PluginOperationManifestSchema.parse(plugin.operationManifest);
   if (manifest.id !== plugin.id || manifest.version !== plugin.version) throw new Error('Plugin manifest/runtime mismatch');
@@ -81,7 +56,7 @@ export function operationDescriptor(plugin: RainverPlugin): OfficialPluginDescri
     settings_defaults: {}
   };
 }
-export function composePluginOperations(config: ServerConfig, plugin: RainverPlugin, executors: ReadonlyMap<string, PluginOperationExecutor>, background?: PluginBackground): OperationRegistration[] {
+export function composePluginOperations(config: ServerConfig, plugin: RainverPlugin, executors: ReadonlyMap<string, PluginOperationExecutor>, draftPort: NoteDraftPort, background?: PluginBackground): OperationRegistration[] {
   const m = validateOperationPlugin(plugin);
   if (executors.size !== m.operations.length || m.operations.some(o => !executors.has(o.id))) throw new Error('Declared/registered operation mismatch');
   return m.operations.map(o => {
@@ -155,8 +130,15 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
         }, actor.space_id, actor.on_behalf_of_user_id!, o.kind === 'command', config);
         // The only mutation here is of the signed-in reader's own delivery preference.
         const personalPreference = o.id === 'plugin.phd_application.reminder.update' && actor.principal.kind === 'user';
+        // A Gmail fact written by a Project rule's own Run is authorized by that rule (its `write` decision), not by
+        // whether its mailbox owner edits the Project (ADR 0040 §2); the fact admission below still holds.
+        // A Project rule's Run that may not write is refused outright: it never falls back to its mailbox owner's edit right.
+        const ruleDecision = o.id === GMAIL_APPLICATION_FACT_ACTION && actor.principal.kind === 'agent'
+          ? await requireDatabaseReadAuthority(db).projectRuleWriteAdmitted(db, actor, projectOf(input) ?? null) : 'not_rule';
+        if (ruleDecision === 'refused') throw hidden();
+        const ruleWrite = ruleDecision === 'admitted';
         if (m.project_binding) await assertPluginProjectTarget(db, m, actor, projectOf(input),
-          personalPreference ? 'query' : o.kind, {lockBinding: personalPreference});
+          personalPreference ? 'query' : o.kind, {lockBinding: personalPreference, ruleWrite});
         // An external fact from Gmail is recorded only by the owner's application-update automation Run,
         // for a message it was given and read (ADR 0034); a person or any other Run never reaches it.
         if (o.id === GMAIL_APPLICATION_FACT_ACTION) {
@@ -206,11 +188,12 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
         const slot = o.id === SEARCH_SAVE ? await scheduledPhdSearchSave(db, actor, bound.project_id!, (input as {criteria: string[]}).criteria) : null;
         if (slot?.batchId) throw new OperationRefusal(409, 'plugins', 'This round already has a saved batch', {reason: 'opportunity_search_already_saved'});
         // The fact admission above holds this delivery's active rule locked through the write.
-        const projectContacts = o.id === GMAIL_APPLICATION_FACT_ACTION && (await db.query<{allowed: boolean}>(
-          `SELECT (d.runtime_binding->'project_contacts')='true'::jsonb AS allowed
+        const factRule = o.id === GMAIL_APPLICATION_FACT_ACTION ? (await db.query<{allowed: boolean; mailbox: string}>(
+          `SELECT (d.runtime_binding->'project_contacts')='true'::jsonb AS allowed,d.gmail_connection_id AS mailbox
              FROM gmail_digest_deliveries dl JOIN gmail_digests d ON d.id=dl.digest_id
             WHERE dl.run_id=$1 AND d.space_id=$2 AND d.owner_user_id=$3 AND dl.status='running'`,
-          [actor.run_id, actor.space_id, actor.on_behalf_of_user_id])).rows[0]?.allowed === true;
+          [actor.run_id, actor.space_id, actor.on_behalf_of_user_id])).rows[0] : undefined;
+        const projectContacts = factRule?.allowed === true;
         const suppressHistory = o.kind === 'command' && o.id !== GMAIL_APPLICATION_FACT_ACTION
           ? await suppressApplicationHistory(db, m.id, actor) : undefined;
         const run = async (viewer: OperationActor, collect: PluginReference[] | null, applicationRead?: PluginOperationContext['applicationRead']) => {
@@ -244,9 +227,10 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
             db: pdb,
             ...(o.id === GMAIL_APPLICATION_FACT_ACTION ? {syncMailItem: mailItemPort(pdb, config, viewer, input)} : {}),
             ...(projectContacts ? {gmailProjectContacts: true} : {}),
+            ...(factRule ? {gmailMailboxId: factRule.mailbox} : {}),
             ...(suppressHistory ? {suppressApplicationHistory: suppressHistory} : {}),
             ...(applicationRead ? {applicationRead} : {}),
-            core: collect ? pluginCorePorts(pdb, config, m, viewer, o.data_class, {kind: o.kind, references: collect, ...(m.project_binding ? {projectId: projectOf(input)} : {})}) : undefined,
+            core: collect ? pluginCorePorts(draftPort, pdb, config, m, viewer, o.data_class, {kind: o.kind, references: collect, ...(m.project_binding ? {projectId: projectOf(input)} : {})}) : undefined,
             actor: Object.freeze({
               ...viewer,
               principal: Object.freeze({
@@ -444,12 +428,9 @@ export async function assertPluginEnabled(db: Queryable, plugin: RainverPlugin, 
   if (!(await operationPluginEnabled(db, plugin.id, space, user, config))) throw hidden();
 }
 export function installOperationContributions(config: ServerConfig, plugins: readonly RainverPlugin[], registrations: readonly OperationRegistration[]): () => void {
-  if (contributions.has(config)) throw new Error('Plugin operation composition already installed');
+  if (hasOperationCatalog(config)) throw new Error('Plugin operation composition already installed');
   const facts = new Map(plugins.map(p => [p.id, Object.freeze({plugin: p, manifest: validateOperationPlugin(p), identity: operationPackageIdentity(p)})]));
   const release = registerOperationDescriptors(config, plugins.map(operationDescriptor), plugins.filter(p => !registrations.some(r => r.definition.owning_module === `plugin.${p.id}`)).map(p => p.id), new Map([...facts].map(([id, f]) => [id, f.identity])));
-  packages.set(config, plugins);
-  packageFacts.set(config, facts);
-  contributions.set(config, registrations);
   const operationPolicies: PolicyActionDefinition[] = registrations.map(r => ({
     action: r.definition.id,
     resource_type: r.definition.owning_module,
@@ -463,7 +444,7 @@ export function installOperationContributions(config: ServerConfig, plugins: rea
     lifecycle_status: 'wired_direct',
     record_failure_mode: 'fail_closed'
   }));
-  policies.set(config, [...operationPolicies, ...plugins.filter(p => registrations.some(r => r.definition.owning_module === `plugin.${p.id}`)).flatMap(p => (p.operationManifest?.jobs ?? []).map(j => ({
+  const policyDefinitions: PolicyActionDefinition[] = [...operationPolicies, ...plugins.filter(p => registrations.some(r => r.definition.owning_module === `plugin.${p.id}`)).flatMap(p => (p.operationManifest?.jobs ?? []).map(j => ({
     action: j.id,
     resource_type: `plugin.${p.id}`,
     default_risk_level: 'low' as const,
@@ -475,13 +456,15 @@ export function installOperationContributions(config: ServerConfig, plugins: rea
     description: j.id,
     lifecycle_status: 'wired_direct' as const,
     record_failure_mode: 'fail_closed' as const
-  })))]);
+  })))];
+  const releaseCatalog = registerOperationCatalog(config, {
+    packages: plugins, facts, registrations, policies: policyDefinitions, admitPhdSearchRun: phdSearchRunAdmission,
+  });
+  invalidateOperationRuntime(config);
   return () => {
     release();
-    packages.delete(config);
-    packageFacts.delete(config);
-    contributions.delete(config);
-    policies.delete(config);
+    releaseCatalog();
+    invalidateOperationRuntime(config);
   };
 }
 function freezeManifest<T>(value: T): T {

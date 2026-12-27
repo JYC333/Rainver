@@ -19,8 +19,7 @@ import { contentReadSql } from "../access/contentAccessSql.js";
 import { assertThreadReadable, threadAccessLevelSql, threadReadableSql } from "./threadAccess.js";
 import { bodyWithheld, type WithAccessLevel } from "../access/contentAccessTypes.js";
 import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation } from "../projects/access.js";
-import { RetrievalProjectionService } from "../retrieval/index.js";
-import { inquiryRetrievalRegistry } from "./retrievalAdapter.js";
+import { reindexThreads } from "./threadIndex.js";
 import { recordThreadRevision } from "./threadRevisionService.js";
 import { recordThreadWorkEvent, type ThreadEventProvenance } from "./threadWorkEvents.js";
 
@@ -202,7 +201,7 @@ export class InquiryThreadService {
         userId: identity.userId,
         at: now,
       });
-      await new RetrievalProjectionService(db, inquiryRetrievalRegistry).reindex(identity.spaceId, "inquiry_thread", threadId);
+      await reindexThreads(db, identity, threadId);
       // In the same transaction as the Thread: an advancement the person
       // cannot see afterwards is the invisibility ADR 0017 traded the
       // approval gate against.

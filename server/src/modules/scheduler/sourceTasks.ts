@@ -2,8 +2,8 @@ import {enqueueDueSourceGoals} from '../sources/goals/worker.js';
 import { enqueueDueMonitoring } from '../sources/monitoring/heartbeat.js';
 import { enqueueDueGmailMailboxSyncs } from '../sources/gmail/gmailMonitors.js';
 import { checkGmailMonitoringHealth } from '../sources/gmail/gmailMonitoringAlerts.js';
-import { startDueGmailDigests } from '../sources/gmail/gmailDigests.js';
-import { startDueApplicationCatchUps } from '../sources/gmail/gmailApplicationCatchUp.js';
+import { runGmailDigestHeartbeat } from './gmailDigestHeartbeat.js';
+import { startDueApplicationCatchUps } from "../sources/gmail/gmailApplicationCatchUpWorker.js";
 /**
  * Source-domain scheduled tasks.
  *
@@ -20,7 +20,9 @@ import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { throwIfAnyFailed, type ScheduledTask } from "./registry.js";
 import type { PgJobQueueRepository } from "../jobs/repository.js";
+import { linkArrivingSql } from "../files/index.js";
 import { ORDINARY_EXTRACTION_JOB_SQL } from "../sources/extractionJobScope.js";
+import { LINK_INGEST_KEY, placeRetryWaitsSql } from "../sources/linkDownload.js";
 import { SOURCE_EXTRACTION_LOCK_PREFIX, SourceExtractionWorker } from "../sources/extractionWorker.js";
 import { SourceDispatchBusyError } from "../sources/sourceDispatchExecution.js";
 import { enqueueDueSourcePostProcessingRules } from "../sources/postProcessing/scheduler.js";
@@ -56,7 +58,7 @@ export function buildSourceSchedulerTasks(
     // Gmail monitors: due cursors (schedule elapsed or a push/follow-up pending) get one sync Job each.
     {name:"gmail_mailbox_sync_scheduler",intervalSeconds,runOnStart:true,run:async()=>{if(config.gmailOAuth)await enqueueDueGmailMailboxSyncs(db());}},
     // Gmail digests (ADR 0033 phase B): each due digest starts one owner-only delivery turn in its private conversation.
-    {name:"gmail_digest_scheduler",intervalSeconds,runOnStart:true,run:async()=>{if(config.gmailOAuth)await startDueGmailDigests(db(),config);}},
+    {name:"gmail_digest_scheduler",intervalSeconds,runOnStart:true,run:async()=>{if(config.gmailOAuth)await runGmailDigestHeartbeat(db(),config);}},
     // Gmail monitoring health: tells a mailbox owner once when checks, pushes or application updates really stopped, and when they work again.
     {name:"gmail_monitoring_health_scheduler",intervalSeconds,runOnStart:true,run:async()=>{if(config.gmailOAuth)await checkGmailMonitoringHealth(db(),config);}},
     {
@@ -188,6 +190,8 @@ async function processPendingSourceJobs(
       WHERE status IN ('pending', 'running')
         AND ${ORDINARY_EXTRACTION_JOB_SQL}
         AND metadata_json->>'monitoring_operation_id' IS NULL
+        AND NOT ${linkArrivingSql(`extraction_jobs.metadata_json->>'${LINK_INGEST_KEY}'`)}
+        AND NOT ${placeRetryWaitsSql("extraction_jobs.metadata_json")}
         AND NOT EXISTS (
           SELECT 1 FROM held_extractions
            WHERE lock_key = hashtextextended($1::text || extraction_jobs.space_id || ':' || extraction_jobs.id, 0)

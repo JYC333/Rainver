@@ -10,11 +10,11 @@ import {
 import {
   lockAndCheckAutomationBudget,
   markAutomationScheduleHandled,
-  recordValue,
-} from "../automations/targetSupport.js";
+  } from "../automations/targetSupport.js";
 import { HttpError } from "../routeUtils/common.js";
 import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
 import { runContextReviewCycle } from "./reviewCycle.js";
+import { objectValue } from '../routeUtils/values.js';
 
 const TARGET_TYPE = "context_ops_review_cycle";
 
@@ -202,7 +202,7 @@ function requestFromConfig(configJson: Record<string, unknown> | null | undefine
   memory_max_findings: number;
   max_claim_candidates: number;
 } {
-  const config = recordValue(configJson);
+  const config = objectValue(configJson);
   return {
     window_days: optionalPositiveInt(config.window_days, "window_days", 14, 90),
     artifact_limit: optionalPositiveInt(config.artifact_limit, "artifact_limit", 50, 200),

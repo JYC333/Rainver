@@ -3,7 +3,7 @@ import type { AgentRunRecord } from "../src/modules/runs/repository.js";
 import { executeRemoteHostCliAdapter, NO_PROVIDER_BINDINGS } from "../src/modules/runs/remoteHostCliAdapter.js";
 import { HostConnectionRegistry, type HostFrameSink } from "../src/modules/hosts/connectionRegistry.js";
 import { ordinaryAccountKey } from "../src/modules/hosts/ordinaryToolAccountRoutes.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 
 // The adapter's boundary for ordinary CLI tools: what reaches the launch

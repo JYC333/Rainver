@@ -3,10 +3,11 @@ import { AppVersionPanel } from './AppVersionPanel'
 import { PluginDataConsentPanel } from '../plugins/PluginDataConsentPanel'
 import { useState, useId } from 'react'
 import { useSpaceNavigate as useNavigate, SpaceLink as Link } from '../../core/spaceNav'
-import { Settings, Sun, Moon, Keyboard, Plus, KeyRound, BarChart3, Globe } from 'lucide-react'
+import { Settings, Sun, Moon, Keyboard, Plus, KeyRound, BarChart3, Globe, HardDrive } from 'lucide-react'
 import { toast } from 'sonner'
 import { useAuth } from '../../contexts/AuthContext'
 import { useSpace } from '../../contexts/SpaceContext'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { useTheme, type Theme } from '../../contexts/ThemeContext'
 import { spacesApi } from '../../api/client'
 import { Card, CardTitle } from '../../components/ui/card'
@@ -28,8 +29,8 @@ const OVERSIGHT_MODE_OPTIONS: SpaceOversightMode[] = ['none', 'summary', 'conten
 export default function SettingsPage() {
   const { t, locale, setLocale } = useAppTranslation()
   const { currentUser } = useAuth()
-  const { reloadSpaces, spaces, activeSpaceId, preferredSpaceId } = useSpace()
-  const consentSpaceId = activeSpaceId ?? preferredSpaceId
+  const { reloadSpaces, spaces } = useSpace()
+  const spaceLabel = useSpaceLabel()
   const navigate = useNavigate()
   const { theme, setTheme } = useTheme()
 
@@ -113,6 +114,12 @@ export default function SettingsPage() {
         </Button>
       </Card>
 
+      <Card>
+        <CardTitle className="flex items-center gap-2"><HardDrive className="size-3.5" /> {t('file_storage.title')}</CardTitle>
+        <p className="text-sm text-muted-foreground mb-3">{t('file_storage.card')}</p>
+        <Button asChild variant="outline" size="sm"><Link to="/settings/storage">{t('file_storage.open')}</Link></Button>
+      </Card>
+
       {/* Token usage */}
       <Card>
         <CardTitle className="flex items-center gap-2">
@@ -177,9 +184,8 @@ export default function SettingsPage() {
         </div>
       </Card>
 
-      {currentUser && consentSpaceId && (
-        <PluginDataConsentPanel key={consentSpaceId} spaceId={consentSpaceId} spaceName={spaces.find(space => space.id === consentSpaceId)?.name ?? null} />
-      )}
+      {/* Consent is given Space by Space: each Space with something to consent to has its own, named. */}
+      {currentUser && spaces.map(space => <PluginDataConsentPanel key={space.id} spaceId={space.id} spaceName={spaceLabel(space.id)} />)}
 
       {/* ── Space management (authenticated users only) ── */}
       {currentUser ? (

@@ -1,3 +1,4 @@
+import { inheritDatabaseReadAuthority } from "./readAuthority.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "./pool.js";
 import { operationSqlCode, operationSavepoint, assertOperationSessionSql } from "./operationSql.js";
@@ -11,7 +12,7 @@ export function runOperationWork<T>(work: () => Promise<T>): Promise<T> {
   return operationWork.run(true, work);
 }
 /** Host-owned work started from inside operation work (never plugin code): its own pool access is not refused. */
-export function runHostWorkOutsideOperation<T>(work: () => Promise<T>): Promise<T> {
+export function runHostWorkOutsideOperation<T>(work: () => T): T {
   return operationWork.exit(work);
 }
 const ports = new WeakMap<object, {
@@ -136,6 +137,7 @@ function createOperationPort(
       return runObserved<Row>(sql, params);
     }
   };
+  inheritDatabaseReadAuthority(db, port);
   ports.set(port, state);
   return {
     db: port,

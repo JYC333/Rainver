@@ -1,3 +1,5 @@
+import { isRecord } from "../routeUtils/values.js";
+
 /**
  * Setup authorizations: the standing authorization a person gives when they
  * set something up, which lets later work with nobody present spend a
@@ -13,7 +15,7 @@
  * Runs.
  */
 
-type ManagedExecutionKind = "source_deep_reading" | "reading_method_generation" | "reading_method_trial" | "source_goal" | "source_post_processing" | "source_annotation" | "project_research" | "information_briefing" | "gmail_digest" | "phd_search";
+type ManagedExecutionKind = "source_deep_reading" | "reading_method_generation" | "reading_method_trial" | "source_goal" | "source_post_processing" | "source_annotation" | "project_research" | "information_briefing" | "gmail_digest" | "phd_search" | "project_work_docs" | "reader_question";
 export type CredentialSetupKind =
   | "source_post_processing"
   | "daily_report"
@@ -115,6 +117,11 @@ export function isManagedFailFastRun(input: ManagedRunPolicyInput): boolean {
     // A briefing owns its failure: requested now or scheduled, its version settles failed, never a review hold.
     || ((input.trigger_origin === "job" || input.trigger_origin === "manual") && policy.managed_execution === "information_briefing")
     || (input.trigger_origin === "system" && (policy.managed_execution === "project_research" || policy.managed_execution === "source_goal"))
+    // An organisation of work documents by a chosen Agent: its job settles the failure and keeps the entries; asked for
+    // by a person, or a child of the turn that caused it. It spends as that turn (no standing authorization).
+    || ((input.trigger_origin === "manual" || input.trigger_origin === "system") && policy.managed_execution === "project_work_docs")
+    // A question about a PDF: the person waits for it, sees that it failed and asks again. It spends as they do.
+    || (input.trigger_origin === "manual" && policy.managed_execution === "reader_question")
     // A digest delivery owns its failure: its ledger records it and retries the same window.
     || (input.trigger_origin === "automation" && (policy.managed_execution === "gmail_digest" || policy.managed_execution === "phd_search"))
   );
@@ -133,13 +140,9 @@ export function credentialPolicyMetadata(
 
 function isManagedExecutionKind(value: unknown): value is ManagedExecutionKind {
   return value === "source_deep_reading" || value === "reading_method_generation" || value === "reading_method_trial" || value === "source_goal" || value === "source_post_processing" || value === "source_annotation" || value === "project_research"
-    || value === "information_briefing" || value === "gmail_digest" || value === "phd_search";
+    || value === "information_briefing" || value === "gmail_digest" || value === "phd_search" || value === "project_work_docs" || value === "reader_question";
 }
 
 function isPreAuthorizableKind(value: unknown): value is ManagedExecutionKind | CredentialSetupKind {
   return typeof value === "string" && Object.hasOwn(PRE_AUTHORIZED_ORIGIN, value);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }

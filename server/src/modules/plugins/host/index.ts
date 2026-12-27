@@ -1,3 +1,4 @@
+import type { NoteDraftPort } from "../corePorts.js";
 /**
  * PluginHost — activates official operation packages at server startup.
  *
@@ -8,7 +9,7 @@
  * only by the offline installer. Remote package download is not implemented.
  *
  * Usage (in server startup):
- *   const host = new PluginHost(BUILT_IN_PLUGINS)
+ *   const host = createPluginHost(BUILT_IN_PLUGINS)
  *   host.activate(fastify, config)                // during registerServerRoutes
  *   host.applyJobHandlers(jobHandlerRegistry)      // during buildJobHandlerRegistry
  *   host.getSchedulerTasks()                       // during startBackgroundServices
@@ -41,7 +42,7 @@ export class PluginHost {
   private _pending:readonly string[]=[];
   get pendingPluginIds(){return this._pending;}
 
-  constructor(plugins: readonly RainverPlugin[]) {
+  constructor(plugins: readonly RainverPlugin[], private readonly draftPort: NoteDraftPort) {
     this._plugins = plugins;
   }
 
@@ -79,10 +80,10 @@ export class PluginHost {
       const result = plugin.activate(ctx);
       assertSynchronousActivation(plugin.id, result);
       background.validate();
-      operations.push(...composePluginOperations(config,plugin,ctx.operationExecutors,background));
+      operations.push(...composePluginOperations(config,plugin,ctx.operationExecutors,this.draftPort,background));
       ctx.getContributions().jobHandlers.push(...[...background.jobs].map(([jobType,handler])=>({jobType,handler})));
       ctx.getContributions().schedulerTasks.push(...background.tasks);
-      ctx.getContributions().proposalAppliers.push(...pluginProposalContributions(config,plugin,background));
+      ctx.getContributions().proposalAppliers.push(...pluginProposalContributions(config,plugin,background,this.draftPort));
       this._contributions.push(ctx.getContributions());
     }
     const release=installOperationContributions(config,normalized,operations);

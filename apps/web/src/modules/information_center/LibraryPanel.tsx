@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { LibrarySearchResults } from './LibrarySearchResults'
+import { ReaderSearchResults } from './ReaderSearchResults'
 import { safeHref } from './safeHref'
 import { Link } from 'react-router-dom'
 import { Archive, Download, ExternalLink, Loader2, Search } from 'lucide-react'
@@ -9,6 +10,7 @@ import type {
 import { informationCenterApi } from '../../api/informationCenter'
 import { ApiRequestError, refusalCode, refusalMetadata } from '../../api/transport'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { formatDateTime } from '../../i18n/format'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
@@ -17,8 +19,8 @@ import { Select } from '../../components/ui/select'
 import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../components/ui/dialog'
 
 type Status = 'retained' | 'blocked'
-type Filters = { q: string; space_id: string; basis: string; status: Status }
-const NO_FILTERS: Filters = { q: '', space_id: '', basis: '', status: 'retained' }
+type Filters = { q: string; basis: string; status: Status }
+const NO_FILTERS: Filters = { q: '', basis: '', status: 'retained' }
 
 /** Every entry of the merged same-text results shown for these ids: a merged result is acted on whole. */
 const wholeResults = (entries: InformationLibraryEntrySummary[], ids: Iterable<string>) => {
@@ -57,9 +59,14 @@ const errorText = (error: unknown, t: (key: string) => string) => {
 /** A Project's view of the same library: only copies that came through this Project, while the person still reads it. */
 export type LibraryProjectScope = { spaceId: string; projectId: string }
 
-export function LibraryPanel({ projectScope }: { projectScope?: LibraryProjectScope } = {}) {
+export function LibraryPanel({ projectScope, spaceId = '', spaceOptions = [], onSpaceChange }: {
+  projectScope?: LibraryProjectScope
+  /** The Space the page is narrowed to (its address says which); '' lists every one. */
+  spaceId?: string; spaceOptions?: Array<{ value: string; label: string }>; onSpaceChange?: (spaceId: string) => void
+} = {}) {
   const { t } = useAppTranslation()
-  const [filters, setFilters] = useState<Filters>(() => projectScope ? { ...NO_FILTERS, space_id: projectScope.spaceId } : NO_FILTERS)
+  const spaceLabel = useSpaceLabel()
+  const [filters, setFilters] = useState<Filters>(NO_FILTERS)
   const [draft, setDraft] = useState('')
   const [list, setList] = useState<InformationLibraryList | null>(null)
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
@@ -72,17 +79,15 @@ export function LibraryPanel({ projectScope }: { projectScope?: LibraryProjectSc
   const [backfill, setBackfill] = useState<InformationLibraryBackfillPreview | null | 'loading'>(null)
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
-  const [spaces, setSpaces] = useState<Map<string, string>>(new Map())
   const seq = useRef(0)
 
   const load = useCallback(async (more = false) => {
     const mine = ++seq.current
     if (!more) setState('loading')
     try {
-      const page = await informationCenterApi.library({ ...filters, ...(projectScope ? { space_id: projectScope.spaceId, project_id: projectScope.projectId } : {}), basis: (filters.basis || undefined) as InformationLibraryEntrySummary['basis'] | undefined, cursor: more ? list?.next_cursor ?? undefined : undefined })
+      const page = await informationCenterApi.library({ ...filters, ...(projectScope ? { space_id: projectScope.spaceId, project_id: projectScope.projectId } : { space_id: spaceId }), basis: (filters.basis || undefined) as InformationLibraryEntrySummary['basis'] | undefined, cursor: more ? list?.next_cursor ?? undefined : undefined })
       if (mine !== seq.current) return
       setList(current => more && current ? { ...page, entries: [...current.entries, ...page.entries] } : page)
-      setSpaces(current => { const next = new Map(current); for (const e of page.entries) next.set(e.space_id, e.space_name ?? '—'); return next })
       setState('ready')
     } catch {
       if (mine !== seq.current) return
@@ -91,13 +96,13 @@ export function LibraryPanel({ projectScope }: { projectScope?: LibraryProjectSc
       setList(null)
       setState('failed')
     }
-  }, [filters, list?.next_cursor, t, projectScope?.spaceId, projectScope?.projectId])
+  }, [filters, spaceId, list?.next_cursor, t, projectScope?.spaceId, projectScope?.projectId])
 
   // A search is the library's default merged search (kept copies plus live Project and personal material); a reason
   // filter or "Never keep" searches only what is kept.
   const merged = Boolean(filters.q) && filters.status === 'retained' && !filters.basis
   // The list reloads when its filters change, not when its cursor does.
-  useEffect(() => { setSelected(new Set()); if (!merged) void load() }, [filters])
+  useEffect(() => { setSelected(new Set()); if (!merged) void load() }, [filters, spaceId])
 
   /** Runs a command, then reloads the list and closes a detail that no longer exists, whatever the outcome. */
   const run = async <T,>(action: () => Promise<T>, ok: (result: T) => string, touched: string[] = [], refused?: (error: unknown) => boolean) => {
@@ -155,7 +160,6 @@ export function LibraryPanel({ projectScope }: { projectScope?: LibraryProjectSc
   const blockScope = (entry: InformationLibraryEntrySummary, scope: string[]) => run(() => informationCenterApi.libraryBlock(entry.id, scope), () => t('information_center.library.blocked_done'), scope,
     error => { const current = staleScope(error); if (current) setConfirmBlock({ entry, scope: current, changed: true }); return current !== null })
 
-  const spaceOptions = useMemo(() => [{ value: '', label: t('information_center.filters.any_space') }, ...[...spaces].map(([value, label]) => ({ value, label }))], [spaces, t])
   const submit = (event: FormEvent) => { event.preventDefault(); setFilters(current => ({ ...current, q: draft.trim() })) }
   const blocked = filters.status === 'blocked'
 
@@ -167,7 +171,7 @@ export function LibraryPanel({ projectScope }: { projectScope?: LibraryProjectSc
         <Button type="submit" variant="outline" size="sm"><Search className="h-4 w-4" aria-hidden />{t('information_center.library.search')}</Button>
       </form>
       <div className={projectScope ? 'grid gap-2 sm:grid-cols-2' : 'grid gap-2 sm:grid-cols-3'}>
-        {!projectScope && <Select ariaLabel={t('information_center.filters.space')} options={spaceOptions} value={filters.space_id} onChange={value => setFilters(c => ({ ...c, space_id: value }))} size="sm" />}
+        {!projectScope && onSpaceChange && <Select ariaLabel={t('information_center.filters.space')} options={spaceOptions} value={spaceId} onChange={value => onSpaceChange?.(value)} size="sm" />}
         <Select ariaLabel={t('information_center.library.basis_label')} value={filters.basis} onChange={value => setFilters(c => ({ ...c, basis: value }))} size="sm"
           options={[{ value: '', label: t('information_center.library.basis_any') }, ...(['follow', 'favorite', 'kept'] as const).map(value => ({ value, label: t(`information_center.library.basis.${value}`) }))]} />
         <Select ariaLabel={t('information_center.library.status_label')} value={filters.status} onChange={value => setFilters(c => ({ ...c, status: value as Status }))} size="sm"
@@ -193,8 +197,8 @@ export function LibraryPanel({ projectScope }: { projectScope?: LibraryProjectSc
             {exportOptions.spaces.map(space => (
               <li key={space.space_id}>
                 {space.exportable
-                  ? <Button variant="outline" size="sm" onClick={() => void exportAll(space.space_id)}><Download className="h-4 w-4" aria-hidden />{t('information_center.library.export_space', { space: space.space_name ?? '—', count: space.entries })}</Button>
-                  : <span className="text-muted-foreground">{t('information_center.library.export_space_too_large', { space: space.space_name ?? '—', count: space.entries })}</span>}
+                  ? <Button variant="outline" size="sm" onClick={() => void exportAll(space.space_id)}><Download className="h-4 w-4" aria-hidden />{t('information_center.library.export_space', { space: spaceLabel(space.space_id) ?? space.space_name ?? '—', count: space.entries })}</Button>
+                  : <span className="text-muted-foreground">{t('information_center.library.export_space_too_large', { space: spaceLabel(space.space_id) ?? space.space_name ?? '—', count: space.entries })}</span>}
               </li>
             ))}
           </ul>
@@ -202,7 +206,8 @@ export function LibraryPanel({ projectScope }: { projectScope?: LibraryProjectSc
         </div>
       )}
       {notice && <p role={notice.kind === 'error' ? 'alert' : 'status'} className={notice.kind === 'error' ? 'text-sm text-destructive' : 'text-sm text-success'}>{notice.text}</p>}
-      {merged && <LibrarySearchResults q={filters.q} spaceId={filters.space_id || undefined} scope={projectScope} onOpenEntry={setOpened} />}
+      {merged && <LibrarySearchResults q={filters.q} spaceId={spaceId || undefined} scope={projectScope} onOpenEntry={setOpened} />}
+      {merged && <ReaderSearchResults q={filters.q} spaceId={projectScope?.spaceId ?? (spaceId || undefined)} projectId={projectScope?.projectId ?? null} texts={false} />}
       {!merged && state === 'failed' && (
         <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/40 p-3 text-sm">
           <span>{t('information_center.failed')}</span>
@@ -265,6 +270,7 @@ function EntryRow({ entry, blocked, busy, inProject, selected, onSelect, onOpen,
   onSelect: (checked: boolean) => void; onOpen: () => void; onRemove: () => void; onBlock: () => void; onUnblock: () => void
 }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const projects = [...new Set(entry.origins.map(o => o.project_name).filter(Boolean))]
   const sources = [...new Set(entry.origins.map(o => o.source_name).filter(Boolean))]
   // A result that also reaches outside this Project is removed or blocked whole, so only My library offers that.
@@ -283,7 +289,7 @@ function EntryRow({ entry, blocked, busy, inProject, selected, onSelect, onOpen,
             {sources.length > 0 && <span>{t('information_center.item.source', { source: sources.join(', ') })}</span>}
           </p>
           <div className="flex flex-wrap gap-1.5">
-            <Badge variant="outline">{entry.space_kind === 'personal' ? t('information_center.library.personal_space') : entry.space_name ?? '—'}</Badge>
+            <Badge variant="outline">{entry.space_kind === 'personal' ? t('information_center.library.personal_space') : spaceLabel(entry.space_id) ?? entry.space_name ?? '—'}</Badge>
             {projects.map(name => <Badge key={name} variant="outline">{t('information_center.follows.project', { project: name })}</Badge>)}
             <Badge variant="muted">{t(`information_center.library.basis.${entry.basis}`)}</Badge>
             {!blocked && entry.read_status !== 'unread' && <Badge variant="muted">{t('information_center.library.read')}</Badge>}
@@ -318,6 +324,7 @@ function BackfillDialog({ preview, onClose, onApply, onFurther }: {
   onApply: (cursor: string | null) => void; onFurther: (cursor: string) => void
 }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const rows = preview === 'loading' ? [] : preview.spaces.filter(s => s.new_entries || s.new_versions || s.skipped_removed_or_blocked || s.skipped_unproven)
   const unproven = rows.reduce((sum, s) => sum + s.skipped_unproven, 0)
   const adds = rows.some(s => s.new_entries || s.new_versions)
@@ -336,7 +343,7 @@ function BackfillDialog({ preview, onClose, onApply, onFurther }: {
             {preview.complete === false && adds && <li className="text-muted-foreground">{t('information_center.library.backfill_window')}</li>}
             {rows.map(s => (
               <li key={s.space_id}>
-                {t('information_center.library.backfill_row', { space: s.space_name ?? '—', entries: s.new_entries, versions: s.new_versions, skipped: s.skipped_removed_or_blocked })}
+                {t('information_center.library.backfill_row', { space: spaceLabel(s.space_id) ?? s.space_name ?? '—', entries: s.new_entries, versions: s.new_versions, skipped: s.skipped_removed_or_blocked })}
                 {s.skipped_unproven > 0 && <span className="text-muted-foreground"> {t('information_center.library.backfill_unproven_row', { count: s.skipped_unproven })}</span>}
               </li>
             ))}

@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { copyFile, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import type {
   CustomSourceHandlerOutput,
@@ -7,8 +8,11 @@ import type {
 } from "@rainver/protocol";
 import { excerptHead } from "../../../text.js";
 import type { ServerConfig } from "../../../config.js";
-import type { Queryable } from "../../routeUtils/common.js";
+import { discardOriginal, originalFileName, storeOriginal, type StoredOriginal } from "../../files/index.js";
+import { hasPdfHeader } from "../../files/contentTypes.js";
+import { independentPoolOrNull, withQueryableTransaction, type Pool, type Queryable } from "../../routeUtils/common.js";
 import { inheritContentAccessGrants } from "../../access/contentAccessInheritance.js";
+import { itemFilePlace, lockItemFiles, placeItemPdfs } from "../originalFiles.js";
 import { sha256, sourceDomain } from "../sourceRepositoryMappers.js";
 import { projectSourceRoutingHook } from "../../projects/projectSourceRoutingRegistry.js";
 import { reindexSourceItemAndEvidenceForRetrieval } from "../retrievalIndexing.js";
@@ -69,6 +73,14 @@ interface SourceMaterializationDescriptor {
   outputRunLabel: string;
 }
 
+type HandlerSnapshot = CustomSourceHandlerOutput["items"][number]["snapshots"][number];
+
+/** Collected PDFs stored before the transaction that places them, by their path in the run's files. */
+export type StoredSnapshotPdfs = Map<string, StoredOriginal>;
+
+/** A collected PDF that waits for its item's file. */
+interface PendingPdf { itemId: string; snapshot: HandlerSnapshot; original: StoredOriginal }
+
 export class CustomSourceMaterializationService {
   constructor(
     private readonly db: Queryable,
@@ -90,6 +102,8 @@ export class CustomSourceMaterializationService {
     sourceKind?: SourceMaterializationKind;
     /** Server-derived metadata-only link origins; no network/file authority. */
     metadataOnlyOrigins?: string[];
+    /** Required when this service works in a caller's transaction: `storeSnapshotPdfs` of the same output, called before it. */
+    storedPdfs?: StoredSnapshotPdfs;
   }): Promise<CustomSourceMaterializationResult> {
     const recordHandlerRun = input.recordHandlerRun ?? true;
     const descriptor = sourceMaterializationDescriptor(input.sourceKind ?? "custom_source_handler");
@@ -129,6 +143,7 @@ export class CustomSourceMaterializationService {
       input.sandboxFilesRoot,
       retentionPolicy,
       descriptor,
+      input.storedPdfs ?? new Map(),
     );
     const outputArtifactId = await this.storeRawOutputArtifact(input.run, retainedOutput, descriptor);
     const status = result.errors.length > 0 ? "failed" : "succeeded";
@@ -153,6 +168,7 @@ export class CustomSourceMaterializationService {
     sandboxFilesRoot: string,
     retentionPolicy: string,
     descriptor: SourceMaterializationDescriptor,
+    storedPdfs: StoredSnapshotPdfs,
   ): Promise<{
     itemsCreated: number;
     itemsUpdated: number;
@@ -167,6 +183,9 @@ export class CustomSourceMaterializationService {
     let itemsUpdated = 0;
     let snapshotsCreated = 0;
     let evidenceCreated = 0;
+    const pool = independentPoolOrNull(this.db);
+    // One transaction locks all its items' files at once, so a caller's transaction places its PDFs at the end.
+    const pending: PendingPdf[] = [];
 
     for (const [index, item] of validation.output.items.entries()) {
       try {
@@ -183,7 +202,13 @@ export class CustomSourceMaterializationService {
         });
 
         for (const snapshot of item.snapshots) {
-          await this.materializeSnapshot(run, itemId, snapshot, sandboxFilesRoot, descriptor);
+          if (!await isRawPdf(snapshot, sandboxFilesRoot)) await this.materializeSnapshot(run, itemId, snapshot, sandboxFilesRoot, descriptor);
+          else if (pool) await this.savePdf(pool, run, itemId, snapshot, sandboxFilesRoot, descriptor);
+          else {
+            const original = storedPdfs.get(snapshot.file_path);
+            if (!original) throw new Error("A collected PDF was not stored before its transaction");
+            pending.push({ itemId, snapshot, original });
+          }
           snapshotsCreated++;
         }
         for (const evidence of item.evidence) {
@@ -203,6 +228,7 @@ export class CustomSourceMaterializationService {
         );
       }
     }
+    if (pending.length && !errors.length) await this.placePdfs(this.db, run, pending, descriptor);
 
     return { itemsCreated, itemsUpdated, snapshotsCreated, evidenceCreated, errors, itemIds };
   }
@@ -345,6 +371,81 @@ export class CustomSourceMaterializationService {
     return { itemId, created: true };
   }
 
+  /**
+   * Stores the PDFs of an output that a caller will materialize in its own transaction, which must not wait for their
+   * bytes. Only items with files are looked at: links beside them are judged when they are materialized. What the
+   * output's own rules refuse is left out; materializing names it. The caller gives back (`discardOriginal`) what its
+   * transaction did not place.
+   */
+  async storeSnapshotPdfs(input: {
+    run: Pick<CustomSourceHandlerRunContext, "spaceId" | "sourceConnectionId">;
+    policyEnvelope: SourcePolicyEnvelope; sandboxFilesRoot: string; output: CustomSourceHandlerOutput;
+  }): Promise<StoredSnapshotPdfs> {
+    const stored: StoredSnapshotPdfs = new Map();
+    const output = { ...input.output, items: input.output.items.filter((item) => item.snapshots.length) };
+    const retained = applyCustomSourceRetentionPolicy(output, normalizeRetentionPolicy(input.policyEnvelope.retention_policy));
+    if (!retained.items.some((item) => item.snapshots.length)) return stored;
+    const validation = await validateCustomSourceHandlerOutput({
+      raw: output, limits: effectiveSourceExecutionLimits(this.settings, input.policyEnvelope.limits),
+      allowedNetworkOrigins: input.policyEnvelope.allowed_network_origins, sandboxFilesRoot: input.sandboxFilesRoot,
+    });
+    if (!validation.ok) return stored;
+    const payer = (await this.db.query<{ owner_user_id: string | null }>(
+      "SELECT owner_user_id FROM source_connections WHERE space_id = $1 AND id = $2", [input.run.spaceId, input.run.sourceConnectionId])).rows[0]?.owner_user_id ?? null;
+    try {
+      for (const item of retained.items) for (const snapshot of item.snapshots) {
+        if (stored.has(snapshot.file_path) || !await isRawPdf(snapshot, input.sandboxFilesRoot)) continue;
+        stored.set(snapshot.file_path, await this.storePdf(input.run.spaceId, payer, originalFileName(item.title, ".pdf"), snapshot, input.sandboxFilesRoot));
+      }
+    } catch (error) {
+      await this.giveBack(stored.values());
+      throw error;
+    }
+    return stored;
+  }
+
+  /** Gives back what was stored and not placed; what was placed is left as it is. */
+  async giveBack(originals: Iterable<StoredOriginal>): Promise<void> {
+    for (const original of originals) await discardOriginal(this.db, original.ingestId).catch(() => undefined);
+  }
+
+  private async storePdf(spaceId: string, payer: string | null, fileName: string, snapshot: HandlerSnapshot, sandboxFilesRoot: string): Promise<StoredOriginal> {
+    const path = resolve(sandboxFilesRoot, snapshot.file_path);
+    return storeOriginal(this.config, this.db, {
+      spaceId, kind: "link", chargedUserId: payer, fileName,
+      byteSize: (await stat(path)).size, bytes: createReadStream(path) as AsyncIterable<Uint8Array>,
+    });
+  }
+
+  private async savePdf(
+    pool: Pool, run: CustomSourceHandlerRunContext, itemId: string, snapshot: HandlerSnapshot, sandboxFilesRoot: string, descriptor: SourceMaterializationDescriptor,
+  ): Promise<void> {
+    const place = await itemFilePlace(pool, run.spaceId, itemId);
+    const original = await this.storePdf(run.spaceId, place.payerUserId, place.fileName, snapshot, sandboxFilesRoot);
+    try {
+      await withQueryableTransaction(pool, (tx) => this.placePdfs(tx, run, [{ itemId, snapshot, original }], descriptor));
+    } catch (error) {
+      await this.giveBack([original]);
+      throw error;
+    }
+  }
+
+  /** Makes stored PDFs versions of their items, each with the capture that records it. A repeated collection of the same bytes keeps the version. */
+  private async placePdfs(tx: Queryable, run: CustomSourceHandlerRunContext, pdfs: readonly PendingPdf[], descriptor: SourceMaterializationDescriptor): Promise<void> {
+    const places = new Map<string, Awaited<ReturnType<typeof itemFilePlace>>>();
+    for (const { itemId } of pdfs) if (!places.has(itemId)) places.set(itemId, await itemFilePlace(tx, run.spaceId, itemId));
+    const files = await lockItemFiles(tx, run.spaceId, [...places.values()]);
+    const placed = await placeItemPdfs(tx, run.spaceId, files, pdfs.map(({ itemId, original }) =>
+      ({ place: places.get(itemId)!, original, originUri: null, keepSame: true })));
+    const writer = new CustomSourceMaterializationService(tx, this.config, this.settings);
+    for (const [index, { itemId, snapshot, original }] of pdfs.entries()) {
+      await writer.recordSnapshot(run, itemId, snapshot, descriptor, {
+        artifactId: randomUUID(), fileVersionId: placed[index]!.versionId,
+        mimeType: "application/pdf", format: "pdf", contentHash: original.sha256,
+      });
+    }
+  }
+
   private async materializeSnapshot(
     run: CustomSourceHandlerRunContext,
     sourceItemId: string,
@@ -360,13 +461,26 @@ export class CustomSourceMaterializationService {
     const absoluteTarget = resolve(this.config.artifactStorageRoot, relativePath);
     await mkdir(dirname(absoluteTarget), { recursive: true });
     await copyFile(sourcePath, absoluteTarget);
-    const now = new Date().toISOString();
+    // A handler may call anything a PDF; only its bytes make it one (`isRawPdf`).
+    const mimeType = snapshot.mime_type === "application/pdf" && !hasPdfHeader(bytes) ? "application/octet-stream" : snapshot.mime_type || "application/octet-stream";
+    await this.recordSnapshot(run, sourceItemId, snapshot, descriptor, {
+      artifactId, storagePath: relativePath, mimeType, format: extension.replace(".", "") || "bin",
+      contentHash: createHash("sha256").update(bytes).digest("hex"),
+    });
+  }
 
+  /** The Artifact and the capture of one collected file. */
+  private async recordSnapshot(
+    run: CustomSourceHandlerRunContext, sourceItemId: string, snapshot: HandlerSnapshot, descriptor: SourceMaterializationDescriptor,
+    file: { artifactId: string; mimeType: string; format: string; contentHash: string } & ({ storagePath: string } | { fileVersionId: string }),
+  ): Promise<void> {
+    const { artifactId } = file;
+    const now = new Date().toISOString();
     await this.db.query(
       `INSERT INTO artifacts (
          id, space_id, artifact_type, title, content, storage_path, mime_type,
          exportable, export_formats_json, canonical_format, preview,
-         created_at, updated_at, visibility, access_level, owner_user_id, trust_level
+         created_at, updated_at, visibility, access_level, owner_user_id, trust_level, project_id, file_version_id
        ) VALUES (
          $1, $2::varchar, $8, $3, NULL, $4, $5,
          false, $6::jsonb, NULL, false,
@@ -374,18 +488,21 @@ export class CustomSourceMaterializationService {
          (SELECT visibility FROM source_items WHERE space_id = $2::varchar AND id = $9::varchar),
          (SELECT access_level FROM source_items WHERE space_id = $2::varchar AND id = $9::varchar),
          (SELECT owner_user_id FROM source_items WHERE space_id = $2::varchar AND id = $9::varchar),
-         'low'
+         'low',
+         (SELECT project_id FROM source_items WHERE space_id = $2::varchar AND id = $9::varchar),
+         $10
        )`,
       [
         artifactId,
         run.spaceId,
         `${descriptor.snapshotTitlePrefix} (${snapshot.snapshot_type})`,
-        relativePath,
-        snapshot.mime_type || "application/octet-stream",
-        JSON.stringify([extension.replace(".", "") || "bin"]),
+        "storagePath" in file ? file.storagePath : null,
+        file.mimeType,
+        JSON.stringify([file.format]),
         now,
         descriptor.snapshotArtifactType,
         sourceItemId,
+        "fileVersionId" in file ? file.fileVersionId : null,
       ],
     );
     await inheritContentAccessGrants(this.db, {
@@ -418,7 +535,7 @@ export class CustomSourceMaterializationService {
         run.sourceConnectionId,
         normalizeSnapshotType(snapshot.snapshot_type),
         artifactId,
-        sha256(bytes.toString("base64")),
+        file.contentHash,
         JSON.stringify({
           [descriptor.implementationVersionMetadataKey]: run.handlerVersionId,
           [descriptor.runMetadataKey]: run.runId,
@@ -558,6 +675,18 @@ export class CustomSourceMaterializationService {
         WHERE id = $1 AND space_id = $2`,
       [run.runId, run.spaceId, input.status, input.outputArtifactId, JSON.stringify(input.validationResult), now],
     );
+  }
+}
+
+/** A raw capture that says it is a PDF and is one: only that becomes a stored file of its item. */
+async function isRawPdf(snapshot: HandlerSnapshot, filesRoot: string): Promise<boolean> {
+  if (snapshot.mime_type !== "application/pdf" || normalizeSnapshotType(snapshot.snapshot_type) !== "raw") return false;
+  const file = await open(resolve(filesRoot, snapshot.file_path), "r");
+  try {
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(1024), 0, 1024, 0);
+    return hasPdfHeader(buffer.subarray(0, bytesRead));
+  } finally {
+    await file.close();
   }
 }
 

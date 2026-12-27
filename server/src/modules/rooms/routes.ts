@@ -7,10 +7,12 @@ import {
   parsePage,
   query,
   resolveIdentity,
-  sendRouteError, requiredString } from "../routeUtils/common.js";
+  requiredString,
+} from "../routeUtils/common.js";
 import { RoomService } from "./service.js";
 import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import { roomConversationPersonReads, roomPersonReads } from "./personReads.js";
+import { sendRoomError } from "./routeErrors.js";
 
 type RoomServicePort = Pick<
   RoomService,
@@ -185,11 +187,4 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 
 function roomId(request: FastifyRequest): string {
   return params(request).roomId ?? "";
-}
-
-function sendRoomError(reply: Parameters<typeof sendRouteError>[0], error: unknown) {
-  if (error instanceof Error && error.name === "ZodError") {
-    return reply.code(422).send({ detail: error.message });
-  }
-  return sendRouteError(reply, error);
 }

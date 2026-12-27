@@ -36,6 +36,8 @@ export const InstanceOperationsSettingsSchema = z.object({
       models: z.array(z.object({ id: z.string(), label: z.string() })),
     })).optional(),
   }).optional(),
+  /** Storage a person has when their account names no quota of its own. */
+  file_storage_default_quota_bytes: z.number().int().min(0),
   updated_at: z.string().datetime().nullable(),
 }).passthrough();
 export type InstanceOperationsSettings = z.infer<typeof InstanceOperationsSettingsSchema>;
@@ -56,5 +58,6 @@ export const InstanceOperationsSettingsUpdateSchema = z.object({
   managed_host_egress_mode: ManagedHostEgressModeSchema.optional(),
   managed_host_proxy_url: z.string().nullable().optional(),
   managed_host_no_proxy: z.string().nullable().optional(),
+  file_storage_default_quota_bytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
 }).strict();
 export type InstanceOperationsSettingsUpdate = z.infer<typeof InstanceOperationsSettingsUpdateSchema>;

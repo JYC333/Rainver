@@ -1,5 +1,5 @@
 import { ProjectSummaryCitationVersionsSchema, type ProjectBriefVersionWriteRequest } from "@rainver/protocol";
-import { briefCitations } from "../retrieval/objectSourceConnections.js";
+import { briefCitations } from "../retrieval/briefCitations.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { ProjectManagementMutationError } from "./managementErrors.js";
 import { lockSpacePublicSummaryPublications, publicSummaryCitationPublications } from "./summaryPublicationVersions.js";

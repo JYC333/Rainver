@@ -2,7 +2,7 @@ import type { Queryable, SpaceUserIdentity } from "../../routeUtils/common.js";
 import { HttpError } from "../../routeUtils/common.js";
 import { assertProjectWriter } from "../../projects/access.js";
 import type { ResearchOperationState, ResearchStage, ResearchMutationResult } from "../operationProjection.js";
-import { researchStage, researchState } from "../operationProjection.js";
+import { researchStage, researchState } from "../operationState.js";
 
 export interface RetryOperationRow {
   id: string;

@@ -57,6 +57,10 @@ beforeEach(async () => {
     ["retrieval_objects", "retrieval_aliases", "retrieval_chunks", "retrieval_edges", "space_objects", "users", "spaces"],
     { cascade: true },
   );
+  // A deleted vector stays in the HNSW graph until a vacuum, and a new one linked only to such leftovers of an earlier
+  // case cannot be reached from the rest: every case starts with an empty graph. A REINDEX would not do: while any other
+  // snapshot is open (an autovacuum's ANALYZE, say) it builds the rows deleted just now into the new graph too.
+  await db.pool.query("TRUNCATE retrieval_chunks");
   await db.pool.query(
     `INSERT INTO spaces (id, name, type, created_at, updated_at)
      VALUES ($1, 'Vec', 'personal', now(), now())`,
@@ -224,7 +228,10 @@ describe("Retrieval ANN halfvec index (real Postgres + pgvector)", () => {
       const client = await db.pool.connect();
       let planText: string;
       try {
-        await client.query("SET enable_seqscan = off");
+        await client.query("BEGIN");
+        // Neither the scan nor the sort a table this small prefers.
+        await client.query("SET LOCAL enable_seqscan = off");
+        await client.query("SET LOCAL enable_sort = off");
         const plan = await client.query<{ "QUERY PLAN": string }>(
           `EXPLAIN (FORMAT TEXT)
              SELECT rc.object_id, rc.embedding::halfvec(2560) <=> $1::halfvec(2560) AS distance
@@ -238,6 +245,7 @@ describe("Retrieval ANN halfvec index (real Postgres + pgvector)", () => {
         );
         planText = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
       } finally {
+        await client.query("ROLLBACK");
         client.release();
       }
       expect(planText).toMatch(/ix_retrieval_chunks_embedding_hnsw_2560/);
@@ -370,7 +378,7 @@ describe("Retrieval ANN halfvec index (real Postgres + pgvector)", () => {
       await client.query(`UPDATE spaces SET name = 'Inside caller' WHERE id = $1`, [SPACE]);
       const inTransaction = await search();
       expect(inTransaction.items.map((item) => item.object_id)).toContain("target");
-      expectWindowsDoNotNest("SAVEPOINT retrieval_ann_scan", "RELEASE SAVEPOINT retrieval_ann_scan");
+      expectWindowsDoNotNest("SAVEPOINT scan_settings", "RELEASE SAVEPOINT scan_settings");
       // The caller's transaction is still usable, with its own write, and no
       // page's setting outlives the page.
       expect((await client.query(`SELECT name FROM spaces WHERE id = $1`, [SPACE])).rows[0].name).toBe("Inside caller");

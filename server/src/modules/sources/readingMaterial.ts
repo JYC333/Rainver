@@ -1,8 +1,14 @@
 import { projectReaderFromSql, projectReaderPredicateSql } from '../projects/access.js';
-import { sourceItemReadableClause, sourceItemFullContentReadClause } from './sourceItemAccess.js';
+import { contentReadSql } from '../access/contentAccessSql.js';
+import { sourceItemConnectionGateClause, sourceItemFullContentReadClause } from './sourceItemAccess.js';
 
 export function personalMaterialClause(item: string, user: string): string {
-  return `(${sourceItemReadableClause(item, user, true, { includeOversight: false })}
+  return `(${contentReadSql('source_item', item, user, { includeOversight: false })} AND ${personalMaterialOfReadableClause(item, user)})`;
+}
+
+/** The same for rows already read by the item's own access without oversight: what a personal list asks besides. */
+export function personalMaterialOfReadableClause(item: string, user: string): string {
+  return `(${sourceItemConnectionGateClause(item, user, true)}
     AND (${item}.connection_id IS NOT NULL OR (${item}.project_id IS NULL AND ${item}.owner_user_id=${user})))`;
 }
 

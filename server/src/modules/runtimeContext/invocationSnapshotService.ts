@@ -1,3 +1,4 @@
+import { WORK_DOCS_CONTEXT_TYPE, workDocsDelivery } from "../projectWorkDocs/handoffContext.js";
 import { roomReplyBriefProjection } from "../projects/briefConversationProjection.js";
 import { createHash, randomUUID } from "node:crypto";
 import * as protocol from "@rainver/protocol";
@@ -113,6 +114,9 @@ export class InvocationSnapshotService {
         deliveryId,
         plan: input.envelope.window_plan,
       });
+      // Which Project documents this Delivery gives, for what a resumed session holds and whether it still may.
+      const workDocsItem = acceptedItems(input.envelope).find((item) => item.source_ref.type === WORK_DOCS_CONTEXT_TYPE);
+      const workDocs = workDocsItem ? workDocsDelivery(workDocsItem.payload) : null;
       const now = new Date().toISOString();
       const snapshot = protocol.InvocationSnapshotSafeSchema.parse({
         id: snapshotId,
@@ -155,6 +159,7 @@ export class InvocationSnapshotService {
             ...safeDeliveryMetadata(parsedDelivery),
             // The destination the gate authorized this content for; a launch's lease must not be wider.
             ...(authorization ? { egress_destination: authorization.egress_destination } : {}),
+            ...(workDocs ? { project_work_docs: workDocs } : {}),
             ...(input.plannedContextTrace ? { context_trace: { planned: input.plannedContextTrace } } : {}),
           }), now],
       );
@@ -233,6 +238,8 @@ export class InvocationSnapshotService {
             && item.owner_user_id === run.instructed_by_user_id
             && hasRoomTurnProof
             && isRoomTurnBaselineItem(item, input.invocationId, run),
+          // The gate above proved everyone who reads the answer reads these documents in full.
+          ...(item === workDocsItem ? { projectDocuments: input.requireLiveAuthorization === true && hasRoomTurnProof } : {}),
         })),
         personalMemoryGrantIds: deliveredItems.flatMap((item) =>
           item.source_ref.type === "personal_memory_grant" ? [item.source_ref.id] : []),
@@ -361,19 +368,23 @@ export class InvocationSnapshotService {
     return protocol.InvocationSnapshotSafeSchema.parse(result.rows[0].safe_snapshot_json);
   }
 
-  async listSafeForInvocation(
+  /**
+   * The safe snapshots of several invocations, read in one query. The answer is a reader: an invocation's snapshots
+   * are validated when they are asked for, so one that cannot be read fails for its own invocation only.
+   */
+  async safeSnapshotsFor(
     spaceId: string,
-    invocationId: string,
-  ): Promise<InvocationSnapshotSafe[]> {
-    const result = await this.db.query<{ safe_snapshot_json: unknown }>(
-      `SELECT safe_snapshot_json
+    invocationIds: readonly string[],
+  ): Promise<(invocationId: string) => InvocationSnapshotSafe[]> {
+    const { rows } = invocationIds.length === 0 ? { rows: [] } : await this.db.query<{ invocation_id: string; safe_snapshot_json: unknown }>(
+      `SELECT invocation_id, safe_snapshot_json
          FROM invocation_snapshots
-        WHERE space_id=$1 AND invocation_id=$2
+        WHERE space_id=$1 AND invocation_id = ANY($2::varchar[])
         ORDER BY attempt ASC, created_at ASC, id ASC`,
-      [spaceId, invocationId],
+      [spaceId, invocationIds],
     );
-    return result.rows.map((row) =>
-      protocol.InvocationSnapshotSafeSchema.parse(row.safe_snapshot_json));
+    return (invocationId) => rows.filter((row) => row.invocation_id === invocationId)
+      .map((row) => protocol.InvocationSnapshotSafeSchema.parse(row.safe_snapshot_json));
   }
 
   async finalize(input: {

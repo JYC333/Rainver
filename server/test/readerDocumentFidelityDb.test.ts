@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from '../src/composition/databaseReadAuthority.js';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { useTestDatabase } from './support/testDatabase.js';
@@ -215,15 +216,15 @@ describe('Reader writer transaction boundaries', () => {
     const ready = new Promise<void>(r => { reached = r; });
     const paused = { connect: async () => {
       const client = await db.pool.connect();
-      return { release: () => client.release(), query: async (sql: string, args?: unknown[]) => {
+      return composeDatabaseReadPort({ release: () => client.release(), query: async (sql: string, args?: unknown[]) => {
         const result = await client.query(sql,args);
         if (sql.includes('INSERT INTO reader_annotations')) { reached(); await gate; }
         return result;
-      } };
+      } } as unknown as typeof client);
     } };
-    const writing = new PgAnnotationRepository(paused as never).createAnnotation(identity,body);
+    const writing = new PgAnnotationRepository(composeDatabaseReadPort(paused as unknown as typeof db.pool)).createAnnotation(identity,body);
     void writing.catch(() => {});
-    await ready;
+    await Promise.race([ready, writing]);
     let settled = false;
     const revocation = db.pool.query("UPDATE source_items SET deleted_at=now() WHERE id=$1",[id]).finally(() => { settled = true; });
     void revocation.catch(() => {});

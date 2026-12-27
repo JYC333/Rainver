@@ -8,6 +8,7 @@ import {
   type RunBudgetSource,
 } from "../runs/contractSnapshot.js";
 import type { AutomationRow } from "./repository.js";
+import { objectValue } from '../routeUtils/values.js';
 
 const AUTOMATION_SCHEDULE_HANDLED = Symbol("automation_schedule_handled");
 const VALID_RISK_LEVELS = new Set(["low", "medium", "high", "critical"]);
@@ -34,8 +35,8 @@ export function automationScheduleWasHandled(error: unknown): boolean {
 }
 
 export function automationContract(auto: AutomationRow) {
-  const config = recordValue(auto.config_json);
-  const declared = recordValue(config.contract_json ?? config.contract);
+  const config = objectValue(auto.config_json);
+  const declared = objectValue(config.contract_json ?? config.contract);
   const value = (key: string): unknown => declared[key] ?? config[key] ?? null;
   const definitionOfDone = value("definition_of_done");
   return {
@@ -139,12 +140,6 @@ export async function lockActiveAutomation(
   );
   const status = locked.rows[0]?.status ?? "deleted";
   if (status !== "active") throw new AutomationNotActiveError(status);
-}
-
-export function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 function normalizeRiskLevel(value: unknown): string {

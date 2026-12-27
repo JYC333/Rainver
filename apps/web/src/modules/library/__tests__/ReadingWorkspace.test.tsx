@@ -5,7 +5,9 @@ import { MemoryRouter, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReadingItem, ReadingPage } from '@rainver/protocol'
 import ReadingWorkspace, { ReadingPreview } from '../ReadingWorkspace'
-import { readingMethodsApi,sourceGoalsApi,informationDigestsApi } from '../../../api/client'
+import { readingNotesApi } from '../../../api/readingNotes'
+import type { ReactNode } from 'react'
+import { allSpacesApi, readingMethodsApi,sourceGoalsApi,informationDigestsApi,sourcesApi } from '../../../api/client'
 import { useReading } from '../useReading'
 import { ProjectReadingPreference } from '../ReadingPreferences'
 import { readingReturnFor, saveReadingReturn } from '../readingSequence'
@@ -14,23 +16,25 @@ import { readingReturnTo } from '../readingLinks'
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
 
 // Empty guidance has its own source/collection integration coverage.
+vi.mock('../../../api/readingNotes', () => ({ readingNotesApi: { search: vi.fn().mockResolvedValue({ annotations: [], notes: [{ id: 'n1', title: 'My thoughts', updated_at: '2026-12-25T00:00:00Z', open_path: '/knowledge/notes/n1' }], more_notes: false, next_cursor: null }), searchableTexts: vi.fn() } }))
 vi.mock('../ReadingStart', () => ({ ReadingStart: () => <p>No pending recommendations</p> }))
 // The personal briefing panel has its own component and browser coverage.
 vi.mock('../briefing/PersonalBriefingPanel', () => ({ PersonalBriefingPanel: ({ spaceId }: { spaceId: string }) => <section data-testid="personal-briefing">{spaceId}</section> }))
-let space = 'space-a'
+let space: string | null = 'space-a'
 let userId: string | undefined
-vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: space, preferredSpaceId: space, userId }) }))
+let spaces = [{ id: 'space-a', name: 'Space A', type: 'personal', role: 'owner' }]
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: space, preferredSpaceId: space, userId, spaces }), SpaceScope: ({ spaceId, children }: { spaceId: string; children: ReactNode }) => <div data-testid={`scope-${spaceId}`}>{children}</div> }))
 vi.mock('../../../core/spaceNav', async () => {
   const { Link, useNavigate } = await import('react-router-dom')
   return { SpaceLink: Link, useSpaceNavigate: useNavigate }
 })
-vi.mock('../../../api/client', () => ({ readingMethodsApi:{entry:vi.fn().mockResolvedValue({can_manage:true,project_id:null})},sourceGoalsApi:{feedback:vi.fn().mockResolvedValue({applied:true}),list:vi.fn().mockResolvedValue({goals:[]})},informationDigestsApi: { reading: vi.fn(), readingState: vi.fn(), readingPreference: vi.fn(), setReadingPreference: vi.fn() }, projectsApi: { list: vi.fn().mockResolvedValue({ items: [{ id: 'project-a', name: 'Project A' }] }) }, projectMonitoringApi: { state: vi.fn().mockResolvedValue({ active: null, latest_run: null }) } }))
+vi.mock('../../../api/client', () => ({ allSpacesApi: { reading: vi.fn() }, sourcesApi: { removeItem: vi.fn() }, readingMethodsApi:{entry:vi.fn().mockResolvedValue({can_manage:true,project_id:null})},sourceGoalsApi:{feedback:vi.fn().mockResolvedValue({applied:true}),list:vi.fn().mockResolvedValue({goals:[]})},informationDigestsApi: { reading: vi.fn(), readingState: vi.fn(), readingPreference: vi.fn(), setReadingPreference: vi.fn() }, projectsApi: { get: vi.fn().mockResolvedValue({ id: 'project-a', name: 'Project A', current_user_can_write: true }), list: vi.fn().mockResolvedValue({ items: [{ id: 'project-a', name: 'Project A' }] }) }, projectMonitoringApi: { state: vi.fn().mockResolvedValue({ active: null, latest_run: null }) } }))
 const item: ReadingItem = { key: 'server-group', source_item_id: 'article', source_item_ids: ['article','copy'], title: 'A retained recommendation', summary: 'Frozen summary', source_uri: null, occurred_at: '2026-01-01T00:00:00Z', access_level: 'full', reader_origin: 'project', read_status: 'unread', dismissed: false, available_at: '2026-01-02T00:00:00Z', contributions: [{ delivery_id: 'first', source_item_id:'article',kind:'project_initial',project_id:'project-a',project_name:'Project A',digest_id:null,digest_date:null,timezone:null,available_at:'2026-01-02T00:00:00Z',position:0,section:null,summary:null,rationale:'Original initial reason' }, { delivery_id:'daily',source_item_id:'copy',kind:'personal_digest',project_id:null,project_name:null,digest_id:'edition',digest_date:'2026-01-03',timezone:'Asia/Shanghai',available_at:'2026-01-04T00:00:00Z',position:0,section:'interest',summary:null,rationale:'Original daily reason' }], material_links:[], topics:[] }
 const page = (items: ReadingItem[] = [item], next_cursor: string | null = null): ReadingPage => ({ items, total: items.length, next_cursor })
 function deferred<T>() { let resolve!: (v:T) => void; let reject!: (reason: unknown) => void; const promise = new Promise<T>((r, j) => { resolve = r; reject = j }); return { promise, resolve, reject } }
 function QueryLocation() { return <output data-testid="query">{useLocation().search}</output> }
 const ui = (projectId?: string) => <MemoryRouter><ReadingWorkspace projectId={projectId} /><QueryLocation /></MemoryRouter>
-beforeEach(() => { vi.clearAllMocks(); window.sessionStorage.clear(); window.localStorage.clear(); space = 'space-a'; userId='reader-user'; vi.mocked(informationDigestsApi.reading).mockResolvedValue(page()); vi.mocked(informationDigestsApi.readingState).mockResolvedValue({updated:2}); vi.mocked(informationDigestsApi.readingPreference).mockResolvedValue({show_in_my_reading:false}) })
+beforeEach(() => { vi.clearAllMocks(); window.sessionStorage.clear(); window.localStorage.clear(); space = 'space-a'; spaces = [{ id: 'space-a', name: 'Space A', type: 'personal', role: 'owner' }]; userId='reader-user'; vi.mocked(informationDigestsApi.reading).mockResolvedValue(page()); vi.mocked(informationDigestsApi.readingState).mockResolvedValue({updated:2}); vi.mocked(informationDigestsApi.readingPreference).mockResolvedValue({show_in_my_reading:false}) })
 describe('unified reading presentation', () => {
   it('offers the personal briefing above personal Reading only, not in a Project\'s Reading', async () => {
     const personal = render(ui())
@@ -238,10 +242,12 @@ describe('unified reading presentation', () => {
     const checkbox=screen.getByRole('checkbox'); await waitFor(()=>expect(checkbox).toBeEnabled()); fireEvent.click(checkbox)
     await screen.findByRole('alert'); expect(checkbox).not.toBeChecked()
   })
-  it('uses the same bounded pending API for Home', async () => {
+  it('previews the pending items of every Space on Home, each opening in its own', async () => {
+    vi.mocked(allSpacesApi.reading).mockResolvedValueOnce({ ...page(), items: [{ ...item, space_id: 'space-b' }], spaces: [] })
     render(<MemoryRouter><ReadingPreview /></MemoryRouter>)
-    await screen.findByText(item.title)
-    expect(informationDigestsApi.reading).toHaveBeenCalledWith('space-a',expect.objectContaining({view:'pending',limit:3}),undefined,expect.objectContaining({signal:expect.any(AbortSignal)}))
+    expect(await screen.findByRole('link', { name: item.title })).toHaveAttribute('href', '/spaces/space-b/library/items/article?from=project&returnTo=%2Flibrary%2Freading&all=1')
+    expect(allSpacesApi.reading).toHaveBeenCalledWith(expect.objectContaining({view:'pending',limit:3}),expect.objectContaining({signal:expect.any(AbortSignal)}))
+    expect(informationDigestsApi.reading).not.toHaveBeenCalled()
   })
 })
 
@@ -291,7 +297,7 @@ it('keeps the URL and visible results stable during continuous input, then searc
   expect(informationDigestsApi.reading).toHaveBeenLastCalledWith('space-a',expect.objectContaining({q:'machine learning'}),undefined,expect.objectContaining({signal:expect.any(AbortSignal)}))
 })
 it('does not link a summary-only Home preview into Reader', async () => {
-  vi.mocked(informationDigestsApi.reading).mockResolvedValueOnce(page([{...item,access_level:'summary'}]))
+  vi.mocked(allSpacesApi.reading).mockResolvedValueOnce({...page(),items:[{...item,access_level:'summary',space_id:'space-a'}],spaces:[]})
   render(<MemoryRouter><ReadingPreview /></MemoryRouter>)
   await screen.findByText(item.title)
   expect(screen.queryByRole('link',{name:item.title})).not.toBeInTheDocument()
@@ -478,9 +484,21 @@ describe('Stage 3 list controls', () => {
     expect(screen.queryByText(/no longer in this list/)).not.toBeInTheDocument()
   })
 
-  it('labels the list search as a search of this list, not of the text or the document', async () => {
+  it('says what the field searches, and when a PDF is found by its text', async () => {
     render(ui())
-    expect(await screen.findByRole('textbox', { name: 'Search this list’s titles, summaries and sources (not full text)' })).toBeInTheDocument()
+    expect(await screen.findByRole('textbox', { name: 'Search titles, summaries, sources, text, annotations and notes' })).toHaveAccessibleDescription(/words in their text, and annotations and notes\. A PDF is among them once its text was extracted/)
+    expect(readingNotesApi.search).not.toHaveBeenCalled()
+  })
+
+  it.each([['one Space', 'space-a', undefined, ['space-a']], ['every Space', null, undefined, ['space-a', 'space-b']], ['a Project', 'space-a', 'project-a', ['space-a']]] as const)('lists annotations and Notes with the words for %s, also when no document has them', async (_name, at, projectId, asked) => {
+    space = at as string
+    spaces = ['space-a', 'space-b'].map(id => ({ id, name: id, type: 'personal', role: 'owner' }))
+    vi.mocked(informationDigestsApi.reading).mockResolvedValue(page([]))
+    vi.mocked(allSpacesApi.reading).mockResolvedValue({ items: [], total: 0, next_cursor: null, spaces: [] })
+    render(<MemoryRouter initialEntries={['/?q=attention']}><ReadingWorkspace projectId={projectId} /></MemoryRouter>)
+    expect((await screen.findAllByRole('link', { name: 'My thoughts' })).map(link => link.getAttribute('href'))).toEqual(asked.map(id => `/spaces/${id}/knowledge/notes/n1`))
+    expect(vi.mocked(readingNotesApi.search).mock.calls.map(([q, project, , options]) => [q, project, options.spaceId])).toEqual(asked.map(id => ['attention', projectId ?? null, id]))
+    expect(screen.getByRole('button', { name: 'Extract text so it can be searched' })).toBeInTheDocument()
   })
 })
 
@@ -801,3 +819,109 @@ it('does not offer owner feedback when filtering someone else’s topic',async()
  userId='viewer';vi.mocked(sourceGoalsApi.list).mockResolvedValueOnce({goals:[{id:'goal-other',space_id:space,project_id:null,owner_user_id:'other',intent_json:{intent:'Other topic'},status:'running'}]} as never);
  render(<MemoryRouter initialEntries={['/?topic=goal-other']}><ReadingWorkspace/></MemoryRouter>);fireEvent.click(await screen.findByText('Why this is here'));expect(screen.queryByRole('button',{name:'Not relevant'})).not.toBeInTheDocument();
 });
+
+describe('Reading over all Spaces', () => {
+  const inB: ReadingItem & { space_id: string } = { ...item, key: 'b-row', source_item_id: 'article-b', title: 'From the team', space_id: 'space-b' }
+  const inA: ReadingItem & { space_id: string } = { ...item, space_id: 'space-a' }
+  const all = (items: Array<ReadingItem & { space_id: string }>, spacesOut = [{ space_id: 'space-a', status: 'ok' as const, total: 1 }, { space_id: 'space-b', status: 'ok' as const, total: 1 }]) => ({ items, total: items.length, next_cursor: null, spaces: spacesOut })
+  beforeEach(() => {
+    space = null
+    spaces = [{ id: 'space-a', name: 'Research', type: 'personal', role: 'owner' }, { id: 'space-b', name: 'Research', type: 'team', role: 'member' }]
+    vi.mocked(allSpacesApi.reading).mockReset().mockResolvedValue(all([inA, inB]))
+  })
+  it('merges every Space, tells same-named ones apart, and writes a state in the row\'s own Space', async () => {
+    render(ui())
+    const row = (await screen.findByRole('link', { name: 'From the team' })).closest<HTMLElement>('[data-reading-row]')!
+    expect(within(row).getByTitle('Space: Research · Team Space')).toBeInTheDocument()
+    expect(within(row).getByRole('link', { name: 'From the team' })).toHaveAttribute('href', '/spaces/space-b/library/items/article-b?from=project&returnTo=%2Flibrary%2Freading&all=1')
+    fireEvent.click(within(row).getByRole('button', { name: 'Mark read' }))
+    await waitFor(() => expect(informationDigestsApi.readingState).toHaveBeenCalledWith('space-b', 'article-b', { read_status: 'read' }, undefined))
+    expect(informationDigestsApi.reading).not.toHaveBeenCalled()
+  })
+  it('deletes what the person added in the row\'s own Space, and offers it on no other row', async () => {
+    vi.mocked(allSpacesApi.reading).mockResolvedValueOnce(all([inA, { ...inB, deletion: { kind: 'page', project_name: null } }])).mockResolvedValue(all([inA]))
+    render(ui())
+    const row = (await screen.findByRole('link', { name: 'From the team' })).closest<HTMLElement>('[data-reading-row]')!
+    expect(screen.getAllByRole('button', { name: /^Delete / })).toEqual([within(row).getByRole('button', { name: 'Delete From the team' })])
+    fireEvent.click(within(row).getByRole('button', { name: 'Delete From the team' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }))
+    await waitFor(() => expect(sourcesApi.removeItem).toHaveBeenCalledWith('space-b', 'article-b', expect.any(String)))
+    await waitFor(() => expect(row).not.toBeInTheDocument())
+    expect(screen.getByRole('link', { name: item.title })).toBeInTheDocument()
+  })
+  it('names a Space that could not be read instead of passing for the whole', async () => {
+    vi.mocked(allSpacesApi.reading).mockResolvedValue(all([inA], [{ space_id: 'space-a', status: 'ok', total: 1 }, { space_id: 'space-b', status: 'failed' as 'ok', total: 0 }]))
+    render(ui())
+    expect(await screen.findByRole('alert')).toHaveTextContent('Research · Team Space')
+  })
+  it('reads a chosen topic in the one Space it belongs to', async () => {
+    vi.mocked(sourceGoalsApi.list).mockImplementation(async options => ({ goals: options?.spaceId === 'space-b' ? [{ id: 'topic-b', title: 'Batteries', question: 'Batteries', status: 'running', project_id: null }] : [] }) as never)
+    try {
+      render(<MemoryRouter initialEntries={['/library/reading?topic=topic-b']}><ReadingWorkspace /></MemoryRouter>)
+      expect(await screen.findByRole('link', { name: item.title })).toHaveAttribute('href', expect.stringContaining('/spaces/space-b/library/items/article?'))
+      expect(informationDigestsApi.reading).toHaveBeenCalledWith('space-b', expect.objectContaining({ topic: 'topic-b' }), undefined, expect.anything())
+      expect(allSpacesApi.reading).not.toHaveBeenCalled()
+    } finally { vi.mocked(sourceGoalsApi.list).mockResolvedValue({ goals: [] } as never) }
+  })
+  it('starts again from the first page, keeping no old row, when a Space of the list is no longer read', async () => {
+    const restarted = deferred<Awaited<ReturnType<typeof allSpacesApi.reading>>>()
+    vi.mocked(allSpacesApi.reading).mockReset()
+      .mockResolvedValueOnce({ ...all([inA, inB]), next_cursor: 'both' })
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockRejectedValueOnce(new ApiRequestError('changed', 409))
+      .mockReturnValueOnce(restarted.promise)
+    render(ui())
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }))
+    // Only the connection failed: what is shown stays, and the same place is asked for again.
+    await screen.findByRole('alert')
+    expect(screen.getByRole('link', { name: 'From the team' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(allSpacesApi.reading).toHaveBeenCalledTimes(4))
+    expect(vi.mocked(allSpacesApi.reading).mock.calls.map(call => call[0]?.cursor)).toEqual([undefined, 'both', 'both', undefined])
+    expect(screen.queryByRole('link', { name: item.title })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'From the team' })).not.toBeInTheDocument()
+    await act(async () => restarted.resolve(all([inB], [{ space_id: 'space-b', status: 'ok', total: 1 }])))
+    expect(screen.getByRole('link', { name: 'From the team' })).toBeVisible()
+    expect(screen.queryByRole('link', { name: item.title })).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+  it('keeps the same material of two Spaces apart: preview, state, Undo, the way back and the Reader\'s list', async () => {
+    const twin = { ...inB, key: inA.key, summary: 'As the team saved it' }
+    vi.mocked(allSpacesApi.reading).mockResolvedValue(all([inA, twin]))
+    saveReadingReturn({ userId: 'reader-user', spaceId: 'all', returnTo: '/library/reading', key: `space-b~${inA.key}`, loaded: 2 })
+    const warned = vi.spyOn(console, 'error')
+    try {
+      render(ui())
+      const row = (await screen.findByRole('link', { name: 'From the team' })).closest<HTMLElement>('[data-reading-row]')!
+      await waitFor(() => expect(row).toHaveFocus())
+      const preview = screen.getByRole('complementary', { name: 'Preview' })
+      expect(within(preview).getByText('As the team saved it')).toBeInTheDocument()
+      expect(within(preview).getByRole('link')).toHaveAttribute('href', expect.stringContaining('/spaces/space-b/library/items/article-b?'))
+      expect(document.querySelectorAll('[data-preview-selected]')).toHaveLength(1)
+      const undoOf = () => vi.mocked(toast.success).mock.calls.at(-1)![1] as unknown as { action: { onClick: () => Promise<void> } }
+      const first = screen.getByRole('link', { name: item.title }).closest<HTMLElement>('[data-reading-row]')!
+      fireEvent.click(within(first).getByRole('button', { name: 'Mark read' }))
+      await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1))
+      const undoFirst = undoOf()
+      await waitFor(() => expect(within(row).getByRole('button', { name: 'Mark read' })).toBeEnabled())
+      fireEvent.click(within(row).getByRole('button', { name: 'Mark read' }))
+      await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(2))
+      // The second row's change does not end the first row's Undo.
+      await act(async () => { await undoFirst.action.onClick() })
+      expect(vi.mocked(informationDigestsApi.readingState).mock.calls.map(call => [call[0], call[1], call[2].read_status])).toEqual([
+        ['space-a', 'article', 'read'], ['space-b', 'article-b', 'read'], ['space-a', 'article', 'unread'],
+      ])
+      fireEvent.click(await screen.findByRole('link', { name: 'From the team' }))
+      expect(readingReturnFor('reader-user', 'all', '/library/reading')?.key).toBe(`space-b~${inA.key}`)
+      expect(JSON.parse(window.sessionStorage.getItem('rainver:reading-sequence')!).entries).toHaveLength(2)
+      expect(warned.mock.calls.filter(call => String(call[0]).includes('same key'))).toEqual([])
+    } finally { warned.mockRestore() }
+  })
+  it('keeps the neighbours\' Spaces for the Reader and shows each Space its own briefing', async () => {
+    render(ui())
+    fireEvent.click(await screen.findByRole('link', { name: 'From the team' }))
+    expect(readingReturnFor('reader-user', 'all', '/library/reading')?.key).toBe('space-b~b-row')
+    expect(JSON.parse(window.sessionStorage.getItem('rainver:reading-sequence')!).entries.map((entry: { space_id: string }) => entry.space_id)).toEqual(['space-a', 'space-b'])
+    expect(screen.getAllByTestId('personal-briefing').map(panel => panel.textContent)).toEqual(['space-a', 'space-b'])
+  })
+})

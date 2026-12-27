@@ -11,7 +11,7 @@ import {assertProjectReadable} from '../projects/access.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {bodyWithheld} from '../access/contentAccessTypes.js';
 import {readVisibleWorkspaceChanges} from './workspaceReadModel.js';
-import {authorizedWorkspaceChange} from './workspaceOperations.js';
+import { authorizedWorkspaceChange } from "./workspaceChangeAuthority.js";
 
 const ACTIVE_RUN="('queued','running','cancelling','waiting_for_review','waiting_for_dependency')";
 /** Unfinished: an open/owed batch, blocked cleanup, or a branch removed outside Rainver without proof. */

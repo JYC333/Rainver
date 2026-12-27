@@ -5,7 +5,8 @@ import {afterEach, beforeAll, beforeEach, describe, expect, it} from 'vitest';
 import {z} from 'zod';
 import type {PluginOperationId, PluginOperationManifest, RainverPlugin} from '@rainver/protocol';
 import {operationPackageIdentity} from '../src/modules/plugins/packageIdentity.js';
-import {PluginHost} from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
+import type { PluginHost } from "../src/modules/plugins/host/index.js";
 import {registerPluginProposalContributor} from '../src/modules/plugins/proposalContributions.js';
 import {pluginRoleNames, provisionPluginRoles} from '../src/modules/plugins/operationDb.js';
 import {pluginRepository} from '../src/modules/plugins/repository.js';
@@ -13,12 +14,12 @@ import {pluginServiceFor} from '../src/modules/plugins/service.js';
 import {getOfficialPlugin} from '../src/modules/plugins/registry.js';
 import {withTransaction} from '../src/db/tx.js';
 import {withQueryableTransaction} from '../src/modules/routeUtils/common.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {useTestDatabase} from './support/testDatabase.js';
 import {seedRun, seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
-import {runsModule} from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {PgProposalApplyService} from '../src/modules/proposals/applyService.js';
 import {CliAgentToolTransport} from '../src/modules/runs/cliToolTransport.js';
@@ -31,7 +32,7 @@ import {operationRuntime} from '../src/modules/systemActions/operations/runtime.
 import {waitForBlockedBy, waitForLockWaiter} from './support/lockWait.js';
 import {pruneOperationRequests} from '../src/modules/systemActions/operations/retention.js';
 import {operationProposalDecisionHooks} from '../src/modules/systemActions/operations/approvals.js';
-import {pluginOperations} from '../src/modules/plugins/operationRegistry.js';
+import {pluginOperations} from '../src/modules/plugins/registry.js';
 import {PgSessionRepository} from '../src/modules/sessions/repository.js';
 import {RoomRosterService} from '../src/modules/rooms/rosterService.js';
 import {RoomService} from '../src/modules/rooms/service.js';
@@ -112,7 +113,7 @@ beforeEach(async () => {
   await addPerson(viewer, 'viewer');
   config = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
   app = buildModuleServer(config, [systemActionsModule, runsModule]);
-  host = new PluginHost([plugin]);
+  host = createPluginHost([plugin]);
   host.activate(app, config);
   await app.ready();
   await pluginRepository.upsertInstall(db.pool, {pluginId: pid, installedVersion: '1.0.0', source: 'local', manifest: {operation_api: 1, operation_contract: operationPackageIdentity(plugin)}, actorUserId: owner});
@@ -473,29 +474,6 @@ describe('Project-level plugin binding', () => {
     } finally {
       await bareApp.close();
     }
-  });
-
-  it('the proposal origin migration backfills the origin marker from retained requests and the approval payload, never a legacy Proposal', async () => {
-    await bind(projectA);
-    const retained = (await action(proposeId, {project_id: projectA, key: 'retained'})).json().proposal_id as string;
-    const pruned = (await action(proposeId, {project_id: projectA, key: 'pruned'})).json().proposal_id as string;
-    // Identified by its retained request alone: its payload no longer has the approval shape.
-    const requestOnly = (await action(proposeId, {project_id: projectA, key: 'request-only'})).json().proposal_id as string;
-    const legacy = randomUUID();
-    await db.pool.query(`INSERT INTO proposals (id,space_id,proposal_type,status,risk_level,urgency,title,payload_json,created_at,updated_at,created_by_user_id,owner_user_id)
-      VALUES ($1,$2,'finance_ledger.post_directive','accepted','low','normal','Legacy',$3::jsonb,now(),now(),$4,$4)`, [legacy, space, JSON.stringify({book_id: 'b', directive_id: 'd', requester: {}}), owner]);
-    const migration = readFileSync(join(import.meta.dirname, '../migrations/0020_gmail_integration.sql'), 'utf8');
-    const backfill = migration.match(/^UPDATE "proposals" p SET "operation_request_linked" = true\b[\s\S]*?;/m)?.[0];
-    if (!backfill) throw new Error('The consolidated migration is missing the proposal origin backfill');
-    const marked = await withTransaction(db.pool, async tx => {
-      await tx.query('DELETE FROM operation_idempotency WHERE proposal_id=$1', [pruned]);
-      await tx.query(`UPDATE proposals SET payload_json=payload_json - 'requester' WHERE id=$1`, [requestOnly]);
-      await tx.query('UPDATE proposals SET operation_request_linked=false WHERE id = ANY($1)', [[retained, pruned, requestOnly, legacy]]);
-      await tx.query(backfill);
-      const rows = (await tx.query<{id: string; operation_request_linked: boolean}>('SELECT id,operation_request_linked FROM proposals WHERE id = ANY($1)', [[retained, pruned, requestOnly, legacy]])).rows;
-      return Object.fromEntries(rows.map(r => [r.id, r.operation_request_linked]));
-    });
-    expect(marked).toEqual({[retained]: true, [pruned]: true, [requestOnly]: true, [legacy]: false});
   });
 
   it('a shared result is released only while every reader of its audience still reads the Project', async () => {

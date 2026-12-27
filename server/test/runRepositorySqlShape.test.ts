@@ -1,3 +1,4 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION } from "@rainver/protocol";
 import { describe, expect, it } from "vitest";
 import { ROOM_CONVERSATION_TOOL_ALLOWANCE, conversationToolGrantInput } from "../src/modules/systemActions/scenarioToolAllowance.js";
@@ -6,9 +7,14 @@ import {
   type Queryable,
   type QueryResult,
   type RunRecord,
+  type VisibleRunRecord,
 } from "../src/modules/runs/repository.js";
 
 class RunCreateSqlShapeDb implements Queryable {
+  constructor() {
+    composeDatabaseReadPort(this);
+  }
+
   readonly calls: Array<{ sql: string; params: readonly unknown[] }> = [];
 
   async query<Row = Record<string, unknown>>(
@@ -16,14 +22,6 @@ class RunCreateSqlShapeDb implements Queryable {
     params: readonly unknown[] = [],
   ): Promise<QueryResult<Row>> {
     this.calls.push({ sql, params });
-    // A parent Run must be visible to the creator: the Room probe and the
-    // Run's content decision. Both read `runs`, so they answer first.
-    if (sql.includes("AS allowed")) {
-      return { rows: [{ allowed: true }] as Row[], rowCount: 1 };
-    }
-    if (sql.includes("FROM runs content_resource")) {
-      return { rows: [{ effective_access_level: "full" }] as Row[], rowCount: 1 };
-    }
     if (sql.includes("FROM agents")) {
       return {
         rows: [{
@@ -63,8 +61,10 @@ class RunCreateSqlShapeDb implements Queryable {
       };
     }
     if (sql.includes("FROM runs")) {
-      const row: Partial<RunRecord> = {
-        id: String(params[1] ?? "run-root"),
+      // Readable in full by whoever asks: a parent Run must be visible to the creator (`getVisibleRuns`, by a set of ids).
+      const row: Partial<VisibleRunRecord> = {
+        id: String([params[1]].flat()[0] ?? "run-root"),
+        effective_access_level: "full",
         space_id: "space-1",
         agent_id: "agent-1",
         agent_version_id: "version-1",

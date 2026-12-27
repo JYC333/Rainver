@@ -4,13 +4,13 @@ import { useTestDatabase } from "./support/testDatabase.js";
 import { seedSpaceOwnerProject, seedAgentWithVersion } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
 import * as poolModule from "../src/db/pool.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig } from "./support/runtimeConfig.js";
 import { JobHandlerRegistry, type JobEnvelopeForHandler } from "../src/modules/jobs/handlerRegistry.js";
 import { registerResearchOperationCancelHandler } from "../src/modules/projectResearch/pipeline/researchOperationCancelJob.js";
 import { insertResearchWorkflowFixture } from "./support/researchWorkflow.js";
 import { RESEARCH_OPERATION_CANCEL_JOB } from "../src/modules/projectResearch/researchOperationCancel.js";
 import { workflowExecutionOutcomeHandlerRegistry } from "../src/modules/automations/workflowExecutionOutcomeRegistry.js";
-import { registerResearchPassExecutionHandlers } from "../src/modules/projectResearch/researchPassExecution.js";
+import { registerProjectResearchExecutionHandlers } from "../src/modules/projectResearch/executionRegistration.js";
 
 // Real-Postgres coverage for the process half of the research cancel. The
 // service half only writes "cancelled" and enqueues; this handler is what
@@ -190,7 +190,7 @@ async function runHandler(operationId = OPERATION): Promise<Record<string, unkno
   const registry = new JobHandlerRegistry();
   registerResearchOperationCancelHandler(
     registry,
-    loadConfig({ SERVER_DATABASE_URL: db.connectionUri }),
+    loadRuntimeConfig({ SERVER_DATABASE_URL: db.connectionUri }),
   );
   const handler = registry.get(RESEARCH_OPERATION_CANCEL_JOB);
   expect(handler).toBeDefined();
@@ -339,7 +339,7 @@ describe("research_operation_cancel job (real Postgres)", () => {
     );
     const execution = await seedExecution(OTHER_OPERATION, "cancelled");
     await db.pool.query(`UPDATE project_operations SET current_execution_id=$2 WHERE id=$1`, [OTHER_OPERATION, execution]);
-    registerResearchPassExecutionHandlers();
+    registerProjectResearchExecutionHandlers();
     const handler = workflowExecutionOutcomeHandlerRegistry.get("project_research.reconcile_pass");
     expect(handler).not.toBeNull();
 

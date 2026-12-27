@@ -1,4 +1,4 @@
-import { createDefaultConversationContinuationRegistry } from "./continuationRegistry.js";
+import { proposalContinuations } from "./applyRuntime.js";
 import type { SystemActionId } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
@@ -27,7 +27,7 @@ import { PgProposalApplyService } from "./applyService.js";
  *   be decided from it. The person is looking at the thing they are deciding;
  *   a proposal from elsewhere is decided where it was made.
  * - **Never an owner-only card.** A Gmail card (`OWNER_ONLY_PROPOSAL_TYPES`:
- *   a monitor, a digest, a private check) is decided by its owner directly on
+ *   a monitor, a digest, a setup or read delegation) is decided by its owner directly on
  *   it. Neither action lists, names or decides one — not even its id or title
  *   (which names the mailbox) reaches the Run — and the apply service refuses
  *   one carried here anyway (`assertOwnerCardDecision`).
@@ -141,7 +141,7 @@ export function registerProposalDecisionExecutor(
     const status = actual?.status ?? "pending";
     const effective = actual && actual.status === (body.decision === "accept" ? "accepted" : "rejected");
     const continuation = effective
-      ? await createDefaultConversationContinuationRegistry().resolve(pool, { ...actual, status: actual.status as "accepted" | "rejected" })
+      ? await proposalContinuations(config).resolve(pool, { ...actual, status: actual.status as "accepted" | "rejected" })
       : null;
     const outcome = { proposal_id: body.proposal_id, status, decided_by: userId, via: "room_instruction" };
     return {

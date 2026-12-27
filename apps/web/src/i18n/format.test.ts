@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import i18n from './index'
-import { formatBytes, formatConversationTimestamp, formatDate, formatDateTime, formatNumber, formatRelativeTime, formatTime } from './format'
+import { formatBytes, formatConversationTimestamp, formatDate, formatDateParts, formatDateTime, formatNumber, formatRelativeTime, formatTime } from './format'
 
-afterEach(async () => { await i18n.changeLanguage('en') })
+// Node re-reads TZ when process.env.TZ is assigned, which is what stubEnv does.
+afterEach(async () => { vi.unstubAllEnvs(); await i18n.changeLanguage('en') })
 
 describe('locale-aware formatting', () => {
   it('writes the same moment in the current UI locale, without changing its day', async () => {
@@ -30,6 +31,45 @@ describe('locale-aware formatting', () => {
     await i18n.changeLanguage('zh-CN')
     const yesterday = new Date(2026, 10, 24, 23, 55)
     expect(formatConversationTimestamp(yesterday, now)).toBe(`昨天 · ${formatTime(yesterday)}`)
+  })
+
+  it('writes every moment of the reader as Intl does in their zone, summer time and odd offsets included', async () => {
+    const moments = ['2026-03-08T06:59:59.999Z', '2026-03-08T07:00:00Z', '2026-11-01T05:30:00Z', '2026-11-01T06:30:00Z', '1901-12-13T20:45:52Z', '0099-05-01T12:00:00Z', '2026-12-31T23:59:59Z']
+    for (const zone of ['America/New_York', 'Asia/Shanghai', 'Asia/Kathmandu', 'Australia/Lord_Howe']) {
+      vi.stubEnv('TZ', zone)
+      for (const locale of ['en', 'zh-CN']) {
+        await i18n.changeLanguage(locale)
+        for (const moment of moments) {
+          const fresh = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(locale, options).format(new Date(moment))
+          expect(formatDateTime(moment)).toBe(fresh({ dateStyle: 'medium', timeStyle: 'short' }))
+          expect(formatDateTime(moment, { timeStyle: 'medium' })).toBe(fresh({ dateStyle: 'medium', timeStyle: 'medium' }))
+          expect(formatDate(moment)).toBe(fresh({ dateStyle: 'medium' }))
+          expect(formatTime(moment)).toBe(fresh({ timeStyle: 'short' }))
+          for (const parts of [{ weekday: 'long', month: 'short', day: 'numeric' }, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset' }] as const) {
+            expect(formatDateParts(moment, parts)).toBe(fresh(parts))
+          }
+        }
+      }
+    }
+  })
+
+  it('follows the reader to another time zone while the page stays open', () => {
+    const moment = '2026-10-14T20:30:00Z'
+    const now = new Date('2026-10-14T21:00:00Z')
+    vi.stubEnv('TZ', 'Asia/Shanghai')
+    expect([formatDateTime(moment), formatTime(moment), formatConversationTimestamp(moment, now)])
+      .toEqual(['Oct 15, 2026, 4:30 AM', '4:30 AM', '4:30 AM'])
+    vi.stubEnv('TZ', 'America/New_York')
+    expect([formatDateTime(moment), formatTime(moment), formatConversationTimestamp(moment, now)])
+      .toEqual(['Oct 14, 2026, 4:30 PM', '4:30 PM', '4:30 PM'])
+    // A stored zone is the value's own and does not move with the reader.
+    expect(formatDateTime(moment, { timeZone: 'Asia/Shanghai' })).toBe('Oct 15, 2026, 4:30 AM')
+  })
+
+  it('writes the right zone however many stored zones were written before', () => {
+    const zones = (Intl as unknown as { supportedValuesOf: (key: string) => string[] }).supportedValuesOf('timeZone')
+    const text = (timeZone: string) => new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short', timeZone }).format(new Date('2026-07-01T12:00:00Z'))
+    for (const zone of [...zones, ...zones]) expect(formatDateTime('2026-07-01T12:00:00Z', { timeZone: zone })).toBe(text(zone))
   })
 
   it.each([

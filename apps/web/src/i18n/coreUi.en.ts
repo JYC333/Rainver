@@ -128,6 +128,7 @@ export const coreUiEn = {
         user_edit: 'You',
         ai_monitoring: 'AI · monitoring',
         ai_adhoc: 'AI · assistant',
+        ai_work_docs: 'AI · work documents',
         seed: 'Created',
         rollback: 'Rollback',
       },

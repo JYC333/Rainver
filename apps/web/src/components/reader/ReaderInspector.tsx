@@ -1,10 +1,9 @@
 import { useAppTranslation } from '../../i18n'
-import { useState, type RefObject } from 'react'
+import { useState, type ReactNode, type RefObject } from 'react'
 import { toast } from 'sonner'
 import { readerApi } from '../../api/client'
 import { errMsg } from '../../lib/utils'
-import type { ReaderAnnotation, ReaderCommentThread } from '../../types/api'
-import type { TextSelection } from '../../components/editor/ReadOnlyTiptapReader'
+import type { ReaderCommentThread } from '../../types/api'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
 import { Card } from '../../components/ui/card'
@@ -12,25 +11,36 @@ import { Input } from '../../components/ui/input'
 import { Textarea } from '../../components/ui/textarea'
 import {
   X, MessageSquare, Bookmark, Quote, Highlighter,
-  Lock, Globe, Lightbulb, Brain, Trash2, Copy,
+  Lock, Globe, Lightbulb, Brain, Trash2, Copy, SquareDashed,
 } from 'lucide-react'
+import { AiGenerated } from './AiGenerated'
 import { copyText } from './readerClipboard'
-import { annotationCountsByType, openThreadCount, type ReaderAnnotationsStatus, type ReaderAnnotationType, type ReaderThreadsStatus } from './readerModel'
+import { annotationCountsByType, openThreadCount, type InspectorEntry, type ReaderAnnotationsStatus, type ReaderThreadsStatus } from './readerModel'
 
-const TYPE_ICONS: Record<ReaderAnnotationType, typeof Highlighter> = {
+const TYPE_ICONS: Record<InspectorEntry['type'], typeof Highlighter> = {
   highlight: Highlighter,
   comment: MessageSquare,
   excerpt: Quote,
   bookmark: Bookmark,
+  area: SquareDashed,
 }
 
+/** What the selected annotation can do here is what has a handler: an action without one is not drawn. */
 interface ReaderInspectorProps {
   /** Active annotations in document order. */
-  annotations: ReaderAnnotation[]
+  annotations: InspectorEntry[]
   /** Loading/failure of the annotation list; the counts and notebook are not shown as empty meanwhile. */
   annotationsStatus?: ReaderAnnotationsStatus
-  selection: TextSelection | null
-  selectedAnnotation: ReaderAnnotation | null
+  selection: { quoteText: string } | null
+  /** What can be made of a selection, in words. */
+  selectionHint?: string
+  selectedAnnotation: InspectorEntry | null
+  /** Further controls of the selected annotation. */
+  selectedTools?: ReactNode
+  /** Controls for the document as a whole, beside the panel's title. */
+  documentTools?: ReactNode
+  /** What there is to know before the list. */
+  notices?: ReactNode
   threads: ReaderCommentThread[]
   /** Loading/failure of the selected annotation's threads; never shown as "no comments". */
   threadsStatus?: ReaderThreadsStatus
@@ -45,26 +55,37 @@ interface ReaderInspectorProps {
   commentDraft: string
   onCommentDraftChange: (value: string) => void
   commentPending: boolean
-  onSubmitComment: () => void
-  onSelectAnnotation: (annotation: ReaderAnnotation) => void
+  /** Absent where the selected annotation takes no comments. */
+  onSubmitComment?: () => void
+  /** The writer's name; without this the comment names the account's id. */
+  commentAuthor?: (userId: string) => string
+  onSelectAnnotation: (annotationId: string) => void
   /** Archives on the server; the workspace decides whether the list may still change. */
-  onArchiveAnnotation: (annotationId: string) => Promise<void>
-  onAdjustRange?: (annotation: ReaderAnnotation) => void
+  onArchiveAnnotation?: (annotationId: string) => Promise<void>
+  onAdjustRange?: (annotationId: string) => void
+  /** Whether evidence, knowledge and memory can be made from an annotation here. */
+  derives?: boolean
   /** Resolves or reopens a thread of the selected annotation; the workspace coordinates it with other writes. */
   onSetThreadStatus: (threadId: string, status: 'open' | 'resolved') => Promise<void>
+  /** Whose threads the person may resolve; all without it. */
+  maySetThreadStatus?: (thread: ReaderCommentThread) => boolean
   onClose: () => void
   /** Laid over the text because the Reader is too narrow to dock it beside. */
   overlay?: boolean
 }
 
 /** Notebook filters: every annotation, one type, or those not placed in this version. */
-type NotebookFilter = 'all' | ReaderAnnotationType | 'unlocated'
+type NotebookFilter = 'all' | InspectorEntry['type'] | 'unlocated'
 
 export function ReaderInspector({
   annotations,
   annotationsStatus,
   selection,
+  selectionHint,
   selectedAnnotation,
+  selectedTools,
+  documentTools,
+  notices,
   threads,
   threadsStatus,
   draftAnnotationIds,
@@ -76,10 +97,13 @@ export function ReaderInspector({
   onCommentDraftChange,
   commentPending,
   onSubmitComment,
+  commentAuthor = userId => userId,
   onSelectAnnotation,
   onArchiveAnnotation,
   onAdjustRange,
+  derives = false,
   onSetThreadStatus,
+  maySetThreadStatus = () => true,
   onClose,
   overlay = false,
 }: ReaderInspectorProps) {
@@ -95,16 +119,16 @@ export function ReaderInspector({
   const counts = annotationCountsByType(annotations)
   const filters: Array<{ value: NotebookFilter; count: number }> = [
     { value: 'all', count: annotations.length },
-    ...(['highlight', 'comment', 'excerpt', 'bookmark'] as const).map(value => ({ value, count: counts[value] })).filter(item => item.count > 0),
+    ...(['highlight', 'comment', 'excerpt', 'area', 'bookmark'] as const).map(value => ({ value, count: counts[value] })).filter(item => item.count > 0),
     ...(unlocatedCount > 0 ? [{ value: 'unlocated' as const, count: unlocatedCount }] : []),
   ]
   // A filter whose annotations are all gone falls back to everything.
   const activeFilter = filters.some(item => item.value === filter) ? filter : 'all'
-  const shown = annotations.filter(item => activeFilter === 'all' || (activeFilter === 'unlocated' ? unlocatedAnnotationIds?.has(item.id) : item.annotation_type === activeFilter))
+  const shown = annotations.filter(item => activeFilter === 'all' || (activeFilter === 'unlocated' ? unlocatedAnnotationIds?.has(item.id) : item.type === activeFilter))
   const openThreads = openThreadCount(threads)
 
   async function archiveAnnotation() {
-    if (!selectedAnnotation) return
+    if (!selectedAnnotation || !onArchiveAnnotation) return
     setArchiving(true)
     try {
       // The workspace confirms the removal and offers Undo.
@@ -155,10 +179,9 @@ export function ReaderInspector({
   }
 
   return (
-    <aside className={`reader-inspector${overlay ? ' reader-inspector-overlay' : ''} border-l border-border bg-background flex flex-col h-full overflow-y-auto`} aria-label={t('reading.inspectorRegion')}>
-      {/* Sticky so the drawer can always be closed; keeps the mobile close
-          control clear of Shell’s floating capture action. */}
-      <div className="sticky top-0 z-10 flex items-center justify-between bg-background pl-3 pr-20 md:pr-3 py-2 border-b border-border shrink-0">
+    <aside tabIndex={-1} className={`reader-inspector${overlay ? ' reader-inspector-overlay' : ''} border-l border-border bg-background flex flex-col h-full outline-none`} aria-label={t('reading.inspectorRegion')}>
+      {/* Outside what scrolls, so the drawer can always be closed. */}
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border shrink-0">
         <div className="min-w-0">
           <p className="text-sm font-medium">{t('reading.inspector')}</p>
           <p className="text-xs text-muted-foreground">
@@ -166,11 +189,15 @@ export function ReaderInspector({
             {selectedAnnotation && <> · {t('reading.openThreadCount', { count: openThreads })}</>}
           </p>
         </div>
-        <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label={t('reading.closeInspector')}>
-          <X className="size-4" />
-        </Button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {documentTools}
+          <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label={t('reading.closeInspector')}>
+            <X className="size-4" />
+          </Button>
+        </div>
       </div>
 
+      <div className="reader-inspector-body">
       {/* Current selection */}
       {selection && !selectedAnnotation && (
         <section className="p-3 space-y-2 border-b border-border" aria-label={t('reading.currentSelection')}>
@@ -185,7 +212,7 @@ export function ReaderInspector({
             onChange={(e) => onCreateLabelChange(e.target.value)}
           />
           <p className="text-xs text-muted-foreground">
-            {t('reading.selectionHint')}
+            {selectionHint ?? t('reading.selectionHint')}
           </p>
         </section>
       )}
@@ -196,44 +223,48 @@ export function ReaderInspector({
           <div className="flex items-start justify-between gap-2">
             <div className="space-y-1 min-w-0">
               <div className="flex gap-1 flex-wrap">
-                <Badge variant="outline" className="text-xs">{t(`reading.${selectedAnnotation.annotation_type}`)}</Badge>
+                <Badge variant="outline" className="text-xs">{t(`reading.${selectedAnnotation.type}`)}</Badge>
                 <Badge variant={selectedAnnotation.visibility === 'private' ? 'secondary' : 'default'} className="text-xs">
                   {selectedAnnotation.visibility === 'private' ? <Lock className="size-2.5 mr-0.5" /> : <Globe className="size-2.5 mr-0.5" />}
-                  {t(`reading.visibility_${selectedAnnotation.visibility}`, { defaultValue: selectedAnnotation.visibility })}
+                  {selectedAnnotation.audience ?? t(`reading.visibility_${selectedAnnotation.visibility}`, { defaultValue: selectedAnnotation.visibility })}
                 </Badge>
-                {selectedAnnotation.anchor_state === 'unverified' && (
+                {selectedAnnotation.unverified && (
                   <Badge variant="destructive" className="text-xs">{t('reading.unverifiedAnchor')}</Badge>
                 )}
               </div>
+              {(selectedAnnotation.place || selectedAnnotation.author || selectedAnnotation.generated) && (
+                <p className="text-xs text-muted-foreground">{[selectedAnnotation.place, selectedAnnotation.author, selectedAnnotation.generated && t('reading.aiGenerated')].filter(Boolean).join(' · ')}</p>
+              )}
               {selectedAnnotation.label && (
                 <p className="text-xs font-medium">{selectedAnnotation.label}</p>
               )}
             </div>
             <div className="flex shrink-0 gap-0.5">
-              {onAdjustRange && <Button variant="ghost" size="sm" onClick={() => onAdjustRange(selectedAnnotation)}>{t('reading.adjustRange')}</Button>}
-              <Button variant="ghost" size="icon-sm" aria-label={t('reading.copyQuote')} title={t('reading.copyQuote')}
-                onClick={() => void copyText(selectedAnnotation.quote_text).then(ok => ok ? toast.success(t('reading.copied')) : toast.error(t('reading.copyFailed')))}>
+              {onAdjustRange && <Button variant="ghost" size="sm" onClick={() => onAdjustRange(selectedAnnotation.id)}>{t('reading.adjustRange')}</Button>}
+              {selectedAnnotation.quote && <Button variant="ghost" size="icon-sm" aria-label={t('reading.copyQuote')} title={t('reading.copyQuote')}
+                onClick={() => void copyText(selectedAnnotation.quote).then(ok => ok ? toast.success(t('reading.copied')) : toast.error(t('reading.copyFailed')))}>
                 <Copy className="size-3" />
-              </Button>
-              <Button
+              </Button>}
+              {onArchiveAnnotation && <Button
                 variant="ghost" size="icon-sm"
                 onClick={archiveAnnotation} disabled={archiving}
                 aria-label={t('reading.removeAnnotation')} title={t('reading.removeAnnotation')}
               >
                 <Trash2 className="size-3" />
-              </Button>
+              </Button>}
             </div>
           </div>
 
-          <blockquote className="text-xs italic border-l-2 border-border pl-2 text-muted-foreground line-clamp-4">
-            {selectedAnnotation.quote_text}
-          </blockquote>
+          {selectedAnnotation.quote && <blockquote className="text-xs italic border-l-2 border-border pl-2 text-muted-foreground max-h-48 overflow-y-auto">
+            {selectedAnnotation.quote}
+          </blockquote>}
+          {selectedTools}
           {unlocatedAnnotationIds?.has(selectedAnnotation.id) && (
             <p className="text-xs text-muted-foreground">{t('reading.unlocatedDetail')}</p>
           )}
 
           {/* Comments */}
-          <div className="space-y-2">
+          {onSubmitComment && <div className="space-y-2">
             <p className="text-xs font-medium text-muted-foreground">{t('reading.comments')}</p>
             {threadsStatus?.state === 'loading' && (
               <p role="status" className="text-xs text-muted-foreground">{t('reading.commentsLoading')}</p>
@@ -253,11 +284,11 @@ export function ReaderInspector({
                 <div className="flex items-center justify-between">
                   <Badge variant="outline" className="text-xs">{t(`reading.thread_${thread.status}`)}</Badge>
                   <div className="flex gap-1">
-                    {thread.status === 'open' && (
+                    {thread.status === 'open' && maySetThreadStatus(thread) && (
                       <Button variant="ghost" size="sm" disabled={threadPending[thread.id]}
                         onClick={() => setThreadStatus(thread.id, 'resolved')}>{t('reading.resolve')}</Button>
                     )}
-                    {thread.status === 'resolved' && (
+                    {thread.status === 'resolved' && maySetThreadStatus(thread) && (
                       <Button variant="ghost" size="sm" disabled={threadPending[thread.id]}
                         onClick={() => setThreadStatus(thread.id, 'open')}>{t('reading.reopen')}</Button>
                     )}
@@ -265,7 +296,7 @@ export function ReaderInspector({
                 </div>
                 {thread.comments.map((c) => (
                   <div key={c.id} className="text-xs space-y-0.5">
-                    <p className="font-medium text-muted-foreground truncate">{c.created_by_user_id}</p>
+                    <p className="flex flex-wrap items-center gap-x-2 font-medium text-muted-foreground"><span className="min-w-0 truncate">{commentAuthor(c.created_by_user_id)}</span>{c.origin === 'agent' && <AiGenerated />}</p>
                     <p className="whitespace-pre-wrap">{c.body}</p>
                   </div>
                 ))}
@@ -290,10 +321,10 @@ export function ReaderInspector({
                 <Button size="sm" variant="ghost" onClick={() => onCommentDraftChange('')}>{t('reading.discardDraft')}</Button>
               )}
             </div>
-          </div>
+          </div>}
 
           {/* Downstream actions */}
-          <div className="space-y-1">
+          {derives && <div className="space-y-1">
             <p className="text-xs font-medium text-muted-foreground">{t('reading.actions')}</p>
             <p className="text-xs text-muted-foreground">{t('reading.actionsHint')}</p>
             <div className="flex flex-col gap-1">
@@ -316,13 +347,14 @@ export function ReaderInspector({
                 <Brain className="size-3 mr-1.5" />{t('reading.proposeMemory')}
               </Button>
             </div>
-          </div>
+          </div>}
         </section>
       )}
 
       {/* Notebook */}
       <section className="p-3 space-y-1 flex-1" aria-label={t('reading.notebookRegion')}>
         <p className="text-xs font-medium text-muted-foreground pb-1">{t('reading.notebook')}</p>
+        {notices}
         {draftCount > 0 && (
           <p role="status" className="text-xs text-primary">{t('reading.unsentComments', { count: draftCount })}</p>
         )}
@@ -354,22 +386,24 @@ export function ReaderInspector({
           </div>
         )}
         {shown.map((ann) => {
-          const Icon = TYPE_ICONS[ann.annotation_type]
+          const Icon = TYPE_ICONS[ann.type]
           const isSelected = ann.id === selectedAnnotation?.id
           return (
             <button
               key={ann.id}
               type="button"
-              onClick={() => onSelectAnnotation(ann)}
+              onClick={() => onSelectAnnotation(ann.id)}
               className={`w-full text-left rounded-md border p-2 space-y-1 hover:bg-accent/50 transition-colors ${isSelected ? 'border-primary bg-accent/40' : 'border-transparent'}`}
             >
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Icon className="size-3 shrink-0" />
-                <span>{t(`reading.${ann.annotation_type}`)}</span>
+                <span>{t(`reading.${ann.type}`)}</span>
+                {ann.color && <span className="annotation-swatch size-2.5 shrink-0" data-color={ann.color}><span className="sr-only">{t(`reading.color_${ann.color}`)}</span></span>}
+                {ann.place && <span className="truncate">{ann.place}</span>}
                 {ann.visibility === 'private'
                   ? <Lock className="size-2.5 shrink-0" />
                   : <Globe className="size-2.5 shrink-0" />}
-                {ann.anchor_state === 'unverified' && (
+                {ann.unverified && (
                   <Badge variant="destructive" className="text-xs px-1 py-0">{t('reading.unverified')}</Badge>
                 )}
                 {unlocatedAnnotationIds?.has(ann.id) && (
@@ -378,16 +412,20 @@ export function ReaderInspector({
                 {draftAnnotationIds?.has(ann.id) && (
                   <Badge variant="outline" className="text-xs px-1 py-0">{t('reading.unsentDraft')}</Badge>
                 )}
+                {!!ann.comments && <span className="ml-auto flex shrink-0 items-center gap-0.5" title={t('reading.commentCount', { count: ann.comments })}>
+                  <MessageSquare className="size-3" aria-hidden /><span aria-hidden>{ann.comments}</span><span className="sr-only">{t('reading.commentCount', { count: ann.comments })}</span>
+                </span>}
               </div>
-              <p className="text-xs line-clamp-2">{ann.quote_text}</p>
-              {ann.label && <p className="text-xs text-muted-foreground truncate">{ann.label}</p>}
+              {ann.quote && <p className="text-xs line-clamp-2">{ann.quote}</p>}
+              {(ann.label || ann.author || ann.generated) && <p className="text-xs text-muted-foreground truncate">{[ann.generated && t('reading.aiGenerated'), ann.author, ann.label].filter(Boolean).join(' · ')}</p>}
             </button>
           )
         })}
         <p className="sr-only" data-testid="annotation-type-counts">
-          {t('reading.typeCounts', { highlights: counts.highlight, comments: counts.comment, excerpts: counts.excerpt, bookmarks: counts.bookmark })}
+          {t('reading.typeCounts', { highlights: counts.highlight, comments: counts.comment, excerpts: counts.excerpt, bookmarks: counts.bookmark, areas: counts.area })}
         </p>
       </section>
+      </div>
     </aside>
   )
 }

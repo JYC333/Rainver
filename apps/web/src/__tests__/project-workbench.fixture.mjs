@@ -111,7 +111,7 @@ export async function mockWorkbench(page, locale, options = {}) {
     const answer = () => {
       if (path === '/me') return user
       if (path === '/me/spaces') return [space]
-      if (path === '/plugins/effective') return options.plugins ?? { plugins: {} }
+      if (path === '/me/plugins/effective') return { spaces: options.plugins ? [{ space_id: space.id, plugins: options.plugins }] : [] }
       if (path === '/projects') return pageOf(Object.values(all))
       if (path === '/calendar/events') return { items: Object.values(data).flatMap(item => item.events ?? []), next_cursor: null, next_offset: null }
       if (path === '/calendar/application-tasks') return { items: [] }
@@ -124,9 +124,13 @@ export async function mockWorkbench(page, locale, options = {}) {
         status: 'active', created_at: at(-30), updated_at: at(0), archived_at: null, is_mainline: true, roster_revision: 1 }
       const sessions = content.conversations.map(item => ({ space_id: space.id, project_id: project.id, project_folder_id: null, room_id: room.id, status: 'active', created_at: at(-5), updated_at: item.last_message_at, ...item }))
       switch (found[2]) {
-        case '/overview': return { project, ...content.overview }
+        // As the server does, an item about a Task carries that Task's date and Runs.
+        case '/overview': return { project, ...content.overview, attention: content.overview.attention.map(item => {
+          const task = item.source_type === 'task' && content.cards.find(card => card.id === item.source_id)
+          return task ? { ...item, due_at: task.due_at, due_date_only: task.due_date_only, active_run_count: task.active_run_count } : item
+        }) }
         case '/board': return { project: { id: project.id, name: project.name }, columns: columns.map(([key, label]) => ({ key, board_id: 'board', status_key: key, label, wip_limit: null, count: content.cards.filter(item => item.column_key === key).length })),
-          columns_revision: 'r1', cards: url.searchParams.get('view') === 'pulse' ? content.cards.filter(item => item.status === 'in_progress') : content.cards,
+          columns_revision: 'r1', cards: { pulse: content.cards.filter(item => item.status === 'in_progress'), ahead: content.cards.filter(item => item.status !== 'done') }[url.searchParams.get('view')] ?? content.cards,
           viewer_user_id: user.id, viewer_can_write: project.current_user_can_write, filters: { all: content.cards.length, mine: 0, agent_held: 0, needs_me: 0 } }
         case '/updates': return { items: content.updates, next_cursor: null, viewer_can_write: project.current_user_can_write }
         case '/mainline-room': return { room, joined: false, viewer_can_write: project.current_user_can_write }

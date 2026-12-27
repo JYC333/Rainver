@@ -2,7 +2,7 @@ import { pgTable, index, unique, uniqueIndex, check, foreignKey, varchar, text, 
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { sourceConnections, sourceItems } from "./sources.js";
+import { sourceConnections, sourceItems } from "./coreSchemaTables.js";
 import { researchQueryAttempts } from "./research.js";
 
 export const sourceChannels = pgTable("source_channels", {

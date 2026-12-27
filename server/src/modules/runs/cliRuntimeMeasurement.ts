@@ -2,6 +2,7 @@ import type {
   CanonicalModelUsage,
   CanonicalUsage,
 } from "@rainver/protocol";
+import { nonNegativeInteger } from "../routeUtils/values.js";
 
 export interface CliRuntimeMeasurement {
   external_session_id: string | null;
@@ -128,8 +129,4 @@ function canonicalUsage(values: Record<string, unknown>): CanonicalUsage | null 
     }
   }
   return Object.keys(usage).length > 0 ? usage : null;
-}
-
-function nonNegativeInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }

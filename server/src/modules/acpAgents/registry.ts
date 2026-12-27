@@ -8,6 +8,7 @@
 
 import type { RuntimeBinaryTarget, RuntimeDistribution } from "../runtimeAdapters/specs.js";
 import { fetchAntigravityRelease } from "./antigravityRelease.js";
+import { objectValue, optionalString, stringArray } from "../routeUtils/values.js";
 
 const ACP_REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 
@@ -111,7 +112,7 @@ export async function fetchAcpRegistry(): Promise<AcpRegistryEntry[]> {
 }
 
 function parseRegistry(body: unknown): AcpRegistryEntry[] {
-  const root = record(body);
+  const root = objectValue(body);
   const agents = Array.isArray(root.agents) ? root.agents : Array.isArray(body) ? body : [];
   return agents.flatMap((raw) => {
     const entry = parseEntry(raw);
@@ -123,10 +124,10 @@ function parseRegistry(body: unknown): AcpRegistryEntry[] {
 export const MAX_REGISTRY_ID_LENGTH = 60;
 
 export function parseEntry(raw: unknown): AcpRegistryEntry | null {
-  const entry = record(raw);
-  const id = str(entry.id);
-  const name = str(entry.name);
-  const version = str(entry.version);
+  const entry = objectValue(raw);
+  const id = optionalString(entry.id);
+  const name = optionalString(entry.name);
+  const version = optionalString(entry.version);
   const distribution = parseDistribution(entry.distribution);
   // `acp_` + id must fit `RuntimeKeySchema`'s 64 characters: one over-long key
   // in `runtime_probes` makes every daemon refuse the whole hello_ack.
@@ -135,10 +136,10 @@ export function parseEntry(raw: unknown): AcpRegistryEntry | null {
     id,
     name,
     version,
-    description: str(entry.description),
-    repository: str(entry.repository),
-    license: str(entry.license),
-    icon: str(entry.icon),
+    description: optionalString(entry.description),
+    repository: optionalString(entry.repository),
+    license: optionalString(entry.license),
+    icon: optionalString(entry.icon),
     distribution,
   };
 }
@@ -149,43 +150,34 @@ export function parseEntry(raw: unknown): AcpRegistryEntry | null {
  * stored as the latter and read back through the same parser.
  */
 function parseDistribution(raw: unknown): AcpDistribution | null {
-  const distribution = record(raw);
-  const kind = str(distribution.kind);
+  const distribution = objectValue(raw);
+  const kind = optionalString(distribution.kind);
   if (kind === "npx" || kind === "uvx") {
-    const pkg = str(distribution.package);
-    return pkg ? { kind, package: pkg, args: strArray(distribution.args), env: strRecord(distribution.env) } : null;
+    const pkg = optionalString(distribution.package);
+    return pkg ? { kind, package: pkg, args: stringArray(distribution.args), env: strRecord(distribution.env) } : null;
   }
   if (kind === "binary") return parseBinary(distribution.platforms);
   for (const kind of ["npx", "uvx"] as const) {
-    const spec = record(distribution[kind]);
-    const pkg = str(spec.package);
-    if (pkg) return { kind, package: pkg, args: strArray(spec.args), env: strRecord(spec.env) };
+    const spec = objectValue(distribution[kind]);
+    const pkg = optionalString(spec.package);
+    if (pkg) return { kind, package: pkg, args: stringArray(spec.args), env: strRecord(spec.env) };
   }
   return parseBinary(distribution.binary);
 }
 
 function parseBinary(raw: unknown): AcpDistribution | null {
   const platforms: Record<string, AcpBinaryTarget> = {};
-  for (const [platform, value] of Object.entries(record(raw))) {
-    const target = record(value);
-    const archive = str(target.archive);
-    const cmd = str(target.cmd);
-    const sha512 = str(target.sha512);
+  for (const [platform, value] of Object.entries(objectValue(raw))) {
+    const target = objectValue(value);
+    const archive = optionalString(target.archive);
+    const cmd = optionalString(target.cmd);
+    const sha512 = optionalString(target.sha512);
     if (!archive || !cmd || (sha512 && !/^[a-f0-9]{128}$/i.test(sha512))) continue;
-    platforms[platform] = { archive, cmd, args: strArray(target.args), sha256: str(target.sha256), ...(sha512 ? { sha512 } : {}), env: strRecord(target.env) };
+    platforms[platform] = { archive, cmd, args: stringArray(target.args), sha256: optionalString(target.sha256), ...(sha512 ? { sha512 } : {}), env: strRecord(target.env) };
   }
   return Object.keys(platforms).length > 0 ? { kind: "binary", platforms } : null;
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-function str(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-function strArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
 function strRecord(value: unknown): Record<string, string> {
-  return Object.fromEntries(Object.entries(record(value)).filter((pair): pair is [string, string] => typeof pair[1] === "string"));
+  return Object.fromEntries(Object.entries(objectValue(value)).filter((pair): pair is [string, string] => typeof pair[1] === "string"));
 }

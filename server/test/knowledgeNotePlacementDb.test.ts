@@ -259,8 +259,8 @@ describe("note placements (real Postgres)", () => {
       .rejects.toMatchObject({ statusCode: 422 });
     await expect(repository.updateNote(identity, note.id, { status: "active", primary_project_id: null }))
       .rejects.toMatchObject({ statusCode: 422 });
-    const restored = await repository.updateNote(identity, note.id, { status: "active", collection_id: projectFolder });
-    expect(placements(restored).map(row => row.collection_id).sort()).toEqual([projectFolder, other.id].sort());
+    await repository.updateNote(identity, note.id, { status: "active", collection_id: projectFolder });
+    expect(placements(await repository.getNote(identity, note.id)).map(row => row.collection_id).sort()).toEqual([projectFolder, other.id].sort());
   });
 
   it("restores a note outside every Project without a folder, since it may be unfiled", async () => {

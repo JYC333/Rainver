@@ -235,7 +235,7 @@ describe("project board read model", () => {
       const board = await getProjectBoard(db.pool!, identity, PROJECT);
       const moving = board.cards.filter(card => card.status !== "done" && (card.status === "in_progress" || card.responsible.kind === "agent"))
         .sort((a, b) => b.active_run_count - a.active_run_count).slice(0, 6)
-        .map(({ id, title, responsible, active_run_count }) => ({ id, title, responsible, active_run_count }));
+        .map(({ id, title, due_at, due_date_only, responsible, active_run_count }) => ({ id, title, due_at, due_date_only, responsible, active_run_count }));
       expect((await getProjectMovingCards(db.pool!, identity, PROJECT)).cards).toEqual(moving);
     }
   });

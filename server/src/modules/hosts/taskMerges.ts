@@ -1,26 +1,29 @@
-import {deferIfSourceReleasePending} from './workspaceSourceFence.js';
-import {advanceWorkspaceIntegration,failWorkspaceIntegration,type WorkspaceIntegrationDeps} from './workspaceIntegrations.js';
+import { STOPPED_MERGE_STATUSES, TASK_MERGE_JOB } from "./taskMergeStatuses.js";
+import { wakeTaskMergesForLocations } from "./taskMergeWake.js";
+export { TASK_MERGE_JOB } from "./taskMergeStatuses.js";
+export { wakeTaskMergesForLocations } from "./taskMergeWake.js";
 import {withRunTerminalOwner} from '../systemActions/operations/proposalTransitions.js';
 import { createHash, randomUUID } from "node:crypto";
 import type { HostTaskWorkspace, TaskMergeBlockedOutcome, TaskMergeOutcome } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
-import { getDbPool, type Pool } from "../../db/pool.js";
+import type { Pool } from "../../db/pool.js";
 import { resolveServiceActorId } from "../../db/actorResolver.js";
-import { JobDeferredError, type JobHandlerRegistry } from "../jobs/handlerRegistry.js";
+import { JobDeferredError } from "../jobs/handlerRegistry.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { appendProjectWorkEvent } from "../projectWork/eventWriter.js";
 import { withDbTransaction, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
-import { PgRunRepository } from "../runs/repository.js";
-import type { RunRecord } from "../runs/runRepositoryTypes.js";
+import { readRunRecord } from "../runs/runRecordRead.js";
+import type { RunRecord, RunTerminalUpdate } from "../runs/runRepositoryTypes.js";
 import { redactEvidenceText } from "../runs/evidenceRedaction.js";
 import { agentGitIdentity } from "../runs/agentGitIdentity.js";
-import { PgVerificationEngine, type WorkspaceVerificationOutcome } from "../runs/verification/engine.js";
+import type { WorkspaceVerificationOutcome } from "../runs/verification/engine.js";
 import { PgWorkspaceLocationRepository } from "../projectFolders/workspaceLocations.js";
 import type { VerificationTarget } from "../runs/verification/types.js";
 import { PgSessionRepository } from "../sessions/repository.js";
 import { executionRunSql, runInProgressSql } from "../tasks/executionRuns.js";
-import { sharedHostConnectionRegistry, type HostConnectionRegistry, type TaskBranchReply } from "./connectionRegistry.js";
+import type { HostConnectionRegistry, TaskBranchReply } from "./connectionRegistry.js";
 import { deferForHostAnswer, loadTaskLocation, LOCATION_BUSY, owedSettleSql, taskBranchRequestRetryable, taskLocationUsable, taskWorkspace, type TaskLocationRow } from "./taskBranchRequests.js";
+import { stringArray } from '../routeUtils/values.js';
 
 /**
  * Merging a done Task's branch into a Location's main branch (ADR 0016 §11).
@@ -41,7 +44,6 @@ import { deferForHostAnswer, loadTaskLocation, LOCATION_BUSY, owedSettleSql, tas
  * the conversation the Task came from. A blocked merge is tried again when the
  * checkout shows its main branch moved past what the merge was blocked on.
  */
-export const TASK_MERGE_JOB = "task_merge";
 /**
  * A merge that has not finished and has not stopped: it holds the Task's
  * worktree (a Run of the Task waits for it), and it lands the branch as it
@@ -49,7 +51,6 @@ export const TASK_MERGE_JOB = "task_merge";
  */
 export const UNDER_WAY_MERGE_STATUSES = ["queued", "rebasing", "verifying", "resolving", "waiting_local_changes"] as const;
 /** Stopped on something a person has to see; tried again when the main branch moves. */
-export const STOPPED_MERGE_STATUSES = ["conflict", "verification_failed", "failed"] as const;
 const FINISHED = new Set(["merged", "no_changes", "superseded"]);
 const BUSY_RETRY_MS = 30_000;
 const WAITING_RETRY_MS = 5 * 60_000;
@@ -97,12 +98,13 @@ export interface TaskMergeConflictResolver {
   dispatch(db: Queryable, merge: TaskMergeRow, conflictedFiles: string[]): Promise<string | null>;
 }
 
-interface TaskMergeDeps {
+export interface TaskMergeDeps {
   hosts: HostConnectionRegistry;
   /** The resolution Run and the merge's move to `resolving` commit together. */
   pool?: Pool;
   verify(input: { run: RunRecord; target: VerificationTarget; base_commit_sha: string }): Promise<WorkspaceVerificationOutcome>;
   resolver?: TaskMergeConflictResolver;
+  markRunTerminal(db: Queryable, input: RunTerminalUpdate): Promise<RunRecord | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -232,62 +234,6 @@ export async function withdrawTaskMerges(db: Queryable, input: { spaceId: string
 }
 
 /**
- * A Location's git state changed (a heartbeat reported a new HEAD or dirty
- * state): merges waiting on it run now, and a blocked merge (conflict, failed
- * checks, failure) is tried again when the checkout now has its main branch
- * checked out at a commit other than the one it was blocked against — the
- * person may have fixed it there. A commit on another branch changes nothing
- * the merge depends on, so it does not run the Task's checks again. A merge
- * that stopped before it knew its main branch retries on any HEAD move.
- */
-export async function wakeTaskMergesForLocations(
-  db: Queryable,
-  locationIds: string[],
-  /** Of those, the Locations whose HEAD moved: only that can change a conflict or a check. */
-  headMoved: string[] = locationIds,
-): Promise<void> {
-  if (locationIds.length === 0) return;
-  await db.query(
-    `UPDATE jobs SET scheduled_at = now(), updated_at = now()
-      WHERE job_type = '${TASK_MERGE_JOB}' AND status = 'pending'
-        AND payload_json->>'workspace_location_id' = ANY($1::varchar[])
-        AND scheduled_at > now()`,
-    [locationIds],
-  );
-  const blocked = await db.query<{ id: string; space_id: string; task_id: string; workspace_location_id: string; requested_by_user_id: string; execution_host_id: string }>(
-    `SELECT m.id, m.space_id, m.task_id, m.workspace_location_id, m.requested_by_user_id, wl.execution_host_id
-       FROM task_merges m
-       JOIN workspace_locations wl ON wl.id = m.workspace_location_id
-       JOIN tasks t ON t.id = m.task_id AND t.space_id = m.space_id
-      WHERE m.workspace_location_id = ANY($1::varchar[])
-        AND m.status = ANY($2::text[])
-        AND t.status = 'done' AND t.deleted_at IS NULL
-        AND (m.main_branch IS NULL
-             OR (wl.branch = m.main_branch AND wl.git_head IS DISTINCT FROM m.onto_commit))
-        AND NOT EXISTS (
-          SELECT 1 FROM jobs j
-           WHERE j.job_type = '${TASK_MERGE_JOB}' AND j.status IN ('pending', 'claimed', 'running')
-             AND j.payload_json->>'merge_id' = m.id
-        )`,
-    [headMoved, STOPPED_MERGE_STATUSES],
-  );
-  const queue = new PgJobQueueRepository(db);
-  for (const merge of blocked.rows) {
-    await queue.enqueue({
-      job_type: TASK_MERGE_JOB,
-      space_id: merge.space_id,
-      user_id: merge.requested_by_user_id,
-      payload: {
-        merge_id: merge.id,
-        task_id: merge.task_id,
-        workspace_location_id: merge.workspace_location_id,
-        host_id: merge.execution_host_id,
-      },
-    });
-  }
-}
-
-/**
  * A built-in host Location has no heartbeat reporting its git state, so the
  * server reads it itself — only for Locations with a merge waiting on the
  * checkout or stopped on something the person may fix — and wakes those
@@ -358,46 +304,6 @@ export async function wakeTaskMergesForHost(db: Queryable, hostId: string): Prom
 // Driving one merge
 // ---------------------------------------------------------------------------
 
-export function registerTaskMergeHandler(
-  registry: JobHandlerRegistry,
-  config: ServerConfig,
-  deps: Partial<TaskMergeDeps> & Pick<WorkspaceIntegrationDeps, "repair"> = {},
-): void {
-  if (!config.databaseUrl) return;
-  const engine = deps.verify ? null : PgVerificationEngine.fromConfig(config);
-  const resolved: TaskMergeDeps = {
-    hosts: deps.hosts ?? sharedHostConnectionRegistry,
-    pool: deps.pool ?? getDbPool(config.databaseUrl),
-    verify: deps.verify ?? ((input) => engine!.verifyTaskWorkspace(input)),
-    ...(deps.resolver ? { resolver: deps.resolver } : {}),
-  };
-  registry.register(TASK_MERGE_JOB, async (job) => {
-    const mergeId = typeof job.payload.merge_id === "string" ? job.payload.merge_id : null;
-    if (!mergeId) throw new Error(`${TASK_MERGE_JOB} requires merge_id`);
-    const db = getDbPool(config.databaseUrl!);
-    let generic=false;
-    try {
-      generic=Boolean((await db.query('SELECT 1 FROM task_merges WHERE id=$1 AND space_id=$2 AND workspace_id IS NOT NULL',[mergeId,job.space_id])).rowCount);
-      if(generic)return await advanceWorkspaceIntegration(db,config,mergeId,job.space_id,{hosts:resolved.hosts,verify:deps.verify,repair:deps.repair});
-      return await advanceTaskMerge(db, config, resolved, mergeId, job.space_id);
-    } catch (error) {
-      if (error instanceof JobDeferredError) throw error;
-      deferIfSourceReleasePending(error);
-      // The last attempt of a merge that keeps throwing stops it as `failed`
-      // the way any other stop is made — the host gives the rebase back, the
-      // person is told — so nobody finds a row stuck mid-way. The error
-      // itself is the worker's to record, whatever stopping it runs into.
-      if (job.attempts >= job.max_attempts && generic) {
-        await failWorkspaceIntegration(db,mergeId,job.space_id,error instanceof Error?error.message:String(error));
-      } else if (job.attempts >= job.max_attempts) {
-        await stopAfterExhaustedAttempts(db, config, resolved, mergeId, job.space_id, error instanceof Error ? error.message : String(error))
-          .catch(() => undefined);
-      }
-      throw error;
-    }
-  });
-}
-
 interface MergeTaskRow {
   title: string;
   description: string | null;
@@ -452,7 +358,7 @@ function locationUsable(loaded: LoadedMerge): loaded is LoadedMerge & { location
   return taskLocationUsable(loaded.location) && loaded.workspace !== null;
 }
 
-async function advanceTaskMerge(
+export async function advanceTaskMerge(
   db: Queryable,
   config: ServerConfig,
   deps: TaskMergeDeps,
@@ -497,7 +403,7 @@ async function advanceTaskMerge(
       }
       case "resolving": {
         const run = merge.resolution_run_id
-          ? await new PgRunRepository(db).getRun(spaceId, merge.resolution_run_id)
+          ? await readRunRecord(db, spaceId, merge.resolution_run_id)
           : null;
         // A failed Run a supervisor holds for review has ended: the person
         // deciding on it must not keep the merge waiting.
@@ -734,7 +640,7 @@ async function giveBack(
   hostId: string | null,
   workspace: HostTaskWorkspace | null,
 ): Promise<Record<string, unknown>> {
-  await cancelUnstartedResolutionRun(db, merge);
+  await cancelUnstartedResolutionRun(db, merge, deps.markRunTerminal);
   if (hostId && workspace) {
     const aborted = await deps.hosts.requestTaskBranch(hostId, "task_merge_abort", { workspace, merge_id: merge.id });
     if (!aborted.ok && taskBranchRequestRetryable(aborted.error)) throw deferForHostAnswer(aborted.error);
@@ -766,16 +672,15 @@ async function giveBack(
  * merge that is being given up would only launch into a conflict that is no
  * longer there.
  */
-async function cancelUnstartedResolutionRun(db: Queryable, merge: TaskMergeRow): Promise<void> {
+async function cancelUnstartedResolutionRun(db: Queryable, merge: TaskMergeRow, markRunTerminal: TaskMergeDeps["markRunTerminal"]): Promise<void> {
   if (!merge.resolution_run_id) return;
   await withRunTerminalOwner(db,async tx=>(await tx.query<{id:string;space_id:string}>(
     'SELECT resolution_run_id AS id,space_id FROM task_merges WHERE id=$1 AND space_id=$2 AND resolution_run_id=$3',[merge.id,merge.space_id,merge.resolution_run_id])).rows,async tx=>{
   const current=(await tx.query<{resolution_run_id:string|null}>('SELECT resolution_run_id FROM task_merges WHERE id=$1 AND space_id=$2 FOR UPDATE',[merge.id,merge.space_id])).rows[0];
   if(current?.resolution_run_id!==merge.resolution_run_id)return;
-  const runs = new PgRunRepository(tx);
   const run = (await tx.query<{id:string;status:string;started_at:string|null}>('SELECT id,status,started_at FROM runs WHERE id=$1 AND space_id=$2 FOR UPDATE',[merge.resolution_run_id,merge.space_id])).rows[0];
   if (run?.status !== "queued" || run.started_at) return;
-  await runs.markRunTerminal({
+  await markRunTerminal(tx, {
     run_id: run.id,
     space_id: merge.space_id,
     status: "cancelled",
@@ -788,7 +693,7 @@ async function cancelUnstartedResolutionRun(db: Queryable, merge: TaskMergeRow):
 }
 
 /** The job's last attempt threw: the merge stops as `failed` through the same door as any other stop. */
-async function stopAfterExhaustedAttempts(
+export async function stopTaskMergeAfterExhaustedAttempts(
   db: Queryable,
   config: ServerConfig,
   deps: TaskMergeDeps,
@@ -1071,7 +976,7 @@ async function latestExecutionRun(db: Queryable, merge: TaskMergeRow): Promise<R
     [merge.space_id, merge.task_id, merge.workspace_location_id],
   );
   const id = latest.rows[0]?.id;
-  return id ? new PgRunRepository(db).getRun(merge.space_id, id) : null;
+  return id ? readRunRecord(db, merge.space_id, id) : null;
 }
 
 /**
@@ -1100,10 +1005,6 @@ async function taskBusyOnLocation(db: Queryable, merge: TaskMergeRow): Promise<b
     [merge.space_id, merge.task_id, merge.workspace_location_id, merge.resolution_run_id],
   );
   return (result.rowCount ?? result.rows.length) > 0;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
 function oneLine(value: string): string {

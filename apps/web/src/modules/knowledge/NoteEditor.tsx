@@ -1,3 +1,8 @@
+import { noteMetadataApi } from '../../api/noteMetadata'
+import { NotePropertiesCard } from "./NotePropertiesCard"
+import { refusalCode } from '../../api/transport'
+import { NOTE_BODY_SCHEMA_VERSION, noteBodyUsesNewSchema } from '@rainver/reader-document'
+import { formatDateTime } from '../../i18n/format'
 import { accessRefusal, lookupNoteAccess } from './noteAccess'
 import { useNoteAccessRefresh, type ReadAccess } from './BackgroundNoteChecks'
 import { useNoteDock } from '../../components/editor/NoteDock'
@@ -15,7 +20,13 @@ import { NoteRelationGraph } from './NoteRelationGraph'
 import { NoteBlockBacklinks, PersonalBacklinks } from './NoteBlockBacklinks'
 import { noteBodyLinks, type BodyLink } from './noteBodyLinks'
 import { publishNoteChanged, subscribeNoteChanged } from '../../core/noteEvents'
-import { CornerDownLeft, Link2, Network, Share2, Trash2, X } from 'lucide-react'
+import { BookOpen, CornerDownLeft, History, Link2, Network, PanelRight, PanelTop, Pencil, Share2, Trash2, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
+import {
+  DropdownMenuItem, DropdownMenuSeparator,
+} from '../../components/ui/dropdown-menu'
+import { phoneCompact } from '../../components/ui/phoneCompact'
+import { NoteBarMenu, NoteDisplayMenu, pinToolbar, toolbarPinned, useEscape, type NoteBar } from './NoteBar'
 import { toast } from 'sonner'
 import {
   NOTE_LINK_TARGET_TYPE_VALUES,
@@ -27,7 +38,7 @@ import { inquiryApi, knowledgeApi, notesApi, ApiRequestError } from '../../api/c
 import { _spaceId as apiSpaceId } from '../../api/transport'
 import { useCurrentUserId } from '../../contexts/AuthContext'
 import { sessionEpoch } from '../../lib/sessionResidue'
-import { noteDraftKey, readNoteDraft, writeNoteDraft, type NoteDraft } from './noteDraft'
+import { noteDraftKey, readNoteDraft, writeNoteDraft, type NoteDraft, type NoteEdit } from './noteDraft'
 import { useSpace } from '../../contexts/SpaceContext'
 import { cn, errMsg } from '../../lib/utils'
 import type { EntityLink, NoteLinkType, KnowledgeItemSummary, Note, NoteProjectShare, NoteRevision, NoteSummary } from '../../types/api'
@@ -111,14 +122,15 @@ const NOTE_SELECTION_ACTIONS: readonly { id: NoteSystemActionId; label: string }
     label: NOTE_ACTION_LABELS[id],
   }))
 
-type StatusPanel = 'links' | 'graph' | 'shares' | 'history' | null
+type StatusPanel = 'outline' | 'links' | 'graph' | 'shares' | 'history' | null
 
 function fmt(dt: string | null | undefined) {
-  return dt ? new Date(dt).toLocaleString() : '—'
+  return dt ? formatDateTime(dt) : '—'
 }
 
 function canEditNote(note: Note) {
   return note.can_read_content !== false && note.current_user_can_edit !== false && note.status !== 'deleted'
+    && (note.content_schema_version ?? 1) <= NOTE_BODY_SCHEMA_VERSION
 }
 
 interface NoteEditorProps {
@@ -129,6 +141,8 @@ interface NoteEditorProps {
   /** Immutable source for independently mounted workbench tabs. */
   sourceSpaceId?: string
   onGraph?: () => void
+  /** The surface's own bar above the note. The editor puts its state and tools there instead of the bar below the text. */
+  bar?: NoteBar
   tabActive?: boolean
   onRestricted?: (id: string) => void
   onUnavailable?: (id: string) => void
@@ -153,12 +167,12 @@ export default function NoteEditor(props: NoteEditorProps) {
   const space = useSpace()
   const activeSpaceId = props.sourceSpaceId ?? space.activeSpaceId
   const accountId = useCurrentUserId()
-  return <ScopedNoteEditor key={JSON.stringify([accountId, activeSpaceId])} {...props} accountId={accountId} activeSpaceId={activeSpaceId} />
+  return <ScopedNoteEditor key={JSON.stringify([accountId, activeSpaceId])} {...props} accountId={accountId} activeSpaceId={activeSpaceId} personalSpaceId={space.personalSpaceId} />
 }
 
 function ScopedNoteEditor({
-  noteId, routeHash, resolveRelatedPath, onNoteResolved, accountId, activeSpaceId, openNotes, sourceSpaceId, onGraph, tabActive = true, onUnavailable, onRestricted,
-}: NoteEditorProps & { accountId: string | undefined; activeSpaceId: string | null }) {
+  noteId, routeHash, resolveRelatedPath, onNoteResolved, accountId, activeSpaceId, personalSpaceId, openNotes, sourceSpaceId, onGraph, bar, tabActive = true, onUnavailable, onRestricted,
+}: NoteEditorProps & { accountId: string | undefined; activeSpaceId: string | null; personalSpaceId?: string | null }) {
   const activeRef = useRef(tabActive)
   activeRef.current = tabActive
   const blocked = useRef(new Set<string>())
@@ -181,9 +195,9 @@ function ScopedNoteEditor({
   const routePointer = routeHash ? parseNoteBlockHash(noteId, routeHash) : null
   const historical = sourceSpaceId && /^#note-version-[1-9]\d{0,9}$/.test(routeHash ?? '') ? Number(routeHash?.slice(14)) : 0
   const invalidPinnedLink = routeHash?.startsWith('#note-version-') && !routePointer && !historical
-  const [draftStatus, setDraftStatus] = useState<'recovered' | 'conflict' | 'retained' | null>(null)
+  const [draftStatus, setDraftStatus] = useState<'recovered' | 'conflict' | 'retained' | 'rejected' | 'attachmentUnavailable' | null>(null)
   const [draftStorageFailed, setDraftStorageFailed] = useState(false)
-  const [review, setReview] = useState<Note | 'loading' | 'error' | null>(null)
+  const [review, setReview] = useState<{ note: Note; text: string } | 'loading' | 'error' | null>(null)
   const drafts = useRef(new Map<string, NoteDraft>())
   const storedEditIds = useRef(new Map<string, string>())
   const draftKey = useCallback((id: string) => noteDraftKey(accountId, activeSpaceId, id), [accountId, activeSpaceId])
@@ -209,6 +223,9 @@ function ScopedNoteEditor({
     }))
   }, [activeSpaceId, noteId, inScope, sourceSpaceId])
 
+  const searchNoteTags = useCallback((query: string, signal: AbortSignal) =>
+    activeSpaceId ? noteMetadataApi.tags(activeSpaceId, query, signal) : Promise.resolve([]), [activeSpaceId])
+
   const loadInlineBlocks = useCallback(async (id: string, signal: AbortSignal, target?: string) => {
     const spaceId = sourceSpaceId && target ? target : activeSpaceId
     if (!spaceId || !inScope()) return []
@@ -226,7 +243,6 @@ function ScopedNoteEditor({
   const navigate = useSpaceNavigate()
   const dock = useNoteDock()
   const beside = dock?.panel && typeof dock.panel === 'object' && dock.panel.host === noteId ? dock.panel : null
-  const [properties, setProperties] = useState(false)
   const sideHash = beside?.path.match(/#.*$/)?.[0] ?? ''
   const sideBlock = beside && sideHash ? parseNoteBlockHash(decodeURIComponent(beside.id), sideHash) : null
   const handleBodyNoteLink = useCallback((event: MouseEvent) => {
@@ -256,9 +272,11 @@ function ScopedNoteEditor({
       bodyRef.current = null
     }
   }, [handleBodyNoteLink])
+  // Stable while Read and Edit are toggled: embedded blocks and queries read again when it changes.
+  const referencesCurrent = useCallback(() => mounted.current && activeRef.current && noteRef.current?.id === noteId && !blocked.current.has(noteId) && inScope(), [inScope, noteId, tabActive])
   const referenceScope = useMemo(() => activeSpaceId ? {
-    personal: Boolean(sourceSpaceId), spaceId: activeSpaceId, isCurrent: () => tabActive && !blocked.current.has(noteId) && inScope(), hostNoteId: noteId, reading,
-  } : null, [activeSpaceId, inScope, noteId, reading, tabActive])
+    personal: Boolean(sourceSpaceId), spaceId: activeSpaceId, isCurrent: referencesCurrent, hostNoteId: noteId, reading, personalSpaceId, projectId: note?.primary_project_id,
+  } : null, [activeSpaceId, personalSpaceId, note?.primary_project_id, noteId, reading, referencesCurrent, sourceSpaceId])
   const [title, setTitle] = useState('')
   const [editorDocument, loadDocument] = useState<RichTextDocument>(() => emptyRichTextDocument())
   const [bodyLinks, setBodyLinks] = useState<BodyLink[]>([])
@@ -294,6 +312,19 @@ function ScopedNoteEditor({
     throw new Error(i18n.t('knowledge_ui.notes_edit.load_failed'))
   }, [activeSpaceId, readEditor])
 
+  /**
+   * The Note this editor's own save left, without fetching the body it has just sent. Only when the server said it
+   * stored that very body, and the Note still stands at that version in the same format; the read itself is the
+   * editor's access check. Undefined: anything else, so the whole Note is read.
+   */
+  const readSavedHead = useCallback(async (id: string, valid: () => boolean, committed: number, pending: NoteEdit): Promise<Note | undefined> => {
+    const head = await notesApi.head(id, { ...requestScope, editor: sourceSpaceId ? true : 'project' })
+    if (!valid() || head.id !== id || head.space_id !== activeSpaceId) return
+    const saved: Note = { ...head, ...richTextSnapshotFromDocument(pending.document, pending.schemaVersion ?? 1) }
+    return head.version === committed && canEditNote(saved) && (noteCacheRef.current.get(id)?.version ?? 0) <= committed
+      && head.content_format === saved.content_format && head.content_schema_version === saved.content_schema_version ? saved : undefined
+  }, [activeSpaceId, requestScope, sourceSpaceId])
+
   const [links, setLinks] = useState<EntityLink[]>([])
   const { result: network, retry } = useNoteRelations(sourceSpaceId && tabActive && note?.id === noteId ? noteId : undefined, notesApi.citations)
   const [linksState, setLinksState] = useState<'loading' | 'failed' | 'ready'>('loading')
@@ -321,6 +352,8 @@ function ScopedNoteEditor({
 
   const [panel, setPanel] = useState<StatusPanel>(null)
   const statusBarRef = useRef<HTMLDivElement>(null)
+  const [outlineSlot, setOutlineSlot] = useState<HTMLElement | null>(null)
+  const [tools, setTools] = useState(toolbarPinned)
   const backlinksHeadingRef = useRef<HTMLHeadingElement>(null)
   const [selection, setSelection] = useState('')
   const [actionBusy, setActionBusy] = useState<NoteSystemActionId | null>(null)
@@ -432,18 +465,22 @@ function ScopedNoteEditor({
     if (!valid()) return
     const options = requestScope
     let committedVersion = pending.committedVersion
+    // Known only from this call's own receipt: a save picked up again later reads the whole Note.
+    let storedAsSubmitted = false
     if (committedVersion === undefined) {
       const trimmedTitle = pending.title.trim()
       try {
         const receipt = await notesApi.updateReceipt(id, {
           ...(trimmedTitle ? { title: trimmedTitle } : {}),
-          ...richTextSnapshotFromDocument(pending.document),
+          ...richTextSnapshotFromDocument(pending.document, pending.schemaVersion ?? 1),
           expect_version: pending.baseVersion,
         }, pending.editId, options)
         if (receipt.id !== id || receipt.space_id !== activeSpaceId) throw new Error('Unexpected Note save receipt')
         committedVersion = receipt.version
+        storedAsSubmitted = receipt.stored_as_submitted === true
       } catch (error) {
-        if (valid() && error instanceof ApiRequestError && error.status === 409 && error.code === 'operation_conflict') {
+        const code = refusalCode(error)
+        if (valid() && error instanceof ApiRequestError && ((error.status === 409 && error.code === 'operation_conflict') || code === 'note_body_schema_unsupported')) {
           if (!activeRef.current) {
             markDraftConflict(id)
             throw error
@@ -453,7 +490,15 @@ function ScopedNoteEditor({
             await verifyAccess.current(id)
             return
           }
-          if (valid() && fresh.version > pending.baseVersion) markDraftConflict(id)
+          if (valid() && (fresh.version > pending.baseVersion || code === 'note_body_schema_unsupported')) markDraftConflict(id)
+        } else if (valid() && error instanceof ApiRequestError && error.status === 422) {
+          const latest = drafts.current.get(id)
+          if (latest?.pending?.editId === pending.editId && ownsDraft(id, latest)) {
+            const rejected = latest.editId === pending.editId
+              ? (code === 'note_attachment_unavailable' ? 'attachmentUnavailable' : 'rejected') : undefined
+            persistDraft(id, { ...latest, pending: undefined, rejected })
+            if (rejected && mounted.current && noteRef.current?.id === id) setDraftStatus(rejected)
+          }
         }
         throw error
       }
@@ -468,8 +513,9 @@ function ScopedNoteEditor({
     // submitted draft locally until activation reads back the canonical Note.
     const local = noteRef.current
     const updated = !activeRef.current && local?.id === id
-      ? { ...local, ...richTextSnapshotFromDocument(pending.document), version: committedVersion, title: pending.title.trim() || local.title }
-      : await readCurrentVersion(id, valid, committedVersion)
+      ? { ...local, ...richTextSnapshotFromDocument(pending.document, pending.schemaVersion ?? 1), version: committedVersion, title: pending.title.trim() || local.title }
+      : (storedAsSubmitted ? await readSavedHead(id, valid, committedVersion, pending) : undefined)
+        ?? (valid() ? await readCurrentVersion(id, valid, committedVersion) : undefined)
     if (!updated || !valid()) return
     if (updated.id !== id || updated.space_id !== activeSpaceId) throw new Error('Unexpected Note source')
     if (!canEditNote(updated)) {
@@ -497,7 +543,7 @@ function ScopedNoteEditor({
       }
     }
     return { updated, committedVersion }
-  }, [activeSpaceId, inScope, markDraftConflict, ownsDraft, persistDraft, requestScope, readEditor, readCurrentVersion])
+  }, [activeSpaceId, inScope, markDraftConflict, ownsDraft, persistDraft, requestScope, readEditor, readCurrentVersion, readSavedHead])
 
   const performSaveImpl = useCallback(() => {
     const current = noteRef.current
@@ -513,8 +559,9 @@ function ScopedNoteEditor({
         while (valid()) {
           const draft = drafts.current.get(id)
           if (!draft || draft.conflicted || !ownsDraft(id, draft)) return
+          if (draft.rejected) throw new Error()
           const pending = draft.pending ?? {
-            editId: draft.editId, baseVersion: draft.baseVersion, title: draft.title, document: draft.document,
+            editId: draft.editId, baseVersion: draft.baseVersion, schemaVersion: draft.schemaVersion, title: draft.title, document: draft.document,
           }
           if (!draft.pending) persistDraft(id, { ...draft, pending })
           const result = await readAfterSave(id, pending)
@@ -527,7 +574,6 @@ function ScopedNoteEditor({
           if (noteRef.current?.id === id) {
             noteRef.current = updated
             setNote(updated)
-            setRevisions(null)
             setDraftStatus(remaining?.conflicted ? 'conflict' : null)
             if (!remaining && updated.version !== committedVersion) {
               setTitle(updated.title)
@@ -541,7 +587,7 @@ function ScopedNoteEditor({
       } catch (error) {
         if (!valid()) return
         if (accessRefusal(error)) return verifyAccess.current(id)
-        if (!drafts.current.get(id)?.conflicted) toast.error(errMsg(error))
+        if (!drafts.current.get(id)?.conflicted && !drafts.current.get(id)?.rejected) toast.error(errMsg(error))
         throw error
       } finally {
         savingNotes.current.delete(id)
@@ -570,6 +616,7 @@ function ScopedNoteEditor({
     persistDraft(current.id, {
       editId: crypto.randomUUID(),
       baseVersion: previous?.baseVersion ?? current.version,
+      schemaVersion: previous ? previous.schemaVersion ?? 1 : NOTE_BODY_SCHEMA_VERSION,
       title: nextTitle ?? titleRef.current,
       document,
       conflicted: previous?.conflicted,
@@ -589,9 +636,10 @@ function ScopedNoteEditor({
     if (stored && !drafts.current.has(n.id)) storedEditIds.current.set(n.id, stored.editId)
     const draft = editable ? drafts.current.get(n.id) ?? stored : null
     if (draft) {
-      const conflicted = Boolean(draft.conflicted || (!draft.pending && draft.baseVersion !== n.version))
+      const conflicted = Boolean(draft.conflicted || (!draft.pending && draft.baseVersion !== n.version) ||
+        ((draft.schemaVersion ?? 1) < NOTE_BODY_SCHEMA_VERSION && noteBodyUsesNewSchema(n.content_json ?? {})))
       drafts.current.set(n.id, { ...draft, conflicted })
-      setDraftStatus(conflicted ? 'conflict' : 'recovered')
+      setDraftStatus(conflicted ? 'conflict' : draft.rejected ?? 'recovered')
     } else {
       setDraftStatus(!editable && (stored || drafts.current.has(n.id)) ? 'retained' : null)
     }
@@ -602,7 +650,7 @@ function ScopedNoteEditor({
     setNote(n)
     setTitle(draft?.title ?? n.title)
     setEditorDocument(draft?.document ?? normalizeNoteDocument(n))
-    setSaveState(draft ? 'dirty' : 'saved')
+    setSaveState(draft?.rejected && !draft.conflicted ? 'error' : draft ? 'dirty' : 'saved')
     setNotFound(false)
     setRevisions(null)
   }, [cancelScheduledSave, draftKey, setSaveState, setEditorDocument])
@@ -682,7 +730,8 @@ function ScopedNoteEditor({
 
   const loadHistory = useCallback(async (id: string) => {
     const seq = loadSeqRef.current
-    const isCurrent = () => seq === loadSeqRef.current && noteRef.current?.id === id
+    const version = noteRef.current?.version
+    const isCurrent = () => seq === loadSeqRef.current && noteRef.current?.id === id && noteRef.current.version === version
     try {
       const history = await notesApi.revisions(id, undefined, requestScope)
       if (isCurrent()) setRevisions(history)
@@ -691,6 +740,13 @@ function ScopedNoteEditor({
       if (isCurrent()) toast.error(errMsg(e))
     }
   }, [])
+
+  // The open history follows the note: every save adds a version to it.
+  const openNoteId = note?.id
+  const openNoteVersion = note?.version
+  useEffect(() => {
+    if (panel === 'history' && openNoteId) void loadHistory(openNoteId)
+  }, [panel, openNoteId, openNoteVersion, loadHistory])
 
   const rollback = useCallback(async (id: string, toVersion: number) => {
     const current = noteRef.current
@@ -717,7 +773,6 @@ function ScopedNoteEditor({
       onNoteResolved(restored)
       noteCacheRef.current.set(restored.id, restored)
       seedFromNote(restored)
-      await loadHistory(restored.id)
       toast.success(`Restored version ${toVersion} as version ${restored.version}`)
     } catch (e) {
       if (isCurrent()) {
@@ -948,7 +1003,7 @@ function ScopedNoteEditor({
       const latest = await readEditor(id)
       if (!inScope() || seq !== loadSeqRef.current || blocked.current.has(id) || latest.id !== id || latest.space_id !== activeSpaceId) return
       if (!canEditNote(latest)) return verifyAccess.current(id)
-      setReview(latest)
+      setReview({ note: latest, text: editorRef.current?.getPlainText(normalizeNoteDocument(latest)) ?? '' })
     } catch (error) {
       if (!inScope() || seq !== loadSeqRef.current) return
       if (accessRefusal(error)) return verifyAccess.current(id)
@@ -965,11 +1020,26 @@ function ScopedNoteEditor({
     }
   }
 
+  async function saveDisplayMode(mode: Note['display_mode']) {
+    const current = noteRef.current
+    if (!current || current.id !== noteId || !inScope() || !canEditNote(current)) return
+    try {
+      await notesApi.updateReceipt(current.id, { display_mode: mode }, crypto.randomUUID(), requestScope)
+      if (!inScope() || noteRef.current?.id !== current.id) return
+      const updated = { ...noteRef.current, display_mode: mode }
+      noteRef.current = updated
+      noteCacheRef.current.set(updated.id, updated)
+      setNote(updated)
+    } catch {
+      if (inScope()) toast.error(t('knowledge_ui.note_input.mode_save_error'))
+    }
+  }
+
   function saveMergedDraft(latest: Note) {
     const draft = drafts.current.get(latest.id)
     if (latest.id !== noteId || !draft?.conflicted || sessionEpoch() !== epoch) return
     persistDraft(latest.id, {
-      ...draft, editId: crypto.randomUUID(), baseVersion: latest.version, conflicted: false, pending: undefined,
+      ...draft, editId: crypto.randomUUID(), baseVersion: latest.version, schemaVersion: NOTE_BODY_SCHEMA_VERSION, conflicted: false, pending: undefined, rejected: undefined,
     })
     setReview(null)
     setDraftStatus(null)
@@ -1060,9 +1130,11 @@ function ScopedNoteEditor({
     return () => document.removeEventListener('selectionchange', onSelectionChange)
   }, [loading, note?.id, noteId])
 
+  useEscape(Boolean(bar && tabActive && panel && panel !== 'graph'), () => setPanel(null))
   // Dismiss the open status-bar panel on outside click / Escape.
   useEffect(() => {
-    if (!panel) return
+    // Beside the text a panel stays while the person writes.
+    if (!panel || bar) return
     function onPointerDown(e: MouseEvent) {
       if (panel === 'links' && e.target instanceof Element && e.target.closest('[data-note-link-preview]')) return
       if (statusBarRef.current && !statusBarRef.current.contains(e.target as Node)) setPanel(null)
@@ -1076,7 +1148,7 @@ function ScopedNoteEditor({
       document.removeEventListener('mousedown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [panel])
+  }, [panel, Boolean(bar)]) // eslint-disable-line react-hooks/exhaustive-deps -- the bar itself is new on every render
 
   const duplicateLink = links.some(link => link.source_id === note?.id &&
     link.target_id === linkTargetId && link.target_type === linkKind && link.link_type === linkType)
@@ -1191,12 +1263,15 @@ function ScopedNoteEditor({
       ? (searching ? 'Searching…' : searchFailed ? t('knowledge_ui.overview.link_search_failed') : searchQuery.trim() ? 'No matches' : 'Type to search')
       : 'Type to search'
 
+  function showBacklinks() {
+    setPanel(null)
+    const heading = backlinksHeadingRef.current
+    heading?.scrollIntoView({ block: 'start' })
+    heading?.focus({ preventScroll: true })
+  }
+
   function togglePanel(next: Exclude<StatusPanel, null>) {
-    setPanel(cur => {
-      const opening = cur !== next
-      if (opening && next === 'history' && note) void loadHistory(note.id)
-      return opening ? next : null
-    })
+    setPanel(cur => cur === next ? null : next)
   }
 
   const relationError = failed && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
@@ -1234,17 +1309,178 @@ function ScopedNoteEditor({
     )
   }
 
-  if (note.can_read_content === false) return (
+  const inBar = (content: ReactNode) => bar?.slot && tabActive && note.id === noteId ? createPortal(content, bar.slot) : null
+  if (note.can_read_content === false) return <>
+    {inBar(<>{bar?.actions}<NoteBarMenu>{bar?.menu}</NoteBarMenu></>)}
     <article className="mx-auto h-full w-full max-w-4xl overflow-y-auto break-words px-[26px] py-5 sm:px-8 sm:py-8">
       <h1 className="text-3xl font-semibold tracking-tight">{note.title || t('knowledge_ui.note_input.untitled')}</h1>
       <p className="mt-3 text-sm text-muted-foreground">{t('knowledge_ui.notes_edit.summary_only')}</p>
       {note.excerpt && <p className="mt-5 whitespace-pre-wrap">{note.excerpt}</p>}
     </article>
-  )
+  </>
+
+  const panels = <>
+    {panel === 'links' && (
+      <StatusPanelShell docked={Boolean(bar)} title={t('knowledge_ui.desk.links')} onClose={() => setPanel(null)}>
+        <NoteLinkHover scope={referenceScope} className="max-h-[30vh] space-y-2 overflow-y-auto"
+          onOpenBeside={() => setPanel(null)}>
+          {relationError}
+          {!failed && !countsReady && <p role="status">{t('knowledge_ui.relation_graph.loading')}</p>}
+          {countsReady && outgoingCount === 0 && <p className="text-sm text-muted-foreground">{t('knowledge_ui.desk.no_links')}</p>}
+          {network?.outgoing.map((item, index) => <Link key={item.path + index} to={item.path} onClick={() => setPanel(null)}
+            className="block break-words text-sm text-primary hover:underline">{item.title} · {item.space}</Link>)}
+          {authored.map(({ href, text, blockNoteId }, index) => (
+            <div key={index} className="flex items-center gap-2 text-sm">
+              <Badge variant="outline">{t(blockNoteId ? 'knowledge_ui.block_reference.link' : 'knowledge_ui.desk.body')}</Badge>
+              <a href={href} target="_blank" rel="noopener noreferrer" className="min-w-0 break-words text-primary underline underline-offset-2"
+                onClick={event => { if (handleBodyNoteLink(event.nativeEvent)) setPanel(null) }}>
+                {blockNoteId ? titleById.get(blockNoteId) || t('knowledge_ui.block_reference.open_source') : text || href}
+              </a>
+            </div>
+          ))}
+          {links.map(l => (
+            <div key={l.id} className="flex items-center justify-between gap-2 text-sm">
+              <div className="flex min-w-0 items-center gap-2">
+                <Badge variant="outline">{l.link_type}</Badge>
+                <span className="text-muted-foreground">→</span>
+                {renderEndpoint(l.target_type, l.target_id, l.target_title)}
+              </div>
+              <Button variant="ghost" size="sm" disabled={readOnly} onClick={() => removeLink(l.id)} aria-label="Remove link">
+                <Trash2 className="size-3.5" />
+              </Button>
+            </div>
+          ))}
+        </NoteLinkHover>
+
+        <div className="mt-3 space-y-2 border-t border-border pt-3">
+          <div className="flex items-end gap-2">
+            <div className="w-[110px] shrink-0">
+              <Label className="text-xs">Kind</Label>
+              <Select
+                size="sm"
+                dropUp
+                value={linkKind}
+                onChange={v => {
+                  setLinkKind(v as NoteLinkTargetType)
+                  setLinkTargetId('')
+                  setSearchQuery('')
+                }}
+                options={TARGET_KIND_OPTIONS}
+              />
+            </div>
+            <div className="min-w-0 flex-1">
+              <Label className="text-xs">Target</Label>
+              <Select
+                size="sm"
+                dropUp
+                value={linkTargetId}
+                onChange={setLinkTargetId}
+                options={[{ value: '', label: targetPlaceholder }, ...targetChoices]}
+              />
+            </div>
+          </div>
+          <input
+              className="w-full rounded-md border border-input bg-background px-2 py-1 text-sm"
+              placeholder={`Search ${TARGET_KIND_LABELS[linkKind].toLowerCase()}s…`}
+              value={searchQuery}
+              onChange={e => { setLinkTargetId(''); setSearchQuery(e.target.value) }}
+              aria-label={`Search ${TARGET_KIND_LABELS[linkKind].toLowerCase()}s`}
+          />
+          {searchFailed && <Button size="sm" variant="outline" onClick={() => setSearchAttempt(attempt => attempt + 1)}>{t('pagination.retry')}</Button>}
+          <div className="flex items-end gap-2">
+            <div className="min-w-0 flex-1">
+              <Label className="text-xs">Relation</Label>
+              <Select size="sm" dropUp value={linkType} onChange={v => setLinkType(v as NoteLinkType)} options={LINK_TYPE_OPTIONS} />
+            </div>
+            <Button size="sm" variant="outline" onClick={addLink} disabled={readOnly || linking || !linkTargetId || duplicateLink}>
+              Add link
+            </Button>
+          </div>
+          {duplicateLink && <p role="status" className="text-sm text-muted-foreground">{t('knowledge_ui.overview.duplicate_link')}</p>}
+        </div>
+      </StatusPanelShell>
+    )}
+
+    {tabActive && panel === 'graph' && note.id === noteId && !loading && (
+      <StatusPanelShell docked={Boolean(bar)} title={t('knowledge_ui.relation_graph.title')} onClose={() => setPanel(null)} wide>
+        <NoteRelationGraph key={note.id} noteId={note.id} spaceId={sourceSpaceId} resolvePath={resolveRelatedPath} onNavigate={() => setPanel(null)} />
+      </StatusPanelShell>
+    )}
+
+    {panel === 'shares' && (
+      <StatusPanelShell docked={Boolean(bar)} title="Shared with" onClose={() => setPanel(null)}>
+        <div className="max-h-[40vh] space-y-2 overflow-y-auto">
+          {shares.length === 0 && (
+            <p className="text-sm text-muted-foreground">
+              Only this note's own project can read it.
+            </p>
+          )}
+          {shares.map(share => (
+            <div key={share.project_id} className="flex items-center justify-between gap-2 text-sm">
+              <div className="min-w-0">
+                <span className="truncate">{share.project_name ?? share.project_id.slice(0, 8)}</span>
+                <span className="block text-xs text-muted-foreground">Shared {fmt(share.created_at)}</span>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={readOnly || revokingProjectId !== null}
+                onClick={() => void revokeShare(share.project_id, share.project_name)}
+              >
+                {revokingProjectId === share.project_id ? 'Removing…' : 'Stop sharing'}
+              </Button>
+            </div>
+          ))}
+          {shares.length > 0 && (
+            <p className="border-t border-border pt-2 text-xs text-muted-foreground">
+              These projects can read this note. Stopping a share also removes
+              the note from that project's folders.
+            </p>
+          )}
+        </div>
+      </StatusPanelShell>
+    )}
+
+    {panel === 'history' && (
+      <StatusPanelShell docked={Boolean(bar)} title="History" onClose={() => setPanel(null)}>
+        <div className="max-h-[50vh] overflow-y-auto">
+          <NoteRevisionHistory
+            revisions={revisions}
+            currentVersion={note.version}
+            busy={readOnly || historyBusy || saveState === 'saving'}
+            onRollback={toVersion => void rollback(note.id, toVersion)}
+          />
+        </div>
+      </StatusPanelShell>
+    )}
+  </>
 
   return (
     <div className="note-layout relative flex h-full min-w-0">
     <div className="flex h-full min-w-0 flex-1 flex-col bg-background">
+      {inBar(<>
+        {!readOnly && draftStatus !== 'conflict' && draftStatus !== 'rejected' && draftStatus !== 'attachmentUnavailable' && (
+          <span className="whitespace-nowrap px-1 text-xs"><SaveStatusIndicator lasting state={saveState} onRetry={() => { void performSave() }} /></span>
+        )}
+        {bar?.actions}
+        <Button size="icon-sm" variant="ghost" aria-pressed={Boolean(panel)} aria-label={t('knowledge_ui.workbench.sidePanel')} title={t('knowledge_ui.workbench.sidePanel')}
+          className={cn(phoneCompact, panel && 'bg-accent text-accent-foreground')} onClick={() => setPanel(panel ? null : 'outline')}><PanelRight className="size-4" /></Button>
+        <NoteBarMenu note={t('knowledge_ui.desk.updated') + ' ' + fmt(note.updated_at)}>
+          {!readOnly && <DropdownMenuItem onSelect={() => setReadingNoteId(reading ? null : noteId)}>
+            {reading ? <Pencil className="size-4" /> : <BookOpen className="size-4" />}{t(reading ? 'knowledge_ui.workbench.stopReading' : 'knowledge_ui.workbench.startReading')}
+          </DropdownMenuItem>}
+          {!readOnly && <NoteDisplayMenu mode={note.display_mode} change={mode => void saveDisplayMode(mode)} />}
+          {!readOnly && <DropdownMenuItem className="max-md:hidden" onSelect={() => { setTools(!tools); pinToolbar(!tools) }}>
+            <PanelTop className="size-4" />{t(tools ? 'knowledge_ui.workbench.hideToolbar' : 'knowledge_ui.workbench.showToolbar')}
+          </DropdownMenuItem>}
+          <DropdownMenuItem onSelect={() => { if (panel !== 'history') togglePanel('history') }}><History className="size-4" />{t('knowledge_ui.workbench.panel_history')}</DropdownMenuItem>
+          <DropdownMenuItem onSelect={showBacklinks}><CornerDownLeft className="size-4" />
+            {t('knowledge_ui.inline_link.note_backlinks')}{countsReady && incomingCount > 0 ? ' ' + incomingCount : ''}</DropdownMenuItem>
+          {onGraph && <DropdownMenuItem onSelect={onGraph}><Network className="size-4" />{t('knowledge_ui.relation_graph.title')}</DropdownMenuItem>}
+          <DropdownMenuSeparator />
+          {bar?.menu}
+        </NoteBarMenu>
+      </>)}
       <div data-note-scroll-pane className="flex-1 min-h-0 overflow-y-auto"
         onFocusCapture={event => { bodyFocused.current = Boolean((event.target as HTMLElement).closest('.rich-text-editor-surface')) }}>
         <div className="mx-auto flex w-full max-w-4xl flex-col px-[26px] py-5 sm:px-8 sm:py-8">
@@ -1261,13 +1497,13 @@ function ScopedNoteEditor({
             aria-label={t('knowledge_ui.workbench.noteTitle')}
             className="note-title w-full bg-transparent text-3xl font-semibold tracking-tight text-foreground outline-none focus-visible:underline focus-visible:decoration-ring/50 focus-visible:underline-offset-4 placeholder:text-muted-foreground/60"
           />}
-          <div className="mt-2 flex flex-wrap items-center gap-2 border-b border-border pb-2">
-            <Button variant="ghost" size="sm" aria-expanded={properties} onClick={() => setProperties(!properties)}>
-              {properties ? '▾' : '▸'} {t('knowledge_ui.desk.properties')}
-            </Button>
+          {activeSpaceId && <NotePropertiesCard key={note.id} noteId={note.id} spaceId={activeSpaceId}
+            active={tabActive && note.id === noteId} editable={!reading && !loading && !historyBusy}
+            canApplyTemplate={!drafts.current.has(note.id)} field={
             <FocusAreaField
               sourceSpaceId={sourceSpaceId}
               compact
+              hideLabel
               targetKind="object"
               targetId={note.id}
               focusAreaId={note.focus_area_id}
@@ -1279,12 +1515,7 @@ function ScopedNoteEditor({
                 setNote(updated)
                 onNoteResolved(updated)
               }}
-            />
-            {properties && <div className="basis-full break-words rounded-md bg-muted/50 p-3 text-sm">
-              <span>{t('knowledge_ui.block_reference.version', { version: note.version })} · {new Date(note.updated_at).toLocaleString()}</span>
-              <div>{t('knowledge_ui.desk.outgoing')} {countsReady ? outgoingCount : '—'} · {t('knowledge_ui.desk.incoming')} {countsReady ? incomingCount : '—'}</div>
-            </div>}
-          </div>
+            /> } />}
           {!readOnly && note.updated_by_run_id && note.version > 1 && saveState === 'saved' && !drafts.current.has(note.id) && (
             <div className="mt-4">
               <AiEditBanner runId={note.updated_by_run_id} busy={historyBusy} onUndo={() => void rollback(note.id, note.version - 1)} />
@@ -1295,6 +1526,9 @@ function ScopedNoteEditor({
           )}
           {note.id === noteId && draftStatus === 'retained' && (
             <p role="status" className="mt-3 text-sm">{t('knowledge_ui.notes_edit.retained')}</p>
+          )}
+          {note.id === noteId && (draftStatus === 'rejected' || draftStatus === 'attachmentUnavailable') && (
+            <p role="alert" className="mt-3 text-sm text-destructive">{t(`knowledge_ui.notes_edit.${draftStatus}`)}</p>
           )}
           {note.id === noteId && draftStatus === 'recovered' && (
             <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
@@ -1327,13 +1561,13 @@ function ScopedNoteEditor({
                       <p className="whitespace-pre-wrap break-words">{editorRef.current?.getPlainText()}</p>
                     </div>
                     <div className="max-h-52 overflow-auto rounded-md border border-border bg-background p-3">
-                    <p className="text-xs text-muted-foreground">{t('knowledge_ui.notes_edit.version', { version: review.version })}</p>
-                    <h2 className="my-1 break-words font-semibold">{review.title}</h2>
-                    <p className="whitespace-pre-wrap break-words">{review.plain_text}</p>
+                    <p className="text-xs text-muted-foreground">{t('knowledge_ui.notes_edit.version', { version: review.note.version })}</p>
+                    <h2 className="my-1 break-words font-semibold">{review.note.title}</h2>
+                    <p className="whitespace-pre-wrap break-words">{review.text}</p>
                   </div>
                   </div>
                   <p className="text-muted-foreground">{t('knowledge_ui.notes_edit.merge_help')}</p>
-                  <Button size="sm" onClick={() => saveMergedDraft(review)}>{t('knowledge_ui.notes_edit.merge_retry')}</Button>
+                  <Button size="sm" onClick={() => saveMergedDraft(review.note)}>{t('knowledge_ui.notes_edit.merge_retry')}</Button>
                 </>
               )}
             </section>
@@ -1353,7 +1587,9 @@ function ScopedNoteEditor({
                 active={tabActive}
                 initialContent={editorDocument}
                 noteTools={{
-                  scope: note.id, reading, openNotes,
+                  scope: note.id, reading, openNotes, quiet: Boolean(bar) && !tools, outlineSlot: panel === 'outline' ? outlineSlot : null,
+                  onOutlineJump: () => { if (window.matchMedia?.('(max-width: 767px)').matches) setPanel(null) }, displayMode: note.display_mode, defaultDisplayMode: note.type_display_mode,
+                  onDisplayModeChange: readOnly ? undefined : mode => void saveDisplayMode(mode),
                   onReadingChange: readOnly ? undefined : next => setReadingNoteId(next ? noteId : null),
                 }}
                 targetBlockId={note.id === noteId && !loading && routeHash?.startsWith('#note-block-')
@@ -1362,6 +1598,7 @@ function ScopedNoteEditor({
                 inlineNoteLinks={note.id === noteId && activeSpaceId && !loading
                   ? { scope: `${activeSpaceId}/${noteId}`, search: searchInlineNotes, loadBlocks: loadInlineBlocks }
                   : undefined}
+                searchNoteTags={searchNoteTags}
                 onNoteLinkGesture={handleBodyNoteLink}
                 onMissingBlock={showMissingBlock}
                 onCopyBlockLink={note.id === noteId && !loading ? copyBlockLink : undefined}
@@ -1420,140 +1657,8 @@ function ScopedNoteEditor({
         </div>
       </div>
 
-      <div ref={statusBarRef} className="relative shrink-0 border-t border-border bg-card/50">
-        {panel === 'links' && (
-          <StatusPanelShell title={t('knowledge_ui.desk.links')} onClose={() => setPanel(null)}>
-            <NoteLinkHover scope={referenceScope} className="max-h-[30vh] space-y-2 overflow-y-auto"
-              onOpenBeside={() => setPanel(null)}>
-              {relationError}
-              {!failed && !countsReady && <p role="status">{t('knowledge_ui.relation_graph.loading')}</p>}
-              {countsReady && outgoingCount === 0 && <p className="text-sm text-muted-foreground">{t('knowledge_ui.desk.no_links')}</p>}
-              {network?.outgoing.map((item, index) => <Link key={item.path + index} to={item.path} onClick={() => setPanel(null)}
-                className="block break-words text-sm text-primary hover:underline">{item.title} · {item.space}</Link>)}
-              {authored.map(({ href, text, blockNoteId }, index) => (
-                <div key={index} className="flex items-center gap-2 text-sm">
-                  <Badge variant="outline">{t(blockNoteId ? 'knowledge_ui.block_reference.link' : 'knowledge_ui.desk.body')}</Badge>
-                  <a href={href} target="_blank" rel="noopener noreferrer" className="min-w-0 break-words text-primary underline underline-offset-2"
-                    onClick={event => { if (handleBodyNoteLink(event.nativeEvent)) setPanel(null) }}>
-                    {blockNoteId ? titleById.get(blockNoteId) || t('knowledge_ui.block_reference.open_source') : text || href}
-                  </a>
-                </div>
-              ))}
-              {links.map(l => (
-                <div key={l.id} className="flex items-center justify-between gap-2 text-sm">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <Badge variant="outline">{l.link_type}</Badge>
-                    <span className="text-muted-foreground">→</span>
-                    {renderEndpoint(l.target_type, l.target_id, l.target_title)}
-                  </div>
-                  <Button variant="ghost" size="sm" disabled={readOnly} onClick={() => removeLink(l.id)} aria-label="Remove link">
-                    <Trash2 className="size-3.5" />
-                  </Button>
-                </div>
-              ))}
-            </NoteLinkHover>
-
-            <div className="mt-3 space-y-2 border-t border-border pt-3">
-              <div className="flex items-end gap-2">
-                <div className="w-[110px] shrink-0">
-                  <Label className="text-xs">Kind</Label>
-                  <Select
-                    size="sm"
-                    dropUp
-                    value={linkKind}
-                    onChange={v => {
-                      setLinkKind(v as NoteLinkTargetType)
-                      setLinkTargetId('')
-                      setSearchQuery('')
-                    }}
-                    options={TARGET_KIND_OPTIONS}
-                  />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <Label className="text-xs">Target</Label>
-                  <Select
-                    size="sm"
-                    dropUp
-                    value={linkTargetId}
-                    onChange={setLinkTargetId}
-                    options={[{ value: '', label: targetPlaceholder }, ...targetChoices]}
-                  />
-                </div>
-              </div>
-              <input
-                  className="w-full rounded-md border border-input bg-background px-2 py-1 text-sm"
-                  placeholder={`Search ${TARGET_KIND_LABELS[linkKind].toLowerCase()}s…`}
-                  value={searchQuery}
-                  onChange={e => { setLinkTargetId(''); setSearchQuery(e.target.value) }}
-                  aria-label={`Search ${TARGET_KIND_LABELS[linkKind].toLowerCase()}s`}
-              />
-              {searchFailed && <Button size="sm" variant="outline" onClick={() => setSearchAttempt(attempt => attempt + 1)}>{t('pagination.retry')}</Button>}
-              <div className="flex items-end gap-2">
-                <div className="min-w-0 flex-1">
-                  <Label className="text-xs">Relation</Label>
-                  <Select size="sm" dropUp value={linkType} onChange={v => setLinkType(v as NoteLinkType)} options={LINK_TYPE_OPTIONS} />
-                </div>
-                <Button size="sm" variant="outline" onClick={addLink} disabled={readOnly || linking || !linkTargetId || duplicateLink}>
-                  Add link
-                </Button>
-              </div>
-              {duplicateLink && <p role="status" className="text-sm text-muted-foreground">{t('knowledge_ui.overview.duplicate_link')}</p>}
-            </div>
-          </StatusPanelShell>
-        )}
-
-        {tabActive && panel === 'graph' && note.id === noteId && !loading && (
-          <StatusPanelShell title={t('knowledge_ui.relation_graph.title')} onClose={() => setPanel(null)} wide>
-            <NoteRelationGraph key={note.id} noteId={note.id} spaceId={sourceSpaceId} resolvePath={resolveRelatedPath} onNavigate={() => setPanel(null)} />
-          </StatusPanelShell>
-        )}
-
-        {panel === 'shares' && (
-          <StatusPanelShell title="Shared with" onClose={() => setPanel(null)}>
-            <div className="max-h-[40vh] space-y-2 overflow-y-auto">
-              {shares.length === 0 && (
-                <p className="text-sm text-muted-foreground">
-                  Only this note's own project can read it.
-                </p>
-              )}
-              {shares.map(share => (
-                <div key={share.project_id} className="flex items-center justify-between gap-2 text-sm">
-                  <div className="min-w-0">
-                    <span className="truncate">{share.project_name ?? share.project_id.slice(0, 8)}</span>
-                    <span className="block text-xs text-muted-foreground">Shared {fmt(share.created_at)}</span>
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={readOnly || revokingProjectId !== null}
-                    onClick={() => void revokeShare(share.project_id, share.project_name)}
-                  >
-                    {revokingProjectId === share.project_id ? 'Removing…' : 'Stop sharing'}
-                  </Button>
-                </div>
-              ))}
-              {shares.length > 0 && (
-                <p className="border-t border-border pt-2 text-xs text-muted-foreground">
-                  These projects can read this note. Stopping a share also removes
-                  the note from that project's folders.
-                </p>
-              )}
-            </div>
-          </StatusPanelShell>
-        )}
-
-        {panel === 'history' && (
-          <StatusPanelShell title="History" onClose={() => setPanel(null)}>
-            <div className="max-h-[50vh] overflow-y-auto">
-              <NoteRevisionHistory
-                revisions={revisions}
-                currentVersion={note.version}
-                busy={readOnly || historyBusy || saveState === 'saving'}
-                onRollback={toVersion => void rollback(note.id, toVersion)}
-              />
-            </div>
-          </StatusPanelShell>
-        )}
+      {!bar && <div ref={statusBarRef} className="relative shrink-0 border-t border-border bg-card/50">
+        {panels}
 
         <div className="note-status flex min-h-10 flex-wrap items-center gap-x-3 px-3 py-1 text-xs sm:px-4">
           <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
@@ -1569,12 +1674,7 @@ function ScopedNoteEditor({
             />
             <Button size="sm" variant="ghost" className="h-7 gap-1.5 px-2 text-xs"
               disabled={note.id !== noteId || loading}
-              onClick={() => {
-                setPanel(null)
-                const heading = backlinksHeadingRef.current
-                heading?.scrollIntoView({ block: 'start' })
-                heading?.focus({ preventScroll: true })
-              }}>
+              onClick={showBacklinks}>
               <CornerDownLeft aria-hidden="true" className="size-3.5" />
               {t('knowledge_ui.inline_link.note_backlinks')}{sourceSpaceId && countsReady && incomingCount > 0 ? ' ' + incomingCount : ''}
             </Button>
@@ -1595,15 +1695,25 @@ function ScopedNoteEditor({
               />
             )}
             <HistoryChip active={panel === 'history'} onClick={() => togglePanel('history')} />
-            {!readOnly && draftStatus !== 'conflict' && (
+            {!readOnly && draftStatus !== 'conflict' && draftStatus !== 'rejected' && draftStatus !== 'attachmentUnavailable' && (
               <div className="flex items-center whitespace-nowrap border-l border-border pl-1">
                 <SaveStatusIndicator state={saveState} onRetry={() => { void performSave() }} />
               </div>
             )}
           </div>
         </div>
-      </div>
+      </div>}
     </div>
+    {bar && panel && panel !== 'graph' && !beside && <aside className="note-source note-panel min-w-0 overflow-y-auto border-l border-border bg-card" aria-label={t('knowledge_ui.workbench.sidePanel')}>
+      <div className="sticky top-0 z-10 flex items-center gap-1 border-b border-border bg-card px-2 py-2">
+        <div className="flex min-w-0 flex-1 flex-wrap gap-1">{(['outline', 'links', ...(shares.length ? ['shares' as const] : []), 'history'] as const).map(name => <Button key={name} size="sm"
+          variant="ghost" className={cn('px-2', panel === name && 'bg-accent text-accent-foreground')} aria-pressed={panel === name} onClick={() => { if (panel !== name) togglePanel(name) }}>
+          {t('knowledge_ui.workbench.panel_' + name)}{name === 'links' && countsReady && outgoingCount > 0 ? ' ' + outgoingCount : ''}
+        </Button>)}</div>
+        <Button size="icon-sm" variant="ghost" className="shrink-0 self-start" aria-label={t('knowledge_ui.desk.close')} onClick={() => setPanel(null)}><X className="size-4" /></Button>
+      </div>
+      {panel === 'outline' ? <div ref={setOutlineSlot} className="p-3" /> : panels}
+    </aside>}
     {beside && referenceScope && note.id === noteId && !loading && !historyBusy &&
       <aside className="note-source min-w-0 overflow-y-auto border-l border-border bg-card p-4 pb-16" aria-label={t('knowledge_ui.desk.source')}>
         <div className="mb-4 flex items-center justify-between">
@@ -1656,13 +1766,16 @@ function StatusChip({
 
 /** The floating panel that rises from a status-bar chip. */
 function StatusPanelShell({
-  title, onClose, children, wide = false,
+  title, onClose, children, wide = false, docked = false,
 }: {
   title: string
+  /** Inside the panel beside the text, which has its own frame. */
+  docked?: boolean
   onClose: () => void
   children: ReactNode
   wide?: boolean
 }) {
+  if (docked) return <div role="region" aria-label={title} className="p-3">{children}</div>
   return (
     <div role="region" aria-label={title} className={cn(
       'absolute bottom-[calc(100%+0.5rem)] right-2 z-30 overflow-hidden rounded-lg border border-border bg-card shadow-lg sm:right-4',

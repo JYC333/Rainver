@@ -6,7 +6,7 @@
  */
 
 
-import { pluginPolicies } from "../plugins/operationRegistry.js";
+import { pluginPolicies } from "../plugins/registry.js";
 import type { ServerConfig } from "../../config.js";
 import type { PolicyActionDefinition } from "@rainver/protocol";
 import { POLICY_ACTION_REGISTRY } from "@rainver/protocol";

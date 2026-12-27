@@ -1,5 +1,6 @@
 import type { RerankCandidate } from "../index.js";
 import { RERANK_SNIPPET_MAX_CHARS } from "./config.js";
+import { extractJsonArray } from "../modelJson.js";
 
 /**
  * Prompt construction + response parsing for the LLM reranker. The model is used
@@ -69,11 +70,4 @@ export function parseRerankScores(text: string, candidateCount: number): ParsedR
     scores.push({ index, score: Math.max(0, Math.min(1, score)) });
   }
   return scores.length ? scores : null;
-}
-
-function extractJsonArray(text: string): string | null {
-  const start = text.indexOf("[");
-  const end = text.lastIndexOf("]");
-  if (start < 0 || end <= start) return null;
-  return text.slice(start, end + 1);
 }

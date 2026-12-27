@@ -1,7 +1,7 @@
 import { MODEL_CHANNEL_LOOPBACK_PORT } from "@rainver/protocol";
 import { normalizeHostCapabilities } from "../hosts/capabilities.js";
 import type { Queryable } from "../routeUtils/common.js";
-import { projectBoundPin } from "../plugins/coreDataTools.js";
+import { projectBoundPin } from "../plugins/coreDataToolDescriptors.js";
 
 /**
  * Whether this dispatch launches the Run network-isolated with a model-only

@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
-import { seedAgentWithVersion, seedConversationMessages, seedRun, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
+import { seedConversationMessages, seedRun, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { roomsModule } from "../src/modules/rooms/index.js";
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { RoomService } from "../src/modules/rooms/service.js";
 import {
   DISPOSABLE_MESSAGE_REFERENCES,
@@ -16,7 +16,7 @@ import {
   SESSION_BINDING_REFERENCES,
   purgeExpiredRoomConversations,
 } from "../src/modules/rooms/conversationTrash.js";
-import { lockRoomConversationQueue } from "../src/modules/rooms/messageQueue.js";
+import { lockRoomConversationQueue } from "../src/modules/rooms/messageQueueState.js";
 
 const db = useTestDatabase(import.meta.filename);
 const space = "space-trash";
@@ -249,7 +249,7 @@ describe("Room conversation recycle bin", () => {
     await expect(purgeExpiredRoomConversations(db.pool)).resolves.toMatchObject({ removed: 1 });
   });
 
-  it("keeps a message a Gmail private check started from, with its ancestors", async () => {
+  it("keeps an anchored message with its ancestors and clears external routing of the tombstoned conversation", async () => {
     const id = await conversation("Mail question");
     const [first, asked, after] = await seedConversationMessages(db.pool, {
       space, session: id, messages: [
@@ -258,19 +258,11 @@ describe("Room conversation recycle bin", () => {
         { id: randomUUID(), role: "user", content: "Thanks", userId: owner.userId },
       ],
     });
-    await seedAgentWithVersion(db.pool, { agent: "agent-mail", version: "version-mail", space, owner: owner.userId });
-    const proposal = randomUUID();
+    // A retained record anchors the request, so the conversation is tombstoned rather than removed.
     await db.pool.query(
-      `INSERT INTO proposals (id, space_id, project_id, proposal_type, status, risk_level, urgency, title, payload_json, created_at, updated_at, created_by_user_id, owner_user_id)
-       VALUES ($1, $2, 'project-trash', 'gmail_private_check', 'approved', 'low', 'normal', 'Check mail', '{}', now(), now(), $3, $3)`,
-      [proposal, space, owner.userId],
-    );
-    const check = randomUUID();
-    await db.pool.query(
-      `INSERT INTO gmail_private_checks (id, space_id, owner_user_id, project_id, gmail_connection_id, connection_generation,
-         source_session_id, source_message_id, source_run_id, agent_id, proposal_id, status, result_text, created_at, finished_at)
-       VALUES ($1, $2, $3, 'project-trash', $4, 1, $5, $6, $7, 'agent-mail', $8, 'delivered', 'One offer found', now(), now())`,
-      [check, space, owner.userId, randomUUID(), id, asked, randomUUID(), proposal],
+      `INSERT INTO agent_run_groups (id, space_id, manager_user_id, title, goal, status, room_id, session_id, trigger_message_id, project_id, created_at, updated_at)
+       VALUES ($1, $2, $3, 'Mail', 'Check mail', 'succeeded', $4, $5, $6, 'project-trash', now(), now())`,
+      [randomUUID(), space, owner.userId, roomId, id, asked],
     );
     const generation = randomUUID();
     const revision = randomUUID();
@@ -304,8 +296,6 @@ describe("Room conversation recycle bin", () => {
     );
     expect(remaining.rows).toEqual([{ id: first, content: "" }, { id: asked, content: "" }]);
     expect(remaining.rows.map((row) => row.id)).not.toContain(after);
-    await expect(db.pool.query("SELECT result_text FROM gmail_private_checks WHERE id = $1", [check]))
-      .resolves.toMatchObject({ rows: [{ result_text: "One offer found" }] });
     expect(await sessionRow(id)).toMatchObject({ status: "deleted", purged_at: expect.anything() });
   });
 

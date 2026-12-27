@@ -1,4 +1,5 @@
 import type { InvocationDelivery, RunAdapterResultEnvelope } from "@rainver/protocol";
+import { objectValue } from "../routeUtils/values.js";
 
 /**
  * What the event's token buckets cover. `run_attempt_aggregate` is the whole
@@ -24,8 +25,8 @@ export function withCliUsageDiagnostics(
   delivery: InvocationDelivery | null,
 ): RunAdapterResultEnvelope {
   if (result.adapter_kind !== "local_cli") return result;
-  const metadata = object(result.metadata_json);
-  const observed = object(metadata.cli_usage);
+  const metadata = objectValue(result.metadata_json);
+  const observed = objectValue(metadata.cli_usage);
   const numeric: Record<string, number | null> = {};
   for (const key of ["acp_turns", "occupancy_used", "occupancy_size", "usage_updates", "usage_updates_used_total"]) {
     const value = observed[key];
@@ -45,15 +46,11 @@ export function withCliUsageDiagnostics(
       ...metadata,
       cli_usage: {
         ...numeric,
-        usage_scope: cliUsageScope(result.runtime_key, typeof object(metadata.acp).version === "string" ? object(metadata.acp).version as string : null),
+        usage_scope: cliUsageScope(result.runtime_key, typeof objectValue(metadata.acp).version === "string" ? objectValue(metadata.acp).version as string : null),
         estimated_total: delivery?.expected_prompt_tokens ?? null,
         ...(allocations ? Object.fromEntries(Object.entries(allocations).map(([key, value]) => [`estimate_${key}`, value])) : {}),
         ...(typeof observed.resumed_session === "boolean" ? { resumed_session: observed.resumed_session } : {}),
       },
     },
   };
-}
-
-function object(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

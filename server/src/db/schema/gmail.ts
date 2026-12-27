@@ -1,13 +1,9 @@
-import { pgTable, index, unique, uniqueIndex, check, foreignKey, primaryKey, varchar, integer, boolean, jsonb, text, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
+import { pgTable, index, unique, uniqueIndex, check, foreignKey, primaryKey, varchar, integer, boolean, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
 import { credentials } from "./providers.js";
-import { projects } from "./projects.js";
-import { messages, sessions } from "./sessions.js";
-import { agents } from "./agents.js";
-import { runs } from "./runs.js";
-import { proposals } from "./proposals.js";
+import { agents, projects, runs, sessions } from "./coreSchemaTables.js";
 
 /**
  * A person's private Gmail connection (`.agent/modules/sources.md`, "Personal
@@ -37,6 +33,8 @@ export const gmailConnections = pgTable("gmail_connections", {
 	 * off ends every such consent.
 	 */
 	agentReadEnabled: boolean("agent_read_enabled").default(false).notNull(),
+	/** When reads were last turned on (null: before this was kept); a Project the owner ended earlier than that is no longer held back. */
+	agentReadEnabledAt: timestamp("agent_read_enabled_at", { withTimezone: true, mode: "string" }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
@@ -91,34 +89,7 @@ export const gmailOauthAttempts = pgTable("gmail_oauth_attempts", {
 ]);
 
 /**
- * The owner's selection of one Gmail thread for one Project: a reference only
- * (no subject, snippet, address or body), visible to its owner alone even in a
- * shared Project. Google ids are scoped by connection (one Google account), never
- * deduplicated across connections. `read_after`/`read_before` bound which of the
- * thread's messages a read returns (null = unbounded side).
- */
-export const gmailProjectThreadSelections = pgTable("gmail_project_thread_selections", {
-	id: varchar({ length: 36 }).primaryKey().notNull(),
-	spaceId: varchar("space_id", { length: 36 }).notNull(),
-	projectId: varchar("project_id", { length: 36 }).notNull(),
-	ownerUserId: varchar("owner_user_id", { length: 36 }).notNull(),
-	gmailConnectionId: varchar("gmail_connection_id", { length: 36 }).notNull(),
-	googleThreadId: varchar("google_thread_id", { length: 64 }).notNull(),
-	readAfter: timestamp("read_after", { withTimezone: true, mode: 'string' }),
-	readBefore: timestamp("read_before", { withTimezone: true, mode: 'string' }),
-	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
-	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
-}, (table): PgTableExtraConfigValue[] => [
-	unique("uq_gmail_thread_selections_connection_project_thread").on(table.gmailConnectionId, table.projectId, table.googleThreadId),
-	index("ix_gmail_thread_selections_owner_project").using("btree", table.ownerUserId.asc().nullsLast(), table.projectId.asc().nullsLast()),
-	foreignKey({ columns: [table.gmailConnectionId, table.spaceId, table.ownerUserId], foreignColumns: [gmailConnections.id, gmailConnections.spaceId, gmailConnections.ownerUserId], name: "gmail_thread_selections_connection_fkey" }).onDelete("cascade"),
-	foreignKey({ columns: [table.projectId, table.spaceId], foreignColumns: [projects.id, projects.spaceId], name: "gmail_thread_selections_project_fkey" }).onDelete("cascade"),
-	check("ck_gmail_thread_selections_thread_id", sql`google_thread_id ~ '^[0-9a-f]{1,64}$'`),
-	check("ck_gmail_thread_selections_window", sql`read_after IS NULL OR read_before IS NULL OR read_after < read_before`),
-]);
-
-/**
- * Owner-read audit of released Gmail content (search results or a thread page).
+ * Owner-read audit of released Gmail content (an Agent, digest or delegated read).
  * Not `content_access_logs` (B11 records only cross-person reads; its CHECK
  * forbids viewer = owner). Ids, counts and flags only: never query text,
  * headers, snippets or bodies. One row commits before any content is serialized.
@@ -131,9 +102,7 @@ export const gmailReadAuditEvents = pgTable("gmail_read_audit_events", {
 	actorUserId: varchar("actor_user_id", { length: 36 }).notNull(),
 	gmailConnectionId: varchar("gmail_connection_id", { length: 36 }),
 	projectId: varchar("project_id", { length: 36 }),
-	selectionId: varchar("selection_id", { length: 36 }),
 	operation: varchar({ length: 32 }).notNull(),
-	googleThreadId: varchar("google_thread_id", { length: 64 }),
 	itemCount: integer("item_count").notNull(),
 	truncated: boolean().notNull(),
 	requestId: varchar("request_id", { length: 128 }).notNull(),
@@ -150,14 +119,12 @@ export const gmailReadAuditEvents = pgTable("gmail_read_audit_events", {
 	foreignKey({ columns: [table.ownerUserId], foreignColumns: [users.id], name: "gmail_read_audit_events_owner_user_id_fkey" }).onDelete("cascade"),
 	foreignKey({ columns: [table.gmailConnectionId], foreignColumns: [gmailConnections.id], name: "gmail_read_audit_events_connection_id_fkey" }).onDelete("set null"),
 	foreignKey({ columns: [table.projectId], foreignColumns: [projects.id], name: "gmail_read_audit_events_project_id_fkey" }).onDelete("set null"),
-	foreignKey({ columns: [table.selectionId], foreignColumns: [gmailProjectThreadSelections.id], name: "gmail_read_audit_events_selection_id_fkey" }).onDelete("set null"),
 	// The owner is the actor of their own reads (an Agent reads on the owner's behalf, recorded with its Run, ADR 0032);
 	// a delegated read's actor is the member the owner delegated to, and it names that delegation (ADR 0035 §4).
 	check("ck_gmail_read_audit_actor_owner", sql`(operation = 'delegated_read' OR actor_user_id = owner_user_id) AND (operation = 'delegated_read') = (delegation_id IS NOT NULL)`),
-	check("ck_gmail_read_audit_operation", sql`operation IN ('thread_search', 'thread_read', 'agent_read', 'digest_read', 'delegated_read')`),
+	check("ck_gmail_read_audit_operation", sql`operation IN ('agent_read', 'digest_read', 'delegated_read')`),
 	check("ck_gmail_read_audit_agent_run", sql`(operation IN ('agent_read', 'digest_read', 'delegated_read')) = (run_id IS NOT NULL) AND (run_id IS NULL) = (agent_id IS NULL)`),
 	check("ck_gmail_read_audit_item_count", sql`item_count >= 0`),
-	check("ck_gmail_read_audit_thread_id", sql`google_thread_id IS NULL OR google_thread_id ~ '^[0-9a-f]{1,64}$'`),
 ]);
 
 /**
@@ -167,8 +134,6 @@ export const gmailReadAuditEvents = pgTable("gmail_read_audit_events", {
  * Project goes away), never an audience: no Project member but the owner can
  * see it. Created only by the owner accepting a `gmail_monitor_create`
  * proposal; `active_since` is that acceptance time — older mail never matches.
- * `retired`: ended once by the pre-upgrade retirement (ADR 0039 §4); kept so its
- * match ledger and Inbox history stay, never matched, listed, reused or resumed.
  */
 export const gmailMonitorRules = pgTable("gmail_monitor_rules", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),
@@ -191,7 +156,7 @@ export const gmailMonitorRules = pgTable("gmail_monitor_rules", {
 	unique("uq_gmail_monitor_rules_proposal").on(table.proposalId),
 	foreignKey({ columns: [table.gmailConnectionId, table.spaceId, table.ownerUserId], foreignColumns: [gmailConnections.id, gmailConnections.spaceId, gmailConnections.ownerUserId], name: "gmail_monitor_rules_connection_fkey" }).onDelete("cascade"),
 	foreignKey({ columns: [table.projectId], foreignColumns: [projects.id], name: "gmail_monitor_rules_project_id_fkey" }).onDelete("set null"),
-	check("ck_gmail_monitor_rules_status", sql`status IN ('active', 'paused', 'retired')`),
+	check("ck_gmail_monitor_rules_status", sql`status IN ('active', 'paused')`),
 	check("ck_gmail_monitor_rules_criteria", sql`jsonb_typeof(criteria) = 'object'`),
 	check("ck_gmail_monitor_rules_match_count", sql`match_count >= 0`),
 	check("ck_gmail_monitor_rules_purpose", sql`length(btrim(purpose)) > 0`),
@@ -225,6 +190,8 @@ export const gmailMailboxSyncStates = pgTable("gmail_mailbox_sync_states", {
 	watchExpiresAt: timestamp("watch_expires_at", { withTimezone: true, mode: 'string' }),
 	watchCheckedAt: timestamp("watch_checked_at", { withTimezone: true, mode: 'string' }),
 	lastPushAt: timestamp("last_push_at", { withTimezone: true, mode: 'string' }),
+	/** What asked for the pending sync (`sync_requested_at`): `push` (a Gmail push; it wins) or `monitor` (a rule's own request). */
+	syncRequestedBy: varchar("sync_requested_by", { length: 16 }),
 	/** Google's publish time of that push: only compared with other publish times and Gmail receipt times, never with this server's clock. */
 	lastPushPublishedAt: timestamp("last_push_published_at", { withTimezone: true, mode: 'string' }),
 	/** In-record progress: a history record holding more new mail than one sync reads. The cursor stays before it until it is done. */
@@ -306,7 +273,7 @@ export const gmailDigests = pgTable("gmail_digests", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),
 	ownerUserId: varchar("owner_user_id", { length: 36 }).notNull(),
-	gmailConnectionId: varchar("gmail_connection_id", { length: 36 }).notNull(),
+	gmailConnectionId: varchar("gmail_connection_id", { length: 36 }),
 	projectId: varchar("project_id", { length: 36 }).notNull(),
 	sessionId: varchar("session_id", { length: 36 }).notNull(),
 	agentId: varchar("agent_id", { length: 36 }).notNull(),
@@ -350,6 +317,8 @@ export const gmailDigests = pgTable("gmail_digests", {
 	catchUpNextAt: timestamp("catch_up_next_at", { withTimezone: true, mode: 'string' }),
 	catchUpCheckedUntil: timestamp("catch_up_checked_until", { withTimezone: true, mode: 'string' }),
 	catchUpStartedAt: timestamp("catch_up_started_at", { withTimezone: true, mode: 'string' }),
+	/** What started the catch-up check now running or last run (ADR 0040 run records): `manual` or its schedule (`catch_up`). */
+	catchUpTrigger: varchar("catch_up_trigger", { length: 16 }),
 	catchUpLastAt: timestamp("catch_up_last_at", { withTimezone: true, mode: 'string' }),
 	catchUpLastFound: integer("catch_up_last_found").default(0).notNull(),
 	catchUpPartial: boolean("catch_up_partial").default(false).notNull(),
@@ -382,6 +351,22 @@ export const gmailDigests = pgTable("gmail_digests", {
 	 * same kind — makes the ended one "replaced" (`gmailDigestReplacedSql`).
 	 */
 	rebuiltFromDigestId: varchar("rebuilt_from_digest_id", { length: 36 }),
+	/**
+	 * Whose rule it is (ADR 0040 §1): `personal` — the mailbox owner's own rule, managed by them alone (also when it posts to
+	 * a shared conversation); `project` — a Project rule on a member's mailbox under that member's Project offer
+	 * (`project_resource_grants`), managed by the Project's covered editors and executed on the offer, never on whoever
+	 * created or changed it. Never inferred from where it was set up or where it notifies.
+	 */
+	ownership: varchar({ length: 16 }).default("personal").notNull(),
+	/** Audit only: who created the rule and who last changed it. Neither grants nor keeps anything. */
+	createdByUserId: varchar("created_by_user_id", { length: 36 }),
+	updatedByUserId: varchar("updated_by_user_id", { length: 36 }),
+	/**
+	 * A Project rule waiting on a dependency outside it (the mailbox disconnected, Google refused it, Agent reads off):
+	 * nothing runs or is read, its schedule can still be changed, and the same account reconnecting resumes it on its
+	 * latest configuration once its offer is checked again. A pause or a revocation is not a wait and never resumes by itself.
+	 */
+	waitingOn: varchar("waiting_on", { length: 64 }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
@@ -400,19 +385,25 @@ export const gmailDigests = pgTable("gmail_digests", {
 	foreignKey({ columns: [table.agentId], foreignColumns: [agents.id], name: "gmail_digests_agent_id_fkey" }).onDelete("cascade"),
 	foreignKey({ columns: [table.noticeSessionId], foreignColumns: [sessions.id], name: "gmail_digests_notice_session_id_fkey" }).onDelete("set null"),
 	check("ck_gmail_digests_kind", sql`kind IN ('daily', 'rule', 'application')`),
+	check("ck_gmail_digests_catch_up_trigger", sql`catch_up_trigger IS NULL OR catch_up_trigger IN ('manual', 'catch_up')`),
 	check("ck_gmail_digests_application", sql`(kind = 'application') = (effects IS NOT NULL) AND (kind <> 'application' OR runtime_binding IS NOT NULL) AND (kind = 'application' OR notice_session_id IS NULL)`),
 	check("ck_gmail_digests_effects", sql`effects IS NULL OR (jsonb_typeof(effects) = 'array' AND jsonb_array_length(effects) BETWEEN 1 AND 8)`),
 	check("ck_gmail_digests_status", sql`status IN ('active', 'paused', 'ended')`),
+	// ADR 0040 §4: a Project rule outlives the mailbox its owner forgot, ended and detached from it (its private mail
+	// records gone); every other rule goes with its connection.
+	check("ck_gmail_digests_connection", sql`gmail_connection_id IS NOT NULL OR (ownership = 'project' AND status = 'ended')`),
 	check("ck_gmail_digests_ended", sql`(status = 'ended') = (ended_at IS NOT NULL)`),
 	// A daily summary's delivery time; an application automation's optional daily catch-up time (null: frequent checks).
 	check("ck_gmail_digests_local_time", sql`(kind = 'daily' AND time_zone IS NOT NULL AND ((local_time IS NOT NULL AND delivery_schedule IS NULL AND local_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$') OR (local_time IS NULL AND jsonb_typeof(delivery_schedule) = 'object'))) OR (kind = 'rule' AND local_time IS NULL AND time_zone IS NULL) OR (kind = 'application' AND (local_time IS NULL) = (time_zone IS NULL) AND (local_time IS NULL OR local_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'))`),
 	check("ck_gmail_digests_catch_up", sql`(catch_up_next_at IS NULL AND catch_up_started_at IS NULL) OR (kind = 'application' AND (local_time IS NOT NULL OR catch_up_schedule IS NOT NULL))`),
 	check("ck_gmail_digests_catch_up_schedule", sql`catch_up_schedule IS NULL OR (kind = 'application' AND local_time IS NULL AND time_zone IS NULL AND jsonb_typeof(catch_up_schedule) = 'object')`),
-	check("ck_gmail_digests_delivery_schedule", sql`(delivery_schedule IS NULL AND run_requested_at IS NULL) OR kind = 'daily'`),
+	check("ck_gmail_digests_delivery_schedule", sql`(delivery_schedule IS NULL AND (run_requested_at IS NULL OR kind = 'application')) OR kind = 'daily'`),
 	check("ck_gmail_digests_catch_up_found", sql`catch_up_last_found >= 0`),
 	check("ck_gmail_digests_schedule_revision", sql`schedule_revision >= 0`),
 	check("ck_gmail_digests_failures", sql`failure_count >= 0`),
 	check("ck_gmail_digests_error_code", sql`last_error_code IS NULL OR last_error_code ~ '^gmail_[a-z_]{1,58}$'`),
+	check("ck_gmail_digests_ownership", sql`ownership IN ('personal', 'project') AND (ownership = 'personal' OR kind = 'application')`),
+	check("ck_gmail_digests_waiting_on", sql`waiting_on IS NULL OR (ownership = 'project' AND waiting_on ~ '^gmail_[a-z_]{1,58}$')`),
 ]);
 
 /**
@@ -548,6 +539,8 @@ export const gmailDigestItems = pgTable("gmail_digest_items", {
  */
 export const gmailDigestMailItems = pgTable("gmail_digest_mail_items", {
   backfillSent: boolean("backfill_sent").default(false).notNull(),
+  /** What found this message (ADR 0040 run records): `push`, `scheduled`, `event`, `catch_up` or `manual`; a round's trigger is its mail's. */
+  foundBy: varchar("found_by", { length: 16 }),
   processingResults: jsonb("processing_results").default({}).notNull(),
 	digestId: varchar("digest_id", { length: 36 }).notNull(),
 	googleMessageId: varchar("google_message_id", { length: 64 }).notNull(),
@@ -569,6 +562,7 @@ export const gmailDigestMailItems = pgTable("gmail_digest_mail_items", {
 	check("ck_gmail_digest_mail_items_message_id", sql`google_message_id ~ '^[0-9a-f]{1,64}$'`),
 	check("ck_gmail_digest_mail_items_status", sql`status IN ('pending', 'done', 'review', 'failed')`),
 	check("ck_gmail_digest_mail_items_reason", sql`reason IS NULL OR reason IN ('ambiguous_application', 'no_matching_application', 'unclear_fact', 'conflict', 'read_failed', 'not_eligible')`),
+	check("ck_gmail_digest_mail_items_found_by", sql`found_by IS NULL OR found_by IN ('push', 'scheduled', 'event', 'catch_up', 'manual')`),
 	check("ck_gmail_digest_mail_items_candidates", sql`jsonb_typeof(candidate_application_ids) = 'array' AND jsonb_array_length(candidate_application_ids) <= 5`),
 	check("ck_gmail_digest_mail_items_attempts", sql`attempts >= 0`),
 ]);
@@ -671,64 +665,4 @@ export const gmailReadDelegations = pgTable("gmail_read_delegations", {
 	check("ck_gmail_read_delegations_end_reason", sql`end_reason IS NULL OR end_reason ~ '^gmail_[a-z_]{1,58}$'`),
 	check("ck_gmail_read_delegations_count", sql`read_count >= 0`),
 	check("ck_gmail_read_delegations_members", sql`member_user_ids IS NULL OR grantee_user_id IS NULL`),
-]);
-
-/**
- * One owner-only Gmail check asked for in a shared conversation of a Project
- * (a Room or the Project mainline; ADR 0033 §6). It is the server-side,
- * one-time execution context of that request: bound to the person's original
- * message (its author is the owner), the conversation it was asked in, the
- * Project, one mailbox at its generation and the owner-only card
- * (`proposal_id`) shown on the shared Run's reply. It runs at most one
- * Session-less, owner-only Run (`run_id`, set once), whose CLI profile and cwd
- * are that Run's own (`container_kind = 'run'`), never the conversation's.
- * The Run's answer is delivered here, readable only by the owner while they
- * can still read the original message; the shared conversation, its Runs and
- * its other readers never receive it.
- *
- * `gmail_connection_id` is a snapshot like a consent's: forgetting the
- * connection keeps the history and the check never admits again.
- */
-export const gmailPrivateChecks = pgTable("gmail_private_checks", {
-	id: varchar({ length: 36 }).primaryKey().notNull(),
-	spaceId: varchar("space_id", { length: 36 }).notNull(),
-	ownerUserId: varchar("owner_user_id", { length: 36 }).notNull(),
-	projectId: varchar("project_id", { length: 36 }).notNull(),
-	gmailConnectionId: varchar("gmail_connection_id", { length: 36 }).notNull(),
-	connectionGeneration: integer("connection_generation").notNull(),
-	sourceSessionId: varchar("source_session_id", { length: 36 }).notNull(),
-	sourceMessageId: varchar("source_message_id", { length: 36 }).notNull(),
-	sourceRunId: varchar("source_run_id", { length: 36 }).notNull(),
-	agentId: varchar("agent_id", { length: 36 }).notNull(),
-	proposalId: varchar("proposal_id", { length: 36 }).notNull(),
-	grantId: varchar("grant_id", { length: 36 }),
-	runId: varchar("run_id", { length: 36 }),
-	status: varchar({ length: 24 }).notNull(),
-	resultText: text("result_text"),
-	errorCode: varchar("error_code", { length: 64 }),
-	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
-	startedAt: timestamp("started_at", { withTimezone: true, mode: 'string' }),
-	finishedAt: timestamp("finished_at", { withTimezone: true, mode: 'string' }),
-}, (table): PgTableExtraConfigValue[] => [
-	index("ix_gmail_private_checks_owner_space").using("btree", table.ownerUserId.asc().nullsLast(), table.spaceId.asc().nullsLast()),
-	index("ix_gmail_private_checks_running").using("btree", table.status.asc().nullsLast()).where(sql`status = 'running'`),
-	unique("uq_gmail_private_checks_proposal").on(table.proposalId),
-	// One check per shared turn: a replay of the tool returns it.
-	unique("uq_gmail_private_checks_source_run").on(table.sourceRunId),
-	// Its one Run, set once.
-	unique("uq_gmail_private_checks_run").on(table.runId),
-	foreignKey({ columns: [table.spaceId], foreignColumns: [spaces.id], name: "gmail_private_checks_space_id_fkey" }).onDelete("cascade"),
-	foreignKey({ columns: [table.ownerUserId], foreignColumns: [users.id], name: "gmail_private_checks_owner_user_id_fkey" }).onDelete("cascade"),
-	foreignKey({ columns: [table.projectId, table.spaceId], foreignColumns: [projects.id, projects.spaceId], name: "gmail_private_checks_project_fkey" }).onDelete("cascade"),
-	// The original message goes, and the answer with it.
-	foreignKey({ columns: [table.sourceMessageId, table.spaceId, table.sourceSessionId], foreignColumns: [messages.id, messages.spaceId, messages.sessionId], name: "gmail_private_checks_message_fkey" }).onDelete("cascade"),
-	foreignKey({ columns: [table.proposalId], foreignColumns: [proposals.id], name: "gmail_private_checks_proposal_id_fkey" }).onDelete("cascade"),
-	foreignKey({ columns: [table.agentId], foreignColumns: [agents.id], name: "gmail_private_checks_agent_id_fkey" }).onDelete("cascade"),
-	foreignKey({ columns: [table.runId], foreignColumns: [runs.id], name: "gmail_private_checks_run_id_fkey" }).onDelete("set null"),
-	check("ck_gmail_private_checks_status", sql`status IN ('awaiting_consent', 'running', 'delivered', 'failed', 'declined')`),
-	check("ck_gmail_private_checks_result", sql`(status = 'delivered') = (result_text IS NOT NULL)`),
-	check("ck_gmail_private_checks_started", sql`run_id IS NULL OR started_at IS NOT NULL`),
-	check("ck_gmail_private_checks_finished", sql`(status IN ('delivered', 'failed', 'declined')) = (finished_at IS NOT NULL)`),
-	check("ck_gmail_private_checks_generation", sql`connection_generation >= 1`),
-	check("ck_gmail_private_checks_error_code", sql`error_code IS NULL OR error_code ~ '^gmail_[a-z_]{1,58}$'`),
 ]);

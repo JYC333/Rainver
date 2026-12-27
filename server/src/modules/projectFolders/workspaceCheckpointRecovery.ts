@@ -5,7 +5,6 @@ import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import {unlaunchedCheckpointSql,checkpointRecoveryPayload,type CheckpointRecovery} from './workspaceCheckpointState.js';
 import {workspaceCheckpointFailureIsSafetyViolation,workspaceCheckpointRunSettledSql,WORKSPACE_TEMPORARY_HOST_ERRORS} from './workspacePolicy.js';
 import type {HostConnectionRegistry} from '../hosts/connectionRegistry.js';
-import {stopHostAttempt} from '../runs/executionControl.js';
 
 /** A retry with no nonce does not erase an earlier dispatched attempt. Freeze
  * the terminal Run's whole dispatch history, then confirm each exact process. */
@@ -15,13 +14,13 @@ export async function confirmCheckpointExit(db:Queryable,spaceId:string,runId:st
    AND NOT EXISTS(SELECT 1 FROM run_execution_locks l WHERE l.run_id=r.id) ORDER BY a.attempt_number`,[runId,spaceId])).rows;
  if(!attempts.length)return {confirmed:false,dispatched:false};
  const nonces=[...new Set(attempts.flatMap(a=>a.launch_id?[a.launch_id]:[]))];
- for(const nonce of nonces)if(!(await stopHostAttempt(hosts,hostId,runId,nonce,false)).confirmed_exit)return {confirmed:false,dispatched:true};
+ for(const nonce of nonces)if(!(await hosts.stopAttempt(hostId,runId,nonce)).confirmed_exit)return {confirmed:false,dispatched:true};
  return {confirmed:true,dispatched:nonces.length>0};
 }
 
 /** Preconditions wait independently of the bounded retries of a Git operation. */
 const WAIT_REASONS=new Set<string>([...WORKSPACE_TEMPORARY_HOST_ERRORS,
- 'execution_workspace_host_upgrade_required','workspace_launch_identity_missing']);
+ 'execution_workspace_host_upgrade_required','workspace_launch_identity_missing','workspace_first_launch_identity_missing']);
 export function checkpointFailurePolicy(error:unknown){
  const message=error instanceof Error?error.message:String(error);
  const reason=/^(workspace_|execution_workspace_|host_|task_|location_)[a-z_]+$/.test(message)?message:'workspace_checkpoint_operation_failed';
@@ -44,6 +43,9 @@ export async function reconcileCheckpointObligations(db:Queryable,w:{id:string;s
   if(b.checkpoint_state==='blocked')continue;
   let recovery=b.recovery;
   if(recovery.state==='exhausted'){
+   // Normal admission also requests a retry. Only a targeted recovery
+   // command can reopen a missing-receipt budget.
+   if(recovery.proof_paused&&!(explicitRetry&&retryChangeSetId===b.change_set_id))continue;
    if(!(explicitRetry&&(!retryChangeSetId||b.change_set_id===retryChangeSetId))&&checkpointFailurePolicy(recovery.error).kind!=='waiting')continue;
    recovery={state:'requested',request_id:randomUUID(),launch_sequence:b.launch_sequence};
    await db.query('UPDATE execution_workspace_runs SET checkpoint_recovery_json=$3::jsonb WHERE run_id=$1 AND workspace_id=$2',[b.run_id,w.id,JSON.stringify(recovery)]);
@@ -53,5 +55,5 @@ export async function reconcileCheckpointObligations(db:Queryable,w:{id:string;s
    await new PgJobQueueRepository(db).enqueue({job_type:'execution_workspace_checkpoint',space_id:w.space_id,user_id:userId,payload});scheduled++;
   }
  }
- return {blocked:rows.some(b=>b.checkpoint_state==='blocked'),pending:rows.some(b=>b.checkpoint_state==='pending'),scheduled};
+ return {blocked:rows.some(b=>b.checkpoint_state==='blocked'||b.recovery.proof_paused===true&&!(explicitRetry&&retryChangeSetId===b.change_set_id)),pending:rows.some(b=>b.checkpoint_state==='pending'),scheduled};
 }

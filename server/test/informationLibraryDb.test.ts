@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { informationCenterModule } from "../src/modules/informationCenter/index.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { backfillPerson, previewBackfillCounts, removeEntries, retainCollectedItems, retainSafely } from "../src/modules/informationCenter/library/intake.js";
 import { sourceCaptureEvidence } from "../src/modules/sources/captureEvidence.js";
 import { diffLines } from "../src/modules/informationCenter/library/diff.js";
+import { searchLibrary } from "../src/modules/informationCenter/library/search.js";
 import { favoriteMaterial } from "../src/modules/sources/deepReading/service.js";
 import { withQueryableTransaction } from "../src/modules/routeUtils/common.js";
 import { buildModuleServer } from "./support/moduleServer.js";
@@ -411,6 +412,170 @@ describe("Information Library (real PG)", () => {
       bad(["2026-12-20 09:30:00+08:00", "url:\u0000x"])]) {
       expect((await get(`/api/v1/me/information-library/search?q=Long&cursor=${cursor}`, 422)).error).toBe("information_library_cursor_invalid");
     }
+  });
+
+  /** The page statement of one search, with what it was sent. */
+  const pageStatement = async (user: string, query: Record<string, string>) => {
+    const sent: { sql: string; params: unknown[] }[] = [];
+    const recording = { query: (sql: string, params: unknown[] = []) => { sent.push({ sql, params }); return db.pool.query(sql, params); } } as unknown as Parameters<typeof searchLibrary>[0];
+    const list = await searchLibrary(recording, user, query);
+    return { list, page: sent.find(s => s.sql.includes("merged AS"))! };
+  };
+
+  it("finds for each person exactly what they may read, the same rows with and without the planner fence", async () => {
+    if (!db.available) return;
+    const ADMIN = "1d000000-0000-4000-8000-000000000011", STRANGER = "1d000000-0000-4000-8000-000000000012";
+    for (const [id, name] of [[ADMIN, "Admin"], [STRANGER, "Stranger"]]) {
+      await db.pool.query(`INSERT INTO users (id,display_name,status,created_at,updated_at,email,registration_source) VALUES ($1,$2,'active',now(),now(),$3,'system')`, [id, name, `${name!.toLowerCase()}@test.invalid`]);
+    }
+    await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'admin','active',now(),now())`, [randomUUID(), TEAM, ADMIN]);
+    // The Space's administrator oversees content in full; the library still searches only what reaches a person themselves.
+    await db.pool.query(`UPDATE spaces SET oversight_mode='full' WHERE id=$1`, [TEAM]);
+    const text = "Fence notes on collaborative telescopes and their shared calendars. ".repeat(4);
+    const names = new Map<string, string>();
+    let minute = 0;
+    const add = async (name: string, space: string, owner: string, connection: string, input: { title: string; text?: string; project?: string; visibility?: "private" | "space_shared"; summary?: boolean }) => {
+      const id = await item(space, owner, connection, { url: `https://fence.test/${name}`, title: input.title, projectId: input.project, visibility: input.visibility ?? "space_shared" });
+      if (input.text) await capture(space, id, input.text, { evidence: false });
+      await db.pool.query(`UPDATE source_items SET access_level=$2,last_seen_at=timestamptz '2026-12-01T00:00:00Z' + $3 * interval '1 minute' WHERE id=$1`, [id, input.summary ? "summary" : "full", minute++]);
+      names.set(id, name);
+      return id;
+    };
+    const withdrawn = await source(TEAM, MEMBER, "Withdrawn feed", { subject_user_ids: [MEMBER] }, [OWNER]);
+    await add("project", TEAM, MEMBER, teamSource, { title: "Fence project paper", project: TEAM_PROJECT });
+    await add("project-text", TEAM, MEMBER, teamSource, { title: "Body only", project: TEAM_PROJECT, text });
+    await add("project-summary", TEAM, MEMBER, teamSource, { title: "Fence summary", project: TEAM_PROJECT, summary: true });
+    await add("summary-text", TEAM, MEMBER, teamSource, { title: "Hidden words", project: TEAM_PROJECT, summary: true, text });
+    await add("member-private", TEAM, MEMBER, teamSource, { title: "Fence private", visibility: "private" });
+    await add("withdrawn", TEAM, MEMBER, withdrawn, { title: "Fence withdrawn", project: TEAM_PROJECT });
+    await add("owner-elsewhere", PERSONAL, OWNER, personalSource, { title: "Fence elsewhere", visibility: "private" });
+    await add("owner-same-text", PERSONAL, OWNER, personalSource, { title: "Mirror", visibility: "private", text });
+    const found = async (user: string, query: Record<string, string>) => {
+      const { list, page } = await pageStatement(user, query);
+      const plain = page.sql.replaceAll(" OFFSET 0", "");
+      expect(plain).not.toBe(page.sql);
+      expect((await db.pool.query(page.sql, page.params)).rows).toEqual((await db.pool.query(plain, page.params)).rows);
+      return { list, names: list.results.map(r => r.live.map(copy => names.get(copy.source_item_id)).sort().join("+")) };
+    };
+    const seen = async (user: string, query: Record<string, string> = {}) => (await found(user, { q: "fence", ...query })).names.sort();
+    // The author of the team's material; a Project member; the overseeing administrator; someone outside the Space.
+    // A summary copy is found by its title for a reader, never by its text; its own author reads it in full.
+    expect(await seen(MEMBER)).toEqual(["member-private", "project", "project-summary", "project-text+summary-text", "withdrawn"]);
+    expect(await seen(OWNER)).toEqual(["owner-elsewhere", "owner-same-text+project-text", "project", "project-summary", "withdrawn"]);
+    expect(await seen(ADMIN)).toEqual([]);
+    expect(await seen(STRANGER)).toEqual([]);
+    // One Space, and one Project of it.
+    expect(await seen(OWNER, { space_id: TEAM })).toEqual(["project", "project-summary", "project-text", "withdrawn"]);
+    expect(await seen(OWNER, { space_id: PERSONAL })).toEqual(["owner-elsewhere", "owner-same-text"]);
+    expect(await seen(OWNER, { space_id: TEAM, project_id: TEAM_PROJECT })).toEqual(["project", "project-summary", "project-text", "withdrawn"]);
+    // Page by page, the same results in the same order as in one go.
+    const whole = (await found(OWNER, { q: "fence" })).list.results.map(r => r.key);
+    const paged: string[] = [];
+    for (let cursor: string | null = null, page = 0; page < 10; page++) {
+      const step: { list: Awaited<ReturnType<typeof searchLibrary>> } = await found(OWNER, { q: "fence", limit: "2", ...(cursor ? { cursor } : {}) });
+      paged.push(...step.list.results.map(r => r.key));
+      cursor = step.list.next_cursor;
+      if (!cursor) break;
+    }
+    expect(paged).toEqual(whole);
+    // The Source's owner narrows its consent to themselves, then removes it.
+    await db.pool.query(`UPDATE source_connections SET consent_json=consent_json||'{"allowed_reader_user_ids":[]}'::jsonb WHERE id=$1`, [withdrawn]);
+    expect(await seen(OWNER)).not.toContain("withdrawn");
+    expect(await seen(MEMBER)).toContain("withdrawn");
+    await db.pool.query(`UPDATE source_connections SET deleted_at=now() WHERE id=$1`, [withdrawn]);
+    expect(await seen(MEMBER)).not.toContain("withdrawn");
+    // Leaving the Space takes its material away at once.
+    await db.pool.query(`UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2`, [TEAM, OWNER]);
+    expect(await seen(OWNER)).toEqual(["owner-elsewhere", "owner-same-text"]);
+  });
+
+  it("finds the words of a text however their accents and spaces are typed, and a title as it is written", async () => {
+    if (!db.available) return;
+    const add = async (title: string, text: string) => {
+      const id = await item(PERSONAL, OWNER, personalSource, { url: `https://typed.test/${randomUUID()}`, title, visibility: "private" });
+      await capture(PERSONAL, id, text);
+    };
+    await add("Menu", "The caf\u00e9   opens\nat noon. ".repeat(3));
+    await add("Two  spaces and a cafe\u0301", "Nothing of it here.");
+    const titles = async (q: string, more: Record<string, string> = {}) => (await searchLibrary(db.pool, OWNER, { q, ...more })).results.map(result => result.title);
+    for (const typed of ["caf\u00e9 opens at", "cafe\u0301 opens at", "caf\u00e9  opens\u00a0 at"]) {
+      expect(await titles(typed), typed).toEqual(["Menu"]);
+      expect(await titles(typed, { match: "text" }), typed).toEqual(["Menu"]);
+    }
+    expect(await titles("Two  spaces and a cafe\u0301")).toEqual(["Two  spaces and a cafe\u0301"]);
+  });
+
+  it("filters My library by the words of a text however their accents and spaces are typed, and by a title as it is written", async () => {
+    if (!db.available) return;
+    const follow = await goal(PERSONAL, OWNER);
+    const add = async (title: string, text: string) => {
+      const id = await item(PERSONAL, OWNER, personalSource, { url: `https://typed.test/${randomUUID()}`, title });
+      await capture(PERSONAL, id, text);
+      await collect(PERSONAL, follow, personalSource, id);
+      return id;
+    };
+    const menu = await add("Menu", "The caf\u00e9   opens\nat noon. ".repeat(3));
+    await add("Two  spaces and a cafe\u0301", "Nothing of it here.");
+    const titles = async (q: string) => (await library(`?q=${encodeURIComponent(q)}`)).entries.map(entry => entry.title);
+    for (const typed of ["caf\u00e9 opens at", "cafe\u0301 opens at", "caf\u00e9  opens\u00a0 at"]) expect(await titles(typed), typed).toEqual(["Menu"]);
+    expect(await titles("Two  spaces and a cafe\u0301")).toEqual(["Two  spaces and a cafe\u0301"]);
+    expect(await titles("100%")).toEqual([]);
+    // Nor does the search miss them in a copy that only the library still has.
+    await capture(PERSONAL, menu, "Closed for the winter.");
+    for (const typed of ["caf\u00e9 opens at", "cafe\u0301 opens at"]) expect((await searchLibrary(db.pool, OWNER, { q: typed })).results.map(result => result.title), typed).toEqual(["Menu"]);
+  });
+
+  it("with match=text finds only the words of texts that a person reads in full, in the Space or Project asked about", async () => {
+    if (!db.available) return;
+    const text = "Notes on collaborative telescopes and their shared calendars. ".repeat(4);
+    const add = async (space: string, owner: string, connection: string, title: string, input: { project?: string; private?: boolean; text?: string; summary?: boolean } = {}) => {
+      const id = await item(space, owner, connection, { url: `https://text.test/${title.replaceAll(" ", "-")}`, title, projectId: input.project, visibility: input.private ? "private" : "space_shared" });
+      if (input.text) await capture(space, id, input.text);
+      if (input.summary) await db.pool.query(`UPDATE source_items SET access_level='summary' WHERE id=$1`, [id]);
+      return id;
+    };
+    await add(TEAM, MEMBER, teamSource, "Telescopes by title alone", { project: TEAM_PROJECT });
+    await add(TEAM, MEMBER, teamSource, "In the Project", { project: TEAM_PROJECT, text });
+    await add(TEAM, MEMBER, teamSource, "Summary alone", { project: TEAM_PROJECT, summary: true, text: `${text} Kept to its author.` });
+    await add(TEAM, MEMBER, teamSource, "Private to its author", { private: true, text: `${text} Private.` });
+    const linked = await add(TEAM, OWNER, teamSource, "Linked by its owner", { private: true, text: `${text} Linked.` });
+    await db.pool.query(`INSERT INTO source_item_private_project_links (id,space_id,project_id,source_item_id,user_id,created_at) VALUES ($1,$2,$3,$4,$5,now())`, [randomUUID(), TEAM, TEAM_PROJECT, linked, OWNER]);
+    // One that the person's library keeps: found here by its live copy, never as a kept one.
+    const kept = await add(PERSONAL, OWNER, personalSource, "Kept in my library", { private: true, text: `${text} Kept.` });
+    await collect(PERSONAL, await goal(PERSONAL, OWNER), personalSource, kept);
+    const found = async (user: string, query: Record<string, string> = {}) => (await searchLibrary(db.pool, user, { q: "telescopes", match: "text", ...query })).results;
+    const titles = async (user: string, query?: Record<string, string>) => (await found(user, query)).map(result => result.title).sort();
+    const project = { space_id: TEAM, project_id: TEAM_PROJECT };
+    expect(await titles(OWNER)).toEqual(["In the Project", "Kept in my library", "Linked by its owner"]);
+    expect(await titles(OWNER, { space_id: TEAM })).toEqual(["In the Project", "Linked by its owner"]);
+    expect(await titles(OWNER, project)).toEqual(["In the Project", "Linked by its owner"]);
+    expect(await titles(MEMBER, project)).toEqual(["In the Project", "Summary alone"]);
+    expect(await titles(MEMBER, { space_id: TEAM })).toEqual(["In the Project", "Private to its author", "Summary alone"]);
+    expect((await found(OWNER)).every(result => !result.retained.length && result.live.every(copy => copy.reader_path))).toBe(true);
+    // Linked material opens in the Project it was found in.
+    const opened = (await found(OWNER, project)).find(result => result.title === "Linked by its owner")!.live[0]!;
+    expect(opened).toMatchObject({ project: { id: TEAM_PROJECT, name: "Lab project" } });
+    expect(opened.reader_path).toContain(`projectId=${TEAM_PROJECT}`);
+    await expect(found(OWNER, { space_id: PERSONAL, project_id: TEAM_PROJECT })).rejects.toMatchObject({ statusCode: 404 });
+    // The same search over titles, addresses and kept copies stays as it was.
+    expect((await searchLibrary(db.pool, OWNER, { q: "telescopes", ...project })).results.map(result => result.title).sort()).toEqual(["In the Project", "Telescopes by title alone"]);
+    // Leaving the Project, then the Space.
+    await db.pool.query(`DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, [TEAM_PROJECT, OWNER]);
+    expect(await titles(OWNER, { space_id: TEAM })).toEqual(["Linked by its owner"]);
+    await expect(found(OWNER, project)).rejects.toMatchObject({ statusCode: 404 });
+    await db.pool.query(`UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2`, [TEAM, OWNER]);
+    expect(await titles(OWNER)).toEqual(["Kept in my library"]);
+  });
+
+  it("plans the permission checks of a search once per copy, not once per mention of what they decide", async () => {
+    if (!db.available) return;
+    const { page } = await pageStatement(OWNER, { q: "fence" });
+    const subplans = async (sql: string) => {
+      const plan = JSON.stringify((await db.pool.query(`EXPLAIN (FORMAT JSON) ${sql}`, page.params)).rows);
+      return new Set(plan.match(/"Subplan Name":"[^"]+"/g) ?? []).size;
+    };
+    const fenced = await subplans(page.sql), merged = await subplans(page.sql.replaceAll(" OFFSET 0", ""));
+    expect(fenced).toBeLessThan(merged / 2);
   });
 
   it("reads a kept copy in a Project view through that Project only: its origins and way back, a lost Project refused, a wider result marked", async () => {

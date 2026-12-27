@@ -1,3 +1,6 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
+import { assertReadingPromotion } from "../src/modules/prompts/reading/workspace.js";
+import { lockReadingRunAuthority } from "../src/composition/readingReadLocks.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -52,7 +55,7 @@ beforeEach(async () => {
 });
 
 function repo(): EvolvableAssetRepository {
-  return new EvolvableAssetRepository(db.pool);
+  return new EvolvableAssetRepository(db.pool, readingGeneratedVersionReadable);
 }
 
 function evalRepo(): EvolvableAssetEvaluationRepository {
@@ -88,7 +91,7 @@ async function passEvaluation(assetId: string, versionId: string): Promise<strin
 
 function registry(): ProposalApplierRegistry {
   const r = new ProposalApplierRegistry();
-  registerEvolvableAssetPromotionProposalApplier(r);
+  registerEvolvableAssetPromotionProposalApplier(r, assertReadingPromotion, lockReadingRunAuthority);
   return r;
 }
 
@@ -147,14 +150,14 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
     if (!db.available) return;
     const { assetId, versionId, assetKey } = await createCandidateVersion();
     await expect(
-      evalRepo().createPromotionProposal(identity, assetId, versionId, { target_scope_type: "project" }),
+      evalRepo().createPromotionProposal(identity, assetId, versionId, { target_scope_type: "project" }, assertReadingPromotion),
     ).rejects.toMatchObject({ statusCode: 422 });
 
     const created = await evalRepo().createPromotionProposal(identity, assetId, versionId, {
       target_scope_type: "project",
       target_scope_id: PROJECT,
       pin_after_approval: true,
-    });
+    }, assertReadingPromotion);
     expect(created).toMatchObject({ proposal_type: "evolvable_asset_version_promote", status: "pending" });
 
     // The title's facts travel in the payload, so each reader's UI can word
@@ -181,7 +184,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
       evalRepo().createPromotionProposal(identity, assetId, versionId, {
         target_scope_type: "space",
         target_scope_id: PROJECT,
-      }),
+      }, assertReadingPromotion),
     ).rejects.toMatchObject({ statusCode: 422 });
   });
 
@@ -191,7 +194,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
     const proposal = await evalRepo().createPromotionProposal(identity, assetId, versionId, {
       target_scope_type: "project",
       target_scope_id: PROJECT,
-    });
+    }, assertReadingPromotion);
     const applied = await applyProposal(proposal.proposal_id as string, OWNER);
     expect(applied.result).toMatchObject({
       version_id: versionId,
@@ -206,7 +209,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
       target_scope_type: "project",
       target_scope_id: PROJECT,
       hard_gate: true,
-    });
+    }, assertReadingPromotion);
     await expect(applyProposal(proposal.proposal_id as string, OWNER)).rejects.toThrow(/hard gate/i);
   });
 
@@ -221,7 +224,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
       target_scope_type: "project",
       target_scope_id: PROJECT,
       pin_after_approval: true,
-    });
+    }, assertReadingPromotion);
     await applyProposal(firstProposal.proposal_id as string, OWNER);
 
     // Now promote a second version over it with deprecate_previous + pin.
@@ -233,7 +236,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
       target_scope_id: PROJECT,
       pin_after_approval: true,
       deprecate_previous: true,
-    });
+    }, assertReadingPromotion);
     const applied = await applyProposal(secondProposal.proposal_id as string, OWNER);
     expect(applied.result).toMatchObject({ version_id: secondVersion.id, pinned: true });
 
@@ -259,14 +262,14 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
     const proposal = await evalRepo().createPromotionProposal(identity, assetId, versionId, {
       target_scope_type: "project",
       target_scope_id: PROJECT,
-    });
+    }, assertReadingPromotion);
     await expect(applyProposal(proposal.proposal_id as string, OUTSIDER)).rejects.toThrow(/permission|writer|owner/i);
   });
 
   it("never makes the system baseline a promotion target, nor a version a Space writes", async () => {
     if (!db.available) return;
     const { assetId, versionId } = await createCandidateVersion();
-    await expect(evalRepo().createPromotionProposal(identity, assetId, versionId, { target_scope_type: "system" }))
+    await expect(evalRepo().createPromotionProposal(identity, assetId, versionId, { target_scope_type: "system" }, assertReadingPromotion))
       .rejects.toMatchObject({ statusCode: 422 });
     await expect(repo().createVersion(identity, assetId, { scope_type: "system", content_json: { system_prompt: "global" } }))
       .rejects.toMatchObject({ statusCode: 403 });
@@ -276,9 +279,9 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
     if (!db.available) return;
     const { assetId, versionId } = await createCandidateVersion();
     // A Project version cannot become the Space's version by promotion.
-    await expect(evalRepo().createPromotionProposal(identity, assetId, versionId, { target_scope_type: "space", target_scope_id: SPACE }))
+    await expect(evalRepo().createPromotionProposal(identity, assetId, versionId, { target_scope_type: "space", target_scope_id: SPACE }, assertReadingPromotion))
       .rejects.toMatchObject({ statusCode: 422 });
-    const proposal = await evalRepo().createPromotionProposal(identity, assetId, versionId, { target_scope_type: "project", target_scope_id: PROJECT });
+    const proposal = await evalRepo().createPromotionProposal(identity, assetId, versionId, { target_scope_type: "project", target_scope_id: PROJECT }, assertReadingPromotion);
     await applyProposal(proposal.proposal_id as string, OWNER);
     const version = await db.pool.query<{ scope_type: string; scope_id: string; status: string }>(
       `SELECT scope_type, scope_id, status FROM evolvable_asset_versions WHERE id = $1`,
@@ -301,7 +304,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
       target_scope_id: PROJECT,
       evaluation_run_ids: [evaluationId],
       hard_gate: true,
-    });
+    }, assertReadingPromotion);
 
     // Content that differs from what was proposed and evaluated is refused,
     // however it got there.
@@ -314,7 +317,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
       target_scope_type: "project",
       target_scope_id: PROJECT,
       evaluation_run_ids: [evaluationId],
-    })).rejects.toMatchObject({ statusCode: 422 });
+    }, assertReadingPromotion)).rejects.toMatchObject({ statusCode: 422 });
     const status = await db.pool.query<{ status: string }>(`SELECT status FROM evolvable_asset_versions WHERE id = $1`, [versionId]);
     expect(status.rows[0]!.status).toBe("testing");
   });
@@ -330,7 +333,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
     const promoteSpaceVersion = async (content: string, options: Record<string, unknown>) => {
       const version = await repo().createVersion(identity, assetId, { scope_type: "space", content_json: { system_prompt: content } });
       await repo().transitionVersionStatus(identity, assetId, version.id as string, { status: "candidate" });
-      const proposal = await evalRepo().createPromotionProposal(identity, assetId, version.id as string, options);
+      const proposal = await evalRepo().createPromotionProposal(identity, assetId, version.id as string, options, assertReadingPromotion);
       return { versionId: version.id as string, applied: await applyProposal(proposal.proposal_id as string, OWNER) };
     };
     // The Space version v1 serves a Project through that Project's pin.
@@ -357,7 +360,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
     const promote = async (content: string, options: Record<string, unknown>) => {
       const version = await repo().createVersion(identity, assetId, { scope_type: "space", content_json: { system_prompt: content } });
       await repo().transitionVersionStatus(identity, assetId, version.id as string, { status: "candidate" });
-      const proposal = await evalRepo().createPromotionProposal(identity, assetId, version.id as string, options);
+      const proposal = await evalRepo().createPromotionProposal(identity, assetId, version.id as string, options, assertReadingPromotion);
       return { versionId: version.id as string, applied: await applyProposal(proposal.proposal_id as string, OWNER) };
     };
     const first = await promote("v1", { target_scope_type: "space", target_scope_id: SPACE });
@@ -385,7 +388,7 @@ describe("Evolvable asset evaluation runs + promotion applier (real Postgres)", 
       target_scope_type: "project",
       target_scope_id: PROJECT,
       deployment_label: "production",
-    });
+    }, assertReadingPromotion);
     const applied = await applyProposal(proposal.proposal_id as string, OWNER);
     expect(applied.result).toMatchObject({ version_id: versionId, deployment_label: "production" });
 

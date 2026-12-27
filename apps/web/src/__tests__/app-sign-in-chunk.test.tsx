@@ -14,7 +14,7 @@ vi.mock('../contexts/SpaceContext', () => ({
 }))
 vi.mock('../AuthenticatedApp', () => {
   signedInApp.imports += 1
-  return { default: () => null }
+  return { default: () => null, firstScreen: Promise.resolve() }
 })
 
 import App from '../App'

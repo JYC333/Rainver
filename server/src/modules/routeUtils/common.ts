@@ -1,4 +1,5 @@
 import {isOperationTransaction} from "../../db/operationTransaction.js";
+import { queryableState } from "../../db/transactionState.js";
 import { closeCommitBoundary, openCommitBoundary, runCommitBoundary } from "../../db/tx.js";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { z } from "zod";
@@ -8,8 +9,10 @@ import { errorEnvelope, sendErrorEnvelope } from "../../gateway/errorEnvelope.js
 import { REQUEST_ID_HEADER, resolveRequestId } from "../../gateway/requestContext.js";
 import { introspectIdentity, introspectSessionPerson } from "../auth/identity.js";
 import { redactSecretPatterns } from "../runs/evidenceRedaction.js";
+import { numberValue, optionalString } from "./values.js";
 
 export type { Pool };
+export { numberValue, objectValue, optionalObject, optionalString, stringArray } from "./values.js";
 
 export interface QueryResult<Row> {
   rows: Row[];
@@ -185,6 +188,13 @@ export function params(request: FastifyRequest): Record<string, string | undefin
   return request.params as Record<string, string | undefined>;
 }
 
+/** A path parameter the route declares. */
+export function requireParam(request: FastifyRequest, name: string): string {
+  const value = params(request)[name];
+  if (!value) throw new HttpError(422, `${name} is required`);
+  return value;
+}
+
 export function query(request: FastifyRequest): Record<string, string | undefined> {
   return request.query as Record<string, string | undefined>;
 }
@@ -255,25 +265,10 @@ export function csvQuery(value: string | undefined, max = 200): string[] | null 
   return items;
 }
 
-export function optionalString(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim();
-  return normalized ? normalized : null;
-}
-
 export function requiredString(value: unknown, field: string): string {
   const normalized = optionalString(value);
   if (!normalized) throw new HttpError(422, `${field} is required`);
   return normalized;
-}
-
-export function numberValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
 }
 
 // A confidence is a probability: any module that records one validates it the
@@ -286,27 +281,16 @@ export function confidence(value: unknown): number | null {
   return parsed;
 }
 
-export function optionalObject(value: unknown): Record<string, unknown> | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
-  return null;
-}
-
-export function objectValue(value: unknown): Record<string, unknown> {
-  return optionalObject(value) ?? {};
-}
-
-export function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string")
-    : [];
-}
-
 export function dateIso(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (value instanceof Date) return value.toISOString();
   if (typeof value === "string") return new Date(value).toISOString();
   return new Date(value as string | number | Date).toISOString();
+}
+
+/** `dateIso` for a column that always holds a time; the epoch says it did not. */
+export function requiredDateIso(value: unknown): string {
+  return dateIso(value) ?? new Date(0).toISOString();
 }
 
 export function toDbDate(value: unknown): string | null {
@@ -349,9 +333,13 @@ export async function bestEffortStep(
   step: () => Promise<unknown>,
   onFailure: (error: unknown) => void,
 ): Promise<void> {
-  const handle = db as Queryable & { release?: () => void; connect?: () => Promise<unknown> };
-  const onPool = typeof handle.connect === "function" && typeof handle.release !== "function";
-  const contained = !onPool && await db.query(`SAVEPOINT ${savepoint}`).then(() => true, () => false);
+  // Only an open, healthy transaction takes a savepoint; the connection says so without a failing probe.
+  const state = queryableState(db), contained = state === "transaction";
+  // Nothing the step sends could succeed any more, and what it does beside the database must not happen for nothing.
+  if (state === "aborted") { onFailure(new Error(`${savepoint}: the surrounding transaction has already failed`)); return; }
+  if (contained) {
+    try { await db.query(`SAVEPOINT ${savepoint}`); } catch (error) { onFailure(error); return; }
+  }
   try {
     await step();
     if (contained) await db.query(`RELEASE SAVEPOINT ${savepoint}`);
@@ -404,6 +392,41 @@ export async function withReadSnapshot<T>(db: Queryable, read: (db: Queryable) =
     return read(tx);
   });
 }
+
+/**
+ * Runs one read under planner or index `settings` that neither the session nor the database is tuned for. They hold for
+ * `read` alone, also inside a caller's transaction, where `read` must not write: what it did is rolled back with them.
+ */
+export async function withScanSettings<T>(db: Queryable, settings: Record<string, string>, read: (db: Queryable) => Promise<T>): Promise<T> {
+  const configure = (tx: Queryable) => tx.query(
+    "SELECT set_config(name, value, true) FROM unnest($1::text[], $2::text[]) AS setting(name, value)",
+    [Object.keys(settings), Object.values(settings)],
+  );
+  const state = queryableState(db);
+  // A pool gets its own short transaction; the settings end with it.
+  if (state === "pool") {
+    return withQueryableTransaction(db, async (tx) => { await configure(tx); return read(tx); });
+  }
+  // A checked-out client may be idle in autocommit, where a transaction-local
+  // setting would not reach the next statement: open a transaction only then.
+  const [open, keep, undo] = state === "idle_client"
+    ? ["BEGIN", ["COMMIT"], ["ROLLBACK"]] as const
+    : ["SAVEPOINT scan_settings", SCAN_SETTINGS_UNDONE, SCAN_SETTINGS_UNDONE] as const;
+  await db.query(open);
+  let result: T;
+  try {
+    await configure(db);
+    result = await read(db);
+  } catch (error) {
+    // The read's own failure is what the caller hears, also when the connection takes nothing more.
+    try { for (const sql of undo) await db.query(sql); } catch { /* the transaction is gone, and its settings with it */ }
+    throw error;
+  }
+  for (const sql of keep) await db.query(sql);
+  return result;
+}
+
+const SCAN_SETTINGS_UNDONE = ["ROLLBACK TO SAVEPOINT scan_settings", "RELEASE SAVEPOINT scan_settings"] as const;
 
 /** A `withRepeatableRead` attempt needed a fence it was not opened under; it runs again with its fences read anew. */
 export class SnapshotFenceMissed extends Error {

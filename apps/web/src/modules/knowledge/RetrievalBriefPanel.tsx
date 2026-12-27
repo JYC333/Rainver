@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Loader2, Save, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { knowledgeApi, memoryApi, projectsApi } from '../../api/client'
+import { useSpace } from '../../contexts/SpaceContext'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { errMsg } from '../../lib/utils'
 import type {
@@ -33,6 +34,7 @@ const MODE_OPTIONS: Array<{ value: RetrievalSearchMode; label: string }> = [
 ]
 
 export default function RetrievalBriefPanel({ hasOperationalSpace }: { hasOperationalSpace: boolean }) {
+  const spaceId = useSpace().activeSpaceId ?? undefined
   const [domain, setDomain] = useState<BriefDomain>('knowledge')
   const [query, setQuery] = useState('')
   const [maxResults, setMaxResults] = useState('8')
@@ -65,10 +67,10 @@ export default function RetrievalBriefPanel({ hasOperationalSpace }: { hasOperat
       }
       const next =
         domain === 'memory'
-          ? await memoryApi.retrievalBrief(body)
+          ? await memoryApi.retrievalBrief(body, { spaceId })
           : domain === 'project_public_summary'
-            ? await projectsApi.publicSummaryBrief(body)
-            : await knowledgeApi.brief(body)
+            ? await projectsApi.publicSummaryBrief(body, undefined, { spaceId })
+            : await knowledgeApi.brief(body, { spaceId })
       setResponse(next)
       if (next.artifact_id) toast.success('Context Brief saved')
       else toast.success('Context Brief generated')

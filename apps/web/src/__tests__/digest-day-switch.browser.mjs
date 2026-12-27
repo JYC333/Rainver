@@ -54,7 +54,7 @@ async function routes(page, type) {
     }
     if (path === '/me') return json({ id: 'user-fixture', name: 'Tester', default_space_id: spaceId, instance_role: 'member' })
     if (path === '/me/spaces') return json([{ id: spaceId, name: 'Fixture Space', type: 'personal', role: 'owner' }])
-    if (path === '/plugins/effective') return json({ plugins: {} })
+    if (path === '/me/plugins/effective') return json({ spaces: [] })
     if (path === `/projects/${projectId}/overview`) return json({ project: { id: projectId, name: 'Fixture robotics', status: 'active' }, brief: null, attention: [] })
     if (path === `/projects/${projectId}`) return json({ id: projectId, space_id: spaceId, name: 'Fixture robotics', status: 'active' })
     if (path === '/projects') return json({ items: [{ id: projectId, name: 'Fixture robotics' }], total: 1, limit: 200, offset: 0 })

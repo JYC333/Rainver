@@ -47,7 +47,7 @@ if (input.action === 'pause' || input.action === 'stop') {
   const previous = blocked.get(blockKey);
   blocked.set(blockKey, { expires: now + 35000,
     interruption: previous && !previous.interruption ? undefined : interruption });
-  for (const s of states) s.pause();
+  for (const s of states) s.pause('paused');
   if (input.action === 'pause') return { status: 'released' };
 }
 if (input.action === 'resume') {
@@ -66,6 +66,7 @@ if (input.action === 'resume') {
     if (s.url !== s.page.url()) s.history = [];
     s.url = s.page.url();
     s.paused = false;
+    s.reason = undefined;
     s.launch = null;
     s.inspected = false;
     s.requiresInspection = true;
@@ -115,7 +116,7 @@ const isBlocked = () => grants.some((id) =>
   stale(id, id === grant ? revision : parent_revision) ||
   [[id], [id, task], [id, task, launch]].some(([g, t, l]) =>
     blocked.get(JSON.stringify([g, t, l]))?.expires > Date.now()));
-if (isBlocked() || Date.now() >= expires) return changed;
+if (isBlocked() || Date.now() >= expires) return { ...changed, reason: 'paused' };
 const key = JSON.stringify([task, origin, summary]);
 const fresh = c.action === 'inspect' && !c.cursor;
 let s = pages.get(key);
@@ -130,9 +131,12 @@ if (s && s.rootGrant !== rootGrant) {
 if (!s) {
   if (!fresh) return changed;
   if (pages.size >= 16) return { status: 'busy' };
-  if (settings.existing_tab &&
-      (summary || !session.anchor || session.anchor.isClosed() || new URL(session.anchor.url()).origin !== origin ||
-       (session.anchorOwner && session.anchorOwner !== JSON.stringify([grant, task])))) return changed;
+  if (settings.existing_tab) {
+    const reason = summary || !session.anchor || session.anchor.isClosed() ? 'tab_not_selected' :
+      new URL(session.anchor.url()).origin !== origin ? 'other_site' :
+      session.anchorOwner && session.anchorOwner !== JSON.stringify([grant, task]) ? 'tab_in_other_use' : undefined;
+    if (reason) return { ...changed, reason };
+  }
   const invalidate = () => {
     s.revision++;
     s.target = s.controls = s.snapshot = s.links = null;
@@ -141,11 +145,12 @@ if (!s) {
   s = {
     task, origin, launch, agent, grant, rootGrant, grants: new Set(grants), existing: !!settings.existing_tab,
     handles: new Set(), history: [], revision: 0, retain: settings.retain, paused: false, invalidate,
-    pause() { this.paused = true; this.invalidate(); },
+    // The first reason is the one to act on. Later stops only follow from it.
+    pause(reason) { this.paused = true; this.reason ??= reason; this.invalidate(); },
   };
   pages.set(key, s);
 } else if (s.active || s.stopping) return { status: 'busy' };
-if (s.existing !== !!settings.existing_tab || s.paused) return changed;
+if (s.existing !== !!settings.existing_tab || s.paused) return { ...changed, reason: s.reason };
 if (s.launch !== launch || s.agent !== agent || s.grant !== grant) {
   if (!fresh || (s.existing && s.grant !== grant)) return changed;
   s.launch = launch;
@@ -175,12 +180,18 @@ try {
     page = s.page = s.existing ? session.anchor : await context.newPage();
     s.initialBlank = !s.existing && page.url() === 'about:blank';
     s.validDocument = () => !page.isClosed() && onOrigin(page.url()) && page.frames().length === 1;
-    s.safeDocument = async () => s.validDocument() && await page.evaluate(async () => {
-      if (document.contentType !== 'text/html') return false;
-      const worker = navigator.serviceWorker;
-      // Registered workers may claim a navigation even before controlling this document.
-      return !worker || (!worker.controller && !(await worker.getRegistrations()).length);
-    }).catch(() => false);
+    s.unsafeReason = async () => {
+      if (!s.validDocument()) return page.isClosed() ? 'tab_not_selected' : !onOrigin(page.url()) ? 'other_site' : 'embedded_page';
+      return page.evaluate(async (allowWorker) => {
+        if (document.contentType !== 'text/html') return 'not_a_web_page';
+        // The person chose this tab and its site themselves, installed worker included.
+        if (allowWorker) return null;
+        const worker = navigator.serviceWorker;
+        // Registered workers may claim a navigation even before controlling this document.
+        return worker && (worker.controller || (await worker.getRegistrations()).length) ? 'background_worker' : null;
+      }, s.existing).catch(() => 'load_failed');
+    };
+    s.safeDocument = async () => !await s.unsafeReason();
     if (s.existing) session.anchorBinding = {
       task, launch, page, grants: new Set(grants), validDocument: s.validDocument, safeDocument: s.safeDocument,
     };
@@ -211,15 +222,17 @@ try {
       cleanup.push(() => page.off(event, handler));
     };
     listen('close', () => { s.pause(); if (pages.get(key) === s) pages.delete(key); });
-    listen('popup', () => s.pause());
-    listen('download', () => s.pause());
+    listen('popup', () => s.pause('popup'));
+    listen('download', () => s.pause('download'));
     listen('framenavigated', (frame) => {
-      if (frame !== page.mainFrame() || !onOrigin(frame.url())) return s.pause();
+      if (frame !== page.mainFrame()) return s.pause('embedded_page');
+      if (!onOrigin(frame.url()))
+        return s.pause(frame.url().startsWith('chrome-error:') ? 'load_failed' : 'other_site');
       s.invalidate();
       s.url = frame.url();
       if (s.navigation?.fulfilled) s.navigation.commit?.();
     });
-    listen('frameattached', () => s.pause());
+    listen('frameattached', () => s.pause('embedded_page'));
     const intercept = async (route) => {
       const r = route.request();
       if (!r.isNavigationRequest()) return route.fallback();
@@ -228,6 +241,7 @@ try {
       // An already dispatched Agent navigation still has to finish under its old guard.
       if ((!s.active || !s.navigation && !s.events) && s.paused) return route.fallback();
       let matched = false;
+      let reason = r.frame() !== page.mainFrame() ? 'embedded_page' : onOrigin(r.url()) ? 'load_failed' : 'other_site';
       try {
         try {
           if (nav?.allowed() && onOrigin(r.url()) && r.frame() === page.mainFrame() && nav.matches(r)) {
@@ -243,6 +257,7 @@ try {
                 if ([301, 302, 303, 307, 308].includes(status) && headers.location &&
                     (r.method() === 'GET' || [301, 302, 303].includes(status))) {
                   const dest = new URL(headers.location, r.url());
+                  if (!onOrigin(dest.href)) reason = 'other_site';
                   if (onOrigin(dest.href) && !dest.href.includes('#')) {
                     nav.redirect = dest.href;
                     // End this navigation without committing an error page or
@@ -260,7 +275,7 @@ try {
             }
           }
         } catch {} // Network and page errors withhold the result.
-        if (!matched || !nav.redirect) s.pause();
+        if (!matched || !nav.redirect) s.pause(reason);
         return await route.abort().catch(() => {});
       } finally {
         if (matched) nav.settle?.();
@@ -269,10 +284,10 @@ try {
     await page.route('**/*', intercept);
     cleanup.push(() => page.unroute('**/*', intercept));
     const binding = await page.exposeFunction('__rainverPause', (type, value) => {
-      if (s.detached) return;
+      if (s.detached || type === 'worker' && s.existing) return;
       if (s.events?.has(type) && s.events.get(type) === value && s.events.delete(type)) return;
       s.touched = true;
-      s.pause();
+      s.pause(type === 'worker' ? 'background_worker' : 'person_used_tab');
     });
     cleanup.push(() => binding.dispose());
     const observe = () => {
@@ -297,6 +312,7 @@ try {
     await page.evaluate(observe);
     if (s.existing) s.url = page.url();
     if (!s.initialBlank && !s.existing) s.pause();
+    s.guarded = true;
   }
   page = s.page;
   async function navigate(url, fromHistory = false) {
@@ -309,8 +325,9 @@ try {
         allowed: () => authorized() && Date.now() < deadline,
         matches: (r) => !sameDocument && r.url() === networkUrl && r.method() === 'GET',
       };
+      let response;
       try {
-        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now()) });
+        response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now()) });
       } catch {} // An intercepted redirect aborts this hop before the next controlled GET.
       s.navigation = null;
       if (nav.redirect) {
@@ -318,10 +335,14 @@ try {
         url = nav.redirect;
         continue;
       }
+      // The selected tab's own worker answered, so the route never saw this load. A
+      // redirect to another site leaves the worker and still stops at the route.
+      if (s.existing && !nav.started && response?.fromServiceWorker() && onOrigin(page.url()) &&
+          authorized() && await s.safeDocument()) return true;
       if ((nav.fulfilled || sameDocument) && page.url() === url && authorized() && await s.safeDocument()) return true;
       break;
     }
-    s.pause();
+    s.pause(await s.unsafeReason() ?? 'load_failed');
     return false;
   }
   if (!s.url && !(await navigate(origin + (settings.start_path ?? '/')))) {
@@ -332,7 +353,7 @@ try {
   const current = () => authorized() && s.validDocument() && page.url() === s.url;
   const safeCurrent = async () => current() && await s.safeDocument() && current();
   if (!await safeCurrent()) {
-    s.pause();
+    s.pause(await s.unsafeReason() ?? undefined);
     return changed;
   }
   if (!fresh && (s.requiresInspection || !s.inspected && c.action !== 'back')) return changed;
@@ -346,12 +367,17 @@ try {
 ${browserInspection}
 ${browserInteraction}
 } catch {
-  s.pause();
+  // A failed read, screenshot or aim did nothing to the page, so it can be tried again.
+  if (!s.guarded || effectStarted || !s.url || ['follow_link', 'back'].includes(c.action)) s.pause();
   if (s.initialBlank && !s.url && ['about:blank', 'chrome-error://chromewebdata/'].includes(s.page?.url()))
     await s.release?.(false);
-  return effectStarted ? uncertain() : c.action === 'capture' ?
-    { status: 'capture_refused', reason: 'capture_failed' } : changed;
+  if (effectStarted) return uncertain();
+  if (c.action !== 'capture') return s.paused || c.action === 'inspect' ? changed : { status: 'target_expired' };
+  // Chrome stops drawing a tab nobody can see, and the screenshot then times out.
+  const hidden = !s.paused && await s.page.evaluate(() => document.visibilityState === 'hidden').catch(() => false);
+  return { status: 'capture_refused', reason: hidden ? 'tab_not_visible' : 'capture_failed' };
 } finally {
+  if (s.paused && s.reason) changed.reason = s.reason;
   const keep = new Set([s.target?.el, ...(s.controls || []).map((r) => r.el)]);
   const discarded = [...s.handles].filter((h) => !keep.has(h));
   await Promise.allSettled(discarded.map((h) => h.dispose()));

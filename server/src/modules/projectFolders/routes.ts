@@ -1,3 +1,5 @@
+import { FILE_SEARCH_QUERY_MAX } from "./fileSearch.js";
+import { withAbandonableRead } from "../../db/pool.js";
 import { withTransaction } from "../../db/tx.js";
 import { PgKnowledgeRepository } from "../knowledge/repository.js";
 import { registerProjectFolderIoRoutes } from './ioOperationRoutes.js';
@@ -34,6 +36,7 @@ interface ProjectFolderServices {
     | "unregister"
     | "activateLocation"
     | "getTree"
+    | "searchFiles"
     | "getFile"
     | "getGitStatus"
     | "getGitDiff"
@@ -129,15 +132,20 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   });
   // Pending workspace work of one conversation, independent of which turns are loaded.
   app.get("/api/v1/sessions/:sessionId/workspace-changes", async (request, reply) => {
+    // The page asks again on a clock and gives up on a slow answer: its read stops with it.
+    const gone = new AbortController();
+    reply.raw.once("close", () => { if (!reply.raw.writableFinished) gone.abort(); });
     try {
       const id = await identity(context, request, reply);
       if (!id) return reply;
       const page = WorkspaceChangePageQuerySchema.safeParse(query(request));
       if (!page.success) return reply.code(422).send({ detail: "Expected an opaque cursor and limit 1-100" });
-      const result = await conversationWorkspaceChangesForViewer(dbPool(context.config), id.spaceId, params(request).sessionId ?? "", id.userId, page.data);
+      const result = await withAbandonableRead(dbPool(context.config), gone.signal,
+        db => conversationWorkspaceChangesForViewer(db, id.spaceId, params(request).sessionId ?? "", id.userId, page.data));
       if (result === null) return reply.code(404).send({ detail: "Conversation not found" });
       return reply.send({ items: result.entries, next_cursor: result.next_cursor });
     } catch (error) {
+      if (gone.signal.aborted) return reply;
       return sendRouteError(reply, error);
     }
   });
@@ -188,6 +196,28 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       if (!Number.isSafeInteger(offset) || offset < 0) throw new HttpError(422, "Invalid directory offset");
       return reply.send(await services(context).repository.getTree(id, projectId(request), folderId(request), { path: q.path || ".", offset }));
     } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
+
+  app.get("/api/v1/projects/:projectId/folders/:folderId/search", async (request, reply) => {
+    // A reader who leaves or types another query stops the walk, on a paired computer too.
+    const gone = new AbortController();
+    reply.raw.once("close", () => { if (!reply.raw.writableFinished) gone.abort(); });
+    // Reads directories like `tree`, with the same effects past the response.
+    if (!stateChangingReadAllowed(request, context.config.frontendUrl)) {
+      return reply.code(403).send({ detail: "Cross-site request refused" });
+    }
+    try {
+      const id = await identity(context, request, reply);
+      if (!id) return reply;
+      const q = (query(request).q ?? "").trim();
+      if (!q || q.length > FILE_SEARCH_QUERY_MAX) throw new HttpError(422, `q must have 1-${FILE_SEARCH_QUERY_MAX} characters`);
+      const result = await services(context).repository.searchFiles(id, projectId(request), folderId(request), q, gone.signal);
+      return reply.header("Cache-Control", "private, no-store").send(result);
+    } catch (error) {
+      // Nobody is waiting for the answer: the reader left or asked for something else.
+      if (gone.signal.aborted) return reply;
       return sendRouteError(reply, error);
     }
   });

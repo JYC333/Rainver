@@ -1,9 +1,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loginEmbeddedInState, type RuntimeStateBoundary } from "@rainver/protocol";
+import { isOwnInstallation, loginEmbeddedInState, type RuntimeStateBoundary } from "@rainver/protocol";
 import { probeVersion } from "./capabilities.js";
-import { OWN_INSTALLATION, readToolManifestSync } from "./tools.js";
+import { readToolManifestSync } from "./tools.js";
 
 /**
  * A CLI whose login lives inside its own state store (OpenCode 2.x: one
@@ -24,7 +24,7 @@ export async function copyLoginEmbedded(
   ownCommand: string,
 ): Promise<boolean> {
   if (!boundary?.login_embedded_since) return false;
-  const version = installation === OWN_INSTALLATION
+  const version = isOwnInstallation(installation)
     ? await probeVersion(ownCommand)
     : readToolManifestSync(runtimeKey, installation)?.version ?? null;
   return loginEmbeddedInState(boundary, version);

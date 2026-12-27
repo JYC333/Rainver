@@ -3,14 +3,15 @@ import { createHmac, hkdfSync } from "node:crypto";
 import { loadConfig, type ServerConfig } from "../../config.js";
 import { loadOrCreateModelProviderApiKeyMasterKey } from "../providers/secretRefCrypto.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
-import { provenAnnotationBodyVersions, type AnnotationProofRow } from "../retrieval/objectSourceConnections.js";
+import { provenAnnotationBodyVersions, type AnnotationProofRow } from "../retrieval/objectLineageRead.js";
 import { ownGated, ownGatedSummary, personReadEntry, pointerAt, pointersOf, type DeliveredSourceGate, type PersonReadInput, type ReadPointer } from "../systemActions/personReadEntry.js";
 import { rowTextWindow } from "../systemActions/rowTextPassage.js";
 import { ReaderDocumentNotes } from "./documentNotes.js";
-import { READER_BODY_TEXT_LIMIT, READER_BODY_TEXT_MAX, readerPassage } from "./passage.js";
+import { passageNumber, READER_BODY_TEXT_LIMIT, READER_BODY_TEXT_MAX, readerPassage } from "./passage.js";
 import { ReaderPositionStore } from "./positions.js";
 import { inlineReaderDocument, PgAnnotationRepository, PgCommentRepository, PgReaderRepository, prepareReaderFiles, ReaderFilePreparation } from "./repository.js";
 import { ReaderSourceVersions } from "./sourceVersions.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 /**
  * Each Reader document type by the object whose own read gate the release pins a position on: a Source item (its own
@@ -22,35 +23,13 @@ import { ReaderSourceVersions } from "./sourceVersions.js";
 const DOCUMENT_OBJECTS: Readonly<Record<string, string>> = { source_item: "source_item", research_notebook: "space_object" };
 
 /**
- * The selectors whose reading position, document Note or annotations never reach the model from any Space
- * (`readerPositionWithheld`): a Source snapshot's (its Reader gate also reads the body Artifact and the Sources it copies,
- * which no gate of the release pins as the Reader judges them) and a research report's (no gate of its own to pin
- * anything of it on). Their delivered receipts of earlier versions are never continued (`PROJECTED_READS`).
- */
-export const WITHHELD_READER_DOCUMENTS = [
-  { param: "documentType", value: "source_snapshot" },
-  { param: "documentType", value: "research_report" },
-] as const;
-
-/**
- * Whether a Reader document read names a Source snapshot or a research report: from any Space its result — a document's
- * text, a position, none, annotations, an empty list or a refusal alike — is withheld whole before any gate (`entryDelivery`,
- * `snapshot_position`),
- * as the Reader's own document gate matches the type exactly, so the model learns neither whether the document exists
- * nor whether the person marked it. The browser route and the person's card keep it.
- */
-export const readerPositionWithheld = (input: { params?: Readonly<Record<string, string>> }) =>
-  WITHHELD_READER_DOCUMENTS.some(({ param, value }) => input.params?.[param] === value);
-
-/**
  * Beside the body on the model path alone (`modelBody`): the document the path names, exactly as the read verified it
  * (the route passes the id untrimmed, so a body exists only for that id). `pointers` and `sourceGates` read it,
  * `modelRow` drops it; the browser never receives it.
  */
 const DOCUMENT = "model_reader_document";
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const documentOf = (row: unknown): ReadPointer | null => {
-  const document = record(record(row)?.[DOCUMENT]);
+  const document = optionalObject(optionalObject(row)?.[DOCUMENT]);
   const type = typeof document?.type === "string" && Object.hasOwn(DOCUMENT_OBJECTS, document.type) ? DOCUMENT_OBJECTS[document.type]! : null;
   return type && typeof document?.id === "string" && document.id ? { resource_type: type, id: document.id } : null;
 };
@@ -75,14 +54,14 @@ export const readerPositionPersonRead = personReadEntry({
   deps: (db: Queryable) => new ReaderPositionStore(db),
   read: async (store, identity, { params }) =>
     ({ position: await store.get(identity, params.documentType ?? "", params.documentId ?? ""), accepted: true }),
-  modelBody: async (_db, _identity, body, { params }) => ({ ...record(body), [DOCUMENT]: { type: params.documentType ?? null, id: params.documentId ?? null } }),
+  modelBody: async (_db, _identity, body, { params }) => ({ ...optionalObject(body), [DOCUMENT]: { type: params.documentType ?? null, id: params.documentId ?? null } }),
   pointers: row => [ownGatedSummary(documentOf(row))],
   sourceGates: (row): DeliveredSourceGate[] => {
     const document = documentOf(row);
     return document?.resource_type === "source_item" ? [{ resource_type: "source_item", id: document.id, gate: "item", level: "summary" }] : [];
   },
   modelRow: row => {
-    const position = record(record(row)?.position) as ReaderPosition | null;
+    const position = optionalObject(optionalObject(row)?.position) as ReaderPosition | null;
     return {
       position: position && {
         current: { progress: position.current.progress },
@@ -94,10 +73,6 @@ export const readerPositionPersonRead = personReadEntry({
 });
 
 /** The person's own reads of one Reader document that the selector judges alike (`selectorWithheld`). */
-export const READER_DOCUMENT_READS: ReadonlySet<string> = new Set([
-  "reader.documents.position", "reader.documents.note", "reader.documents.annotations", "reader.documents.get",
-]);
-
 /**
  * Beside a document on the model and card reads alone: the version the Reader shows is a file-backed body not read — on
  * the card always, on the model's read when its sealed preparation could not read it or its pointer moved since.
@@ -121,14 +96,7 @@ const VERSION_PATTERN = /^[0-9a-f]{32}$/;
  * — for a passage after the first (`text_offset` above 0) — the `text_version` its previous passage gave.
  */
 function passageQuery(query: PersonReadInput["query"]): { offset: number; limit: number; version: string | null } {
-  const value = (name: string, fallback: number, min: number, max: number) => {
-    const raw = query[name];
-    if (raw === undefined || raw === "") return fallback;
-    const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN;
-    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new HttpError(422, `${name} must be a whole number from ${min} to ${max}`);
-    return parsed;
-  };
-  const offset = value(TEXT_OFFSET, 0, 0, Number.MAX_SAFE_INTEGER), limit = value(TEXT_LIMIT, READER_BODY_TEXT_LIMIT, 1, READER_BODY_TEXT_MAX);
+  const offset = passageNumber(query, TEXT_OFFSET, 0, 0, Number.MAX_SAFE_INTEGER), limit = passageNumber(query, TEXT_LIMIT, READER_BODY_TEXT_LIMIT, 1, READER_BODY_TEXT_MAX);
   const version = query[TEXT_VERSION] === undefined || query[TEXT_VERSION] === "" ? null : query[TEXT_VERSION]!;
   if (version !== null && !VERSION_PATTERN.test(version)) throw new HttpError(422, `${TEXT_VERSION} must be the text_version a previous passage gave, unchanged`);
   if (offset > 0 && version === null) {
@@ -290,16 +258,16 @@ export const readerDocumentPersonRead = personReadEntry({
     // document: until then nothing tells whether it exists, changed, or which version it has.
     return { ...document, [TEXT_VERSION_FIELD]: version, ...(passage?.version && passage.version !== version && { [TEXT_STALE]: true }) };
   },
-  modelRefusal: row => record(row)?.[TEXT_STALE] === true ? { status: 409, detail: TEXT_CHANGED } : null,
+  modelRefusal: row => optionalObject(row)?.[TEXT_STALE] === true ? { status: 409, detail: TEXT_CHANGED } : null,
   modelRowWithheld: row => {
-    const document = record(row);
+    const document = optionalObject(row);
     return !document || !MODEL_DOCUMENTS.has(document.document_type) ? "unverifiable_source" : null;
   },
   // A body kept in a file the preparation did not read: withheld only once the item's gates and Source release let it
   // through, so a Source closed to this model withholds it for that reason whether or not the file exists or reads.
-  modelRowUnverified: row => record(row)?.[BODY_IN_FILE] === true,
+  modelRowUnverified: row => optionalObject(row)?.[BODY_IN_FILE] === true,
   pointers: row => {
-    const document = record(row);
+    const document = optionalObject(row);
     const item = typeof document?.document_id === "string" && document.document_id ? document.document_id : null;
     // A research Note section: the Note through its own gate in full (its Source lineage judged by the release).
     if (document?.document_type === "research_notebook") return item ? [ownGated(pointerAt("space_object", { id: item }))] : null;
@@ -313,11 +281,11 @@ export const readerDocumentPersonRead = personReadEntry({
     return bodyPointers(item, text("artifact_id"), text("source_snapshot_id"));
   },
   sourceGates: (row): DeliveredSourceGate[] => {
-    const document = record(row), item = document?.document_id;
+    const document = optionalObject(row), item = document?.document_id;
     return document?.document_type === "source_item" && typeof item === "string" && item ? itemGates(item) : [];
   },
   modelRow: (row, input) => {
-    const document = record(row) ?? {};
+    const document = optionalObject(row) ?? {};
     const text = typeof document.plain_text === "string" ? document.plain_text : "";
     const { offset, limit } = passageQuery(input.query);
     const { start, end } = readerPassage(text, offset, limit);
@@ -349,9 +317,9 @@ export const readerDocumentNotePersonRead = personReadEntry({
   personalSpaceOnly: true,
   deps: (db: Queryable) => new ReaderDocumentNotes(db),
   read: (notes, identity, { params }) => notes.get(identity, params.documentType ?? "", params.documentId ?? ""),
-  modelBody: async (_db, _identity, body, { params }) => ({ ...record(body), [DOCUMENT]: { type: params.documentType ?? null, id: params.documentId ?? null } }),
+  modelBody: async (_db, _identity, body, { params }) => ({ ...optionalObject(body), [DOCUMENT]: { type: params.documentType ?? null, id: params.documentId ?? null } }),
   pointers: row => {
-    const note = record(record(row)?.note);
+    const note = optionalObject(optionalObject(row)?.note);
     return [ownGatedSummary(documentOf(row)), ...note ? [ownGatedSummary(pointerAt("space_object", note))] : []];
   },
   sourceGates: (row): DeliveredSourceGate[] => {
@@ -359,7 +327,7 @@ export const readerDocumentNotePersonRead = personReadEntry({
     return document?.resource_type === "source_item" ? [{ resource_type: "source_item", id: document.id, gate: "item", level: "summary" }] : [];
   },
   modelRow: row => {
-    const note = record(record(row)?.note);
+    const note = optionalObject(optionalObject(row)?.note);
     return { note: note && { id: note.id, status: note.status } };
   },
 });
@@ -386,14 +354,14 @@ function annotationPage(query: PersonReadInput["query"]): { limit: number; offse
  */
 const BODY = "model_reader_body";
 const bodyOf = (row: unknown): { artifact_id: string | null; snapshot_id: string | null } | null => {
-  const body = record(record(row)?.[BODY]);
+  const body = optionalObject(optionalObject(row)?.[BODY]);
   return body && (typeof body.artifact_id === "string" || body.artifact_id === null) && (typeof body.snapshot_id === "string" || body.snapshot_id === null)
     ? { artifact_id: body.artifact_id as string | null, snapshot_id: body.snapshot_id as string | null } : null;
 };
 
 /** An annotation's document as its own row names it (the read matched it exactly), by the object whose gate pins it. */
 const annotationDocument = (row: unknown): ReadPointer | null => {
-  const annotation = record(row);
+  const annotation = optionalObject(row);
   const type = typeof annotation?.document_type === "string" && Object.hasOwn(DOCUMENT_OBJECTS, annotation.document_type)
     ? DOCUMENT_OBJECTS[annotation.document_type]! : null;
   return type && typeof annotation?.document_id === "string" && annotation.document_id ? { resource_type: type, id: annotation.document_id } : null;
@@ -449,9 +417,9 @@ export const readerDocumentAnnotationsPersonRead = personReadEntry({
     return page ? { items: items.slice(page.offset, page.offset + page.limit), limit: page.limit, offset: page.offset } : { items };
   },
   modelBody: async (db, identity, body) => {
-    const items = record(body)?.items;
+    const items = optionalObject(body)?.items;
     if (!Array.isArray(items)) return body;
-    const ids = items.flatMap(item => typeof record(item)?.id === "string" ? [record(item)!.id as string] : []);
+    const ids = items.flatMap(item => typeof optionalObject(item)?.id === "string" ? [optionalObject(item)!.id as string] : []);
     // The proof binds the quote it was checked with: a quote that differs from the one listed is not proven.
     // An earlier build's proof is judged again on the version it names (`provenAnnotationBodyVersions`).
     const stored = ids.length ? (await db.query<AnnotationProofRow & { document_type: string }>(
@@ -459,9 +427,9 @@ export const readerDocumentAnnotationsPersonRead = personReadEntry({
       [identity.spaceId, ids])).rows : [];
     const proven = await provenAnnotationBodyVersions(db, identity.spaceId, stored.filter(row => row.document_type === "source_item"));
     const versions = new Map(stored.map(row => [row.id, { quote: row.quote_text, version: proven.get(row.id) ?? null }]));
-    return { ...record(body), items: items.map(item => {
-      const stored = versions.get(record(item)?.id as string);
-      return { ...record(item), [BODY]: stored && stored.quote === record(item)?.quote_text ? stored.version : null };
+    return { ...optionalObject(body), items: items.map(item => {
+      const stored = versions.get(optionalObject(item)?.id as string);
+      return { ...optionalObject(item), [BODY]: stored && stored.quote === optionalObject(item)?.quote_text ? stored.version : null };
     }) };
   },
   // A Source item annotation whose quote no proven body version attributes (no proof, an unchecked earlier record, or a
@@ -483,7 +451,7 @@ export const readerDocumentAnnotationsPersonRead = personReadEntry({
     return document?.resource_type === "source_item" ? [{ resource_type: "source_item", id: document.id, gate: "item", level: "full" }] : [];
   },
   modelRow: row => {
-    const annotation = record(row) ?? {};
+    const annotation = optionalObject(row) ?? {};
     return {
       id: annotation.id, annotation_type: annotation.annotation_type, quote_text: annotation.quote_text, label: annotation.label,
       color: annotation.color, anchor_state: annotation.anchor_state, created_at: annotation.created_at, updated_at: annotation.updated_at,
@@ -513,7 +481,7 @@ export const readerDocumentAnnotationsPersonRead = personReadEntry({
  */
 const THREAD_ANNOTATION = "model_reader_thread_annotation";
 const threadAnnotation = (row: unknown): { id: string; document: ReadPointer | null } | null => {
-  const annotation = record(record(row)?.[THREAD_ANNOTATION]);
+  const annotation = optionalObject(optionalObject(row)?.[THREAD_ANNOTATION]);
   return annotation && typeof annotation.id === "string" ? { id: annotation.id, document: annotationDocument(annotation) } : null;
 };
 export const readerAnnotationThreadsPersonRead = personReadEntry({
@@ -524,17 +492,17 @@ export const readerAnnotationThreadsPersonRead = personReadEntry({
   // The annotation the threads are on, as stored (its document by type and id), beside each thread: `pointers` and
   // `modelRowWithheld` read it, `modelRow` drops it.
   modelBody: async (db, identity, body, { params }) => {
-    const items = record(body)?.items;
+    const items = optionalObject(body)?.items;
     if (!Array.isArray(items)) return body;
     const { rows: [annotation] } = await db.query<{ id: string; document_type: string; document_id: string }>(
       "SELECT id, document_type, document_id FROM reader_annotations WHERE space_id=$1 AND id=$2", [identity.spaceId, params.annotationId ?? ""]);
-    return { ...record(body), items: items.map(item => ({ ...record(item), [THREAD_ANNOTATION]: annotation ?? null })) };
+    return { ...optionalObject(body), items: items.map(item => ({ ...optionalObject(item), [THREAD_ANNOTATION]: annotation ?? null })) };
   },
   // A thread on an annotation of a document whose text never reaches the model (a Source snapshot, a research report).
   modelRowWithheld: row => threadAnnotation(row)?.document ? null : "unverifiable_source",
   pointers: row => {
     const annotation = threadAnnotation(row);
-    if (!annotation || record(row)?.annotation_id !== annotation.id) return null;
+    if (!annotation || optionalObject(row)?.annotation_id !== annotation.id) return null;
     const document = annotation.document;
     return [
       ownGated(pointerAt("reader_annotation", { id: annotation.id })), document?.resource_type === "space_object" ? ownGated(document) : document,
@@ -548,11 +516,11 @@ export const readerAnnotationThreadsPersonRead = personReadEntry({
     return document?.resource_type === "source_item" ? [{ resource_type: "source_item", id: document.id, gate: "reader", level: "summary" }] : [];
   },
   modelRow: row => {
-    const thread = record(row) ?? {};
+    const thread = optionalObject(row) ?? {};
     return {
       id: thread.id, annotation_id: thread.annotation_id, status: thread.status, created_at: thread.created_at, updated_at: thread.updated_at,
       comments: (Array.isArray(thread.comments) ? thread.comments : []).map(comment => {
-        const value = record(comment) ?? {};
+        const value = optionalObject(comment) ?? {};
         return { id: value.id, body: value.body, created_at: value.created_at, updated_at: value.updated_at };
       }),
     };
@@ -562,7 +530,7 @@ export const readerAnnotationThreadsPersonRead = personReadEntry({
 /** Beside each version on the model path alone (`modelBody`): its Source item (the path's) and its body Artifact. */
 const VERSION_OF = "model_reader_version_of";
 const versionOf = (row: unknown): { item: string; artifact: string } | null => {
-  const of = record(record(row)?.[VERSION_OF]);
+  const of = optionalObject(optionalObject(row)?.[VERSION_OF]);
   return of && typeof of.item === "string" && of.item && typeof of.artifact === "string" && of.artifact ? { item: of.item, artifact: of.artifact } : null;
 };
 
@@ -587,17 +555,17 @@ export const readerSourceVersionsPersonRead = personReadEntry({
     return new ReaderSourceVersions(db, config ?? loadConfig({})).list(identity, params.itemId ?? "", offset);
   },
   modelBody: async (db, identity, body, { params }) => {
-    const items = record(body)?.items;
+    const items = optionalObject(body)?.items;
     if (!Array.isArray(items)) return body;
-    const ids = items.flatMap(item => typeof record(item)?.snapshot_id === "string" ? [record(item)!.snapshot_id as string] : []);
+    const ids = items.flatMap(item => typeof optionalObject(item)?.snapshot_id === "string" ? [optionalObject(item)!.snapshot_id as string] : []);
     const artifacts = new Map(ids.length ? (await db.query<{ id: string; artifact_id: string | null }>(
       "SELECT id, artifact_id FROM source_snapshots WHERE space_id=$1 AND id=ANY($2::varchar[])", [identity.spaceId, ids])).rows
       .map(row => [row.id, row.artifact_id]) : []);
-    return { ...record(body), items: items.map(item => ({ ...record(item),
-      [VERSION_OF]: { item: params.itemId ?? null, artifact: artifacts.get(record(item)?.snapshot_id as string) ?? null } })) };
+    return { ...optionalObject(body), items: items.map(item => ({ ...optionalObject(item),
+      [VERSION_OF]: { item: params.itemId ?? null, artifact: artifacts.get(optionalObject(item)?.snapshot_id as string) ?? null } })) };
   },
   pointers: row => {
-    const version = record(row), of = versionOf(row);
+    const version = optionalObject(row), of = versionOf(row);
     if (typeof version?.snapshot_id !== "string" || !version.snapshot_id || !of) return null;
     return [
       { resource_type: "source_item", id: of.item }, ownGatedSummary(pointerAt("source_snapshot", { id: version.snapshot_id })),
@@ -610,7 +578,7 @@ export const readerSourceVersionsPersonRead = personReadEntry({
     return of ? [{ resource_type: "source_item", id: of.item, gate: "reader", level: "summary" }] : [];
   },
   modelRow: row => {
-    const version = record(row) ?? {};
+    const version = optionalObject(row) ?? {};
     return { snapshot_id: version.snapshot_id, captured_at: version.captured_at, is_current: version.is_current };
   },
 });
@@ -680,10 +648,10 @@ export const readerSourceVersionPersonRead = personReadEntry({
     const version = await textVersion(db, config, identity.spaceId, document as unknown as Record<string, unknown>, fileDigest);
     return { ...document, ...shown, [TEXT_VERSION_FIELD]: version, ...(passage?.version && passage.version !== version && { [TEXT_STALE]: true }) };
   },
-  modelRefusal: row => record(row)?.[TEXT_STALE] === true ? { status: 409, detail: TEXT_CHANGED } : null,
-  modelRowUnverified: row => record(row)?.[BODY_IN_FILE] === true,
+  modelRefusal: row => optionalObject(row)?.[TEXT_STALE] === true ? { status: 409, detail: TEXT_CHANGED } : null,
+  modelRowUnverified: row => optionalObject(row)?.[BODY_IN_FILE] === true,
   pointers: row => {
-    const version = record(row);
+    const version = optionalObject(row);
     const item = typeof version?.[VERSION_ITEM] === "string" && version[VERSION_ITEM] ? version[VERSION_ITEM] as string : null;
     const text = (key: string) => typeof version?.[key] === "string" && version[key] ? version[key] as string : null;
     // The version shown: its body Artifact and the snapshot, each named, or the row cannot be attributed.
@@ -691,11 +659,11 @@ export const readerSourceVersionPersonRead = personReadEntry({
     return bodyPointers(item, text("artifact_id"), text("source_snapshot_id"));
   },
   sourceGates: (row): DeliveredSourceGate[] => {
-    const item = record(row)?.[VERSION_ITEM];
+    const item = optionalObject(row)?.[VERSION_ITEM];
     return typeof item === "string" && item ? versionGates(item) : [];
   },
   modelRow: (row, input) => {
-    const version = record(row) ?? {};
+    const version = optionalObject(row) ?? {};
     const text = typeof version.plain_text === "string" ? version.plain_text : "";
     const { offset, limit } = passageQuery(input.query);
     const { start, end } = readerPassage(text, offset, limit);

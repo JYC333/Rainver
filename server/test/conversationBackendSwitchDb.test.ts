@@ -1,10 +1,12 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, assert, describe, expect, it, vi } from "vitest";
 import type { ConversationBackendCatalog } from "@rainver/protocol";
-import { loadConfig, type ServerConfig } from "../src/config.js";
+import { type ServerConfig } from "../src/config.js";
+import { loadConfig } from "../src/config.js";
 import { AgentGroupRunService } from "../src/modules/agentGroups/service.js";
 import { agentsModule } from "../src/modules/agents/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
@@ -60,7 +62,7 @@ beforeEach(async () => {
   await resetTables(db.pool, ["spaces", "users", "hosts", "machines", "jobs", "credentials"], { cascade: true });
   [space, owner, project, hostId, session] = Array.from({ length: 5 }, () => randomUUID()) as [string, string, string, string, string];
   home = await mkdtemp(join(tmpdir(), "rainver-backend-switch-"));
-  config = { ...loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), rainverHome: home, providerProxyListenHost: "127.0.0.1", sandboxRunnerServerHost: "127.0.0.1" };
+  config = runtimeConfig({ ...loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), rainverHome: home, providerProxyListenHost: "127.0.0.1", sandboxRunnerServerHost: "127.0.0.1" });
   upstream.mockClear();
   proxy = await startProviderProxyServer(config, { leaseRegistry: leases, async recordUsageObservation() {}, fetch: upstream });
   await seedSpaceOwnerProject(db.pool, { space, owner, project });
@@ -443,7 +445,7 @@ describe("switching a started conversation's backend (real PostgreSQL)", () => {
       expect(modelOf((await launchOf(child.child_run_id!)).selections)).toBe(boundAcpModelId("opencode", "vendor-b"));
 
       await db.pool.query("UPDATE hosts SET kind='remote', owner_user_id=$2, provider_proxy_base_url=NULL WHERE id=$1", [hostId, owner]);
-      config = { ...config, frontendUrl: "https://space.example.com" };
+      config = runtimeConfig({ ...config, frontendUrl: "https://space.example.com" });
       setProviderProxyBaseUrlForProcess("http://server:8021", null);
       const launch = await launchOf(runId);
       expect(modelOf(launch.selections)).toBe(boundAcpModelId("opencode", "vendor-b"));

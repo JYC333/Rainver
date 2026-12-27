@@ -1,9 +1,19 @@
-import { contentAccessLevelSql, contentReadSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
+import {
+  loadSourceConnectionIdsForTargets, SOURCE_LINEAGE_PROVENANCE_TYPES, SOURCE_LINEAGE_READER_ARTIFACT_KEY,
+  stringArray, stringValue, uniqueStrings,
+} from "./sourceProvenanceRead.js";
+export {
+  loadSourceConnectionIdsForTargets, SOURCE_LINEAGE_PINNED_CONNECTIONS_KEY, SOURCE_LINEAGE_PROVENANCE_TYPES,
+  SOURCE_LINEAGE_READER_ARTIFACT_KEY, sourceConnectionIdsFromJson, sourceConnectionIdsFromMetadata, sourceConnectionIdsFromSourceRefs,
+} from "./sourceProvenanceRead.js";
+import { isNoteAgentRead, noteAgentReadableIds } from "../access/noteAgentPrivacy.js";
+import { contentAccessLevelSql, contentFullReadSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { sourceDerivedArtifactReadableClause, sourceItemDocumentReadableClause } from "../sources/sourceItemAccess.js";
 import type { Queryable } from "../routeUtils/common.js";
 import type { RetrievalSourceEgressPolicy } from "./egress/egressPolicy.js";
 import { isSpaceOwnerOrAdmin } from "../access/roles.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 const SOURCE_EGRESS_CLASSES = [
   "internal_only",
@@ -20,11 +30,7 @@ interface SourceConnectionPolicyRow {
   policy_json: unknown;
 }
 
-interface SourceConnectionIdRow {
-  target_id: string;
-  source_connection_id: string | null;
-  pinned_connection_ids: unknown;
-}
+
 
 interface SpaceMembershipRoleRow {
   role: string;
@@ -43,101 +49,9 @@ export interface SourcePolicySnapshot {
 
 export interface SourceReadContext {
   viewerUserId: string;
+  includeOversight?: boolean;
   agentId?: string | null;
   viewerSpaceRole?: string | null;
-}
-
-export function sourceConnectionIdsFromJson(value: unknown): string[] {
-  return uniqueStrings(Array.isArray(value) ? value : []);
-}
-
-export function sourceConnectionIdsFromMetadata(value: unknown): string[] {
-  const record = objectRecord(value);
-  if (!record) return [];
-  return uniqueStrings([
-    stringValue(record.source_connection_id),
-    ...(Array.isArray(record.source_connection_ids) ? record.source_connection_ids : []),
-  ]);
-}
-
-export function sourceConnectionIdsFromSourceRefs(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  const out: string[] = [];
-  for (const entry of value) {
-    const record = objectRecord(entry);
-    if (!record) continue;
-    out.push(stringValue(record.source_connection_id));
-    if (stringValue(record.source_type) === "source_connection") {
-      out.push(stringValue(record.source_id));
-    }
-  }
-  return uniqueStrings(out);
-}
-
-/** The provenance entries that carry an object's Source lineage (and so its Source policy). */
-export const SOURCE_LINEAGE_PROVENANCE_TYPES = ["source_item", "source_snapshot", "extracted_evidence"] as const;
-
-/**
- * `evidence_json` key of a lineage entry that pins the Source connections it was
- * derived under. The connection of a lineage entry is otherwise resolved live from
- * its Source item or snapshot, which `source.item.update` may rebind or clear; a
- * pinned connection keeps answering for the entry either way (the union applies).
- */
-export const SOURCE_LINEAGE_READER_ARTIFACT_KEY = "reader_artifact_id";
-
-export const SOURCE_LINEAGE_PINNED_CONNECTIONS_KEY = "source_connection_ids";
-
-/**
- * The connections of each target's provenance lineage. A deleted Source item
- * or evidence row still answers for what was copied from it, so deleting it
- * never lifts its connection's policy from the derived text.
- */
-export async function loadSourceConnectionIdsForTargets(
-  db: Queryable,
-  spaceId: string,
-  targetType: string,
-  targetIds: readonly string[],
-): Promise<Map<string, string[]>> {
-  const ids = uniqueStrings(targetIds);
-  const out = new Map(ids.map((id) => [id, [] as string[]]));
-  if (ids.length === 0) return out;
-  const result = await db.query<SourceConnectionIdRow>(
-    `SELECT pl.target_id,
-            COALESCE(ii.connection_id, ss.connection_id, ii_ev.connection_id, ss_ev.connection_id) AS source_connection_id,
-            pl.evidence_json->'${SOURCE_LINEAGE_PINNED_CONNECTIONS_KEY}' AS pinned_connection_ids
-       FROM provenance_links pl
-       LEFT JOIN source_items ii
-         ON pl.source_type = 'source_item'
-        AND ii.space_id = pl.space_id
-        AND ii.id = pl.source_id
-       LEFT JOIN source_snapshots ss
-         ON pl.source_type = 'source_snapshot'
-        AND ss.space_id = pl.space_id
-        AND ss.id = pl.source_id
-       LEFT JOIN extracted_evidence ev
-         ON pl.source_type = 'extracted_evidence'
-        AND ev.space_id = pl.space_id
-        AND ev.id = pl.source_id
-       LEFT JOIN source_items ii_ev
-         ON ii_ev.space_id = ev.space_id
-        AND ii_ev.id = COALESCE(ev.source_item_id, ev.origin_source_item_id)
-       LEFT JOIN source_snapshots ss_ev
-         ON ss_ev.space_id = ev.space_id
-        AND ss_ev.id = ev.source_snapshot_id
-      WHERE pl.space_id = $1
-        AND pl.target_type = $2
-        AND pl.target_id = ANY($3::varchar[])
-        AND pl.source_type = ANY($4::varchar[])`,
-    [spaceId, targetType, ids, [...SOURCE_LINEAGE_PROVENANCE_TYPES]],
-  );
-  for (const row of result.rows) {
-    const current = out.get(row.target_id) ?? [];
-    for (const sourceId of uniqueStrings([row.source_connection_id, ...sourceConnectionIdsFromJson(row.pinned_connection_ids)])) {
-      if (!current.includes(sourceId)) current.push(sourceId);
-    }
-    out.set(row.target_id, current);
-  }
-  return out;
 }
 
 /**
@@ -194,6 +108,11 @@ export async function lockSourceLineageRows(db: Queryable, spaceId: string, rows
  * Source lineage answers true. Content-ACL reads of derived text (a Note detail, its
  * history, a plugin's Note read, the Reader's research notebook, a Project notebook
  * and the prompts built from it) call this beside their own content gate.
+ *
+ * Lineage is of text that is in the body. A quote that a person put into a Note as a
+ * reference (`readingExcerpt`) is not: the body holds its id alone and no provenance
+ * link is written for it, so it hides itself (`ReaderNoteExcerpts.list`) and not the
+ * Note around it. Do not record one, and do not write its words into a body here.
  */
 export async function sourceLineageReadable(
   db: Queryable,
@@ -226,7 +145,7 @@ export async function sourceLineageReadableTargets(
   const ids = uniqueStrings(targetIds);
   if (!ids.length) return new Set();
   // Loaded lazily: the lineage module builds on this one.
-  const { objectSourceLineage } = await import("./objectSourceConnections.js");
+  const { objectSourceLineage } = await import("./objectLineageRead.js");
   const lineage = await objectSourceLineage(db, spaceId, ids.map(id => ({ resource_type: "space_object", id })));
   const found = ids.flatMap(id => {
     const value = lineage.get(`space_object:${id}`);
@@ -257,19 +176,14 @@ export async function noteCaptureReadableTargets(
   const lineage = await loadSourceConnectionIdsForTargets(db, spaceId, targetType, ids);
   const sourceIds = uniqueStrings([...lineage.values()].flat());
   const readable = await readableSourceConnectionIds(db, spaceId, sourceIds, context);
-  const candidates = ids.filter(id => (lineage.get(id) ?? []).every(sourceId => readable.has(sourceId)));
+  const allowed = targetType === "note" && (context.agentId || isNoteAgentRead())
+    ? await noteAgentReadableIds(db, spaceId, ids, true) : null;
+  const candidates = ids.filter(id => (!allowed || allowed.has(id)) && (lineage.get(id) ?? []).every(sourceId => readable.has(sourceId)));
   if (targetType !== "note" || !candidates.length) return new Set(candidates);
-  // Planning the document + Artifact policy is expensive even on an empty
-  // index. Probe the exact capture predicate first, including broken links
-  // with no resolved connection. Only a real absence can skip the gate.
   const capture = `pl.space_id=$1 AND pl.target_type='note' AND pl.target_id=ANY($2::varchar[])
     AND pl.source_type='source_item' AND pl.evidence_json ? '${SOURCE_LINEAGE_READER_ARTIFACT_KEY}'`;
-  if (!(await db.query(`SELECT 1 FROM provenance_links pl WHERE ${capture} LIMIT 1`,
-    [spaceId, candidates])).rows.length) return new Set(candidates);
   // Captured text retains the live item and original Reader artifact gates as
   // well as pinned connection policy. Missing dependencies withhold the note.
-  const full = (type: "source_item" | "artifact", alias: string) =>
-    contentAccessLevelSql({ definition: contentResourceDefinition(type)!, alias, userExpr: "$3" });
   const denied = await db.query<{ target_id: string }>(
     `SELECT DISTINCT pl.target_id FROM provenance_links pl
       WHERE ${capture}
@@ -277,10 +191,10 @@ export async function noteCaptureReadableTargets(
           SELECT 1 FROM source_items i
           JOIN artifacts a ON a.space_id=i.space_id AND a.id=pl.evidence_json->>'${SOURCE_LINEAGE_READER_ARTIFACT_KEY}'
           WHERE i.space_id=pl.space_id AND i.id=pl.source_id AND i.deleted_at IS NULL
-            AND ${sourceItemDocumentReadableClause("i", "$3")} AND ${full("source_item", "i")}='full'
-            AND ${contentReadSql("artifact", "a", "$3")} AND ${full("artifact", "a")}='full'
+            AND ${sourceItemDocumentReadableClause("i", "$3", context)}
+            AND ${contentAccessLevelSql({ definition: contentResourceDefinition("source_item")!, alias: "i", userExpr: "$3", includeOversight: context.includeOversight })}='full'
+            AND ${contentFullReadSql("artifact", "a", "$3", context)} AND ${sourceDerivedArtifactReadableClause("a", "$3", true, context)}
             AND ${roomRunReadAccessSql("a.run_id", "a.space_id", "$3")}
-            AND ${sourceDerivedArtifactReadableClause("a", "$3", true)}
         )`,
     [spaceId, candidates, context.viewerUserId],
   );
@@ -365,6 +279,7 @@ export function sourcePolicyAllowsRead(
   if (context.viewerUserId === snapshot.ownerUserId) return true;
   if (snapshot.allowedReaderUserIds.includes(context.viewerUserId)) return true;
   return (
+    context.includeOversight !== false &&
     snapshot.allowSpaceAdmins &&
     isSpaceOwnerOrAdmin(context.viewerSpaceRole)
   );
@@ -385,8 +300,8 @@ export function sourceEgressPoliciesForSnapshots(
 }
 
 function parseSourcePolicySnapshot(row: SourceConnectionPolicyRow): SourcePolicySnapshot | null {
-  const consent = objectRecord(row.consent_json);
-  const policy = objectRecord(row.policy_json);
+  const consent = optionalObject(row.consent_json);
+  const policy = optionalObject(row.policy_json);
   if (!consent || !policy) return null;
   if (consent.schema_version !== 1 || policy.schema_version !== 1) return null;
   const ownerUserId = stringValue(consent.owner_user_id);
@@ -413,29 +328,6 @@ function parseSourcePolicySnapshot(row: SourceConnectionPolicyRow): SourcePolicy
     allowExternalModelEgress,
     sourceEgressClass,
   };
-}
-
-function objectRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function stringValue(value: unknown): string {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : "";
-}
-
-function stringArray(value: unknown): string[] {
-  return uniqueStrings(Array.isArray(value) ? value : []);
-}
-
-function uniqueStrings(values: readonly unknown[]): string[] {
-  const out: string[] = [];
-  for (const value of values) {
-    const normalized = stringValue(value);
-    if (normalized && !out.includes(normalized)) out.push(normalized);
-  }
-  return out;
 }
 
 function booleanValue(value: unknown): boolean {

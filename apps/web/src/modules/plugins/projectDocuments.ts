@@ -1,5 +1,7 @@
-import { PROJECT_DOCUMENT_MAX_BYTES } from '@rainver/protocol'
 import { artifactsApi } from '../../api/artifacts'
+import { sendFromTab, tabUploads } from '../../api/tabUploads'
+import { fileKind } from '../../components/file/fileKind'
+import { isPdfArtifact } from '../../components/pdf/pdfArtifact'
 import { notesApi, notesCollectionsApi } from '../../api/knowledge'
 import { sessionEpoch } from '../../lib/sessionResidue'
 import { folderRefusalMetadata, projectFoldersApi, upsertDraftReceipt, submitDraftSave, readDraftSaveResult } from '../../api/folders'
@@ -26,14 +28,24 @@ function isFolderWriteRefusal(error: unknown) {
   )
 }
 
+/** A material original is a PDF or Word file, by its name and its first bytes. A Project document itself may be anything. */
+async function isOriginal(file: File): Promise<boolean> {
+  const head = new TextDecoder('latin1').decode(await file.slice(0, 1024).arrayBuffer())
+  return /\.pdf$/i.test(file.name) ? head.includes('%PDF-') : /\.docx$/i.test(file.name) && head.startsWith('PK\u0003\u0004')
+}
+
 export function textUploadState() {
   return { activeFolders: new Set<string>(), attempts: new Map<string, StagedTextUpload>() }
 }
+
+/** A Project document on its way from this tab. `id` names the upload, once it has an address. */
+export interface UploadingDocument { key: string; id: string | null; name: string; received: number; total: number }
 
 export function projectDocuments(
   projectId: string,
   uploads: ReturnType<typeof textUploadState>,
   access: (write?: boolean) => Promise<RequestOptions & { spaceId: string }>,
+  open: { document: (artifactId: string) => void; upload: (uploadId: string) => void },
 ) {
   const pageSize = 50
   const notes = {
@@ -57,21 +69,40 @@ export function projectDocuments(
   }
   const files = {
     async listOriginals(offset: number) {
+      const options = await access()
       const page = await artifactsApi.list({
         documents_only: true, project_id: projectId, offset, limit: pageSize,
-      }, await access())
+      }, options)
       return {
-        items: page.items.map(({ id, title, exportable }) => ({
-          id, title, canOpen: exportable,
+        items: page.items.map(artifact => ({
+          id: artifact.id, title: artifact.title, canOpen: artifact.exportable,
+          canRead: isPdfArtifact(artifact) || (artifact.has_file && fileKind(artifact.mime_type) !== null),
+          cover: artifact.has_cover ? artifactsApi.coverAddress(artifact.id, { project_id: projectId }, options.spaceId) : null,
         })),
         more: offset + page.items.length < page.total,
       }
     },
     async uploadOriginal(file: File, key: string) {
-      if (file.size > PROJECT_DOCUMENT_MAX_BYTES) throw new ApiRequestError("Document exceeds the upload limit", 413)
-      return artifactsApi.uploadDocument(projectId, file, key, await access(true))
+      if (!await isOriginal(file)) throw new ApiRequestError('File does not match the selected document format', 422)
+      const { spaceId } = await access(true)
+      // It goes on when this page is left, so that the file can be read meanwhile. The server decides again when it is saved.
+      // The page that called keeps the file and says what went wrong, so a failed one is not kept here for it.
+      const receipt = await sendFromTab({ key, file, spaceId, target: { kind: 'project_document', project_id: projectId } })
+        .catch((error: unknown) => { tabUploads.forget(key); throw error })
+      return { artifact_id: receipt.use.id }
     },
-    async openOriginal(artifactId: string) {
+    /** Tells which documents this tab is still sending to the Project, at once and on every change. */
+    watchUploads(listener: (uploads: UploadingDocument[]) => void): () => void {
+      const tell = () => listener(tabUploads.current()
+        .filter(({ target, error, state }) => target.kind === 'project_document' && target.project_id === projectId && !error && !state?.receipt)
+        .map(({ key, file, state }) => ({ key, id: state?.upload_id ?? null, name: file.name, received: state?.received_bytes ?? 0, total: file.size })))
+      tell()
+      return tabUploads.subscribe(tell)
+    },
+    /** Opens a document, or one that is still on its way, in Rainver's own viewer, which checks access again. */
+    readOriginal: open.document,
+    readUpload: open.upload,
+    async downloadOriginal(artifactId: string) {
       await artifactsApi.export(artifactId, { project_id: projectId }, await access())
     },
     async listFolders(offset: number) {

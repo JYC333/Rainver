@@ -2,7 +2,7 @@ import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, 
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { projects } from "./projects.js";
+import { projects } from "./coreSchemaTables.js";
 import { knowledgeItems } from "./knowledge.js";
 
 // Learning is an independent global Domain with Project-contextual scope.

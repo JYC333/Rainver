@@ -1,26 +1,30 @@
+import { conversationChair } from "./conversationChair.js";
 import { probeConversationList } from "./conversationListCache.js";
-import { effectiveRoomAgentGrantSql, roomAgentUseSql } from "./agentUsageSql.js";
+import { effectiveRoomAgentGrantSql, roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import { randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
 import type { RoomConversation, SessionOut } from "@rainver/protocol";
 import { RUN_TERMINAL_STATUS_VALUES } from "@rainver/protocol";
 import { isStale } from "../hosts/liveness.js";
 import { visibleRoomTranscriptSql } from "../sessions/messagePath.js";
-import { restorableFromTrashSql, TRASH_RETENTION_INTERVAL_SQL } from "./conversationTrash.js";
+import { restorableFromTrashSql, TRASH_RETENTION_INTERVAL_SQL } from "./conversationTrashRead.js";
 import { roomAudienceMemberSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 
-/** Any unfinished Agent keeps the conversation in its executing presentation. */
-export function conversationHasUnfinishedAgentsSql(session: string, includeReview = true): string {
+/**
+ * The archive/delete guard: an unfinished Agent Run holds the conversation.
+ * Not a display status; lists show `agentAttention/conversationStatus.ts`.
+ */
+function conversationHasUnfinishedAgentsSql(session: string): string {
   return `EXISTS (SELECT 1 FROM runs r WHERE r.space_id = ${session}.space_id
     AND (r.session_id = ${session}.id OR r.run_group_id IN (
       SELECT g.id FROM agent_run_groups g WHERE g.space_id = ${session}.space_id AND g.session_id = ${session}.id))
     AND r.execution_kind = 'agent'
-    AND r.status NOT IN (${RUN_TERMINAL_STATUS_VALUES.map(status => `'${status}'`).join(', ')}${includeReview ? '' : ", 'waiting_for_review'"}))`;
+    AND r.status NOT IN (${RUN_TERMINAL_STATUS_VALUES.map(status => `'${status}'`).join(', ')}))`;
 }
 
 /** General Room metadata never exposes private runtime/profile choices. */
 export function publicRoom(room: RoomRecord): RoomRecord {
-  return {...room,conversation_defaults_json:room.conversation_defaults_json?.map(item=>({...item,runtime_profile_id:null,session_config:[]}))};
+  return {...room,conversation_defaults_json:room.conversation_defaults_json?.map(item=>({...item,runtime_profile_id:null,session_config:[],clone_config:null}))};
 }
 
 export interface RoomRecord {
@@ -641,11 +645,8 @@ export class PgRoomRepository {
    * is the caller's (`requireRoom`); this adds the conversation's audience, so
    * a conversation frozen before the viewer joined is absent, not forbidden.
    */
-  async conversationChair(spaceId: string, sessionId: string) {
-    return (await this.db.query<{chair: string | null}>(
-      "SELECT metadata_json->>'chair_agent_id' AS chair FROM sessions WHERE space_id=$1 AND id=$2 AND room_id IS NOT NULL",
-      [spaceId, sessionId],
-    )).rows[0]?.chair ?? null;
+  async conversationChair(spaceId: string, sessionId: string): Promise<string | null> {
+    return conversationChair(this.db, spaceId, sessionId);
   }
 
   async getConversation(

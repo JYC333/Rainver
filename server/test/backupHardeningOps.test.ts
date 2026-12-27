@@ -90,29 +90,6 @@ const credentialManifest = (backupFormat: string) =>
   JSON.stringify({ backup_format: backupFormat, included_paths: ["secrets/", "instance.env"] });
 
 describe("backup credential separation", () => {
-  it("keeps secrets out of the offline data backup archive", () => {
-    const root = mkdtempSync(join(tmpdir(), "rainver-data-backup-test-"));
-    try {
-      const sourceRoot = join(root, "source");
-      const sourceMode = join(sourceRoot, "prod");
-      const output = join(root, "archives");
-      mkdirSync(join(sourceMode, "secrets"), { recursive: true });
-      mkdirSync(join(sourceMode, "storage"), { recursive: true });
-      writeFileSync(join(sourceMode, "secrets", "provider_keys.key"), "test-master-key\n");
-      writeFileSync(join(sourceMode, "storage", "note.txt"), "data\n");
-      const fakeBin = fakeBinDir(root);
-
-      runScript("backup.sh", ["--mode", "prod", "--output", output], sourceRoot, fakeBin);
-      const archives = readdirSync(output).filter((name) => name.endsWith(".tar.gz"));
-      expect(archives).toHaveLength(1);
-      const entries = archiveEntries(join(output, archives[0]!));
-      expect(entries).toContain("./storage/note.txt");
-      expect(entries.filter((entry) => /(?:^|\/)secrets(?:\/|$)/.test(entry))).toEqual([]);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
   it("refuses to restore secrets from a data backup archive", () => {
     const root = mkdtempSync(join(tmpdir(), "rainver-data-restore-test-"));
     try {

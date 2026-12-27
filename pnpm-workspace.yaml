@@ -16,5 +16,6 @@ allowBuilds:
   protobufjs: true
   ssh2: true
 
-minimumReleaseAgeExclude:
-  - '@agentclientprotocol/claude-agent-acp@0.101.0'
+# Node-only canvas backend of pdfjs-dist; the web app renders PDFs in the browser.
+overrides:
+  '@napi-rs/canvas:optional': '-'

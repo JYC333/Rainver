@@ -10,6 +10,7 @@ import { agentOriginContinuation } from "../rooms/discussionService.js";
 import { delegationTaskIsTerminal } from "./collaborationBudgetRepository.js";
 import { lockGroupLifecycleScope } from "./lifecycleLocks.js";
 import { PgAgentGroupRepository } from "./repository.js";
+import { nonBlankString } from "../routeUtils/values.js";
 
 export const ROOM_DELEGATION_COMPLETION_RETRY_JOB = "room_delegation_completion_retry";
 const TURN_BUSY_RETRY_DELAY_MS = 8_000;
@@ -34,8 +35,8 @@ export function registerRoomDelegationCompletionRetryHandler(
   if (!config.databaseUrl) return;
   const pool = getDbPool(config.databaseUrl);
   registry.register(ROOM_DELEGATION_COMPLETION_RETRY_JOB, async (job): Promise<JobHandlerResult> => {
-    const delegationId = stringValue(job.payload.delegation_id);
-    const childRunId = stringValue(job.payload.child_run_id);
+    const delegationId = nonBlankString(job.payload.delegation_id);
+    const childRunId = nonBlankString(job.payload.child_run_id);
     if (!delegationId || !childRunId) {
       throw new Error(`${ROOM_DELEGATION_COMPLETION_RETRY_JOB} requires delegation_id and child_run_id`);
     }
@@ -90,8 +91,4 @@ export function registerRoomDelegationCompletionRetryHandler(
     }
     return { delegation_id: delegationId, child_run_id: childRunId, status: "notified_or_already_current" };
   });
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }

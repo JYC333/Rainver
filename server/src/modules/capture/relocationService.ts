@@ -6,7 +6,7 @@ import { PgKnowledgeRepository } from "../knowledge/repository.js";
 import { noteBlocks, removeBlocks } from "../knowledge/noteBlockIds.js";
 import { withNoteWrites } from "../knowledge/noteWriter.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { resolveContentCreationContext } from "../access/creationContext.js";
 import { CaptureService, type CaptureDestination } from "./service.js";
 import {
@@ -254,7 +254,7 @@ async function noteState(db: Queryable, userId: string, capture: CaptureRow) {
   // The body is read as the caller alone, like the capture above: relocation
   // turns it into a copy other people read, and oversight is audit, not a
   // route to publish (SECURITY_AND_ACCESS_BOUNDARIES.md).
-  if (await contentDecisionFromDb(db, identity, "space_object", capture.note_id!, { includeOversight: false }) !== "full") {
+  if (await contentRowDecision(db, identity, "space_object", capture.note_id!, { includeOversight: false }) !== "full") {
     throw new HttpError(404, "Capture note not found");
   }
   const note = await new PgKnowledgeRepository(db).getNote(identity, capture.note_id!);

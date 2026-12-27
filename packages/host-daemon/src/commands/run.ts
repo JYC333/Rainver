@@ -48,13 +48,14 @@ import {
 } from "../execution.js";
 import { ReconnectableFrameSink } from "../reconnectableFrameSink.js";
 import { RunToolChannel } from "../runToolChannel.js";
+import { changeNativeAccount } from "../nativeAccounts.js";
 import { OWN_INSTALLATION, installTool, managedInstallationId, rollbackTool, uninstallTool } from "../tools.js";
 import { manageCli } from "../managedCli.js";
 import { invalidateOwnCopy } from "../ownCopies.js";
 import { updateOwnAntigravity, updateOwnTool } from "../ownToolUpdate.js";
 import { handleOrdinaryToolAction } from "../ordinaryTools.js";
 import { closeAllOrdinaryAccountSessions, closeOrdinaryAccountSession, handleOrdinaryAccountRequest, openOrdinaryAccountSession } from "../ordinaryToolAccounts.js";
-import { closeTerminalLoginSessions, loginSession, openLoginSession } from "../login.js";
+import { closeTerminalLoginSessions, loginSession, openLoginSession, refusedLoginExit } from "../login.js";
 import { refreshAmbientSessionCounts } from "../ambientCounts.js";
 import { browseAmbientSessions, countAmbientSessions, importAmbientSessions, sanitizeFailure, type AmbientImportRequest } from "../ambientSessions.js";
 import { FolderReadFrameError, performFolderRead, resolveFolderReadRequest } from "../folderRead.js";
@@ -409,9 +410,9 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
      * the request's failure frame instead of waiting out its timeout, and the
      * daemon is not ended by an unhandled rejection.
      */
-    const failRequest = (frame: FailableRequestFrame, error: unknown) => {
+    const failRequest = (frame: FailableRequestFrame, error: unknown, to: Pick<ReconnectableFrameSink, "send"> = sink) => {
       log(`${frame.type} ${frame.request_id} failed: ${errorMessage(error)}`);
-      sink.send(requestFailureFrame(frame, errorMessage(error)));
+      to.send(requestFailureFrame(frame, errorMessage(error)));
     };
     // Carried across reconnects so a reconnecting daemon's first hello
     // already names its runtimes rather than only git for one heartbeat.
@@ -713,7 +714,7 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
               log,
             );
             sink.send({ type: "command_result", request_id: frame.request_id, ...result });
-          })().catch((error) => failRequest(frame, error));
+          })().catch((error) => failRequest(frame, error, sink)); // A journaled command waits for its answer on this sink.
           return;
         }
         case "workspace_scope": {
@@ -870,6 +871,20 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
           })();
           return;
         }
+        case "native_account": {
+          const state = runtimeProbes?.find((probe) => probe.runtime_key === frame.runtime_key)?.state;
+          const credential = state?.credential_file && !state.path_bound_login ? state : null;
+          void changeNativeAccount(frame.runtime_key, frame.installation, frame.operation, credential).then((installation) => {
+            log(`account ${frame.operation.action} ${frame.runtime_key} ${installation}`);
+            clearRuntimeOptionsCache(frame.runtime_key, installation);
+            sendHeartbeat();
+            sink.send({ type: "tool_result", request_id: frame.request_id, ok: true, error: null, installation });
+          }, (error) => {
+            log(`account ${frame.operation.action} failed: ${sanitizeFailure(error)}`);
+            sink.send({ type: "tool_result", request_id: frame.request_id, ok: false, error: sanitizeFailure(error), installation: null });
+          });
+          return;
+        }
         case "managed_cli": {
           void withRuntimeKeyDrained(frame.runtime_key, TOOL_DRAIN_TIMEOUT_MS, () => manageCli(frame, log)).then(outcome => {
             clearRuntimeOptionsCache(frame.runtime_key, outcome.installation);
@@ -1016,7 +1031,7 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
             const message = error instanceof Error ? error.message : String(error);
             log(`login_open rejected: ${message}`);
             sink.send({ type: "login_output", session_id: frame.session_id, data: `${message}\n` });
-            sink.send({ type: "login_exit", session_id: frame.session_id, exit_code: -1, logged_in: null });
+            sink.send(refusedLoginExit(frame, message));
           }
           return;
         }

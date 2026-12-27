@@ -1,4 +1,4 @@
-import {pluginCorePorts} from './corePorts.js';
+import {pluginCorePorts,type NoteDraftPort} from './corePorts.js';
 import {sessionActor} from '../systemActions/operations/actor.js';
 import { z } from 'zod';
 import { OperationActorSchema, type RainverPlugin, type PluginOperationManifest } from '@rainver/protocol';
@@ -65,7 +65,7 @@ export function proposalApproval(manifest: PluginOperationManifest, operation: s
     }
   };
 }
-export function pluginProposalContributions(config: ServerConfig, plugin: RainverPlugin, background: PluginBackground) {
+export function pluginProposalContributions(config: ServerConfig, plugin: RainverPlugin, background: PluginBackground, draftPort: NoteDraftPort) {
   return (plugin.operationManifest!.proposalTypes ?? []).map(spec => {
     const payloadSchema = z.object({
       proposal_type: z.literal(spec.id),
@@ -86,7 +86,7 @@ export function pluginProposalContributions(config: ServerConfig, plugin: Rainve
         actor,
         ...(plugin.id === 'phd_application' && spec.id === 'plugin.phd_application.application.decide'
           && typeof (payload.input as {project_id?: unknown})?.project_id === 'string' ? {
-            core: pluginCorePorts(db, config, plugin.operationManifest!, sessionActor({
+            core: pluginCorePorts(draftPort, db, config, plugin.operationManifest!, sessionActor({
               spaceId: actor.space_id, userId: context.userId,
             }), 'non_sensitive', {kind: 'command', references: [], projectId: (payload.input as {project_id: string}).project_id}),
           } : {}),

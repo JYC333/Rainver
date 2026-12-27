@@ -1,0 +1,28 @@
+/* pdf.js's own page, text and link layers, in a layer below this app's unlayered rules. */
+@import "pdfjs-dist/legacy/web/pdf_viewer.css" layer(pdfjs);
+
+.rainver-pdf .pdfViewer { --page-margin: 0 auto 12px; --page-border: 0; padding-block: 12px; }
+.rainver-pdf .pdfViewer .page { box-shadow: var(--page-shadow); }
+.rainver-pdf [data-pressed]:focus-visible { outline: none; box-shadow: none; }
+.rainver-pdf .textLayer .highlight { --highlight-bg-color: var(--page-find); --highlight-selected-bg-color: var(--page-find-current); }
+.rainver-pdf .annotationLayer .linkAnnotation > a:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+/* In Firefox pdf.js colours a selection by a filter of what lies behind, in place of this tint, and it can stay invisible there. */
+.rainver-pdf .canvasWrapper .selection { backdrop-filter: none !important; background-color: color-mix(in srgb, var(--page-selection) 22%, transparent) !important; }
+/* A page is white in both themes, so its marks are the same in both (index.css). */
+.rainver-pdf-marks { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; pointer-events: none; mix-blend-mode: multiply; }
+.rainver-pdf-marks path { fill: var(--annotation-color); fill-opacity: 0.55; stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+.rainver-pdf-marks [data-selected] { fill-opacity: 0.85; stroke: var(--annotation-edge); }
+/* An area lies over a figure, which stays as it is. */
+.rainver-pdf-marks [data-area] { fill-opacity: 0.12; stroke: color-mix(in srgb, var(--annotation-color) 65%, var(--page-ink)); stroke-width: 2px; }
+.rainver-pdf-marks [data-area][data-selected] { fill-opacity: 0.3; stroke-width: 3px; }
+/* While an area is marked, every press belongs to it. */
+.rainver-pdf [data-selecting-area] { touch-action: none; user-select: none; -webkit-user-select: none; }
+.rainver-pdf [data-selecting-area] .page, .rainver-pdf [data-selecting-area] .page * { cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.rainver-pdf-area { position: absolute; z-index: 1; box-sizing: border-box; border: 2px solid var(--page-selection); background: color-mix(in srgb, var(--page-selection) 12%, transparent); pointer-events: none; }
+.rainver-pdf-area[data-corner] { width: 12px !important; height: 12px !important; border-radius: 9999px; background: var(--page); transform: translate(-50%, -50%); }
+.annotation-swatch { display: inline-block; border-radius: 9999px; border: 1px solid var(--muted-foreground); background: var(--annotation-color); }
+:is(.rainver-pdf-marks path, .annotation-swatch) { --annotation-color: var(--annotation-yellow); }
+:is(.rainver-pdf-marks path, .annotation-swatch)[data-color="red"] { --annotation-color: var(--annotation-red); }
+:is(.rainver-pdf-marks path, .annotation-swatch)[data-color="green"] { --annotation-color: var(--annotation-green); }
+:is(.rainver-pdf-marks path, .annotation-swatch)[data-color="blue"] { --annotation-color: var(--annotation-blue); }
+:is(.rainver-pdf-marks path, .annotation-swatch)[data-color="purple"] { --annotation-color: var(--annotation-purple); }

@@ -1,3 +1,4 @@
+import { installationText } from '../../lib/installationText'
 import { AgentNotesCard } from './AgentNotesCard'
 import { AutonomousResources, readResourceSelection } from './AutonomousResources'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
@@ -509,6 +510,7 @@ function AgentDetailContent() {
             agent={agent}
             version={version}
             profiles={runtimeProfiles}
+            hosts={hosts}
             runs={runs}
             proposals={proposals}
             canEditDefinition={canManage && !isAssistant && !definitionUnread}
@@ -1010,7 +1012,7 @@ function ModelTab({
         <p className="min-w-0 break-words text-xs text-muted-foreground rounded-md border border-border bg-muted/20 px-3 py-2 [overflow-wrap:anywhere]">
           Host{' '}
           <span className="font-mono [overflow-wrap:anywhere]">{selectedHost.name}</span> using installation{' '}
-          <span className="font-mono [overflow-wrap:anywhere]">{selectedProfile.runtime_installation}</span>. Only the host owner can trigger this specialist from a Room.
+          <span className="font-mono [overflow-wrap:anywhere]">{installationText(selectedProfile.runtime_installation, selectedHost.capabilities_json?.installations?.[selectedProfile.runtime_key]?.find(copy => copy.id === selectedProfile.runtime_installation)?.native_account?.label)}</span>. Only the host owner can trigger this specialist from a Room.
         </p>
       )}
       {selectedHost?.kind === 'server' && (

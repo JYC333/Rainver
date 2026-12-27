@@ -4,6 +4,7 @@ import { PgKnowledgeRepository } from "../knowledge/repository.js";
 import { HttpError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { getDbPool } from "../../db/pool.js";
 import type { ServerConfig } from "../../config.js";
+import { optionalString } from "../routeUtils/values.js";
 
 export type CaptureDestination =
   | "object_marginalia"
@@ -75,8 +76,8 @@ export class CaptureService {
    * source first could lose it outright.
    */
   async captureWithin(client: Queryable, input: CaptureInput): Promise<CaptureResult> {
-    const projectId = normalizedId(input.projectId);
-    const targetId = normalizedId(input.targetId);
+    const projectId = optionalString(input.projectId);
+    const targetId = optionalString(input.targetId);
     if (input.destination !== "personal_inbox" && !projectId) {
       throw new HttpError(422, "project_id is required for a Project destination");
     }
@@ -174,9 +175,4 @@ export class CaptureService {
       };
     }
   }
-}
-
-function normalizedId(value: string | null | undefined): string | null {
-  const id = typeof value === "string" ? value.trim() : "";
-  return id || null;
 }

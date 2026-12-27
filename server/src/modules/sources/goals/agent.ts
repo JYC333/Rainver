@@ -11,7 +11,7 @@ import {createManagedExecutionPolicy} from '../../policy/managedExecutionPolicy.
 import {withQueryableTransaction,HttpError,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
 import {PgRunRepository} from '../../runs/repository.js';
 import {conversationInheritance,persistConversationInheritance,type ConversationInheritance} from '../../runs/contextTaint.js';
-import {isolatingSensitiveReads} from '../../runs/sensitiveRuntimeProfile.js';
+import {isolatingSensitiveReads} from '../../runs/sensitiveReadIsolation.js';
 import type {ContentVisibility} from '../../access/contentAccessTypes.js';
 import {PgJobQueueRepository} from '../../jobs/repository.js';
 import {requireGoal,activeGoalIntent} from './access.js';

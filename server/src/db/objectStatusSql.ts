@@ -66,20 +66,16 @@ export function objectStatusSql(suffix = "st"): string {
 }
 
 /**
- * The same value as {@link objectStatusSql}, expressed as correlated scalar
- * subqueries so it can be dropped into an existing query without touching its
- * `FROM` clause. Prefer this when a predicate needs the status but the query
- * shape is not yours to change — for example a shared clause helper applied to
- * several different aliases in one statement. Each subquery is a primary-key
- * lookup on the extension table.
+ * The same value as {@link objectStatusSql} for one row, without touching the query's `FROM` clause: the database function
+ * `space_object_status`, planned as part of the statement. Prefer this when a predicate needs the status but the query
+ * shape is not yours to change — for example a shared clause helper applied to several different aliases in one statement.
  */
 export function objectStatusScalarSql(objectAlias: string): string {
   assertSqlIdentifier(objectAlias, "alias");
-  const lookups = statusSources().map(
-    ({ table, alias, column }) =>
-      `(SELECT ${alias}.${column} FROM ${table} ${alias}`
-      + ` WHERE ${alias}.object_id = ${objectAlias}.id`
-      + ` AND ${alias}.space_id = ${objectAlias}.space_id)`,
-  );
-  return `COALESCE(${lookups.join(", ")})`;
+  return `(SELECT object_status.status FROM space_object_status(${objectAlias}.space_id, ${objectAlias}.id) object_status)`;
 }
+
+/** The body of that function (`composition/accessRuleFunctions.ts`): a primary-key lookup on each extension table, up to the one that has the object. */
+export const objectStatusRuleSql = (space: string, object: string): string =>
+  `SELECT COALESCE(${statusSources().map(({ table, alias, column }) =>
+    `(SELECT ${alias}.${column} FROM ${table} ${alias} WHERE ${alias}.object_id = ${object} AND ${alias}.space_id = ${space})`).join(", ")})`;

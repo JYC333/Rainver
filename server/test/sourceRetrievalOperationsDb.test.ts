@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {waitForBlockedBy} from './support/lockWait.js';
 import {performJobEffect} from '../src/modules/jobs/effectAuthority.js';
 import {randomUUID} from 'node:crypto';
@@ -7,7 +8,7 @@ import {resetTables} from './support/resetTables.js';
 import {seedSpaceOwnerProject,seedSpaceMember} from './support/domainSeeds.js';
 import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {loadConfig} from '../src/config.js';
@@ -27,7 +28,7 @@ async function runJob(id:string){
   const result=await registry.dispatch(envelope);
   // A repeated delivery under the same live claim replays the stored outcome without searching again.
   expect(await registry.dispatch(envelope)).toEqual(result);
-  await new PgJobQueueRepository(db.pool).completeJob(id,result,'test');
+  await new PgJobQueueRepository(db.pool, settleRunBehindJob).completeJob(id,result,'test');
   return {result,envelope,registry};
 }
 
@@ -43,11 +44,21 @@ beforeEach(async()=>{
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
 
-it('reindex rebuilds the projection and its embedding intent in one command; only owners/admins may run it',async()=>{
+/** Lets the waiting rebuild run, and returns its result. */
+async function runRebuild(){
+  const {buildJobHandlerRegistry}=await import('../src/composition/jobsWorker.js'),{JobWorker}=await import('../src/modules/jobs/worker.js');
+  const ran=await new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),buildJobHandlerRegistry(config()),'test',['source_retrieval_reindex']).processOne();
+  expect(ran.status).toBe('completed');
+  return (await rows('SELECT result_json FROM jobs WHERE id=$1',[(ran as {job_id:string}).job_id]))[0].result_json;
+}
+async function rebuild(){expect((await post('retrieval/reindex',{})).statusCode).toBe(202);return runRebuild();}
+
+it('reindex queues a rebuild of the projection, which queues the embedding when it is done; only owners/admins may ask for it',async()=>{
   const key=randomUUID(),done=await post('retrieval/reindex',{},key);
-  expect(done.statusCode,done.body).toBe(200);
-  const receipt=done.json().data;expect(receipt.space_id).toBe(space);expect(receipt.embedding_backfill_job_id).toBeTruthy();
-  expect(await rows("SELECT id FROM jobs WHERE id=$1 AND job_type='retrieval_embedding_backfill'",[receipt.embedding_backfill_job_id])).toHaveLength(1);
+  expect(done.statusCode,done.body).toBe(202);
+  const receipt=done.json().data;expect(receipt).toEqual({id:receipt.job_id,space_id:space,job_id:expect.any(String),status:'pending'});
+  const result=await runRebuild();expect(result.reindexed).toEqual({source_item:1});
+  expect(await rows("SELECT id FROM jobs WHERE id=$1 AND job_type='retrieval_embedding_backfill'",[result.embedding_backfill_job_id])).toHaveLength(1);
   expect((await post('retrieval/reindex',{},key)).json()).toEqual(done.json());
   expect((await post('retrieval/reindex',{},null)).statusCode).toBe(422);
   const member=randomUUID();await seedSpaceMember(db.pool,{space,user:member,role:'member'});
@@ -56,7 +67,7 @@ it('reindex rebuilds the projection and its embedding intent in one command; onl
 });
 
 it('search is a single-attempt Job; its result leaves only through the Source reader, under current access',async()=>{
-  expect((await post('retrieval/reindex',{})).statusCode).toBe(200);
+  await rebuild();
   const bad=await post('retrieval/search',{query:'quantum',object_types:['note']});
   expect(bad.statusCode).toBe(422);expect(bad.json().error.message).toBe('source retrieval only supports source_item and extracted_evidence');
   const queued=await post('retrieval/search',{query:'quantum lattice',mode:'lexical'});
@@ -71,7 +82,7 @@ it('search is a single-attempt Job; its result leaves only through the Source re
   expect(view.status).toBe('completed');expect(view.withheld).toBe(0);
   expect(view.result.items.map((h:{object_id:string})=>h.object_id)).toContain(item);
   // The general Jobs reader never becomes a second content channel.
-  expect(jobToOut((await new PgJobQueueRepository(db.pool).getJob(jobId))!).result).toBeNull();
+  expect(jobToOut((await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(jobId))!).result).toBeNull();
   // After completion the old envelope holds no claim: it neither searches again nor rewrites the receipt.
   const stored=(await rows('SELECT result_json FROM jobs WHERE id=$1',[jobId]))[0].result_json;
   await expect(registry.dispatch(envelope)).rejects.toThrow('no longer owns execution');
@@ -98,11 +109,11 @@ it('query preview spends its quota at admission with the intent, freezes no secr
 });
 
 it('a stored search or brief leaves only through the canonical retrieval gate: an archived Connection withholds its hits, and a brief built on them loses its answer and model findings',async()=>{
-  expect((await post('retrieval/reindex',{})).statusCode).toBe(200);
+  await rebuild();
   const search=(await post('retrieval/search',{query:'quantum lattice',mode:'lexical'})).json().data.job_id as string;
   await runJob(search);
   // A completed brief request whose stored result rests on the same Source item.
-  const queue=new PgJobQueueRepository(db.pool);
+  const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const brief=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{kind:'brief',user_id:owner,request:{query:'quantum'}}});
   await claimJobForHandler(db.pool,brief.id);
   const cited={object_type:'source_item',object_id:item,title:'Quantum lattice survey'};
@@ -121,7 +132,7 @@ it('a stored search or brief leaves only through the canonical retrieval gate: a
 
 it('the Source dispatch fence holds the queue claim: a reclaimed Job never starts external work, and a claim lost during it neither writes a receipt nor repeats the work',async()=>{
   const {executeSourceDispatch,SourceDispatchLeaseLost}=await import('../src/modules/sources/sourceDispatchExecution.js');
-  const queue=new PgJobQueueRepository(db.pool),stale=()=>queue.reclaimStuckJobs(600,new Date(Date.now()+3_600_000));
+  const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),stale=()=>queue.reclaimStuckJobs(600,new Date(Date.now()+3_600_000));
   const claim=async(worker:string)=>{const job=(await queue.claimNext(worker,['source_retrieval_request']))!;expect(await queue.startJob(job.id,worker)).toBe(true);return {job_id:job.id,space_id:job.space_id,user_id:job.user_id,job_type:job.job_type,attempts:job.attempts,max_attempts:job.max_attempts,worker_id:worker,payload:job.payload_json??{}};};
   const result=async(id:string)=>(await rows('SELECT status,result_json FROM jobs WHERE id=$1',[id]))[0];
   let effects=0;
@@ -146,7 +157,7 @@ it('the Source dispatch fence holds the queue claim: a reclaimed Job never start
 it('releases a stored result only after canonical recheck and B11 commit; revocation waits for that same transaction',async()=>{
  const other=randomUUID();await seedSpaceMember(db.pool,{space,user:other,role:'member'});
  await db.pool.query('UPDATE source_items SET owner_user_id=$2 WHERE id=$1',[item,other]);
- expect((await post('retrieval/reindex',{})).statusCode).toBe(200);
+ await rebuild();
  const job=(await post('retrieval/search',{query:'quantum lattice',mode:'lexical'})).json().data.job_id;
  await runJob(job);
  await db.pool.query('DELETE FROM content_access_logs');
@@ -168,7 +179,7 @@ it('releases a stored result only after canonical recheck and B11 commit; revoca
 
 for(const end of ['cancel','reclaim'] as const)it(`start CAS then asynchronous preparation stalls: ${end} revokes the actual effect credential`,async()=>{
  const {executeSourceDispatch,SourceDispatchLeaseLost}=await import('../src/modules/sources/sourceDispatchExecution.js');
- const queue=new PgJobQueueRepository(db.pool);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
  const job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{}});
  const envelope=await claimJobForHandler(db.pool,job.id);
  let resume!:()=>void,entered!:()=>void;const gate=new Promise<void>(r=>{resume=r;}),ready=new Promise<void>(r=>{entered=r;});let effects=0;
@@ -185,7 +196,7 @@ it('the Source network boundary consumes the claim after DNS/header/quota prepar
  const {fetchGuarded}=await import('../src/modules/sources/outboundUrlSafety.js');
  const {startMockUpstream}=await import('./support/mockUpstream.js');
  const {fixtureServerGuard}=await import('./support/outboundGuard.js');
- const upstream=await startMockUpstream(),queue=new PgJobQueueRepository(db.pool);
+ const upstream=await startMockUpstream(),queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);
  const job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{}}),envelope=await claimJobForHandler(db.pool,job.id);
  try{
   const result=executeSourceDispatch(db.pool,envelope,()=>fetchGuarded({url:upstream.baseUrl,maxDownloadBytes:1024,beforeSend:async()=>{
@@ -202,9 +213,9 @@ it('multi-Source release uses one ordered closure for reversed hit orders and li
  await db.pool.query(`INSERT INTO source_items(id,space_id,owner_user_id,visibility,access_level,connection_id,item_type,title,excerpt,first_seen_at,last_seen_at,content_state,retention_policy,created_at,updated_at) SELECT $2,space_id,owner_user_id,visibility,access_level,$3,item_type,'Quantum second','Second excerpt',first_seen_at,last_seen_at,content_state,retention_policy,created_at,updated_at FROM source_items WHERE id=$1`,[item,secondItem,secondConnection]);
  await db.pool.query(`INSERT INTO source_snapshots(id,space_id,owner_user_id,connection_id,source_item_id,snapshot_type,capture_method,trust_level,captured_at,created_at,updated_at) VALUES($1,$2,$3,$4,$5,'metadata','manual','normal',now(),now(),now())`,[snapshot,space,owner,secondConnection,secondItem]);
  await db.pool.query(`INSERT INTO extracted_evidence(id,space_id,owner_user_id,source_item_id,source_snapshot_id,evidence_type,title,trust_level,extraction_method,status,created_at,updated_at) VALUES($1,$2,$3,$4,$5,'excerpt','Quantum evidence','normal','manual','candidate',now(),now())`,[evidence,space,owner,item,snapshot]);
- expect((await post('retrieval/reindex',{})).statusCode).toBe(200);
+ await rebuild();
  const refs=[{object_type:'source_item',object_id:secondItem},{object_type:'extracted_evidence',object_id:evidence},{object_type:'source_item',object_id:item}];
- const queue=new PgJobQueueRepository(db.pool),ids:string[]=[];
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),ids:string[]=[];
  for(const hits of [refs,[...refs].reverse()]){
   const job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,payload:{kind:'search'}});await claimJobForHandler(db.pool,job.id);await queue.completeJob(job.id,{items:hits},'test');ids.push(job.id);
  }
@@ -223,7 +234,7 @@ it('Host capacity waiting carries the Source credential to actual launch; reclai
  const registry=new HostConnectionRegistry(),sent:Record<string,unknown>[]=[];
  registry.registerConnection('host-test',{send:frame=>{sent.push(frame as Record<string,unknown>);},close:()=>undefined});
  const occupying=registry.dispatchLaunch('host-test','occupying',{argv:['fixture']},undefined,undefined,undefined,1);
- const queue=new PgJobQueueRepository(db.pool),job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{}}),env=await claimJobForHandler(db.pool,job.id);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{}}),env=await claimJobForHandler(db.pool,job.id);
  const work=executeSourceDispatch(db.pool,env,async()=>await registry.dispatchLaunch('host-test','late',{argv:['fixture']},undefined,undefined,undefined,1) as unknown as Record<string,unknown>);
  const outcome=work.then(()=>null,e=>e);
  // Allow the start CAS to finish; the Host queue has no DB writes of its own.
@@ -235,7 +246,7 @@ it('Host capacity waiting carries the Source credential to actual launch; reclai
 
 it('a stale Source credential cannot transfer execution to a new durable Job',async()=>{
  const {executeSourceDispatch}=await import('../src/modules/sources/sourceDispatchExecution.js');
- const queue=new PgJobQueueRepository(db.pool),job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{}}),env=await claimJobForHandler(db.pool,job.id);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{}}),env=await claimJobForHandler(db.pool,job.id);
  const work=executeSourceDispatch(db.pool,env,async()=>{
   await queue.reclaimStuckJobs(600,new Date(Date.now()+3600000));
   await queue.enqueue({job_type:'agent_run',space_id:space,user_id:owner,payload:{run_id:'never-queued'}});return {};
@@ -251,7 +262,7 @@ for(const kind of ['embedding','rerank','chat'] as const)it(`provider ${kind} co
  const {executeSourceDispatch}=await import('../src/modules/sources/sourceDispatchExecution.js');
  const {vi}=await import('vitest');
  const root=await mkdtemp(join(tmpdir(),'source-effect-provider-')),cfg={...config(),rainverHome:root};let requests=0,targets=0;
- const queue=new PgJobQueueRepository(db.pool),job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{}}),env=await claimJobForHandler(db.pool,job.id);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),job=await queue.enqueue({job_type:'source_retrieval_request',space_id:space,user_id:owner,max_attempts:1,payload:{}}),env=await claimJobForHandler(db.pool,job.id);
  try{
   const provider=await seedTestModelProvider(db.pool,{space,owner,config:cfg});
   // Rerank's commodity endpoint is explicit; the other two use OpenAI shapes.

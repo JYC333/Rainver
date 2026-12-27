@@ -6,6 +6,7 @@ import { InquiryProblemEngineService } from "./problemEngineService.js";
 import { InquiryTaskAssociationService, TASK_THREAD_PAGE } from "./taskAssociations.js";
 import { assertProjectReadable, canWriteProject } from "../projects/access.js";
 import { listWorkspaceThreads, WORKSPACE_THREAD_PAGE } from "./workspaceThreads.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 const iterations = (db: Queryable) => new InquiryIterationService(db);
 const project = (params: Record<string, string | undefined>) => requiredString(params.projectId, "project_id");
@@ -22,18 +23,16 @@ const linkOf = (task: unknown, thread: unknown) => typeof task === "string" && t
 const threadRow = (type: string) => (row: unknown): Array<ReadPointer | null> => [threadOf(row, "thread_id"), pointerAt(type, row)];
 const threads = "/api/v1/projects/:projectId/inquiry/threads";
 
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-
 /**
  * What a problem summary delivers beyond its Thread: the step in focus and
  * the closeout the round started from, whether or not they are on this page.
  * A summary without its round start cannot be attributed.
  */
 function summaryPointers(summary: unknown, threadId: ReadPointer | null): Array<ReadPointer | null> {
-  const value = record(summary);
+  const value = optionalObject(summary);
   if (!value) return [];
-  const start = record(value.round_start_ref);
-  const focus = record(value.current_focus);
+  const start = optionalObject(value.round_start_ref);
+  const focus = optionalObject(value.current_focus);
   return [
     start?.kind === "round_closeout" ? pointerAt("inquiry_round_closeout", start) : start?.kind === "thread" ? threadId : null,
     ...(focus ? [pointerAt("inquiry_step", focus, "step_id")] : []),
@@ -51,14 +50,14 @@ const REFERENCE_KINDS = new Set(["note", "inquiry_thread", "task", "artifact"]);
  * attributed.
  */
 function referencePointers(row: unknown, key: "steps" | "closeouts"): Array<ReadPointer | null> {
-  const items = record(row)?.[key];
+  const items = optionalObject(row)?.[key];
   if (!Array.isArray(items)) return [];
   return items.flatMap(item => {
-    const refs = record(item)?.[key === "steps" ? "context_refs" : "input_refs"];
+    const refs = optionalObject(item)?.[key === "steps" ? "context_refs" : "input_refs"];
     if (refs === undefined || refs === null) return [];
     if (!Array.isArray(refs)) return [null];
     return refs.map(entry => {
-      const ref = key === "steps" ? record(record(entry)?.ref) : record(entry);
+      const ref = key === "steps" ? optionalObject(optionalObject(entry)?.ref) : optionalObject(entry);
       return ref && typeof ref.type === "string" && REFERENCE_KINDS.has(ref.type) ? pointerAt(ref.type, ref) : null;
     });
   });
@@ -66,11 +65,11 @@ function referencePointers(row: unknown, key: "steps" | "closeouts"): Array<Read
 
 /** The objects an Iteration's own `input_refs_json` names (`{ type, id }`); a reference of another kind cannot be attributed. */
 function iterationReferences(row: unknown): Array<ReadPointer | null> {
-  const refs = record(row)?.input_refs_json;
+  const refs = optionalObject(row)?.input_refs_json;
   if (refs === undefined || refs === null) return [];
   if (!Array.isArray(refs)) return [null];
   return refs.map(entry => {
-    const ref = record(entry);
+    const ref = optionalObject(entry);
     return ref && typeof ref.type === "string" && REFERENCE_KINDS.has(ref.type) ? pointerAt(ref.type, ref) : null;
   });
 }
@@ -82,7 +81,7 @@ function iterationReferences(row: unknown): Array<ReadPointer | null> {
  * cannot be attributed.
  */
 function stepLinks(item: unknown): Array<ReadPointer | null> {
-  const value = record(item);
+  const value = optionalObject(item);
   const kind = typeof value?.target_ref_kind === "string" && value.target_ref_kind ? value.target_ref_kind : null;
   return [
     ...optionalPointer("inquiry_iteration", value, "iteration_id"),
@@ -90,7 +89,7 @@ function stepLinks(item: unknown): Array<ReadPointer | null> {
   ];
 }
 const linksOf = (row: unknown, key: "steps" | "closeouts") => {
-  const items = record(row)?.[key];
+  const items = optionalObject(row)?.[key];
   return Array.isArray(items) ? items.flatMap(stepLinks) : [];
 };
 /** One step row of a Thread's history: the Thread, the step and what it names. */
@@ -114,7 +113,7 @@ export const inquiryPersonReads = {
       ...pointersOf("object_relation", row, "note_links"),
       ...pointersOf("note", row, "note_links", "note_object_id"),
       ...pointersOf("decision_case", row, "decision_cases"),
-      ...summaryPointers(record(row)?.problem_summary, threadOf(row)),
+      ...summaryPointers(optionalObject(row)?.problem_summary, threadOf(row)),
     ],
     read: (service, identity, { params }) => service.getThread(
       identity, requiredString(params.projectId, "project_id"), requiredString(params.threadId, "thread_id"),

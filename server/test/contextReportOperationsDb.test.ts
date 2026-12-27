@@ -1,3 +1,5 @@
+import { withQueryableTransaction } from "../src/modules/routeUtils/common.js";
+import { withheldContextReport } from "../src/modules/retrieval/contextReports.js";
 import {releaseContextReport} from '../src/modules/retrieval/contextReports.js';
 import {MemoryMaintenanceJobCreateRequestSchema} from '@rainver/protocol';
 import {randomUUID} from 'node:crypto';
@@ -12,12 +14,12 @@ import {memoryModule} from '../src/modules/memory/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {artifactsModule} from '../src/modules/artifacts/index.js';
 import {contextOpsModule} from '../src/modules/contextOps/index.js';
-import {assertArtifactReadable} from '../src/modules/reader/repository.js';
+import { assertArtifactReadable } from "../src/modules/reader/documentAccess.js";
 import {createClaimCandidatePacketFromArtifacts} from '../src/modules/knowledge/claimCandidatePackets.js';
 import {insertArtifactRow} from '../src/modules/artifacts/reviewArtifactWriter.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {proposalsModule,__setProposalIdentityForTests} from '../src/modules/proposals/index.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 
 
 import {registerContentRetrievalJob} from '../src/modules/retrieval/contentRequests.js';
@@ -424,5 +426,48 @@ describe('report poll release applies the canonical Source policy gate',()=>{
   await row(a,b);await row(b,a);
   expect(await contentDecisionFromDb(db.pool,identity(),'artifact',a)).toBe('deny');
   expect((await app.inject({method:'GET',url:'/api/v1/artifacts/'+b})).json()).toMatchObject({metadata_json:null});
+ });
+ it('keeps oversight out of references and nested reports released as the person',async()=>{
+  const other=randomUUID();
+  await seedSpaceMember(db.pool,{space,user:other});
+  await db.pool.query("UPDATE spaces SET oversight_mode='full' WHERE id=$1",[space]);
+  const artifact=async(user:string,type:string,metadata:Record<string,unknown>)=>insertArtifactRow(db.pool,{
+   spaceId:space,ownerUserId:user,artifactType:type,title:'Private report dependency',content:'{}',
+   metadata,canonicalFormat:'test.v1',visibility:'private',
+  });
+  const metadata=(children:string[])=>({review_scope:'private',decisions:[],evidence_artifacts:children.map(artifact_id=>({artifact_id}))});
+  const privateRef=await artifact(other,'summary',{});
+  const privateReport=await artifact(other,'retrieval_calibration_decision',metadata([]));
+  const ownNested=await artifact(owner,'retrieval_calibration_decision',metadata([privateRef]));
+  for(const ref of [privateRef,privateReport,ownNested]){
+   const own=await artifact(owner,'retrieval_calibration_decision',metadata([ref]));
+   expect(await contentDecisionFromDb(db.pool,identity(),'artifact',own)).toBe('full');
+   expect(await contentDecisionFromDb(db.pool,identity(),'artifact',own,{includeOversight:false})).toBe('deny');
+  }
+ });
+ it('rechecks a shared descendant per branch and fails closed beyond the report depth limit',async()=>{
+  async function report(children: readonly string[]): Promise<string> {
+   const id = randomUUID();
+   await insertArtifactRow(db.pool,{
+    id,spaceId:space,ownerUserId:owner,artifactType:'retrieval_calibration_decision',
+    title:'Calibration',content:'{}',
+    metadata:{review_scope:'private',decisions:[],evidence_artifacts:children.map(artifact_id=>({artifact_id}))},
+    canonicalFormat:'retrieval_calibration_decision.v1',visibility:'private',runId:null,createdAt:new Date().toISOString(),
+   });
+   return id;
+  }
+  const shared = await report([]);
+  const left = await report([shared]);
+  const right = await report([shared]);
+  let root = await report([left,right]);
+  for(let depth=3;depth<7;depth++) root=await report([root]);
+  const atSeven = root;
+  root = await report([root]);
+  expect(await contentDecisionFromDb(db.pool,identity(),'artifact',root)).toBe('full');
+  expect(await contentDecisionFromDb(db.pool,identity(),'artifact',await report([root]))).toBe('deny');
+  const unsaved=(child:string)=>withQueryableTransaction(db.pool,tx=>withheldContextReport(
+   tx,identity(),'knowledge.eval.calibration.record',{}, {evidence_artifacts:[{artifact_id:child}]},null));
+  expect(await unsaved(root)).toBe(1);
+  expect(await unsaved(atSeven)).toBe(0);
  });
 });

@@ -1,17 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTestDatabase } from './support/testDatabase.js';
 import { resetTables } from './support/resetTables.js';
 import { seedSpaceOwnerProject } from './support/domainSeeds.js';
-import { seedAttentionRun } from './support/agentAttentionSeeds.js';
+import { seedAttentionRun, seedFailedTurns, seedReplies } from './support/agentAttentionSeeds.js';
 import { waitForBlockedBy } from './support/lockWait.js';
-import { AgentAttentionStreamFrameSchema, AgentWorkItemSchema, type AgentWorkItem } from '@rainver/protocol';
+import type { Queryable } from '../src/modules/routeUtils/common.js';
+import { AgentAttentionPageSchema, AgentAttentionQuerySchema, AgentAttentionStreamFrameSchema, AgentWorkItemSchema, ATTENTION_CONVERSATIONS_HEADER, ATTENTION_OUTLINE_HEADER, type AgentWorkItem } from '@rainver/protocol';
 import { buildModuleServer } from './support/moduleServer.js';
 import { streamingModule } from '../src/modules/streaming/index.js';
 import { agentAttentionModule } from '../src/modules/agentAttention/index.js';
 import { loadConfig } from '../src/config.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { attentionBaseline, acquireAttentionSnapshotCache, readAttentionSnapshot } from '../src/modules/agentAttention/snapshot.js';
+import { acquireAttentionSnapshotCache } from '../src/modules/agentAttention/viewerProjections.js';
+import { attentionBaseline, readAttentionPage, readAttentionSnapshot, readAttentionTurn } from '../src/modules/agentAttention/snapshot.js';
+import { AgentAttentionRepository } from '../src/modules/agentAttention/repository.js';
 import { attentionFrame } from '../src/modules/streaming/agentAttentionStream.js';
 import { changeReadState, loadWorks, recordViews } from '../src/modules/agentAttention/readStateService.js';
 afterEach(() => __setAuthIdentityForTests(null));
@@ -52,9 +55,169 @@ describe('global Agent Attention snapshot', () => {
       const next = await readAttentionSnapshot(db.pool, user, baseline, a.cache);
       expect(next.page.items).toEqual([]);
     } finally { a.release(); b.release(); }
-    const later = acquireAttentionSnapshotCache(db.pool, user);
-    expect(later.cache).not.toBe(a.cache);
-    later.release();
+  });
+  it('keeps the projection for a reader who comes back, and has the database confirm it again before showing anything', async () => {
+    const run = await seedAttentionRun(db.pool, { space, owner: user });
+    const baseline = await attentionBaseline(db.pool, user);
+    const open = async (check: (read: () => ReturnType<typeof readAttentionSnapshot>) => Promise<void>) => {
+      const reader = acquireAttentionSnapshotCache(db.pool, user);
+      try { await check(() => readAttentionSnapshot(db.pool, user, baseline, reader.cache)); } finally { reader.release(); }
+      return reader.cache;
+    };
+    const first = await open(async read => { expect((await read()).page.items.map(item => item.identity.source_id)).toEqual([run]); });
+    const kept = first.current;
+    const builds = vi.spyOn(AgentAttentionRepository.prototype, 'facts');
+    try {
+      expect(await open(async read => { await read(); })).toBe(first);
+      expect(first.current).toBe(kept);
+      expect(builds).not.toHaveBeenCalled();
+      // While nobody looks a Run moves, then access ends: whoever comes back reads neither the old state nor the old rows.
+      await db.pool.query("UPDATE runs SET status='running' WHERE id=$1", [run]);
+      await open(async read => { expect((await read()).page.items[0]).toMatchObject({ group: 'working' }); });
+      expect(builds.mock.calls.map(([, , , options]) => options?.selectedRunIds)).toEqual([[run]]);
+      await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+      await open(async read => {
+        const { page, signals, unread_count } = await read();
+        expect([page.items, page.conversations, signals.size, unread_count]).toEqual([[], [], 0, 0]);
+      });
+    } finally { builds.mockRestore(); }
+  });
+
+  it('keeps a projection restored from its durable summary as well, for exactly the state it was stored in', async () => {
+    const run = await seedAttentionRun(db.pool, { space, owner: user });
+    // A cache of its own, so that this state is stored whatever this process stored for the person a moment ago.
+    const baseline = await attentionBaseline(db.pool, user), built = await readAttentionSnapshot(db.pool, user, baseline, {});
+    const builds = vi.spyOn(AgentAttentionRepository.prototype, 'facts');
+    // Projections are keyed by pool identity. Give each restart a fresh key while
+    // running every transaction on the fixture and counting only this reader's queries.
+    const restart = async (check: (server: { open: () => ReturnType<typeof readAttentionSnapshot>; pool: Queryable; summaries: () => number }) => Promise<void>) => {
+      let reads = 0;
+      const pool = {
+        query: db.pool.query.bind(db.pool),
+        async connect() {
+          const client = await db.pool.connect();
+          return {
+            query(sql: string, params?: unknown[]) {
+              if (sql.includes('FROM agent_attention_work_summaries')) reads++;
+              return client.query(sql, params);
+            },
+            release: () => client.release(),
+          };
+        },
+      };
+      try {
+        await check({ pool, summaries: () => reads, open: () => readAttentionSnapshot(pool, user, baseline) });
+      } finally { builds.mockClear(); }
+    };
+    const shown = ({ page, version, unread_count }: typeof built) => ({ items: page.items, conversations: page.conversations, counts: page.counts, version, unread_count });
+    try {
+      // Hit, left, and back: read from the database once, and the works themselves never.
+      await restart(async ({ open, summaries }) => {
+        const first = await open();
+        expect(shown(first)).toEqual(shown(built));
+        expect(shown(await open())).toEqual(shown(first));
+        expect(shown(await open())).toEqual(shown(first));
+        expect([summaries(), builds.mock.calls.length]).toEqual([1, 0]);
+      });
+      // It has no history: that is read from the works, and what was read then serves both.
+      await restart(async ({ open, pool }) => {
+        const first = await open();
+        const history = await readAttentionPage(pool, user, AgentAttentionQuerySchema.parse({ view: 'history' }));
+        expect(history.items.map(item => item.identity.source_id)).toEqual([run]);
+        expect(builds).toHaveBeenCalledTimes(1);
+        expect(shown(await open())).toEqual(shown(first));
+        expect(builds).toHaveBeenCalledTimes(1);
+      });
+      // Anything that changed while nobody looked is read, once; after that only the change is.
+      await restart(async ({ open }) => {
+        await open();
+        await db.pool.query("UPDATE runs SET status='running' WHERE id=$1", [run]);
+        expect((await open()).page.items[0]).toMatchObject({ group: 'working' });
+        expect(builds.mock.calls.map(([, , , options]) => options?.selectedRunIds)).toEqual([undefined]);
+        await db.pool.query("UPDATE runs SET status='succeeded' WHERE id=$1", [run]);
+        expect((await open()).page.items[0]).toMatchObject({ group: 'recently_finished' });
+        expect(builds.mock.calls.map(([, , , options]) => options?.selectedRunIds)).toEqual([undefined, [run]]);
+      });
+      // Another process stored a state this one has not seen: its summary is taken instead of all the works.
+      const elsewhere = () => readAttentionSnapshot(db.pool, user, baseline, {});
+      await elsewhere();
+      await restart(async ({ open, summaries }) => {
+        await open();
+        await db.pool.query("UPDATE runs SET status='running' WHERE id=$1", [run]);
+        await elsewhere();
+        builds.mockClear();
+        expect((await open()).page.items[0]).toMatchObject({ group: 'working' });
+        expect([summaries(), builds.mock.calls.length]).toEqual([2, 0]);
+      });
+      // Access that ended while nobody looked shows nothing of it.
+      await restart(async ({ open }) => {
+        expect((await open()).page.items).toHaveLength(1);
+        await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+        const { page, signals, unread_count } = await open();
+        expect([page.items, page.conversations, signals.size, unread_count]).toEqual([[], [], 0, 0]);
+      });
+    } finally { builds.mockRestore(); }
+  });
+
+  it('checks an unchanged projection with one statement, and shares one read among connections waiting for the same turn', async () => {
+    const run = await seedAttentionRun(db.pool, { space, owner: user, status: 'running' });
+    const baseline = await attentionBaseline(db.pool, user);
+    const reader = acquireAttentionSnapshotCache(db.pool, user);
+    try {
+      const first = await readAttentionSnapshot(db.pool, user, baseline, reader.cache);
+      const direct = vi.spyOn(db.pool, 'query'), checkedOut = vi.spyOn(db.pool, 'connect');
+      const quiet = await readAttentionSnapshot(db.pool, user, baseline, reader.cache);
+      expect([quiet.version, quiet.page.items]).toEqual([first.version, first.page.items]);
+      expect(direct).toHaveBeenCalledTimes(1);
+      const [one, two] = await Promise.all([1, 1].map(turn => readAttentionTurn(db.pool, user, baseline, reader.cache, turn)));
+      expect(one).toBe(two);
+      // A connection that comes later in the same turn is answered from it; the next turn reads again.
+      expect(await readAttentionTurn(db.pool, user, baseline, reader.cache, 1)).toBe(one);
+      expect(direct).toHaveBeenCalledTimes(2);
+      await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1", [run]);
+      direct.mockClear(); checkedOut.mockClear();
+      expect((await readAttentionTurn(db.pool, user, baseline, reader.cache, 2)).version).not.toBe(first.version);
+      expect(checkedOut).toHaveBeenCalled();
+    } finally { vi.restoreAllMocks(); reader.release(); }
+  });
+
+  it('has who comes back to a kept projection judged again, never answered from a turn read before they left', async () => {
+    const run = await seedAttentionRun(db.pool, { space, owner: user });
+    const baseline = await attentionBaseline(db.pool, user);
+    // The same turn number throughout: as far as the numbers go, each of these is still the turn read first.
+    const turn = async () => {
+      const reader = acquireAttentionSnapshotCache(db.pool, user);
+      try { return { cache: reader.cache, answer: await readAttentionTurn(db.pool, user, baseline, reader.cache, 7) }; } finally { reader.release(); }
+    };
+    const left = await turn();
+    expect(left.answer.page.items[0]).toMatchObject({ group: 'recently_finished' });
+    await db.pool.query("UPDATE runs SET status='running' WHERE id=$1", [run]);
+    const back = await turn();
+    expect(back.cache).toBe(left.cache);
+    expect(back.answer.page.items[0]).toMatchObject({ group: 'working' });
+    await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+    const { answer } = await turn();
+    expect([answer.page.items, answer.page.conversations, answer.signals.size, answer.unread_count]).toEqual([[], [], 0, 0]);
+  });
+
+  it('answers a reader that holds the current version without the page', async () => {
+    await seedAttentionRun(db.pool, { space, owner: user, status: 'running' });
+    __setAuthIdentityForTests({ spaceId: space, userId: user });
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [agentAttentionModule]);
+    const read = async (known?: string) => AgentAttentionStreamFrameSchema.parse((await app.inject({ method: 'GET',
+      url: `/api/v1/me/agent-attention/snapshot${known === undefined ? '' : `?known_version=${known}`}` })).json());
+    try {
+      const whole = await read();
+      expect(whole.page?.items).toHaveLength(1);
+      expect(await read(whole.version)).toEqual({ ...whole, page: null });
+      // The version covers the statuses too, so a reader that also asks for them is spared the page as well.
+      expect(await read(`${whole.version}&conversations=1`)).toEqual({ ...whole, page: null });
+      expect((await read('another&conversations=1')).page?.conversations).toBeDefined();
+      expect(whole.page).not.toHaveProperty('conversations');
+      await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+      const revoked = await read(whole.version);
+      expect(revoked.page?.items).toEqual([]); expect(revoked.version).not.toBe(whole.version);
+    } finally { await app.close(); }
   });
 
   it('counts the complete personal collection beyond its window, preserves old active work and rechecks revoked membership', async () => {
@@ -70,6 +233,34 @@ describe('global Agent Attention snapshot', () => {
     await db.pool.query(`UPDATE space_memberships SET status='revoked' WHERE user_id=$1`, [user]);
     const removed = await readAttentionSnapshot(db.pool, user);
     expect(removed.page.items).toEqual([]); expect(removed.unread_count).toBe(0); expect(removed.signals.size).toBe(0);
+  });
+  it('says on every page of the personal list which state it shows and how many works of that are unread, as the stream does, and on no other list', async () => {
+    for (let minutes = 0; minutes < 5; minutes++) await seedAttentionRun(db.pool, { space, owner: user, now: new Date(Date.now() - minutes * 60_000).toISOString() });
+    __setAuthIdentityForTests({ spaceId: space, userId: user });
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [agentAttentionModule]);
+    const get = async (query: string, ...asks: string[]) => AgentAttentionPageSchema.parse((await app.inject({ method: 'GET',
+      url: `/api/v1/me/agent-attention?${query}`, headers: Object.fromEntries([ATTENTION_CONVERSATIONS_HEADER, ...asks].map(name => [name, '1'])) })).json());
+    const told = async () => { const { version, unread_count } = await readAttentionSnapshot(db.pool, user); return { version, unread_count } };
+    try {
+      const before = await told(), first = await get('limit=2'), second = await get(`limit=2&cursor=${first.next_cursor}`);
+      expect(before.unread_count).toBe(5);
+      expect([first, second].map(page => page.items.length)).toEqual([2, 2]);
+      for (const page of [first, second, await get('')]) expect(page).toMatchObject(before);
+      // Somebody reads a work that only the second page lists: the first one lists what it did, of a state with one less.
+      const [item] = second.items, [{ subject, state_version }] = item!.read_states as [AgentWorkItem['read_states'][number]];
+      await changeReadState(db.pool, user, { space_id: space, identity: item!.identity, subject, state_version, action: 'read' });
+      const after = await told(), again = await get('limit=2');
+      expect([after.unread_count, after.version === before.version]).toEqual([4, false]);
+      expect(again.items).toEqual(first.items);
+      expect(again).toMatchObject(after);
+      const others = [...await Promise.all(['scope=all_visible', 'view=history', 'group=recently_finished', `space_id=${space}`].map(query => get(query))), await get('', ATTENTION_OUTLINE_HEADER),
+        AgentAttentionStreamFrameSchema.parse((await app.inject({ method: 'GET', url: '/api/v1/me/agent-attention/snapshot?conversations=1' })).json()).page!];
+      for (const page of others) {
+        expect(page).toHaveProperty('conversations');
+        expect(page).not.toHaveProperty('version');
+        expect(page).not.toHaveProperty('unread_count');
+      }
+    } finally { await app.close() }
   });
   it('keeps routine Following checks in history while bringing personal decisions into the current list', async () => {
     const collected = await seedAttentionRun(db.pool, { space, owner: user });
@@ -113,6 +304,9 @@ describe('global Agent Attention snapshot', () => {
       { origin: 'job', contract: { ...annotation, source: { kind: 'direct', id: `source_annotation:${space}` } }, visible: false },
       { origin: 'job', contract: { ...annotation, source: { kind: 'direct', id: randomUUID() } }, visible: true },
       { origin: 'manual', contract: { workflow_input_json: { phd_search: { revision: 1 } } }, visible: true },
+      // Tidying Project documents is routine whoever started it: its result is the documents.
+      { origin: 'system', contract: { policy_context_json: { managed_execution: 'project_work_docs' } }, visible: false },
+      { origin: 'manual', contract: { policy_context_json: { managed_execution: 'project_work_docs' } }, visible: false },
     ];
     const expected: string[] = [];
     for (const { origin, contract, visible } of cases) {
@@ -133,6 +327,7 @@ describe('global Agent Attention snapshot', () => {
     await db.pool.query(`INSERT INTO sessions(id,space_id,user_id,agent_id,status,created_at,updated_at)
       VALUES($1,$2,$3,$4,'active',now(),now())`, [session,space,user,agent]);
     await db.pool.query(`UPDATE runs SET session_id=$2,trigger_origin='manual' WHERE id=$1`, [foreground, session]);
+    await seedReplies(db.pool, [foreground]);
     const initial = (await readAttentionSnapshot(db.pool, user)).page.items.find(item => item.identity.source_id === session)!;
     expect(initial.unread).toBe(true);
     await db.pool.query(`UPDATE runs SET session_id=$2,agent_id=$3,agent_version_id=(SELECT agent_version_id FROM runs WHERE id=$4),
@@ -310,6 +505,7 @@ describe('global Agent Attention snapshot', () => {
     const ids = [];
     for (let index=0;index<101;index++) ids.push(await seedAttentionRun(db.pool,{space,owner:user}));
     await db.pool.query(`UPDATE runs SET session_id=$1 WHERE id=ANY($2::varchar[])`,[session,ids]);
+    await seedReplies(db.pool,ids);
     const initial = await readAttentionSnapshot(db.pool,user);
     expect(initial.page.items).toHaveLength(1); expect(initial.page.items[0]!.runs).toHaveLength(100);
     expect(initial.page.items[0]!.visible_run_count).toBe(101); expect(initial.signals.size).toBe(101);
@@ -351,6 +547,37 @@ describe('global Agent Attention snapshot', () => {
     } finally {controller.abort(); await reader?.cancel().catch(()=>{}); await app.close()}
   });
 
+  it('sends two connections of one viewer the changed rows alone, and nothing once the membership is gone', async () => {
+    const runs = [];
+    for (let index=0;index<20;index++) runs.push(await seedAttentionRun(db.pool,{space,owner:user,status:'running'}));
+    __setAuthIdentityForTests({spaceId:space,userId:user});
+    const app = buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri}),[streamingModule]);
+    const controller = new AbortController();
+    try {
+      const url = await app.listen({host:'127.0.0.1',port:0});
+      const open = async () => {
+        const response = await fetch(`${url}/api/v1/me/agent-attention/stream`,{signal:controller.signal,headers:{'x-rainver-attention-changes':'1'}});
+        const reader = response.body!.getReader(), decoder = new TextDecoder(); let pending = '';
+        return async () => {
+          while (!pending.includes('\n\n')) pending += decoder.decode((await reader.read()).value,{stream:true});
+          const end = pending.indexOf('\n\n'), wire = pending.slice(0,end); pending = pending.slice(end+2);
+          return {bytes:Buffer.byteLength(wire),frame:AgentAttentionStreamFrameSchema.parse(JSON.parse(wire.split('data: ')[1]!))};
+        };
+      };
+      const streams = [await open(), await open()];
+      const whole = await Promise.all(streams.map(next=>next()));
+      for (const {frame} of whole) { expect(frame.page!.items).toHaveLength(20); expect(frame).not.toHaveProperty('order'); }
+      await db.pool.query("UPDATE runs SET status='waiting_for_review' WHERE id=$1",[runs[7]]);
+      for (const [index,{bytes,frame}] of (await Promise.all(streams.map(next=>next()))).entries()) {
+        expect(frame).toMatchObject({type:'attention.invalidation',seq:2});
+        expect(frame.page!.items.map(item=>item.identity.source_id)).toEqual([runs[7]]);
+        expect(frame.order).toHaveLength(20); expect(bytes).toBeLessThan(whole[index]!.bytes/3);
+      }
+      await db.pool.query(`UPDATE space_memberships SET status='revoked' WHERE user_id=$1`,[user]);
+      for (const {frame} of await Promise.all(streams.map(next=>next()))) expect(frame).toMatchObject({page:{items:[]},order:[],unread_count:0});
+    } finally {controller.abort(); await app.close()}
+  });
+
   const directSession = async (runIds: string[]) => {
     const session = randomUUID();
     await db.pool.query(`INSERT INTO sessions(id,space_id,user_id,status,created_at,updated_at) VALUES($1,$2,$3,'active',now(),now())`, [session,space,user]);
@@ -367,6 +594,8 @@ describe('global Agent Attention snapshot', () => {
       FROM runs CROSS JOIN generate_series(1,119) g WHERE id=$1`, [id]);
     await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,ended_at,created_at,updated_at)
       SELECT gen_random_uuid(),space_id,id,1,status,ended_at,created_at,updated_at FROM runs WHERE session_id=$1 AND id<>$2`, [session,id]);
+    const turns = (await db.pool.query<{ id: string }>('SELECT id FROM runs WHERE session_id=$1', [session])).rows.map(row => row.id);
+    await seedFailedTurns(db.pool, { space, session, user, runs: turns });
     await db.pool.query(`INSERT INTO proposals(id,space_id,created_by_run_id,proposal_type,status,risk_level,urgency,title,payload_json,owner_user_id,created_at,updated_at)
       SELECT gen_random_uuid(),space_id,id,'memory_create','pending','low','normal','Review change','{}',owner_user_id,now(),now() FROM runs WHERE session_id=$1`, [session]);
     __setAuthIdentityForTests({ spaceId: space, userId: user });
@@ -402,11 +631,13 @@ describe('global Agent Attention snapshot', () => {
     const first = await seedAttentionRun(db.pool, { space, owner: user, now: old });
     const second = await seedAttentionRun(db.pool, { space, owner: user, now: old });
     const sessionA = await directSession([first]), sessionB = await directSession([second]);
+    await seedReplies(db.pool, [first, second]);
     const before = await readAttentionSnapshot(db.pool, user);
     // Both ended and read (older than the enablement baseline) and expired from the window.
     expect(before.page.items).toEqual([]); expect(before.signals.size).toBe(2);
     const next = await seedAttentionRun(db.pool, { space, owner: user });
     await db.pool.query('UPDATE runs SET session_id=$2 WHERE id=$1', [next,sessionA]);
+    await seedReplies(db.pool, [next]);
     const resumed = await readAttentionSnapshot(db.pool, user);
     expect(resumed.page.items.map(item => item.identity.source_id)).toEqual([sessionA]);
     const announced = attentionFrame(resumed, 2, before);

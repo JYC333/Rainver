@@ -3,9 +3,9 @@ import {KNOWLEDGE_REVIEW_SCHEMAS,type OperationActor,type RegisteredSystemAction
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {assertProjectReadableLocked,assertProjectWriterForMutation,assertProjectWriter,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {KnowledgePromotionCandidateService} from './candidateService.js';
 import {CandidateMutationError} from './candidateErrors.js';
 import {PgKnowledgeRepository} from '../knowledge/repository.js';
@@ -49,7 +49,7 @@ export function knowledgeReviewRegistrations(defs:ReadonlyMap<string,RegisteredS
     if(referenceOnly){
       const readable=await db.query(`SELECT ki.object_id FROM knowledge_items ki JOIN space_objects so ON so.id=ki.object_id AND so.space_id=ki.space_id WHERE ki.object_id=$1 AND ki.space_id=$2 AND ${contentReadSql('space_object','so','$3')}`,[root.id,a.space_id,a.on_behalf_of_user_id]);
       if(!readable.rows.length)throw hidden();
-    }else if(await contentDecisionFromDb(db,person(a),'space_object',root.id,{includeOversight:false})!=='full')throw hidden();
+    }else if(await contentRowDecision(db,person(a),'space_object',root.id,{includeOversight:false})!=='full')throw hidden();
   }
   if(input.item_id){const item=(await db.query("SELECT so.owner_user_id FROM knowledge_items ki JOIN space_objects so ON so.id=ki.object_id AND so.space_id=ki.space_id WHERE ki.object_id=$1 AND ki.space_id=$2",[input.item_id,a.space_id])).rows[0];if(!item||item.owner_user_id!==a.on_behalf_of_user_id)throw hidden();if(before.source&&!before.roots.some(r=>r.id===before.source&&r.object_type==='source'))throw hidden();}
   if(input.note_id&&!before.roots.some(r=>r.id===input.note_id&&r.object_type==='note'))throw hidden();

@@ -14,6 +14,17 @@ reconciled against the updated option catalog. A native session that cannot be
 loaded follows the existing explicit session-reset recovery rather than discarding
 Conversation messages. See [Hosts](../modules/hosts.md).
 
+## Models of several accounts
+
+Where the accounts of one CLI copy list different models, the model menu of a
+Room conversation shows them as one list (`AccountModels.tsx`; server rules in
+[rooms](../modules/rooms.md#conversation-accounts)). Models every account has
+come first without a heading. With two accounts the rest stand under a heading
+naming the account that has them; with more, under one heading that names none.
+A row never names an account. Under automatic choice each can be chosen
+directly. Under a fixed account, a model it lacks opens a confirmation that
+names the accounts offering it; the saved model stays until the person confirms.
+
 ## Opening a Conversation
 
 Execution preflight reuses the participating bindings, visible Agents' Host
@@ -73,8 +84,9 @@ an additional current message; the immutable original trigger is unchanged.
 Current membership, message authority, Setup and execution-control checks still
 apply. Skill mounts/tool grants cannot expand on an already running process.
 Acknowledgement and outcome are recorded; unconfirmed input is never retried
-automatically. The composer clears the delivery notice when the server confirms
-receipt, including delivery on resume. Ended turns refuse injection and
+automatically. Under the person's latest message, and any added to running work,
+`MessageDeliveryState` says whether it is on its way, arrived or did not arrive
+and why; the strip above the composer keeps only what needs them. Ended turns refuse injection and
 ordinary Room FIFO stays intact.
 The process-local channel shares cancellation's worker-affinity requirement.
 
@@ -82,9 +94,10 @@ In a Room, ordinary Send uses this channel when
 the message's existing route reaches exactly one active Run that the sender
 may steer and that can take text. That Run may be running or parked on
 `agent.wait_for_results`, and may be a Rainver-delegated child. A parked Run
-keeps the input (`deferred`) and receives it with the waited results when it
-resumes (`delivered_with_results`), after its sender's standing is checked
-again. Several matches ask the person to choose; a chosen Run that can no
+is woken for the input at once where its Host can run it beside its working
+Agents; otherwise it keeps the input (`deferred`) and receives it with the
+waited results (`delivered_with_results`). Its sender's standing is checked
+again either way. Several matches ask the person to choose; a chosen Run that can no
 longer take it is refused, never silently sent ordinarily; no match keeps the
 ordinary send or queue. See
 [Rooms](../modules/rooms.md#ordinary-send-into-an-active-turn).
@@ -332,6 +345,16 @@ protocol order, while `tool_call` and every later `tool_call_update` upsert one
 entry by `tool_call_id`. Pending, running and terminal updates therefore never
 become separate rows. One pure fold, two sources.
 
+Each part carries `started_at`, the `created_at` of the first row that produced
+it; an update never moves it. Prose is recorded in the pieces it was written in,
+so a text part also lists `marks` (offset and time) where later writes continued
+it: every distinct time, however close, because a message can fall between any
+two. The log holds prose by the line, so that is at most one per line. The time is when the row became readable: prose held
+until the next step or the end of an isolated workspace Run is dated by that
+release. A saved reply cut from the log keeps the time of its text. Parts no row
+recorded (live deltas, a reply only the message holds, Proposal cards, a
+synthesized failure) have none.
+
 A notice the server itself raises reaches a turn as a code, not prose: the
 host `status: run_quiet` silence notice becomes an `info` diagnostic with
 `error_code: "run_quiet"` (an English `text` fallback for other clients), and
@@ -496,7 +519,8 @@ Two clients need a settled turn from a saved reply, and both go through
 ## The turn stream
 
 `modules/streaming/turnStream.ts` serves one snapshot followed by a frame per
-change: `turn.part_appended`, `turn.part_updated`, `turn.state_changed`.
+change: `turn.part_appended`, `turn.part_updated`, `turn.text_appended`,
+`turn.state_changed`.
 While socket writes await drain, the stream skips new poll batches. It closes
 if the backlog persists for 30 seconds. A reconnect starts with a fresh snapshot.
 The connection folds the latest attempt in ascending event-index pages up to a fixed log watermark.
@@ -516,6 +540,23 @@ Run persists its text, so the same part arrives through the poll. Either way
 the client sees one growing `text` part, and is told explicitly when to drop
 the streamed copy.
 
+A client that sends `x-rainver-turn-text-appended: 1` gets only what a text went
+on with (`turn.text_appended`): live prose, saved prose with the `marks` added to
+it, reasoning and diagnostics alike. Whatever else changes goes out as the whole
+part (`partChange`): one the client does not hold, a withdrawal, a rewrite such as
+the final reply being cut out of the prose it ended. After a mid-stream snapshot,
+which replaces all a client holds, the live prose goes out whole again. The web
+client folds the frames in `api/turnFrames.ts`. One that does not fit what it holds
+ends the connection like a broken one, and the next begins with the whole turn.
+Clients without the header get whole parts, and this client reads those of an older
+server the same way. A 10,000-character reply written in 53 s takes 98 KB instead
+of 3.05 MB from a managed Run, and 48 KB instead of 1.03 MB from a host Run.
+
+Reuse / Dependency Check — the header follows `x-rainver-attention-changes`, and
+`followTurn`'s reconnect is the only recovery. A reply grows at its end or is
+replaced, so comparing prefixes of the parts the stream keeps anyway is enough; no
+diff or patch library was added, and the response stays uncompressed.
+
 `turnDiffFrames` is pure and separately testable, because this is where a
 client's view can be corrupted and the failure mode is a frame sequence rather
 than a network condition. A part that changed *type* at its index means the
@@ -534,6 +575,21 @@ The server writes an SSE keepalive comment on every turn poll, even when no
 part or state changed, so long commands and approval waits do not leave the
 response idle. Comments do not change the turn cursor or create transcript parts.
 
+A hidden tab streams no turn. It takes them up again when it is shown, from the
+current snapshot. Over HTTP/1.1, where every stream keeps one of the browser's six
+connections, one turn is streamed for all tabs: the newest one in the tab the
+person last worked in. The others are read every 2.5 s
+(`GET /runs/:id/turn?held=`, `followedTurn.ts`): the turn as its stream would show
+it, a managed Run's live prose included. `held` names the leading parts the reader
+has that have come to rest, and the answer goes on after them (`parts_from`); when
+one of them changed, all parts are sent again. State and cards are judged on every
+read, and access is checked again right before each answer leaves, as before every
+write of the stream (`runs/turnAccess.ts`). Without `held` the route answers the
+recorded turn only. Over HTTP/2 or later every visible tab streams each of its turns.
+The browser says which protocol its latest API answer came over
+(`api/turnConnections.ts`); an address or a setting does not, and an unknown one
+counts as HTTP/1.1. Turn text is never passed from tab to tab.
+
 A dropped connection is not the turn ending: the Run keeps going on the server.
 The Project Agent chat opens as soon as the Agent loads; the Project name and list-membership hint hydrate independently of the transcript.
 
@@ -543,14 +599,27 @@ It opens the stream again after a network failure, a 5xx, an ending before
 frame. Each new connection starts from a fresh snapshot. The follow ends only
 on the server's settled state, a 4xx refusal or cancellation; no number of
 broken connections makes a turn failed, because a person shown a failure sends
-the turn again. The wait between connections doubles from one second to ten
-and starts over only when a connection brought news: a frame after its opening
-snapshot, an opening snapshot that differs from the previous one, or a
-connection that stayed open for fifteen seconds. An opening snapshot alone is
-not news, since every connection sends one. The browser coming back online
-ends a wait at once. After three connections in a row without news the panel
-says once that it is still retrying. The keyed turn command is never resent by
-the follow.
+the turn again. A 401, 403 or 404 leaves the note alone: the words and steps shown
+so far are taken away (`brokenSettlement`), as a Source goal and a Room do with
+theirs, and the Run is refused to the page (`ShownRuns`), as is one whose unanswered turn
+is refused when the conversation opens. Anything else says nothing about access, so what was shown stays.
+
+The reverse holds as well. What the panel read of a Run (a history turn, the frames and ending of a turn it
+follows or has sent, a reply not saved yet) carries the page's access to that Run (`ChatMessage.access`),
+and lasts as long as it. When a card or control beside the panel is refused the Run, its follow ends at once:
+the placeholder, a decision waited for and the hold on the composer go, and no turn, frame, ending or reply that
+still arrives is shown, reported as viewed or followed. A message the conversation saved keeps its words, since those
+are the conversation's to give. A sent message stands as accepted, with its receipt; only the stream
+behind it is ended, never the command. Other Runs of the panel go on.
+
+The wait
+between connections doubles from one second to ten and starts over only when a
+connection brought news: a frame after its opening snapshot, an opening snapshot
+that differs from the previous one, or a connection that stayed open for fifteen
+seconds. An opening snapshot alone is not news, since every connection sends one.
+The browser coming back online ends a wait at once. After three connections in a
+row without news the panel says once that it is still retrying. The keyed turn
+command is never resent by the follow.
 
 Every reader of a turn stream (`readTurnStream`: the direct-chat follow, the
 Room surface, Source and Topic progress) stops at the first settled frame —
@@ -629,17 +698,18 @@ status `failed`; replaced Runs and delegated children are excluded. A
 requires the originating message and all current recipient statuses before
 offering Retry.
 
-The Room surface keeps reconnecting through its poll, without a notice for an
+The Room surface keeps reconnecting through its reads, without a notice for an
 interruption. A broken stream leaves what was streamed on screen and marks it
-stale: the next poll streams a live Run again, and a Run that has settled is
+stale: the next read streams a live Run again, and a Run that has settled is
 read back even though a turn is held for it. A succeeded Run whose turn still
 reads `working` with no reply on the page is not settled as finished; it is
 read again with the next polls (at most six) so a finalizer failure can still
 show. A 401/403/404 on one Run or its stream removes that Run and its live
-turn, including a blocked one, and the Run is not asked for again in that
-request lifetime: the messages still name it, but it gets no turn in the
-timeline. A read of the Run that was already out when it was refused does not
-bring it back. A settled Run that can be read while its turn is refused stays —
+turn, including a blocked one, and the Run is not asked for again until an
+authorized answer names it (`ShownRuns.restore`, below) or the conversation is opened anew: the messages still name it, but it gets no turn in the
+timeline. The refusal is the page's (`ShownRuns`, below): it holds whichever part
+of the page was refused, a card or control included, and also where only the turn's
+stream was refused and the Run could still be read. A settled Run that can be read while its turn is refused stays —
 it still places its Agent and its delegation group — but the turn is not read
 again and says that its work is withheld, as a summary-only Run's does;
 summary-only Runs are never streamed or read back as turns.
@@ -736,15 +806,79 @@ an implicit `auto` column lets unbroken navigation labels widen the entire
 conversation even when individual Markdown elements fit their bubble.
 `pnpm run test:layout` in `apps/web` checks the built Room and Agent Work routes
 in Chromium, including clipping ancestors that root `scrollWidth` cannot reveal.
+**What a change draws again.** `transcriptView.ts` (`readTranscript`) reads the
+messages, Runs, turns and discussions held by `ConversationSurface` into rows of
+plain data. It is a pure function that keeps nothing between two readings;
+`ConversationTranscript` draws each row in its own memoized component. A
+keystroke changes none of those facts, so nothing is read or drawn. A streamed
+frame reads the transcript again and draws the one row it changed: React compares
+each row with the one it drew last (`sameRow`), field by field. A message, Run,
+discussion or streamed turn is compared as the object it is and never looked
+through; only what a reading puts together itself (lists of ids, a stretch of a
+turn's parts, the saved reply inside its turn) is compared by content. So whoever
+holds a fact must replace it when it says something new, and should keep the
+object when it does not: `keepMessages` keeps a message whose
+`messageFingerprint` is unchanged, `useSameValue` keeps a roster its owner read or
+built again, and a Run that is read again simply draws its own row. A field added
+to a row needs no registration to be seen; without a rule in `PUT_TOGETHER` a new
+array or object only draws too often.
+
+A `DelegationCard` is one such row, drawn again when one of its Agents' Runs, turns
+or replies changes. Those Agents' own replies are no rows until the person opens one:
+`readTranscript` then gives its process as rows too (`opened`), read whole. A message's
+delivery state is carried as the words it shows (`runsDelivery`), not as the Runs behind
+it, so a Run that is read again without news leaves the message as it was drawn.
+
+A [clone](../modules/agents.md#own-clones) is named "Agent · clone N" in its reply,
+its card, the "delegated by" line, the workspace summary, the pending workspace work, the
+controls of a reply that covers several Runs, and the activity strip. A summary names its
+batches and diffs once more than one speaker is in it, and a clone is a speaker of its own
+although its Run has its Agent's id. N is
+its place among the clones the same turn started, by `created_at` and id, over every
+loaded Run, so no row can tell it from its own Run. `cloneNumbers` numbers them all in
+one pass when a Run is read, never on a streamed frame, and each row carries only its
+number: a sibling that is read late draws the rows whose number moved and no other.
+
+Everything a row takes besides its own facts is in `TranscriptFrame`: names,
+permissions, commands and the reader's clock. Changing any of it draws every row,
+so a withdrawn permission or a replaced command is never left behind in a row that
+did not change itself. `useLocalClock` is that clock, the reader's day and time
+zone as one value with one timer per page: a memoized surface that writes dates
+takes it as an input, or "yesterday" stays wrong at midnight.
+
+`ConversationView`, the frame of the direct chat, the notebook and the source goal,
+takes the draft as a prop, so every keystroke draws it again. The messages are its
+`children`, rows their owner keeps between keystrokes, each a `ConversationEntryView`:
+
+- The direct chat streams, so its rows follow the Room's rule. `ChatTranscript` gives
+  each memoized row its message object, two facts read from the other messages, and one
+  `ChatFrame` with the viewer, permissions, retry command and clock. React's default
+  comparison decides. `ChatPanel` replaces a message's object when it says something new
+  and otherwise keeps it, also for a saved reply whose Run was refused (`readable`).
+- The notebook and the source goal keep their row elements with `useMemo` over what was
+  read. The source goal's running turn is a row of its own, so a streamed frame draws
+  only that one.
+
+A command or a permission a row uses belongs in the frame or in those dependencies.
+Do not compare rows with a function that skips a callback, and do not build rows in
+the component that holds the draft without keeping them.
+
+Reuse / Dependency Check — the direct chat reuses the Room's row and frame split,
+`useLocalClock` and `ConversationEntryView`. It does not reuse `readTranscript` or
+`TranscriptRows`, whose rows are the Room's delegation, discussions, reply placement
+and message picking, none of which a direct chat has. `React.memo`'s own comparison replaces a render-time
+cache of earlier rows, and `messageFingerprint` of the page cache replaces a
+general deep comparison. `dequal`, `fast-equals` and `fast-deep-equal` are only
+transitive packages here; each would walk whole Run contracts that identity
+already answers. No dependency was added.
+
 Room and Project surfaces keep a compact `ConversationActivity` strip
 outside the scrolling transcript, above the composer, so later specialist replies
 cannot push unfinished work out of view. It names queued, working, cancelling and
 blocked Agents using the existing Run/Turn facts; it adds no polling or execution
-state. Successful settled delegated reply bodies default to a native disclosure;
-failed or blocked/live turns and questions remain visible. A failed tool call
-without a Proposal stays inside the settled reply disclosure and does not split
-the batch. Other visible action cards still split it. Ordinary participant
-replies and discussion replies are not folded merely by author.
+state. Delegated work is on its card, described under
+[Delegated work](#delegated-work). Ordinary participant replies and discussion
+replies are not folded merely by author.
 `ConversationComposer` is the common input frame used by direct Agent
 chat, the Room page, and the Project sidecar; it owns runtime-control layout,
 focus treatment, and submission. Room injects its mention-capable editor while
@@ -811,8 +945,8 @@ identities cannot edit. A missing or refused catalog explains why and never inhe
 another participant's configuration. Draft messages survive settings and recovery.
 Initialized Host/Primary are explicitly immutable; reconnect or start a new
 conversation rather than implying cross-Host thread migration. `ConversationView`
-supplies the generic
-message list used by direct and notebook chat; Room keeps its audience,
+supplies the frame and composer, and `ConversationEntryView` the message, used by
+direct, notebook and source-goal chat; Room keeps its audience,
 reference, routing, and proposal-aware transcript while reusing
 `ConversationTurn` and `ConversationComposer`. Proposal cards, status
 reconciliation and action-preview filtering have one implementation in
@@ -831,7 +965,11 @@ Matching names or errors alone never resolve a failure. A recovered read keeps
 its historical result behind the step disclosure. Earlier failures remain in the underlying execution log. Runtime
 retry waits that have ended move to Diagnostic logs. Ending a wait does not
 establish that any particular tool recovered. Parameters, output and file
-changes expand on demand. Tool disclosure
+changes expand on demand. Parameters and output are text by contract
+(`turnParts.ts`), often cut or summarised, so `ToolText` shows them as written in
+one plain block: no language is guessed, nothing is tokenized and nothing is kept
+once the step closes. File changes use CodeMirror, and code in a reply stays with
+Streamdown. Tool disclosure
 choices survive updates, whole-process folding and replacement of a live turn
 by its saved message. The bounded disclosure store belongs to the conversation
 container and stores no message bodies. Technical diagnostics and
@@ -852,7 +990,10 @@ failures still use the authoritative Run failure or actionable notice:
 Room, sidecar and direct conversation scrolling reuse `use-stick-to-bottom`
 through the shared Conversation components. Room, Project sidecar and the Room panel in Agent Work
 follow transcript resizes instantly while pinned to the newest message.
-Reading above the tail stops following; a return-to-bottom control resumes it. Opening process/tool/log
+Reading above the tail stops following; a return-to-bottom control resumes it. `useConversationScroll` keeps the
+paragraph being read where it is through every later change of the transcript's height, above it or below, until the
+person scrolls to the end, uses that control or sends. A transcript that becomes shorter never takes them there. The
+browser's own scroll anchoring is off in it: Safari has none, and both together would correct twice. Opening process/tool/log
 disclosures pauses following so newly expanded content does not move past the
 reader.
 
@@ -913,7 +1054,10 @@ controls do not switch branches, commit, push, or deploy.
 Conversation turns expose shared Run controls: active Runs can be stopped via
 the canonical Run API and finish visibly as cancelled with partial output;
 terminal Host Runs look up their exact `remote_diff` Artifact, including
-managed workspaces. Another Agent sees that change only as a `[Changes]`
+managed workspaces. A list that is empty or only failed is asked for a few times
+more; a refused one is the Run's refusal, while the file has a gate of its own, so
+a refused file is unavailable and only the Run's own read says whether the Run is
+refused too (`useRunDiffs`). Another Agent sees that change only as a `[Changes]`
 block (files, `+added -removed`, and a `rainver://artifacts/<id>` link it can
 read with `input_resource.read`) appended to a delegation result or to the
 replies a serialized recipient is given; the patch itself is never inlined
@@ -952,8 +1096,59 @@ shape's default cap, or "Open a discussion" for an emergent row. Its header
 can also show participants, cost, quota hold and the conclusion excerpt. The
 list (`GET …/discussions`) is read with the message poll, and only while a
 referenced discussion is unknown, running, or has a message newer than the
-record held (a closing reply, a wave after another member added rounds); a
-read never overwrites a newer record from a stop or extend. Messages are
+record held (a closing reply, a wave after another member added rounds), or was
+stopped, extended or continued past its quota here since; a
+read never overwrites a newer record from a stop or extend. What has been read is
+kept apart from what was asked for (`modules/conversation/conversationDiscussions.ts`):
+an answer is taken only when it was asked for after the last command on the discussion
+and brings a version no earlier than the record held, whatever was asked for and in
+whatever order answers land; one that is behind shows nothing, starts no reads and is
+asked for again soon. So a detail that was ended with its round, failed, was behind or
+went unanswered for 20 seconds is read again by the next round, also for an ended
+discussion, and an ended one that is held is not. The same goes for a discussion only
+older loaded messages name, until its detail is held. One stay of a discussion on screen,
+from when messages there name it until none does or it is refused, is a *visit*, and so is
+the time off it until it is named again. What is
+read for those messages belongs to the visit it was asked in and is over with it: the
+detail, the Runs that brings, and the discussion's part in a list. A list ends once the
+visits of all it was asked for have ended. A list says something only of a discussion that
+is on the visit it was on when the list was asked for, and that neither was refused nor had a
+command accepted since (`heeds`). So one from before a discussion left starts no read of it
+and brings no record of it, whether it lands while the discussion is off the screen or once
+it is back, and the composer offers none to join because of it; those that stayed are read
+by that list as ever. A discussion off the screen keeps the record it had, may still be
+joined, and is told about by the lists asked for since, as is one no message has named yet. The reread of a command on a
+discussion goes on. Costs and holds show only beside the record they were read for: while a newer
+record waits for its own detail there are none. One round asks for each version once: a
+detail that failed, or was read by another round meanwhile, is not asked for again
+because a list lands late; a version that list brings is. While a read of that version is still waited for, no
+second one is made. A refused discussion is withdrawn with every
+read of it that is out, and its waves name no Run any more (below). That refuses no Run
+(`ShownRuns`), and all come back if the discussion does. It is opened anew only by a message naming it (its
+`discussion_id` or its notice) that is newer than those known when the refused request
+was made. The time of its record, another discussion's list, an earlier answer and a
+command's own reread do not open it. A refusal of a request from before a command that
+was accepted since, or before one answered since, is none.
+
+Which Runs are the conversation's is derived from its accepted window
+(`modules/conversation/conversationWindow.ts`), again whenever that changes and never
+added up: a Run is while a loaded message names it, a discussion on screen has it in a
+wave, or the server has it at work here (`active_run_ids`, or the receipt of a command
+until a page asked for after it). From the first of these to the last it has one
+*standing*, an `AbortSignal`: while they come and go it is neither read again nor
+streamed a second time, and with the last one its reads, stream, turn read and the
+reread after a Stop end at once and nothing of them is taken. A command that was
+accepted stands either way, without an error and without a reread that nothing would show.
+A command is bound to the standing the Run had when it was given (`runTenure`, below), never
+looked up again by id: named again since, the Run has another, and reads and shows for itself.
+A round reads each of these Runs that is not known to have ended once, whoever names it;
+those of an older page are read when it loads, unless something had them read already.
+One that the newest page has at work no longer, or whose messages left with a new
+window while it was held as unfinished, has its ending read first. Then it stays only
+if it did end and the newest message from when it was at work is still on screen: a
+failure leaves no message of its own.
+
+Messages are
 merged by id, so a message the server revises after sending it — its
 discussion stamp, a delegated child listed on it — is picked up in place.
 While a discussion is active, the shared Room/Project composer offers
@@ -976,15 +1171,24 @@ limit reached" (`quota_exhausted`) — and shows the notice message's own text,
 since its reason is a code; so does a `quota_hold` ("Waiting for the
 subscription window"). The header's status names the cap from the
 discussion's `stop_reason` the same way. Under the header, the discussion's detail
-(`GET …/discussions/:id`, read only when a shown discussion's record changes —
-once per wave) adds one cost line per funding source: "Priced models · $x of
+(`GET …/discussions/:id`, read until it is held and then only when a shown
+discussion's record changes — once per wave) adds one cost line per funding source: "Priced models · $x of
 $cap", and per CLI login its tokens here and the account's window, marked past
 the Space's warning line; while Agent-triggered turns are held at the reserve
 line it adds "Waiting for the window (resets HH:MM) · continue anyway". Above
 the composer `ConversationQuotaLine` shows any login of the conversation past
 the warning line and any held turns with the same "continue anyway"
-(`GET …/quota`, `POST …/quota/continue`). `useConversationQuota` re-reads that
-cache read as the transcript grows, when a Run settles (its live reading is
+(`GET …/quota`, `POST …/quota/continue`). An interrupted Run's own
+recovery line (`runs/RunQuotaRecoveryControls.tsx`, in the transcript and the
+bottom activity bar) tells three states apart: a **waiting** recovery that
+continues on its own, a **paused** one that needs a person to decide, and one
+**queued behind this conversation's current turn** (`turn_busy`) — the quota is
+back, the turn is not free; other conversations on the account never cause it. A waiting line names its next check and, only when
+one is known, the expected reset; an estimated one (`resets_estimated`) reads
+as unknown. A queued line names no time: nobody knows when that turn ends.
+`useConversationQuota` reads that
+cache read once the first page of messages is shown, then when a newer message
+arrives, when a Run settles (its live reading is
 already in the cache), when a shown discussion's record changes, and every
 five minutes while the page is visible; a hidden page reads nothing and reads
 once on return. Each reading belongs to one lifetime — room and conversation,
@@ -1003,7 +1207,8 @@ the reserve line or reaches 100%, and lapses when the window resets or another
 window or account is read; small fluctuation and ordinary refreshes keep it
 hidden. Held turns, their "continue anyway" and an exhausted window are never
 hidden. The Usage control also lists the viewer's own API plan sources from
-the same read (`plan_sources`) as account rows: each connection is read once
+the same read (`plan_sources`), one card per connection with every Agent that
+spends it: each connection is read once
 on entry through `provider.plan_usage.refresh` in the conversation's Space, a
 young reading is reused on re-entry and quick refreshes, readings are kept per
 source revision (a new key or restored grant hides the old one and reads
@@ -1033,25 +1238,78 @@ the recipients' `run_ids`, and never offered a Retry, reads "delegated by
 the name (the Room's Manager until that Run is read). A recipient Run's
 technical `parent_run_id`, used to serialize a fan-out group in one workspace,
 does not by itself mean delegation and never produces that label.
-Live-turn placement is projected by `modules/conversation/roomTimeline.ts`
+A turn's work reads in the order it happened
+(`modules/conversation/turnTimeline.ts`). Every visible message divides the work
+of the Runs that were active around it: an addition to the same Run, another
+request, a card of delegated work. Each part follows the last message sent
+before its `started_at`. Between the same two messages every Agent's visible
+steps and progress share one order, by `started_at`; only consecutive work of one
+Agent is joined. Earlier stretches stay where they happened as their own
+rows with the Agent's name; a late tool update changes its step in place. Prose
+that continued across a message is cut at that point, except inside a fenced
+block or table, which stays whole above. Progress another Agent's step interrupted
+continues below that step from the next line. The Run's own card or saved reply
+holds the stretch next to it, never work that another Agent's work separates from
+it, and alone shows the model, state, stop,
+approval, retry and workspace summary. The live stream, the settled turn and a
+reload use the same rule, so nothing moves when a reply replaces its card.
+Completed stretches fold separately. Exceptions: the saved reply's prose is always
+in its bubble, even when more work followed it or another Agent acted meanwhile; a native subagent's tools stay
+in its box; parts without a time stay with the card or reply; work older than the
+loaded page is shown above its first message until older messages load.
+This is presentation only: no message, Run or dispatch changes, and no request
+is made per step.
+
+Live-turn cards are anchored by `modules/conversation/roomTimeline.ts`
 over the loaded messages; discussion notices, Room reference messages
 (`room_display: reference`) and collaboration reminders never anchor a turn. Explicitly delegated child edges form a group; every
 member without a reply of its own, including parent and siblings, follows the
-latest anchoring message that names a member of its group.
+latest anchoring message that names a member of its group, or the last message
+its own work followed when that is later.
 Unrelated recipients and separate delegation groups keep their own positions;
 technical serialization parent pointers alone never form a delegation group.
 Missing Run relations remain ungrouped until loaded. Persisted message order
 is unchanged; each Run's own reply replaces its live row without duplication.
 The latest request's current work rows appear at the end of the transcript, so
 an older cancellation or reply arriving late cannot appear below them.
-Discussion work keeps its placement inside the discussion.
+Discussion work keeps its placement inside the discussion until a message outside
+it separates that work.
 A Run that has settled while its live turn is still `working` keeps its row
 until the chat finalizer publishes the reply.
-Consecutive settled delegated replies without actions or questions share a
-collapsed count row. Attached live rows and workspace summaries remain outside the collapsed group. Expanding it reveals the original
-per-Agent cards. Ordinary messages and discussion segment boundaries break
-the group.
 The delegated-by label follows Run identity rather than the display anchor.
+
+### Delegated work
+
+The conversation keeps the words of the person and of the Agents they
+addressed. Work one turn hands to other Agents is a `DelegationCard` where it
+was handed over (`conversation/delegations.ts`): one row per Agent with its
+name, state in words, task and one line that says the conclusion, the failure's
+reason or what it is doing. The card stays there when the work ends; its rows
+then take one line each. Runs handed over together share a card. The same
+turn's next hand-over is a card of its own after a message was said in between
+or once everything before it had ended, so no card is regrouped later. A page of messages says which Runs it names were
+delegated (`delegated_runs`), so their replies stand in the card from the first drawing; the Run read later replaces
+that. A preview from the page cache leaves those replies out. The
+delegating turn's work is divided at the card as at any message.
+
+A row opens that Agent's whole process (`DelegatedRunPane`): its task, its work
+unfolded, its result, what it handed on in turn (as cards), and Stop. There is
+no second composer. The pane stands beside the conversation when the surface
+itself has the room (320 px for the pane, 420 px for the conversation), with a
+divider whose width this browser remembers; otherwise it covers the
+conversation with Back. The Room page gives it the Project state column's room
+while it is open (`onDelegatedPaneChange`). Closing returns focus to the row.
+A replied Run's turn is read when its row is opened, not with the page.
+
+What needs the person stays in the conversation as well as on its card: a
+question, an approval or an action they can decide. Integration notices,
+discussion turns and Runs that could not be read are not cards; such a reply
+keeps the single "Delegated result" disclosure.
+
+An answer a coordinator gives while its Agents still work
+([Rooms](../modules/rooms.md#a-message-for-a-coordinator-that-is-waiting)) is an
+Agent message without `run_id`, naming its Run as `metadata_json.interim_run_id`.
+The turn's work does not repeat that text.
 
 The first message page includes the Room's visible active Run IDs for the whole
 conversation. The current-activity companion uses them to discover new Runs
@@ -1125,9 +1383,12 @@ and nothing in the later Run's events or shared message names it
 ## Dispatching to a paired machine
 
 A remote Task run is admitted like a server one: one Run, created
-synchronously, carrying the thread, the adapter, the installation and the
-vendor session to resume in `model_override_json.host_thread`. There is no
-message queue. Do not add one for a remote Task run.
+synchronously. Task admission writes only the schema version, the Host thread
+and the vendor session to resume, if any, in
+`model_override_json.host_thread`. The adapter and the installation come from
+the Runtime Profile and must match the thread's pins; routing stamps them on
+the Run ([Hosts](../modules/hosts.md#installations-own-and-managed-copies-hostsruntimeprobests-daemon-srctoolsts)).
+There is no message queue. Do not add one for a remote Task run.
 
 ## Failure and pause notices
 
@@ -1150,9 +1411,8 @@ stored before the marker are recognized by their recorded code.
 - While a turn goes on, an error a retry may get past is not shown; once it is done,
   it is in the folded work. Publication retries of the server are not shown.
 - `handledFailures` (`conversation/roomTimeline.ts`): a delegated Run that failed
-  while its parent still has the work, or completed it, is not an alert. With nothing
-  said it has no row; a reply it left folds like any delegated result. If the parent
-  failed, is paused or cannot be read, the failure is shown.
+  while its parent still has the work, or completed it, is not an alert. Its
+  card row says it failed and why, whatever became of the parent.
 - A direct chat stores no failure message; its turn states the failure the same way.
   WeChat keeps the text written for its reader.
 - A notice cannot be carried into another conversation. The transcript offers no
@@ -1202,6 +1462,21 @@ and allows another attempt.
 `ConversationLink` resolves logical links in that source Space without changing
 URL active Space or the global API context. Existing callers without an explicit
 source keep the API's active-Space default.
+
+A `ConversationScope` lifetime is that of one access: the Space, the person and
+their role in it (`scopeIdentity`). When the person or the role changes, its signal
+aborts with that very render's commit and another begins, and the page's Runs start
+empty. The scope itself remounts nothing: what is under it in a work's detail or
+progress stays, with its drafts, scroll and open sections. The two conversation panels
+are another matter: `ConversationSurface` (Room) and `ChatPanel` (direct chat) key the
+scope they open with the person and their role, among others, so either change mounts
+the whole panel again. A text being written comes back from its stored draft; what the
+panel had read, scrolled to or opened does not. Whatever the panel, a
+read, command or reread from before is not sent on, shown or reported, and a new
+command is taken at once. A new account handle within a session changes no access.
+`useRunActions` and `ConversationActivity` hold their commands to the same identity.
+Whatever waits on a scope's signal must let go of its busy state when it aborts, as
+the component may live on.
 
 Changing an existing destination remounts the request lifetime and aborts its
 reads and streams. A submitted Room or direct message waits for its durable
@@ -1314,9 +1589,11 @@ command eligibility remains advisory to the server's owning authorizer.
 `ConversationSurface` and direct `ChatPanel` report displayed message ids with
 their source Space/Session through optional `useAttentionViewing`. The Shell
 provider records personal reads through the existing view endpoint; an open
-conversation does not suppress new-revision alerts. It is inert outside
-AgentAttentionProvider. Display evidence and reading revisions
-are described in [Agent Attention](../modules/agent-attention.md#web-workbench).
+conversation does not suppress new-revision alerts, and opening one marks nothing read
+before the server has confirmed what was displayed. It is inert outside
+AgentAttentionProvider, and on a surface kept mounted out of sight. What counts as a
+view, and how a failed report is made up for, is under
+[Reading a conversation](../modules/agent-attention.md#reading-a-conversation).
 
 Sent-message attachments use separate image and file rows in
 `ConversationInputPartsView`: image thumbnails wrap together; file references
@@ -1521,7 +1798,7 @@ second keeps a child reply and the parent's final reply in one group when the
 announcing message is on an earlier page. `parent_run_id` alone also marks
 serial queueing and never forms a group or folds a reply. Once every Run in a group is settled, one
 default-collapsed `TurnWorkspaceSummary` line sits under the main Agent's final
-reply (under the group's last message if it wrote none). It reads each Run's
+reply (under the group's last message, or its last card, if it wrote none). It reads each Run's
 bound batches, lists each batch once and leaves a batch several turns share to
 the latest *settled* group that touches it (`planTurnSummaries`); earlier
 groups keep their exact per-Run diffs, and a later group that is still running
@@ -1538,6 +1815,19 @@ separately in the expanded section. A single eligible failed merge also exposes
 its target action next to the collapsed turn or complete pending-work list.
 The pending reader applies a slow first page before one queued refresh for
 the same conversation and permission scope. Changing scope invalidates it.
+While what it shows is merging or being checked it also reads every 3 seconds, on
+the shared periodic refresh, which decides by what is shown and so goes on hearing
+a return to the tab while a read is out. The return ends a periodic read left
+unanswered and makes one in its place; a read made for a change is neither ended
+nor doubled. An answer ends the reads asked for before it. A read made for a change
+and a continuation have 20 seconds, a periodic read the six intervals of its round;
+one that ran out of them has failed, and a failure is shown at once with "Refresh",
+also while a retry is out, until the next answer. "Refresh" ends what still hangs and
+asks anew. A read ended by a return, or one whose time passed behind a hidden tab, is
+not a failure. A refusal (401, 403 or 404, of the first page or a continuation) ends
+everything asked for or owed before it and withdraws the list; only a read asked for
+later, for the next change, shows it again. A refusal that a later read overtook
+with an answer has no say.
 Neither the collapsed nor the expanded merge action is offered while another Run is using the
 batch. This includes any Run of the summary that is still working and a
 later turn's Run the conversation still sees as active or waiting for review
@@ -1660,6 +1950,22 @@ metadata. It applies only to the saving person, Agent, runtime profile and runti
 key; ordinary options and other members' preferences are preserved. Recovery
 uses the existing same-installation model alternative and Supervisor budget;
 revoking the setting pauses a settings-authorized successor before admission.
+
+## Choosing the CLI account
+
+The Usage button is the one entry for accounts: its ring, percentage and, where
+there is more than one account, the name of the account in use belong to the
+same login. Its panel (`ConversationUsage`, with `ConversationAccounts` for the
+cards; bottom dialog on a phone) shows one card per Agent: the account in use
+with every window, each other account with its fullest window per allowance, and
+the choice itself on the same rows. A login shown on a card is not listed again
+below; API plans and logins the viewer may not spend keep their usage-only rows.
+Choosing an account saves at once. Automatic choice is saved only after the
+ticked accounts are confirmed, by a button that stays in view. The card also
+holds the idle summary and **Compact now**. Problems and refusals arrive as
+codes (`ConversationAccountProblem`, `CONVERSATION_ACCOUNT_REFUSALS`) and are
+worded by the client's translations. Rules:
+[Conversation accounts](../modules/rooms.md#conversation-accounts).
 
 ## Compact account usage
 
@@ -1786,8 +2092,8 @@ container support; no new positioning engine or dependency.
 `conversation/mobile/` owns only the compact navigation drawer and viewport
 subscription. Room and Project sidecar keep their existing ConversationSurface,
 execution preflight, Room permissions, draft scope and file-resource validation.
-The drawer searches only the current Room's conversations and retains existing
-unread/running projections. The Room drawer holds the full conversation title,
+The drawer searches only the current Room's conversations and shows their shared
+[Conversation status](../modules/agent-attention.md#conversation-status). The Room drawer holds the full conversation title,
 audience explanation and Notes actions below navigation. On small screens a
 working or queued Room turn without output, model or delegation metadata can
 share a line with its name and Stop action. No second transcript, transport or backend writer is
@@ -1845,11 +2151,127 @@ is still open there in place instead of staying pending.
 Mobile open/close never changes the remembered desktop sidecar preference.
 Project attention belongs to the Project page. The mobile Project chat header
 contains the conversation navigation.
-Conversation entry loads the newest message page. The transcript opens at its
-bottom once the selected conversation's messages are ready. The loading indicator
-ends when the message page arrives while Run details hydrate in the background. A reader can scroll
-back and request older messages while the conversation is open. Known permission
-changes still dispose the request scope and protected state (including an initial denial).
+
+Room and direct Agent transcripts, including both Agent Work layouts, open at
+the newest message before the first populated paint. The shared scroll hook
+follows the end as the transcript or viewport changes size (including a growing
+composer and notices). Once the reader scrolls up, it tracks the first visible
+message and its offset across reflow, including desktop divider drags. Returning
+to the end resumes following.
+
+When the Room already supplies its Project, the shared Project live reader
+starts the initial snapshot on subscription readiness or after 250 ms, whichever
+comes first; a reader that mounts after those 250 ms starts at once, as does every
+reader while the Project stream sits out a failure, when no handshake is under way. Changes
+during the read queue one catch-up. A periodic refresh
+leaves an outstanding page read alone for up to three refresh intervals. A
+standalone Room starts immediately. Known permission changes still dispose
+the request scope and protected state, including on an initial denial.
+
+Room messages display before Run details finish. Run status is still read for
+the entire page, in one request for up to 50 Runs: `runsApi.get`
+(`api/runReads.ts`) sends what is asked for in the same moment together, each Run
+once, as one [Run detail set](../modules/client-server-protocol.md#run-read-model-runsrunreadmodelts-runtoout).
+A longer list is split, with what is at work and what the newest messages name
+first. Each caller still gets its own Run's answer and can leave alone; the
+request ends when the last one leaves. A request that waited its turn asks, when it
+is sent, only for the Runs somebody still waits for. Only unsent reads are shared, so a Run
+read after a command is read after it. The whole tab has at most two such
+requests out, and at most six for a single Run, which do not wait for the
+others. A server without the set answers 404 for it; every Run it was asked for
+then joins those same six.
+
+A read belongs to the Space and the signed-in session (`sessionEpoch`) it was
+asked for in. When that session ends (sign-out, expiry, another account), its
+reads end with it, sent or still waiting and with or without a signal: requests
+are aborted, callers get an `AbortError`, and nothing is sent or delivered under
+the next account. Replacing the account handle within a session (a password
+change) ends nothing; what is still waiting is sent under the new handle.
+
+One answer carries the whole set, so its slowest Run holds back the others in
+it. The server reads the shared records once for the set, but domain gates may
+still be read Run by Run, and workspace write rights Project by Project. The
+measured drop from 325 statements to 12 is for 25 ordinary Runs only, not a
+bound for every page.
+
+Each Run is shown when its own answer lands (`ConversationWindow`, above). A refused Run leaves the screen and is not asked for
+again; any other failure keeps what was shown and is read again with the next
+page. An answer never replaces that of a read asked for after it. That order is
+one for every read of a Run on the page: page reads, polls, the reread after a
+command, and the reads of a turn's own controls and of a work's result are all
+`ShownRuns.read`, which places a read when it is asked for (`modules/runs/latestRun.ts`).
+
+A page holds each Run once, in the `ShownRuns` of its `ConversationScope`
+(`modules/runs/shownRuns.ts`). The transcript, the activity strip, a turn's
+controls, quota controls, decision cards and a work's result (`WorkRun`) all draw
+that one and read it with its `read`, which shows the later of two answers and gives it to both who asked (to `take`, below); so do the
+readers of a Run's code changes (`useRunWorkspaceChanges`) and the outputs drawer. So a Stop beside a turn ends its tag
+in the strip at once, also while the turn has said nothing. A control placed on a
+page (`ConversationRunControls`) uses that page's Runs; used outside any page it
+has its own. `ConversationWindow` only adds which of them are its conversation's:
+a background Run some card reads does not become part of the transcript. A Run
+followed by several controls (one being cancelled, or one nobody supplies) has one
+timer for all of them.
+
+There a Run is not read yet, held, or refused, and refused is not the same as not read
+yet. The page has one *access* to a Run (`access`, an `AbortSignal`) from when it may be asked
+for until it is refused; a Run given back has another. Whatever is read of a Run goes through `ask`
+(`read` for the Run itself) and is kept with the access it was read under, so it is drawn and reported only while
+that one lasts (`useRunAccess`, `useRunAccesses`): the turn of a work's result, a direct chat's turns,
+code changes and diffs. Several requests that make one reading (a diff's list, file and waits) are one `ask`.
+
+An answer is given to the `take` of whoever asked, in the very step that finds the access and the caller's own signal
+still good, and what is made of it (keeping, showing, reporting, telling a panel) is made there. The promise carries no
+content, because either can end between an answer and the code that awaits it. It only says how the read ended:
+`true` when it was given; `false` when that access was refused, by this read or by anyone meanwhile, also if there is
+a new one since; an `AbortError` when the caller's own signal ended it; and any other failure as it is. It settles at
+once in the second and third case, also if the request does not (`untilAborted`, the same step for a request that is not
+`ShownRuns`', such as a direct chat's send and follow). So an old answer or refusal neither reaches a new access nor is
+handed to whoever asked under the old one. A refusal is decided in that step too: it does not count when a read asked
+for later has been answered, also when both arrive in the same moment, in either order; a later read that has no answer
+yet does not hold the refusal up, and ends with the access.
+
+`refuse` drops the Run, ends its access and its poll, and from then on `read` ends with `false`
+without asking, `follow` follows nothing, and a Run supplied by a parent, an earlier
+answer or the reread of a command is not taken. A 401, 403 or 404 on any read of the
+Run refuses it, unless a later read was answered meanwhile; so does one on the stream
+of its turn or on the turn a work's result shows. A settled Run whose turn alone is
+refused in a Room is not refused, nor is a summary-only Run. Any other failure keeps
+what is shown and may be read again. A refused Run's controls are unmounted, with their
+commands and authorization reads, and leave one line saying that the work is withheld;
+the other Runs of the page go on. A refused conversation, in a Room or a direct chat, refuses the page as a whole, also
+for a card that is mounted only afterwards.
+Another person or role has Runs of its own and asks for itself. Within one, a refusal ends in two ways. `reopen`: a
+conversation opened again asks for everything again. `restore`: an authorized answer read since names the
+Run (`RunListing`: when it was asked for, and the Runs it names). The answers that count are a work and each further page of it
+(`useWorkPages`), the check of a conversation (`ConversationDetail`) and a page of the outputs drawer, also when they say nothing
+new; `listedRuns` takes the Runs out of them, none from a summary. A Run is given back only when the answer was
+asked for after the refusal, and only if it is named: another page of the same work gives back nothing it does not name. Being
+named only allows the Run's own read, which may refuse it again; that read is made once for each answer, so nothing loops.
+A panel within another with the same access is given back what the outer one is (`contain`).
+Runs that were not refused are untouched: no reread, no new poll, no second receipt. Subscribers draw only when their own Runs change;
+typing changes none.
+
+For successful replies outside the last ten messages with
+rendered rows, turn details load within 400 px of the viewport. Failures,
+unanswered Runs and Runs without their own row keep eager reads, as do all
+turns when intersection observation is unavailable. Readers can still request
+older pages.
+
+What arrives late must not move or redraw what is being read. A saved reply whose turn is not read yet is drawn
+through `ConversationTurn` as the turn it will be (`unreadTurn`), with the line its work folds into already in place;
+the turn then fills that line in and leaves the reply's elements alone. The last ten rows of a page are drawn first,
+in a Room and in a direct chat; the rows above follow in an interruptible render (`useDeferredValue`), and displayed
+messages are reported, and older turns looked for, once those are there. Streamdown's code blocks are laid out in full
+in a transcript (`index.css`): its 200px estimate for one not yet seen moved the text on the way up.
+
+Reuse / Dependency Check — the opening read uses `useProjectLiveRefresh` and
+the existing authorized message cache. Native resize and intersection observers
+complement `use-stick-to-bottom` without a new dependency. The Run detail set
+follows the conversation status read (repeated ids, a bounded set, one request
+for what a page asks for at once). It is batched inside `runsApi.get`, so every
+caller keeps one promise per Run; `dataloader` was not added, as it has neither
+an abort per caller nor a way back to single reads on an older server.
 
 Direct Agent chat displays the authorized saved messages as soon as their page
 arrives. Recent reply turns and unreplied Run states load in parallel. Sending
@@ -1860,13 +2282,37 @@ mainline Room and import statistics, and imported sessions load on their tab.
 A direct Room link found on the first authorized directory page can start its
 transcript while the remaining pages populate navigation.
 
-### Revisit cache for the latest page
+### Agent Work opening and revisit cache
 
-`lib/conversationPageCache.ts` keeps the latest Room message page of at most
-three recently read conversations in this tab's memory only, never in browser
+Agent Work starts the authorized messages read alongside its Room or Agent
+detail. `openingHistory.ts` hands the pending read to the mounted transcript
+only once, after detail succeeds. A Room with a known Project uses the same
+Project subscription as the transcript. Each live invalidation immediately
+changes its in-memory version, before the coalesced refresh. The transcript
+starts a fresh read if that version, the session epoch, cache generation or
+viewer and destination scope changed before handoff. The first handshake of the
+subscription announces no change: a page asked for before it is shown when it
+arrives, and then read once more by its revision. A failed detail discards
+the opening read. Regular refresh, send and pagination own their own requests.
+
+On eligible Agent Work revisits the newest-message check also starts alongside
+detail. A matching check lets the transcript paint up to ten recent messages
+before the full page replaces them. That is so for every transcript that opens beside
+its detail, also when the detail answered before the Project was heard: then nothing was
+read ahead, and the transcript asks for the page and the check itself. A partial Room preview defers message
+location and view reporting until the complete page. Direct chat previews
+only user and assistant text. Cards, reading reports and send readiness wait
+for normal history and decision restoration. Direct chats use their own
+Agent and session keys in the same memory budget, with the direct session
+messages endpoint for both reads. A full response always supersedes preview
+text, and a transient failure of the direct page clears the preview.
+
+
+`lib/conversationPageCache.ts` keeps the latest message page of at most
+three recently read Rooms or Agent Work direct conversations in this tab's memory only, never in browser
 storage: at most 256 KiB serialized in total (128 KiB per entry), each entry
 expiring one hour after it was stored, with a timer that removes it even
-without a read. Entries are keyed by user, Space, Space role, Room,
+without a read. Entries are keyed by user, Space, Space role, Room or direct Agent,
 conversation and read-only reading. A page carrying image or file
 attachments, a page too large to hold, or a page with another conversation's
 messages is not stored, and any older copy of it is dropped.
@@ -1903,11 +2349,26 @@ full local date and time.
 
 Open conversations refresh while visible and catch up on return to the foreground.
 Send, discussion, and queue receipts invalidate earlier list reads.
-A pending timer read can be retried after three intervals and is canceled after
-six intervals or when its polling subscription ends.
-Foreground and timer refreshes share a minimum interval of 2.5 seconds while
-a Run is active and 5 seconds otherwise. Failed connections and 5xx answers retry
-quietly. Three consecutive refresh failures
+A Room conversation is read again when its
+[Project updates](PROJECT_WORK.md#live-project-read-invalidation) name it: new,
+edited or removed messages, the queue, discussions, its title, and access through
+its Project. While those are heard and the last read left nothing owed, a timer
+read every 20 seconds only checks. Without them (a stream that is down or refused,
+a read that failed, a stale turn) the timer reads every 2.5 seconds while a Run is
+active and every 5 seconds otherwise. Every one of these reads names the page it
+holds (`known_revision`): after the same access checks, an unchanged page is
+answered without its messages. A withdrawn access therefore shows at the next
+change or check, and any read of the conversation is refused at once.
+A timer read is one round until the page and all read for it (Runs, discussions,
+older notices) has answered. It can be retried after three intervals and is canceled after
+six intervals or when its polling subscription ends. What it had not finished reading
+is read by the next round, which goes by what is held; that a round changes the pace,
+by bringing a Run at work, does not end it. Returning to the tab ends a round that
+is still out, whichever of its reads it waits for, and reads the page at once, or
+after a send that is under way. Otherwise visits closer together than the interval
+read once. A page read begun by the opening, a change or a command is left alone.
+Failed connections and 5xx
+answers retry quietly. Three consecutive refresh failures
 show one localized notice, and a successful message read resets the count.
 
 The newest message page keeps the server's transcript order. An overlapping full
@@ -2062,6 +2523,19 @@ paused Runs, hiding automatically once all of them settle:
   even when the subsequent state reread fails. Backend `run.stop` stops only
   the addressed Run (its execution process group and any paired pending
   automatic handoff summary Run); it does not cascade-cancel delegated children.
+- **What a Stop lasts as long as**: the Run's *tenure* (`runTenure` in
+  `useRunActions.ts`), which is the page's access to it and its standing in the
+  conversation. It is taken when the Stop is given: on the click for one Run, when the
+  targets are frozen for Stop All. The lock, `Stopping…`, the reread, the errors, the
+  Run's part in the Stop All summary and the unconfirmed
+  [Agent Work hint](../modules/agent-attention.md) count only while it lasts.
+  A hint confirmed by then waits for its result as ever, and what was accepted later still
+  has Agent Work read anew, without a hint. After that a command
+  already sent is not cancelled, a later wave does not send one, and no answer touches the
+  Run, also when the same Run is back. It can then be stopped anew, beside a Stop All still
+  waiting for others, and neither command unlocks or answers for the other. While something
+  has the Run throughout, none of this applies. Run controls elsewhere (`useRunActions`) go
+  by the access alone, so there too a Run refused and given back starts afresh.
 
 ## Owner-only organization and transfer
 

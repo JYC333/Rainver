@@ -70,6 +70,12 @@ Rules:
 
 ## 3. Content Access
 
+`access/contentRowAccess.ts` supplies the canonical row and guard reads that
+Agent authorization uses. Source item full reads use the same row and
+registered guard, with the caller’s existing oversight setting. The generic
+content decision also applies the Research and Retrieval release gates for
+Artifact reads.
+
 All persisted content uses one read model. An active membership in the
 resource's Space is required first; project_folder/project scope gates are applied
 second; owner, visibility, and explicit grants are evaluated last. Visibility
@@ -121,7 +127,8 @@ They inherit their document's Project scope but default to `private` even on a
 inheritance would publish it the moment it is typed. The author may opt in to a
 wider visibility, bounded by the document's own — an annotation can never be
 more widely visible than the thing it annotates — and grants are inherited only
-when the annotation itself is `selected_users`.
+when the annotation itself is `selected_users`. An annotation in a PDF is private
+or shared with the Project of its file, and nothing else (`READER.md` → Annotations in a PDF).
 
 The user-facing access ladder is **only me → in this project → whole Space**;
 `selected_users` is a separate explicit share. Moving an existing row into
@@ -364,6 +371,24 @@ owner/admin responses are centralized in `server/src/modules/routeUtils/access.t
 These helpers do not replace `PolicyGateway`; sensitive action gates still go
 through the policy module.
 
+### Types with a guard
+
+The rules above judge one row by its own policy. A content type whose rows also depend on something else
+declares `guarded` in `ontology/entities.ts`, and its module registers a `ContentPolicyGuard`
+(`access/contentPolicyGuards.ts`) from its init path. Today that is `reader_annotation`: an annotation in a
+PDF is readable only to who reads that version of the file now, and only its author manages it.
+
+- `contentDecisionFromDb` and `contentOwnerFromDb` ask `readable` after their own answer, with or without
+  oversight. A Task link to such a type asks it too.
+- Policy, access logs, disclosure and `content.access.update` ask `manageable`, otherwise 404. A Space owner or
+  admin is no exception. An update first takes the guard's locks (`lockForUpdate`), then its rules
+  (`checkUpdate`, 422), then the ordinary steps.
+- The guard asks for the person alone, whatever oversight the caller allows, and answers for the rows it covers;
+  for others everything stays as without one. While a guarded type has no guard registered, all of these deny.
+- A covered row takes no demotion release closure, because it reaches no Run; an exposure that names one is
+  refused with `demotion_exposure_changed`.
+- The three `content.*` operations authorize before they lock the person, since Projects are locked before people.
+
 ### Space oversight modes
 
 A Space chooses, at creation time only, how much read visibility its
@@ -391,12 +416,42 @@ lower oversight mode pierces it either (sharing `highly_restricted` content
 requires an explicit, auditable sensitivity downgrade by its owner, not an
 oversight escalation).
 
+A read that needs the row in full uses `contentFullReadSql`: the read predicate
+and a level of `full` as one condition, which names the viewer's grant and
+oversight once. Do not write `contentReadSql(…) AND contentAccessLevelSql(…) =
+'full'` in a gate that others nest; the repetition multiplies with each level.
+
+#### How the SQL form is written
+
+A gate is never pasted into another gate as text: nested, that once made statements of 150,000 characters, which
+PostgreSQL parses and plans anew each time. The builders in `access/` compose database functions instead
+(the access-rule step in migration `0026_project_work_docs_reading_and_execution.sql`), of two kinds:
+
+| Kind | Functions | For |
+| --- | --- | --- |
+| Inlined: `LANGUAGE sql`, planned as part of the statement | what a person belongs to, reads or holds (`access_spaces`, `access_projects`, `access_grants`, `access_overseen_spaces`, …), the entitlement to a Source connection, one Source item (`access_source_item` by subscription, `access_source_document` by the connection's consent), snapshot or Space object by id, the Runs behind a workspace change set (`access_change_contributors`) | a rule that every row of a list asks |
+| Called: `LANGUAGE plpgsql`, keeps its own plan for the life of a connection | `access_reads` (any content resource by id), `access_run_room`, and the rules that nest others: `access_research_outputs`, `access_source_context`, `access_source_origin_level`, `access_pdf_text_level` | a referenced row, or a rule behind a cheap condition that few rows meet |
+
+- The row that a statement lists or locks keeps `contentReadSql` or `contentFullReadSql`. A call for each row makes a
+  scan of a long list many times slower, and the recheck after a lock wait must read the locked row's own columns.
+  An inlined function over the row's columns is no way around it: PostgreSQL then looks up the viewer's Spaces,
+  Projects and grants again for each row instead of once (20,000 rows: 200 ms for 10 ms). So a statement carries
+  700 to 1,400 characters of rule for each kind of row it lists. Do not write such a rule twice in one statement: name its
+  result once, in a CTE or a `CROSS JOIN LATERAL`.
+- A row reached through another one uses `contentReferenceReadSql` (a Run it came from: `runInheritedReadSql`).
+- All functions read with the caller's rights: no `SECURITY DEFINER`, no `SET`. An inlined one with either, or one not
+  `STABLE`, would be called instead.
+- `contentRuleSql` is the one text of the content rule. The functions are generated from it and from the lists it names
+  (`src/composition/accessRuleFunctions.ts`), so a changed rule needs a migration
+  ([Migrations](../../server/migrations/README.md#access-rules-as-functions)).
+
 Owner-only rows are the second exception. An entity's content-access
 declaration may carry an `ownerOnlyPredicate` (`ontology/entities.ts`); rows it
 matches are readable by their owner alone — the space-shared, grant and
 oversight branches of `contentAccessSql` do not apply, and the access level is
-`deny` for anyone else, in every oversight mode. Today it marks the Gmail
-monitor draft (`OWNER_ONLY_PROPOSAL_TYPES`), the Gmail match reminder
+`deny` for anyone else, in every oversight mode. Today it marks the owner-only
+Proposals (`OWNER_ONLY_PROPOSAL_TYPES`, among them the Gmail monitor draft and
+`file_share`, which names a private file), the Gmail match reminder
 (`OWNER_ONLY_ALERT_KINDS`), the Run that drafted such a proposal or showed it
 again (`proposal_card_placements`; its trace, turn, I/O and tool results name
 the draft), a Run that may read the owner's
@@ -544,7 +599,7 @@ group does not leak PDR ids or delegation text from a private child Run. The dai
 reads (`dailyReports/`) carry no Room term either; in practice they are
 restricted to the viewer's own non-Room artifacts, but they have not been
 audited against this rule. Cross-space reads always fail regardless of oversight;
-targeted publications (8c) and capture relocation (8f) are the only cross-space transfer
+targeted publications (8c), capture relocation (8f) and the file copy (8i) are the only cross-space transfer
 paths.
 
 ### Usage events
@@ -620,6 +675,24 @@ Admin oversight does not grant this access.
 See [modules/rooms.md](../modules/rooms.md) and
 [ADR 0018](../decisions/0018-room-as-visibility-boundary.md).
 
+### Work authority (scheduled and automatic work)
+
+One decision, `decideWorkAuthority` (`server/src/modules/access/workAuthority.ts`,
+[ADR 0040](../decisions/0040-project-work-authority.md)), answers `view`, `manage`,
+`execute`, `write` and `notify` for a work item. Each answer has a fixed reason and next step.
+An Agent acting for a person must also be admitted to the Project (person ∩ Agent).
+Ownership (`project` / `personal` / `system`) is explicit and stays separate from
+creator/modifier audit, the execution basis (resource offer and consent), credentials and
+run version. Project work never borrows an admin's or a departed person's permissions.
+The notification conversation never widens who reads. Personal work is managed by its owner
+only. Surfaces show the decision; they do not compose their own.
+Every schedule control path (Agent tools, owner cards, the `/automations` center's
+`work.center.control`) reaches a kind's adapter only through `scheduleTarget()`
+(`monitoringStatus/scheduleTargets.ts`), which decides `manage` before a change or run and
+`view` before a stored answer; `server/test/workAuthorityBoundary.test.ts` fails a direct
+adapter import or an unregistered kind. Failure notices (`access/workFailureRouting.ts`) go
+only to people the decision names and never carry titles or content.
+
 ### Commands on shared records
 
 Reading a record and acting on it are different standings. Each kind of
@@ -627,10 +700,13 @@ command has one authorizer, and every path that issues the command goes
 through it:
 
 - **Agents.** `assertAgentOwner` (`agents/agentAccess.ts`) gates identity,
-  config, version restore and runtime-profile writes: the owner; for an unowned
-  system-managed Agent, the Space's owner or admin; never the Assistant, whose
-  runtime profiles follow its Project's writers. An automation may name only an
-  Agent its creator can read.
+  config and version restore: the owner; for an unowned system-managed Agent,
+  the Space's owner or admin; never the Assistant. `canConfigureLoadedAgent`
+  decides runtime profiles, system resources, and Agent-scope asset versions,
+  pins, Skill overlays and binding proposals: the same people, except that a
+  managed Assistant's belong to its one configurer (`canConfigureAssistant`),
+  never to a Project writer or Space admin by role. An automation may name only
+  an Agent its creator can read.
 - **Inquiry Threads.** `assertThreadReadable` (`inquiry/threadAccess.ts`) is the
   root's content predicate, 404 on refusal, on every Thread path: sub-resources,
   signals and candidates, advice, retrieval, and knowledge extraction and
@@ -710,6 +786,12 @@ Tasks enforce visibility on all read, mutation, and sub-resource paths.
 - `GET /boards/{board_id}/tasks`: task visibility is applied per-row to the
   result set before returning. Private tasks are filtered from the board view
   for non-owners.
+- `GET /boards`, `GET /boards/{board_id}` and its `/tasks`: a Board of a Project,
+  or of a Project's folder, is read only by who reads that Project
+  (`boardReadableSql`, over the shared Project and folder predicates). The list
+  applies it before its total and pages; the other two answer 404. One Board is
+  judged and read, with its columns, in one snapshot. A Board of no Project is
+  the Space's own.
 
 Private tasks are not readable by same-space non-owners.
 
@@ -919,10 +1001,14 @@ The Notes workbench reads `GET /me/notes` and `GET /me/notes/organizer`
 as the authenticated session person. The browsed Space is ignored. A snapshot
 applies active membership, Note visibility, current Project and Source lineage
 access per source. Body or hashtag matching requires full content access. The
-list returns metadata only. It checks current write eligibility to present
+list returns metadata, visibility, owner and a preview of up to 160
+characters. It selects only Notes the person may read in full, so a preview
+shows no body that a detail read would refuse. It checks current write eligibility to present
 archive, trash and restore controls. Every source command still enforces its own
 authority. The organizer returns authorized projects and their directories plus
-ordinary personal directories in the current person's own Personal Space.
+ordinary personal directories in the current person's own Personal Space. A
+directory names its home Note only to a person who may read that Note. Folder
+counts apply the same predicates as the list and count what the person may read.
 Inbox and team source folders are separate from personal filing targets.
 A background tab checks the authorized summary and full-read flag without
 a detail read or log entry. Source placement uses the original Space and
@@ -958,6 +1044,38 @@ join in `server/src/modules/frontendSupport/`).
 Visibility filters are applied to tasks and proposals. No raw
 artifact payloads or full memory content is returned — pointer metadata only in timeline.
 
+`GET /me/lists/:list` and `GET /me/reading` (`frontendSupport/allSpacesLists.ts`)
+are the person's own lists over every Space: activity, proposals, tasks, Boards, memory,
+Knowledge items and sources, domains, library items, Artifacts, direct Sessions,
+Plans, and the reading queues. They decide nothing about access. The route
+resolves only the session person (`resolvePerson`) and ignores the browsed
+Space. Each active membership is read separately through that list's own
+one-Space read (its `personReads()` entry, or `ReadingService` with the reader's
+private Project links), so membership, module, Project, visibility, redaction and
+oversight rules are exactly those of opening the list in that Space. The rows
+are then merged, and every row names its `space_id`. Memberships are read again
+after the lists: if one ended meanwhile, the read starts over without it, and
+none of its rows or counts is answered. A Space that refuses the list (4xx) is
+left out unnamed. One that cannot be read now is reported as `failed` with no
+error text, and never leaves part of its rows on a page. A filter naming an
+object is applied only in the Space that owns it, and an object of a foreign
+Space is answered as one that does not exist. A reading cursor is bound to its
+person and to the filters and order it was asked with, and each Space's part is checked
+by that Space's own read. If a Space the
+cursor began with is no longer a membership, or refuses, the next page is 409 even
+when that Space had no more rows: its rows are on the pages already shown. For the
+same reason a Space read to its end keeps its place and a 128-bit digest of its access
+fingerprint, so losing a Project in it is 409 too. A Space
+that only cannot be read now is `failed` and keeps its place. Responses are
+private and no-store. The routes grant no write: whatever is done with a row is
+a command to its own Space, under that Space's authority. They are not shared
+with the Assistant (`personReadCoverage.json`).
+
+`GET /me/plugins/effective` (`plugins/routes.ts`) is the same kind of read for plugin
+enablement: the effective map of each Space the person is an active member of, the one
+`GET /plugins/effective` answers there. It resolves only the session person, names no
+other Space, and grants nothing: every plugin operation checks its own enablement.
+
 `GET /me/agent-attention`, `/me/agent-attention/item`, `/me/agent-attention/item/results`
 and `/me/agent-attention/conversation` are also intentional
 user-level cross-Space readers (the last two read one explicit source Space; the
@@ -975,6 +1093,12 @@ missing, invalid or expired session is still 401) and grants only reads; see [ag
 "My Agents"), `GET /me/agent-attention/stream` and
 `GET /me/agent-attention/snapshot`. Stream/snapshot windows may include authorized
 work titles and use the same source visibility gates below.
+`GET /me/project-updates/stream` watches up to 32 named Projects, in any of the
+person's Spaces, and carries no content. It resolves only the session person and
+checks each Project's active Space membership and read gate before it says anything
+about it and every 30 seconds; a Project the person does not read is answered
+`denied`, whether or not it exists. A changed conversation is named only to someone who
+reads that conversation. Every read that follows passes its own gate.
 `GET /me/information-center/follows`, `/items`, `/relations` and `/similar`
 are intentional user-level cross-Space readers: they resolve only the session
 person, ignore the browsed Space, and read each active-membership Space through
@@ -1251,7 +1375,9 @@ a Reader body group only by an earlier Reader body group of the same whole
 root (item and body version) — and otherwise announces it whole, root
 included; a group of one kind never tells one of another, since either may be
 withdrawn while the other still shows — a notice withdrawn since (a Room the
-member left) has told nothing. The
+member left) has told nothing. An earlier notice is judged only when the
+pointers it stores could tell such a group: a Run has one notice for each page
+it read, and judging all of them for each new one grows with their square. The
 listing pages stored notices by their stored time at full precision (a
 separate `created_at::text` key), so none in the millisecond a batch ends in
 is skipped; the public `created_at` is unchanged. A member who may read none gets no notice, so a limited Room gives
@@ -1261,7 +1387,9 @@ Projects and Rooms the person reads in each consulted Team Space with their
 grant generations, and the Room-backed Runs its rows came from
 (`access/readerAuthority.ts`), so a Room or Project revocation commits before
 the release's snapshot (and the read runs again) or waits for its commit;
-only the person's own readable Projects and Rooms are locked. A Session's
+only the person's own readable Projects and Rooms are locked. The personal release and Research
+readers share the grant, Source admission and Project share generations in
+`access/contentGenerationSql.ts`. A Session's
 retained model context is not resumed for a turn in which a Space whose rows
 it holds would no longer pass the gate, a Team Space's recorded Projects or
 Rooms are no longer read by the person under the same grant (a revocation
@@ -1398,10 +1526,16 @@ Implementation and tests:
 Core Sources tools take the same path ([ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md#6-in-place-reads-and-inherited-scope)):
 `source.gmail.mail.read` is a sensitive read and search offered in every
 ordinary conversation of a Project (the owner's private one, a Room, the
-mainline) in the mailbox owner's own turn after their opt-in, under the
-owner's one standing consent for that Project, connection generation and
+mainline) in the mailbox owner's own turn while Agent reads are on for the
+connection, under a standing consent for that Project, connection generation and
 purpose (`plugin_data_grants.scope = 'project'`; no per-Run, background or
-Space-wide consent exists for a core tool). It is a **Project-bound** core
+Space-wide consent exists for a core tool). While exactly the owner reads the
+answer that consent comes with the connection (`owner_only_read`, the reader
+count rechecked before every send and at release). For any wider audience it is
+the owner's authorization, once per mailbox and Project. The same
+authorization lets the Project keep organised results (`project_results`), and
+never lets a member search or open the mail, which is a separate delegation. No
+earlier, narrower grant is upgraded into any of these. It is a **Project-bound** core
 tool (ADR 0033 §6): the Run keeps the conversation's own
 runtime (paired Host, native CLI login or ModelProvider) because the
 credential stays on the server and only the broker's bounded result reaches
@@ -1416,7 +1550,11 @@ disconnect, reconnect, revocation, forget, leaving the Project and account
 disable end it and any pending request for it (`expired`, never revived);
 another Project and nobody else's Run uses it. Ended consents and approved
 requests stay as evidence and never block forgetting the connection.
-What a Run that read Gmail produces stays private, and a conversation with
+What a Run that read Gmail produces stays private, except a Project work
+document's record whose every source the server can name and whose owners allow
+the Project to keep it ([Sources of a turn](../modules/project-work-docs.md):
+judged from recorded reads and their copies, never from what a model says it
+used; unknown or incomplete stays private). A conversation with
 such a read is not reflected into Memory; the read does not mark the
 conversation for isolation. Every later Run of that conversation inherits the
 read's taint regardless of its Host or isolation, so its outputs are private
@@ -1574,6 +1712,37 @@ session it was handed when that is still the thread's current pointer, bound
 to an isolated launch of its thread in the same profile; its context reset
 resets that Session's own thread, for its owner only
 ([Sources → On-demand Agent reads](../modules/sources.md#on-demand-agent-reads)).
+
+### 8h. A person's storage
+
+`file.upload.begin` counts what a person has stored across all their Spaces
+(`files/admission.ts`), because the quota belongs to the person (ADR 0041 §8). It
+sums only versions charged to them and their own open uploads, reads no name or
+place, and gives the total to nobody else. A refusal carries the person's own
+quota, used and reserved bytes and nothing about where they are.
+
+`file.storage.usage` (`files/usage.ts`), behind `/settings/storage`, ignores the browsed Space
+as well. It lists the files whose versions are charged to the caller, with size, dates and
+count. A title, the places and the Space's name come only from a Space the person is an active
+member of, and each place through its own site as the person alone, without oversight;
+everything else is null. Deleting, restoring and purging act in the file's own Space under that
+Space's ordinary gates.
+
+### 8i. Copying a file into another Space
+
+`POST /api/v1/me/files/{fileId}/copies` (`file.copy_to_space`, `files/copies.ts`; ADR 0041
+§4) carries a file from the person's own Personal Space into a Project of another Space. It is
+person-scoped like `POST /me/filings` and ignores the browsed Space. The person must hold the
+file there and read its newest version in full as themselves alone, without oversight; a file
+that is somebody else's, held by a Project, or unknown gives the same 404. The target must be a
+Project they may write to. The target Space names the size, state and receipt of the copy, and
+nothing in the source Space.
+
+A job writes the bytes again: no content row, location or version is shared between Spaces,
+and nothing in the target reads the source afterwards. It opens the source only while the
+person may still read it, and places the copy as that person after both rights were asked
+again under locks; either one gone ends the copy as `failed`. Agents have no such action, and
+the other direction, out of a team Space, is not offered.
 
 ## 9. Credential, Provider, and Runtime Secrecy
 
@@ -1886,6 +2055,70 @@ For example, the Folder clone proxy checks CONNECT targets while Git handles HTT
   through the outbound guard and dials only the pinned address
   (`modules/project-files.md`).
 
+### Shared file bytes
+
+The `files` module ([modules/files.md](../modules/files.md), B71) keeps no
+permission. A byte route names a use, asks that use's site through
+`authorizeFileUse`, and hands the answer to `serveFile`, which accepts nothing
+else. The site is asked again for every request, ranges included.
+
+- Three routes serve stored files: a Source item's original, an Artifact's `/content` and
+  its `/export`. Each runs the gate it had before: the item with that exact snapshot, or
+  the Artifact, through the item as well when a raw snapshot names it. `version_id` opens
+  only a version that the use shows. The two sites answer with oversight or, for a caller
+  that must read as the person alone, without it (`includeOversight`, no default).
+- Originals from before files that could not be joined are no stored files. They are read
+  through `storage_path` after the same gate, export included, and are the only Source PDFs or
+  Project documents that are. No link below the storage root is followed to them.
+- `/api/v1/files/uploads/{uploadId}` and `/content` answer only the person who
+  started the upload, in the Space they started it in, while it is unfinished.
+  Another member, another Space, an unknown id and an ended upload give the same
+  404. After it ended the uploader can still read its state; the receipt in it
+  appears only while they can open the result.
+- `PATCH` is a byte transport without its own operation. Its size and rights come
+  from `file.upload.begin`; session, active Space and CSRF origin checks apply as
+  to any request. A request is limited to 16 MiB and to the admitted size, counted
+  while reading, and a body of another content type is refused unread.
+- The served type comes from the stored bytes, never from the name or the
+  client. Only PDF, five image types, common audio and video, and UTF-8 text are
+  served as themselves; HTML, SVG and XML are `text/plain`, anything else is an
+  `application/octet-stream` download. Every answer of `serveFile` and of the
+  upload's `/content`, refusals included, has `nosniff`,
+  `Content-Security-Policy: sandbox; default-src 'none'` and
+  `Cross-Origin-Resource-Policy: same-origin`, and is an attachment unless the
+  request asks for `disposition=inline` and the type is one of those above. The two content routes show
+  a PDF in place without being asked, in the same sandbox. The page's own policy allows
+  `media-src 'self' blob:`; `blob:` is for the sound or video that the same tab is still uploading.
+  The page shows a text as text and never puts a stored file into a frame.
+- Viewing is receiving: a person who may view a type that is shown in place can save its bytes. `exportable` only
+  decides whether Rainver offers the download and serves the types that cannot be shown.
+- A download, picture, sound or video is fetched by the browser itself, with the session cookie and the Space in the
+  `space_id` query, but without the header that names the account of the tab. So the web app first asks with `HEAD`, which
+  carries that header (`contentType` in `apps/web/src/api/fileContent.ts`), and starts nothing after a refusal or
+  a sign-out. What the browser asks after that is decided for whoever is signed in then: a download that began goes on
+  when the person signs out, and after a change of account in another tab the next part is judged for the new account.
+- A PDF's cover is drawn in a process of its own (`files/coverDrawing.ts`): one compiled file, no shell,
+  an environment of `PATH`, `HOME`, `LANG` and `TMPDIR`, the open file as its input and the
+  picture as its output. It is given no database address, secret or storage path. pdf.js may evaluate no code and
+  load nothing from outside the file (fonts, character maps, colour profiles, XFA). `prlimit` ends it at 2 GiB
+  of memory and 60 s of processor time, the server after 30 s, and its answer is accepted only as a WebP picture
+  of bounded size whose headers agree with the bytes received. It runs as the server's user and without a file-system or network sandbox of its own. A
+  cover leaves only through the gate of the content (`.../cover`).
+- The local store opens regular files only, follows no link below its root when it reads,
+  writes, creates or deletes, and refuses to work when its marker file is missing
+  (503), so an unmounted disk is never taken for an empty one.
+- Nothing tells a person that the Space already had the bytes they sent: every
+  byte is always transferred, commit runs the same statements either way, and the
+  answer has one shape. `file.upload.matches` names only files of the chosen holder that
+  the person can open now.
+- A place that shows a file to a Project's readers is made only when all of them can already
+  read that version in full, or by somebody who manages the file
+  ([Projects and other places](../modules/files.md#projects-and-other-places)). A new version
+  needs the manage right at every place it would appear in.
+- A purge needs the recycle bin and the manage right on every place the file had. Only a person can
+  ask for it. The instance admin sees sums, counts and quotas of each person
+  (`file.storage.accounts`), and neither files, names nor places; everybody else gets 404.
+
 ### Deployment and network exposure
 
 - The deployer has host-equivalent authority because it mounts docker.sock. Its Unix
@@ -1949,7 +2182,7 @@ For example, the Folder clone proxy checks CONNECT targets while Git handles HTT
   account setup or login](../../server/src/modules/hosts/ordinaryToolAccountRoutes.ts)
   or [managed subscription login](../../server/src/modules/providers/commands/routes.ts).
   [Project Folder routes](../../server/src/modules/projectFolders/routes.ts) guard
-  `tree`, `file`, `file/note-backlinks`, `git/status` and `git/diff`. Backlinks
+  `tree`, `search`, `file`, `file/note-backlinks`, `git/status` and `git/diff`. Backlinks
   first reuse the file read. Host I/O, Git commands and [policy audit
   records](../../server/src/modules/projectFolders/repository.ts) depend on the
   operation and location. [Run file preview](../../server/src/modules/runs/routes.ts)

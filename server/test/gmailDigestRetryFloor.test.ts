@@ -21,7 +21,6 @@ describe("a summary's retry floor after its owner's new time or request now", ()
   it("keeps a wait that is no failure, and forgets one already over", () => {
     const busy = new Date(now.getTime() + 4 * MIN).toISOString();
     expect(retryFloorAfterOwnerTiming({ retry_not_before: busy, failure_count: 0, last_error_code: null }, now)).toBe(busy);
-    expect(retryFloorAfterOwnerTiming({ retry_not_before: busy, failure_count: 0, last_error_code: "gmail_application_mailbox_conflict" }, now)).toBe(busy);
     expect(retryFloorAfterOwnerTiming({ retry_not_before: new Date(now.getTime() - MIN), failure_count: 2, last_error_code: "x" }, now)).toBeNull();
     expect(retryFloorAfterOwnerTiming({ retry_not_before: null, failure_count: 2, last_error_code: "x" }, now)).toBeNull();
   });

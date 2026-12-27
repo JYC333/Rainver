@@ -2,7 +2,7 @@ import {isOperationTransaction} from '../../db/operationTransaction.js';
 import { EvolutionAssetRefusal } from "./assetRefusal.js";
 import {withBundleDecisionOwner} from '../systemActions/operations/proposalTransitions.js';
 import {withPolicyAuditRecovery} from '../policy/auditWriter.js';
-import {queueBundleDecision,decisionReceipt,assertNoActiveBundleDecision} from './bundleDecisionJob.js';
+import { queueBundleDecision, decisionReceipt, assertNoActiveBundleDecision } from "./bundleDecisionQueue.js";
 import type {FrozenBundleMember} from './bundleDecisionTypes.js';
 import {sha256Json} from './hash.js';
 import type {PgProposalApplyService} from '../proposals/applyService.js';
@@ -15,6 +15,8 @@ import type { ProposalTransactionResult } from "../proposals/applyService.js";
 import { lockEvolutionAssets } from "./assetLocks.js";
 import { stableJsonStringify } from "./hash.js";
 import { proposalTitleParts, proposalTitlePayloadSql } from "../proposals/titleParts.js";
+import { objectValue } from '../routeUtils/values.js';
+import { lockBundleDecision } from "./bundleDecisionQueue.js";
 
 const RISK_ORDER = ["low", "medium", "high", "critical"] as const;
 
@@ -158,14 +160,8 @@ function maxRisk(left: string, right: string): BundleRisk {
   return RISK_ORDER[Math.max(a, b)] ?? "low";
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
 function snapshotJson(value: unknown): Record<string, unknown> {
-  return record(value);
+  return objectValue(value);
 }
 
 function rollbackBlockerForMember(member: BundleMemberRow): string | null {
@@ -368,7 +364,7 @@ export class EvolutionBundleRepository {
     if(!visible)throw new HttpError(404,'Evolution bundle not found');
     const members=await this.memberRows(identity,bundleId);
     if(decisions.some(d=>d.decision==='approve' && members.some(m=>m.proposal_id===d.proposalId&&m.proposal_type==='code_patch'))){
-      return queueBundleDecision(this.db,identity,bundleId,decisions,proposalService,this.databaseUrl);
+      return queueBundleDecision(this.db,identity,bundleId,decisions,proposalService,this.databaseUrl,()=>this.get(identity,bundleId));
     }
     return this.decideAtomic(identity,bundleId,decisions,proposalService);
   }
@@ -604,7 +600,7 @@ export class EvolutionBundleRepository {
         reason: "Only evolvable asset version promotions have a durable version-set rollback adapter.",
       } satisfies UnsupportedSnapshot;
     }
-    const payload = record(row.payload_json);
+    const payload = objectValue(row.payload_json);
     const assetId = optionalString(payload.asset_id);
     if (!assetId) throw new EvolutionAssetRefusal(422, "Promotion proposal is missing asset_id");
     // The snapshot is the rollback boundary. It must be captured while the
@@ -874,12 +870,6 @@ async function capturePromotionSnapshot(client: Queryable, assetId: string, spac
     active_pins: pins.rows,
     active_deployment_refs: deployments.rows,
   };
-}
-
-export async function lockBundleDecision(db:Queryable,bundleId:string){
- // Domain serialization follows complete key admission; never a session lock
- // spanning per-member transactions. Disjoint decisions retain row-lock waiting.
- await db.query('SELECT id FROM evolution_bundles WHERE id=$1 FOR UPDATE',[bundleId]);
 }
 
 /**

@@ -1,3 +1,4 @@
+import { installationText } from '../../lib/installationText'
 import { API_PLAN_USAGE_LINK_VENDORS, type ApiPlanUsageCliCopy, type ApiPlanUsageProvider } from '@rainver/protocol'
 import { useAppTranslation } from '../../i18n'
 import { Button } from '../../components/ui/button'
@@ -45,14 +46,14 @@ export function CliPlanLinks({ copies, items, disabled, saving, failed, onChoose
       ]
       return <li key={key} className="flex flex-col gap-2 text-sm sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
-          <p className="break-words [overflow-wrap:anywhere]">{copy.host_name} · {copy.runtime_name} · {copy.installation}</p>
+          <p className="break-words [overflow-wrap:anywhere]">{copy.host_name} · {copy.runtime_name} · {installationText(copy.installation, copy.account_label)}</p>
           {copy.state === 'unavailable' && <p className="text-xs text-destructive">{t('cli_plan_links.unavailable')}</p>}
           {saving === key && <p role="status" className="text-xs text-muted-foreground">{t('cli_plan_links.saving')}</p>}
           {failed === key && <p role="alert" className="text-xs text-destructive">{t('cli_plan_links.failed')}</p>}
         </div>
         <Select className="w-full sm:w-56" size="sm" options={options} value={value}
           disabled={disabled || (!plans.length && copy.state === 'unlinked')}
-          ariaLabel={t('cli_plan_links.choose', { copy: `${copy.host_name} · ${copy.runtime_name} · ${copy.installation}` })}
+          ariaLabel={t('cli_plan_links.choose', { copy: `${copy.host_name} · ${copy.runtime_name} · ${installationText(copy.installation, copy.account_label)}` })}
           onChange={next => choose(copy, next)} />
       </li>
     })}</ul>

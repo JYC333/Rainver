@@ -6,7 +6,7 @@ import { toast } from 'sonner'
 import { proposalsApi, sessionsApi, homeApi, projectsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useWorkSummary } from '../agent_work/useWorkSummary'
-import { WorkSummaryList } from '../agent_work/WorkSummaryList'
+import { WorkSummaryList, WorkSummaryStale } from '../agent_work/WorkSummaryList'
 import { errMsg } from '../../lib/utils'
 import type {
   Session, HomeSummaryOut, HomeActiveTaskItem, HomePendingProposalItem,
@@ -74,6 +74,7 @@ function ProductLoopStrip({ work, tasks, proposals }: { work: ReturnType<typeof 
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
       <div className={card}>
         <div className="text-lg font-semibold">{t('workspace_ui.today.current_work')}</div>
+        {work.stale && <WorkSummaryStale />}
         {work.items
           ? <WorkSummaryList items={work.items} empty={t('work_ui.none_recent')} onOpen={(_, path) => navigate(path)} />
           : <p role="status" className="text-base text-muted-foreground">{t(work.loading ? 'agent_work.loading' : 'work_ui.unavailable')}</p>}

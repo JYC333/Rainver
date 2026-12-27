@@ -73,22 +73,29 @@ export function quotaTiming(id: string, resets: string | null | undefined, now: 
 
 type Timing = ReturnType<typeof quotaTiming>
 
-function countdown(ms: number) {
+/** The two largest units of a wait, without the empty ones. */
+export function countdownParts(ms: number): Array<{ value: number; unit: 'day' | 'hour' | 'minute' }> {
   const minutes = Math.ceil(ms / minute)
   const hours = Math.floor(minutes / 60)
-  const unit = (value: number, name: string) => formatNumber(value, { style: 'unit', unit: name, unitDisplay: 'narrow' })
   const parts = hours >= 24
-    ? [unit(Math.floor(hours / 24), 'day'), hours % 24 && unit(hours % 24, 'hour')]
-    : [hours && unit(hours, 'hour'), minutes % 60 && unit(minutes % 60, 'minute')]
-  return parts.filter(Boolean).join(' ')
+    ? [{ value: Math.floor(hours / 24), unit: 'day' as const }, { value: hours % 24, unit: 'hour' as const }]
+    : [{ value: hours, unit: 'hour' as const }, { value: minutes % 60, unit: 'minute' as const }]
+  return parts.filter(part => part.value)
 }
+
+function countdown(ms: number) {
+  return countdownParts(ms).map(({ value, unit }) => formatNumber(value, { style: 'unit', unit, unitDisplay: 'narrow' })).join(' ')
+}
+
+/** Never 100 % before the window has ended. */
+export const elapsedPercent = (elapsed: number) => Math.min(99, Math.round(elapsed))
 
 export function timeSummary(timing: Timing, t: ReturnType<typeof useAppTranslation>['t']) {
   if (!timing || timing.remaining === null) return ''
   if (!timing.remaining) return t('subscription_usage.reset_passed')
   const left = t('subscription_usage.time_left', { time: countdown(timing.remaining) })
   return timing.elapsed === null ? left
-    : t('subscription_usage.elapsed', { percent: Math.min(99, Math.round(timing.elapsed)) }) + ' · ' + left
+    : t('subscription_usage.elapsed', { percent: elapsedPercent(timing.elapsed) }) + ' · ' + left
 }
 
 export function QuotaReset({ timing }: { timing: Timing }) {

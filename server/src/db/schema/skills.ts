@@ -2,9 +2,7 @@ import { pgTable, index, unique, uniqueIndex, check, foreignKey, varchar, text, 
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { spaceMemberships, spaces } from "./spaces.js";
-import { proposals } from "./proposals.js";
-import { projects } from "./projects.js";
-import { agents } from "./agents.js";
+import { agents, projects, proposals } from "./coreSchemaTables.js";
 
 export const skillSources = pgTable("skill_sources", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),

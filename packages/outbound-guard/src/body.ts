@@ -38,15 +38,17 @@ export async function readBodyUpTo(
       const { done, value } = await readWithIdleTimeout(reader, options.idleTimeoutMs);
       if (done) break;
       if (!value?.length) continue;
+      const prefix = value.subarray(0, Math.max(0, maxBytes - total));
+      if (prefix.length) {
+        await options.onChunk?.(prefix);
+        if (options.collectBytes !== false) chunks.push(prefix);
+      }
       total += value.length;
       if (total > maxBytes) {
-        if (options.collectBytes !== false) chunks.push(value);
         truncated = true;
         await reader.cancel().catch(() => undefined);
         break;
       }
-      await options.onChunk?.(value);
-      if (options.collectBytes !== false) chunks.push(value);
     }
   } catch (error) {
     await reader.cancel(error).catch(() => undefined);

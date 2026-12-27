@@ -1,15 +1,6 @@
 import { ExperimentMutationError } from './operationErrors.js';
 import { posix as pathPosix } from "node:path";
-
-export function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
-    : [];
-}
-
-export function jsonStringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
+import { trimmedStrings } from '../routeUtils/values.js';
 
 export function enumValue(value: unknown, allowed: Set<string>, field = "value"): string | null {
   const text = typeof value === "string" && value.trim() ? value.trim() : null;
@@ -22,7 +13,7 @@ export function enumValue(value: unknown, allowed: Set<string>, field = "value")
 export function scopePathArray(value: unknown, field: string): string[] {
   const paths: string[] = [];
   const seen = new Set<string>();
-  for (const raw of stringArray(value)) {
+  for (const raw of trimmedStrings(value)) {
     if (raw.includes("\0") || raw.includes("\\") || /^[A-Za-z]:/.test(raw) || pathPosix.isAbsolute(raw)) {
       throw new ExperimentMutationError(422, `${field} entries must be relative POSIX Project Folder paths`);
     }
@@ -101,7 +92,7 @@ export function normalizeExecutorConfig(executorType: string, config: Record<str
     project_folder_id: projectFolderId,
     editable_scope: editableScope,
     protected_scope: protectedScope,
-    setup_commands: stringArray(config.setup_commands),
+    setup_commands: trimmedStrings(config.setup_commands),
     run_command: typeof config.run_command === "string" ? config.run_command : null,
     metric_parser: config.metric_parser && typeof config.metric_parser === "object" ? config.metric_parser : {},
     time_budget_seconds: positiveIntegerOrNull(config.time_budget_seconds, "config.time_budget_seconds"),

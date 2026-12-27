@@ -22,8 +22,8 @@ describe("retrieval embedding backfill", () => {
           calls.push(input);
           return { id: "job-1" } as never;
         },
-        async listJobs() {
-          return [];
+        async joinPending() {
+          return null;
         },
       },
       {
@@ -60,14 +60,11 @@ describe("retrieval embedding backfill", () => {
           enqueueCalls += 1;
           return { id: "new-job" } as never;
         },
-        async listJobs(input) {
-          expect(input).toMatchObject({
-            space_id: "space-1",
-            user_id: "user-1",
-            status: "pending",
-            job_type: RETRIEVAL_EMBEDDING_JOB,
-          });
-          return [{ id: "queued-job" }] as never;
+        async joinPending(of, change) {
+          expect(of).toEqual({ space_id: "space-1", user_id: "user-1", job_type: RETRIEVAL_EMBEDDING_JOB });
+          // One that failed keeps the time it is to try again.
+          expect(change({ attempts: 1, scheduled_at: new Date(Date.now() + 60_000).toISOString() } as never)).toEqual({});
+          return "queued-job";
         },
       },
       { spaceId: "space-1", userId: "user-1" },

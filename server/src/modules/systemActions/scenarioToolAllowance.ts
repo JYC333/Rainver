@@ -114,13 +114,6 @@ export const CONVERSATION_TOOL_ALLOWANCE: readonly SystemActionId[] = [
   // Where others read: the person's own items through a card only they see (monitoringStatus/scheduleRequests.ts).
   "schedule.request_own",
   "schedule.request_status",
-  // Project resource grants (ADR 0039 §2, projectResources/): the Project's offered resources (content-free), the owner's
-  // own card offering theirs, and a Project writer's Gmail application updates on an offered mailbox. Each executor admits
-  // only the person's own direct turn in a conversation of that Project; none reads mail or Source content.
-  "project.resource_grant.list",
-  "project.resource_grant.propose",
-  "project.resource_grant.propose_revoke",
-  "source.gmail.application_updates.project_create",
   // On-demand reading and searching of the owner's own mail (ADR 0032, ADR 0033 §6). Listing it here only
   // makes it a candidate: the snapshot admits it in an ordinary conversation of a Project after the owner's
   // opt-in, on the conversation's own runtime; every read needs the owner's own turn, their standing
@@ -163,6 +156,7 @@ const ROOM_PROJECT_TOOL_ALLOWANCE: readonly SystemActionId[] = [
   "agent.delegate",
   "agent.wait_for_results",
   "agent.list_runs",
+  "agent.message_run",
   "agent.cancel_run",
   // The Project write surface. Without these an Agent can describe a
   // decomposition in a reply but not create it, which is the gap between
@@ -342,9 +336,45 @@ const DISPATCH_BASE_TOOL_ALLOWANCE: readonly SystemActionId[] = [
  * and Task link whatever the trust mode.
  */
 export function dispatchToolAllowance(): readonly ScenarioToolId[] {
-  // A dispatched Run always works on a Project's Task.
-  return [...DISPATCH_BASE_TOOL_ALLOWANCE, "artifact.submit", ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
+  // A dispatched Run always works on a Project's Task: it reads the Project's work documents and records what it settled.
+  return [...DISPATCH_BASE_TOOL_ALLOWANCE, "artifact.submit", ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE, ...PROJECT_WORK_DOCS_TOOL_ALLOWANCE];
 }
+
+/**
+ * Project resource grants (ADR 0039 §2, projectResources/): the Project's offered resources (content-free), the owner's
+ * own card offering theirs, and a Project editor's Gmail application rules on an offered mailbox (ADR 0040 §3). They act
+ * on a Project, so only a conversation that has one (a Room or a conversation opened in a Project) declares them; a
+ * conversation outside any Project has nothing they could address. Each executor still admits only the person's own
+ * direct turn in a conversation of that Project; none reads mail or Source content.
+ */
+export const PROJECT_RESOURCE_TOOL_ALLOWANCE: readonly SystemActionId[] = [
+  "project.resource_grant.list",
+  "project.resource_grant.propose",
+  "project.resource_grant.propose_revoke",
+  "source.gmail.application_updates.project_create",
+  "source.gmail.application_updates.project_change",
+];
+
+/**
+ * Project work documents (projectWorkDocs/agentTools.ts): the conversation's own Agent records the turn's substantive
+ * changes and reads the documents back on demand. A conversation in a Project and a dispatched Task declare them; the executors decide the
+ * audience from who reads the conversation and refuse inside the module's own background Runs.
+ */
+export const PROJECT_WORK_DOCS_TOOL_ALLOWANCE: readonly SystemActionId[] = [
+  "project.work_docs.capture", "project.work_docs.read", "project.work_docs.edit", "project.work_docs.settle", "project.work_docs.confidential",
+];
+
+/**
+ * Files (files/agents.ts): a conversation in a Project reaches that Project's files, the person's own Web personal
+ * Assistant their own Reading. `file.add` and `file.share.propose` put a file at another place of a Project, so the
+ * Assistant has neither. Each executor admits only the person's own direct turn, so a delegated Agent has none.
+ */
+/** Annotations of a PDF and the person's note of it (reader/agentOperations.ts), wherever the files are. */
+const READER_TOOL_ALLOWANCE: readonly SystemActionId[] = [
+  "reader.annotation.list", "reader.annotation.add", "reader.annotation.comment", "reader.annotation.note", "reader.note.read", "reader.note.organise",
+];
+export const PROJECT_FILE_TOOL_ALLOWANCE: readonly SystemActionId[] = ["file.list", "file.get", "file.import", "file.add", "file.share.propose", ...READER_TOOL_ALLOWANCE];
+const READING_FILE_TOOL_ALLOWANCE: readonly SystemActionId[] = ["file.list", "file.get", "file.import", ...READER_TOOL_ALLOWANCE];
 
 export const ROOM_CONVERSATION_TOOL_ALLOWANCE: readonly SystemActionId[] = [
   ...ROOM_PROJECT_TOOL_ALLOWANCE,
@@ -354,6 +384,9 @@ export const ROOM_CONVERSATION_TOOL_ALLOWANCE: readonly SystemActionId[] = [
   "conversation.execution.initialize",
   "conversation.session_config.save",
   ...CONVERSATION_TOOL_ALLOWANCE,
+  ...PROJECT_RESOURCE_TOOL_ALLOWANCE,
+  ...PROJECT_FILE_TOOL_ALLOWANCE,
+  ...PROJECT_WORK_DOCS_TOOL_ALLOWANCE,
 ];
 
 /**
@@ -405,6 +438,7 @@ export function conversationToolGrantInput(scope: {
     ? [...allowed.filter(id => ![
       "room.defaults.save", "conversation.execution.initialize", "conversation.session_config.save", "calendar.event.create",
       "workspace.development_verification.request", "workspace.development_verification.get",
+      ...PROJECT_FILE_TOOL_ALLOWANCE as readonly string[],
     ].includes(id)), BROWSER_PAGE_ACTION, BROWSER_INTERACTION_ACTION]
     : browserConnector ? [...allowed, BROWSER_PAGE_ACTION, BROWSER_INTERACTION_ACTION] : allowed;
   // Project-bound package tools only where the Run has a Project to reach them in.
@@ -419,7 +453,7 @@ export function conversationToolGrantInput(scope: {
       // Saving a link to the person's private Library and finding it again (sources/libraryLinks/): only the Web
       // personal Assistant, which also has the Project lookup and body re-read; its executors recheck that Run.
       // The personal Information Center (informationCenter/assistant*.ts, followProposal.ts): the same turn only.
-      ...(!scope.delegated && !scope.room_id && !scope.project_id ? ["library.link.save", "library.link.status", "information.center.read", "information.follow.propose", "information.topic_relation.manage", "information.alert.manage"] as const : [])]
+      ...(!scope.delegated && !scope.room_id && !scope.project_id ? ["library.link.save", "library.link.status", "information.center.read", "information.follow.propose", "information.topic_relation.manage", "information.alert.manage", ...READING_FILE_TOOL_ALLOWANCE] as const : [])]
     : roomAllowance;
   const allowance = [...noteTools, ...(scope.has_input_resources
     ? [...retrievalAllowance, ...INPUT_RESOURCE_TOOL_ALLOWANCE]

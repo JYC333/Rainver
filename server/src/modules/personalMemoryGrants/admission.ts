@@ -1,8 +1,8 @@
 import {lockPersonalReceiptSpace as admitGrantOwner} from '../access/personalSpace.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import {contentRowDecision} from '../access/contentRowAccess.js';
 import {lockDemotionReleaseClosure} from '../contentAccess/demotionReleaseClosure.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 
 export {lockPersonalReceiptSpace as admitGrantOwner} from '../access/personalSpace.js';
 export async function admitGrantTarget(db:Queryable,userId:string,targetSpaceId:string,runId:string):Promise<void>{
@@ -14,6 +14,6 @@ export async function admitGrantTarget(db:Queryable,userId:string,targetSpaceId:
   resource:{type:before.agent_id?'agent':'run',id:before.agent_id??runId},runIds:[runId],artifactIds:[],proposalIds:[],
  });
  if(canonical(before)!==canonical(await discover()))throw new HttpError(409,'Grant target changed');
- if(await contentDecisionFromDb(db,{spaceId:targetSpaceId,userId},'run',runId,{includeOversight:false})!=='full')throw new HttpError(404,'Target run not found');
+ if(await contentRowDecision(db,{spaceId:targetSpaceId,userId},'run',runId,{includeOversight:false})!=='full')throw new HttpError(404,'Target run not found');
  await admitGrantOwner(db,userId);
 }

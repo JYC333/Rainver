@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import {AUTOMATION_FIRE_JOB} from '@rainver/protocol';
@@ -41,7 +42,7 @@ beforeEach(async()=>{
  await db.pool.query("INSERT INTO project_folders(id,space_id,project_id,created_by_user_id,name,status,kind,is_primary,protected,system_managed,created_at,updated_at) VALUES($1,$2,$3,$4,'Code','active','code',true,false,false,now(),now())",[folder,space,project,owner]);
  app=buildModuleServer(config(),[{name:'automations',registerRoutes},systemActionsModule]);
  __setAuthIdentityForTests({spaceId:space,userId:owner});
- queue=new PgJobQueueRepository(db.pool);registry=new JobHandlerRegistry();registerAutomationFireJob(registry,config());
+ queue=new PgJobQueueRepository(db.pool, settleRunBehindJob);registry=new JobHandlerRegistry();registerAutomationFireJob(registry,config());
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);registerAutomationOwnedTargetHandlers();await app?.close();});
 

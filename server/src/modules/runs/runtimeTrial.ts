@@ -36,6 +36,7 @@ import {
   RemoteProviderBindingError,
   type RemoteProviderBinding,
 } from "./remoteProviderBinding.js";
+import { withoutTools } from "./toolFreeController.js";
 import { boundModelEvidence, nativeModelEvidence } from "./trialModelEvidence.js";
 
 /** The whole message. Nothing of the Space, the Agent or the person is added to it. */
@@ -303,7 +304,8 @@ async function runTrial(
   const scope = { agent_id: identity.agentId, container_kind: "run" as const, container_id: trialId };
   let binding: RemoteProviderBinding | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const onStop = () => { registry.sendTerminate(target.execution_host_id, trialId, false); };
+  const launchId = randomUUID();
+  const onStop = () => { registry.sendTerminate(target.execution_host_id, trialId, false, launchId); };
   try {
     if (target.model_provider_id !== null) {
       try {
@@ -339,7 +341,7 @@ async function runTrial(
     }
     let frame;
     try {
-      frame = binding?.frame ?? buildUnboundRuntimeProfile(target.runtime_key, scope);
+      frame = binding?.frame ?? buildUnboundRuntimeProfile(target.runtime_key, scope, target.runtime_installation);
     } catch (error) {
       if (!(error instanceof RemoteProviderBindingError)) throw error;
       return failed("host", "runtime_unsupported", error.message);
@@ -361,10 +363,12 @@ async function runTrial(
       attributed_model: binding?.used_model ?? null,
       on_model_fallback: () => { replaced = true; },
     })!;
-    const guard = withoutTools(inner, () => {
+    const guard = withoutTools(inner, {
+      refusal: "The trial allows no tools",
       // From here the message is on its way: a native source cannot say whether it was charged.
-      if (!binding) patch({ may_have_spent: true });
-    }, onStop);
+      onPrompt: () => { if (!binding) patch({ may_have_spent: true }); },
+      stop: onStop,
+    });
 
     const egressTransport = strict ? managedHostEgressTransport(await readInstanceOperationsPolicy(deps.config)) : { mode: "direct" as const };
     const executor = new RemoteWsCliCommandExecutor(
@@ -374,7 +378,7 @@ async function runTrial(
       { sandbox_mode: strict ? "read_only" : "read_write", egress_profile: "default" },
       egressTransport,
       strict ? deps.config.builtinHostMaxConcurrentRuns : null,
-      randomUUID(),
+      launchId,
       // States that this launch acts as no one's account, rather than leaving the machine's own in reach.
       normalizeHostCapabilities((await deps.db.query<{ capabilities_json: unknown }>(`SELECT capabilities_json FROM hosts WHERE id = $1`, [target.execution_host_id])).rows[0]?.capabilities_json)
         .ordinary_tools_runs ? { accounts: [] } : null,
@@ -448,49 +452,6 @@ function runtimeFailure(failure: NonNullable<ReturnType<CliStdioController["resu
   if (failure.category === "quota" || failure.category === "rate_limit") return failed("request", "quota_or_rate_limit", detail);
   if (failure.phase === "set_config" || failure.vendor_code === "model_not_found") return failed("model", "model_refused", detail);
   return failed("request", failure.category === "transient" ? "service_unreachable" : "protocol_error", detail);
-}
-
-/**
- * The runtime's own controller, except that it may do nothing but answer: a
- * permission is refused instead of pre-approved, and the first tool call ends
- * the trial.
- */
-function withoutTools(inner: CliStdioController, onPrompt: () => void, stop: () => void): { controller: CliStdioController; usedTools: () => boolean; opened: () => boolean; prompted: () => boolean } {
-  let used = false;
-  let opened = false;
-  let prompted = false;
-  const watched = (send: (message: Record<string, unknown>) => void) => (message: Record<string, unknown>) => {
-    if (message.method === "session/prompt") { prompted = true; onPrompt(); }
-    send(message);
-  };
-  const refuse = (closeStdin: () => void) => {
-    used = true;
-    inner.reject("The trial allows no tools");
-    closeStdin();
-    stop();
-  };
-  return {
-    usedTools: () => used,
-    opened: () => opened,
-    prompted: () => prompted,
-    controller: {
-      start: (send) => inner.start(watched(send)),
-      receive: async (message, send, closeStdin) => {
-        if (used) return;
-        if (typeof (message.result as { sessionId?: unknown } | undefined)?.sessionId === "string") opened = true;
-        const update = (message.params as { update?: { sessionUpdate?: unknown } } | undefined)?.update?.sessionUpdate;
-        if (message.method === "session/request_permission") {
-          send({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "cancelled" } } });
-          refuse(closeStdin);
-          return;
-        }
-        if (message.method === "session/update" && (update === "tool_call" || update === "tool_call_update" || update === "subagent_update")) { refuse(closeStdin); return; }
-        await inner.receive(message, watched(send), closeStdin);
-      },
-      reject: (message) => inner.reject(message),
-      result: () => inner.result(),
-    },
-  };
 }
 
 function ownerKey(identity: RuntimeTrialIdentity): string {

@@ -7,7 +7,7 @@ import {buildModuleServer} from './support/moduleServer.js';
 import {knowledgeModule} from '../src/modules/knowledge/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import {insertKnowledgeItem} from './support/knowledgeFixtures.js';
 import {PgKnowledgeRepository} from '../src/modules/knowledge/repository.js';
 import {waitForLockWaiter} from './support/lockWait.js';

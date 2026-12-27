@@ -1,8 +1,7 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react'
-import { useMatch, useNavigate } from 'react-router-dom'
+import { useMatch } from 'react-router-dom'
 import { ApiRequestError, authApi, setSpaceContext } from '../api/client'
 import { useAuth } from './AuthContext'
-import { spacePath } from '../core/spacePath'
 import type { SpaceWithMembership } from '../types/api'
 
 /**
@@ -11,11 +10,14 @@ import type { SpaceWithMembership } from '../types/api'
  * The active Space is derived from the URL: space-scoped routes live at `/spaces/:spaceId/…`,
  * so `activeSpaceId` is read from the route params, not from local state. This makes Space a
  * first-class, deep-linkable, per-tab dimension. There is no imperative "set active space" —
- * to switch Space you navigate to its URL (see SpaceSwitcher / useSpaceNavigate).
+ * to switch Space you navigate to its URL (see SpaceSwitcher / useSpaceNavigate). A URL naming a
+ * Space the person is not in stays as it is and the Shell says so: it never becomes another Space.
  *
  * Home is a user-level surface that lives outside any Space; on it `activeSpaceId` is null and
  * must never filter the cross-space aggregates. `preferredSpaceId` is the Space to target when
  * building a space link from a user-scoped surface (active → last visited → default → personal).
+ * It is a convenience for links alone: it never decides what an all-Spaces page shows or where it
+ * writes. Such a page reads `/me/*` and names a row's own Space in every request.
  */
 const EMPTY_SPACES: SpaceWithMembership[] = []
 
@@ -40,9 +42,19 @@ interface SpaceContextValue {
 
 const SpaceContext = createContext<SpaceContextValue | null>(null)
 
+/**
+ * One Space's own content inside a page over all Spaces: everything below reads,
+ * writes and links as on that Space's page. Reads still name their Space
+ * explicitly; this only says which one it is.
+ */
+export function SpaceScope({ spaceId, children }: { spaceId: string; children: ReactNode }) {
+  const outer = useSpace()
+  const value = useMemo(() => ({ ...outer, activeSpaceId: spaceId, activeSpaceName: outer.spaces.find(space => space.id === spaceId)?.name ?? null }), [outer, spaceId])
+  return <SpaceContext.Provider value={value}>{children}</SpaceContext.Provider>
+}
+
 export function SpaceProvider({ children }: { children: ReactNode }) {
   const { currentUser } = useAuth()
-  const navigate = useNavigate()
 
   // Active Space comes straight from the URL — `/spaces/:spaceId/...`.
   const spaceMatch = useMatch('/spaces/:spaceId/*')
@@ -118,14 +130,6 @@ export function SpaceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (activeSpaceId && has(activeSpaceId) && activeSpaceId !== lastSpaceId) setLastSpaceId(activeSpaceId)
   }, [activeSpaceId, lastSpaceId, has])
-
-  // If the URL names a Space the user can't see (or that doesn't exist), fall back cleanly.
-  useEffect(() => {
-    if (!ready || !currentUser || spaces.length === 0) return
-    if (activeSpaceId && !has(activeSpaceId) && preferredSpaceId) {
-      navigate(spacePath(preferredSpaceId, '/today'), { replace: true })
-    }
-  }, [ready, currentUser, spaces, activeSpaceId, preferredSpaceId, has, navigate])
 
   if (!ready) return null
 

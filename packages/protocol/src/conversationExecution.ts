@@ -152,6 +152,8 @@ export const ConversationExecutionRuntimeProfileSchema = z.object({
   profile_name: z.string().trim().min(1).optional(),
   runtime_key: z.string().trim().min(1),
   runtime_installation: z.string().trim().min(1).nullable(),
+  /** The name of an added CLI account (`nativeAccounts.ts`); absent for the copy's own login. */
+  account_label: z.string().optional(),
   execution_host_id: IdSchema.nullable(),
   workspace_mode: ConversationWorkspaceModeSchema.nullable(),
   workspace_location_id: IdSchema.nullable(),

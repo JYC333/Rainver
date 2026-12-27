@@ -11,7 +11,7 @@ import {seedAgentWithVersion,seedRoomManager,seedRun,seedSpaceOwnerProject,seedS
 import {PgRunRepository} from '../src/modules/runs/repository.js';
 import {RunOrchestrationService} from '../src/modules/runs/orchestrationService.js';
 import {checkpointWorkspaceRun} from '../src/modules/hosts/workspaceCheckpoints.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {HostConnectionRegistry} from '../src/modules/hosts/connectionRegistry.js';
 import {ensureExecutionWorkspace,recordWorkspaceLaunch} from '../src/modules/projectFolders/executionWorkspaces.js';
 import {advanceWorkspaceCleanup,enqueueWorkspaceCleanup,replaceableSourceCleanup} from '../src/modules/hosts/workspaceCleanup.js';
@@ -20,7 +20,7 @@ import {sharedHostConnectionRegistry} from '../src/modules/hosts/connectionRegis
 import {readRunFilePreview} from '../src/modules/runs/filePreview.js';
 import {reconcileExecutionWorkspaces} from '../src/modules/hosts/workspaceReconcile.js';
 import {enqueueRefRelease} from '../src/modules/hosts/workspaceRefRelease.js';
-import {enqueueWorkspaceIntegration} from '../src/modules/hosts/workspaceIntegrations.js';
+import {enqueueWorkspaceIntegration} from '../src/modules/hosts/workspaceIntegrationQueue.js';
 import {normalizeHostCapabilities} from '../src/modules/hosts/capabilities.js';
 import {PgHostRepository} from '../src/modules/hosts/repository.js';
 import {hostSummary,type ExecutionHostRow} from '../src/modules/sessions/executionContextRepository.js';
@@ -204,7 +204,7 @@ describe('isolated source retention',()=>{
    const next=await conversationRun();await expect(ensureExecutionWorkspace(db.pool,next,HOST,LOCATION)).rejects.toMatchObject({name:'JobDeferredError'});
    let confirmed=initiallyConfirmed;const stopped:string[]=[];
    const hosts=new HostConnectionRegistry();hosts.requestTaskBranch=async(_h,_t,frame):Promise<any>=>real.command(frame);
-   hosts.stopAttempt=async(_host,_run,launch)=>{stopped.push(launch);return confirmed;};
+   hosts.stopAttempt=async(_host,_run,launch)=>{stopped.push(launch);return {confirmed_exit:confirmed,force_kill_escalated:false,released:false};};
    const {checkpointWorkspaceRun}=await import('../src/modules/hosts/workspaceCheckpoints.js');
    const recovery=(await db.pool.query('SELECT checkpoint_recovery_json FROM execution_workspace_runs WHERE run_id=$1',[failed.id])).rows[0].checkpoint_recovery_json;
    const attempt={workspaceId:binding.workspace.id,launchSequence:0,recoveryId:recovery.request_id,confirmParkedExit:true};
@@ -310,7 +310,7 @@ describe('isolated source retention',()=>{
   await addFinishedHostAttempt(saved.run.id,'succeeded');
   const key=`${saved.run.id}:${saved.w.workspace.id}:g1:s7`;
   const hosts=confirmingHosts();
-  hosts.stopAttempt=async()=>true;
+  hosts.stopAttempt=async()=>({confirmed_exit:true,force_kill_escalated:false,released:false});
   let newerSaved=false;
   hosts.requestTaskBranch=async(_host,type,payload):Promise<any>=>{
    expect(type).toBe('execution_workspace_command');
@@ -343,7 +343,7 @@ describe('isolated source retention',()=>{
   await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1",[failed.id]);
   await addFinishedHostAttempt(failed.id,'failed',code);
   const hosts=confirmingHosts();
-  hosts.stopAttempt=async()=>true;
+  hosts.stopAttempt=async()=>({confirmed_exit:true,force_kill_escalated:false,released:false});
   hosts.requestTaskBranch=async():Promise<any>=>({ok:true,inventory:cleaned()});
   const checkpoint=checkpointWorkspaceRun(db.pool,failed.id,SPACE,hosts);
   if(code==='workspace_checkout_symlink_unsupported'){
@@ -2207,6 +2207,37 @@ it('never treats an old Host ambiguous candidate refusal as supersession',async 
  expect((await resource(c.row.id,attempt)).superseded).not.toBe(true);
 });
 
+it('never reads a disposed candidate as the removal of the workspace branch',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const c=await settled('open',0),attempt=randomUUID(),hosts=confirmingHosts();
+ await db.pool.query('UPDATE execution_workspaces SET inventory_json=$2::jsonb WHERE id=$1',[c.row.id,JSON.stringify(inventory())]);
+ await enqueueWorkspaceCleanup(db.pool,c.row,{id:c.row.id,generation:1,integration_id:attempt,materialization_epoch:0},C,false,OWNER);
+ hosts.requestTaskBranch=async():Promise<any>=>({ok:true,commit:C,error:null,cleanup_state:'cleaned',inventory:cleaned({materialization_epoch:0})});
+ await advanceWorkspaceCleanup(db.pool,c.row.id,attempt,(await resource(c.row.id,attempt)).operation_id,OWNER,hosts);
+ expect(await resource(c.row.id,attempt)).toMatchObject({state:'cleaned'});
+ expect((await workspace(c.row.id)).inventory_json).toMatchObject({branch:true,worktree:true});
+ expect(await assessWorkspaceRetention(db.pool,c.row.id)).toMatchObject({state:'retained',reason:'unpublished_changes'});
+});
+
+it('records a missing branch only from an inspection of the same pass',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const c=await settled('open',0),hosts=confirmingHosts();let present=true;
+ await db.pool.query(`UPDATE hosts SET capabilities_json=jsonb_set(capabilities_json,'{execution_workspaces}',COALESCE(capabilities_json->'execution_workspaces','{}'::jsonb)||'{"version":2,"reclaim":2}'::jsonb) WHERE id=$1`,[HOST]);
+ await db.pool.query('UPDATE execution_workspaces SET inventory_json=$2::jsonb WHERE id=$1',[c.row.id,JSON.stringify(cleaned())]);
+ hosts.isOnline=()=>true;
+ hosts.requestTaskBranch=async(_h,_t,frame):Promise<any>=>(frame as any).action==='inspect'
+  ?{ok:true,commit:present?B:null,error:null,inventory:present?inventory():cleaned()}:{ok:false,commit:null,error:'host_timeout'};
+ const pass=async()=>{await reconcileExecutionWorkspaces(db.pool,'/unused',{hosts});return (await workspace(c.row.id)).retention_json;};
+ // The stored absence is stale: the branch exists, so it is never shown as removed.
+ const seen=vi.spyOn(db.pool,'query');
+ expect(await pass()).toMatchObject({state:'retained',reason:'unpublished_changes'});
+ expect(seen.mock.calls.some(call=>JSON.stringify((call as unknown[])[1]??[]).includes('branch_missing'))).toBe(false);seen.mockRestore();
+ // It is really gone: this same pass records it, and the next one clears it once it is back.
+ present=false;await pass();
+ expect(await pass()).toMatchObject({state:'missing',reason:'branch_missing'});
+ present=true;expect(await pass()).toMatchObject({state:'retained',reason:'unpublished_changes'});
+});
+
 it('keeps a candidate source-fence refusal visible while a repair attempt is still live',async ctx=>{
  if(!db.available)return ctx.skip();
  const c=await settled('integrated',0),attempt=(await db.pool.query('SELECT attempt_id FROM task_merges WHERE id=$1',[c.mergeId])).rows[0].attempt_id;
@@ -2338,7 +2369,7 @@ describe('cleanup attention recovery',()=>{
 
  it.for(['ready','retired'] as const)('does not advertise a cleanup retry for quarantine-only attention, and clears it after a fresh %s inspection',async(ownerState,ctx)=>{
   if(!db.available)return ctx.skip();
-  const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanup.js');
+  const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanupSummary.js');
   const c=await settled('no_changes');const q=await queued(c.row.id,A);
   if(ownerState==='retired')await db.pool.query(`UPDATE execution_workspaces SET state='retired',baseline_mode='snapshot',retention_json='{"state":"retained","reason":"private_baseline"}' WHERE id=$1`,[c.row.id]);
   await db.pool.query("UPDATE execution_workspaces SET cleanup_json=jsonb_build_object('source-g1',$2::jsonb),inventory_json=$3::jsonb WHERE id=$1",[c.row.id,JSON.stringify({...q,state:'cleaned',error:null}),JSON.stringify(inventory({quarantined_whole:1}))]);
@@ -2383,4 +2414,55 @@ describe('cleanup attention recovery',()=>{
   }else if(mode!=='moved_generation')expect(record.lifecycle.phase).toBe('blocked');
   else expect(record.lifecycle).toBeNull();
  });
+});
+
+it('pauses missing launch proof after five checks until a targeted retry',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const c=await settled('open'),failed=await conversationRun();
+ const binding=await ensureExecutionWorkspace(db.pool,failed,HOST,LOCATION);
+ await db.pool.query("UPDATE runs SET status='cancelled' WHERE id=$1",[failed.id]);
+ const hosts=new HostConnectionRegistry();
+ hosts.requestTaskBranch=async():Promise<any>=>({ok:true,inventory:{quarantined_whole:1,quarantine_review:{token:'1'.repeat(64),verified_files:1,created_at:new Date().toISOString(),status:'review'}}});
+ const check=()=>checkpointWorkspaceRun(db.pool,failed.id,SPACE,hosts);
+ for(let i=0;i<4;i++)await expect(check()).rejects.toMatchObject({name:'JobDeferredError',message:'workspace_launch_identity_missing'});
+ await expect(check()).resolves.toEqual({superseded:true});
+ const read=async()=>(await db.pool.query('SELECT checkpoint_state,checkpoint_recovery_json FROM execution_workspace_runs WHERE run_id=$1',[failed.id])).rows[0];
+ expect(await read()).toMatchObject({checkpoint_state:'pending',checkpoint_recovery_json:{state:'exhausted',proof_attempts:5,proof_paused:true}});
+ expect((await workspace(c.row.id)).inventory_json.quarantine_review.status).toBe('review');
+ const next=await conversationRun();
+ await expect(ensureExecutionWorkspace(db.pool,next,HOST,LOCATION)).rejects.toThrow('workspace_checkpoint_recovery_required');
+ const {reconcileCheckpointObligations}=await import('../src/modules/projectFolders/workspaceCheckpointRecovery.js');
+ expect((await reconcileCheckpointObligations(db.pool,c.row,OWNER)).scheduled).toBe(0);
+ expect((await reconcileCheckpointObligations(db.pool,c.row,OWNER,true,binding.changeSetId!)).scheduled).toBe(1);
+ expect((await read()).checkpoint_recovery_json).toMatchObject({state:'requested'});
+ hosts.requestTaskBranch=async():Promise<any>=>({ok:true,unchanged_commit:B});
+ await check();
+ expect((await read()).checkpoint_state).toBe('saved');
+});
+
+it('queues only a reviewed quarantine action, rechecks it and refreshes the cleanup state',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const c=await settled('open');
+ const token='1'.repeat(64),review={token,created_at:new Date().toISOString(),verified_files:1,status:'review'};
+ await db.pool.query("UPDATE execution_workspaces SET cleanup_state='blocked',inventory_json=$2 WHERE id=$1",[c.row.id,JSON.stringify({quarantined_whole:1,quarantine_review:review})]);
+ const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js');
+ const {sessionActor}=await import('../src/modules/systemActions/operations/actor.js');
+ const {advanceQuarantineReview}=await import('../src/modules/hosts/workspaceQuarantine.js');
+ const engine=await operationRuntime(loadConfig({SERVER_DATABASE_URL:db.connectionUri})),actor=sessionActor({spaceId:SPACE,userId:OWNER});
+ const request=(action:string,t=token)=>engine.execute('workspace.retention.update',{change_set_id:c.w.changeSetId,expected_revision:1,action,quarantine_token:t},actor,randomUUID(),randomUUID());
+ expect((await request('cleanup_quarantine')).http_status).toBe(409);
+ expect((await request('restore_quarantine','2'.repeat(64))).http_status).toBe(409);
+ const result=await request('restore_quarantine');
+ expect(result.http_status,JSON.stringify(result.body)).toBe(200);
+ const op=(await workspace(c.row.id)).retention_json.quarantine_request.operation_id;
+ const hosts=new HostConnectionRegistry(),actions:string[]=[];
+ hosts.requestTaskBranch=async(_h,_t,frame):Promise<any>=>{
+  const f=frame as {action:string};actions.push(f.action);
+  if(f.action==='restore_quarantine')expect(f).toMatchObject({quarantine_token:token,expected_commit:B,retain_branch:true});
+  return {ok:true,commit:B,inventory:{quarantined_whole:0}};
+ };
+ expect(await advanceQuarantineReview(db.pool,c.row.id,op,OWNER,hosts)).toEqual({resolved:true});
+ expect(await advanceQuarantineReview(db.pool,c.row.id,op,OWNER,hosts)).toEqual({superseded:true});
+ expect(actions).toEqual(['restore_quarantine','inspect']);
+ expect(await workspace(c.row.id)).toMatchObject({cleanup_state:'cleaned',head_commit:B,retention_json:{quarantine_request:{state:'done'}}});
 });

@@ -1,9 +1,9 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { beforeEach, expect, it, vi } from 'vitest'
-import type { Run } from '../../types/api'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { RoomMessage, Run } from '../../types/api'
 import type { WorkspaceChangeView } from '@rainver/protocol'
-import { run as fixture } from '../agent_work/fixtures.test-support'
+import { deferred as heldBack, run as fixture } from '../agent_work/fixtures.test-support'
 import { workspaceChange } from '../runs/workspaceFixtures.test-support'
 
 vi.mock('../../api/client', async () => {
@@ -20,12 +20,15 @@ vi.mock('../../core/spaceNav', () => ({
   SpaceLink: ({ to, children, ...props }: { to: string; children: React.ReactNode }) => <a href={to} {...props}>{children}</a>,
 }))
 
-import { agentWorkspacesApi, runsApi, callOperation, ApiRequestError } from '../../api/client'
+import { agentWorkspacesApi, artifactsApi, runsApi, callOperation, ApiRequestError } from '../../api/client'
 import { TurnWorkspaceSummary } from './TurnWorkspaceSummary'
 import { ConversationPendingWork, useConversationPendingWork } from './ConversationPendingWork'
-import { ConversationScope } from './ConversationScope'
+import { ConversationScope, useConversationScope } from './ConversationScope'
+import { useShownRuns, type ShownRuns } from '../runs/shownRuns'
 import { planTurnSummaries, useBusyChangeSets, useMergeHolds } from './turnWorkspacePresentation'
-import type { RoomTurnGroup } from './roomTimeline'
+import { cloneNumbers, type RoomTurnGroup } from './roomTimeline'
+import { TranscriptRows, type TranscriptFrame } from './ConversationTranscript'
+import { readTranscript } from './transcriptView'
 
 const workspaceRun = (overrides: Partial<Run> = {}) => fixture({ contract_snapshot_json: { execution_workspace_version: 1 }, ...overrides })
 const show = (runs: Run[], exclude?: Set<string>, onPresented?: (ids: readonly string[]) => void) => render(<MemoryRouter><TurnWorkspaceSummary runs={runs} projectId="project" exclude={exclude} onPresented={onPresented} agentName={run => run.agent_id === 'agent-b' ? 'Builder' : 'Reviewer'} /></MemoryRouter>)
@@ -528,6 +531,61 @@ it('collapses one request group into a single line and lists a shared batch once
   expect(summary.querySelector('summary')).not.toHaveTextContent('refs/heads')
 })
 
+describe('who each batch and diff of a request is by', () => {
+  const claude = [{ id: 'claude', name: 'Claude' }]
+  const t = (key: string, options?: Record<string, string>) => options ? `${options.agent} · clone ${options.number}` : key
+  const said = (id: string, more: Partial<RoomMessage>): RoomMessage => ({ id, space_id: 'space', session_id: 'c1', user_id: 'me', role: 'user', content: id, metadata_json: {}, created_at: '2026-11-25T09:00:00Z', ...more })
+  /** A settled Run that saved one batch and one Host diff of its own. */
+  const worked = (id: string, second: number, more: Partial<Run> = {}) => workspaceRun({
+    id, agent_id: 'claude', status: 'succeeded', host_task_thread_id: `thread-${id}`, created_at: `2026-11-25T09:00:0${second}Z`,
+    workspace_changes: [workspaceChange({ change_set_id: `batch-${id}`, workspace_id: `ws-${id}` })], ...more,
+  })
+  const clone = (id: string, second: number) => worked(id, second, { instructed_by_agent_id: 'claude', delegation_id: `d-${id}`, parent_run_id: 'turn' })
+  const frame: TranscriptFrame = { sessionId: 'c1', spaceId: 'space', projectId: null, compact: false, viewerUserId: 'me', agents: claude, humans: [], clock: '2026-11-25 UTC', canPick: false, onPick: () => {}, onSummaryPresented: () => {}, onOpenRun: () => {} }
+  const tree = (runs: Run[], messages: RoomMessage[]) => {
+    const byId = Object.fromEntries(runs.map(run => [run.id, run]))
+    vi.mocked(runsApi.get).mockImplementation(async id => byId[id]!)
+    const { rows } = readTranscript({ messages, runs: byId, turns: {}, discussions: {}, discussionDetails: {}, discussionWaves: {}, refusedRuns: new Set(), withheldTurns: new Set(), clones: cloneNumbers(byId), agents: claude, viewerUserId: 'me', t })
+    return <MemoryRouter><TranscriptRows rows={rows} frame={frame} picked={new Set()} /></MemoryRouter>
+  }
+  /** The name each batch and each diff of the summary stands under, by Run. */
+  const labels = (ids: string[]) => Object.fromEntries(ids.map(id => [id, [
+    screen.getByTestId(`workspace-change-batch-${id}`), screen.getByTestId(`changes-${id}`),
+  ].map(row => row.textContent!.match(/^Claude( · clone \d)?/)?.[0])]))
+  const ask = said('ask', { metadata_json: { run_ids: ['turn'], delegated_run_ids: ['second', 'third'] } })
+  const answered = said('answer', { role: 'assistant', user_id: null, sender_agent_id: 'claude', run_id: 'turn', metadata_json: { status: 'succeeded' } })
+  beforeEach(() => {
+    vi.mocked(runsApi.artifacts).mockImplementation(async id => ({ items: [{ id: `diff-${id}`, artifact_type: 'remote_diff' }], total: 1, limit: 50, offset: 0 }) as never)
+    vi.mocked(artifactsApi.get).mockImplementation(async id => ({ id, content: `+ ${id}`, has_inline_content: true, metadata_json: {} }) as never)
+  })
+
+  it('tells an Agent from each of its clones, and renames them when one started earlier, on another page, is read late', async () => {
+    const turn = worked('turn', 0), second = clone('second', 2), third = clone('third', 3)
+    const view = render(tree([turn, second, third], [ask, answered]))
+    await screen.findByTestId('changes-third')
+    expect(labels(['turn', 'second', 'third'])).toEqual({
+      turn: ['Claude', 'Claude'], second: ['Claude · clone 1', 'Claude · clone 1'], third: ['Claude · clone 2', 'Claude · clone 2'] })
+    view.rerender(tree([turn, second, third, clone('first', 1)], [ask, answered]))
+    expect(labels(['turn', 'second', 'third'])).toEqual({ turn: ['Claude', 'Claude'],
+      second: ['Claude · clone 2', 'Claude · clone 2'], third: ['Claude · clone 3', 'Claude · clone 3'] })
+  })
+
+  it('does not repeat the name of one Agent over several Runs of its own', async () => {
+    render(tree([worked('turn', 0), worked('again', 1)], [said('ask', { metadata_json: { run_ids: ['turn', 'again'] } }), answered]))
+    await screen.findByTestId('changes-again')
+    expect(labels(['turn', 'again'])).toEqual({ turn: [undefined, undefined], again: [undefined, undefined] })
+  })
+
+  it('names the clone each control of a reply that covers several Runs belongs to', () => {
+    const failed = (run: Run) => ({ ...run, status: 'failed', workspace_changes: [], host_task_thread_id: null }) as Run
+    render(tree([failed(worked('turn', 0)), failed(clone('second', 2)), failed(clone('third', 3))], [ask,
+      { ...answered, metadata_json: { status: 'failed', delegated_run_ids: ['second', 'third'] } }]))
+    const reply = document.querySelector('[data-message-id="answer"]')!
+    expect([...reply.querySelectorAll('div')].filter(node => !node.children.length && node.textContent!.startsWith('Claude')).map(node => node.textContent))
+      .toEqual(['Claude · clone 1', 'Claude · clone 2', 'Claude'])
+  })
+})
+
 it('surfaces a decision in the collapsed line and leaves later-owned batches to their own turn', async () => {
   const blocked = workspaceChange({ change_set_id: 'blocked', state: 'blocked', integration_id: 'integration', integration_revision: 3, integration_status: 'conflict', integration_detail: { conflicted_files: ['a.ts'] } })
   const later = workspaceChange({ change_set_id: 'later', state: 'open' })
@@ -734,6 +792,296 @@ it('never shows or continues the previous conversation or permission scope after
   expect(screen.queryByTestId('workspace-change-old-scope')).not.toBeInTheDocument()
 })
 
+describe('the pending list while something is still moving', () => {
+  let visibility: { mockReturnValue: (state: DocumentVisibilityState) => unknown; mockRestore: () => void }
+  const turnTo = (...states: DocumentVisibilityState[]) => act(async () => {
+    for (const state of states) { visibility.mockReturnValue(state); document.dispatchEvent(new Event('visibilitychange')) }
+  })
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+  const moving = (id: string) => ({ change: workspaceChange({ change_set_id: id, state: 'integrating' }), run: { id: `run-${id}`, status: 'succeeded', agent_id: null } })
+  type Call = { cursor?: string; signal: AbortSignal; reply: ReturnType<typeof heldBack<PendingPage>> }
+  let calls: Call[]
+  const answer = (index: number, items: PendingPage['items'], next_cursor: string | null = null) => act(async () => calls[index]!.reply.resolve({ items, next_cursor }))
+  /** Shows one batch being merged, and waits for the clock to ask again. */
+  const untilPolled = async (props: Parameters<typeof pendingWork>[0] = {}, cursor: string | null = null) => {
+    const view = render(pendingWork(props))
+    await answer(0, [moving('one')], cursor)
+    expect(screen.getByTestId('workspace-change-one')).toBeInTheDocument()
+    await pass(3_000)
+    expect(calls).toHaveLength(2)
+    return view
+  }
+  beforeEach(() => {
+    vi.useFakeTimers()
+    visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    calls = []
+    vi.mocked(agentWorkspacesApi.conversationChanges).mockImplementation((_id, page, options) => {
+      const reply = heldBack<PendingPage>()
+      const call: Call = { cursor: page?.cursor ?? undefined, signal: options!.signal!, reply }
+      calls.push(call)
+      return reply.promise
+    })
+  })
+  afterEach(() => { cleanup(); visibility.mockRestore(); vi.useRealTimers() })
+
+  it('ends a periodic read that hangs on return and reads at once, and the old answer has no say', async () => {
+    await untilPolled()
+    await turnTo('hidden')
+    expect(calls[1]!.signal.aborted).toBe(false)
+    await turnTo('visible')
+    expect(calls[1]!.signal.aborted).toBe(true)
+    expect(calls).toHaveLength(3)
+    await answer(2, [moving('two')])
+    expect(screen.getByTestId('workspace-change-two')).toBeInTheDocument()
+    await answer(1, [moving('stale')])
+    expect(screen.queryByTestId('workspace-change-stale')).toBeNull()
+    expect(screen.getByTestId('workspace-change-two')).toBeInTheDocument()
+    // The clock goes on, once.
+    await pass(3_000)
+    expect(calls).toHaveLength(4)
+  })
+
+  it('has one read out for however many returns, and reads once more for changes heard meanwhile', async () => {
+    const view = await untilPolled()
+    for (let index = 1; index <= 4; index++) {
+      await turnTo('hidden', 'visible')
+      view.rerender(pendingWork({ refreshToken: `heard-${index}` }))
+      await pass(0)
+      expect(calls).toHaveLength(2 + index)
+      expect(calls.map(call => call.signal.aborted)).toEqual([...calls.slice(1).map(() => true), false])
+    }
+    await answer(5, [moving('two')])
+    expect(calls).toHaveLength(7)
+    await answer(6, [moving('three')])
+    expect(screen.getByTestId('workspace-change-three')).toBeInTheDocument()
+    expect(calls).toHaveLength(7)
+  })
+
+  it('neither ends nor doubles a read made for a change, on the clock or on return, and gives it up in time', async () => {
+    const view = render(pendingWork({}))
+    await answer(0, [moving('one')])
+    view.rerender(pendingWork({ refreshToken: '2' }))
+    await pass(0)
+    expect(calls).toHaveLength(2)
+    await pass(6_000)
+    await turnTo('hidden', 'visible')
+    expect(calls).toHaveLength(2)
+    expect(calls[1]!.signal.aborted).toBe(false)
+    await pass(14_000)
+    expect(calls[1]!.signal.aborted).toBe(true)
+    expect(screen.getByText('Could not check this conversation for unfinished workspace changes.')).toBeInTheDocument()
+    // What was being merged is still asked about.
+    await pass(3_000)
+    expect(calls).toHaveLength(3)
+    await answer(2, [moving('two')])
+    expect(screen.getByTestId('workspace-change-two')).toBeInTheDocument()
+  })
+
+  it('lets a slow periodic read land beside its retry, and not after it', async () => {
+    await untilPolled()
+    await pass(9_000)
+    expect(calls).toHaveLength(3)
+    expect(calls[1]!.signal.aborted).toBe(false)
+    await answer(1, [moving('slow')])
+    expect(screen.getByTestId('workspace-change-slow')).toBeInTheDocument()
+    await answer(2, [moving('retried')])
+    expect(screen.getByTestId('workspace-change-retried')).toBeInTheDocument()
+
+    await pass(3_000); await pass(9_000)
+    expect(calls).toHaveLength(5)
+    await answer(4, [moving('latest')])
+    expect(calls[3]!.signal.aborted).toBe(true)
+    await answer(3, [moving('late')])
+    expect(screen.getByTestId('workspace-change-latest')).toBeInTheDocument()
+    expect(screen.queryByTestId('workspace-change-late')).toBeNull()
+  })
+
+  it('can be continued again when what moved is shown elsewhere and the read about it ends', async () => {
+    const both: PendingPage['items'] = [moving('one'), pendingEntry('other') as never]
+    const view = render(pendingWork({}))
+    await answer(0, both, 'p2')
+    await pass(3_000)
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeDisabled()
+    view.rerender(pendingWork({ presented: ['one'] }))
+    await pass(0)
+    expect(calls[1]!.signal.aborted).toBe(true)
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled()
+  })
+
+  it('does not read on the clock over a continuation, which is given up in time and reported', async () => {
+    render(pendingWork({}))
+    await answer(0, [moving('one')], 'p2')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Load more' })) })
+    expect(calls[1]!.cursor).toBe('p2')
+    await pass(19_000)
+    await turnTo('hidden', 'visible')
+    expect(calls).toHaveLength(2)
+    await pass(1_000)
+    expect(calls[1]!.signal.aborted).toBe(true)
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not check')
+    await pass(3_000)
+    expect(calls).toHaveLength(3)
+    expect(calls[2]!.cursor).toBeUndefined()
+  })
+
+  it.each([['another person', { actionUserId: 'other' }], ['another conversation', { conversationId: 'd' }]])('ends with its subject: %s has a read of its own and none of the old one', async (_name, next) => {
+    const view = await untilPolled({ actionUserId: 'reader' })
+    view.rerender(pendingWork({ actionUserId: 'reader', ...next }))
+    expect(screen.queryByTestId('workspace-change-one')).toBeNull()
+    await pass(0)
+    expect(calls[1]!.signal.aborted).toBe(true)
+    expect(calls).toHaveLength(3)
+    await answer(1, [moving('old')])
+    expect(screen.queryByTestId('workspace-change-old')).toBeNull()
+    await turnTo('hidden', 'visible')
+    expect(calls).toHaveLength(3)
+    view.unmount()
+    expect(calls.every(call => call.signal.aborted)).toBe(true)
+    await pass(30_000)
+    expect(calls).toHaveLength(3)
+  })
+
+  it('withdraws what it shows on a refusal, and asks no more on the clock', async () => {
+    await untilPolled()
+    await act(async () => calls[1]!.reply.reject(new ApiRequestError('Not found', 404)))
+    expect(screen.queryByTestId('conversation-pending-work')).toBeNull()
+    await pass(30_000)
+    await turnTo('hidden', 'visible')
+    expect(calls).toHaveLength(2)
+  })
+
+  const failed = () => screen.queryByText('Could not check this conversation for unfinished workspace changes.')
+  const out = () => calls.filter(call => !call.signal.aborted)
+
+  it.each(['first', 'last'])('ends every read out and what is owed with a refusal, whether the one asked %s is refused, and shows again only what was asked for after it', async which => {
+    const view = await untilPolled()
+    await pass(9_000)
+    expect(calls).toHaveLength(3)
+    view.rerender(pendingWork({ refreshToken: 'changed meanwhile' }))
+    const [refusal, other] = which === 'last' ? [calls[2]!, calls[1]!] : [calls[1]!, calls[2]!]
+    await act(async () => {
+      refusal.reply.reject(new ApiRequestError('missing', 404))
+      other.reply.resolve({ items: [moving('late')], next_cursor: 'p2' })
+    })
+    expect(screen.queryByTestId('workspace-change-late')).toBeNull()
+    expect(screen.queryByTestId('conversation-pending-work')).toBeNull()
+    expect(other.signal.aborted).toBe(true)
+    await pass(60_000)
+    await turnTo('hidden', 'visible')
+    expect(calls).toHaveLength(3)
+    expect(failed()).toBeNull()
+
+    view.rerender(pendingWork({ refreshToken: 'changed since' }))
+    await pass(0)
+    expect(calls).toHaveLength(4)
+    await answer(3, [moving('again')])
+    expect(screen.getByTestId('workspace-change-again')).toBeInTheDocument()
+  })
+
+  it('withdraws the list with a continuation that is refused', async () => {
+    render(pendingWork({}))
+    await answer(0, [moving('one')], 'p2')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Load more' })) })
+    await act(async () => calls[1]!.reply.reject(new ApiRequestError('forbidden', 403)))
+    expect(screen.queryByTestId('conversation-pending-work')).toBeNull()
+    await pass(60_000)
+    expect(calls).toHaveLength(2)
+  })
+
+  it('keeps what a later read showed when one asked for before it is refused after it', async () => {
+    await untilPolled()
+    await pass(9_000)
+    await answer(2, [moving('two')])
+    await act(async () => calls[1]!.reply.reject(new ApiRequestError('missing', 404)))
+    expect(screen.getByTestId('workspace-change-two')).toBeInTheDocument()
+    await pass(3_000)
+    expect(calls).toHaveLength(4)
+  })
+
+  it('says so when nothing answers any more, has two reads out at most, and can be asked again', async () => {
+    await untilPolled({}, 'more')
+    await pass(17_000)
+    expect(failed()).toBeNull()
+    await pass(1_000)
+    expect(failed()).toBeInTheDocument()
+    for (let second = 0; second < 42; second++) { await pass(1_000); expect(failed()).toBeInTheDocument(); expect(out().length).toBeLessThanOrEqual(2) }
+    expect(calls).toHaveLength(8)
+    // The person's own read takes the place of those that hang, and has its own time.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh' })) })
+    expect(calls).toHaveLength(9)
+    expect(out()).toEqual([calls[8]])
+    await answer(8, [moving('two')])
+    expect(failed()).toBeNull()
+    expect(screen.getByTestId('workspace-change-two')).toBeInTheDocument()
+    await pass(3_000)
+    expect(calls).toHaveLength(10)
+  })
+
+  it('takes the first answer after a time without any as the recovery', async () => {
+    await untilPolled()
+    await pass(18_000)
+    expect(failed()).toBeInTheDocument()
+    await answer(calls.length - 1, [moving('two')])
+    expect(failed()).toBeNull()
+    expect(screen.getByTestId('workspace-change-two')).toBeInTheDocument()
+  })
+
+  it('reports reads that each fail slowly, though there is always another out', async () => {
+    await untilPolled()
+    await pass(10_000)
+    expect(calls).toHaveLength(3)
+    await act(async () => calls[1]!.reply.reject(new ApiRequestError('down', 503)))
+    expect(failed()).toBeInTheDocument()
+  })
+
+  it('takes neither a return nor the time behind a hidden tab for a read that failed', async () => {
+    await untilPolled()
+    await pass(10_000)
+    await turnTo('hidden')
+    await pass(60_000)
+    expect(failed()).toBeNull()
+    expect(out()).toEqual([])
+    await turnTo('visible')
+    expect(failed()).toBeNull()
+    expect(out()).toHaveLength(1)
+    // In front again it has the whole of its time.
+    await pass(17_000)
+    expect(failed()).toBeNull()
+    await pass(1_000)
+    expect(failed()).toBeInTheDocument()
+  })
+
+  it('begins no read for a subject that is over', async () => {
+    let refreshed!: () => void
+    const Reader = ({ id }: { id: string }) => { const work = useConversationPendingWork(id, '1', none, none); refreshed = work.refresh; return <ConversationPendingWork work={work} agentName={() => undefined} /> }
+    const none = new Set<string>()
+    const view = render(<MemoryRouter><Reader id="c" /></MemoryRouter>)
+    await answer(0, [moving('one')])
+    const earlier = refreshed
+    view.rerender(<MemoryRouter><Reader id="d" /></MemoryRouter>)
+    await answer(1, [moving('two')])
+    await act(async () => earlier())
+    expect(calls).toHaveLength(2)
+    expect(screen.getByTestId('workspace-change-two')).toBeInTheDocument()
+  })
+
+  it('confirms what is busy by a read asked for after it changed, not by one of the clock already out', async () => {
+    const none = new Set<string>(), idle = new Set<string>(), used = new Set(['one'])
+    const confirmed = vi.fn()
+    const Reader = ({ busy }: { busy: ReadonlySet<string> }) => { const work = useConversationPendingWork('c', '1', none, busy); confirmed(work.confirmed === busy); return null }
+    const view = render(<MemoryRouter><Reader busy={idle} /></MemoryRouter>)
+    await answer(0, [moving('one')])
+    expect(confirmed).toHaveBeenLastCalledWith(true)
+    await pass(3_000)
+    view.rerender(<MemoryRouter><Reader busy={used} /></MemoryRouter>)
+    await answer(1, [moving('one')])
+    expect(confirmed).toHaveBeenLastCalledWith(false)
+    expect(calls).toHaveLength(3)
+    await answer(2, [moving('one')])
+    expect(confirmed).toHaveBeenLastCalledWith(true)
+  })
+})
+
 it('does not call an empty open batch saved and names removed-branch work exactly', async () => {
   const empty = workspaceRun({ id: 'empty-run', workspace_changes: [workspaceChange({ state: 'open', source_commit: 'a'.repeat(40), base_commit: 'a'.repeat(40) })] })
   vi.mocked(runsApi.get).mockResolvedValue(empty)
@@ -786,4 +1134,101 @@ it('announces the shared merge phase after the Agent has finished and updates on
     expect(summary).toHaveTextContent('Merged into dev')
     expect(summary).not.toHaveTextContent('Waiting for the target checkout')
   } finally { vi.useRealTimers() }
+})
+
+describe('the recorded diff of a Host Run', () => {
+  const host = fixture({ id: 'host', status: 'succeeded', host_task_thread_id: 'thread' })
+  const listed = { items: [{ id: 'diff', artifact_type: 'remote_diff' }], total: 1, limit: 50, offset: 0 } as never
+  const none = { items: [], total: 0, limit: 50, offset: 0 } as never
+  const recorded = (content = '+ a line') => ({ id: 'diff', content, has_inline_content: false, metadata_json: {} }) as never
+  const lists = () => vi.mocked(runsApi.artifacts).mock.calls, details = () => vi.mocked(artifactsApi.get).mock.calls
+  let page: ShownRuns
+  function Page() { page = useShownRuns(useConversationScope()); return null }
+  const tree = (role = 'owner') => <MemoryRouter><ConversationScope spaceId="space-b" actionUserId="user" actionRole={role}><Page /><TurnWorkspaceSummary runs={[host]} projectId="project" /></ConversationScope></MemoryRouter>
+  const pass = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms))
+  const state = () => screen.queryByText('+ a line') ? 'ready' : screen.queryByRole('button', { name: 'Check again' }) ? 'unavailable' : 'nothing'
+  beforeEach(() => { vi.useFakeTimers(); vi.mocked(runsApi.artifacts).mockReset().mockResolvedValue(listed); vi.mocked(artifactsApi.get).mockReset().mockResolvedValue(recorded()); vi.mocked(runsApi.get).mockReset().mockResolvedValue(host) })
+  afterEach(() => { cleanup(); vi.useRealTimers() })
+
+  it('is read a few times more while it is not there yet or only failed, then is unavailable, and can be checked again', async () => {
+    vi.mocked(runsApi.artifacts).mockResolvedValueOnce(none).mockRejectedValueOnce(new ApiRequestError('busy', 503))
+    vi.mocked(artifactsApi.get).mockRejectedValueOnce(new ApiRequestError('busy', 503))
+    render(tree())
+    await pass(700 * 3)
+    expect(lists()).toHaveLength(4)
+    expect(details()).toHaveLength(2)
+    expect(state()).toBe('ready')
+    cleanup()
+    vi.mocked(runsApi.artifacts).mockClear().mockResolvedValue(none)
+    render(tree())
+    await pass(60_000)
+    expect(lists()).toHaveLength(5)
+    expect(state()).toBe('unavailable')
+    vi.mocked(runsApi.artifacts).mockResolvedValue(listed)
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }))
+    await pass()
+    expect(state()).toBe('ready')
+  })
+
+  it('says nothing of a Run that left no changes', async () => {
+    vi.mocked(artifactsApi.get).mockResolvedValue(recorded(''))
+    render(tree())
+    await pass(60_000)
+    expect([lists().length, details().length, state()]).toEqual([1, 1, 'nothing'])
+  })
+
+  it('ends the access to the Run where its list is refused, and is not asked for again', async () => {
+    vi.mocked(runsApi.artifacts).mockRejectedValue(new ApiRequestError('Run not found in this space', 404))
+    render(tree())
+    await pass(60_000)
+    expect(page.refused('host')).toBe(true)
+    expect([lists().length, details().length, state()]).toEqual([1, 0, 'nothing'])
+  })
+
+  it.each(['still readable', 'not known', 'refused too'])('is only unavailable where the file alone is refused, with the Run %s', async run => {
+    vi.mocked(artifactsApi.get).mockRejectedValue(new ApiRequestError('Artifact not found', 404))
+    if (run === 'not known') vi.mocked(runsApi.get).mockRejectedValue(new ApiRequestError('busy', 503))
+    if (run === 'refused too') vi.mocked(runsApi.get).mockRejectedValue(new ApiRequestError('Not found', 404))
+    render(tree())
+    await pass(60_000)
+    expect([lists().length, details().length, vi.mocked(runsApi.get).mock.calls.length]).toEqual([1, 1, 1])
+    expect(page.refused('host')).toBe(run === 'refused too')
+    expect(state()).toBe(run === 'refused too' ? 'nothing' : 'unavailable')
+  })
+
+  const ends = {
+    'the Run is refused beside it': () => act(async () => page.refuse(['host'])),
+    'it is closed': async () => { cleanup() },
+    'the role changes': async (view: ReturnType<typeof render>) => { await act(async () => view.rerender(tree('member'))) },
+  }
+  it.each(Object.entries(ends).flatMap(([name, end]) => (['list', 'file', 'wait'] as const).map(stage => [stage, name, end] as const)))('ends in its %s at once when %s', async (stage, name, end) => {
+    const list = heldBack<never>(), file = heldBack<never>()
+    if (stage === 'list') vi.mocked(runsApi.artifacts).mockReturnValueOnce(list.promise)
+    if (stage === 'file') vi.mocked(artifactsApi.get).mockReturnValueOnce(file.promise)
+    if (stage === 'wait') vi.mocked(runsApi.artifacts).mockResolvedValueOnce(none)
+    const view = render(tree())
+    await pass(stage === 'wait' ? 300 : 0)
+    const signal = (stage === 'file' ? details()[0]![2] : lists()[0]![2]) as { signal?: AbortSignal }
+    // What a new role is given is its own; the old one's must not be among it.
+    if (name === 'the role changes') vi.mocked(runsApi.artifacts).mockResolvedValue(none)
+    await end(view)
+    if (stage !== 'wait') expect(signal.signal!.aborted).toBe(true)
+    const [askedLists, askedFiles] = [lists().length, details().length]
+    await act(async () => { list.resolve(listed); file.resolve(recorded()) })
+    await pass(60_000)
+    expect(details()).toHaveLength(askedFiles)
+    expect(state()).toBe(name === 'the role changes' ? 'unavailable' : 'nothing')
+    expect(lists().length - askedLists).toBe(name === 'the role changes' ? 4 : 0) // The first of its five was asked at once.
+  })
+
+  it('does not go on to the file when the Run is refused by the first to hear of its list', async () => {
+    const list = heldBack<never>()
+    vi.mocked(runsApi.artifacts).mockReturnValueOnce(list.promise)
+    render(tree())
+    await pass()
+    list.promise.then(() => page.refuse(['host']))
+    await act(async () => list.resolve(listed))
+    await pass(60_000)
+    expect([lists().length, state()]).toEqual([1, 'nothing'])
+  })
 })

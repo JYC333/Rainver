@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { IdSchema, ISODateTimeSchema, SecretResponseGuards } from "./common.js";
+import { ConversationAgentAccountsSchema } from "./conversationAccounts.js";
+import { ConversationQuotaDisplayWindowSchema } from "./quotaDisplayWindow.js";
 
 /** Persisted recovery choice for an interrupted Run; cancellation survives reconnects. */
 export const QuotaRecoverySchema = z.object({
@@ -8,11 +10,36 @@ export const QuotaRecoverySchema = z.object({
   settings_model_switch: z.boolean().optional(),
   settings_auto_continue: z.boolean().optional(),
   switched_model: z.string().min(1).max(512).optional(),
+  /** The interrupted work goes on with another account the person allowed; this names it. */
+  switched_account: z.string().min(1).max(512).optional(),
+  /** Continues because the person allows other accounts; withdrawn when they no longer do. */
+  settings_account_switch: z.boolean().optional(),
   refused_at: ISODateTimeSchema,
   intent_at: ISODateTimeSchema,
   next_check_at: ISODateTimeSchema,
   expires_at: ISODateTimeSchema,
   pause_reason: z.enum(["user", "conversation_changed", "authority_changed", "expired"]).nullable(),
+  /**
+   * When this marker was last judged against a reading. A reading newer than
+   * this re-judges the marker, so a wait stored with a wrong far-flung check
+   * time is not stranded once the account's real state is known again.
+   */
+  evaluated_at: ISODateTimeSchema.optional(),
+  /**
+   * The quota recovered but another turn of this same conversation is under
+   * way: the work goes on after it. Other conversations never hold it back.
+   */
+  turn_busy: z.boolean().optional(),
+  /** Written by versions that queued per account; accepted on stored markers, never acted on. */
+  account_busy: z.boolean().optional(),
+  /**
+   * The reset the refusal itself named, kept apart from the window's own
+   * reset. It is the floor on when the account may run again: a later
+   * reading of another window never moves it.
+   */
+  refusal_resets_at: ISODateTimeSchema.optional(),
+  /** `resets_at` is one short window counted from a refusal that named no time: a retry time, not a known reset. */
+  resets_estimated: z.boolean().optional(),
 }).strict();
 export type QuotaRecovery = z.infer<typeof QuotaRecoverySchema>;
 export const QuotaRecoveryUpdateSchema = z.object({ auto_continue: z.boolean(), switch_model: z.boolean().optional() }).strict();
@@ -86,18 +113,6 @@ export const SubscriptionQuotaHoldSchema = z.object({
 }).strict();
 export type SubscriptionQuotaHold = z.infer<typeof SubscriptionQuotaHoldSchema>;
 
-/** Display-only named allowances; never used as account admission meters. */
-export const ConversationQuotaDisplayWindowSchema = z.object({
-  id: z.string().min(1).max(256),
-  label: z.string().min(1).max(256),
-  group: z.enum(["account", "native", "third_party", "other"]),
-  utilization: z.number().min(0).max(100).nullable(),
-  starts_at: z.string().datetime().optional(),
-  resets: z.string().max(512).nullable(),
-  checked_at: ISODateTimeSchema.nullable(),
-}).strict();
-export type ConversationQuotaDisplayWindow = z.infer<typeof ConversationQuotaDisplayWindowSchema>;
-
 /** A CLI login a conversation's Agents run on, with its latest reading. */
 export const ConversationSubscriptionLoginSchema = z.object({
   account_label: z.string(),
@@ -153,6 +168,8 @@ export const RoomConversationQuotaSchema = z.object({
   logins: z.array(ConversationSubscriptionLoginSchema),
   holds: z.array(SubscriptionQuotaHoldSchema),
   plan_sources: z.array(ConversationPlanSourceSchema).max(64).optional(),
+  /** Only the viewer's own Hosts. Absent from older servers. */
+  agent_accounts: z.array(ConversationAgentAccountsSchema).max(200).optional(),
   ...SecretResponseGuards,
 }).strict();
 export type RoomConversationQuota = z.infer<typeof RoomConversationQuotaSchema>;

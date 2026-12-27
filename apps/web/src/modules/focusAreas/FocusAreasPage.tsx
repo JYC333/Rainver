@@ -1,9 +1,13 @@
-import { FOCUS_AREA_NAME_MAX_LENGTH, isFocusAreaNameTooLong } from '@rainver/protocol'
+import { FOCUS_AREA_NAME_MAX_LENGTH, isFocusAreaNameTooLong, type AllSpacesSource } from '@rainver/protocol'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { focusAreasApi, knowledgeApi, notesApi, projectsApi } from '../../api/client'
+import { allSpacesApi, focusAreasApi, knowledgeApi, notesApi, projectsApi } from '../../api/client'
 import type { FocusArea, FocusAreaContents, Page } from '../../types/api'
+import { useSpace } from '../../contexts/SpaceContext'
+import { PartialSpacesNotice, TargetSpaceSelect } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
+import { Pagination } from '../../components/ui/pagination'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { Button } from '../../components/ui/button'
 import { Card, CardTitle } from '../../components/ui/card'
@@ -19,9 +23,22 @@ import { useAppTranslation } from '../../i18n'
  * listed here is content the viewer could already reach; classifying never
  * widens access (ADR 0015).
  */
+const ALL_SPACES_PAGE = 100
+
 export default function FocusAreaList() {
+  const { activeSpaceId } = useSpace()
+  return <ScopedFocusAreaList key={activeSpaceId ?? ''} spaceId={activeSpaceId} />
+}
+
+/** One Space's Domains, or every Space's: then each is named, opened and created in its own. */
+function ScopedFocusAreaList({ spaceId }: { spaceId: string | null }) {
   const { t } = useAppTranslation()
-  const [areas, setAreas] = useState<FocusArea[]>([])
+  const [chosenSpace, setChosenSpace] = useState<string | null>(null)
+  const target = spaceId ?? chosenSpace
+  const [offset, setOffset] = useState(0)
+  const [total, setTotal] = useState(0)
+  const [sources, setSources] = useState<AllSpacesSource[]>()
+  const [areas, setAreas] = useState<Array<FocusArea & { space_id?: string }>>([])
   const [name, setName] = useState('')
   const nameTooLong = isFocusAreaNameTooLong(name)
   const [creating, setCreating] = useState(false)
@@ -36,14 +53,22 @@ export default function FocusAreaList() {
     setLoading(true)
     setLoadFailed(false)
     try {
-      const rows = await focusAreasApi.list()
-      if (request === listRequest.current) setAreas(rows)
+      if (spaceId) {
+        const rows = await focusAreasApi.list(false, { spaceId })
+        if (request === listRequest.current) setAreas(rows)
+        return
+      }
+      const page = await allSpacesApi.list<FocusArea>('focus_areas', { limit: ALL_SPACES_PAGE, offset })
+      if (request !== listRequest.current) return
+      setAreas(page.items)
+      setTotal(page.total ?? 0)
+      setSources(page.spaces)
     } catch {
       if (request === listRequest.current) setLoadFailed(true)
     } finally {
       if (request === listRequest.current) setLoading(false)
     }
-  }, [])
+  }, [spaceId, offset])
 
   useEffect(() => {
     void load()
@@ -52,11 +77,11 @@ export default function FocusAreaList() {
 
   const create = async () => {
     const trimmed = name.trim()
-    if (!trimmed || nameTooLong || createPending.current) return
+    if (!trimmed || nameTooLong || !target || createPending.current) return
     createPending.current = true
     setCreating(true)
     try {
-      await focusAreasApi.create({ name: trimmed })
+      await focusAreasApi.create({ name: trimmed }, undefined, { spaceId: target })
       setName('')
       await load()
     } catch (e) {
@@ -71,8 +96,9 @@ export default function FocusAreaList() {
     <div className="space-y-4 p-4">
       <KnowledgeSectionHeader section="domains" />
 
-      <Card className="p-4 flex items-end gap-2">
-        <div className="flex-1 space-y-1">
+      <Card className="flex flex-wrap items-end gap-2 p-4">
+        {!spaceId && <TargetSpaceSelect value={chosenSpace} onChange={value => setChosenSpace(value || null)} disabled={creating} className="w-full sm:w-56" />}
+        <div className="min-w-0 flex-1 space-y-1">
           <label className="text-xs text-muted-foreground" htmlFor="focus-area-name">{t('core_ui.focus_areas.new_domain')}</label>
           <Input
             id="focus-area-name"
@@ -89,11 +115,12 @@ export default function FocusAreaList() {
             {t('core_ui.focus_areas.name_too_long', { max: FOCUS_AREA_NAME_MAX_LENGTH })}
           </p>}
         </div>
-        <Button onClick={() => void create()} disabled={creating || !name.trim() || nameTooLong}>
+        <Button onClick={() => void create()} disabled={creating || !name.trim() || nameTooLong || !target}>
           {creating ? t('core_ui.focus_areas.creating') : t('core_ui.focus_areas.create')}
         </Button>
       </Card>
 
+      <PartialSpacesNotice sources={sources} onRetry={() => void load()} />
       {loading ? null : loadFailed ? (
         <Card className="flex flex-wrap items-center gap-3 p-4">
           <p role="alert" className="text-sm text-destructive">{t('core_ui.focus_areas.list_load_failed')}</p>
@@ -104,9 +131,9 @@ export default function FocusAreaList() {
       ) : (
         <div className="grid gap-2">
           {areas.map((area) => (
-            <Link key={area.id} to={`/knowledge/domains/${area.id}`}>
+            <Link key={area.id} spaceId={spaceId ? undefined : area.space_id} to={`/knowledge/domains/${area.id}`}>
               <Card className="p-3 hover:bg-accent/50">
-                <div className="font-medium text-sm">{area.name}</div>
+                <div className="flex flex-wrap items-center gap-2 text-sm font-medium">{area.name}{!spaceId && <SpaceBadge spaceId={area.space_id} />}</div>
                 {area.description ? (
                   <p className="text-xs text-muted-foreground mt-1">{area.description}</p>
                 ) : null}
@@ -115,6 +142,7 @@ export default function FocusAreaList() {
           ))}
         </div>
       )}
+      {!spaceId && <Pagination total={total} limit={ALL_SPACES_PAGE} offset={offset} onChange={setOffset} busy={loading} />}
     </div>
   )
 }

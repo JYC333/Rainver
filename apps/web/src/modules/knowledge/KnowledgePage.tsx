@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import type { AllSpacesSource } from '@rainver/protocol'
 import { Pagination } from '../../components/ui/pagination'
-import { knowledgeApi } from '../../api/client'
+import { allSpacesApi, knowledgeApi } from '../../api/client'
+import { InChosenSpace, PartialSpacesNotice } from '../../components/AllSpaces'
+import { searchSpaces, type InSpace } from '../../core/spaceSearch'
+import { useAppTranslation } from '../../i18n'
+import { KNOWLEDGE_ITEM_KINDS, KNOWLEDGE_STATUSES, KNOWLEDGE_VISIBILITIES } from './utils'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg } from '../../lib/utils'
 import type { KnowledgeItemSummary, RetrievalSearchResult } from '../../types/api'
@@ -10,12 +16,7 @@ import KnowledgeSectionHeader from './KnowledgeSectionHeader'
 
 const PAGE_SIZE = 80
 
-const DEFAULT_FILTERS: KnowledgeFilters = {
-  knowledgeKind: '',
-  status: 'active',
-  visibility: '',
-  q: '',
-}
+const oneOf = (values: readonly string[], value: string | null, fallback = '') => value !== null && values.includes(value) ? value : fallback
 
 /**
  * Wiki sub-area of the Knowledge module: canonical, review-gated KnowledgeItems.
@@ -23,6 +24,7 @@ const DEFAULT_FILTERS: KnowledgeFilters = {
  */
 export default function KnowledgePage() {
   const { activeSpaceId, userId } = useSpace()
+  const { t } = useAppTranslation()
   return (
     <div className="p-6 space-y-6">
       <KnowledgeSectionHeader
@@ -30,7 +32,7 @@ export default function KnowledgePage() {
         description="Canonical structured knowledge powered by KnowledgeItems. Changes are review-gated."
       />
 
-      <KnowledgeCreateProposalForm hasOperationalSpace={Boolean(activeSpaceId)} />
+      <InChosenSpace title={t('knowledge_ui.wiki.propose')}><KnowledgeCreateProposalForm hasOperationalSpace /></InChosenSpace>
       <WikiResults key={JSON.stringify([activeSpaceId, userId])} />
     </div>
   )
@@ -39,27 +41,42 @@ export default function KnowledgePage() {
 function WikiResults() {
   const [offset, setOffset] = useState(0)
   const [loadedOffset, setLoadedOffset] = useState(0)
-  const { activeSpaceId } = useSpace()
-  const [items, setItems] = useState<KnowledgeItemSummary[]>([])
+  const { activeSpaceId, spaces } = useSpace()
+  // Without a Space the list and its search are over every Space; each row is opened in its own.
+  const spaceKey = activeSpaceId ?? (spaces ?? []).map(space => space.id).join(' ')
+  const [answered, setAnswered] = useState<Pick<AllSpacesSource, 'space_id' | 'status'>[]>()
+  const [items, setItems] = useState<Array<KnowledgeItemSummary & { space_id?: string }>>([])
   const [total, setTotal] = useState(0)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
-  const [filters, setFilters] = useState<KnowledgeFilters>(DEFAULT_FILTERS)
-  const [appliedQ, setAppliedQ] = useState('')
-  const [searchResults, setSearchResults] = useState<RetrievalSearchResult[] | null>(null)
+  const [searchResults, setSearchResults] = useState<InSpace<RetrievalSearchResult>[] | null>(null)
+  // The filters and the submitted search are the address; only the words being typed are not.
+  const [params, setParams] = useSearchParams()
+  const appliedQ = params.get('q') ?? ''
+  const [draftQ, setDraftQ] = useState(appliedQ)
+  useEffect(() => { setDraftQ(appliedQ) }, [appliedQ])
+  const filters: KnowledgeFilters = {
+    knowledgeKind: oneOf(KNOWLEDGE_ITEM_KINDS, params.get('kind')),
+    status: oneOf(['all', ...KNOWLEDGE_STATUSES], params.get('status'), 'active'),
+    visibility: oneOf(KNOWLEDGE_VISIBILITIES, params.get('visibility')),
+    q: draftQ,
+  }
+  const writeFilters = (next: KnowledgeFilters, q = appliedQ) => {
+    setOffset(0)
+    setParams(current => {
+      const copy = new URLSearchParams(current)
+      for (const [name, value] of [['kind', next.knowledgeKind], ['status', next.status === 'active' ? '' : next.status], ['visibility', next.visibility], ['q', q]] as const) {
+        if (value) copy.set(name, value); else copy.delete(name)
+      }
+      return copy
+    }, { replace: true })
+  }
 
   const requestId = useRef(0)
 
   const load = useCallback(async () => {
     const request = ++requestId.current
     setLoadError(null)
-    if (!activeSpaceId) {
-      setItems([])
-      setTotal(0)
-      setSearchResults(null)
-      setLoading(false)
-      return
-    }
     setLoading(true)
     try {
       const useRetrievalSearch =
@@ -68,28 +85,31 @@ function WikiResults() {
         filters.status === 'active' &&
         !filters.visibility
       if (useRetrievalSearch) {
-        const r = await knowledgeApi.search({
+        const r = await searchSpaces(spaceKey ? spaceKey.split(' ') : [], spaceId => knowledgeApi.search({
           query: appliedQ,
           object_types: ['knowledge_item'],
-        })
+        }, { spaceId }))
         if (request !== requestId.current) return
+        setAnswered(r.spaces)
         setSearchResults(r.items)
         setItems([])
-        setTotal(r.total)
+        setTotal(r.items.length)
         return
       }
-      const r = await knowledgeApi.list({
+      const query = {
         knowledge_kind: filters.knowledgeKind || undefined,
         status: filters.status,
         visibility: filters.visibility || undefined,
         q: appliedQ || undefined,
         limit: PAGE_SIZE,
         offset,
-      })
+      }
+      const r = activeSpaceId ? await knowledgeApi.list(query, { spaceId: activeSpaceId }) : await allSpacesApi.list<KnowledgeItemSummary>('knowledge_items', query)
       if (request !== requestId.current) return
+      setAnswered('spaces' in r ? r.spaces : undefined)
       setLoadedOffset(r.offset)
       setItems(r.items)
-      setTotal(r.total)
+      setTotal(r.total ?? 0)
       setSearchResults(null)
     } catch (e) {
       if (request !== requestId.current) return
@@ -101,7 +121,7 @@ function WikiResults() {
     } finally {
       if (request === requestId.current) setLoading(false)
     }
-  }, [activeSpaceId, filters.knowledgeKind, filters.status, filters.visibility, appliedQ, offset])
+  }, [activeSpaceId, spaceKey, filters.knowledgeKind, filters.status, filters.visibility, appliedQ, offset])
 
   useEffect(() => {
     void load()
@@ -109,12 +129,11 @@ function WikiResults() {
   }, [load])
 
   function resetFilters() {
-    setOffset(0)
-    setFilters(DEFAULT_FILTERS)
-    setAppliedQ('')
+    setDraftQ('')
+    writeFilters({ knowledgeKind: '', status: 'active', visibility: '', q: '' }, '')
   }
 
-  function recordSearchResultOpen(result: RetrievalSearchResult) {
+  function recordSearchResultOpen(result: RetrievalSearchResult & { space_id?: string }) {
     if (!appliedQ) return
     void knowledgeApi.feedback({
       query: appliedQ,
@@ -122,32 +141,28 @@ function WikiResults() {
       object_id: result.object_id,
       signal_type: 'opened',
       metadata: { source: 'result_open' },
-    }).catch(() => undefined)
+    }, undefined, { spaceId: result.space_id }).catch(() => undefined)
   }
 
   return (
     <>
+      {!activeSpaceId && <PartialSpacesNotice sources={answered} onRetry={() => void load()} message={searchResults ? 'space.search_partial' : undefined} />}
       <KnowledgeList
+        allSpaces={!activeSpaceId}
         items={items}
         total={total}
         loading={loading}
         loadError={loadError}
         onRetry={() => void load()}
-        hasOperationalSpace={Boolean(activeSpaceId)}
         filters={filters}
         onFiltersChange={next => {
-          if (next.knowledgeKind !== filters.knowledgeKind || next.status !== filters.status || next.visibility !== filters.visibility) {
-            setOffset(0)
-          }
-          setFilters(next)
+          setDraftQ(next.q)
+          if (next.knowledgeKind !== filters.knowledgeKind || next.status !== filters.status || next.visibility !== filters.visibility) writeFilters(next)
         }}
         onSearch={() => {
           const query = filters.q.trim()
           if (query === appliedQ) void load()
-          else {
-            setOffset(0)
-            setAppliedQ(query)
-          }
+          else writeFilters(filters, query)
         }}
         onReset={resetFilters}
         searchResults={searchResults}

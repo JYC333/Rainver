@@ -12,12 +12,13 @@ import {
 } from "../routeUtils/common.js";
 import { assertProjectReadable, assertProjectWriter, assertProjectFolderInProject, lockActiveProjectForMutation } from "../projects/access.js";
 import { ExperimentDefinitionService } from "./definitionService.js";
-import { enumValue, managedScopeViolation, stringArray } from "./common.js";
+import { enumValue, managedScopeViolation } from "./common.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { canReadAgent } from "../agents/agentAccess.js";
 import { PgRunRepository } from "../runs/repository.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import type { RecoveryCursor } from "../runs/recoveryCursor.js";
+import { trimmedStrings } from '../routeUtils/values.js';
 
 const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "cancelled"]);
 const OBSERVATION_SOURCES = new Set(["manual", "agent"]);
@@ -335,8 +336,8 @@ export class ExperimentRunService {
         const config = objectValue(row.config_snapshot_json);
         const violation = managedScopeViolation(
           changedPaths,
-          stringArray(config.editable_scope),
-          stringArray(config.protected_scope),
+          trimmedStrings(config.editable_scope),
+          trimmedStrings(config.protected_scope),
         );
         if (violation) status = "failed";
       }
@@ -431,7 +432,7 @@ export class ExperimentRunService {
       if (run.managed_outcome) {
         throw new ExperimentMutationError(409, "A governed Run records this Experiment outcome");
       }
-      const artifactIds = [...new Set(stringArray(body.artifact_ids))];
+      const artifactIds = [...new Set(trimmedStrings(body.artifact_ids))];
       await this.assertArtifactsBelongToRun(
         db,
         identity.spaceId,

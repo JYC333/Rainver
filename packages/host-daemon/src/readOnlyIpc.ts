@@ -1,3 +1,6 @@
+import type { ChildProcess } from 'node:child_process';
+import type { Writable } from 'node:stream';
+
 /** Linux seccomp cBPF consumed by bubblewrap through an anonymous pipe.
  * Deny Unix clients and io_uring, while keeping Node's stream socketpair IPC.
  * TCP/UDP remain unchanged: this is not mandatory network isolation.
@@ -47,4 +50,14 @@ export function readOnlyIpcFilter(): Buffer {
     buffer.writeUInt32LE(k! >>> 0, i * 8 + 4);
   });
   return buffer;
+}
+
+/** Hands bubblewrap the filter on the fd 4 that its `--seccomp 4` reads. */
+export function sendReadOnlyIpcFilter(child: ChildProcess, onError: (error: Error) => void = () => {}): void {
+  // None if the process could not even be made, for want of descriptors: its
+  // `error` event says so. A throw here would leave that event unheard, which
+  // ends the daemon and every Run it supervises.
+  const filter = child.stdio?.[4] as Writable | null | undefined;
+  filter?.on('error', onError);
+  filter?.end(readOnlyIpcFilter());
 }

@@ -8,7 +8,7 @@ import {dbPool,HttpError,withQueryableTransaction,type Queryable} from '../route
 import {sessionActor,assertCurrentActor} from '../systemActions/operations/actor.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import type {OperationRegistration,ResolvedOperation} from '../systemActions/operations/types.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {enforce} from '../policy/service.js';
 import {loadActionRegistry} from '../policy/actionRegistry.js';
 import {loadSystemActionRegistry} from '../systemActions/registry.js';

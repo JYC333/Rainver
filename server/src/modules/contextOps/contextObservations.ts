@@ -8,6 +8,7 @@ import type { Queryable } from "../routeUtils/common.js";
 import { insertArtifactRow } from "../artifacts/reviewArtifactWriter.js";
 import { ContextOpsService } from "./service.js";
 import { reportDependencyClosureMarker } from "../retrieval/reportClosureContract.js";
+import { objectValue, optionalString } from "../routeUtils/values.js";
 
 const CONTEXT_OBSERVATION_REPORT_ARTIFACT_TYPE = "context_observation_report";
 
@@ -64,8 +65,8 @@ export async function runContextObservationScan(
 
 function buildObservations(summary: Record<string, unknown>): ContextObservationItem[] {
   const observations: ContextObservationItem[] = [];
-  const sourceWarnings = recordValue(summary.source_policy_warnings);
-  const warningCounts = recordValue(sourceWarnings.warning_counts);
+  const sourceWarnings = objectValue(summary.source_policy_warnings);
+  const warningCounts = objectValue(sourceWarnings.warning_counts);
   const sourceWarningTotal = sumValues(warningCounts);
   if (sourceWarningTotal > 0) {
     observations.push({
@@ -77,7 +78,7 @@ function buildObservations(summary: Record<string, unknown>): ContextObservation
     });
   }
 
-  const embedding = recordValue(summary.embedding_backlog);
+  const embedding = objectValue(summary.embedding_backlog);
   const missingChunks = numberValue(embedding.missing_embedding_chunks);
   if (missingChunks > 0) {
     observations.push({
@@ -89,9 +90,9 @@ function buildObservations(summary: Record<string, unknown>): ContextObservation
     });
   }
 
-  const maintenance = recordValue(summary.maintenance);
+  const maintenance = objectValue(summary.maintenance);
   const pendingPackets = numberValue(maintenance.pending_packet_count);
-  const findingTotal = sumValues(recordValue(maintenance.finding_counts));
+  const findingTotal = sumValues(objectValue(maintenance.finding_counts));
   if (pendingPackets > 0 || findingTotal > 0) {
     observations.push({
       severity: pendingPackets > 0 ? "yellow" : "green",
@@ -102,7 +103,7 @@ function buildObservations(summary: Record<string, unknown>): ContextObservation
     });
   }
 
-  const memory = recordValue(summary.memory_provenance);
+  const memory = objectValue(summary.memory_provenance);
   const contextInjectionCount = numberValue(memory.context_injection_count);
   const maintenanceScanCount = numberValue(memory.maintenance_scan_count);
   if (contextInjectionCount > 0 || maintenanceScanCount > 0) {
@@ -168,17 +169,11 @@ function buildSourceRefs(summary: Record<string, unknown>): Record<string, unkno
     ? summary.recent_context_briefs
     : [];
   for (const brief of briefs.slice(0, 10)) {
-    const record = recordValue(brief);
-    const artifactId = stringValue(record.artifact_id);
+    const record = objectValue(brief);
+    const artifactId = optionalString(record.artifact_id);
     if (artifactId) refs.push({ source_type: "artifact", artifact_id: artifactId, artifact_type: record.artifact_type ?? "retrieval_brief" });
   }
   return refs;
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 function numberValue(value: unknown): number {
@@ -192,8 +187,4 @@ function numberValue(value: unknown): number {
 
 function sumValues(value: Record<string, unknown>): number {
   return Object.values(value).reduce<number>((sum, item) => sum + numberValue(item), 0);
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

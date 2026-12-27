@@ -17,13 +17,15 @@ import type {
 } from "@rainver/protocol";
 import { RUN_CONTEXT_TRACE_LIMITS } from "@rainver/protocol";
 import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { bodyWithheld, type ContentAccessLevel } from "../access/contentAccessTypes.js";
 import { canAccessProject } from "../memory/projectAccess.js";
 import { lineageRelease } from "../retrieval/lineageRelease.js";
-import { sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
+import { sourcedObjectKey } from "../retrieval/objectLineageRead.js";
 import { sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { contextItemText } from "./itemNormalizer.js";
+import { nonBlankString, nonBlankStrings, optionalObject } from "../routeUtils/values.js";
 
 export interface ContextWindowItemMetric {
   item_id: string;
@@ -488,6 +490,8 @@ const FRAMING_REF_TYPES = new Set([
   "skill_package_binding",
   "role_system_skill",
   "system_data_pack",
+  // Names the Project and a hash, never a document.
+  "project_work_docs",
   "session",
   "semantic_checkpoint",
 ]);
@@ -496,27 +500,11 @@ function refMapKey(ref: { type: string; id: string }): string {
   return `${ref.type}:${ref.id}`;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function nonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
-}
-
 function parsePlannedItemsMeta(raw: unknown): PlannedItemDeliveryMeta[] | null {
   if (!Array.isArray(raw)) return null;
   const parsed: PlannedItemDeliveryMeta[] = [];
   for (const entry of raw) {
-    const rec = asRecord(entry);
+    const rec = optionalObject(entry);
     if (!rec || typeof rec.item_id !== "string") return null;
     if (
       rec.semantic_role !== "delegated_instruction"
@@ -536,12 +524,12 @@ function parsePlannedItemsMeta(raw: unknown): PlannedItemDeliveryMeta[] | null {
 
 function eventNoteIds(rawMeta: Record<string, unknown>): string[] {
   const ids = new Set<string>();
-  const accountRead = asRecord(rawMeta.account_read);
-  const params = asRecord(accountRead?.params);
-  const paramNoteId = nonEmptyString(params?.noteId);
+  const accountRead = optionalObject(rawMeta.account_read);
+  const params = optionalObject(accountRead?.params);
+  const paramNoteId = nonBlankString(params?.noteId);
   if (paramNoteId) ids.add(paramNoteId);
-  const noteInputs = asRecord(rawMeta.note_inputs);
-  for (const id of stringArray(noteInputs?.ids)) ids.add(id);
+  const noteInputs = optionalObject(rawMeta.note_inputs);
+  for (const id of nonBlankStrings(noteInputs?.ids)) ids.add(id);
   return [...ids];
 }
 
@@ -697,28 +685,28 @@ async function resolveLiveViewerPermissions(
       extraProposalDiscoverIds.add(event.proposal_id);
     }
     if (event.project_folder_id) folderIds.add(event.project_folder_id);
-    const rawMeta = asRecord(event.metadata_json);
+    const rawMeta = optionalObject(event.metadata_json);
     if (!rawMeta) continue;
-    const accountRead = asRecord(rawMeta.account_read);
-    const targetSpace = nonEmptyString(accountRead?.space_id) ?? run.space_id;
+    const accountRead = optionalObject(rawMeta.account_read);
+    const targetSpace = nonBlankString(accountRead?.space_id) ?? run.space_id;
     if (targetSpace === identity.spaceId) {
       for (const id of eventNoteIds(rawMeta)) noteRecallIds.add(id);
-      const params = asRecord(accountRead?.params);
-      const queryObj = asRecord(accountRead?.query);
-      const projectId = nonEmptyString(params?.projectId) ?? nonEmptyString(queryObj?.project_id);
+      const params = optionalObject(accountRead?.params);
+      const queryObj = optionalObject(accountRead?.query);
+      const projectId = nonBlankString(params?.projectId) ?? nonBlankString(queryObj?.project_id);
       if (projectId) projectIds.add(projectId);
-      const folderId = nonEmptyString(params?.folderId);
+      const folderId = nonBlankString(params?.folderId);
       if (folderId) folderIds.add(folderId);
-      const agentId = nonEmptyString(params?.agentId);
+      const agentId = nonBlankString(params?.agentId);
       if (agentId) agentIds.add(agentId);
-      const artifactId = nonEmptyString(params?.artifactId);
+      const artifactId = nonBlankString(params?.artifactId);
       if (artifactId && !visibleArtifactIds?.has(artifactId)) extraArtifactDiscoverIds.add(artifactId);
-      const proposalId = nonEmptyString(params?.proposalId);
+      const proposalId = nonBlankString(params?.proposalId);
       if (proposalId && !visibleProposalIds?.has(proposalId)) extraProposalDiscoverIds.add(proposalId);
-      const taskId = nonEmptyString(params?.taskId);
+      const taskId = nonBlankString(params?.taskId);
       if (taskId) extraTaskDiscoverIds.add(taskId);
       for (const key of ["threadId", "caseId", "objectId", "personId", "organizationId"]) {
-        const objId = nonEmptyString(params?.[key]);
+        const objId = nonBlankString(params?.[key]);
         if (objId) extraSpaceObjectDiscoverIds.add(objId);
       }
     }
@@ -762,12 +750,12 @@ async function resolveLiveViewerPermissions(
 
   for (const noteId of noteRecallIds) {
     if (!noteLineageReadable.has(noteId)) continue;
-    const decision = await contentDecisionFromDb(db, identity, "space_object", noteId, { includeOversight: false });
+    const decision = await contentRowDecision(db, identity, "space_object", noteId, { includeOversight: false });
     if (decision === "full") noteRecallReadable.add(noteId);
   }
   for (const noteId of plannedNoteIds) {
     if (!noteLineageReadable.has(noteId)) continue;
-    const decision = await contentDecisionFromDb(db, identity, "space_object", noteId);
+    const decision = await contentRowDecision(db, identity, "space_object", noteId);
     if (decision === "full") refReadable.add(`note:${noteId}`);
   }
 
@@ -782,7 +770,7 @@ async function resolveLiveViewerPermissions(
     : [];
   for (const row of agentVersionRows) agentIds.add(row.agent_id);
   for (const agentId of agentIds) {
-    const decision = await contentDecisionFromDb(db, identity, "agent", agentId);
+    const decision = await contentRowDecision(db, identity, "agent", agentId);
     agentDiscoverable.set(agentId, decision !== "deny");
     agentFullReadable.set(agentId, decision === "full");
   }
@@ -796,7 +784,7 @@ async function resolveLiveViewerPermissions(
   const lineageCheckRefs: Array<{ resource_type: string; id: string; refKeys: string[] }> = [];
   for (const [type, ids] of spaceObjectIdsByType) {
     for (const id of ids) {
-      const decision = await contentDecisionFromDb(db, identity, "space_object", id);
+      const decision = await contentRowDecision(db, identity, "space_object", id);
       if (decision === "full" || (type === "inquiry_thread" && decision !== "deny")) {
         lineageCheckRefs.push({ resource_type: "space_object", id, refKeys: [`${type}:${id}`] });
       }
@@ -805,7 +793,7 @@ async function resolveLiveViewerPermissions(
 
   // 4. Memory (ACL + source lineage release)
   for (const id of memoryIds) {
-    const decision = await contentDecisionFromDb(db, identity, "memory", id);
+    const decision = await contentRowDecision(db, identity, "memory", id);
     if (decision === "full") {
       lineageCheckRefs.push({ resource_type: "memory", id, refKeys: [`memory_entry:${id}`, `memory:${id}`] });
     }
@@ -829,12 +817,12 @@ async function resolveLiveViewerPermissions(
 
   // 6. Source items & extracted evidence (ACL + source lineage release)
   for (const id of sourceItemIds) {
-    if ((await contentDecisionFromDb(db, identity, "source_item", id)) === "full") {
+    if ((await contentRowDecision(db, identity, "source_item", id)) === "full") {
       lineageCheckRefs.push({ resource_type: "source_item", id, refKeys: [`source_item:${id}`] });
     }
   }
   for (const id of extractedEvidenceIds) {
-    if ((await contentDecisionFromDb(db, identity, "extracted_evidence", id)) === "full") {
+    if ((await contentRowDecision(db, identity, "extracted_evidence", id)) === "full") {
       lineageCheckRefs.push({ resource_type: "extracted_evidence", id, refKeys: [`extracted_evidence:${id}`] });
     }
   }
@@ -923,19 +911,19 @@ async function resolveLiveViewerPermissions(
   const proposalDiscoverable = new Set<string>(visibleProposalIds ?? []);
   for (const id of extraProposalDiscoverIds) {
     if (proposalDiscoverable.has(id)) continue;
-    if ((await contentDecisionFromDb(db, identity, "proposal", id)) !== "deny") {
+    if ((await contentRowDecision(db, identity, "proposal", id)) !== "deny") {
       proposalDiscoverable.add(id);
     }
   }
   const taskDiscoverable = new Set<string>();
   for (const id of extraTaskDiscoverIds) {
-    if ((await contentDecisionFromDb(db, identity, "task", id)) !== "deny") {
+    if ((await contentRowDecision(db, identity, "task", id)) !== "deny") {
       taskDiscoverable.add(id);
     }
   }
   const spaceObjectDiscoverable = new Set<string>();
   for (const id of extraSpaceObjectDiscoverIds) {
-    if ((await contentDecisionFromDb(db, identity, "space_object", id)) !== "deny") {
+    if ((await contentRowDecision(db, identity, "space_object", id)) !== "deny") {
       spaceObjectDiscoverable.add(id);
     }
   }
@@ -1450,12 +1438,12 @@ function isTraceEventAllowedForViewer(
   permissions: ViewerTracePermissions,
   summaryOnly: boolean,
 ): boolean {
-  const rawMeta = asRecord(event.metadata_json);
+  const rawMeta = optionalObject(event.metadata_json);
   if (!rawMeta) return true;
   if (rawMeta.automatic_note_recall === true) {
     if (summaryOnly) return false;
-    const accountRead = asRecord(rawMeta.account_read);
-    const targetSpace = nonEmptyString(accountRead?.space_id) ?? run.space_id;
+    const accountRead = optionalObject(rawMeta.account_read);
+    const targetSpace = nonBlankString(accountRead?.space_id) ?? run.space_id;
     if (targetSpace !== identity.spaceId) return false;
     const noteIds = eventNoteIds(rawMeta);
     if (noteIds.length === 0) return false;
@@ -1464,40 +1452,40 @@ function isTraceEventAllowedForViewer(
   if (summaryOnly) return true;
 
   const isInstructor = run.instructed_by_user_id === identity.userId;
-  const noteInputs = asRecord(rawMeta.note_inputs);
+  const noteInputs = optionalObject(rawMeta.note_inputs);
   if (noteInputs) {
     if (noteInputs.foreign === true && !isInstructor) return false;
-    const inputNoteIds = stringArray(noteInputs.ids);
+    const inputNoteIds = nonBlankStrings(noteInputs.ids);
     if (inputNoteIds.some((id) => !permissions.noteRecallReadable.has(id))) return false;
   }
 
-  const accountRead = asRecord(rawMeta.account_read);
+  const accountRead = optionalObject(rawMeta.account_read);
   if (accountRead) {
     if (accountRead.kind === "notes_search") {
       if (!isInstructor) return false;
     } else if (accountRead.kind === "entry") {
-      const targetSpace = nonEmptyString(accountRead.space_id) ?? run.space_id;
+      const targetSpace = nonBlankString(accountRead.space_id) ?? run.space_id;
       if (targetSpace !== identity.spaceId) {
         if (!isInstructor) return false;
       } else {
-        const params = asRecord(accountRead.params);
-        const queryObj = asRecord(accountRead.query);
-        const noteId = nonEmptyString(params?.noteId);
+        const params = optionalObject(accountRead.params);
+        const queryObj = optionalObject(accountRead.query);
+        const noteId = nonBlankString(params?.noteId);
         if (noteId && !permissions.noteRecallReadable.has(noteId)) return false;
-        const projectId = nonEmptyString(params?.projectId) ?? nonEmptyString(queryObj?.project_id);
+        const projectId = nonBlankString(params?.projectId) ?? nonBlankString(queryObj?.project_id);
         if (projectId && !isProjectReadable(permissions, projectId)) return false;
-        const folderId = nonEmptyString(params?.folderId);
+        const folderId = nonBlankString(params?.folderId);
         if (folderId && !isFolderReadable(permissions, folderId)) return false;
-        const agentId = nonEmptyString(params?.agentId);
+        const agentId = nonBlankString(params?.agentId);
         if (agentId && permissions.agentDiscoverable.get(agentId) !== true) return false;
-        const artifactId = nonEmptyString(params?.artifactId);
+        const artifactId = nonBlankString(params?.artifactId);
         if (artifactId && !permissions.artifactDiscoverable.has(artifactId)) return false;
-        const proposalId = nonEmptyString(params?.proposalId);
+        const proposalId = nonBlankString(params?.proposalId);
         if (proposalId && !permissions.proposalDiscoverable.has(proposalId)) return false;
-        const taskId = nonEmptyString(params?.taskId);
+        const taskId = nonBlankString(params?.taskId);
         if (taskId && !permissions.taskDiscoverable.has(taskId)) return false;
         for (const key of ["threadId", "caseId", "objectId", "personId", "organizationId"]) {
-          const objId = nonEmptyString(params?.[key]);
+          const objId = nonBlankString(params?.[key]);
           if (objId && !permissions.spaceObjectDiscoverable.has(objId)) return false;
         }
       }
@@ -1682,7 +1670,7 @@ export async function readAuthorizedRunTraceBundle<
     : descRows).reverse();
 
   const parsedRows = boundedRows.map((row) => {
-    const stored = asRecord(row.context_trace_json);
+    const stored = optionalObject(row.context_trace_json);
     const plannedParsed = stored?.planned ? protocol.ContextTracePlannedSchema.safeParse(stored.planned) : null;
     const actualParsed = stored?.actual ? protocol.ContextTraceActualSchema.safeParse(stored.actual) : null;
     const snapshotParsed = row.safe_snapshot_json ? protocol.InvocationSnapshotSafeSchema.safeParse(row.safe_snapshot_json) : null;

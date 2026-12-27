@@ -105,6 +105,16 @@ function ScopedModelProvidersPage({ activeSpaceId, activeSpaceName }: {
     }
   }
 
+  async function rereadProviders() {
+    const requestId = loadRequestId.current
+    try {
+      const providers = await providersApi.list()
+      if (loadRequestId.current === requestId) setConfigs(providers)
+    } catch (error) {
+      if (loadRequestId.current === requestId) toast.error(errMsg(error))
+    }
+  }
+
   async function deleteProvider(id: string) {
     await providersApi.delete(id)
     setConfigs(previous => previous.filter(config => config.id !== id))
@@ -113,11 +123,11 @@ function ScopedModelProvidersPage({ activeSpaceId, activeSpaceName }: {
 
   function addProvider(provider: ModelProviderOut) {
     setConfigs(previous => {
-      const withoutExisting = previous.filter(config => config.id !== provider.id)
-      const next = provider.is_default
-        ? withoutExisting.map(config => ({ ...config, is_default: false }))
-        : withoutExisting
-      return [provider, ...next]
+      const next = provider.is_default ? previous.map(config => ({ ...config, is_default: false })) : previous
+      // One already listed keeps its place, so an account does not move when its quota is read.
+      return next.some(config => config.id === provider.id)
+        ? next.map(config => config.id === provider.id ? provider : config)
+        : [provider, ...next]
     })
   }
 
@@ -177,7 +187,8 @@ function ScopedModelProvidersPage({ activeSpaceId, activeSpaceName }: {
               providers={configs}
               isInstanceAdmin={Boolean(currentUser?.is_instance_admin)}
               onChanged={addProvider}
-              onDisconnected={id => setConfigs(previous => previous.filter(config => config.id !== id))}
+              onDisconnected={addProvider}
+              onInterrupted={() => void rereadProviders()}
             />
           )}
           {!addingMode && activeSpaceId && <SubscriptionQuotaPolicyCard canEdit={canChangeRuntimeDefault} />}

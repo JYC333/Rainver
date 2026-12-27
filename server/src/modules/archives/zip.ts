@@ -1,4 +1,4 @@
-import { unzipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 
 export { Unzip, UnzipInflate } from "fflate";
 
@@ -13,4 +13,9 @@ export function visitZipDirectory(
       return false;
     },
   });
+}
+
+/** One archive of UTF-8 text files, by path. */
+export function zipTextFiles(files: Record<string, string>): Uint8Array {
+  return zipSync(Object.fromEntries(Object.entries(files).map(([path, text]) => [path, strToU8(text)])));
 }

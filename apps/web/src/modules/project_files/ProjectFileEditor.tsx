@@ -1,3 +1,4 @@
+import { phoneCompact } from '../../components/ui/phoneCompact'
 import { sessionEpoch } from '../../lib/sessionResidue'
 import { forwardRef, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { UNSAFE_DataRouterContext, useBlocker } from 'react-router-dom'
@@ -11,7 +12,7 @@ import { ConfirmDialog } from '../../components/ui/dialog'
 import { CodeMirrorEditor, CodeMirrorMerge } from './CodeMirrorEditor'
 import { languageForPath } from './codeMirrorLanguages'
 import { toast } from 'sonner'
-import { errMsg } from '../../lib/utils'
+import { cn, errMsg } from '../../lib/utils'
 import i18n, { useAppTranslation } from '../../i18n'
 import { formatBytes } from '../../i18n/format'
 import { ProjectFileDraftController, conflictingDraft, sha256Utf8, type DraftControllerSnapshot, type DraftMutationInput } from './draftController'
@@ -505,7 +506,7 @@ export const ProjectFileEditor = forwardRef<ProjectFileEditorHandle, ProjectFile
       onConfirm={() => { void closeFailedSave() }}
     />
     <div className="flex h-full min-h-0 flex-1 flex-col bg-background">
-      <div className="shrink-0 flex flex-wrap items-center gap-3 border-b border-border bg-background px-4 py-3">
+      <div className="shrink-0 flex flex-wrap items-center gap-3 border-b border-border bg-background px-4 py-3 max-md:gap-y-1 max-md:pb-0.5 max-md:pt-1.5">
         {file ? <FileCode className="size-3.5 text-muted-foreground" /> : <FilePlus className="size-3.5 text-muted-foreground" />}
         {file ? (
           <div role="group" aria-label={t('management_ui.file_editor.file_path')} title={path}
@@ -530,18 +531,18 @@ export const ProjectFileEditor = forwardRef<ProjectFileEditorHandle, ProjectFile
               }
             }}
             placeholder="path/to/file.txt"
-            className="h-7 max-w-md font-mono text-xs"
+            className="h-7 max-w-md font-mono text-xs max-md:h-[44px]"
             disabled={savePending}
             autoFocus
           />
         )}
         <span role="status" className="text-xs text-muted-foreground">{statusLabel(snapshot, draftLoading, savePending)}</span>
         <span className="ml-auto flex flex-wrap items-center gap-1.5">
-          {onHistory && <Button type="button" size="sm" variant="ghost" className="h-8 gap-1.5 px-2.5 text-xs" onClick={onHistory}><History className="size-3" /> {t('management_ui.file_editor.history')}</Button>}
-          {onCancel && !file && <Button type="button" size="sm" variant="ghost" className="h-8 px-2.5 text-xs" onClick={onCancel}>{t('management_ui.file_editor.cancel')}</Button>}
-          {hasDraft && <Button type="button" size="sm" variant="ghost" className="h-8 gap-1.5 px-2.5 text-xs" onClick={() => void discardDraft()} disabled={savePending}><Trash2 className="size-3" /> {t('management_ui.file_editor.discard')}</Button>}
-          {canCloseFailedSave && <Button type="button" size="sm" variant="ghost" className="h-8 px-2.5 text-xs" onClick={() => setConfirmCloseSave(true)} disabled={savePending}>{t('management_ui.file_editor.close_failed_save')}</Button>}
-          <Button type="button" size="sm" className="h-8 gap-1.5 px-2.5 text-xs" onClick={() => {
+          {onHistory && <Button type="button" size="sm" variant="ghost" className={cn('h-8 gap-1.5 px-2.5 text-xs', phoneCompact)} onClick={onHistory}><History className="size-3" /> {t('management_ui.file_editor.history')}</Button>}
+          {onCancel && !file && <Button type="button" size="sm" variant="ghost" className={cn('h-8 px-2.5 text-xs', phoneCompact)} onClick={onCancel}>{t('management_ui.file_editor.cancel')}</Button>}
+          {hasDraft && <Button type="button" size="sm" variant="ghost" className={cn('h-8 gap-1.5 px-2.5 text-xs', phoneCompact)} onClick={() => void discardDraft()} disabled={savePending}><Trash2 className="size-3" /> {t('management_ui.file_editor.discard')}</Button>}
+          {canCloseFailedSave && <Button type="button" size="sm" variant="ghost" className={cn('h-8 px-2.5 text-xs', phoneCompact)} onClick={() => setConfirmCloseSave(true)} disabled={savePending}>{t('management_ui.file_editor.close_failed_save')}</Button>}
+          <Button type="button" size="sm" className={cn('h-8 gap-1.5 px-2.5 text-xs', phoneCompact)} onClick={() => {
             if (canRetrySave && retrySave) void saveToFolder(retrySave.confirmed, true)
             else void saveToFolder()
           }} disabled={!canSave || savePending}><Save className="size-3" /> {t(canRetrySave ? 'management_ui.file_editor.retry_save' : 'management_ui.file_editor.save_to_folder')}</Button>
@@ -554,12 +555,21 @@ export const ProjectFileEditor = forwardRef<ProjectFileEditorHandle, ProjectFile
             <CodeMirrorMerge colorMode={colorMode} original={baseFile.content} current={draftContent} language={language} />
           </div>
           <div className="flex gap-2">
-            <Button type="button" size="sm" variant="outline" className="h-6 text-[10px]" onClick={() => void rebaseDraft()}>{t('management_ui.file_editor.keep_rebase')}</Button>
-            <Button type="button" size="sm" variant="ghost" className="h-6 text-[10px]" onClick={() => void discardDraft()}>{t('management_ui.file_editor.use_server_file')}</Button>
+            <Button type="button" size="sm" variant="outline" className={cn('h-6 text-[10px]', phoneCompact)} onClick={() => void rebaseDraft()}>{t('management_ui.file_editor.keep_rebase')}</Button>
+            <Button type="button" size="sm" variant="ghost" className={cn('h-6 text-[10px]', phoneCompact)} onClick={() => void discardDraft()}>{t('management_ui.file_editor.use_server_file')}</Button>
           </div>
         </div>
       )}
-      <div className="min-h-0 flex-1">
+      {/* A wide screen ends with the status row. A phone's lower edge belongs to the floating chat and capture
+          buttons, so there the row sits above the text, and the text ends with room to scroll clear of them. */}
+      <div data-testid="file-status" className="flex shrink-0 flex-wrap items-center gap-2 border-border bg-card/50 px-4 py-2 max-md:border-b max-md:py-1.5 md:order-last md:border-t text-xs text-muted-foreground">
+        <span>{formatBytes(new TextEncoder().encode(draftContent).byteLength)} · {language}</span>
+        <span>· {lineMode === 'mixed' ? t('management_ui.file_editor.mixed_line_endings') : t('management_ui.file_editor.line_endings', { mode: lineMode.toUpperCase() })}</span>
+        {baseFile?.encoding && <Badge variant="muted" className="px-1.5 text-[10px]">{converted ? t('management_ui.file_editor.utf8_converted') : baseFile.encoding}</Badge>}
+        {hostConflict && <span className="text-warning">{t('management_ui.file_editor.host_changed')}</span>}
+        {!editable && onConvert && <Button type="button" size="sm" variant="outline" className="h-5 gap-1 px-2 text-[10px] max-md:h-[44px] max-md:text-xs" onClick={() => void convertFile()}><WandSparkles className="size-3" /> {t('management_ui.file_editor.convert_utf8')}</Button>}
+      </div>
+      <div className="min-h-0 flex-1 max-md:[&_.cm-content]:!pb-[var(--launcher-clearance,0px)]">
         <CodeMirrorEditor
           colorMode={colorMode}
           initialLine={initialLine}
@@ -583,13 +593,6 @@ export const ProjectFileEditor = forwardRef<ProjectFileEditorHandle, ProjectFile
           onBlur={() => { void controller.flush().catch(() => {}) }}
           onSave={() => { void saveToFolder() }}
         />
-      </div>
-      <div className="shrink-0 flex flex-wrap items-center gap-2 border-t border-border bg-card/50 px-4 py-2 text-xs text-muted-foreground">
-        <span>{formatBytes(new TextEncoder().encode(draftContent).byteLength)} · {language}</span>
-        <span>· {lineMode === 'mixed' ? t('management_ui.file_editor.mixed_line_endings') : t('management_ui.file_editor.line_endings', { mode: lineMode.toUpperCase() })}</span>
-        {baseFile?.encoding && <Badge variant="muted" className="px-1.5 text-[10px]">{converted ? t('management_ui.file_editor.utf8_converted') : baseFile.encoding}</Badge>}
-        {hostConflict && <span className="text-warning">{t('management_ui.file_editor.host_changed')}</span>}
-        {!editable && onConvert && <Button type="button" size="sm" variant="outline" className="h-5 gap-1 px-2 text-[10px]" onClick={() => void convertFile()}><WandSparkles className="size-3" /> {t('management_ui.file_editor.convert_utf8')}</Button>}
       </div>
     </div>
     </>

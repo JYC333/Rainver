@@ -1,3 +1,4 @@
+import { nativeCollectionContext } from "../../runs/sourceRunContract.js";
 import {sourceCollectionContextOf,assertSourceCollectionContext} from './collectionContext.js';
 import {readingRunContext} from '../readingMethods/followingContext.js';
 import {readingMethodOf,assertFrozenReadingMethod} from '../../prompts/index.js';
@@ -17,7 +18,7 @@ import {preflightGoalSource} from './preflight.js';
 import {nativeProfileFingerprint} from './nativeRoute.js';
 /** Called at canonical dispatch, not merely described in a model prompt. */
 export async function assertNativeCollectionDispatch(config:ServerConfig,run:RunRecord,connection?:Queryable){
- const ctx=(run.contract_snapshot_json as {workflow_input_json?:{source_goal?:{purpose?:string;goal_id:string;collection_id:string;version_id:string;source_connection_id:string}}})?.workflow_input_json?.source_goal;if(ctx?.purpose!=='collect')return;
+ const ctx=nativeCollectionContext(run);if(!ctx)return;
  const grants=(run.permission_snapshot_json as {tool_grants?:{action_id:string}[]}|null)?.tool_grants??[];if(!grants.some(g=>g.action_id==='source.material.submit'))throw new HttpError(403,'source_native_context_refused');
  if(!config.databaseUrl||!run.instructed_by_user_id)throw new HttpError(403,'source_native_context_refused');const db=connection??getDbPool(config.databaseUrl);
  const audit=(await db.query<{version_id:string;binding_id:string;result_json:{preview_id?:string;route:{session_config:RuntimeSessionConfigSelection[];profile_sha256:string};spec:SourceGoalBindingSpec;authority_sha256:string;binding_revision:number}}>(`SELECT * FROM source_goal_runs WHERE id=$1 AND goal_id=$2 AND space_id=$3 AND status='queued' AND result_json->>'native_run_id'=$4`,[ctx.collection_id,ctx.goal_id,run.space_id,run.id])).rows[0];if(!audit)throw new HttpError(403,'source_native_context_refused');

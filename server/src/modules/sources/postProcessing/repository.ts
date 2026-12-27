@@ -1,10 +1,12 @@
-import { ORDINARY_EXTRACTION_JOB_SQL } from "../extractionJobScope.js";
+import { ITEM_FETCH_JOB_SQL, JOINABLE_FETCH_TYPES_SQL, joinedTextRequestSql, textRequested } from "../extractionJobScope.js";
+import { currentPdfOriginal, declaredPdfSql, pdfTextOfRaw, rawOfTextReadableSql, supersededByPdfSql } from "../pdfOriginals.js";
+import { queueStoredPdfText } from "../pdfTextJobs.js";
 import { parseStructuredReaderContent } from "../contentParsing.js";
 import { excerptHead } from "../../../text.js";
 import {BoundSourceRuleChangedError, ScheduledSourceRuleChangedError, SourceProcessingInputError} from './commandErrors.js';
 import { randomUUID, createHash } from "node:crypto";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
-import { HttpError, bestEffortStep, page, countFromRow, type Queryable, withQueryableTransaction } from "../../routeUtils/common.js";
+import { HttpError, bestEffortStep, page, countFromRow, type Queryable, type SpaceUserIdentity, withQueryableTransaction } from "../../routeUtils/common.js";
 import { PgSchedulerTaskStore, type SchedulerTaskRow } from "../../scheduler/taskStore.js";
 import { localDateNow, localDayUtcBounds } from "../../scheduler/localDay.js";
 import { computeNextRunAt, InvalidScheduleError, normalizeScheduleConfig } from "../../automations/schedule.js";
@@ -13,7 +15,7 @@ import { parseScheduleSpec } from "../../scheduler/scheduleSpec.js";
 import type { SourceConnectionRow, SourceItemRow, EvidenceRow } from "../sourceRepositoryRows.js";
 import { ITEM_COLUMNS, evidenceColumnsForAlias } from "../sourceRepositoryRows.js";
 import { inheritContentAccessGrants } from "../../access/contentAccessInheritance.js";
-import { artifactReadSql, contentAccessLevelSql, contentReadSql, projectReadAccessSql } from "../../access/contentAccessSql.js";
+import { contentFullReadSql, artifactReadSql, contentAccessLevelSql, projectReadAccessSql } from "../../access/contentAccessSql.js";
 import { artifactBodyReleased } from "../../artifacts/repository.js";
 import { contentResourceDefinition } from "../../access/contentAccessRegistry.js";
 import { bodyWithheld, type WithAccessLevel } from "../../access/contentAccessTypes.js";
@@ -27,11 +29,13 @@ import {
 import { SOURCE_POST_PROCESSING_LIMITS } from "./config.js";
 import { upsertCanonicalEvidence } from "../evidenceIdentity.js";
 import { lockActiveProjectForMutation } from "../../projects/access.js";
-import { connectionAdmitsReaderClause, evidenceProvenanceReadableClause, sourceConnectionLiveSubscriberClause, sourceItemFullContentReadClause, sourceItemReadableClause } from "../sourceItemAccess.js";
+import { connectionAdmitsReaderClause, evidenceProvenanceReadableClause, sourceConnectionLiveSubscriberClause, sourceDerivedArtifactReadableClause, sourceItemFullContentReadClause, sourceItemReadableClause } from "../sourceItemAccess.js";
 import { dailyBriefingAggregateKey } from "./briefingOrigins.js";
 
-const POST_PROCESSING_EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
 const POST_PROCESSING_SOURCE_ACCESS = contentResourceDefinition("source_item")!;
+/** Read in full by the person alone (no oversight), as the batch's items are (`sourceItemFullContentReadClause`). */
+const readInFull = (type: "artifact" | "source_snapshot", alias: string, user: string) =>
+  `(${contentFullReadSql(type, alias, user, { includeOversight: false })})`;
 
 export const SOURCE_POST_PROCESSING_EVENT_JOB_TYPE = "source_post_processing_event";
 export const SOURCE_POST_PROCESSING_TASK_TYPE = "source_post_processing_rule";
@@ -230,7 +234,6 @@ interface SourcePostProcessingItemDecisionRow {
   item_source_uri?: string | null;
   item_source_domain?: string | null;
   item_author?: string | null;
-  item_library_status?: string | null;
   item_read_status?: string | null;
   item_content_state?: string | null;
   rule_name?: string | null;
@@ -308,7 +311,6 @@ export interface SourcePostProcessingItemDecisionOut {
     source_uri: string | null;
     source_domain: string | null;
     author: string | null;
-    library_status: string;
     read_status: string;
     content_state: string | null;
   };
@@ -409,7 +411,7 @@ const DECISION_COLUMNS = `
   d.action_json, d.created_at, d.updated_at,
   ii.title AS item_title, ii.source_uri AS item_source_uri,
   ii.source_domain AS item_source_domain, ii.author AS item_author,
-  'new'::varchar AS item_library_status, 'unread'::varchar AS item_read_status,
+  'unread'::varchar AS item_read_status,
   ii.content_state AS item_content_state,
   r.name AS rule_name, pr.status AS run_status, pr.created_at AS run_created_at
 `;
@@ -426,7 +428,6 @@ const DECISION_COLUMNS_WITH_USER_STATE = `
   d.action_json, d.created_at, d.updated_at,
   ii.title AS item_title, ii.source_uri AS item_source_uri,
   ii.source_domain AS item_source_domain, ii.author AS item_author,
-  COALESCE(sius.library_status, 'new') AS item_library_status,
   COALESCE(sius.read_status, 'unread') AS item_read_status,
   ii.content_state AS item_content_state,
   r.name AS rule_name, pr.status AS run_status, pr.created_at AS run_created_at
@@ -1336,6 +1337,9 @@ export class PgSourcePostProcessingRepository {
     );
     const row = result.rows[0];
     if (!row) throw new Error("Post-processing run insert returned no row");
+    const { workRunStarted } = await import("../../access/workRuns.js");
+    if (row.rule_id) await workRunStarted(this.db, { spaceId: row.space_id, category: "source_processing_rule", itemId: row.rule_id, trigger: processingTrigger(row.trigger_type),
+      runKey: `processing:${row.id}`, runId: row.agent_run_id });
     return row;
   }
 
@@ -1351,6 +1355,8 @@ export class PgSourcePostProcessingRepository {
     itemDecisions?: Record<string, unknown>[];
     summary?: string | null;
     errorJson?: Record<string, unknown> | null;
+    /** A skip because nothing new matched the rule (a real check that found nothing); other skips checked nothing. */
+    noMatch?: boolean;
   }): Promise<SourcePostProcessingRunOut> {
     const now = new Date().toISOString();
     const result = await this.db.query<SourcePostProcessingRunRow>(
@@ -1388,6 +1394,19 @@ export class PgSourcePostProcessingRepository {
     );
     const row = result.rows[0];
     if (!row) throw new HttpError(404, "Post-processing run not found");
+    // The rule's run record (ADR 0040, `access/workRuns.ts`): artifacts it produced are written results; a skip with
+    // nothing new matched is a real "no match"; proposals still awaiting a decision prove nothing written yet.
+    {
+      const { workRunFinished } = await import("../../access/workRuns.js");
+      const artifacts = Array.isArray(row.output_artifact_ids_json) ? row.output_artifact_ids_json.length : 0;
+      const failure = (row.error_json ?? {}) as { error_code?: unknown; agent_run_error_code?: unknown };
+      const code = typeof failure.error_code === "string" ? failure.error_code
+        : typeof failure.agent_run_error_code === "string" ? failure.agent_run_error_code : "processing_failed";
+      const outcome = row.status === "failed" ? "failed" as const : row.status === "skipped" ? (input.noMatch ? "no_match" as const : "unverified" as const)
+        : row.status === "succeeded" ? (artifacts > 0 ? "wrote" as const : "unverified" as const) : null;
+      if (outcome && row.rule_id) await workRunFinished(this.db, { spaceId: row.space_id, category: "source_processing_rule", itemId: row.rule_id, trigger: processingTrigger(row.trigger_type),
+        runKey: `processing:${row.id}`, runId: row.agent_run_id, outcome, failureCode: outcome === "failed" ? code : null });
+    }
     if (row.status === "succeeded") {
       try {
         await this.upsertDailyBriefingActivity({ spaceId: input.spaceId, runId: input.runId });
@@ -2012,23 +2031,6 @@ export class PgSourcePostProcessingRepository {
     void itemIds;
   }
 
-  async setItemStatus(spaceId: string, userId: string, itemId: string, status: "selected" | "triaged" | "ignored"): Promise<void> {
-    const now = new Date().toISOString();
-    await this.db.query(
-      `INSERT INTO source_item_user_states (
-         id, space_id, source_item_id, user_id, library_status, read_status,
-         progress_json, created_at, updated_at
-       ) VALUES (
-         $1, $2, $3, $4, $5, 'unread',
-         '{}'::jsonb, $6, $6
-       )
-       ON CONFLICT (space_id, source_item_id, user_id) DO UPDATE SET
-         library_status = $5,
-         updated_at = $6`,
-      [randomUUID(), spaceId, itemId, userId, status, now],
-    );
-  }
-
   async lockBatchContentStates(spaceId: string, itemIds: string[]): Promise<Map<string, string>> {
     if (!itemIds.length) return new Map();
     const result = await this.db.query<{ id: string; content_state: string }>(
@@ -2040,15 +2042,18 @@ export class PgSourcePostProcessingRepository {
     return new Map(result.rows.map((row) => [row.id, row.content_state]));
   }
 
-  async loadExtractedTextSnippets(spaceId: string, itemIds: string[], maxChars: number): Promise<Map<string, string>> {
-    return (await this.loadExtractedTextInputs(spaceId, itemIds, maxChars)).snippets;
+  async loadExtractedTextSnippets(spaceId: string, itemIds: string[], maxChars: number, viewerUserId?: string): Promise<Map<string, string>> {
+    return (await this.loadExtractedTextInputs(spaceId, itemIds, maxChars, viewerUserId)).snippets;
   }
 
   /**
    * The extracted text of each item, with the Artifact it was read from and that content's digest (`sha256` of its
-   * UTF-8 text) read in the same statement: what a post-processing Run is given, as its contract freezes it.
+   * UTF-8 text) read in the same statement: what a post-processing Run is given, as its contract freezes it. Text older
+   * than a PDF saved since is not the item's text: such an item has none until that PDF's text is prepared. For
+   * `viewerUserId` it is only text that person may read in full: the Artifact, every version it is the body of, and the
+   * saved PDF it was taken from.
    */
-  async loadExtractedTextInputs(spaceId: string, itemIds: string[], maxChars: number): Promise<{
+  async loadExtractedTextInputs(spaceId: string, itemIds: string[], maxChars: number, viewerUserId?: string): Promise<{
     snippets: Map<string, string>;
     sources: Array<{ item: string; artifact: string; sha256: string }>;
   }> {
@@ -2064,8 +2069,12 @@ export class PgSourcePostProcessingRepository {
           AND ii.id::text = ANY($2::text[])
           AND ii.deleted_at IS NULL
           AND ii.extracted_artifact_id IS NOT NULL
-          AND a.content IS NOT NULL`,
-      [spaceId, itemIds],
+          AND NOT ${supersededByPdfSql("ii.space_id", "ii.id", "ii.extracted_artifact_id")}
+          AND a.content IS NOT NULL${viewerUserId ? `
+          AND ${readInFull("artifact", "a", "$3")} AND ${sourceDerivedArtifactReadableClause("a", "$3", true)}
+          AND NOT EXISTS (SELECT 1 FROM source_snapshots body_of WHERE body_of.space_id = ii.space_id AND body_of.source_item_id = ii.id AND body_of.artifact_id = a.id
+            AND NOT COALESCE(${readInFull("source_snapshot", "body_of", "$3")} AND ${rawOfTextReadableSql("body_of", "$3")}, false))` : ""}`,
+      viewerUserId ? [spaceId, itemIds, viewerUserId] : [spaceId, itemIds],
     );
     const snippets = new Map<string, string>();
     const sources: Array<{ item: string; artifact: string; sha256: string }> = [];
@@ -2082,16 +2091,63 @@ export class PgSourcePostProcessingRepository {
     return { snippets, sources };
   }
 
+  /** Of these items, those that currently are a saved PDF. */
+  async itemsOfSavedPdf(spaceId: string, itemIds: string[]): Promise<Set<string>> {
+    const pdfs = new Set<string>();
+    for (const id of new Set(itemIds)) if (await currentPdfOriginal(this.db, spaceId, id)) pdfs.add(id);
+    return pdfs;
+  }
+
+  /** `itemsOfSavedPdf` and the items not saved yet that declare themselves a PDF: a fetch brings none of them any text. */
+  async itemsKnownPdf(spaceId: string, itemIds: string[]): Promise<Set<string>> {
+    if (!itemIds.length) return new Set();
+    const declared = await this.db.query<{ id: string }>(
+      `SELECT ii.id FROM source_items ii WHERE ii.space_id = $1 AND ii.id = ANY($2::varchar[]) AND ii.deleted_at IS NULL AND ${declaredPdfSql("ii")}`,
+      [spaceId, itemIds],
+    );
+    return new Set([...declared.rows.map((row) => row.id), ...await this.itemsOfSavedPdf(spaceId, itemIds)]);
+  }
+
+  /** Of this evidence, what was taken from text a PDF saved since has replaced: it is not evidence of what the item now is. */
+  async replacedTextEvidence(spaceId: string, evidenceIds: string[]): Promise<Set<string>> {
+    if (!evidenceIds.length) return new Set();
+    const result = await this.db.query<{ id: string }>(
+      `SELECT ee.id FROM extracted_evidence ee WHERE ee.space_id = $1 AND ee.id = ANY($2::varchar[]) AND ee.evidence_type = 'document'
+          AND ee.source_item_id IS NOT NULL AND ee.artifact_id IS NOT NULL AND ${supersededByPdfSql("ee.space_id", "ee.source_item_id", "ee.artifact_id")}`,
+      [spaceId, evidenceIds],
+    );
+    return new Set(result.rows.map((row) => row.id));
+  }
+
+  /** Of these items, those whose text is older than a PDF saved since: that PDF still has a text to prepare. */
+  async itemsWithReplacedText(spaceId: string, itemIds: string[]): Promise<Set<string>> {
+    if (!itemIds.length) return new Set();
+    const result = await this.db.query<{ id: string }>(
+      `SELECT ii.id FROM source_items ii WHERE ii.space_id = $1 AND ii.id = ANY($2::varchar[]) AND ii.extracted_artifact_id IS NOT NULL
+          AND ${supersededByPdfSql("ii.space_id", "ii.id", "ii.extracted_artifact_id")}`,
+      [spaceId, itemIds],
+    );
+    return new Set(result.rows.map((row) => row.id));
+  }
+
   async queueFullTextExtractionForItems(
     input: Parameters<PgSourcePostProcessingRepository["queueFullTextExtractionWithCoverage"]>[0],
   ): Promise<string[]> {
     return (await this.queueFullTextExtractionWithCoverage(input)).jobIds;
   }
 
+  /**
+   * One body fetch per item, joining the one already under way. With `metadata.text_requested` the text itself is wanted
+   * for `requesterUserId`: an item that is a saved PDF then gets its text from the stored file, with no fetch, and only
+   * when that person may read that version. Without it a fetched PDF is saved and nothing takes its text.
+   */
   async queueFullTextExtractionWithCoverage(input: {
     spaceId: string;
     connection: SourceConnectionRow;
     itemIds: string[];
+    requesterUserId?: string;
+    /** The person who asked for these fetches now, and pays for what a new one saves. Absent for a rule's own work. */
+    requestedByUserId?: string;
     metadata: Record<string, unknown>;
     requireAll?: boolean;
   }): Promise<{ jobIds: string[]; unqueuedItemCount: number }> {
@@ -2099,12 +2155,17 @@ export class PgSourcePostProcessingRepository {
     const governance = normalizeSourceConnectionReadGovernance(input.connection);
     enforceSourceRetentionPolicy(governance.policy, "full_text");
     const now = new Date().toISOString();
+    const requester = textRequested(input.metadata) ? input.requesterUserId ?? null : null;
+    if (textRequested(input.metadata) && !requester) throw new Error("A text request names who asks for it");
+    const stored = requester ? await this.queueSavedPdfTexts({ spaceId: input.spaceId, userId: requester }, input.itemIds, input.metadata) : { pdfs: new Set<string>(), jobs: [] };
+    const fetchIds = input.itemIds.filter((id) => !stored.pdfs.has(id));
+    const asked = input.requestedByUserId ? ` || jsonb_build_object('requested_by_user_id', $${requester ? 7 : 6}::text)` : "";
     const result = await this.db.query<{ id: string; source_item_id: string }>(
       `WITH existing AS (
          UPDATE extraction_jobs
-            SET metadata_json = CASE
+            SET metadata_json = ${requester ? joinedTextRequestSql("false", "$6") : "COALESCE(extraction_jobs.metadata_json, '{}'::jsonb)"} || CASE
               WHEN $5::jsonb ? 'source_post_processing_followups' THEN
-                (COALESCE(extraction_jobs.metadata_json, '{}'::jsonb) || ($5::jsonb - 'source_post_processing_followups'))
+                ($5::jsonb - 'source_post_processing_followups')
                 || jsonb_build_object(
                   'source_post_processing_followups',
                   COALESCE(
@@ -2122,14 +2183,21 @@ export class PgSourcePostProcessingRepository {
                     '[]'::jsonb
                   )
                 )
-              ELSE COALESCE(extraction_jobs.metadata_json, '{}'::jsonb) || $5::jsonb
+              ELSE $5::jsonb
             END
           WHERE extraction_jobs.space_id = $1
             AND extraction_jobs.source_item_id::text = ANY($2::text[])
-            AND extraction_jobs.job_type = 'extract_text'
+            AND extraction_jobs.job_type IN ${JOINABLE_FETCH_TYPES_SQL}
             AND extraction_jobs.status IN ('pending', 'running')
-            AND NOT COALESCE(extraction_jobs.metadata_json ? 'deep_project',false)
-            AND ${ORDINARY_EXTRACTION_JOB_SQL}
+            AND ${ITEM_FETCH_JOB_SQL}
+            AND NOT EXISTS (
+              -- One job carries the follow-up: the text job when the item also has another fetch under way.
+              SELECT 1 FROM extraction_jobs text_job
+               WHERE extraction_jobs.job_type <> 'extract_text' AND text_job.space_id = extraction_jobs.space_id
+                 AND text_job.source_item_id = extraction_jobs.source_item_id AND text_job.job_type = 'extract_text'
+                 AND text_job.status IN ('pending', 'running') AND NOT COALESCE(text_job.metadata_json->>'material_processing' = 'true', false)
+                 AND NOT COALESCE(text_job.metadata_json->'stored_original' = 'true'::jsonb, false)
+            )
           RETURNING extraction_jobs.id, extraction_jobs.source_item_id
        ), eligible AS (
          SELECT ii.id
@@ -2137,7 +2205,7 @@ export class PgSourcePostProcessingRepository {
           WHERE ii.space_id = $1
             AND ii.id::text = ANY($2::text[])
             AND ii.deleted_at IS NULL
-            AND ii.content_state <> 'content_saved'
+            AND (ii.content_state <> 'content_saved' OR ${supersededByPdfSql("ii.space_id", "ii.id", "ii.extracted_artifact_id")})
             AND NOT EXISTS (
               SELECT 1 FROM existing ex WHERE ex.source_item_id = ii.id
             )
@@ -2163,7 +2231,7 @@ export class PgSourcePostProcessingRepository {
            id, space_id, connection_id, source_item_id, job_type, status,
            metadata_json, created_at
          )
-         SELECT gen_random_uuid()::text, $1, $3, id, 'extract_text', 'pending', $5::jsonb, $4
+         SELECT gen_random_uuid()::text, $1, $3, id, 'extract_text', 'pending', $5::jsonb${requester ? " || jsonb_build_object('text_requesters', jsonb_build_array($6::text))" : ""}${asked}, $4
            FROM updated
          RETURNING id, source_item_id
        )
@@ -2172,18 +2240,43 @@ export class PgSourcePostProcessingRepository {
        SELECT id, source_item_id FROM existing`,
       [
         input.spaceId,
-        input.itemIds,
+        fetchIds,
         input.connection.id,
         now,
         JSON.stringify(input.metadata),
+        ...(requester ? [requester] : []),
+        ...(input.requestedByUserId ? [input.requestedByUserId] : []),
       ],
     );
-    const queuedItems = new Set(result.rows.map((row) => row.source_item_id));
+    const queued = [...result.rows, ...stored.jobs];
+    const queuedItems = new Set(queued.map((row) => row.source_item_id));
     const missing = [...new Set(input.itemIds)].filter((id) => !queuedItems.has(id));
     if (input.requireAll && missing.length) {
       throw new HttpError(409, `Deep analysis could not queue extracted text for source items: ${missing.join(", ")}.`);
     }
-    return { jobIds: result.rows.map((row) => row.id), unqueuedItemCount: missing.length };
+    return { jobIds: queued.map((row) => row.id), unqueuedItemCount: missing.length };
+  }
+
+  /** The saved PDFs among these items, and the jobs taking their text; one this person may not read, or whose text exists, has none. */
+  private async queueSavedPdfTexts(
+    identity: SpaceUserIdentity, itemIds: string[], metadata: Record<string, unknown>,
+  ): Promise<{ pdfs: Set<string>; jobs: Array<{ id: string; source_item_id: string }> }> {
+    const pdfs = new Set<string>(), jobs: Array<{ id: string; source_item_id: string }> = [];
+    const followups = Array.isArray(metadata.source_post_processing_followups) ? metadata.source_post_processing_followups : [];
+    for (const itemId of [...new Set(itemIds)].sort()) {
+      const saved = await currentPdfOriginal(this.db, identity.spaceId, itemId);
+      if (!saved) continue;
+      pdfs.add(itemId);
+      if (await pdfTextOfRaw(this.db, identity.spaceId, itemId, saved.snapshot_id)) continue;
+      try {
+        jobs.push({ source_item_id: itemId, id: await queueStoredPdfText(this.db, {
+          identity, itemId, snapshotId: saved.snapshot_id, source: typeof metadata.source === "string" ? metadata.source : "source_post_processing", followups,
+        }) });
+      } catch (error) {
+        if (!(error instanceof HttpError) || ![403, 404].includes(error.statusCode)) throw error;
+      }
+    }
+    return { pdfs, jobs };
   }
 
   async appendRunOutputJobIds(spaceId: string, runId: string, jobIds: string[]): Promise<void> {
@@ -2435,11 +2528,10 @@ export class PgSourcePostProcessingRepository {
               )
             )
           )
-          AND ${contentReadSql("extracted_evidence", "ee", "$4")}
-          AND ${contentAccessLevelSql({ definition: POST_PROCESSING_EVIDENCE_ACCESS, alias: "ee", userExpr: "$4" })} = 'full'
+          AND ${contentFullReadSql("extracted_evidence", "ee", "$4")}
           AND (ii.id IS NULL OR ${sourceItemReadableClause("ii", "$4", false)})
           AND (ii.id IS NULL OR ${contentAccessLevelSql({ definition: POST_PROCESSING_SOURCE_ACCESS, alias: "ii", userExpr: "$4" })} = 'full')
-          AND ${evidenceProvenanceReadableClause("ee", "$4", true)}
+          AND ${evidenceProvenanceReadableClause("ee", "$4", true, { includeOversight: false })}
         ORDER BY ee.created_at ASC, ee.id ASC`,
       [spaceId, evidenceIds, sourceChannelId, viewerUserId],
     );
@@ -2460,12 +2552,11 @@ export class PgSourcePostProcessingRepository {
         WHERE ee.space_id = $1
           AND COALESCE(ee.source_item_id,ee.origin_source_item_id)::text = ANY($2::text[])
           AND ee.deleted_at IS NULL
-          AND ${contentReadSql("extracted_evidence", "ee", "$3")}
-          AND ${contentAccessLevelSql({ definition: POST_PROCESSING_EVIDENCE_ACCESS, alias: "ee", userExpr: "$3" })} = 'full'
+          AND ${contentFullReadSql("extracted_evidence", "ee", "$3")}
           AND ii.id IS NOT NULL
           AND ${sourceItemReadableClause("ii", "$3", false)}
           AND ${contentAccessLevelSql({ definition: POST_PROCESSING_SOURCE_ACCESS, alias: "ii", userExpr: "$3" })} = 'full'
-          AND ${evidenceProvenanceReadableClause("ee", "$3", true)}
+          AND ${evidenceProvenanceReadableClause("ee", "$3", true, { includeOversight: false })}
         ORDER BY ee.created_at ASC, ee.id ASC`,
       [spaceId, itemIds, viewerUserId],
     );
@@ -2569,7 +2660,6 @@ function decisionOut(row: WithAccessLevel<SourcePostProcessingItemDecisionRow>):
       source_uri: summaryOnly ? null : row.item_source_uri ?? null,
       source_domain: row.item_source_domain ?? null,
       author: row.item_author ?? null,
-      library_status: row.item_library_status ?? "new",
       read_status: row.item_read_status ?? "unread",
       content_state: row.item_content_state ?? null,
     },
@@ -3140,4 +3230,9 @@ export function sourceRuleExecutionFingerprint(rule: SourcePostProcessingRuleRow
 
 export function isAutoResearchRuleName(name: string): boolean {
   return name.startsWith("Auto Research:");
+}
+
+/** What actually started a processing run (`source_post_processing_runs.trigger_type`). */
+function processingTrigger(type: string | null | undefined): "scheduled" | "manual" | "event" {
+  return type === "schedule" ? "scheduled" : type === "manual" ? "manual" : "event";
 }

@@ -1,7 +1,12 @@
+import { composeDatabaseReadPort } from "../src/composition/databaseReadAuthority.js";
 import { describe, expect, it } from "vitest";
 import { ContextOpsService } from "../src/modules/contextOps/service.js";
 
 class FakeDb {
+  constructor() {
+    composeDatabaseReadPort(this);
+  }
+
   queries: Array<{ sql: string; params: readonly unknown[] }> = [];
 
   async query<Row = Record<string, unknown>>(

@@ -16,8 +16,10 @@ import {channelTopicSql} from '../sourceConnectionScheduler.js';
  * is never inferred from collection time), and no binding, version or collection audit. Callers still apply their own
  * viewer gates (`goalVisibleSql`, `goalItemReadableSql`, consent and egress) to every row.
  */
-export const GOAL_MEMBERSHIP_SQL = `(
-  SELECT gi.id,gi.space_id,gi.goal_id,gi.source_item_id,gi.source_connection_id,gi.binding_id,gi.version_id,
+export const GOAL_MEMBERSHIP_SQL = "source_goal_memberships()";
+
+/** The relation itself: the body of that database function (`composition/accessRuleFunctions.ts`). */
+export const goalMembershipRuleSql = (): string => `SELECT gi.id,gi.space_id,gi.goal_id,gi.source_item_id,gi.source_connection_id,gi.binding_id,gi.version_id,
          gi.first_goal_run_id,gi.last_goal_run_id,gi.agent_run_id,gi.selection_status,gi.selection_reason,gi.selection_source,
          gi.judged_by,gi.judged_at,gi.change_evidence_url,gi.delivery_kind,gi.associated_at,gi.updated_at
     FROM source_goal_items gi
@@ -33,5 +35,4 @@ export const GOAL_MEMBERSHIP_SQL = `(
     JOIN source_channel_item_links link ON link.source_channel_id=ch.id AND link.space_id=ch.space_id AND link.status='active'
     JOIN source_items channel_item ON channel_item.id=link.source_item_id AND channel_item.space_id=link.space_id
      AND channel_item.connection_id=channel_source.id
-   WHERE ${channelTopicSql('topic')} AND topic.status<>'deleted'
-)`;
+   WHERE ${channelTopicSql('topic')} AND topic.status<>'deleted'`;

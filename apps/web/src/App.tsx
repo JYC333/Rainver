@@ -1,4 +1,4 @@
-import { lazy, Suspense, useLayoutEffect, useRef } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createBrowserRouter, createRoutesFromElements, RouterProvider, Outlet, Route, Navigate, useLocation } from 'react-router-dom'
 import { SpaceProvider } from './contexts/SpaceContext'
 import { AuthProvider } from './contexts/AuthContext'
@@ -12,15 +12,12 @@ import AcceptInvitationPage from './pages/AcceptInvitationPage'
 import RegistrationPage from './pages/RegistrationPage'
 import ResetPasswordPage from './pages/ResetPasswordPage'
 import { useAuth } from './contexts/AuthContext'
-import { loadAuthenticatedApp } from './core/loadAuthenticatedApp'
+import { AuthenticatedApp } from './core/loadAuthenticatedApp'
 import { NotesDeviceProvider, useNotesDevice } from './modules/knowledge/offline/NotesDeviceProvider'
 import { matchesOfflineNotesPath } from './modules/knowledge/offline/device'
 import { useAppTranslation } from './i18n'
 import { Button } from './components/ui/button'
 
-// The Shell and every signed-in route. Kept out of the boot chunk so the
-// sign-in screen, its offline copy and the worker's precache stay small.
-const AuthenticatedApp = lazy(loadAuthenticatedApp)
 const OfflineNotesWorkbench = lazy(() => import('./modules/knowledge/NotesWorkbench').then(module => ({ default: module.OfflineNotesWorkbench })))
 
 function SessionRecovery() {
@@ -46,12 +43,33 @@ function SessionRecovery() {
   )
 }
 
+/**
+ * Whether a page load that found someone signed in still waits for the signed-in
+ * app. It shows the loader without `<Suspense>`: after a fallback of its own,
+ * React would hold the app back for up to 300 ms even when every file is cached.
+ * After a sign-in the app suspends instead, so the sign-in page stays meanwhile.
+ */
+function useAppStillLoading(isLoading: boolean, signedIn: boolean): boolean {
+  const [waits, setWaits] = useState(isLoading)
+  useEffect(() => {
+    if (!waits || !signedIn) return
+    let live = true
+    const settled = () => { if (live) setWaits(false) }
+    // A failure is the route's to report: it asks again when it renders.
+    AuthenticatedApp.preload().then(settled, settled)
+    return () => { live = false }
+  }, [waits, signedIn])
+  return waits && signedIn
+}
+
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { currentUser, isLoading, sessionUnavailable } = useAuth()
   const location = useLocation()
   const offline = useNotesDevice()
 
-  if (isLoading) return <PageLoader />
+  const appStillLoading = useAppStillLoading(isLoading, currentUser !== null)
+
+  if (isLoading || appStillLoading) return <PageLoader />
 
   // Keep mounted editors intact during an inconclusive check. Their
   // local edits belong to this account only. A confirmed logout discards it.

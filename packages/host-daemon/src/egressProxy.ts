@@ -5,7 +5,7 @@ import type { Duplex } from "node:stream";
 import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 import { lookup } from "node:dns/promises";
-import { isBlockedAddress, isSyntheticDnsHostnameRoute } from "@rainver/outbound-guard";
+import { isBlockedAddress, isSyntheticDnsHostnameRoute, refuseConnect } from "@rainver/outbound-guard";
 import type { HostEgressTransport } from "@rainver/protocol";
 
 /**
@@ -193,7 +193,7 @@ export async function startEgressProxy(
       const end = head.indexOf("\r\n\r\n");
       if (end < 0) {
         // A header this large is not a CONNECT request.
-        if (head.length > 16_384) { client.removeListener("data", onData); refuse(client, 431, "Request header is too large."); }
+        if (head.length > 16_384) { client.removeListener("data", onData); refuseConnect(client, 431, "Request header is too large."); }
         return;
       }
       client.removeListener("data", onData);
@@ -218,12 +218,12 @@ export async function startEgressProxy(
     // would put the request — headers, tokens — through this process, which is
     // not a thing this should ever hold.
     if (method !== "CONNECT" || !target) {
-      return refuse(client, 405, "This proxy accepts CONNECT only.");
+      return refuseConnect(client, 405, "This proxy accepts CONNECT only.");
     }
     const token = /\r\nproxy-authorization:\s*basic\s+(\S+)/i.exec(text)?.[1] ?? "";
     const grant = grants.get(Buffer.from(token, "base64").toString("utf8").replace(/^.*:/, ""));
     if (!grant) {
-      return refuse(client, 407, "This Run is not authorized to use the host's egress proxy.");
+      return refuseConnect(client, 407, "This Run is not authorized to use the host's egress proxy.");
     }
     const separator = target.lastIndexOf(":");
     // `[::1]:443` is how a client writes an IPv6 literal. Do not leave the
@@ -238,12 +238,12 @@ export async function startEgressProxy(
     // releases its concurrency slot.
     if (!host || !Number.isInteger(port) || port <= 0 || port > 65_535) {
       record(grant.runId, { allowed: false, host: host || "(malformed)", port: 0, reason: "Malformed CONNECT target.", at });
-      return refuse(client, 400, `${target} is not a host and port this proxy can dial.`);
+      return refuseConnect(client, 400, `${target} is not a host and port this proxy can dial.`);
     }
     const deny = (reason: string, status = 403) => {
       record(grant.runId, { allowed: false, host, port, reason, at });
       log(`egress refused for run ${grant.runId}: ${host}:${port} — ${reason}`);
-      return refuse(client, status, reason);
+      return refuseConnect(client, status, reason);
     };
     const policy = policyAllows(grant.profile, host);
     if (!policy.allowed) return deny(policy.reason ?? "Refused by this Run's egress policy.");
@@ -326,7 +326,7 @@ export async function startEgressProxy(
       // every ordinary connection reset raise an `egress_refused` warning.
       if (established) { client.destroy(); return; }
       record(grant.runId, { allowed: false, host, port, reason: error.message, at });
-      refuse(client, 502, `Could not reach ${host}: ${error.message}`);
+      refuseConnect(client, 502, `Could not reach ${host}: ${error.message}`);
     };
 
     if (useUpstream) {
@@ -350,31 +350,6 @@ export async function startEgressProxy(
       direct.on("error", onConnectError);
     }
 
-  }
-
-  const STATUS_TEXT: Record<number, string> = {
-    400: "Bad Request",
-    403: "Forbidden",
-    405: "Method Not Allowed",
-    407: "Proxy Authentication Required",
-    431: "Request Header Fields Too Large",
-    502: "Bad Gateway",
-  };
-
-  function refuse(client: Socket, status: number, reason: string): void {
-    if (client.destroyed) return;
-    const body = `${reason}\n`;
-    client.write(
-      `HTTP/1.1 ${status} ${STATUS_TEXT[status] ?? "Forbidden"}\r\n`
-      + "Content-Type: text/plain\r\n"
-      + `Content-Length: ${Buffer.byteLength(body)}\r\n`
-      + (status === 407 ? 'Proxy-Authenticate: Basic realm="rainver"\r\n' : "")
-      + "Connection: close\r\n\r\n"
-      + body,
-    );
-    // `end()` alone leaves the socket half-open until the client closes its own
-    // side, which a client waiting for a tunnel never does.
-    client.end(() => client.destroy());
   }
 
   await new Promise<void>((resolve, reject) => {

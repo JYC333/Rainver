@@ -68,7 +68,7 @@ export function useNewAgentSource({ spaceId, carried }: {
   const copyOf = (target: HostExecutionTarget | null | undefined, runtimeKey: string, installation?: string): NativeSourceCopy | null => {
     const runtime = target?.runtimes.find(candidate => candidate.runtime_key === runtimeKey)
     // Without a named copy, the one Rainver manages.
-    const found = runtime?.installations.find(item => installation ? item.id === installation : item.id.startsWith('managed:'))
+    const found = runtime?.installations.find(item => installation ? item.id === installation : item.id.startsWith('managed:') && !item.native_account)
     return target && runtime && found ? { hostName: target.host_name, hostKind: target.host_kind, runtimeKey, runtimeName: runtime.display_name, installation: found } : null
   }
 

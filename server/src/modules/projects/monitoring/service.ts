@@ -8,7 +8,7 @@ import { assertMonitoringOwnsSource } from './sourceOwnership.js';
 import { MONITORING_TASK, configureMonitoringSchedule, describeMonitoringSchedule, monitoringDispatchUntil, monitoringRule } from '../../sources/monitoring/schedule.js';
 import { prepareMonitoringRecent } from '../../sources/monitoring/recent.js';
 import { reconcileStoppedMonitoring, setMonitoringPausedLocked, stoppedMonitoringJob } from './lifecycle.js';
-import { contentDecisionFromDb } from '../../access/contentAccessQuery.js';
+import { contentRowDecision } from "../../access/contentRowAccess.js";
 import { inheritContentAccessGrants } from '../../access/contentAccessInheritance.js';
 import { monitoringDetailsOnly, monitoringScheduleOnly } from './details.js';
 import { InvalidScheduleError, normalizeScheduleSpec } from '../../scheduler/scheduleSpec.js';
@@ -487,7 +487,7 @@ export class ProjectMonitoringService {
     const monitoring = monitoringId ? await readMonitoring(this.db, identity.spaceId, projectId, monitoringId) : (monitorings[0] ? await readMonitoring(this.db, identity.spaceId, projectId, monitorings[0].id) : null);
     const rows = monitoring ? await this.db.query<VersionRow>(`SELECT * FROM project_information_monitoring_versions WHERE space_id=$1 AND monitoring_id=$2 ORDER BY version DESC LIMIT 1`, [identity.spaceId, monitoring.id]) : { rows: [] as VersionRow[] };
     let draft: VersionRow | null = rows.rows[0] ?? null;
-    if (draft?.proposal_id && (await contentDecisionFromDb(this.db, identity, 'proposal', draft.proposal_id, {
+    if (draft?.proposal_id && (await contentRowDecision(this.db, identity, 'proposal', draft.proposal_id, {
       includeOversight: false
     })) === 'deny') draft = null;
     const active = monitoring?.active_version_id ? await getVersion(this.db, identity.spaceId, projectId, monitoring.active_version_id) : null;
@@ -497,7 +497,7 @@ export class ProjectMonitoringService {
       status: string;
     }>(`SELECT p.id,p.proposal_type AS type,p.status FROM proposals p WHERE p.space_id=$1 AND p.project_id=$4 AND (p.id=$2::varchar OR p.payload_json->>'source_backfill_plan_id'=$3::varchar OR (p.status='pending' AND p.proposal_type IN ('source_channel_activation','project_source_bind') AND (p.action_idempotency_key LIKE 'monitoring:%' OR EXISTS(SELECT 1 FROM proposals activation WHERE activation.id=p.payload_json->>'depends_on_proposal_id' AND activation.space_id=p.space_id AND activation.project_id=p.project_id AND activation.proposal_type='source_channel_activation' AND activation.action_idempotency_key LIKE 'monitoring:%')))) ORDER BY p.created_at LIMIT 50`, [identity.spaceId, draft?.proposal_id ?? null, draft?.backfill_plan_id ?? null, projectId]);
     const dependencies = [];
-    for (const dep of depRows.rows) if ((await contentDecisionFromDb(this.db, identity, 'proposal', dep.id, {
+    for (const dep of depRows.rows) if ((await contentRowDecision(this.db, identity, 'proposal', dep.id, {
       includeOversight: false
     })) !== 'deny') dependencies.push(dep);
     const ops = await this.db.query<{

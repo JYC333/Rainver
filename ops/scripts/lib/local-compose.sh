@@ -150,6 +150,21 @@ local_compose_restore_preflight() {
   local_compose_run_restore_server "$1" sh -s < "$REPO_ROOT/ops/scripts/lib/restore-preflight.sh"
 }
 
+# Asks before something is replaced. `docker compose exec -T` and `run -T` read
+# all of their input, so nothing before this may inherit the script's own:
+# `echo yes | restore.sh` would then find it empty here.
+local_compose_confirm() {
+  local answer=""
+  if ! read -r -p "Type 'yes' to continue: " answer && [[ -z "$answer" ]]; then
+    echo "ERROR: the input ended before an answer was given. Nothing was changed." >&2
+    return 1
+  fi
+  if [[ "$answer" != "yes" ]]; then
+    echo "Aborted."
+    return 1
+  fi
+}
+
 COMPOSE_APPLICATION_SERVICES=(frontend server sandbox-runner deployer)
 
 local_compose_active_application_services() {
@@ -244,7 +259,7 @@ local_compose_wait_postgres_ready() {
     if "${COMPOSE[@]}" exec -T postgres \
       psql -X -q -U "$pguser" -d "$db" \
         -v ON_ERROR_STOP=1 \
-        -tAc "SELECT 1;" >/dev/null 2>&1; then
+        -tAc "SELECT 1;" </dev/null >/dev/null 2>&1; then
       consecutive_successes=$((consecutive_successes + 1))
       if (( consecutive_successes >= required_successes )); then
         return 0

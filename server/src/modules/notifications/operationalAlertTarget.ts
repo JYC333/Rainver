@@ -2,7 +2,7 @@ import type {ServerConfig} from '../../config.js';
 import {operationTransaction} from '../../db/operationTransaction.js';
 import {getDbPool} from '../../db/pool.js';
 import {withTransaction} from '../../db/tx.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {withPluginDb} from '../plugins/operationDb.js';
 import {pluginRoleNames} from '../plugins/roleReconcile.js';
 import {sessionActor} from '../systemActions/operations/actor.js';
@@ -82,7 +82,7 @@ export async function operationalAlertTargets<T extends OperationalAlertTargetRo
         const exists = await db.query('SELECT id FROM tasks WHERE space_id=$1 AND project_id=$2 AND id=$3 AND deleted_at IS NULL',
           [identity.spaceId, project, task]);
         tasks.set(task, !!exists.rows.length
-          && await contentDecisionFromDb(db, identity, 'task', task, {includeOversight: false}) === 'full');
+          && await contentRowDecision(db, identity, 'task', task, {includeOversight: false}) === 'full');
       }
       if (tasks.get(task)) paths.set(row, `${prefix}/tasks/${task}`);
     }

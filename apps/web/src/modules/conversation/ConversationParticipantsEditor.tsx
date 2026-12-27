@@ -1,3 +1,4 @@
+import { installationText } from '../../lib/installationText'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { sessionsApi } from '../../api/client'
 import type { ConversationExecutionSummary, ConversationExecutionRuntimeProfile, ConversationExecutionPreflightResponse, RoomDetail } from '../../types/api'
@@ -120,7 +121,7 @@ export function ConversationParticipantsEditor({ summary, profiles, availableAge
     {edit?.participating && <div className="shrink-0 space-y-2 border-t border-border pt-2">
       <p className="text-sm font-medium">{detail.agent_members.find(member => member.agent_id === edit.id)?.agent_name} · {t(edit.participating ? 'conversation_ui.settings.join' : 'conversation_ui.settings.remove')}</p>
       {edit.participating && !retained(edit.id) && optionsFor(edit.id).length > 0 && <label className="block space-y-1 text-xs"><span>{t('conversation_ui.participants.choose_runtime')}</span><Select ariaLabel={t('conversation_ui.participants.choose_runtime')} value={choice} onChange={setChoice}
-        options={optionsFor(edit.id).map(profile => ({ value: key(profile), label: `${profile.runtime_key} · ${profile.runtime_installation}` }))} disabled={locked} /></label>}
+        options={optionsFor(edit.id).map(profile => ({ value: key(profile), label: `${profile.runtime_key} · ${installationText(profile.runtime_installation, profile.account_label)}` }))} disabled={locked} /></label>}
       {edit.participating && !retained(edit.id) && optionsFor(edit.id).length === 0 && <p className="text-xs text-destructive">{localizedWorkspaceReason(profiles.find(profile => profile.agent_id === edit.id)?.reason, t) ?? t('conversation_ui.settings.unavailable')}</p>}
       {edit.participating && !retained(edit.id) && summary.host && <ConversationLink className="block text-xs underline" to={commandCenterHostPath(summary.host.host_id, 'runtime')}>{t('conversation_ui.preflight.configure_host')}</ConversationLink>}
       <div className="flex gap-2">

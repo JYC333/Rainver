@@ -1,5 +1,6 @@
 import { SpaceLink as Link } from '../../core/spaceNav'
 import type { KnowledgeItemSummary } from '../../types/api'
+import { SpaceBadge } from '../../components/SpaceBadge'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card, CardTitle } from '../../components/ui/card'
@@ -19,29 +20,32 @@ export interface KnowledgeFilters {
   q: string
 }
 
+/** In a list over all Spaces every row names its own Space and opens there. */
+type InAllSpaces = { space_id?: string }
+
 interface KnowledgeListProps {
-  items: KnowledgeItemSummary[]
+  allSpaces?: boolean
+  items: Array<KnowledgeItemSummary & InAllSpaces>
   total: number
   loading: boolean
   loadError?: string | null
   onRetry?: () => void
-  hasOperationalSpace: boolean
   filters: KnowledgeFilters
   onFiltersChange: (filters: KnowledgeFilters) => void
   onSearch: () => void
   onReset: () => void
   onItemOpen?: (item: KnowledgeItemSummary) => void
-  searchResults?: RetrievalSearchResult[] | null
-  onSearchResultOpen?: (result: RetrievalSearchResult) => void
+  searchResults?: Array<RetrievalSearchResult & InAllSpaces> | null
+  onSearchResultOpen?: (result: RetrievalSearchResult & InAllSpaces) => void
 }
 
 export default function KnowledgeList({
+  allSpaces = false,
   items,
   total,
   loading,
   loadError,
   onRetry,
-  hasOperationalSpace,
   filters,
   onFiltersChange,
   onSearch,
@@ -89,7 +93,7 @@ export default function KnowledgeList({
               options={[{ value: '', label: 'any' }, ...KNOWLEDGE_VISIBILITIES.map(v => ({ value: v, label: v }))]}
             />
           </div>
-          <form className="flex gap-1.5 items-end" onSubmit={e => { e.preventDefault(); onSearch() }}>
+          <form className="flex flex-wrap gap-1.5 items-end" onSubmit={e => { e.preventDefault(); onSearch() }}>
             <div className="min-w-[220px]">
               <Label className="text-xs">q</Label>
               <Input
@@ -113,9 +117,7 @@ export default function KnowledgeList({
       )}
       {!loading && loadError == null && displayedCount === 0 && (
         <p className="text-muted-foreground text-center py-10 text-sm">
-          {!hasOperationalSpace
-            ? 'Select an operational space to browse knowledge.'
-            : showingSearch
+          {showingSearch
               ? 'No knowledge items matched this search.'
               : filtersActive
               ? 'No knowledge items match these filters.'
@@ -127,6 +129,7 @@ export default function KnowledgeList({
           {searchResults.map(result => (
             <Link
               key={`${result.object_type}:${result.object_id}`}
+              spaceId={allSpaces ? result.space_id : undefined}
               to={`/knowledge/wiki/${result.object_id}`}
               onClick={() => onSearchResultOpen?.(result)}
               className="block py-4 first:pt-2 hover:bg-accent/30 -mx-2 px-2 rounded-md"
@@ -135,6 +138,7 @@ export default function KnowledgeList({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5 mb-1">
                     <h2 className="font-medium text-sm">{result.title}</h2>
+                    {allSpaces && <SpaceBadge spaceId={result.space_id} />}
                     {result.object_profile_label && <Badge variant="secondary">{result.object_profile_label}</Badge>}
                     <Badge variant="secondary">{result.evidence.kind}</Badge>
                     <Badge variant="outline">{result.score.toFixed(4)}</Badge>
@@ -154,6 +158,7 @@ export default function KnowledgeList({
           {items.map(item => (
             <Link
               key={item.id}
+              spaceId={allSpaces ? item.space_id : undefined}
               to={`/knowledge/wiki/${item.id}`}
               onClick={() => onItemOpen?.(item)}
               className="block py-4 first:pt-2 hover:bg-accent/30 -mx-2 px-2 rounded-md"
@@ -162,6 +167,7 @@ export default function KnowledgeList({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5 mb-1">
                     <h2 className="font-medium text-sm">{item.title}</h2>
+                    {allSpaces && <SpaceBadge spaceId={item.space_id} />}
                     <Badge variant="secondary">{item.knowledge_kind}</Badge>
                     <Badge variant="outline">{item.status}</Badge>
                     <ScopeBadge visibility={item.visibility} />

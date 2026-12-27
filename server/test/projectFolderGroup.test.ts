@@ -5,7 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { projectFolderExecutionConfigsModule } from "../src/modules/projectFolderExecutionConfigs/index.js";
-import { projectFoldersModule } from "../src/modules/projectFolders/index.js";
+import { projectFoldersModule } from "../src/modules/projectFolders/routeModule.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { waitForLockWaiter } from "./support/lockWait.js";
 import { projectsModule } from "../src/modules/projects/index.js";

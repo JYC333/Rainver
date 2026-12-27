@@ -1,8 +1,6 @@
 import { pgTable, index, unique, check, foreignKey, varchar, text, integer, timestamp, jsonb, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { hostThreads } from "./hostThreads.js";
-import { runs } from "./runs.js";
-import { projects } from "./projects.js";
+import { hostThreads, projects, runs } from "./coreSchemaTables.js";
 
 /**
  * Conversation event log for a host thread, on the built-in host or a paired

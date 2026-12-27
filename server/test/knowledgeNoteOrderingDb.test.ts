@@ -636,6 +636,8 @@ it.each(["oversight", "summary"])("opens a Project list entry with %s access onl
     }
     expect((await db.pool.query(`SELECT id FROM content_access_logs WHERE resource_id=$1 AND viewer_user_id=$2
       AND access_type='detail_read'`, [id, USER])).rows).toHaveLength(1);
+    // A summary stays the same withheld row for a reader that asked for text only as a fallback.
+    if (!full) expect((await get(detail + "&plain_text=fallback")).json()).toEqual(result.json());
     await expect(repo.updateNote(viewer, id, { title: "Forbidden" })).rejects.toMatchObject({ statusCode: 404 });
     expect((await get("me/notes?source=" + space + "&starred=" + id + "&lookup=all_states")).json().items).toEqual([]);
     expect((await get("me/notes/graph?root=" + id)).json()).toMatchObject({
@@ -650,5 +652,33 @@ it.each(["oversight", "summary"])("opens a Project list entry with %s access onl
     expect((await get(detail)).statusCode).toBe(404);
   } finally {
     __setAuthIdentityForTests({ spaceId: SPACE, userId: USER });
+  }
+});
+
+it("leaves plain_text out only of an editor read that asked and whose document holds the body", async () => {
+  if (!db.available || !app) return;
+  const repo = new PgKnowledgeRepository(db.pool), me = { spaceId: SPACE, userId: USER };
+  const body = (text: string) => ({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] });
+  const note = async (title: string) => String((await repo.createNote(me, { title, content_json: body(title), plain_text: title })).id);
+  const read = async (id: string, query = "") => {
+    const response = await app!.inject({ method: "GET", url: `/api/v1/knowledge/notes/${id}${query}` });
+    expect(response.statusCode, response.body).toBe(200);
+    return response.json();
+  };
+  const id = await note("With a document");
+  for (const editor of ["true", "project"]) {
+    const { plain_text, ...rest } = await read(id, `?editor=${editor}`);
+    expect(plain_text).toBe("With a document");
+    // Everything else is the read an earlier client still makes.
+    expect(await read(id, `?editor=${editor}&plain_text=fallback`)).toEqual(rest);
+  }
+  // Without the editor's own read, or with another value, nothing is left out.
+  for (const query of ["", "?plain_text=fallback", "?editor=true&plain_text=1"]) {
+    expect((await read(id, query)).plain_text, query).toBe("With a document");
+  }
+  // A body the editor cannot open as a document is still built from its text.
+  for (const stored of [null, { type: "doc", content: [] }, { type: "doc" }, { ops: [] }]) {
+    await db.pool.query("UPDATE notes SET content_json=$2::jsonb WHERE object_id=$1", [id, stored && JSON.stringify(stored)]);
+    expect((await read(id, "?editor=true&plain_text=fallback")).plain_text, JSON.stringify(stored)).toBe("With a document");
   }
 });

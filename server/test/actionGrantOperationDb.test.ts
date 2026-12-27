@@ -7,7 +7,7 @@ import {beforeEach,afterEach,expect,it} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {seedSpaceOwnerProject,seedAgentWithVersion,seedRun} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {policyModule} from '../src/modules/policy/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';

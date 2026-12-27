@@ -5,7 +5,7 @@ import {resetTables} from './support/resetTables.js';
 import {seedRun,seedSpaceMember,seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {waitForLockWaiter} from './support/lockWait.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {tasksModule} from '../src/modules/tasks/index.js';
 import {plansModule} from '../src/modules/plans/index.js';

@@ -1,3 +1,4 @@
+import { formatDateTime } from '../../i18n/format'
 import type { ReactNode } from 'react'
 import type { EntityLink, NoteStatus, NoteSummary } from '../../types/api'
 
@@ -16,6 +17,8 @@ export interface NotesSurfaceScope {
    * one Project's tabs do not follow the user into another.
    */
   readonly tabsScopeKey: string
+  /** Keeps folder actions mounted across searches, responsive layouts and editor navigation. */
+  readonly wrapWorkspace?: (workspace: ReactNode, onNotesChanged: () => void) => ReactNode
   /** The surface's own header, wrapped around the shared note actions. */
   readonly renderHeader: (actions: ReactNode) => ReactNode
   /**
@@ -34,12 +37,12 @@ export interface NotesSurfaceScope {
 export interface NotesSurfaceAsideContext {
   /** Titles of the notes in scope, for naming what an action touched. */
   readonly noteTitleById: Map<string, string>
-  /** Say the notes changed underneath the page, so it reloads them. */
+  /** Say the notes (or their folders) changed underneath the page, so it reloads them. */
   readonly onNotesChanged: () => void
 }
 
 export function fmt(dt: string | null | undefined) {
-  return dt ? new Date(dt).toLocaleString() : '—'
+  return dt ? formatDateTime(dt) : '—'
 }
 
 /**

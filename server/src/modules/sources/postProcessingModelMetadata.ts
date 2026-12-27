@@ -1,6 +1,5 @@
 import type { RunModelInputs } from "../runs/runModelProjection.js";
-
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+import { optionalObject } from "../routeUtils/values.js";
 
 /** The batch fields of a Source post-processing output's metadata and the pointer type each names. */
 const BATCH_FIELDS = [["input_item_ids", "source_item"], ["input_evidence_ids", "extracted_evidence"]] as const;
@@ -16,7 +15,7 @@ const BATCH_FIELDS = [["input_item_ids", "source_item"], ["input_evidence_ids", 
  * frozen, both lists are empty. Metadata without them is returned as it is; the browser keeps the record unchanged.
  */
 export function attributedBatchMetadata(metadata: unknown, inputs: RunModelInputs | null, writer: string | null): unknown {
-  const value = record(metadata);
+  const value = optionalObject(metadata);
   if (!value || !BATCH_FIELDS.some(([field]) => field in value)) return metadata;
   const out: Record<string, unknown> = { ...value };
   const batch = writer ? inputs?.batches?.[writer] : undefined;

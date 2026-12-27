@@ -2,6 +2,7 @@ import { createPortal } from 'react-dom'
 import { fitDirectChatViewport } from '../conversation/mobile/useMobileConversation'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { ArrowLeft, Minus } from 'lucide-react'
+import { ConversationChairSelect } from '../conversation/ConversationChair'
 import { personalAddresses, participantInstruction, ROOM_CONVERSATION_PROJECTION, ROOM_MESSAGE_PROJECTION } from '@rainver/protocol'
 import type { ConversationInputPart, PersonalAccountContinuedModelPage, PersonalAccountModelDelivery, PersonalAccountReadDisplay, PersonalAccountReadResult, PersonalAssistantConversation, PersonalAssistantModelSource, PersonalAssistantRead, PersonalAssistantReadResult } from '@rainver/protocol'
 import { isConversationAccessRefusal } from '../../lib/conversationPageCache'
@@ -25,6 +26,9 @@ import { shortcutLabel } from '../../lib/keyboardShortcuts'
 import { readConversationDraft, writeConversationDraft } from '../conversation/conversationDraft'
 import { editedPrefix, trimmedPrefix } from './personalDraft'
 import { RoomHandoff } from './RoomHandoff'
+
+/** The typed form of choosing a chair; a name it cannot carry is not offered. */
+const chairInstruction = (name: string) => `请让 ${name} 主持`
 
 export function PersonalAssistant({ host, open, desktop, launcher, close, markSeen, sessionId, inactive }: { sessionId?: string; inactive?: boolean; host?: HTMLDivElement | null; open: boolean; close: () => void; desktop: boolean; launcher: RefObject<HTMLButtonElement | null>; markSeen: (id: string | null) => void }) {
   const { t } = useAppTranslation()
@@ -201,6 +205,22 @@ export function PersonalAssistant({ host, open, desktop, launcher, close, markSe
     }
   }
 
+  async function changeChair(name: string) {
+    if (!participants) return
+    setSending(true)
+    setError('')
+    try {
+      // The same instruction a person may type; the draft stays as it is.
+      await personalAssistantApi.send(chairInstruction(name), crypto.randomUUID(), [], sessionId, { participant_revision: participants.revision })
+      conversationRevision.current += 1
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      refreshConversation.current?.()
+      setSending(false)
+    }
+  }
+
   async function withdraw(request: string) {
     setSending(true)
     try {
@@ -358,8 +378,12 @@ export function PersonalAssistant({ host, open, desktop, launcher, close, markSe
             </div>)}
           </div>}
           {participants && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            {participants.members.length > 1 && <ConversationChairSelect value={participants.chair} disabled={sendBlocked || loadError}
+              options={participants.members.map(name => ({ value: name, label: name, disabled: participantInstruction(chairInstruction(name))?.name !== name }))} onChange={name => void changeChair(name)} />}
             <details className="min-w-0 flex-1">
-              <summary className="cursor-pointer truncate">{[t('conversation_ui.participants.chair', { name: participants.chair }), ...participants.members.filter(name => name !== participants.chair)].join(' · ')}</summary>
+              <summary className="cursor-pointer truncate">{participants.members.length > 1
+                ? t('personal_assistant.members', { names: participants.members.join(' · ') })
+                : t('conversation_ui.participants.chair', { name: participants.chair })}</summary>
               <p className="max-h-20 overflow-auto break-words">{t('personal_assistant.participant_help')}</p>
             </details>
             <span role="status" className="max-w-full break-words font-medium text-foreground">

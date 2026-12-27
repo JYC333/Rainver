@@ -60,6 +60,46 @@ describe("turn projection", () => {
     expect(turn.parts[3]).not.toHaveProperty("recovered");
   });
 
+  it("dates each part by its first row, never by a later update, and marks where one text continued", () => {
+    const at = (second: number) => `2026-12-22T10:00:0${second}.000Z`;
+    const rows = [
+      hostRow({ event_index: 0, event_type: "assistant_text", text: "Looking.\n", created_at: at(0) }),
+      hostRow({ event_index: 1, event_type: "tool_activity_started", tool_call_id: "a", tool_name: "read", status: "in_progress", created_at: new Date(at(1)) }),
+      hostRow({ event_index: 2, event_type: "assistant_text", text: "One.\n", created_at: at(2) }),
+      hostRow({ event_index: 3, event_type: "assistant_text", text: "Two.\n", created_at: "2026-12-22T10:00:02.400Z" }),
+      hostRow({ event_index: 4, event_type: "tool_activity_finished", tool_call_id: "a", status: "completed", created_at: at(5) }),
+      hostRow({ event_index: 5, event_type: "assistant_text", text: "Three.", created_at: at(6) }),
+    ];
+    const live = projectHostThreadTurn(rows);
+    expect(live.parts).toMatchObject([
+      { type: "text", started_at: at(0) },
+      { type: "tool_call", status: "succeeded", started_at: at(1) },
+      { type: "text", text: "One.\nTwo.\nThree.", started_at: at(2), marks: [{ offset: 5, at: "2026-12-22T10:00:02.400Z" }, { offset: 10, at: at(6) }] },
+    ]);
+    for (const part of live.parts) expect(TurnPartSchema.safeParse(part).success).toBe(true);
+    // The saved reply keeps the time of the text it was cut from.
+    expect(projectHostThreadTurn(rows, { replyText: "Three." }).parts.slice(2)).toEqual([
+      { type: "text", index: 2, text: "One.\nTwo.\n", started_at: at(2), marks: [{ offset: 5, at: "2026-12-22T10:00:02.400Z" }] },
+      { type: "text", index: 3, text: "Three.", started_at: at(6) },
+    ]);
+    // A reply the log does not hold has no time of its own.
+    expect(projectHostThreadTurn(rows, { replyText: "Rewritten." }).parts.at(-1)).toEqual({ type: "text", index: 3, text: "Rewritten." });
+    const managed = projectRunEventTurn([
+      runRow({ event_index: 0, event_type: "tool_call_started", metadata_json: { call_id: "m", tool_name: "query" }, created_at: at(1) }),
+      runRow({ event_index: 1, event_type: "tool_call_completed", metadata_json: { call_id: "m", tool_name: "query" }, created_at: at(7) }),
+    ], { replyText: "Answer" });
+    expect(managed.parts).toMatchObject([{ status: "succeeded", started_at: at(1) }, { type: "text", text: "Answer" }]);
+    expect(managed.parts[1]).not.toHaveProperty("started_at");
+  });
+
+  it("keeps every write time a message could fall between, however close, and one for lines stored together", () => {
+    const at = (ms: number) => new Date(Date.UTC(2026, 11, 22, 10) + ms).toISOString();
+    const write = (event_index: number, text: string, ms: number) => hostRow({ event_index, event_type: "assistant_text", text, created_at: at(ms) });
+    const turn = projectHostThreadTurn([write(0, "One.\n", 2_000), write(1, "Two.\n", 2_400), write(2, "Three.\n", 2_400), write(3, "Four.\n", 2_401)]);
+    expect(turn.parts).toEqual([{ type: "text", index: 0, text: "One.\nTwo.\nThree.\nFour.\n", started_at: at(2_000),
+      marks: [{ offset: 5, at: at(2_400) }, { offset: 17, at: at(2_401) }] }]);
+  });
+
   it("uses only the saved reply's output reference even when a Host wrote identical text", () => {
     const replyText = "[Report](/__run_output__/report.txt)";
     const row = hostRow({ event_index: 0, event_type: "assistant_text", text: replyText, launch_id: "launch-b" });

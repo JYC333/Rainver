@@ -4,8 +4,7 @@ import type {RunRecord} from '../runs/runRepositoryTypes.js';
 import {enforce} from '../policy/service.js';
 import {loadActionRegistry} from '../policy/actionRegistry.js';
 import {resolveAgentActorId} from '../../db/actorResolver.js';
-import {contentAccessLevelSql,contentReadSql} from '../access/contentAccessSql.js';
-import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
+import {contentFullReadSql} from '../access/contentAccessSql.js';
 import {lockActiveProjectForMutation} from '../projects/access.js';
 import {assertCurrentActor,assertOperationGrant,runActor} from '../systemActions/operations/actor.js';
 import {OperationError} from '../systemActions/operations/errors.js';
@@ -110,8 +109,7 @@ async function closeOne(db:Queryable,run:RunRecord,taskId:string,config:Pick<Ser
   await assertCurrentActor(db,actor,true,true);
   await assertOperationGrant(db,actor,'task.complete');
   const person=actor.on_behalf_of_user_id!;
-  const visible=(await db.query(`SELECT t.id FROM tasks t WHERE t.id=$1 AND t.space_id=$2 AND ${contentReadSql('task','t','$3')}
-    AND ${contentAccessLevelSql({definition:contentResourceDefinition('task')!,alias:'t',userExpr:'$3'})}='full' FOR UPDATE OF t`,
+  const visible=(await db.query(`SELECT t.id FROM tasks t WHERE t.id=$1 AND t.space_id=$2 AND ${contentFullReadSql('task','t','$3')} FOR UPDATE OF t`,
     [taskId,run.space_id,person])).rows[0];
   // Read again under the Task lock: a report, a move or a new Run since the scan takes it out.
   const task=visible?(await candidates(db,run,taskId))[0]:undefined;

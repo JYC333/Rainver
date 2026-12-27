@@ -9,9 +9,12 @@ import { resolvePrompt } from "../prompts/resolver.js";
 import { HttpError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import type { RunRecord } from "../runs/repository.js";
 import type { SystemActionExecutor } from "../systemActions/gateway.js";
-import { estimateModelTokens, fitTextToTokenBudget } from "../usage/modelCatalog.js";
+import {
+  estimateModelTokens, fitTextToTokenBudget, plannableInputTokens, RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET,
+} from "../usage/modelCatalog.js";
 import { modelSpec } from "../providers/modelSpecs.js";
 import type { HostThread } from "../hosts/threadRepository.js";
+import { objectValue } from "../routeUtils/values.js";
 
 /**
  * Conversation summary and restart.
@@ -24,7 +27,8 @@ import type { HostThread } from "../hosts/threadRepository.js";
  * continues. They may then **restart** the Agent from that summary
  * (`RoomRosterService.restartFromSummary`): `stageHandoff` retains the
  * session and the next turn opens from the identity block, the summary and
- * the Room replay. Nothing here runs on its own.
+ * the Room replay. The one automatic summary is the idle one its Host's owner
+ * turned on (`rooms/idleSummary.ts`).
  */
 const AGENT_SUMMARY_PROMPT_KEY = "agent.conversation_summary";
 const AGENT_HANDOFF_ARTIFACT_TYPE = "agent_handoff";
@@ -47,9 +51,9 @@ interface HandoffTurn {
 }
 
 export function handoffTurnOf(run: Pick<RunRecord, "model_override_json">): HandoffTurn | null {
-  const override = record(run.model_override_json);
-  if (record(override.chat_turn).kind !== "handoff") return null;
-  const handoff = record(override.handoff);
+  const override = objectValue(run.model_override_json);
+  if (objectValue(override.chat_turn).kind !== "handoff") return null;
+  const handoff = objectValue(override.handoff);
   const threadId = typeof handoff.thread_id === "string" ? handoff.thread_id : null;
   const contextTokens = integer(handoff.context_tokens);
   const budget = integer(handoff.budget_tokens);
@@ -96,10 +100,26 @@ export async function loadHandoffText(db: Queryable, spaceId: string, artifactId
   return text ? row?.run_id ? stageScopedPrompt(db,spaceId,row.run_id,text) : text : null;
 }
 
+/**
+ * Whether a replacement session can open on `targetModel` with `openingTokens`: its standing context, the summary, the
+ * request and what its launch adds. The summary and the request have their own small budgets; nothing bounds the owner's role text, and an
+ * ACP launch plans against no window, so this is the only check of the whole before the source session is left. It
+ * leaves room for the output reserve, the overhead and the optional Runtime Context the launch may add.
+ */
+export function replacementFitsWindow(targetModel: string, openingTokens: number): boolean {
+  const target = modelSpec(targetModel);
+  return target !== null && openingTokens + RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET
+    <= plannableInputTokens(target, target.defaultOutputReserveTokens);
+}
+
 /** Reuse only the last settled turn's summary, with no intervening work to lose. */
 export async function reusableModelHandoff(
   db: Queryable,
-  input: { thread: HostThread; model: string; userIds: readonly string[] },
+  input: {
+    thread: HostThread; model: string; userIds: readonly string[];
+    /** The tokens the new session is sent beside the summary; null when they cannot be bounded, which keeps the session. */
+    opening?: () => Promise<number | null>;
+  },
 ): Promise<string | null> {
   const { thread, model, userIds } = input;
   const normalizedTarget = versionedClaudeModel(model);
@@ -128,7 +148,12 @@ export async function reusableModelHandoff(
   const budget = Math.min(4096, Math.floor(
     (target.contextWindowTokens - target.defaultOutputReserveTokens - target.providerOverheadTokens) / 4,
   ));
-  return summary?.content?.trim() && estimateModelTokens(handoffPromptBlock(summary.content)) <= budget ? summary.id : null;
+  if (!summary?.content?.trim() || estimateModelTokens(handoffPromptBlock(summary.content)) > budget) return null;
+  if (input.opening) {
+    const opening = await input.opening();
+    if (opening === null || !replacementFitsWindow(normalizedTarget!, estimateModelTokens(handoffPromptBlock(summary.content)) + opening)) return null;
+  }
+  return summary.id;
 }
 
 function versionedClaudeModel(model: string | null | undefined): string | null {
@@ -258,7 +283,7 @@ async function writeHandoffArtifact(
         session_id: run.session_id,
         // Which vendor session the document describes: a summary is "current"
         // while that session continues, and a restart from it retires exactly it.
-        vendor_session_id: record(record(run.model_override_json).host_thread).runtime_session_id ?? null,
+        vendor_session_id: objectValue(objectValue(run.model_override_json).host_thread).runtime_session_id ?? null,
         manual_summary: turn.manual_summary === true,
       },
       canonicalFormat: "markdown",
@@ -283,10 +308,6 @@ async function writeHandoffArtifact(
   });
 }
 
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 function integer(value: unknown): number | null {
   const parsed = typeof value === "string" ? Number(value) : value;

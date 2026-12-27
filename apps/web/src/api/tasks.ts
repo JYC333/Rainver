@@ -23,7 +23,7 @@ import type {
   TaskWorkView,
 } from '../types/api'
 import { callOperation, commandReceipt, found, operationAt, queryAt } from './operations'
-import { get } from './transport'
+import { get , type RequestOptions } from './transport'
 import type { OperationInput, OperationOutput, TaskInquiryThreadsPage, TaskWorkHistoryPage } from '@rainver/protocol'
 
 // ── Prompt Registry ──────────────────────────────────────────────────────
@@ -73,8 +73,8 @@ export const promptsApi = {
 
 // ── Boards (task surfaces) ────────────────────────────────────────────────
 export const boardsApi = {
-  list:   (params: Record<string, string> = {}, options: { spaceId?: string } = {}) =>
-    get<Page<Board>>('/boards?' + new URLSearchParams(params), { spaceId: options.spaceId }),
+  list:   (params: Record<string, string> = {}, options: { spaceId?: string; signal?: AbortSignal } = {}) =>
+    get<Page<Board>>('/boards?' + new URLSearchParams(params), options),
   // Explicit-key core commands; the Board is read back through its GET.
   create: async (body: OperationInput<'board.create'>, key: string = crypto.randomUUID()) => {
     const receipt = await operationAt<OperationOutput<'board.create'>>('POST', '/boards', body, key)
@@ -92,17 +92,17 @@ export const tasksApi = {
   moveToColumn: (id:string, body:Omit<OperationInput<'task.move_to_column'>,'task_id'>, key:string) =>
     callOperation('task.move_to_column',{...body,task_id:id},key),
   delete: (id:string, key:string) => callOperation('task.delete',{task_id:id},key),
-  setStatus: (id:string, body:Omit<OperationInput<'task.set_status'>,'task_id'>, key:string) =>
-    callOperation('task.set_status',{...body,task_id:id},key),
+  setStatus: (id:string, body:Omit<OperationInput<'task.set_status'>,'task_id'>, key:string, options:RequestOptions={}) =>
+    callOperation('task.set_status',{...body,task_id:id},key,options),
   linkedThreads:(id:string,after?:string)=>get<TaskInquiryThreadsPage>(`/tasks/${encodeURIComponent(id)}/inquiry-threads${after?`?after_thread_id=${encodeURIComponent(after)}`:''}`),
   workHistory:(id:string,before?:string)=>get<TaskWorkHistoryPage>(`/tasks/${encodeURIComponent(id)}/work-history${before?`?before_seq=${encodeURIComponent(before)}`:''}`),
   work:  (id: string) => get<TaskWorkView>(`/tasks/${id}/work`),
-  list:   (params: Record<string, string> = {}) =>
-    get<Page<Task>>('/tasks?' + new URLSearchParams(params)),
+  list:   (params: Record<string, string> = {}, options: RequestOptions = {}) =>
+    get<Page<Task>>('/tasks?' + new URLSearchParams(params), options),
   // One explicit key per person's create; never retried automatically.
   create: (data: OperationInput<'task.create'>, options: { spaceId?: string } = {}, key: string = crypto.randomUUID()) =>
     operationAt<OperationOutput<'task.create'>>('POST', '/tasks', data, key, { spaceId: options.spaceId }),
-  get:    (id: string) => get<Task>(`/tasks/${id}`),
+  get:    (id: string, options?: RequestOptions) => get<Task>(`/tasks/${encodeURIComponent(id)}`, options),
   updateCommand: async (id: string, data: Record<string, unknown>, key: string = crypto.randomUUID()) => {
     if (Object.prototype.hasOwnProperty.call(data, 'board_id') || Object.prototype.hasOwnProperty.call(data, 'column_id')) {
       return commandReceipt('task.place_in_space_board', { task_id: id, changes: data as OperationInput<'task.place_in_space_board'>['changes'] }, key)

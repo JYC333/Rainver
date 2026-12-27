@@ -5,6 +5,7 @@ import {
   type SourcePostProcessingInputConfig,
   type SourcePostProcessingItemDecision,
 } from "./repository.js";
+import { isRecord } from "../../routeUtils/values.js";
 
 export interface ParsedItemSummary {
   source_item_id: string;
@@ -295,10 +296,6 @@ function recordObject(value: unknown, field: string): Record<string, unknown> {
     throw new HttpError(422, `${field} must be an object`);
   }
   return value as Record<string, unknown>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function arrayValue(value: unknown, field: string): unknown[] {

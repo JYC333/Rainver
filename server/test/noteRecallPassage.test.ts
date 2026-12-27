@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { noteRecallTopicTerms } from "../src/modules/agents/noteRecall.js";
+import { noteRecallTopicTerms } from "../src/modules/agents/noteRecallTerms.js";
 import { fitRecallRead, planRecallPassage, recallUnits, type RecallPassagePlan } from "../src/modules/agents/noteRecallPassage.js";
 
 // Synthetic text only. Evidence is scored per excerpt, never across a join.

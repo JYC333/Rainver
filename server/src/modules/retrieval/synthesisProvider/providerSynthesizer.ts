@@ -8,6 +8,7 @@ import { writePolicyAudit } from "../../policy/auditWriter.js";
 import { resolveRetrievalSynthesisSystemPrompt } from "../promptRegistry.js";
 import { RETRIEVAL_SYNTHESIS_TASK } from "./config.js";
 import { buildSynthesisPrompt, parseSynthesis, type SynthesisDoc } from "./prompt.js";
+import { uniqueSourceConnectionIds } from "../candidateSources.js";
 
 const TASK_POLICY_REQUIRED_PROVIDER_ID = "__retrieval_synthesis_task_policy_required__";
 
@@ -176,16 +177,6 @@ function policyWithCandidateSourcePayload(
 ): RetrievalEgressPolicy {
   const sourceIds = uniqueSourceConnectionIds(candidates);
   return sourceIds.length ? { ...policy, payloadSourceConnectionIds: sourceIds } : policy;
-}
-
-function uniqueSourceConnectionIds(candidates: readonly BriefCandidate[]): string[] {
-  const out: string[] = [];
-  for (const candidate of candidates) {
-    for (const sourceId of candidate.sourceConnectionIds ?? []) {
-      if (sourceId && !out.includes(sourceId)) out.push(sourceId);
-    }
-  }
-  return out;
 }
 
 function defaultSystemPromptResolver(databaseUrl: string | null): SynthesisSystemPromptResolver | null {

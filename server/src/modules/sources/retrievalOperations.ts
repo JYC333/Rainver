@@ -6,19 +6,18 @@ import type {ServerConfig} from '../../config.js';
 import type {ModuleContext} from '../../gateway/routeRegistry.js';
 import {getDbPool} from '../../db/pool.js';
 import {dbPool,params,resolveIdentity,sendRouteError,HttpError,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
-import {isSpaceOwnerOrAdminIn} from '../routeUtils/access.js';
 import type {JobHandlerRegistry} from '../jobs/handlerRegistry.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import {registerOperationAdapters} from '../systemActions/operations/routeAdapter.js';
-import {RetrievalProjectionService,RetrievalSearchService,persistRetrievalBriefArtifact} from '../retrieval/index.js';
+import {RetrievalSearchService,persistRetrievalBriefArtifact} from '../retrieval/index.js';
 import {readSpaceRetrievalSettings,resolveRetrievalSearchControls} from '../retrieval/settings.js';
 import {ProviderQueryEmbedder} from '../retrieval/embedding/queryEmbedder.js';
 import {ProviderQueryRewriter} from '../retrieval/queryRewriteProvider/providerQueryRewriter.js';
 import {ProviderReranker} from '../retrieval/rerankProvider/providerReranker.js';
 import {ProviderSynthesizer} from '../retrieval/synthesisProvider/providerSynthesizer.js';
-import {enqueueRetrievalEmbeddingBackfillWithQueue} from '../retrieval/embedding/job.js';
+import {retrievalReindexRegistration} from '../retrieval/reindexJob.js';
 import {resolveProviderCommandStore} from '../providers/commands/store.js';
 import {executeSourceDispatch} from './sourceDispatchExecution.js';
 import {sourceRetrievalRegistry} from './retrievalAdapter.js';
@@ -44,8 +43,8 @@ function sourceObjectTypes(values:RetrievalObjectType[]|undefined):RetrievalObje
  * ownership, preview quota) and a single-attempt Job intent share one short
  * transaction; embedding, rewrite, rerank, synthesis and provider fetches run
  * in the Job outside any transaction, behind the Source dispatch start fence,
- * so an unknown outcome is never repeated. Reindex is DB-only: the projection
- * rebuild and its embedding backfill Job intent commit together.
+ * so an unknown outcome is never repeated. Reindex queues the rebuild of the
+ * projection (`retrieval/reindexJob.ts`).
  */
 export function sourceRetrievalRegistrations(config:ServerConfig,definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>):OperationRegistration[]{
   const request=(id:string):OperationRegistration=>({
@@ -68,17 +67,7 @@ export function sourceRetrievalRegistrations(config:ServerConfig,definitions:Rea
     request('source.retrieval.search.request'),
     request('source.retrieval.brief.request'),
     request('source.query.preview'),
-    {
-      definition:definitions.get('source.retrieval.reindex')!,
-      async resolve(_db,_raw,a){return {authority:`source_retrieval_reindex:${a.space_id}`,targets:{},resourceType:'space',resourceId:a.space_id};},
-      async authorize(db,_raw,a){if(!await isSpaceOwnerOrAdminIn(db,a.space_id,a.on_behalf_of_user_id!))throw hidden();},
-      async authorizeResult(db,raw,a){if((raw as {space_id:string}).space_id!==a.space_id||!await isSpaceOwnerOrAdminIn(db,a.space_id,a.on_behalf_of_user_id!))throw hidden();},
-      async execute(db,_raw,a){
-        const reindexed=await new RetrievalProjectionService(db,sourceRetrievalRegistry).reindexAll(a.space_id);
-        const backfill=await enqueueRetrievalEmbeddingBackfillWithQueue(new PgJobQueueRepository(db),{spaceId:a.space_id,userId:a.on_behalf_of_user_id!,trigger:'source_retrieval_reindex'});
-        return {id:a.space_id,space_id:a.space_id,reindexed,embedding_backfill_job_id:backfill.jobId};
-      },
-    },
+    retrievalReindexRegistration(definitions,'source'),
   ];
 }
 

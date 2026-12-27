@@ -8,12 +8,12 @@ import {registerAutomationsProjectIntegration} from '../src/modules/automations/
 import {scanPhdApplicationReminders} from '../src/modules/plugins/phdApplicationReminders.js';
 import { agentRolesModule } from '../src/modules/agentRoles/index.js';
 import { agentsModule } from '../src/modules/agents/index.js';
-import { projectFoldersModule } from '../src/modules/projectFolders/index.js';
+import { projectFoldersModule } from "../src/modules/projectFolders/routeModule.js";
 import { projectWorkModule } from '../src/modules/projectWork/index.js';
 import { agentAttentionModule } from '../src/modules/agentAttention/index.js';
 import { focusAreasModule } from '../src/modules/focusAreas/index.js';
-import { runtimeContextModule } from '../src/modules/runtimeContext/index.js';
-import { roomsModule } from '../src/modules/rooms/index.js';
+import { runtimeContextModule } from "../src/modules/runtimeContext/routeModule.js";
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { it, expect, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -22,6 +22,7 @@ import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import type { RainverPlugin } from '@rainver/protocol';
 import { useTestDatabase } from './support/testDatabase.js';
+import { serveBuiltWeb, signedInPerson } from './support/builtWeb.js';
 import { requireCurrentWebDist, webRoot } from './support/webDist.js';
 import { seedSpaceOwnerProject, seedMainlineRoomsForAllProjects, seedConversationMessages } from './support/domainSeeds.js';
 import { buildModuleServer } from './support/moduleServer.js';
@@ -31,7 +32,7 @@ import { pluginsModule } from '../src/modules/plugins/index.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { proposalsModule, __setProposalIdentityForTests } from '../src/modules/proposals/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { PluginHost } from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { BUILT_IN_PLUGINS } from '../src/modules/plugins/builtInPlugins.js';
 import { migrateOperationPlugin } from '../src/modules/plugins/operationMigrations.js';
 import { insertInitialNoteRevision } from '../src/modules/knowledge/noteRevisionService.js';
@@ -66,11 +67,13 @@ it('renders the Applications overview card, navigation entry and Area, and write
   });
   const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, PUBLIC_BASE_URL: `http://127.0.0.1:${port}` });
   const app = buildModuleServer(config, [projectsModule, activityModule, pluginsModule, systemActionsModule, proposalsModule, roomsModule, agentsModule, agentRolesModule, runtimeContextModule, projectFoldersModule, projectWorkModule, agentAttentionModule, focusAreasModule, tasksModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   registerAutomationsProjectIntegration();
   let signedInUser = user;
   __setAuthIdentityForTests(request => ({ spaceId: String(request.headers['x-rainver-space-id'] ?? request.headers['x-space-id'] ?? space), userId: signedInUser }));
   __setProposalIdentityForTests(() => ({ spaceId: space, userId: user }));
+  // This server has no Gmail module or live mailbox. The Gmail owner and grant contract runs in gmailApplicationUpdatesDb.
+  let gmailDigests: () => {status?: number; body: unknown} = () => ({body: {digests: []}});
   const api = await app.listen({ host: '127.0.0.1', port: 0 });
   const post = async (path: string, body: unknown) => {
     const r = await fetch(`${api}/api/v1/${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-space-id': space, 'idempotency-key': randomUUID() }, body: JSON.stringify(body) });
@@ -97,29 +100,22 @@ it('renders the Applications overview card, navigation entry and Area, and write
   const shots = process.env.APPLICATIONS_VISUAL_OUT ?? '/tmp/rainver-applications-visual';
   await mkdir(shots, { recursive: true });
   const base = `http://127.0.0.1:${port}`;
-  const { preview } = await import(pathToFileURL(join(webRoot, 'node_modules/vite/dist/node/index.js')).href);
   const { chromium } = await import(pathToFileURL(join(webRoot, 'node_modules/playwright-core/index.mjs')).href);
-  let webServer: Awaited<ReturnType<typeof preview>> | undefined;
+  let web: Awaited<ReturnType<typeof serveBuiltWeb>> | undefined;
   let browser: any;
   try {
-    webServer = await preview({ root: webRoot, configFile: false, preview: {
-      host: '127.0.0.1', port, strictPort: true,
-      proxy: { '/api': { target: api, changeOrigin: true, xfwd: true } },
-    } });
+    web = await serveBuiltWeb(port, api, {
+      ...signedInPerson(() => ({ userId: signedInUser, spaceId: space, spaceType: 'team', role: signedInUser === user ? 'owner' : 'member' })),
+      '/api/v1/sources/gmail/digests': () => gmailDigests(),
+    });
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
-    // The Gmail owner and grant contract runs in gmailApplicationUpdatesDb.
-    // This browser server has no Gmail module or live mailbox.
-    const gmailDigests = '**/api/v1/sources/gmail/digests*';
-    await page.route(gmailDigests, (route: any) => route.fulfill({json: {digests: []}}));
     // Full verification runs this browser beside the database suites.
     page.setDefaultTimeout(60000);
     page.setDefaultNavigationTimeout(60000);
     const pageErrors: string[] = [];
     page.on('pageerror', (e: Error) => { pageErrors.push(e.message); });
     page.on('response', async (r: any) => { if ((r.url().includes('/actions/plugin.phd_application') || r.url().includes('/actions/activity.archive')) && r.status() >= 400) console.error('Operation response', r.status(), await r.text()); });
-    await page.context().route('**/api/v1/me', (route: any) => route.fulfill({ json: { id: signedInUser, email: 'fixture@test.invalid', display_name: 'Fixture person', default_space_id: space, created_at: new Date().toISOString(), avatar_url: null, last_login_at: null } }));
-    await page.context().route('**/api/v1/me/spaces', (route: any) => route.fulfill({ json: [{ id: space, name: 'Test Space', type: 'team', role: signedInUser === user ? 'owner' : 'member', status: 'active' }] }));
     const prefs = async (locale: string, theme: string) => page.evaluate(([l, t]: string[]) => { localStorage.setItem('rainver:locale', l!); localStorage.setItem('rainver:theme', t!); }, [locale, theme]);
     await page.addInitScript(() => {
       if (!localStorage.getItem('rainver:locale')) localStorage.setItem('rainver:locale', 'en');
@@ -164,7 +160,8 @@ it('renders the Applications overview card, navigation entry and Area, and write
       await page.goto(pulse);
       const overview = page.getByRole('region', {name: copy.locale === 'en' ? 'PhD overview' : '博士申请概览', exact: true});
       const link = overview.getByRole('link', {name: copy.deadline}).first();
-      await link.scrollIntoViewIfNeeded();
+      // The overview may still redraw its rows as its reads arrive.
+      await expect.poll(() => link.scrollIntoViewIfNeeded().then(() => true, () => false), {timeout: 60_000}).toBe(true);
       await noOverflow();
       if (copy.width < 768) {
         const setupControls = overview.getByTestId('plugin-agent-setup').getByRole('button');
@@ -990,7 +987,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
       .and(factsOf().locator('input:enabled')).waitFor();
     await factsOf().getByRole('button', { name: 'Save', exact: true }).waitFor();
 
-    // Phone, light, Simplified Chinese: entry in the Project navigation, overview and Area.
+    // Phone, light, Simplified Chinese: entry in the Project's one row of tabs, overview and Area.
     await page.setViewportSize({ width: 390, height: 844 });
     await prefs('zh-CN', 'light');
     await page.goto(pulse);
@@ -998,7 +995,6 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await page.getByText('近期日程', { exact: true }).scrollIntoViewIfNeeded();
     await shoot('phone-overview-light-zh');
     await noOverflow();
-    await page.getByRole('button', { name: /^项目导航/ }).click();
     await nav('Project 导航').waitFor();
     await shoot('phone-parent-light-zh');
     await nav('Project 导航').click();
@@ -1327,19 +1323,18 @@ it('renders the Applications overview card, navigation entry and Area, and write
         channel: 'email', direction: 'inbound', summary: 'Email received', response: 'replied',
       });
     }
-    await page.unroute(gmailDigests);
     let mailState: 'paused' | 'failed' | 'empty' | 'historical' | 'review' = 'paused';
-    await page.route(gmailDigests, (route: any) => {
-      if (mailState === 'failed') return route.fulfill({status: 503, json: {error: {code: 'unavailable'}}});
-      return route.fulfill({json: {digests: signedInUser === user && mailState !== 'empty' ? [{
+    gmailDigests = () => {
+      if (mailState === 'failed') return {status: 503, body: {error: {code: 'unavailable'}}};
+      return {body: {digests: signedInUser === user && mailState !== 'empty' ? [{
         id: randomUUID(), connection_id: randomUUID(), project_id: project, project_name: 'PhD applications 2027',
         session_id: randomUUID(), agent_id: randomUUID(), kind: 'application', local_time: null, time_zone: null, status: mailState === 'paused' ? 'paused' : 'active',
         mail_items: {pending: 0, review: mailState === 'review' ? 1 : 0, failed: 7}, review_available: mailState === 'review' || undefined,
         covered_until: new Date().toISOString(), next_run_at: null, retry_at: null, last_delivered_at: null,
         failure_count: 1, last_error_code: mailState === 'paused' ? 'gmail_digest_reconfirm_required' : null,
         last_delivery: null, created_at: new Date().toISOString(),
-      }] : []}});
-    });
+      }] : []}};
+    };
     const phd = page.getByRole('region', {name: 'PhD overview', exact: true});
     const agenda = phd.getByRole('region', {name: 'Coming up', exact: true});
     // The day view holds every dated entry, Done ones and those already among Priorities included.
@@ -1456,7 +1451,8 @@ it('renders the Applications overview card, navigation entry and Area, and write
     expect(await recentReplies.getByRole('listitem').count()).toBe(5);
     expect(await recentReplies.getByRole('link').first().textContent()).toBe('Prof. Lin Fixture');
     await shoot('overview-action-waiting-reply-desktop');
-    await replyLink.scrollIntoViewIfNeeded();
+    // The list may be drawn again meanwhile; hovering scrolls to the link and, unlike a bare scroll, waits that out.
+    await replyLink.hover();
     await shoot('overview-reply-entry-desktop');
     await replyLink.click();
     const correspondence = page.locator(`#plugin-phd-application-contact-${reply.data.contact_id}`);
@@ -1529,10 +1525,9 @@ it('renders the Applications overview card, navigation entry and Area, and write
     // after midnight catches up the same way, and the entry opens the Calendar at the new day.
     const clockContext = await browser.newContext({viewport: {width: 1280, height: 900}, timezoneId: 'America/Los_Angeles', serviceWorkers: 'block'});
     try {
-      await clockContext.route('**/api/v1/me', (route: any) => route.fulfill({ json: { id: signedInUser, email: 'fixture@test.invalid', display_name: 'Fixture person', default_space_id: space, created_at: new Date().toISOString(), avatar_url: null, last_login_at: null } }));
       await clockContext.route('**/api/v1/me/spaces', (route: any) => route.fulfill({ json: [{ id: space, name: 'Test Space', type: 'personal', role: 'owner', status: 'active' }] }));
       await clockContext.route('**/api/v1/calendar/events*', (route: any) => route.fulfill({ json: { items: [], next_offset: null, next_cursor: null } }));
-      await clockContext.route(gmailDigests, (route: any) => route.fulfill({json: {digests: []}}));
+      await clockContext.route('**/api/v1/sources/gmail/digests*', (route: any) => route.fulfill({json: {digests: []}}));
       await clockContext.addInitScript(() => { localStorage.setItem('rainver:locale', 'en'); localStorage.setItem('rainver:theme', 'dark'); });
       const clockPage = await clockContext.newPage();
       clockPage.on('pageerror', (e: Error) => { pageErrors.push(e.message); });
@@ -1679,8 +1674,11 @@ it('renders the Applications overview card, navigation entry and Area, and write
     const ordinary = await post('actions/project.create', {name: 'Ordinary Project'});
     await post('actions/official_plugin.project_binding.bind', {plugin_id: plugin.id, project_id: ordinary.data.id});
     await page.goto(`${base}/spaces/${space}/projects/${ordinary.data.id}`);
-    await page.getByRole('link', {name: 'Applications', exact: true}).waitFor();
-    await page.getByRole('heading', {name: 'Overview', exact: true}).waitFor();
+    // A Project of another kind keeps its own tabs; the package's page is in the Project's menu.
+    await page.getByRole('navigation', {name: 'Project navigation'}).getByRole('link', {name: 'Overview', exact: true}).waitFor();
+    await page.getByTestId('project-menu').click();
+    await page.getByRole('menuitem', {name: 'Applications', exact: true}).waitFor();
+    await page.keyboard.press('Escape');
     expect(await page.getByRole('region', {name: 'PhD overview', exact: true}).count()).toBe(0);
     await noOverflow();
     await shoot('ordinary-bound-project');
@@ -1698,8 +1696,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     expect(pageErrors).toEqual([]);
   } finally {
     await browser?.close();
-    const httpServer = webServer?.httpServer;
-    if (httpServer) await new Promise<void>(resolve => httpServer.close(() => resolve()));
+    await web?.close();
     await app.close();
   }
 });

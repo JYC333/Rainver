@@ -3,6 +3,7 @@ import type {
   ProjectResearchQuestionRefinementResult,
   ProjectResearchWorkflow,
 } from '../../types/api'
+import { objectValue } from '../../lib/values'
 
 export interface ResearchSetupDraft {
   thread_id?: string
@@ -22,12 +23,6 @@ export interface ResearchSetupDraft {
     model_provider_id: string
     model_name: string
   }
-}
-
-function objectValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {}
 }
 
 function stringValue(value: unknown): string | null {

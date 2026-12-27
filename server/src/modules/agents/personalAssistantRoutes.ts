@@ -5,6 +5,7 @@ import { ConversationInputPartsSchema, INFORMATION_FOLLOW_PROPOSAL, PERSONAL_ASS
 import type { ServerConfig } from "../../config.js";
 import { readAccount } from "../systemActions/moduleReads.js";
 import { dbPool, HttpError, jsonBody, parseBody, resolvePerson, sendRouteError, withQueryableTransaction, withRepeatableRead } from "../routeUtils/common.js";
+import { withPersonalSendTransaction } from "./personalSendTransaction.js";
 import { personalBusy, pendingPersonal, sendPersonal } from "./personalConversationQueue.js";
 import { invitationNames, readRoster, ASSISTANT } from "./privateParticipants.js";
 import { PgSessionRepository } from "../sessions/repository.js";
@@ -188,13 +189,13 @@ export function registerPersonalAssistantRoutes(app: FastifyInstance, config: Se
       return { reply_id: session ? await sessions.latestPersonalAssistantReplyId(spaceId, session.id, person.userId) : null };
     } catch (error) { return sendRouteError(reply, error); }
   });
-  app.post(base + "/turns", async (request, reply) => {
+  app.post(base + "/turns", { config: { work: "critical" } }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     const person = await resolvePerson(config, request, reply);
     if (!person) return reply;
     try {
       const body = parseBody(turnBody, jsonBody(request));
-      const turn = await withQueryableTransaction(dbPool(config), tx => sendPersonal(tx,config,person.userId,body));
+      const turn = await withPersonalSendTransaction(dbPool(config), tx => sendPersonal(tx,config,person.userId,body));
       return reply.code(202).send(turn);
     } catch (error) { return sendRouteError(reply, error); }
   });

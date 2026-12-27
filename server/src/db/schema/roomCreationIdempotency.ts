@@ -1,5 +1,5 @@
 import { foreignKey, index, pgTable, timestamp, unique, varchar, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
-import { rooms } from "./rooms.js";
+import { rooms } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
 import { users } from "./auth.js";
 

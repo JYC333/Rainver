@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import type {FastifyInstance} from 'fastify';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {authModule} from '../src/modules/auth/index.js';
 import {hostsModule,PgHostRepository} from '../src/modules/hosts/index.js';

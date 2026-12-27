@@ -1,3 +1,5 @@
+import type {ConversationMergeMode,WorkspaceChangeView} from '@rainver/protocol'
+import {Select} from '../../components/ui/select'
 import {useEffect,useRef,useState} from 'react'
 import {callOperation,queryOperation,roomsApi,agentsApi} from '../../api/client'
 import {ApiRequestError,refusalCode} from '../../api/transport'
@@ -6,11 +8,14 @@ import {useConversationScope} from '../conversation/ConversationScope'
 import {useAppTranslation} from '../../i18n'
 import {errMsg} from '../../lib/utils'
 
-export function WorkspaceVerificationAction({integrationId,changeSetId,onRetried,label}:{integrationId?:string;changeSetId?:string;onRetried?:()=>void;label?:string}){
+export function WorkspaceVerificationAction({integrationId,changeSetId,onRetried,label,options}:{options?:WorkspaceChangeView['merge_options'];integrationId?:string;changeSetId?:string;onRetried?:()=>void;label?:string}){
  const {t}=useAppTranslation(),scope=useConversationScope(),[busy,setBusy]=useState(false),[sent,setSent]=useState<'queued'|'working'|'done'|null>(null),[error,setError]=useState<string|null>(null)
  const generation=useRef(0),command=useRef<{conversation:string;room:string|null;agent:string;message:string;key:string}|null>(null)
- const background=useRef<{revision:number;summary:string;key:string}|null>(null)
- useEffect(()=>{++generation.current;setBusy(false);setSent(null);setError(null);command.current=null;background.current=null;return()=>{++generation.current}},[integrationId,changeSetId,scope])
+ const [mode,setMode]=useState<ConversationMergeMode>()
+ const selected=options&&mode&&(mode==='quick'||options[mode])?mode:options?.default_mode
+ const inherited=options?.default_mode==='inherit'
+ const background=useRef<{mode?:ConversationMergeMode;revision:number;summary:string;key:string}|null>(null)
+ useEffect(()=>{++generation.current;setBusy(false);setSent(null);setError(null);setMode(undefined);command.current=null;background.current=null;return()=>{++generation.current}},[integrationId,changeSetId,scope])
  async function retry(){
   const current=generation.current,valid=()=>current===generation.current&&!scope.signal?.aborted
   const waitingReview=t('workspace_ui.execution.background_merge_waiting_review')
@@ -31,11 +36,11 @@ export function WorkspaceVerificationAction({integrationId,changeSetId,onRetried
       if(['integrated','no_changes'].includes(read.data.state)){setSent('done');onRetried?.();return}
       throw new Error(t('workspace_ui.execution.agent_verify_unavailable'))
      }
-     background.current={revision:read.data.revision,summary:t('workspace_ui.execution.background_merge_summary'),key:crypto.randomUUID()}
+     background.current={mode:selected==='inherit'?undefined:selected,revision:read.data.revision,summary:t('workspace_ui.execution.background_merge_summary'),key:crypto.randomUUID()}
     }
     const request=background.current
     const result=await callOperation('workspace.change.complete',{
-     change_set_id:changeSetId,expected_revision:request.revision,summary:request.summary,background:true,
+     change_set_id:changeSetId,expected_revision:request.revision,summary:request.summary,background:true,...(request.mode?{merge_mode:request.mode}:{}),
     },request.key,scope)
     if(!valid())return
     background.current=null
@@ -70,7 +75,17 @@ export function WorkspaceVerificationAction({integrationId,changeSetId,onRetried
   finally{if(valid())setBusy(false)}
  }
  return <div className="min-w-0 space-y-2">
+  <div className="flex flex-wrap items-center gap-1.5">
+  {options&&selected&&<Select size="sm" variant="ghost" className="w-auto" wrapLabels ariaLabel={t('workspace_ui.execution.merge_policy.this_merge')}
+   disabled={busy||sent!==null||Boolean(background.current)} value={selected} onChange={v=>setMode(v==='inherit'?undefined:v as ConversationMergeMode)}
+   options={[
+    ...(inherited?[{value:'inherit',label:t('workspace_ui.execution.merge_policy.folder_default')}]:[]),
+    {value:'quick',label:t('workspace_ui.execution.merge_policy.quick'),description:t('workspace_ui.execution.merge_policy.quick_hint')},
+    ...(['affected','full'] as const).filter(v=>options[v]).map(value=>({value,label:t(`workspace_ui.execution.merge_policy.${value}`)})),
+   ]}/>}
   <Button size="sm" variant="outline" disabled={busy||sent!==null} onClick={()=>void retry()}>{busy?t('workspace_ui.execution.agent_verify_busy'):label??t('workspace_ui.execution.agent_verify')}</Button>
+  </div>
+  {options?.after_merge&&selected!=='full'&&!sent&&<p className="text-xs text-muted-foreground">{t('workspace_ui.execution.merge_policy.after_hint')}</p>}
   {sent&&<p role="status" className="text-xs text-muted-foreground">{t(changeSetId&&sent!=='done'?'workspace_ui.execution.background_merge_queued':`workspace_ui.execution.agent_verify_${sent}`)}</p>}
   {error&&<p role="alert" className="text-sm text-destructive">{error}</p>}
  </div>

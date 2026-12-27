@@ -95,6 +95,7 @@ export async function collaborationTask(db: Queryable, container: Container, tas
           WHERE r.space_id = $1 AND r.agent_id = $6 AND r.status IN ('cancelling', 'cancelled')
             AND (g.id = $5 OR g.budget_json->>'container_group_id' = $5)
             AND r.updated_at >= $7::timestamptz
+            AND r.instructed_by_agent_id IS DISTINCT FROM r.agent_id
        ) AS coordinator_cancelled
        FROM tasks t WHERE t.space_id = $1 AND t.id = $2 AND t.project_id = $3 AND t.deleted_at IS NULL
        AND ${contentReadSql("task", "t", "$4")}
@@ -222,7 +223,8 @@ export async function collaborationLimits(db: Queryable, group: AgentRunGroupRec
   const config = container.collaboration;
   const {count, recent} = await collaborationProgress(db, container);
   const permitted = input.requesting_agent_id === config.coordinator_agent_id
-    && config.participant_agent_ids.includes(input.target_agent_id)
+    // The coordinator's own clone is the coordinator, not another participant.
+    && (config.participant_agent_ids.includes(input.target_agent_id) || input.target_agent_id === config.coordinator_agent_id)
     && await collaborationStopReason(db, container, recent) === null;
   const delegations = count + 1;
   if (persist && permitted) {

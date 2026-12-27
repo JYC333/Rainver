@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import fsPromises, { chmod, mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import fsPromises, { chmod, mkdir, mkdtemp, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -70,7 +71,7 @@ describe("BackupService lock handling", () => {
           "BACKUP_DATABASE_URL is required; refusing to create an archive without a database snapshot",
         ),
       );
-      await expect(pathExists(join(root, "backups"))).resolves.toBe(false);
+      expect(existsSync(join(root, "backups"))).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -106,58 +107,26 @@ describe("BackupService lock handling", () => {
     }
   });
 
-  it("removes stale lock files before pruning", async () => {
+  it("is not held up by a lock file that an earlier process or build left", async () => {
     const root = await mkdtemp(join(tmpdir(), "rainver-backup-lock-"));
     try {
-      const home = join(root, "home");
       const backupRoot = join(root, "backups");
-      await mkdir(home, { recursive: true });
-      await mkdir(backupRoot, { recursive: true });
-      const lockPath = join(backupRoot, ".backup.lock");
-      await writeFile(lockPath, "acquired_at=2020-01-01T00:00:00.000Z\n");
-
-      const service = new BackupService(
-        loadConfig({
-          RAINVER_HOME: home,
-          BACKUP_ROOT: backupRoot,
-          BACKUP_RETENTION_COUNT: "2",
-        }),
-      );
-
-      await expect(service.pruneOldBackups()).resolves.toEqual([]);
-      await expect(pathExists(lockPath)).resolves.toBe(false);
+      await mkdir(backupRoot);
+      const expired = join(backupRoot, "auto-20200101-000000.tar.gz");
+      for (const name of ["auto-20200101-000000.tar.gz", "auto-20200102-000000.tar.gz"]) await writeFile(join(backupRoot, name), "fixture");
+      await utimes(expired, new Date("2020-01-01"), new Date("2020-01-01"));
+      // The process of that number lives, and the file is new.
+      await writeFile(join(backupRoot, ".backup.lock"), `pid=${process.ppid} acquired_at=${new Date().toISOString()}\n`);
+      const service = new BackupService(loadConfig({ RAINVER_HOME: root, BACKUP_ROOT: backupRoot, BACKUP_RETENTION_COUNT: "1" }));
+      await expect(service.pruneOldBackups()).resolves.toEqual([expired]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it("clears a lock left by an earlier process that had this process's pid", async () => {
-    const root = await mkdtemp(join(tmpdir(), "rainver-backup-lock-"));
-    try {
-      const home = join(root, "home");
-      const backupRoot = join(root, "backups");
-      await mkdir(home, { recursive: true });
-      await mkdir(backupRoot, { recursive: true });
-      const lockPath = join(backupRoot, ".backup.lock");
-      // A container restart: the server is PID 1 again and finds its own pid.
-      await writeFile(lockPath, `pid=${process.pid} acquired_at=${new Date().toISOString()}\n`);
-
-      const service = new BackupService(
-        loadConfig({ RAINVER_HOME: home, BACKUP_ROOT: backupRoot, BACKUP_RETENTION_COUNT: "2" }),
-      );
-
-      await expect(service.pruneOldBackups()).resolves.toEqual([]);
-      await expect(pathExists(lockPath)).resolves.toBe(false);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it("prevents retention from displacing a lock still being acquired by a local backup", async () => {
+  it("keeps retention away until a backup of the same process has released the lock", async () => {
     const root = await mkdtemp(join(tmpdir(), "rainver-backup-concurrent-"));
     const backupRoot = join(root, "backups");
-    const bin = join(root, "bin");
-    const previousPath = process.env.PATH;
     let recordLock!: () => void;
     let resumeBackup!: () => void;
     const lockWritten = new Promise<void>((resolve) => { recordLock = resolve; });
@@ -167,16 +136,13 @@ describe("BackupService lock handling", () => {
     let backup: Promise<string> | undefined;
     try {
       await mkdir(backupRoot);
-      await mkdir(bin);
-      await writeFile(join(bin, "pg_dump"), "#!/bin/sh\nexit 42\n", { mode: 0o700 });
       for (const day of [1, 2]) {
         await writeFile(join(backupRoot, `auto-2020010${day}-000000.tar.gz`), "fixture");
       }
-      process.env.PATH = `${bin}:${previousPath ?? ""}`;
       const service = new BackupService(loadConfig({
         RAINVER_HOME: root,
         BACKUP_ROOT: backupRoot,
-        BACKUP_DATABASE_URL: "postgresql://fixture@127.0.0.1/fixture",
+        BACKUP_DATABASE_URL: "postgresql://fixture@127.0.0.1:1/fixture",
         BACKUP_RETENTION_COUNT: "1",
       }));
       fsPromises.open = async (...args: Parameters<typeof open>) => {
@@ -185,9 +151,9 @@ describe("BackupService lock handling", () => {
           pauseFirstLock = false;
           const close = handle.close.bind(handle);
           handle.close = async () => {
-            await close();
             recordLock();
             await continueBackup;
+            await close();
           };
         }
         return handle;
@@ -197,18 +163,16 @@ describe("BackupService lock handling", () => {
       const result = backup.catch((error: BackupError) => error.message);
       await Promise.race([
         lockWritten,
-        result.then(() => { throw new Error("Backup reached completion before the fixture observed its lock"); }),
+        result.then(() => { throw new Error("Backup released its lock before the fixture observed it"); }),
       ]);
       expect(await service.pruneOldBackups()).toEqual([]);
       resumeBackup();
-      await expect(result).resolves.toMatch(/pg_dump failed/);
+      await expect(result).resolves.toMatch(/The database could not be read/);
     } finally {
       fsPromises.open = open;
       syncBuiltinESMExports();
       resumeBackup();
       await backup?.catch(() => undefined);
-      if (previousPath === undefined) delete process.env.PATH;
-      else process.env.PATH = previousPath;
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -237,46 +201,11 @@ describe("BackupService lock handling", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
-
-  it("skips prune when another live process owns the lock", async () => {
-    const root = await mkdtemp(join(tmpdir(), "rainver-backup-lock-"));
-    try {
-      const home = join(root, "home");
-      const backupRoot = join(root, "backups");
-      await mkdir(home, { recursive: true });
-      await mkdir(backupRoot, { recursive: true });
-      const lockPath = join(backupRoot, ".backup.lock");
-      // The parent process stands in for another live owner.
-      await writeFile(lockPath, `pid=${process.ppid} acquired_at=${new Date().toISOString()}\n`);
-
-      const service = new BackupService(
-        loadConfig({
-          RAINVER_HOME: home,
-          BACKUP_ROOT: backupRoot,
-          BACKUP_RETENTION_COUNT: "2",
-        }),
-      );
-
-      await expect(service.pruneOldBackups()).resolves.toEqual([]);
-      await expect(pathExists(lockPath)).resolves.toBe(true);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
 });
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 describe("pg_dump invocation", () => {
   it("passes the whole connection through libpq variables, nothing secret on argv, no server secrets", async () => {
-    const { pgDump, pgDumpInvocation } = await import("../src/modules/backups/service.js");
+    const { pgDump, pgDumpInvocation } = await import("../src/modules/backups/pgDump.js");
     const bin = await mkdtemp(join(tmpdir(), "rainver-fake-pgdump-"));
     const record = join(bin, "record.json");
     // A synthetic pg_dump: records exactly what it was given, writes a dump file.
@@ -291,9 +220,9 @@ describe("pg_dump invocation", () => {
     delete process.env.PGSSLMODE;
     try {
       const url = "postgresql://backup%40ro:s3cr%2Ft@[::1]:6543/rain%20db?sslmode=verify-full&sslrootcert=%2Fcerts%2Froot.crt&application_name=backup";
-      await pgDump(url, join(bin, "out.dump"));
+      await pgDump(url, join(bin, "out.dump"), "00000003-0000001B-1");
       const seen = JSON.parse(await import("node:fs/promises").then((fs) => fs.readFile(record, "utf8"))) as { argv: string[]; env: Record<string, string> };
-      expect(seen.argv).toEqual(["--no-password", "-Fc", "--no-owner", "--no-acl", "-f", join(bin, "out.dump")]);
+      expect(seen.argv).toEqual(["--snapshot=00000003-0000001B-1", "--no-password", "-Fc", "--no-owner", "--no-acl", "-f", join(bin, "out.dump")]);
       expect(seen.argv.join(" ")).not.toMatch(/s3cr|postgres/);
       expect(seen.env).toMatchObject({
         PGHOST: "::1", PGPORT: "6543", PGUSER: "backup@ro", PGPASSWORD: "s3cr/t", PGDATABASE: "rain db",

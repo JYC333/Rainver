@@ -3,7 +3,7 @@ import { noteDelegationSpend } from "./collaborationReminder.js";
 import { stageScopedPrompt } from "../agents/scopedNoteContext.js";
 import { isChineseTitle } from "../proposals/continuationRegistry.js";
 import { AUTOMATIC_HANDOFF_WAIT_SCOPE } from "./autoHandoff.js";
-import {isolatedWorkspaceContract} from '../projectFolders/executionWorkspaces.js';
+import {isolatedWorkspaceContract} from '../projectFolders/workspaceContract.js';
 import { contractWorkspaceAccess } from "../runs/contractSnapshot.js";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool, type Pool, type PoolClient } from "../../db/pool.js";
@@ -12,6 +12,7 @@ import { currentAgentRunJobSql } from "../jobs/agentRunGeneration.js";
 import { withDbTransaction } from "../routeUtils/common.js";
 import { PgRunRepository, type RunRecord } from "../runs/repository.js";
 import { runOutputResult } from "../runs/orchestrationResults.js";
+import { lastLaunchInterruptedSql, runInterruption } from "../runs/runInterruption.js";
 import { RoomService } from "../rooms/service.js";
 import { agentOriginContinuation } from "../rooms/discussionService.js";
 import { delegationTaskIsTerminal } from "./collaborationBudgetRepository.js";
@@ -21,6 +22,8 @@ import { PgAgentGroupRepository, type RunDelegationRecord } from "./repository.j
 import { ROOM_DELEGATION_COMPLETION_RETRY_JOB } from "./delegationCompletionRetryJob.js";
 import { runAssignedTask, runAssignedTaskExcerpt } from "../runs/runAssignedTask.js";
 import { CONVERSATION_SERIALIZATION_WAIT_SCOPE } from "./waitScopes.js";
+import { waitAcceptsPersonInput } from "./waitInput.js";
+import { hostCanObserveWorkspace, OBSERVING_WORKSPACE_INSTRUCTION } from "./observingWait.js";
 import { handoffTurnOf } from "./sessionHandoff.js";
 import { settleDeferredRunLiveInputs, takeDeferredRunLiveInputs, type DeferredRunLiveInputs } from "../runs/liveInputService.js";
 import { admitAgentOriginRun, enqueueWhenTurnFree, isAgentOriginGroup } from "../rooms/quotaGate.js";
@@ -591,7 +594,7 @@ async function appendDelegationLifecycleEvent(input: {
   });
 }
 
-type InputSettlement = { run: RunRecord; inputs: DeferredRunLiveInputs };
+type InputSettlement = { run: RunRecord; inputs: DeferredRunLiveInputs & { woken?: boolean } };
 
 async function flushInputSettlements(runs: PgRunRepository, settlements: InputSettlement[]): Promise<void> {
   for (const { run, inputs } of settlements) {
@@ -697,25 +700,20 @@ async function queueWaitingDependencyRunIfReady(input: {
   const waiting = waitingForResultsFromRun(input.waitingRun);
   if (!waiting || waiting.depends_on_run_ids.length === 0) return;
   const dependencyRuns: RunRecord[] = [];
+  const wakeForPerson = () => wakeWaitingRunForPersonInput({ ...input, waiting });
   for (const runId of waiting.depends_on_run_ids) {
     const dependency = await input.runs.getRun(input.waitingRun.space_id, runId);
-    if (!dependency || !isTerminalRunStatus(dependency.status)) return;
+    if (!dependency) return;
+    if (!isTerminalRunStatus(dependency.status)) return wakeForPerson();
     if(isolatedWorkspaceContract(dependency.contract_snapshot_json)&&dependency.workspace_location_id){
       const owed=await input.db.query(`SELECT 1 FROM execution_workspace_runs b JOIN workspace_change_sets c ON c.id=b.change_set_id
         WHERE b.run_id=$1 AND b.space_id=$2 AND c.state IN ('ready','integrating') LIMIT 1`,[dependency.id,dependency.space_id]);
-      if(owed.rowCount)return;
+      if(owed.rowCount)return wakeForPerson();
     }
     dependencyRuns.push(dependency);
   }
-  const groupId = input.waitingRun.run_group_id;
-  if (!groupId) return;
-  const group = await input.groups.getGroup(input.waitingRun.space_id, groupId);
-  if (!group || group.status !== "active") return;
-  // A completion subgroup is held by its container's pause or stop as well;
-  // resuming the container re-evaluates it (`AgentGroupService.reevaluateParkedRuns`).
-  const containerId = group.budget_json?.container_group_id;
-  if (typeof containerId === "string" && containerId !== group.id
-    && (await input.groups.getGroup(group.space_id, containerId))?.status !== "active") return;
+  const group = await runnableGroupOf(input.groups, input.waitingRun);
+  if (!group) return;
 
   const parentMessageId = await input.groups.findTurnParentMessageIdForRun({
     space_id: group.space_id,
@@ -754,11 +752,12 @@ async function queueWaitingDependencyRunIfReady(input: {
       projectId: input.waitingRun.project_id ?? null, roomId: group.room_id ?? null })
     : { carried: [], refused: [] };
   if (!personInputs) return;
+  const unanswered = continuation ? await unansweredPersonInputs(input.db, input.waitingRun, waiting) : [];
   const prompt = handoffTurn || independent
     ? input.waitingRun.prompt ?? ""
     : serialized
       ? await serializedRecipientPrompt(input.db, input.waitingRun, replies, changes)
-      : await waitingContinuationPrompt(input.db, input.waitingRun, waiting, dependencyRuns, changes, personInputs.carried);
+      : await waitingContinuationPrompt(input.db, input.waitingRun, waiting, dependencyRuns, changes, [...unanswered, ...personInputs.carried]);
   const resumed = await input.runs.requeueWaitingDependencyRun({
     run_id: input.waitingRun.id,
     space_id: input.waitingRun.space_id,
@@ -826,7 +825,95 @@ async function queueWaitingDependencyRunIfReady(input: {
   await enqueueWhenTurnFree(input.db, { spaceId: resumed.space_id, runId: resumed.id, job });
 }
 
+/** The waiting Run's group while it may run: active, and its container's pause or stop does not hold it. */
+async function runnableGroupOf(groups: PgAgentGroupRepository, run: RunRecord) {
+  if (!run.run_group_id) return null;
+  const group = await groups.getGroup(run.space_id, run.run_group_id);
+  if (!group || group.status !== "active") return null;
+  // A completion subgroup is held by its container's pause or stop as well;
+  // resuming the container re-evaluates it (`AgentGroupService.reevaluateParkedRuns`).
+  const containerId = group.budget_json?.container_group_id;
+  if (typeof containerId === "string" && containerId !== group.id
+    && (await groups.getGroup(group.space_id, containerId))?.status !== "active") return null;
+  return group;
+}
+
+/** What a failed wake was for, in the order the person sent it. */
+async function unansweredPersonInputs(db: PoolClient, run: RunRecord, waiting: WaitingForResultsState): Promise<Array<{ message_id: string; content: string }>> {
+  if (waiting.unanswered_message_ids.length === 0) return [];
+  return (await db.query<{ message_id: string; content: string }>(
+    `SELECT id AS message_id, content FROM messages WHERE space_id = $1 AND session_id = $2 AND id = ANY($3::text[]) ORDER BY created_at, id`,
+    [run.space_id, run.session_id, waiting.unanswered_message_ids])).rows;
+}
+
+/**
+ * The Agents this Run waits for are still working and a person wrote to it:
+ * it takes the message now, read-only and beside them, and parks on the same
+ * results when that turn ends (`observingWait.ts`). A Host that cannot start it
+ * that way leaves the message for the resume with the results.
+ */
+async function wakeWaitingRunForPersonInput(input: Parameters<typeof queueWaitingDependencyRunIfReady>[0] & { waiting: WaitingForResultsState }): Promise<void> {
+  const { waitingRun, waiting, db } = input;
+  if (!waitAcceptsPersonInput(waitingRun)) return;
+  const group = await runnableGroupOf(input.groups, waitingRun);
+  if (!group || !await hostCanObserveWorkspace(db, waitingRun)) return;
+  const round = { round_id: waiting.round_id, depends_on_run_ids: waiting.depends_on_run_ids };
+  const inputs = await takeDeferredRunLiveInputs(db, { spaceId: waitingRun.space_id, runId: waitingRun.id, round,
+    projectId: waitingRun.project_id ?? null, roomId: group.room_id ?? null });
+  if (!inputs || inputs.carried.length === 0) return;
+  const messages = [...await unansweredPersonInputs(db, waitingRun, waiting), ...inputs.carried];
+  const delegated: RunRecord[] = [];
+  for (const runId of waiting.depends_on_run_ids) {
+    const run = await input.runs.getRun(waitingRun.space_id, runId);
+    if (run) delegated.push(run);
+  }
+  const resumed = await input.runs.requeueWaitingDependencyRun({
+    run_id: waitingRun.id, space_id: waitingRun.space_id, resumed_at: new Date().toISOString(), model_override_json: null,
+    prompt: await personWakePrompt(db, waitingRun, delegated, messages),
+    expected_wait: round, observe: { message_ids: messages.map(message => message.message_id) },
+  });
+  // Still leaving its last turn: the park's own reconciliation comes back here.
+  if (!resumed) return;
+  input.settlements.push({ run: resumed, inputs: { ...inputs, woken: true } });
+  await input.jobs.supersedeAgentRunJobs(resumed.space_id, resumed.id);
+  await input.groups.createMessage({
+    space_id: group.space_id, group_id: group.id, run_id: resumed.id,
+    parent_message_id: await input.groups.findTurnParentMessageIdForRun({ space_id: group.space_id, group_id: group.id, run_id: resumed.id }),
+    sender_actor_ref_json: { actor_type: "system", reason: "agent_wait_for_results_person_input" },
+    message_type: "system_event",
+    content: "Agent run woken for the person's message while its delegated Agents keep working.",
+    mentions_json: [{ agent_id: resumed.agent_id }],
+    metadata_json: { wait_for_results_run_id: resumed.id },
+  });
+  await enqueueWhenTurnFree(db, { spaceId: resumed.space_id, runId: resumed.id, job: {
+    user_id: group.manager_user_id, agent_id: resumed.agent_id, project_folder_id: resumed.project_folder_id ?? null,
+    payload: { run_id: resumed.id, run_group_id: resumed.run_group_id, root_run_id: resumed.root_run_id, parent_run_id: resumed.parent_run_id,
+      trigger_origin: "manual", resumed_waiting_for_results: true },
+  } });
+}
+
+async function personWakePrompt(db: PoolClient, run: RunRecord, delegated: readonly RunRecord[], messages: ReadonlyArray<{ content: string }>): Promise<string> {
+  const thread = recordValue(recordValue(run.model_override_json).host_thread);
+  const task = thread.runtime_session_id && recordValue(thread.runtime_session_launch).attempt_id ? null : runAssignedTask(run);
+  const lines: string[] = [];
+  for (const child of delegated) {
+    const assigned = runAssignedTaskExcerpt(child);
+    lines.push(`- ${stringValue(child.agent_name) ?? "Agent"} — run_id: ${child.id}, status: ${child.status}`
+      + (assigned ? `, task: ${await stageScopedPrompt(db, child.space_id, child.id, excerpt(assigned, 400))}` : ""));
+  }
+  return [
+    "The person wrote to you while you wait for the Agents you delegated to. Handle this now:",
+    messages.map((item, index) => messages.length > 1 ? `${index + 1}. ${item.content}` : item.content).join("\n"),
+    task ? `Original instruction:\n${run.delegation_id && run.parent_run_id ? await stageScopedPrompt(db, run.space_id, run.parent_run_id, task) : task}` : null,
+    `Your delegated Agents keep working:\n${lines.join("\n")}`,
+    OBSERVING_WORKSPACE_INSTRUCTION,
+    "Answer the person in your reply. If the message changes the work, pass the new requirement to the Agent doing it with agent.message_run; delegate again when it needs a different task. Stop an Agent with agent.cancel_run only when the person asks to stop it or its work no longer applies. Do not wait for results in order to answer.",
+    "End your turn when this is handled. Rainver then returns you to waiting and gives you the results, with write access, when they are ready.",
+  ].filter((part): part is string => part !== null).join("\n\n");
+}
+
 interface WaitingForResultsState {
+  unanswered_message_ids: string[];
   /** This wait as distinct from the Run's other ones; null for a wait parked before rounds were named. */
   round_id: string | null;
   scope: string | null;
@@ -849,6 +936,7 @@ function waitingForResultsFromRun(run: RunRecord): WaitingForResultsState | null
     resume_instruction: stringValue(waiting.resume_instruction),
     depends_on_run_ids: dependsOnRunIds,
     delivered_run_ids: stringArrayValue(waiting.delivered_run_ids),
+    unanswered_message_ids: stringArrayValue(waiting.unanswered_message_ids),
   };
 }
 
@@ -901,6 +989,32 @@ async function serializedRecipientPrompt(
   ].filter((part) => part.length > 0).join("\n\n");
 }
 
+/**
+ * Names the children a usage limit or a server restart interrupted for good.
+ * Their status reads like any other stop, and a coordinator that delegates the
+ * rest without naming the Run gives it to a session that has to read
+ * everything again (`resolveDelegatedContinuation`).
+ */
+async function interruptedChildrenNotice(db: PoolClient, waitingRun: RunRecord, children: readonly RunRecord[]): Promise<string | null> {
+  const candidates = children.filter((child) => child.parent_run_id === waitingRun.id
+    && ["cancelled", "failed", "orphaned"].includes(child.status) && runInterruption(child.model_override_json));
+  if (!candidates.length) return null;
+  const confirmed = new Set((await db.query<{ id: string }>(
+    `SELECT run.id FROM runs run WHERE run.space_id = $1 AND run.id = ANY($2::text[]) AND ${lastLaunchInterruptedSql("run")}`,
+    [waitingRun.space_id, candidates.map((child) => child.id)],
+  )).rows.map((row) => row.id));
+  const lines = candidates.flatMap((child) => {
+    const override = recordValue(child.model_override_json);
+    const field = override.delegated_write ? "continuation" : override.delegated_review ? "review" : null;
+    return field && confirmed.has(child.id)
+      ? [`- ${stringValue(child.agent_name) ?? "Agent"}: ${field}.previous_run_id = ${child.id}`] : [];
+  });
+  return lines.length ? [
+    "Interrupted by a usage limit or a server restart before finishing. If the authorized work still needs them, delegate the remainder to the same Agent and name the interrupted run, so it can continue in the session that already holds its work:",
+    ...lines,
+  ].join("\n") : null;
+}
+
 async function waitingContinuationPrompt(
   db: PoolClient,
   waitingRun: RunRecord,
@@ -930,6 +1044,7 @@ async function waitingContinuationPrompt(
         AND metadata_json#>>'{cli_usage,repeated_tool_sequences}' ~ '^[1-9][0-9]*$' LIMIT 1`,
     [waitingRun.space_id, children.map(child => child.id)],
   )).rows.length > 0;
+  const interrupted = await interruptedChildrenNotice(db, waitingRun, fresh);
   return [
     "Continue the paused room agent run using the completed agent results below.",
     "Use these results as available room context. Do not say the results are unavailable.",
@@ -948,6 +1063,7 @@ async function waitingContinuationPrompt(
     fresh.length > 0 && resultBudget(fresh.length).report < 2_000
       ? "Large batch. Use agent.wait_for_results with scope=run_ids for any missing detail." : null,
     fresh.length > 0 ? `Completed agent results:\n${await completedRunResultsBlock(db,fresh, changes)}` : null,
+    interrupted,
     earlier.length > 0
       ? [
           "Results already given to this run on an earlier resume (not repeated here; read one again with agent.wait_for_results, scope=run_ids):",

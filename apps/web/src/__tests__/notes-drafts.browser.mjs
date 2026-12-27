@@ -46,6 +46,8 @@ for (const surface of ['global', 'project']) {
       })
       const page = await context.newPage()
       page.setDefaultTimeout(15_000)
+      // The formatting bar carries the tools this checks. Without it they are in menus.
+      await page.addInitScript(() => localStorage.setItem('rainver:note-toolbar', 'shown'))
       const errors = []
       page.on('pageerror', error => errors.push(error.stack ?? error.message))
       const folder = surface === 'project' ? 'project-root' : 'inbox'
@@ -110,7 +112,7 @@ for (const surface of ['global', 'project']) {
           { id: space, name: 'Notes space', type: 'personal', role: 'owner' },
           { id: 'other-space', name: 'Other space', type: 'team', role: 'owner' },
         ]
-        else if (path === '/plugins/effective') data = { plugins: {} }
+        else if (path === '/me/plugins/effective') data = { spaces: [] }
         else if (path === '/projects') data = paged([project])
         else if (path === `/projects/${project.id}`) data = project
         else if (path === `/projects/${project.id}/overview`) data = { project, brief: null, attention: [] }
@@ -180,6 +182,7 @@ for (const surface of ['global', 'project']) {
           if (failRead) return route.fulfill({ status: 503, json: { detail: 'Read unavailable' } })
           data = route.request().headers()['x-rainver-space-id'] === space
             ? current : { ...current, space_id: 'other-space', title: 'Other space note' }
+          if (url.searchParams.get('body') === 'omit') data = { ...data, content_json: undefined, plain_text: undefined }
         } else if (!personal && path === '/knowledge/notes/note-1/relation-graph') {
           const nodes = Array.from({ length: 13 }, (_, i) => ({
             id: `relation-${i}`, kind: 'note', label: i === 0 ? destination.title : i === 1 ? outside.title : `Citing note ${i}`,
@@ -225,7 +228,7 @@ for (const surface of ['global', 'project']) {
             return route.fulfill({ status: 409, json: conflict })
           }
           Object.assign(changed, changes, { version: changed.version + 1 })
-          data = { status: 'succeeded', data: { id: changed.id, space_id: changed.space_id, version: changed.version } }
+          data = { status: 'succeeded', data: { id: changed.id, space_id: changed.space_id, version: changed.version, ...(changes.content_json && { stored_as_submitted: true }) } }
           receipts.set(key, data)
           if (loseReceipt) return route.abort()
 
@@ -241,7 +244,24 @@ for (const surface of ['global', 'project']) {
 
       const title = page.getByRole('textbox', { name: 'Note title', exact: true })
       const editor = page.locator('.rich-text-editor-surface:visible')
-      const search = page.getByRole(surface === 'global' ? 'searchbox' : 'textbox', { name: surface === 'global' ? 'Search titles and text' : 'Search notes', exact: true })
+      const search = page.getByRole(surface === 'global' ? 'searchbox' : 'textbox', { name: surface === 'global' ? 'Search all notes' : 'Search notes', exact: true })
+      // Knowledge Notes has a bar above the note; a Project's notes have one below it.
+      const bar = page.locator('[data-note-bar]')
+      const fromNoteMenu = async name => {
+        await bar.getByRole('button', { name: 'Note actions', exact: true }).click()
+        await page.getByRole('menuitem', { name }).click()
+      }
+      const openLinks = async count => {
+        if (surface === 'global') {
+          await bar.getByRole('button', { name: 'Side panel', exact: true }).click()
+          await page.getByRole('complementary', { name: 'Side panel' }).getByRole('button', { name: count ? 'Links ' + count : 'Links', exact: true }).click()
+        } else await page.getByRole('button', { name: 'Links ' + count, exact: true }).click()
+      }
+      const showsLinks = async count => {
+        if (surface !== 'global') return page.getByRole('button', { name: 'Links ' + count, exact: true }).waitFor()
+        await openLinks(count)
+        await bar.getByRole('button', { name: 'Side panel', exact: true }).click()
+      }
       const results = page.getByRole('region', { name: 'Note search results' })
       const review = page.getByRole('button', { name: 'View latest version' })
       const merge = page.getByRole('button', { name: 'Save merged draft' })
@@ -253,7 +273,6 @@ for (const surface of ['global', 'project']) {
         await page.goto(`${baseUrl}${prefix.slice(0, -'/notes'.length)}`)
         if (surface === 'project') {
           const nav = page.locator('[data-project-navigation]')
-          if (width < 1024) await nav.locator('button[aria-controls="project-navigation-items"]').click()
           const entry = nav.getByRole('link', { name: 'Notes', exact: true })
           await entry.waitFor()
           if (process.env.NOTES_SCREENSHOTS) {
@@ -262,14 +281,15 @@ for (const surface of ['global', 'project']) {
           await entry.click()
         }
         await page.waitForURL(`${baseUrl}${prefix}`)
+        if (personal && width < 768) await page.getByRole('button', { name: 'All notes', exact: true }).click()
         await page.getByRole('button', { name: /^Original note\b/ }).first().click()
         await page.waitForURL(noteUrl('note-1'))
         await title.waitFor()
-        await page.getByRole('button', { name: /^Backlinks/ }).click()
+        if (personal) await fromNoteMenu(/^Backlinks 2$/)
+        else await page.getByRole('button', { name: /^Backlinks/ }).click()
         const backlinks = page.getByRole('region', { name: 'Backlinks', exact: true })
         const backlink = backlinks.getByRole('link', { name: destination.title, exact: true })
         await backlink.waitFor()
-        if (personal) await page.getByRole('button', { name: 'Backlinks 2', exact: true }).waitFor()
         assert.equal(await backlink.getAttribute('href'), destinationPath)
         assert.equal(await backlinks.getByRole('link', { name: outside.title, exact: true }).getAttribute('href'), outsidePath)
         if (width >= 768) {
@@ -295,7 +315,8 @@ for (const surface of ['global', 'project']) {
         assert.deepEqual(await paragraph.boundingBox(), bounds)
         await page.goBack()
         await page.waitForURL(noteUrl('note-1'))
-        await page.getByRole('button', { name: 'Relations', exact: true }).click()
+        if (personal) await fromNoteMenu('Relations')
+        else await page.getByRole('button', { name: 'Relations', exact: true }).click()
         const relationCanvas = page.getByTestId('graph-canvas').locator('canvas').first()
         await relationCanvas.waitFor()
         assert.ok((await relationCanvas.boundingBox()).width > 180)
@@ -323,7 +344,8 @@ for (const surface of ['global', 'project']) {
         assert.equal(await graphLink(outside.title).getAttribute('href'), personal ? sourcePath(outside) : outsidePath)
         await page.keyboard.press('Escape')
         await relation.waitFor({ state: 'hidden' })
-        await page.getByRole('button', { name: 'Relations', exact: true }).click()
+        if (personal) await fromNoteMenu('Relations')
+        else await page.getByRole('button', { name: 'Relations', exact: true }).click()
         await relation.press('Enter')
         if (personal) {
           await page.waitForURL(noteUrl(destination.id))
@@ -342,7 +364,9 @@ for (const surface of ['global', 'project']) {
         await page.goto(noteUrl('note-1'))
         await title.waitFor()
         if (width < 768) await page.getByRole('button', { name: surface === 'global' ? 'Browse' : 'Search notes', exact: true }).click()
+        if (personal && width < 768) await page.getByRole('button', { name: 'Back to folders', exact: true }).click()
         await search.fill('Research')
+        if (personal && width < 768) await page.getByRole('button', { name: 'Show results', exact: true }).click()
         const match = results.getByRole('button', { name: /^Research destination/ })
         await match.waitFor()
         assert.equal(await title.isVisible(), width >= 768)
@@ -405,7 +429,7 @@ for (const surface of ['global', 'project']) {
         await page.getByText('Remote body three', { exact: true }).waitFor()
         await editor.fill('Draft body and remote three')
         await merge.click()
-        await page.locator('.note-layout:visible').getByText('Saved', { exact: true }).waitFor()
+        await page.locator('[data-notes-workspace]').getByText('Saved', { exact: true }).filter({ visible: true }).waitFor()
         assert.deepEqual(expectedVersions, [1, 2, 3])
         await page.reload()
         await title.waitFor()
@@ -413,7 +437,8 @@ for (const surface of ['global', 'project']) {
         assert.equal(await editor.innerText(), 'Draft body and remote three')
         assert.equal(await recovered.count(), 0)
         // Keep the restore request open past the autosave deadline.
-        await page.getByRole('button', { name: 'History', exact: true }).click()
+        if (personal) await fromNoteMenu('History')
+        else await page.getByRole('button', { name: 'History', exact: true }).click()
         const restore = page.getByRole('button', { name: 'Restore', exact: true })
         await restore.waitFor()
         let releaseRestore
@@ -438,7 +463,8 @@ for (const surface of ['global', 'project']) {
         await page.waitForFunction(() => document.querySelector('[aria-label="Note title"]').value === 'Remote title 6')
         assert.equal(await review.count(), 0)
         await restore.waitFor()
-        await page.getByRole('button', { name: 'Close History panel', exact: true }).click()
+        if (personal) await bar.getByRole('button', { name: 'Side panel', exact: true }).click()
+        else await page.getByRole('button', { name: 'Close History panel', exact: true }).click()
 
         // Exercise both an acknowledged write with a failed GET and a lost
         // write response. Reload must identify the committed snapshot.
@@ -454,7 +480,7 @@ for (const surface of ['global', 'project']) {
             await page.screenshot({ path: `${process.env.NOTES_SCREENSHOTS}/project-save-retry-${width}.png` })
           }
           await retrySave.click()
-          await page.locator('.note-layout:visible').getByText('Saved', { exact: true }).waitFor()
+          await page.locator('[data-notes-workspace]').getByText('Saved', { exact: true }).filter({ visible: true }).waitFor()
         } else if (surface === 'project') {
           await page.goto(noteUrl('note-2'))
           await title.waitFor()
@@ -553,7 +579,7 @@ for (const surface of ['global', 'project']) {
           await page.keyboard.press('Enter')
         }
         await editor.locator(`a[href="/spaces/${space}/knowledge/notes/${destination.id}"]`).waitFor()
-        await page.getByRole('button', { name: 'Links 1', exact: true }).waitFor()
+        await showsLinks(1)
         await editor.press('End')
         await page.keyboard.insertText(' ((研究 方法')
         await sourceChoice.waitFor()
@@ -595,8 +621,8 @@ for (const surface of ['global', 'project']) {
           await page.keyboard.press('Enter')
         }
         await editor.locator('[data-note-block-preview]').getByText('研究 方法与结果').waitFor()
-        await page.getByRole('button', { name: 'Links 2', exact: true }).waitFor()
-        await page.locator('.note-layout:visible').getByText('Saved', { exact: true }).waitFor()
+        await showsLinks(2)
+        await page.locator('[data-notes-workspace]').getByText('Saved', { exact: true }).filter({ visible: true }).waitFor()
         if (personal) {
           assert.deepEqual(savedPointers().map(row => row.pointer), [null, 'methods'].map(sourceBlockId => ({
             noteId: destination.id, spaceId: space, sourceBlockId, version: null,
@@ -625,7 +651,7 @@ for (const surface of ['global', 'project']) {
         const noteLink = editor.getByRole('link', { name: personal ? destination.title + ' · Notes space' : destination.title, exact: true })
         const blockLink = editor.getByRole('link', { name: '研究 方法与结果' })
         const hoverCard = page.locator('[data-note-link-preview]')
-        await page.getByRole('button', { name: 'Links 2', exact: true }).click()
+        await openLinks(2)
         const linksPanel = page.getByRole('region', { name: 'Links', exact: true })
         assert.equal(await linksPanel.getByRole('link').count(), 2)
         if (personal) assert.deepEqual(await linksPanel.getByRole('link').evaluateAll(links => links.map(a => a.getAttribute('href'))),
@@ -636,7 +662,8 @@ for (const surface of ['global', 'project']) {
           const beside = page.getByRole('complementary', { name: 'Source', exact: true })
           await beside.getByText(/Second body/).waitFor()
           await beside.getByRole('button', { name: 'Close panel' }).click()
-        } else await page.keyboard.press('Escape')
+        } else if (personal) await bar.getByRole('button', { name: 'Side panel', exact: true }).click()
+        else await page.keyboard.press('Escape')
         await linksPanel.waitFor({ state: 'hidden' })
         await noteLink.hover()
         const grip = page.locator('[data-branch-handle] button')
@@ -704,7 +731,6 @@ for (const surface of ['global', 'project']) {
         await page.waitForURL(`**${prefix}/${destination.id}#note-block-methods`)
         await editor.locator('p.note-block-highlight').filter({ hasText: '研究 方法与结果' }).waitFor()
         if (personal) {
-          await page.getByRole('button', { name: 'Backlinks 1', exact: true }).waitFor()
           const citingBlock = current.content_json.content[0].attrs.blockId
           assert.ok(citingBlock)
           assert.equal(await backlinks.getByRole('link', { name: current.title, exact: true }).getAttribute('href'),
@@ -718,7 +744,7 @@ for (const surface of ['global', 'project']) {
         await page.goto(hostUrl)
         await noteLink.waitFor()
         await editor.evaluate(element => element.editor.commands.clearContent())
-        await page.getByRole('button', { name: 'Links 0', exact: true }).waitFor()
+        await showsLinks(0)
 
         for (const trigger of ['/', '／', '、']) {
           await editor.fill('')
@@ -732,7 +758,7 @@ for (const surface of ['global', 'project']) {
               label.selectNodeContents(button.querySelector('span'))
               return { top, bottom, left, right, text: label.getBoundingClientRect().left }
             }))
-            assert.equal(rows.length, 10)
+            assert.equal(rows.length, 22)
             for (const [i, row] of rows.entries()) {
               assert.ok(!i || row.top >= rows[i - 1].bottom, 'Each command has its own row')
               assert.equal(row.left, rows[0].left)
@@ -844,7 +870,8 @@ for (const surface of ['global', 'project']) {
         const back = page.getByRole('button', { name: 'Back to previous position' })
         async function jumpFromScrolledPosition(heading) {
           await pane.evaluate(element => { element.scrollTop = 350 })
-          await outline.click()
+          // A pointer would first bring the button into view, which scrolls the note to where the strip ends on a phone.
+          await outline.dispatchEvent('click')
           const previousTop = await pane.evaluate(element => {
             if (element.scrollHeight - element.clientHeight <= 700 || element.scrollTop <= 0) {
               throw new Error('Outline fixture must have a scrollable pane and a nonzero starting position')
@@ -868,7 +895,7 @@ for (const surface of ['global', 'project']) {
         await read.click()
         assert.equal(await editor.getAttribute('contenteditable'), 'false')
         assert.equal(await insert.count(), 0)
-        await page.locator('.note-layout:visible').getByText('Saved', { exact: true }).waitFor()
+        await page.locator('[data-notes-workspace]').getByText('Saved', { exact: true }).filter({ visible: true }).waitFor()
         const exportButton = page.getByRole('button', { name: 'Export saved HTML' })
         const downloadEvent = page.waitForEvent('download')
         await exportButton.click()
@@ -1028,7 +1055,7 @@ for (const surface of ['global', 'project']) {
           assert.ok(Math.min(Math.abs(cursor.top - menu.y - menu.height), Math.abs(menu.y - cursor.bottom)) < 15)
 
           if (surface === 'project') {
-            const saved = page.locator('.note-layout:visible').getByText('Saved', { exact: true })
+            const saved = page.locator('[data-notes-workspace]').getByText('Saved', { exact: true }).filter({ visible: true })
             await page.keyboard.press('Escape')
             await page.keyboard.press('Control+s')
             await saved.waitFor()
@@ -1076,6 +1103,7 @@ for (const width of [1440, 390]) {
       serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'],
     })
     const page = await context.newPage()
+    await page.addInitScript(() => localStorage.setItem('rainver:note-toolbar', 'shown'))
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
     const source = note('embed-source', 'Source note', 'Current source block', 'inbox')
@@ -1103,8 +1131,8 @@ for (const width of [1440, 390]) {
             { id: 'other-space', name: 'Other space', type: 'team', role: 'owner' },
           ]
           break
-        case '/plugins/effective':
-          data = { plugins: {} }
+        case '/me/plugins/effective':
+          data = { spaces: [] }
           break
         case '/notes/collections':
           data = folders
@@ -1213,7 +1241,7 @@ for (const width of [1440, 390]) {
       await page.waitForFunction(() => Array.from(document.querySelectorAll('[data-note-block-preview]')).filter(el => el.getClientRects().length).length === 2)
       await page.getByRole('button', { name: 'Read', exact: true }).click()
       await previews.getByText('Historical source block', { exact: true }).waitFor()
-      await page.locator('.note-layout:visible').getByText('Saved', { exact: true }).waitFor()
+      await page.locator('[data-notes-workspace]').getByText('Saved', { exact: true }).filter({ visible: true }).waitFor()
       await page.reload()
       await previews.getByText('Current source block', { exact: true }).waitFor()
       await previews.getByText('Historical source block', { exact: true }).waitFor()
@@ -1243,7 +1271,7 @@ for (const width of [1440, 390]) {
       await editor().press('Control+v')
       await previews.getByText('Current source block', { exact: true }).waitFor()
       await previews.getByText('Historical source block', { exact: true }).waitFor()
-      await page.locator('.note-layout:visible').getByText('Saved', { exact: true }).waitFor()
+      await page.locator('[data-notes-workspace]').getByText('Saved', { exact: true }).filter({ visible: true }).waitFor()
       const pasted = savedDocs.at(-1).content.filter(node => node.type === 'noteBlockReference')
       assert.deepEqual(pasted.map(({ attrs: { noteId, sourceBlockId, version } }) => ({ noteId, sourceBlockId, version })),
         embeds.map(({ attrs: { noteId, sourceBlockId, version } }) => ({ noteId, sourceBlockId, version })))
@@ -1338,6 +1366,7 @@ for (const width of [1280, 390]) {
     await page.addInitScript(phone => {
       localStorage.setItem('rainver:locale', phone ? 'zh-CN' : 'en')
       localStorage.setItem('rainver:theme', phone ? 'light' : 'dark')
+      localStorage.setItem('rainver:note-toolbar', 'shown')
       localStorage.setItem('rainver:note-stars:writer', '["team-note"]')
     }, mobile)
     const shot = async label => {
@@ -1466,7 +1495,7 @@ for (const width of [1280, 390]) {
         data = documents.get(path.split('/').at(-1))
         if (!data || header !== data.space_id || (revoked && header === team)) return route.fulfill({ status: 404, json: {} })
         data = { ...data, current_user_can_edit: !readOnly }
-      } else if (path === '/plugins/effective') data = { plugins: {} }
+      } else if (path === '/me/plugins/effective') data = { spaces: [] }
       else if (path === '/knowledge/summary') data = {
         notes: { active: 1, total: 1, archived: 0 }, wiki: { active: 0 }, sources: { total: 0 },
       }
@@ -1479,7 +1508,7 @@ for (const width of [1280, 390]) {
     const browse = page.getByRole('button', { name: mobile ? '浏览' : 'Browse', exact: true })
     const title = page.getByRole('textbox', { name: mobile ? '笔记标题' : 'Note title', exact: true })
     const editor = page.locator('.rich-text-editor-surface:visible')
-    const row = text => page.getByRole('button', { name: new RegExp(`^${text}\\b.*(?:Rainver|Personal)`) })
+    const row = text => page.getByRole('region', { name: mobile ? '笔记搜索结果' : 'Note search results' }).getByRole('button', { name: new RegExp(`^${text}\\b(?! 的操作)`) })
     try {
       await page.goto(`${baseUrl}/spaces/${space}/knowledge/home`)
       await page.getByRole('button', { name: /^(Switch Space|切换空间)$/i }).waitFor()
@@ -1488,28 +1517,37 @@ for (const width of [1280, 390]) {
       assert.equal(await page.getByRole('menuitem', { name: /^(My notes|我的笔记)$/ }).count(), 0)
       await shot('entry')
       await page.getByRole('menuitem', { name: mobile ? '笔记' : 'Notes', exact: true }).click()
-      await row('Design notebook').waitFor()
+      // One Space's address lists that Space only; the address without a Space lists all of them.
+      const scope = name => page.getByRole('complementary', { name: mobile ? '浏览笔记' : 'Browse notes' }).getByRole('button', { name, exact: true })
+      const places = page.getByRole('button', { name: mobile ? '返回文件夹' : 'Back to folders', exact: true })
+      // On a phone the places come first, and the list is in one of them.
+      const go = async name => { await places.or(scope(name)).filter({ visible: true }).first().waitFor(); if (await places.isVisible()) await places.click(); await scope(name).click() }
+      if (mobile) await go('全部笔记')
+      await row('Idea pool').waitFor()
+      assert.equal(await row('Design notebook').count(), 0)
       await page.evaluate(() => sessionStorage.setItem('rainver:notes-tabs:workbench:writer', '["team/team-note"]'))
       teamReads.length = 0
       await page.goto(baseUrl + '/my-notes')
-      await page.waitForURL(`**/spaces/${space}/knowledge/notes`)
+      await page.waitForURL(baseUrl + '/knowledge/notes')
+      if (mobile) await go('全部笔记')
       await row('Design notebook').waitFor()
-      assert.equal(await page.getByRole('button', { name: /^(Switch Space|切换空间)$/i }).count(), 0)
-      await page.getByRole('button', { name: mobile ? '收藏' : 'Favorites', exact: true }).click()
+      await page.getByRole('button', { name: /^(Switch Space|切换空间)$/i }).waitFor()
+      await go(mobile ? '收藏' : 'Favorites')
       await row('Design notebook').waitFor()
       await row('Idea pool').waitFor({ state: 'hidden' })
       assert.ok(mutations.some(entry => entry.input.kind === 'import_favorites' && !entry.header))
-      await page.getByRole('button', { name: mobile ? '全部笔记' : 'All notes', exact: true }).click()
+      await go(mobile ? '全部笔记' : 'All notes')
       await row('Idea pool').waitFor()
       assert.deepEqual(teamReads, [])
       assert.equal(await page.getByText('Team drafts').count(), 0)
       const dialog = page.getByRole('dialog')
-      await page.getByRole('button', { name: mobile ? '管理来源目录' : 'Manage source folders' }).click()
+      await page.getByRole('button', { name: mobile ? '更多笔记操作' : 'More note actions' }).click()
+      await page.getByRole('menuitem', { name: mobile ? '管理来源文件夹' : 'Manage source folders' }).click()
       await dialog.getByRole('button', { name: mobile ? '按 Space 筛选' : 'Filter by Space' }).click()
       await page.getByRole('option', { name: 'Rainver' }).click()
       await dialog.locator('button[aria-haspopup="listbox"]').nth(1).click()
       await page.getByRole('option', { name: 'Team drafts' }).click()
-      await dialog.getByRole('button', { name: mobile ? '隐藏目录' : 'Hide folder' }).waitFor()
+      await dialog.getByRole('button', { name: mobile ? '隐藏文件夹' : 'Hide folder' }).waitFor()
       await dialog.locator('button[aria-haspopup="listbox"]').last().click()
       await page.getByRole('option', { name: 'Projects', exact: true }).waitFor()
       assert.equal(await page.getByRole('option', { name: /Hidden shelf/ }).count(), 0)
@@ -1532,14 +1570,14 @@ for (const width of [1280, 390]) {
       }
       if (mobile) {
         await page.getByRole('button', { name: 'Design notebook 的操作' }).click()
-        await page.getByRole('menuitem', { name: '添加到个人目录' }).click()
+        await page.getByRole('menuitem', { name: '添加到个人文件夹' }).click()
         await page.getByRole('menuitem', { name: 'Collections', exact: true }).click()
-      } else await row('Design notebook').dragTo(page.getByRole('button', { name: 'Collections', exact: true }))
-      await page.getByRole('button', { name: 'Collections', exact: true }).click()
+      } else await row('Design notebook').dragTo(scope('Collections'))
+      await go('Collections')
       await row('Design notebook').waitFor()
       assert.ok(links.has(original.id))
       assert.equal(original.placements[0].collection_id, 'project-root')
-      await page.getByRole('button', { name: mobile ? '全部笔记' : 'All notes', exact: true }).click()
+      await go(mobile ? '全部笔记' : 'All notes')
       await row('Design notebook').click()
       await page.waitForURL('**/spaces/team/knowledge/notes/team-note')
       const line = editor.getByText('Work line 25', { exact: true })
@@ -1552,7 +1590,8 @@ for (const width of [1280, 390]) {
         await editor.getByText('Local ideas').waitFor()
         await page.getByRole('tab', { name: 'Design notebook', exact: true }).click()
         await editor.getByText('Work line 25', { exact: true }).waitFor()
-        assert.ok(Math.abs((await line.boundingBox()).y - before.y) < 24)
+        // The second open note brought the row of tabs with it.
+        assert.ok(Math.abs((await line.boundingBox()).y - before.y) < 24 + (await page.getByRole('tablist').boundingBox()).height)
         await page.keyboard.insertText(' preserved')
         await editor.getByText('Work line 25 preserved', { exact: true }).waitFor()
       }
@@ -1583,15 +1622,16 @@ for (const width of [1280, 390]) {
         await body.press('Control+v')
         await previews.nth(3).waitFor()
         await body.press('Control+s')
-        await page.locator('.note-layout:visible').getByText('Saved', { exact: true }).waitFor()
+        await page.locator('[data-notes-workspace]').getByText('Saved', { exact: true }).filter({ visible: true }).waitFor()
         const pasted = documents.get('idea').content_json.content.flatMap(node => node.content ?? []).filter(node => node.type === 'notePointer')
         assert.deepEqual(pasted, pointers)
       }
       assert.equal(fullGraphs, 0)
       await shot('workbench')
       if (!mobile) {
-        const chip = page.getByRole('button', { name: /^Links 4$/ })
+        const chip = page.getByRole('button', { name: 'Side panel', exact: true })
         await chip.click()
+        await page.getByRole('button', { name: 'Links 4', exact: true }).click()
         const panel = page.getByRole('region', { name: 'Links', exact: true })
         assert.equal(await panel.getByRole('link').count(), 4)
         citationError = true
@@ -1609,7 +1649,7 @@ for (const width of [1280, 390]) {
       await page.getByRole('dialog').getByText(/Rainver/).waitFor()
       await page.getByRole('dialog').getByRole('button', { name: mobile ? '将原笔记移入回收站' : 'Move original to trash' }).click()
       await row('Design revised').waitFor({ state: 'hidden' })
-      await page.getByRole('button', { name: mobile ? '回收站' : 'Trash', exact: true }).click()
+      await go(mobile ? '回收站' : 'Trash')
       await row('Design revised').waitFor()
       revoked = true
       await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
@@ -1617,10 +1657,10 @@ for (const width of [1280, 390]) {
       await page.getByRole('tab', { name: 'Design revised', exact: true }).waitFor({ state: 'hidden' })
       assert.deepEqual(teamReads.slice(beforeBackground), [])
       assert.ok(readHeaders.length && readHeaders.every(header => header === undefined))
-      await page.getByRole('button', { name: 'Collections', exact: true }).click()
+      await go('Collections')
       const filed = page.waitForResponse(response => response.url().endsWith('/me/notes/organizer') &&
         response.request().method() === 'PATCH' && response.request().postDataJSON()?.note?.id === 'new-note')
-      await page.getByRole('button', { name: mobile ? '新建私有笔记' : 'New private note' }).click()
+      await page.getByRole('button', { name: mobile ? '新建' : 'New', exact: true }).click()
       await page.waitForURL('**/spaces/notes-space/knowledge/notes/new-note')
       await filed
       assert.ok(links.has('new-note'))

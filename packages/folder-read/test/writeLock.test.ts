@@ -49,7 +49,7 @@ function child(body: string, args: string[] = [], slowTakeover = false): ChildPr
     const [key, log] = process.argv.slice(1);
     ${body}
   `;
-  return spawn(process.execPath, ["--experimental-transform-types", "--no-warnings", "--input-type=module", "-e", script, ...args], {
+  return spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", script, ...args], {
     stdio: ["pipe", "pipe", "pipe"],
   });
 }

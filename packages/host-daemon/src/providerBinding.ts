@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { link as link_, lstat, mkdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { isAntigravityLogin, linkAntigravityLogin } from "./antigravityLogin.js";
 import type { ProviderBindingFrame } from "./execution.js";
 
 /** Replaced with the absolute profile directory when files are written. */
@@ -260,6 +261,8 @@ export async function materializeProviderBinding(
       loginHome ? resolveInsideProfile(resolve(loginHome), file) : null,
       log,
     );
+  } else if (login && isAntigravityLogin(login)) {
+    if (loginHome) await linkAntigravityLogin(root, resolve(loginHome), linkOrHardLink, log);
   } else if (login && !login.shared_credential_env) await linkLoginCredential(root, login, loginHome, log);
 
   for (const file of binding.files) {

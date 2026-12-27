@@ -1,6 +1,7 @@
+import { noteAgentReadableIds } from "../../access/noteAgentPrivacy.js";
 import { createHash, randomUUID } from "node:crypto";
 import { RetrievalEmbeddingStore } from "../index.js";
-import type { EmbeddingPolicyGeneration } from "../embeddingStore.js";
+import type { EmbeddingPolicyGeneration, PendingChunk } from "../embeddingStore.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import {
   EMBED_CLAIM_TTL_MS,
@@ -8,6 +9,7 @@ import {
   EMBED_MAX_ATTEMPTS,
   DEFAULT_EMBED_BATCH,
 } from "./config.js";
+import type { RetrievalObjectRef } from "../types.js";
 import { retrievalEgressAllowed, type RetrievalEgressPolicy } from "../egress/egressPolicy.js";
 import {
   loadSourcePolicySnapshots,
@@ -63,7 +65,11 @@ export class RetrievalEmbeddingBackfillService {
 
   async backfillSpace(
     spaceId: string,
-    opts: { batchLimit?: number; embeddingDimensions?: number; externalEgressEnabled?: boolean } = {},
+    opts: {
+      batchLimit?: number; embeddingDimensions?: number; externalEgressEnabled?: boolean;
+      /** Embed only the chunks of these objects; without it, whatever the Space has no vector for. */
+      objects?: readonly RetrievalObjectRef[] | null;
+    } = {},
   ): Promise<BackfillResult> {
     const embeddingDimensions = opts.embeddingDimensions ?? DEFAULT_EMBED_DIMENSIONS;
     // If the space disables external egress, embedding (which sends chunk text
@@ -85,10 +91,29 @@ export class RetrievalEmbeddingBackfillService {
       staleBefore,
       EMBED_MAX_ATTEMPTS,
       policyGeneration,
+      opts.objects,
     );
+    // Whatever fails from here on gives the chunks back, rather than holding them until the claim ends.
+    try {
+      return await this.embedClaimed(store, { spaceId, claimId, pending, embeddingDimensions, egressPolicy, policyGeneration });
+    } catch (error) {
+      await this.releaseClaimAfterFailure(store, spaceId, claimId);
+      throw error;
+    }
+  }
+
+  private async embedClaimed(
+    store: RetrievalEmbeddingStore,
+    { spaceId, claimId, pending, embeddingDimensions, egressPolicy, policyGeneration }: {
+      spaceId: string; claimId: string; pending: PendingChunk[]; embeddingDimensions: number;
+      egressPolicy: RetrievalEgressPolicy; policyGeneration: EmbeddingPolicyGeneration;
+    },
+  ): Promise<BackfillResult> {
     const egressPolicyWithSources = await this.egressPolicyForPendingChunks(spaceId, pending, egressPolicy);
+    const noteIds = pending.filter(chunk => chunk.object_type === "note").map(chunk => chunk.object_id);
+    const availableNotes = await noteAgentReadableIds(this.db, spaceId, [...new Set(noteIds)]);
     const eligible = pending.filter((chunk) =>
-      retrievalEgressAllowed({
+      (chunk.object_type !== "note" || availableNotes.has(chunk.object_id)) && retrievalEgressAllowed({
         object_type: chunk.object_type,
         object_id: chunk.object_id,
         source_connection_ids: sourceConnectionIdsFromJson(chunk.source_connection_ids_json),
@@ -105,43 +130,29 @@ export class RetrievalEmbeddingBackfillService {
       return { scanned: pending.length, embedded: 0, skipped: pending.length, model: null };
     }
 
-    let vectors: number[][];
-    let model: string;
-    try {
-      // External model call happens here, with no open transaction held.
-      const result = await this.embedder.embed(
-        spaceId,
-        eligible.map((chunk) => chunk.plain_text),
-        { dimensions: embeddingDimensions },
-      );
-      vectors = result.vectors;
-      model = result.model;
-    } catch (error) {
-      await this.releaseClaimAfterFailure(store, spaceId, claimId);
-      throw error;
-    }
+    // External model call happens here, with no open transaction held.
+    const { vectors, model } = await this.embedder.embed(
+      spaceId,
+      eligible.map((chunk) => chunk.plain_text),
+      { dimensions: embeddingDimensions },
+    );
 
     let embedded = 0;
     let wrongDim: number | null = null;
-    try {
-      for (let i = 0; i < eligible.length; i += 1) {
-        const vector = vectors[i];
-        // A missing or wrong-dimension vector (model misconfig) cannot be used
-        // for this space's current vector arm. Don't crash the batch: record a
-        // per-chunk failure (bumps the attempt count toward the cap) so a poison
-        // chunk stops being retried.
-        if (!Array.isArray(vector) || vector.length !== embeddingDimensions) {
-          if (Array.isArray(vector)) wrongDim = vector.length;
-          await store.markEmbeddingFailure(eligible[i]!.id, spaceId, claimId);
-          continue;
-        }
-        if (await store.writeEmbedding(eligible[i]!.id, spaceId, vector, model, embeddingDimensions, claimId)) {
-          embedded += 1;
-        }
+    for (let i = 0; i < eligible.length; i += 1) {
+      const vector = vectors[i];
+      // A missing or wrong-dimension vector (model misconfig) cannot be used
+      // for this space's current vector arm. Don't crash the batch: record a
+      // per-chunk failure (bumps the attempt count toward the cap) so a poison
+      // chunk stops being retried.
+      if (!Array.isArray(vector) || vector.length !== embeddingDimensions) {
+        if (Array.isArray(vector)) wrongDim = vector.length;
+        await store.markEmbeddingFailure(eligible[i]!.id, spaceId, claimId);
+        continue;
       }
-    } catch (error) {
-      await this.releaseClaimAfterFailure(store, spaceId, claimId);
-      throw error;
+      if (await store.writeEmbedding(eligible[i]!.id, spaceId, vector, model, embeddingDimensions, claimId)) {
+        embedded += 1;
+      }
     }
     // A consistent wrong dimension means the configured model and the embedding
     // column disagree — surface it; otherwise nothing would ever embed silently.
@@ -209,11 +220,6 @@ export class RetrievalEmbeddingBackfillService {
   }
 }
 
-/**
- * Names everything the per-chunk egress decision reads: the space switch and
- * every source connection's policy, consent, owner, and liveness. A chunk set
- * aside as not sendable is looked at again only when this changes.
- */
 /**
  * The egress state embedding is gated on, in the opaque form the engine store
  * compares: a digest of the Space-wide switch, and one digest per Source

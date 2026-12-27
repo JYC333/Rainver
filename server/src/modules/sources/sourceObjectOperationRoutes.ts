@@ -41,7 +41,7 @@ export function registerSourceObjectOperationRoutes(app:FastifyInstance,context:
     {method:'POST',url:'/api/v1/sources/post-processing/run-once',operation:'source.processing.run_once'},
   ]);
   // Retention-widening queue requests versus the reader's own triage.
-  registerActionSplitAdapter(app,context.config,{url:'/api/v1/sources/items/:itemId/actions',param:'itemId',field:'source_item_id',operations:['source.item.queue','source.item.triage'],first:new Set(['queue_content','archive_snapshot'])});
+  registerActionSplitAdapter(app,context.config,{url:'/api/v1/sources/items/:itemId/actions',param:'itemId',field:'source_item_id',operations:['source.item.queue','source.item.triage'],first:new Set(['queue_content','archive_snapshot','extract_text'])});
   // Content/evidence creation versus review of a post-processing decision.
   registerActionSplitAdapter(app,context.config,{url:'/api/v1/sources/post-processing/decisions/:decisionId/actions',param:'decisionId',field:'decision_id',operations:['source.processing.decision.queue','source.processing.decision.review'],first:new Set(['queue_content','extract_evidence'])});
 }

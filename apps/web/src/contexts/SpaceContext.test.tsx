@@ -18,14 +18,14 @@ function Location() {
   return <output>{useLocation().pathname}</output>
 }
 
-it('leaves an unavailable Space for a Space the person belongs to', async () => {
+it('stays at the address of an unavailable Space instead of opening another one', async () => {
   render(
     <MemoryRouter initialEntries={['/spaces/removed/tasks']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
       <SpaceProvider><Location /></SpaceProvider>
     </MemoryRouter>,
   )
 
-  expect(await screen.findByText('/spaces/personal-1/today')).toBeVisible()
+  expect(await screen.findByText('/spaces/removed/tasks')).toBeVisible()
 })
 
 it('withholds old membership on failure and distinguishes retry, empty membership and refusal', async () => {

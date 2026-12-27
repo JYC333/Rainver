@@ -25,7 +25,11 @@ export const ROOM_OPERATION_SCHEMAS={
  'room.agent.add_preset':{input:RoomAgentPresetRequestSchema.extend(room).strict(),output:receipt},
  'room.agent.remove':{input:z.object({...room,agent_id:id}).strict(),output:receipt.extend({agent_id:id,revoked_grant_count:z.number().int().nonnegative()}).strict()},
  'room.agent.reset_context':{input:RoomAgentResetContextRequestSchema.extend({...room,agent_id:id}).strict(),output:receipt.extend({agent_id:id}).strict()},
- 'room.agent.summarize_context':{input:z.object({...room,agent_id:id}).strict(),output:receipt.extend({agent_id:id}).strict()},
+ 'room.agent.summarize_context':{input:z.object({...room,agent_id:id,
+  /** The conversation to summarize; the Room's latest when absent. */
+  session_id:id.optional(),
+  /** The Agent's next turn starts from the summary instead of the long session. */
+  compact:z.boolean().optional()}).strict(),output:receipt.extend({agent_id:id}).strict()},
  'room.agent.restart_from_summary':{input:z.object({...room,agent_id:id}).strict(),output:receipt.extend({agent_id:id}).strict()},
  'room.invitation.create':{input:RoomInvitationCreateRequestSchema.extend(room).strict(),output:receipt.extend({invitation_id:id}).strict()},
  'room.invitation.decide':{input:RoomInvitationDecisionRequestSchema.extend({...room,invitation_id:id}).strict(),output:receipt.extend({invitation_id:id}).strict()},

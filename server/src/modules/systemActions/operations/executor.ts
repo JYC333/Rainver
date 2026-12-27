@@ -1,9 +1,10 @@
-import { boundStatements } from "../../../db/boundStatements.js";
+import { boundStatements, type StatementLimits } from "../../../db/boundStatements.js";
+import { isDatabaseConnectionError } from "../../../db/postgresErrors.js";
 import {assertPluginRoleAgentAdmitted,assertPluginRoleAgentAdmittedLocked} from '../../plugins/agentRoleAdmission.js';
 import {assertDaemonWorkspaceActor} from '../../hosts/workspaceActor.js';
 import {safeInputErrors} from '../inputErrors.js';
 import {assertCurrentPerson,personalReceiptSpace} from './personAdmission.js';
-import {validateRegistration} from './registrationRules.js';
+import { OperationRegistrations, type OperationContribution } from './registrations.js';
 import { resolveUserCreationActor } from './userContentCreation.js';
 import {withOperationProposalDecisionOwner,prepareOperationRunTerminalOwner} from './proposalTransitions.js';
 import {withPolicyAuditRecovery} from '../../policy/auditWriter.js';
@@ -18,26 +19,29 @@ import { observeOperationQuery, operationTransaction, roomSendTransaction, runOp
 import { enforce } from '../../policy/service.js';
 import { loadActionRegistry } from '../../policy/actionRegistry.js';
 import { assertCurrentActor, assertOperationGrant } from './actor.js';
-import { OperationError, OperationInputError, OperationBusinessError, OperationRefusal, OperationReleaseRefusal, hidden, policyDenied } from './errors.js';
-import { reserve, record, reconcile, requestScope, fingerprint } from './repository.js';
+import { OperationError, OperationInputError, OperationBusinessError, OperationRefusal, OperationReleaseRefusal, OperationPreparationNeeded, hidden, policyDenied } from './errors.js';
+import { reserve, record, reconcile, requestScope } from "./repository.js";
+import { fingerprint } from "./requestIdentity.js";
 import type { OperationRegistration } from './types.js';
 import { classifyRegisteredError, executeRegistered, registeredPolicyRequest, resolveRegisteredInput } from './registrationSteps.js';
 import { isTimedOperation, OperationTimingTracker, runWithAfterCommitTiming, type OperationTimingInput, type OperationTimingPhase } from './timing.js';
 
-const SEND_LIMITS = { lockTimeoutMs: 1_000, statementTimeoutMs: 3_000, deadlineMs: 5_000 };
+/**
+ * Person-facing commands whose transaction holds Session, Room or Run rows
+ * others wait for. Past a bound the whole transaction rolls back, receipt
+ * included, and the answer is the retryable 503; the same key runs it again.
+ * A stop waits longer for its Run row than a send: it matters more that it lands.
+ */
+const COMMAND_LIMITS: Readonly<Record<string, StatementLimits>> = {
+  'room.message.send': { lockTimeoutMs: 1_000, statementTimeoutMs: 3_000, deadlineMs: 5_000 },
+  'run.stop': { lockTimeoutMs: 5_000, statementTimeoutMs: 5_000, deadlineMs: 10_000 },
+};
 
-/** Stateless per invocation; registry/executors are composed once and retain no caller. */
+/** Stateless per invocation; each registration is built once and retains no caller. */
 export class OperationExecutor {
-  readonly registrations: ReadonlyMap<string, OperationRegistration>;
-  constructor(private readonly pool: Pool, private readonly config: ServerConfig, registrations: readonly OperationRegistration[]) {
-    const map = new Map<string, OperationRegistration>();
-    for (const item of registrations) {
-      const d = item.definition;
-      if (map.has(d.id)) throw new Error('Invalid migrated operation registration');
-      validateRegistration(item);
-      map.set(d.id, item);
-    }
-    this.registrations = map;
+  readonly registrations: OperationRegistrations;
+  constructor(private readonly pool: Pool, private readonly config: ServerConfig, registrations: readonly OperationRegistration[], contributions: readonly OperationContribution[] = []) {
+    this.registrations = new OperationRegistrations(registrations, contributions);
   }
   /** The pre-transaction admission every execution begins with: actor shape,
    * surface, current actor and grant, the operation's own input schema and its
@@ -118,6 +122,7 @@ export class OperationExecutor {
         onCommit: (ms: number, outcome: 'committed' | 'rolled_back') => tracker.recordCommit(ms, outcome),
         onTotal: (ms: number) => tracker.recordTxTotal(ms),
       } : undefined;
+      let mayPrepare = !!item.prepare, prepared: unknown;
       const transact = async (client: PoolClient) => {
         if (!command) await client.query('SET TRANSACTION READ ONLY');
         const observeSql = tracker ? (sql: string, ms: number) => tracker.recordSql(sql, ms) : undefined;
@@ -234,7 +239,7 @@ export class OperationExecutor {
           }
           if (command) await hostQuery('SAVEPOINT operation_work');
           try {
-            const {output, data} = await phase('execute', () => executeRegistered(item, tx.db, input, actor, Object.freeze({requestId,idempotencyKey:key??null,...(signal?{signal}:{})})));
+            const {output, data} = await phase('execute', () => executeRegistered(item, tx.db, input, actor, Object.freeze({requestId,idempotencyKey:key??null,...(signal?{signal}:{}),...(mayPrepare?{mayPrepare:true as const}:{}),...(prepared===undefined?{}:{prepared})})));
             const releaseFacts = item.releaseGate ? item.releaseFacts?.(output) ?? null : undefined;
             if (!command && item.readAudit) await withTransaction(getOperationAuditPool(this.config.databaseUrl!), audit => item.readAudit!({
               hostTransaction: audit,
@@ -287,12 +292,22 @@ export class OperationExecutor {
         }
       };
       // Apply limits on the host client before exposing the restricted operation port.
-      const deadline = Date.now() + SEND_LIMITS.deadlineMs;
-      const transaction = () => withTransaction(this.pool, client => id === 'room.message.send'
-        ? boundStatements(client, SEND_LIMITS, deadline,
+      const limits = COMMAND_LIMITS[id];
+      const deadline = Date.now() + (limits?.deadlineMs ?? 0);
+      const transaction = () => withTransaction(this.pool, client => limits
+        ? boundStatements(client, limits, deadline,
           () => new OperationError('operation_temporarily_unavailable', 503, true), () => transact(client))
         : transact(client), txTiming);
-      const committed=await(item.runTerminalOwner||item.policyAuditRecovery?withPolicyAuditRecovery(this.config.databaseUrl,transaction):transaction());
+      const attempt=()=>item.runTerminalOwner||item.policyAuditRecovery?withPolicyAuditRecovery(this.config.databaseUrl,transaction):transaction();
+      const committed=await attempt().catch(async(error:unknown)=>{
+        if(!(error instanceof OperationPreparationNeeded)||!mayPrepare)throw error;
+        // Admitted, and rolled back with its audit and reservation. The next pass repeats every check from the start.
+        prepared = await item.prepare!(input,actor);
+        mayPrepare=false;
+        actor=requestActor;input=admitted.input;
+        decisionId=null;failureAudit=undefined;notification=undefined;release=undefined;readyToCommit=false;
+        return attempt();
+      });
       if (release) {
         // Nothing leaves the server before its release gate commits; a command's committed
         // receipt stays and a retry with the same key is released through this same gate.
@@ -350,6 +365,6 @@ export class OperationExecutor {
 /** One mapping from a thrown failure to its safe operation error. */
 function operationFailure(error: unknown, readyToCommit: boolean): OperationError {
   const code = (error as {code?: string})?.code;
-  const transient = readyToCommit || !!code && (/^(08|ECONN|ETIMEDOUT)/.test(code) || ['40001', '40P01', '55P03', '57P01'].includes(code));
+  const transient = readyToCommit || !!code && (/^(08|ECONN|ETIMEDOUT)/.test(code) || ['40001', '40P01', '55P03', '57P01'].includes(code)) || isDatabaseConnectionError(error);
   return error instanceof OperationError ? error : [403, 404].includes((error as {statusCode?: number})?.statusCode ?? 0) ? hidden() : new OperationError(transient ? 'operation_temporarily_unavailable' : 'operation_internal_error', transient ? 503 : 500, transient);
 }

@@ -25,12 +25,18 @@ export interface ProjectAttentionItem {
   summary: string | null;
   reason: string | null;
   due_at: string | null;
+  /** Of a Task, what its card says beside the date (`ProjectAttentionItemSchema`). */
+  due_date_only?: boolean;
+  active_run_count?: number;
   blocking_refs: string[];
   /** Objects whose content the item carries besides its source (a merge's Task, a candidate's Thread). */
   subject_refs?: Array<{ resource_type: string; id: string }>;
   action_descriptors: Array<{ label: string; href: string }>;
   href: string;
 }
+
+/** How many items a Project's front page is given. */
+export const ATTENTION_SHOWN = 20;
 
 export type ProjectAttentionAudience = "personal" | "shared";
 

@@ -4,7 +4,7 @@ import {HttpError,objectValue,optionalString,withQueryableTransaction,type Query
 import {withRunTerminalOwner} from '../systemActions/operations/proposalTransitions.js';
 import {canonicalRunOutput} from '../runs/orchestrationResults.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
+import {OperationBusinessError,hidden} from '../systemActions/operations/errors.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {enqueueProviderTaskRunJob,providerTaskRunPreparers} from '../runs/providerTaskRunHandler.js';
 import {BoundedProviderTaskError,lockSendableProviderTaskRun} from '../runs/boundedProviderTaskRun.js';
@@ -14,13 +14,14 @@ import {lockGrantedProviderInfo} from '../providers/commands/store.js';
 import {lockedProviderSendDestination} from '../providers/invocation/sendTargetAuthority.js';
 import {lockCurrentJobClaim} from '../jobs/effectAuthority.js';
 import type {JobEnvelopeForHandler} from '../jobs/handlerRegistry.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from './access.js';
+import {assertProjectWriter,assertProjectWriterForMutation} from './access.js';
 import {ProjectManagementMutationError} from './managementErrors.js';
 import {ProjectPublicSummaryGenerator,type PreparedPublicSummaryDraft} from './publicSummaryGenerator.js';
 import {loadSourcePolicySnapshots,loadViewerSpaceRole,lockSourceLineageRows,sourceEgressPoliciesForSnapshots,sourcePolicyAllowsRead} from '../retrieval/sourcePolicy.js';
 import {assertPublicSummaryLineageCurrent,publicSummaryDraftLineage,samePublicSummaryDraftLineage,type PublicSummaryDraftLineage} from './publicSummaryDraftLineage.js';
 import {sourceKey,type PublicSummarySourceRef} from './publicSummaryPrompt.js';
 import {lockPublicSummaryProjects} from './publicSummarySourceClosure.js';
+import { lockActiveProjectForOperation } from './operationPlacement.js';
 
 const OPERATION='project.public_summary.draft.generate';
 /** The bounded task's capability identity on its Run. */
@@ -40,7 +41,7 @@ export function publicSummaryDraftRegistration(definitions:ReadonlyMap<string,Re
  async resolve(_db,raw){const i=raw as Input;return {authority:`project:${i.project_id}`,targets:{project_id:i.project_id},resourceType:'project',resourceId:i.project_id};},
  async authorize(db,raw,a){const i=raw as Input;
   await assertProjectWriter(db,a.space_id,i.project_id,a.on_behalf_of_user_id!,{allowArchived:true});
-  try{await lockActiveProjectForMutation(db,a.space_id,i.project_id);}catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'projects');throw e;}
+  await lockActiveProjectForOperation(db,a.space_id,i.project_id,'projects');
   await assertProjectWriterForMutation(db,a.space_id,i.project_id,a.on_behalf_of_user_id!);
  },
  async authorizeResult(db,raw,a){const out=raw as {space_id:string;project_id:string;run_id:string};if(out.space_id!==a.space_id)throw hidden();

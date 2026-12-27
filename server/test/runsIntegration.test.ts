@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -970,7 +971,7 @@ describe("runs repositories against real PostgreSQL", () => {
 
   it("claims an agent_run job through the real CTE (no ambiguous id)", async (ctx) => {
     if (!db.available) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     await seedJob({ job_type: "memory_consolidation", status: "pending" }); // must be ignored
     const target = await seedJob({ job_type: "agent_run", status: "pending" });
 
@@ -986,7 +987,7 @@ describe("runs repositories against real PostgreSQL", () => {
 
   it("reclaims stuck jobs through the multi-CTE statement", async (ctx) => {
     if (!db.available) return ctx.skip();
-    const jobs = new PgJobQueueRepository(db.pool);
+    const jobs = new PgJobQueueRepository(db.pool, settleRunBehindJob);
     const old = new Date(Date.now() - 3600_000).toISOString();
     const retryableId = await seedJob({
       job_type: "agent_run",

@@ -4,6 +4,23 @@ The reviewed operation-core contract is recorded in
 [ADR 0028](../decisions/0028-operation-execution-core.md). The current opt-in
 implementation is described below; unmigrated paths keep their existing behavior.
 
+## Read authority at server entry points
+
+HTTP, worker and standalone operation assembly bind the same domain read
+authority to their main and reserved audit pools. Each checkout inherits its
+pool's immutable binding. A host operation port, a session-bound advisory
+connection and the Gmail release deadline wrapper explicitly carry that
+binding to their derived queryable. The checks execute through that queryable
+with the caller's transaction, lock order and oversight options. Plugin
+executors receive the existing scoped PluginDb API.
+
+Run, Artifact, report, Source lineage and cross-Space reads use the owning
+gate through this binding. Core data tool descriptions remain available
+independently of live availability and consent checks. An entry that lacks a
+required gate fails closed. Embedded hosts and real PostgreSQL fixtures can
+compose a supplied pool with `composeDatabaseReadAuthority`, or a standalone
+queryable with `composeDatabaseReadPort`.
+
 ## Transaction Helper Pattern
 
 `withTransaction` (`server/src/db/tx.ts`) owns transaction control for
@@ -35,10 +52,38 @@ and triggers the pg@9 deprecation warning.
 timeouts on the owning client and reduces both to the remaining budget.
 It preserves the client's identity for commit guards and restores its query
 method before commit or rollback. The clock includes pool wait, though it
-cannot interrupt connection acquisition or a commit in flight. Room send
-installs these limits before creating the operation port. History tools
-and resume checks use their own budgets. Optional Note recall can recover
-a lock refusal at its savepoint during bind.
+cannot interrupt connection acquisition or a commit in flight. These checks run
+when a statement is sent. For a caller that stops sending, a transaction-local
+`idle_in_transaction_session_timeout` (the time left plus one second) has
+PostgreSQL end the session and release its locks; the pool discards the
+connection. The operation core installs the limits before creating the port:
+`room.message.send` (lock 1 s, statement 3 s, total 5 s) and `run.stop`
+(5 s, 5 s, 10 s). Personal sends, queued personal releases and the WeChat reply
+transaction share `withPersonalSendTransaction` (2 s, 5 s, 10 s). A send or stop
+past a bound rolls back with its receipt and answers a retryable 503, and the
+same key or request id runs it again. A release Job is deferred without spending
+an attempt. An optional step of a bounded call takes `withStatementBudget` inside
+its savepoint: past its share only that step fails, what it had queued is refused,
+and the call keeps its own bounds. The Project context a Room send reads for the
+Agent uses it (1 s per read), so a slow reminder never fails the message.
+History tools and resume checks use their own budgets. Optional Note
+recall can recover a lock refusal at its savepoint during bind. Queued Room
+releases and the after-commit stop are not bounded this way; their durable Jobs
+recover them.
+
+Every canonical pool in `db/pool.ts`, and the dedicated lock connections made
+from its options, also starts its sessions with
+`idle_in_transaction_session_timeout=300000`. It is a backstop for a lost
+continuation, set per connection and never on the instance. It does not limit
+running statements, idle sessions or session advisory locks.
+They also set `client_connection_check_interval=1000`: PostgreSQL stops a running
+statement within about a second of its client disconnecting, instead of finishing
+it for nobody after a server restart. `withAbandonableRead` builds on that for one
+HTTP read: the requester leaving closes the read's connection. The conversation's
+unfinished-changes read uses it.
+`isTransientDatabaseError` and `isDatabaseConnectionError` (`db/postgresErrors.ts`)
+are the one classification of passing database faults, including pool
+acquisition timeouts, which carry no SQLSTATE.
 
 On `room.message.send`, `roomSendTransaction` sends checked parameterized
 SELECT, WITH, INSERT and UPDATE statements of 256 to 16,384 characters to
@@ -107,6 +152,16 @@ the caller may explicitly retry with a freshly discovered set.
   paths, not inside unrelated low-level helpers.
 
 ## Savepoint and Best-Effort Rules
+
+A step that must not fail its caller runs behind a savepoint only inside an open
+transaction. Code that may be handed a pool, an idle client or a transaction
+asks `queryableState` (`server/src/db/transactionState.ts`), which reads the
+status PostgreSQL last reported on the connection (`pool`, `idle_client`,
+`transaction`, `aborted`). It never sends a `SAVEPOINT` to find out: outside a
+transaction that is a server error in the log on every call, even when it is
+caught, and a caller's declaration can be wrong when the same repository is
+built on a pool elsewhere. `bestEffortStep`, `retainSafely` and the work run
+records use it. In an `aborted` transaction a best-effort step records nothing.
 
 **Best-effort evidence** (use a separate short transaction):
 - RunStep metadata and terminal detail
@@ -431,6 +486,62 @@ reads. A live Run reads original records only after the current audience and
 source checks. Previously attached summaries remain part of their conversation
 messages after the legacy summary table is retired.
 
+## Shared files
+
+Every writer of the `files` module takes what it needs of this order, from the
+top, and several rows of one kind in id order:
+
+1. its own `jobs` row, when a job settles a result (`lockCurrentJobClaim`);
+2. Projects with their audience, then the person, memberships, Space and Folders;
+3. the charged person's `file_storage_accounts` row, then the instance-wide
+   advisory lock of disk admission;
+4. the rows a use's gate consults, in the order of `lockSourceRetrievalRelease`;
+5. `files` (versions and uses are written only under their file's lock);
+6. `extraction_jobs`;
+7. `file_ingests`;
+8. `file_blobs` (locations are written only under their content's lock).
+
+`lockForWrite` (`files/locks.ts`) takes ranks 2 to 5. It finds the files, their
+uses and the rows behind them without locks, locks them and finds them again; a
+difference is a 409 `operation_conflict`. A file whose version is only read, as when another
+holder gets a copy, is locked shared. What decides about a source outside the files, such as an Artifact that is
+imported, is part of the plan (`GateClosure`): its Projects, Rooms and rows are locked in the same pass at ranks 2 and
+4, never after the file. Projects of another Space that the write needs, as when a Note there refers to the file, go
+along (`GateClosure.elsewhere`) and are locked in the same phase, the Spaces in the order of
+`lockSourceRetrievalReleaseBatch`, not before it. `enterLockRank` records the rank a
+transaction has reached and throws when it would go back, so a wrong order fails
+in tests instead of deadlocking in use. `files` does not import `sources`: the
+operation runtime hands it `lockSourceRetrievalRelease`. A job that saves an original for
+nobody in particular passes a plan without a person and locks only the rows it changes,
+in the same order.
+
+**The Space's egress setting.** A file command of an Agent asks for it last (`AgentTurns.confirm`) and shares its
+advisory lock (`egressSettingsFence`) until the commit. It only tries for that lock and answers a retryable 503 when a
+writer of the setting has it: those writers take it before some of the ranks above and after others.
+
+**Who else reads.** An import that becomes a new version, or is shared, asks what other people read as well: everybody
+who will read the file (`FileUseSite.newVersionReaders`), and whether each reads the Artifact it comes from. The locks
+above pin the rows that decide and the acting person's own grants, Room membership and subscriptions, not those of the
+others. That is enough only while every writer of `content_access_grants` first holds the row the grant is on
+`FOR UPDATE`, and every writer of `room_user_members` its Room. A new writer of either must do the same; a
+grant written without that lock could change the answer between the question and the commit. Subscriptions to a Source
+channel are not covered: one that begins meanwhile counts as begun after the import.
+
+No file IO runs inside these transactions, except that disk admission asks for
+the free space and the storage marker, and makes the empty storage directory
+once. An upload's bytes are written and synced
+outside any transaction, and `received_bytes` advances afterwards only while the
+writer still holds its lease. Verification hashes the object first and settles in
+a short transaction under its job claim. Commit only changes rows. The server's own
+writers do the same: `storeOriginal` before their transaction, `placeOriginals` in it. A
+large link download holds no connection while bytes arrive.
+
+A purge takes ranks 2, 4, 5 and 8 and only changes rows. Removing an object takes two short
+transactions at rank 8, one before and one after, and deletes the object between them. All
+removals run in one process at a time, under the file lock that a backup also takes
+(`backups/lock.ts`, `acquireBackupLock`), and each asks just before it whether the lock is still
+its own (`BackupLock.isHeld`).
+
 ## Transaction hold rules
 
 Do not hold an open transaction while calling:
@@ -459,11 +570,13 @@ successful commit and never participate in the critical write outcome.
 
 ## Backup and Restore Consistency
 
-- `BackupService` uses `pg_dump -Fc` (custom format) for a consistent PostgreSQL database snapshot, independent from the ORM Session. `db_snapshot_method` is `"pg_dump_custom"` in the manifest.
+- `BackupService` opens one `REPEATABLE READ READ ONLY` transaction, exports its snapshot, and runs `pg_dump -Fc --snapshot` with it (`backups/snapshot.ts`). In the same transaction it reads which stored files exist, so the dump and that list are one state whatever commits meanwhile. The transaction ends before any file is copied. `db_snapshot_method` is `"pg_dump_custom"` in the manifest.
 - If `pg_dump` fails, the backup fails closed — no partial archive is produced.
-- Full-system backup also copies file data. The database dump and file copies are not one cross-resource transaction, so restore verification checks artifact rows against restored files.
+- Stored files stay in place while the backup holds its lock, because every removal takes the same lock. The backup captures each `available` location with its recorded size and hash or fails; uploads in progress are left out. The other directories are plain copies, so restore verification checks artifact and shared-file rows against restored files.
+- After a failure on a lost file, the backup clears `checked_at` of those rows, one short statement each, through the `files` module and the server's ordinary connection. The backup role only reads.
 - Run `ops/scripts/system/verify-restore.sh` after restore to verify server
-  migration rows, core table counts, and `artifacts.storage_path` file consistency.
+  migration rows, core table counts, and that the files of `artifacts.storage_path` and of
+  every `available` shared-file location are there; `--content` compares the latter with their hashes.
 - Long-running app transactions must be avoided so backups stay fresh.
 - Backup metadata and manifests must not contain raw secrets.
 - `backups/` is always excluded from backup archives (recursion prevention).
@@ -476,7 +589,7 @@ successful commit and never participate in the critical write outcome.
   `schema_migration_version`, `schema_migration_checksum`, `postgres_server_version`, and
   `pg_dump_version`. Each value is best-effort and may be `null`; gathering it never aborts a backup.
 - **Restore preflight validates version metadata.** `ops/scripts/system/restore.sh` reads the
-  manifest, prints the recorded versions, and warns clearly on `backup_format` or PostgreSQL
+  manifest, prints the recorded versions, and stops on an unknown `backup_format` or a PostgreSQL
   major-version mismatch. Manifest metadata is never silently ignored.
 
 ## Database: PostgreSQL
@@ -578,7 +691,10 @@ successful commit and never participate in the critical write outcome.
   is NOT NULL with a server default, and DB CHECK constraints enforce the allowed `status` set,
   `attempts >= 0`, and `max_attempts > 0`.
 - `RunStep` has DB-level `UniqueConstraint(run_id, step_index)`.
-- `BackupService` uses a local pid lock file (`backups/.backup.lock`, exclusively created with `wx`; a stale lock left by a crash is reclaimed by `removeStaleLock`) and fails closed when `pg_dump` fails.
+- `BackupService` and the removal of stored files share a kernel lock on the file
+  `backups/.backup.lock` (`backups/lock.ts`), which ends with its holder; see
+  [Operations and Safety](OPERATIONS_AND_SAFETY.md). A backup fails closed when
+  `pg_dump` fails.
 - Backup/restore uses `pg_dump -Fc --no-owner --no-acl` (custom format) and `pg_restore`. Backups are disabled by default; prod fails fast at startup unless `BACKUP_ENABLED=true` or `BACKUP_ACCEPT_NO_BACKUP=true`.
 
 ## Deployment Topology Assumption
@@ -770,6 +886,131 @@ and domain keys only; no member id leaves the repository.
 
 Advisory locks are PostgreSQL locks shared by every server process on the database. `RunStep` ordering uses `MAX()+1`.
 
+## Dedicated Lock Connections
+
+`db/advisoryLock.ts` holds a session advisory lock on a connection outside every
+pool, so it spans external work. The process keeps at most 32 of these at the
+outermost level and 8 at each nesting level, first come, first served. Each level
+has its own budget because callers nest: a holder only waits for the level below
+it, so holders cannot deadlock on connections. Work that outlives its holder
+counts as outermost again. The plugin owner lease occupies one outermost slot for
+the life of the process.
+
+- `acquired: false` means another session holds the lock. No free connection
+  within 30 seconds is `DedicatedLockCapacityError` (code `53300`); the callback
+  has not run.
+- Durable Job work takes these locks through `jobs/jobLock.ts`, which turns that
+  error into `JobDeferredError`: the Job waits without spending an attempt, and
+  handlers that compensate or record a failure let it through as they do a busy
+  lock. Code patch and evolution bundle decisions (applying and compensating),
+  workspace publication, Folder IO, Host and system commands, Project monitoring,
+  Source rules, alert dispatch and Project notices use it. A manual Source dispatch
+  releases its start fence only when its own claim was refused
+  (`SourceDispatchCapacityError`); a deferred monitoring collection resumes the
+  page it had dispatched but not started. Do not catch the raw error as a failed
+  effect or as a lock held by someone else.
+- A waiting caller holds no connection between tries. It is woken when a holder in
+  this process releases the key, and otherwise retries after a jittered delay that
+  grows from 10 to 500 ms. PostgreSQL alone decides who holds the lock.
+- Closing is bounded (unlock 10 s, goodbye 2 s, then the socket is destroyed) and
+  always returns the slot. Closing the session releases the lock, so a failed
+  unlock does not replace the result of finished work.
+
+## Main Pool Admission
+
+`db/admission.ts` decides who may borrow the main pool's 20 connections before
+`pg` is asked. Without it the pool serves whoever queued first, so callbacks that
+all wait for one row can hold every connection while a person's stop cannot even
+read its session. Work carries a class for its whole asynchronous extent, from
+authentication to what runs after its commit (`runAsWork`, an
+`AsyncLocalStorage` unit):
+
+| Class | Work | Limit |
+|---|---|---|
+| `critical` | A person's sends, stops and cancels; a Host's liveness writes | All 20 connections |
+| `ordinary` | Everything unmarked: lists, reads, event streams | 17 in total with the two below |
+| `job` | Job lanes, Run recovery, scheduled tasks | 6 connections |
+| `callback` | A Host's frames, uploads and reports for its Runs | 6 connections |
+
+- The limits count connections, however many units ask for them. No unit of any
+  class holds more than 3, so a request that starts many queries at once queues
+  behind its own bound instead of taking everyone's.
+- Three connections are therefore always left for `critical`, and five for
+  `ordinary` whatever the background does. `job` and `callback` are apart because
+  callbacks stuck behind one lock would otherwise stop the Jobs that finish Runs.
+- A class is a claim on capacity, never authority. Every caller is authenticated
+  and authorized as before; an outsider's stop is refused as before.
+- `gateway/workAdmission.ts` picks a request's class from its matched route:
+  `CRITICAL_OPERATIONS` by operation id (also through `/api/v1/actions/:opId`),
+  or `config: { work: "critical" }` on a route outside the operation core. Add a
+  new send, stop or cancel there. An unmarked one still works, as `ordinary`.
+- The last connection of each limit below `critical`'s (the 17, the 6 and the 6) is
+  only for a unit that already holds a client, since it cannot give that up until it
+  gets the next. Separate units therefore start at most 16, 5 and 5 at once. This
+  covers one level of nesting, a held client while one more is borrowed, and no
+  server path uses more. Two levels, or a unit at its own bound of 3 that waits for a
+  fourth, can still wait on each other until the wait limit, as in a bare pool.
+  `critical` work has no such spare: only its own nested checkouts can compete for
+  the last of the 20.
+- When a connection frees, critical work is served first, then units that hold a
+  client, then everyone in order, counted from the start of their unit: a request, Job
+  or Run tool call borrows many times and finishes before a later one begins, instead
+  of queueing anew at each step. Past 5 seconds a unit of any class counts from when it
+  asks, so neither an event stream nor a Job that runs for hours keeps overtaking.
+- `critical` and `ordinary` wait 5 seconds, as the pool's own connect timeout;
+  `job` and `callback` wait 30. Giving up raises the pool's own error, so
+  `isTransientDatabaseError` and every 503 or retry path behave as before. A slot
+  returns on release, destruction or a failed connect, and ending the pool refuses
+  its waiters. A request that fails for want of a connection and has no answer of its
+  own for that is a 503 with `retryable`, not a 500 (`gateway/errorEnvelope.ts`).
+- Admission adds no connection and never changes the client a statement runs on.
+  The audit, plugin control, Gmail control and monitor pools and the dedicated
+  lock connections are outside it. Limits are per process: a second server
+  instance has its own pool and its own shares, and row locks still span both.
+- Admission does not shorten lock waits or save CPU. A stop still waits for a
+  transaction that holds its Run, and every request shares one JavaScript thread: once
+  that is busy, latency grows without anyone waiting for a connection.
+- The cost falls on callbacks. While a writer holds a Project's row, at most 6 callbacks
+  wait for it in PostgreSQL and the rest wait for admission, reads among them, so a Run
+  tool's read can take as long as the writes ahead of it.
+
+The repeatable measurement is `server/test/mixedLoadDb.test.ts`; see COMMANDS.
+
+Reuse / Dependency Check: extends the canonical `pg` pool, `poolStats` and the
+connection monitor. `pg-pool` has no priorities or reservations, and a general
+limiter (`p-limit`, `bottleneck`) knows neither units that already hold a
+connection nor the pool's release. Splitting the pool was rejected: helpers reach
+the pool by URL, so one request would cross pools between authentication and
+commit, and idle connections could not be lent.
+
+## Connection Monitoring
+
+`db/connectionMonitor.ts` samples every 30 seconds, from server start until just
+before the pools close. For each pool it reports total, idle and waiting counts
+and acquisition latency since the previous sample (`db/poolStats.ts`: count,
+failures, mean, maximum and fixed buckets). For the main pool, `waiting` and the
+latency include the wait for admission, and `admission` holds each class's held and
+waiting counts. `critical` or `ordinary` work waiting is pressure; `job` and
+`callback` work waiting at its own limit is not, unless it is slow. It also reports open and waiting
+dedicated lock connections, long and idle transactions, and blocking chains with
+at most five root backends.
+
+- The database half uses its own single connection with client and server
+  timeouts, and the next sample is scheduled only after the previous one ends. A
+  full pool can neither block sampling nor gain waiters from it.
+- `pg_blocking_pids` is asked only while something waits, for at most 50 waiters.
+  `longest_wait_ms` is counted from `pg_locks.waitstart`, so execution before the
+  wait is not included. `longest_chain` follows the longest route to a root; while
+  a deadlock is unresolved it is a lower bound.
+- `getMonitorPool` and `openPools` refuse calls from inside core-owned operation
+  work, as the other pool accessors do.
+- Samples hold counts, durations, connection states, known application names and
+  backend pids. They never hold SQL, parameters, lock keys or error messages; a
+  failed sample reports a SQLSTATE or `unavailable`.
+- Logs contain `database connection pressure` when the set of reasons changes and
+  every tenth unchanged sample, then one line when it clears. Nothing is logged
+  while healthy. There is no API or status-page surface.
+
 ## Schema Authoring (drizzle-kit as a generator)
 
 Current schema state is declared as TypeScript under `server/src/db/schema/`
@@ -942,7 +1183,7 @@ canonical cross-person content audit commits through a separate controlled port
 before releasing output. Policy and B11 query audit use a separately bounded
 host-only pool (two connections per database URL), not spare capacity borrowed
 from held data connections. This removes the data-pool exhaustion cycle; it does
-not make an unavailable audit store optional. Pool shutdown closes both pools.
+not make an unavailable audit store optional. Pool shutdown closes every cached pool.
 
 Canonical top-level Proposal accept/reject owns an invocation-local sanitized
 policy-audit recovery journal. On failure, after rollback/client release, it
@@ -1257,3 +1498,30 @@ Released or withdrawn rows retain no input text. A release refusal rolls
 back the dispatch savepoint and leaves the failed text for the owner.
 Only the owner-facing read merges recipient Runs by receipt. Model history
 always uses the original Session boundary.
+
+### Schema runtime imports
+
+The backend import check covers the Drizzle schema and requires zero runtime
+import cycles there too. Tables whose foreign keys form a loop (Runs, Projects,
+Tasks, Artifacts, Files and others, in 21 files) are therefore declared and
+built in two steps:
+
+- The declaring file, such as `runs.ts`, exports a `define…` function that
+  builds and returns its tables. Tables of another such file arrive in its
+  `refs` parameter as callbacks typed with `TableRef` from `_types.ts`. The type
+  names the table and only the columns used, so wiring another table fails to
+  compile. Drizzle calls them when it reads the constraints, after all the
+  tables exist. Do not call one while the function runs.
+- `coreSchemaTables.ts` imports the functions, builds every table once and
+  passes the references. `index.ts` exports the tables from there.
+
+Other schema files import those tables from `coreSchemaTables.js`; a declaring
+file must not import it, even through another file. Give a table without such a
+loop its own ordinary file with one-way imports. When a new foreign key closes
+a loop, convert the declaring file and wire it there. To add a table to a
+converted file, return it from the function and add it to the destructuring in
+`coreSchemaTables.ts`. `test/baselineSchema.test.ts` fails if a declared table
+is not exported, because such a table would silently get no migration.
+
+Reuse / Dependency Check: this uses Drizzle's own lazy constraint callbacks and
+`AnyPgColumn`, with no new package, registry or generator.

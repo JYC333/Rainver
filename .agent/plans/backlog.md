@@ -275,7 +275,7 @@ shipped in `293023c3` / `d162aabf` and the remaining citation-link item does not
 
 - [ ] 专用数学/脚注表示与渲染；基础文章不吞字符，脚注可读且能往返定位。
 - [ ] 不支持内容提供可解释退化/原文入口，不同媒体的标注不互套坐标。
-  保真PDF/EPUB/视频依赖见H08，不以一般Markdown支持冒充已完成。
+  EPUB/视频及PDF批注依赖见H08，不以一般Markdown支持冒充已完成。
 
 ### G06 — 平板分页双栏
 
@@ -295,7 +295,9 @@ shipped in `293023c3` / `d162aabf` and the remaining citation-link item does not
 
 - [ ] 完整批注/评论线程归档与批量导出：复用Reader当前授权读取，分别定义引用、
   评论和证据范围；当前引用/标签JSON导出不等于评论归档或全库批量导出。
-- [ ] PDF原版、EPUB分页、视频同步转录、TTS分别定义格式、播放/下载、位置与标注
+- [ ] PDF原版阅读已完成（[PDF originals](../architecture/READER.md#pdf-originals)）；PDF选区批注的
+  页内坐标与持久化、阅读位置、AI交互，以及Word在线阅读未做。
+- [ ] EPUB分页、视频同步转录、TTS分别定义格式、播放/下载、位置与标注
   坐标、依赖及授权边界；按类型路由，不误用重排文本坐标，不放假播放/下载/分页按钮。
 - [ ] 如增加全文库检索，复用搜索owner、分页与授权。当前列表只搜标题/摘要/来源，
   文内查找是另一个入口，不以前端过滤当前页冒充全文库检索。

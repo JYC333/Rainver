@@ -1,3 +1,4 @@
+import { REPOSITORY_ACP_ADAPTERS } from "@rainver/protocol";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { modelUsageFromAcpQuota, usageFromAcp } from "../src/modules/runs/cliRuntimeMeasurement.js";
 import { cliUsageScope } from "../src/modules/runs/cliUsageDiagnostics.js";
@@ -38,7 +39,7 @@ describe("ACP token measurement", () => {
     })!;
     const receive = (frame: Record<string, unknown>) => controller.receive({ jsonrpc: "2.0", ...frame }, send, () => {});
     controller.start(send);
-    receive({ id: 1, result: { protocolVersion: 1, agentInfo: { name: "claude", version: "0.101.0" } } });
+    receive({ id: 1, result: { protocolVersion: 1, agentInfo: { name: "claude", version: REPOSITORY_ACP_ADAPTERS.claude_code.version } } });
     expect(sent).toContainEqual(expect.objectContaining({ method: "session/new", params: expect.objectContaining({
       _meta: { claudeCode: { emitRawSDKMessages: [{ type: "result" }] } },
     }) }));
@@ -70,6 +71,15 @@ describe("ACP token measurement", () => {
     }
     expect(controller.result().error === null).toBe(outcome === "end_turn");
     expect(JSON.stringify(events)).not.toContain("private SDK payload");
+  });
+
+  it.each([["0.100.9", false], ["0.101.0", true], ["1.0.0", true], ["next", false]])("asks wrapper %s for SDK results: %s", (version, asks) => {
+    const sent: unknown[] = [];
+    const send = (frame: unknown) => { sent.push(frame); };
+    const controller = createCliConversationController({ runtime_key: "claude_code", cwd: "/workspace", prompt: "review" })!;
+    controller.start(send);
+    controller.receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentInfo: { name: "claude", version } } }, send, () => {});
+    expect(JSON.stringify(sent).includes("emitRawSDKMessages")).toBe(asks);
   });
 
   it("keeps unattributed tokens alongside model-specific usage across prompts", () => {
@@ -109,6 +119,7 @@ describe("ACP token measurement", () => {
   });
   it("uses the negotiated wrapper version to describe Codex's token scope", () => {
     expect(cliUsageScope("codex_cli", "2.5.0")).toBe("run_attempt_aggregate");
+    expect(cliUsageScope("codex_cli", REPOSITORY_ACP_ADAPTERS.codex_cli.version)).toBe("run_attempt_aggregate");
     expect(cliUsageScope("codex_cli", "2.5.1-preview.1")).toBe("unknown");
     expect(cliUsageScope("codex_cli")).toBe("unknown");
   });

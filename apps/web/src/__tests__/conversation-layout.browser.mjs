@@ -5,7 +5,7 @@ import { after, before, test } from 'node:test'
 import { mkdirSync } from 'node:fs'
 import { chromium, firefox, webkit } from 'playwright-core'
 import { preview } from 'vite'
-import { work, workRun, run, turn, page as workPage } from '../modules/agent_work/fixtures.test-support.ts'
+import { work, workRun, run, turn, page as workPage, statusPage } from '../modules/agent_work/fixtures.test-support.ts'
 import { workspaceChange } from '../modules/runs/workspaceFixtures.test-support.ts'
 
 // Exercise the built app, including Shell and Project layout. No request reaches
@@ -48,18 +48,20 @@ async function assertMenuUnclipped(page) {
 }
 
 /**
- * Turn streams for live Runs, held open as the server holds a working turn's:
- * an opening snapshot, then nothing until the reader leaves. An empty body would
- * be a stream that broke before the turn settled, which the surface reopens on
+ * Turns of live Runs. Their streams are held open as the server holds a working
+ * turn's: an opening snapshot, then nothing until the reader leaves. An empty body
+ * would be a stream that broke before the turn settled, which the surface reopens on
  * every poll; the default 404 would be a refusal, which removes the Run's turn.
+ * Over HTTP/1.1 only the newest one is streamed and the others are read.
  */
 async function holdTurnStreams(page, runIds, overrides = {}) {
   await page.addInitScript(({ snapshots }) => {
     const fetch = window.fetch.bind(window)
     window.fetch = (url, options) => {
-      const runId = String(url).match(/\/runs\/([^/?]+)\/turn\/stream$/)?.[1]
+      const [, runId, streamed] = String(url).match(/\/runs\/([^/?]+)\/turn(?:(\/stream)|\?held=.*)$/) ?? []
       const snapshot = runId && snapshots[decodeURIComponent(runId)]
       if (!snapshot) return fetch(url, options)
+      if (!streamed) return Promise.resolve(Response.json({ ...snapshot, held: '', parts_from: 0 }))
       const stream = new ReadableStream({
         start(controller) {
           controller.enqueue(new TextEncoder().encode(`event: turn.snapshot\ndata: ${JSON.stringify({ type: 'turn.snapshot', turn: snapshot })}\n\n`))
@@ -83,7 +85,7 @@ async function mockApi(page, conversations = [session], messages = [message]) {
     if (path === '/me') data = { id: 'user-layout', name: 'Layout tester', email: 'layout@example.test',
       default_space_id: room.space_id, instance_role: 'member' }
     else if (path === '/me/spaces') data = [{ id: room.space_id, name: 'Layout Space', type: 'personal', role: 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/me/summary') data = { pending_proposals_count: 0, assigned_tasks_count: 0, recent_runs: [], recent_participation: [], accessible_spaces_count: 1, spaces: [{ space_id: room.space_id, name: 'Layout Space', type: 'personal', pending_proposals_count: 0, assigned_tasks_count: 0, recent_failed_runs_count: 0 }] }
     else if (path === '/me/timeline' || path === '/me/pending') data = []
     else if (path === '/me/tasks') data = pageOf([])
@@ -110,6 +112,8 @@ async function mockApi(page, conversations = [session], messages = [message]) {
     else if (path === '/agents' || path.endsWith('/members')) data = []
     else if (path.endsWith('/quota')) data = { warn_pct: 80, logins: [], holds: [] }
     else if (path === '/rooms/pending-approvals' || path === '/proposals') data = pageOf([])
+    else if (path === '/me/agent-attention/conversation-status') data = statusPage(new URL(route.request().url()).searchParams.getAll('conversation'), [item, ...conversations.flatMap(conversation => conversation.activity
+      ? [work({ space_id: room.space_id, identity: { kind: 'session', source_id: conversation.id }, group: 'working', activity: conversation.activity, runs: [], unread: false })] : [])])
     else if (path === '/me/agent-attention/item') data = item
     else if (path === '/me/agent-attention') data = workPage([item])
     else if (path === '/me/agent-attention/snapshot') data = { type: 'attention.snapshot', seq: 1,
@@ -418,20 +422,15 @@ test(`All working delegation members stay after returned results (${viewport.wid
     await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`)
     const parent = page.getByTestId('turn-parent-live')
     await parent.waitFor()
-    await page.waitForFunction(() => {
-      const parent = document.querySelector('[data-testid="turn-parent-live"]')
-      const child = [...document.querySelectorAll('[data-role="agent"]')].find(node => node.textContent.includes('Returned child findings'))
-      return child && parent && Boolean(child.compareDocumentPosition(parent) & Node.DOCUMENT_POSITION_FOLLOWING)
-    })
-    const sibling = page.getByTestId('turn-child-live')
-    await sibling.waitFor()
-    await page.waitForFunction(() => {
-      const sibling = document.querySelector('[data-testid="turn-child-live"]')
-      const result = [...document.querySelectorAll('[data-role="agent"]')].find(node => node.textContent.includes('Returned child findings'))
-      return result && sibling && Boolean(result.compareDocumentPosition(sibling) & Node.DOCUMENT_POSITION_FOLLOWING)
-    })
-    assert.equal(await sibling.count(), 1)
-    assert.match(await sibling.textContent(), /delegated by/i)
+    // Both Agents are rows of one card; the parent's own turn goes on below it.
+    const card = page.getByTestId('delegation-card')
+    await card.waitFor()
+    assert.equal(await card.count(), 1)
+    const rows = card.locator('[data-delegated-run]')
+    assert.deepEqual(await rows.evaluateAll(items => items.map(item => [item.dataset.delegatedRun, item.dataset.state]).sort()), [['child-done', 'done'], ['child-live', 'working']])
+    await card.getByText('Returned child findings').filter({ visible: true }).waitFor()
+    assert.ok(await card.evaluate(node => Boolean(node.compareDocumentPosition(document.querySelector('[data-testid="turn-parent-live"]')) & Node.DOCUMENT_POSITION_FOLLOWING)))
+    assert.equal(await page.getByTestId('turn-child-live').count(), 0)
     assert.equal(await parent.count(), 1)
     assert.equal(await page.getByTestId('turn-child-done').count(), 0)
   } finally { await page.close() }
@@ -593,12 +592,10 @@ test('Room keeps live delegation below a late cancellation', async () => {
       await waiting.waitFor()
       assert.equal(await tags.count(), 1)
       assert.equal(await stopAll.count(), 0)
-      const completed = page.getByText(locale === 'en' ? '2 delegated results · expand' : '2 条委派结果 · 点击展开', { exact: true })
-      await completed.waitFor()
-      assert.equal(await completed.evaluate(summary => summary.parentElement.open), false)
-      await completed.click()
-      assert.equal(await completed.evaluate(summary => summary.parentElement.open), true)
-      await completed.click()
+      const row = id => page.locator(`[data-delegated-run="${id}"]`)
+      for (const id of previousIds) await row(id).waitFor()
+      assert.equal(await row(previousIds[0]).getAttribute('data-state'), 'done')
+      assert.match(await row(previousIds[0]).innerText(), /Earlier review 1/)
 
       child = 'running'
       await stopAll.waitFor()
@@ -625,34 +622,41 @@ test('Room keeps live delegation below a late cancellation', async () => {
       await page.screenshot({ path: `${shot}-confirm.png`, animations: 'disabled' })
       await confirm.getByRole('button', { name: locale === 'en' ? 'Cancel' : '取消', exact: true }).click()
       await confirm.waitFor({ state: 'hidden' })
-      const liveTurn = page.getByTestId('turn-child-live')
+      const card = page.getByTestId('delegation-card').filter({ has: row('child-live') })
+      await card.waitFor()
+      const pendingChanges = page.getByTestId('conversation-pending-work')
+      const current = await card.elementHandle()
+      assert.ok(await pendingChanges.evaluate((pending, card) =>
+        Boolean(card.compareDocumentPosition(pending) & Node.DOCUMENT_POSITION_FOLLOWING), current))
+      const cancelled = await page.getByText(recent.content, { exact: true }).elementHandle()
+      assert.ok(await card.evaluate((current, previous) =>
+        Boolean(previous.compareDocumentPosition(current) & Node.DOCUMENT_POSITION_FOLLOWING), cancelled))
+      await row('child-live').click()
+      const pane = page.getByTestId('delegated-run-pane')
+      const liveTurn = pane.getByTestId('turn-child-live')
       const tool = liveTurn.getByRole('button', { name: /Inspect changed files/ })
       await tool.waitFor()
       assert.equal(await liveTurn.count(), 1)
-      const pendingChanges = page.getByTestId('conversation-pending-work')
-      const current = await liveTurn.elementHandle()
-      assert.ok(await pendingChanges.evaluate((pending, turn) =>
-        Boolean(turn.compareDocumentPosition(pending) & Node.DOCUMENT_POSITION_FOLLOWING), current))
-      const cancelled = await page.getByText(recent.content, { exact: true }).elementHandle()
-      assert.ok(await liveTurn.evaluate((current, previous) =>
-        Boolean(previous.compareDocumentPosition(current) & Node.DOCUMENT_POSITION_FOLLOWING), cancelled))
       assert.ok(await liveTurn.getByText('Claude', { exact: true }).isVisible())
       await tool.click()
       await liveTurn.getByText(/src\/app\.ts/).waitFor()
-      const bounds = await activity.boundingBox()
+      const bounds = await pane.boundingBox()
       assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width + 1)
       await page.screenshot({ path: `${shot}.png`, animations: 'disabled' })
 
       child = 'finalizing'
-      await waiting.waitFor()
       await stopAll.waitFor({ state: 'detached' })
       assert.ok(await tool.isVisible())
       child = 'succeeded'
       await page.evaluate(() => window.dispatchEvent(new Event('fixture:finish-delegation')))
       await liveTurn.waitFor({ state: 'detached' })
-      const disclosure = page.locator('details').filter({ hasText: result.content }).getByText(locale === 'en' ? 'Delegated result · expand to read' : '委派结果 · 点击展开', { exact: true })
-      await disclosure.click()
-      await page.getByText(result.content, { exact: true }).waitFor()
+      await pane.getByText(result.content, { exact: true }).waitFor()
+      // Escape gives the conversation back, with the result on the row.
+      await pane.getByRole('button').first().focus()
+      await page.keyboard.press('Escape')
+      await pane.waitFor({ state: 'detached' })
+      assert.equal(await row('child-live').getAttribute('data-state'), 'done')
+      assert.match(await row('child-live').innerText(), /The delegated review is complete/)
       assert.ok(await waiting.isVisible())
     } finally { await page.close() }
   }
@@ -821,6 +825,97 @@ test('Room activity strip shows each Run as a tag, scrolls past visible rows and
       assert.equal(await tags.count(), runs.length - 1)
       assert.ok(await stop('Claude').isVisible())
       await page.screenshot({ path: `${shot}-after-stop.png`, animations: 'disabled' })
+
+      // The same busy Room in Conversations has Shell launchers above the strip.
+      if (width >= 1024) {
+        await page.goto(baseUrl + '/agent-work')
+        await page.locator('[data-work-row]').first().click()
+        await page.locator('html[data-conversation-seam]').waitFor()
+        const stopAll = page.locator('[data-work-detail] [data-activity-stop-all]')
+        await stopAll.click({ trial: true })
+        const strip = await page.locator('[data-work-detail] [data-conversation-activity]').boundingBox()
+        const stopBox = await stopAll.boundingBox()
+        const rightGap = strip.x + strip.width - stopBox.x - stopBox.width
+        assert.ok(rightGap >= 0 && rightGap <= 16, `Stop all inset: ${rightGap}px`)
+        const capture = page.locator('[data-floating-launcher=""]')
+        const launcher = await capture.boundingBox()
+        assert.ok(Math.abs(strip.y - launcher.y - launcher.height - 16) <= 1)
+        await capture.click()
+        const panel = await page.locator('[data-quick-capture-panel]').boundingBox()
+        assert.ok(panel.y >= 0 && panel.y + panel.height < launcher.y)
+      }
+    } finally { await page.close() }
+  }
+})
+
+test('Room moves the activity strip, the turn and one shared poll together when a Run is stopped beside its turn', async () => {
+  const shots = '/tmp/rainver-stop-beside-turn'
+  mkdirSync(shots, { recursive: true })
+  const member = { agent_id: 'agent-0', agent_name: 'Assistant', role: 'manager', status: 'active' }
+  const request = { ...message, id: 'stop-request', role: 'user', content: 'Review everything', metadata_json: { run_ids: ['stopped-run'] } }
+  for (const [locale, theme, width] of [['en', 'light', 1280], ['zh-CN', 'dark', 390]]) {
+    const page = await browser.newPage({ viewport: { width, height: 800 }, serviceWorkers: 'block' })
+    page.setDefaultTimeout(8_000)
+    try {
+      await page.addInitScript(({ locale, theme }) => {
+        localStorage.setItem('rainver:locale', locale)
+        localStorage.setItem('rainver:theme', theme)
+        // The turn itself never answers: only the Run says how it goes.
+        const fetch = window.fetch.bind(window)
+        window.fetch = (url, options) => /\/runs\/stopped-run\/turn/.test(String(url)) ? new Promise(() => {}) : fetch(url, options)
+      }, { locale, theme })
+      await mockApi(page)
+      let status = 'running', reads = []
+      await page.route('**/api/v1/**', async route => {
+        const path = new URL(route.request().url()).pathname
+        if (path.endsWith('/actions/run.stop')) {
+          status = 'cancelling'
+          return route.fulfill({ json: { status: 'succeeded', data: {} } })
+        }
+        if (path.endsWith('/mainline-room')) return route.fulfill({ json: { room, viewer_can_write: true } })
+        if (path.endsWith('/retrieval')) return route.fulfill({ json: { enabled: false, preferred_domains: [] } })
+        if (path.endsWith(`/rooms/${room.id}`)) return route.fulfill({ json: {
+          room, viewer_can_write: true, other_member_names: [], agent_count: 1, agent_members: [member], user_members: [],
+        } })
+        if (path.endsWith('/messages')) return route.fulfill({ json: { ...pageOf([request]), conversation: session, queued: [], active_run_ids: status === 'cancelled' ? [] : ['stopped-run'] } })
+        if (path.endsWith('/runs/stopped-run')) {
+          reads.push(Date.now())
+          return route.fulfill({ json: { id: 'stopped-run', space_id: room.space_id, agent_id: member.agent_id, session_id: session.id,
+            owner_user_id: 'user-layout', instructed_by_user_id: 'user-layout', created_at: now, status } })
+        }
+        return route.fallback()
+      })
+      await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`)
+      const activity = page.getByRole('status', { name: locale === 'en' ? 'Current activity' : '当前工作状态' })
+      const beside = page.getByTestId('conversation-run-controls-stopped-run')
+      const stop = beside.getByRole('button', { name: locale === 'en' ? 'Stop' : '停止', exact: true })
+      await activity.waitFor()
+      const composer = page.locator('[data-conversation-composer] [contenteditable="true"]')
+      await composer.click()
+      await page.keyboard.type('Half-written thought')
+      await stop.click()
+      const stopping = locale === 'en' ? /Stopping/ : /正在停止/
+      await activity.getByText(stopping).first().waitFor()
+      assert.ok(await stop.isDisabled())
+      await page.screenshot({ path: `${shots}/${locale}-${theme}-${width}-stopping.png`, animations: 'disabled' })
+
+      // Shown at two places and followed once: one read about every 700 ms.
+      reads = []
+      await page.waitForTimeout(2_200)
+      assert.ok(reads.length >= 2 && reads.length <= 4, `reads while stopping: ${reads.length}`)
+
+      status = 'cancelled'
+      await beside.getByText(locale === 'en' ? /^Turn cancelled/ : /已取消/).waitFor()
+      await activity.waitFor({ state: 'hidden' })
+      assert.equal(await stop.count(), 0)
+      assert.equal(await composer.innerText(), 'Half-written thought')
+      reads = []
+      await page.waitForTimeout(1_500)
+      assert.equal(reads.length, 0, 'an ended Run is no longer followed')
+      await page.screenshot({ path: `${shots}/${locale}-${theme}-${width}-cancelled.png`, animations: 'disabled' })
+    } catch (error) {
+      await page.screenshot({ path: `${shots}/failure-${locale}-${width}.png` })
+      throw error
     } finally { await page.close() }
   }
 })
@@ -1102,16 +1197,16 @@ test('Message file attachments stay compact below image thumbnails', async () =>
   }
 })
 
-test('mobile navigation and More fit narrow screens and retain Space scope', async () => {
+test('mobile navigation and More fit narrow screens and keep all Spaces from a personal page', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 700 }, serviceWorkers: 'block' })
   try {
     await mockApi(page)
     await page.goto(`${baseUrl}/agent-work`)
     const nav = page.getByRole('navigation', { name: 'Primary', exact: true })
-    await nav.waitFor()
-    assert.equal(await nav.getByRole('link').count(), 3)
-    assert.equal(await nav.getByRole('link', { name: 'Conversations' }).getAttribute('href'), '/agent-work')
-    assert.equal(await nav.getByRole('link', { name: 'Projects', exact: true }).getAttribute('href'), `/spaces/${room.space_id}/projects`)
+    await nav.getByRole('link', { name: 'Projects', exact: true }).waitFor()
+    assert.equal(await nav.getByRole('link').count(), 4)
+    assert.equal(await nav.getByRole('link', { name: 'Chats' }).getAttribute('href'), '/agent-work')
+    assert.equal(await nav.getByRole('link', { name: 'Projects', exact: true }).getAttribute('href'), '/projects')
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 640 })
       await nav.getByRole('button', { name: 'More', exact: true }).click()
@@ -1123,14 +1218,12 @@ test('mobile navigation and More fit narrow screens and retain Space scope', asy
       const box = await dialog.boundingBox()
       assert.ok(box.x >= 0 && box.x + box.width <= width, 'More fits horizontally')
       assert.ok(box.y >= 0 && box.y + box.height <= 640, 'More fits vertically')
-      await dialog.getByRole('link', { name: 'Settings', exact: true }).scrollIntoViewIfNeeded()
+      await dialog.getByRole('link', { name: 'Evolution', exact: true }).scrollIntoViewIfNeeded()
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'hidden' })
     }
-    await nav.getByRole('button', { name: 'More', exact: true }).click()
-    await page.getByRole('dialog').getByRole('link', { name: 'Inbox', exact: true }).click()
-    await page.getByRole('dialog').waitFor({ state: 'hidden' })
-    assert.ok(page.url().endsWith(`/spaces/${room.space_id}/activity`))
+    await nav.getByRole('link', { name: 'Inbox', exact: true }).click()
+    assert.equal(new URL(page.url()).pathname, '/activity')
   } finally { await page.close() }
 })
 
@@ -1218,13 +1311,10 @@ test('mobile Project chat close remains reachable and the panel can reopen', asy
     await page.getByTestId('project-chat-sidecar').waitFor({ state: 'hidden' })
     const reopen = page.getByRole('button', { name: 'Open Project chat', exact: true })
     const reopenBox = await reopen.boundingBox()
-    const navBox = await page.getByRole('navigation', { name: 'Primary', exact: true }).boundingBox()
-    assert.ok(reopenBox.y + reopenBox.height <= navBox.y, 'reopen stays above bottom navigation')
-    assert.ok(Math.abs(navBox.y + navBox.height - 680) <= 1, 'navigation background reaches the viewport bottom')
-    const projectsTab = await page.getByRole('navigation', { name: 'Primary', exact: true }).getByRole('link', { name: 'Projects', exact: true }).boundingBox()
-    assert.ok(projectsTab.y + projectsTab.height <= 646, 'navigation controls clear the home indicator')
+    assert.equal(await page.getByRole('navigation', { name: 'Primary', exact: true }).count(), 0, 'no bottom bar inside a Project')
+    assert.ok(reopenBox.y + reopenBox.height <= 646, 'reopen clears the home indicator')
     const capture = await page.getByRole('button', { name: 'Quick capture', exact: true }).boundingBox()
-    assert.ok(capture.y + capture.height <= navBox.y, 'quick capture does not cover navigation')
+    assert.ok(capture.y + capture.height <= 646, 'quick capture clears the home indicator')
     await reopen.click()
     await close.waitFor()
   } finally { await page.close() }
@@ -1238,7 +1328,8 @@ for (const [label, drawer] of [['phone chat', false], ['phone chat and its conve
     const params = () => new URL(page.url()).searchParams
     await page.goto(`${baseUrl}/home`)
     await page.getByRole('navigation',{name:'Primary',exact:true}).waitFor()
-    await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/files`)
+    // The board leaves the chat room beside it by default; Files, with a sidebar of its own, does not.
+    await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/board`)
     await page.getByRole('button',{name:'Open Project chat',exact:true}).click()
     await page.getByTestId('project-chat-sidecar').getByRole('log',{name:'Conversation messages',exact:true}).waitFor()
     assert.equal(params().get('projectChat'),'1')
@@ -1255,7 +1346,7 @@ for (const [label, drawer] of [['phone chat', false], ['phone chat and its conve
     await page.waitForURL(url=>new URL(url).pathname==='/home')
     // Forward returns to the Project page with the chat beside it, not to a phone overlay.
     await page.goForward()
-    await page.waitForFunction(()=>location.pathname.endsWith('/files') && !/projectChat|conversationDrawer/.test(location.search))
+    await page.waitForFunction(()=>location.pathname.endsWith('/board') && !/projectChat|conversationDrawer/.test(location.search))
     await page.getByTestId('project-chat-sidecar').waitFor()
   } finally { await page.close() }
 })
@@ -1277,10 +1368,11 @@ test('a phone chat carried through widen and narrow keeps its drawer, closes, an
     await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/files`)
     await page.getByRole('button',{name:'Open Project chat',exact:true}).click()
     await sidecar.getByRole('log',{name:'Conversation messages',exact:true}).waitFor()
-    await page.getByText('Review workspace cleanup', { exact: true }).first().waitFor({ state: 'attached' })
-    assert.equal(await sidecar.getByText('Review workspace cleanup', { exact: true }).count(), 0)
+    // The phone chat covers the Project header, so it carries the pending items; beside the page it leaves them to the header.
+    await sidecar.getByText('Review workspace cleanup', { exact: true }).waitFor()
     await page.setViewportSize({width:1280,height:680})
     await page.waitForFunction(()=>!/projectChat/.test(location.search))
+    await sidecar.getByText('Review workspace cleanup', { exact: true }).waitFor({ state: 'detached' })
     await page.setViewportSize({width:393,height:680})
     await page.waitForFunction(()=>document.documentElement.hasAttribute('data-mobile-conversation'))
     await close.waitFor()
@@ -1330,38 +1422,29 @@ test('Settings verifies the running build and exposes opt-in mobile layout diagn
   } finally { await page.close() }
 })
 
-test('Project navigation scrolls independently and file separators use theme borders', async () => {
+test('The Project header and tabs stay put while a page scrolls, and the file separators use theme borders', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 800 }, serviceWorkers: 'block' })
   try {
     await mockApi(page)
     await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/files`)
-    const sidebar = page.locator('[data-project-navigation]')
+    const tabs = page.locator('[data-project-tabs]')
     const content = page.locator('[data-project-area-content]')
-    await sidebar.waitFor()
+    await tabs.waitFor()
     await page.getByRole('button', { name: 'first.txt', exact: true }).waitFor()
-    const themeBorder = await page.locator('header').first().evaluate(element => getComputedStyle(element).borderBottomColor)
+    const themeBorder = await tabs.evaluate(element => getComputedStyle(element).borderBottomColor)
     assert.equal(await content.locator('.border-r').first().evaluate(element => getComputedStyle(element).borderRightColor), themeBorder)
-    assert.equal(await content.locator('.border-b').first().evaluate(element => getComputedStyle(element).borderBottomColor), themeBorder)
+    // Files keeps its own scroll; the overview scrolls as a page under the same tabs.
+    await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}`)
+    await content.getByRole('heading', { level: 1 }).waitFor()
     await page.evaluate(() => {
-      for (const selector of ['[data-project-area-content]', '[data-project-navigation]']) {
-        const extra = document.createElement('div'); extra.style.height = '2400px'
-        document.querySelector(selector).append(extra)
-      }
+      const extra = document.createElement('div'); extra.style.height = '2400px'
+      document.querySelector('[data-project-area-content]').append(extra)
     })
-    const sidebarBefore = await sidebar.boundingBox()
-    const contentBox = await content.boundingBox()
+    const before = await tabs.boundingBox(), contentBox = await content.boundingBox()
     await page.mouse.move(contentBox.x + 30, contentBox.y + 30)
     await page.mouse.wheel(0, 400)
     await page.waitForFunction(() => document.querySelector('[data-project-area-content]').scrollTop > 0)
-    assert.equal(await sidebar.evaluate(element => element.scrollTop), 0)
-    assert.equal((await sidebar.boundingBox()).y, sidebarBefore.y)
-    const contentScroll = await content.evaluate(element => element.scrollTop)
-    await page.mouse.move(sidebarBefore.x + 30, sidebarBefore.y + 30)
-    await page.mouse.wheel(0, 400)
-    await page.waitForFunction(() => document.querySelector('[data-project-navigation]').scrollTop > 0)
-    assert.equal(await content.evaluate(element => element.scrollTop), contentScroll)
-    assert.equal(await sidebar.evaluate(element => getComputedStyle(element).borderRightColor),
-      await page.locator('header').first().evaluate(element => getComputedStyle(element).borderBottomColor))
+    assert.equal((await tabs.boundingBox()).y, before.y)
     assert.equal(await page.locator('.app-safe-shell > div > main').evaluate(element => element.scrollTop), 0)
   } finally { await page.close() }
 })
@@ -1657,7 +1740,10 @@ test('Agent Work gives phone lists and conversations their height and keeps desk
       const en = locale === 'en'
       const waitRow = rows.filter({ hasText: waiting.title })
       assert.ok(await waitRow.getByText(en ? 'Running: Codex' : '运行中：Codex', { exact: true }).isVisible())
-      assert.ok(await waitRow.getByText(en ? 'Waiting: Claude' : '等待中：Claude', { exact: true }).isVisible())
+      // The strongest thing said once: who runs, not also who waits for them.
+      assert.equal(await waitRow.getByText(en ? 'Waiting: Claude' : '等待中：Claude', { exact: true }).count(), 0)
+      assert.equal(await waitRow.getByRole('status').count(), 1)
+      await waitRow.getByRole('status', { name: en ? 'Conversation running' : '对话运行中' }).waitFor()
       // Phone list: compact toolbar, filters and notification settings collapsed, groups with work first.
       const filters = page.getByRole('button', { name: en ? /Filters/ : /筛选/ })
       assert.equal(await filters.getAttribute('aria-expanded'), 'false')
@@ -1784,7 +1870,7 @@ test('Conversation launchers find the message line when Spaces load late, fail, 
     await page.waitForFunction(() => {
       const line = document.querySelector('aside [data-conversation-transcript]').getBoundingClientRect().bottom
       const launchers = [...document.querySelectorAll('[data-floating-launcher]')].map(node => node.getBoundingClientRect())
-      return launchers.length === 2 && launchers.every(box => Math.abs(box.top + box.height / 2 - line) <= 1)
+      return launchers.length === 2 && launchers.every(box => Math.abs(line - box.bottom - 16) <= 1)
     }, undefined, { timeout: 5_000 })
     await page.screenshot({ path: `${shots}/rainver-agent-work-late-spaces-${shot}.png` })
   }
@@ -1805,6 +1891,17 @@ test('Conversation launchers find the message line when Spaces load late, fail, 
     answer()
     await open('slow')
 
+    // They step back only while someone writes in the conversation.
+    const launchers = opacity => page.waitForFunction(opacity => [...document.querySelectorAll('[data-floating-launcher]')]
+      .every(launcher => getComputedStyle(launcher).opacity === opacity), opacity, { timeout: 5_000 })
+    const field = page.locator('[data-work-detail] [data-conversation-input]').locator('textarea, [contenteditable="true"]').first()
+    await field.click()
+    await launchers('0.7')
+    await field.blur()
+    await launchers('1')
+    await field.click()
+    await launchers('0.7')
+
     // Failed first read, then Retry.
     await page.reload()
     answer = await nextRead()
@@ -1816,13 +1913,382 @@ test('Conversation launchers find the message line when Spaces load late, fail, 
     answer = await nextRead()
     answer()
     await open('retry')
+    await field.click()
+    await launchers('0.7')
 
-    // Leaving clears the line; coming back with the Spaces already read finds it again.
+    // Leaving, even while writing, clears the line; coming back with the Spaces already read finds it again.
     await page.getByRole('navigation', { name: 'Global navigation' }).getByRole('link', { name: 'Home', exact: true }).click()
     await page.waitForFunction(() => !document.querySelector('[data-work-detail]') && !document.documentElement.hasAttribute('data-conversation-seam'))
+    await launchers('1')
     await page.goBack()
     await open('return')
   } finally { await page.close() }
+})
+
+// Lets a page whose clock is paused run its short timers, slower than real time and for less than one 5s poll in all.
+function shortTimers(page) {
+  let running = true
+  const done = (async () => {
+    for (let time = 0; running && time < 4800; time += 16) {
+      await page.clock.runFor(16)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  })()
+  done.catch(() => {})
+  return { stop: () => { running = false; return done } }
+}
+
+for (const [width, theme, locale] of [[1800, 'light', 'zh-CN'], [1800, 'dark', 'zh-CN'], [1280, 'light', 'en'], [390, 'dark', 'zh-CN']]) test(`Agent Work reads a delegated Agent beside its conversation, or over it with a way back (${width} ${theme})`, async () => {
+  const shots = '/tmp/rainver-delegated-pane'
+  mkdirSync(shots, { recursive: true })
+  const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: width === 390, serviceWorkers: 'block' })
+  try {
+    await page.addInitScript(({ theme, locale }) => { localStorage.setItem('rainver:theme', theme); localStorage.setItem('rainver:locale', locale) }, { theme, locale })
+    await mockApi(page, [session], [
+      { ...message, id: 'ask', role: 'user', user_id: 'user-layout', run_id: null, content: 'Check the export', created_at: now, metadata_json: { run_ids: ['lead'], delegated_run_ids: ['helper'] } },
+      { ...message, id: 'helper-reply', run_id: 'helper', sender_agent_id: 'agent-helper', content: 'The export is complete.' },
+      { ...message, id: 'lead-reply', run_id: 'lead', content: 'All of it is ready.' },
+    ])
+    await page.route('**/api/v1/rooms/room-layout', route => route.fulfill({ json: { room, viewer_can_write: true, other_member_names: [], agent_count: 2,
+      agent_members: [{ agent_id: 'agent-layout', agent_name: 'Layout manager', role: 'manager' }, { agent_id: 'agent-helper', agent_name: 'Helper', role: 'member' }], user_members: [] } }))
+    for (const id of ['lead', 'helper']) {
+      await page.route(`**/api/v1/runs/${id}`, route => route.fulfill({ json: run({ id, session_id: session.id, space_id: room.space_id, status: 'succeeded', created_at: now,
+        ...(id === 'helper' ? { agent_id: 'agent-helper', parent_run_id: 'lead', delegation_id: 'delegation-helper', instruction: 'Compare every exported column.' } : { agent_id: 'agent-layout' }) }) }))
+      await page.route(`**/api/v1/runs/${id}/turn`, route => route.fulfill({ json: turn({ run_id: id }) }))
+    }
+    await page.goto(baseUrl + '/agent-work')
+    await page.locator('[data-work-row]').first().click()
+    const row = page.locator('[data-delegated-run="helper"]')
+    await row.waitFor()
+    await row.click()
+    const pane = page.getByTestId('delegated-run-pane')
+    await pane.getByText('Compare every exported column.').waitFor()
+    await pane.getByText('The export is complete.').waitFor()
+    assert.equal(await pane.getAttribute('data-layout'), width >= 1280 ? 'beside' : 'cover')
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
+    await page.screenshot({ path: `${shots}/agent-work-${width}-${theme}.png`, animations: 'disabled' })
+    await pane.getByRole('button', { name: /^(Back|返回|Close this work|关闭过程)$/ }).click()
+    await pane.waitFor({ state: 'detached' })
+    await page.getByText('All of it is ready.').waitFor()
+  } finally { await page.close() }
+})
+
+/** The one work of the list opens this conversation: a direct chat with its Agent, or a Room whose replies have Runs. */
+async function mockOpening(page, direct, onTurn = () => {}) {
+  if (direct) {
+    const chat = { ...item, project_id: null, operations: [{ ...item.operations[0], room_id: null }] }
+    await page.route('**/api/v1/me/agent-attention/item?*', route => route.fulfill({ json: chat }))
+    await page.route('**/api/v1/agents/agent-layout', route => route.fulfill({ json: {
+      id: 'agent-layout', space_id: room.space_id, name: 'Direct Agent', status: 'active', agent_kind: 'standard',
+    } }))
+    await page.route('**/api/v1/agents/*/conversation-backends**', route => route.fulfill({ json: {
+      options: [{ runtime_profile_id: 'profile', name: 'CLI', runtime_key: 'claude_code', usable: true }],
+      binding: { runtime_profile_id: 'profile', runtime_key: 'claude_code' }, session_config: [],
+    } }))
+  } else {
+    await page.route('**/api/v1/rooms/room-layout', route => route.fulfill({ json: {
+      room, viewer_can_write: true, other_member_names: [], agent_count: 1,
+      agent_members: [{ agent_id: 'agent-layout', agent_name: 'Layout manager', role: 'manager' }], user_members: [],
+    } }))
+    await page.route('**/api/v1/runs/history-*', route => route.fulfill({ json: run({
+      id: new URL(route.request().url()).pathname.split('/').at(-1), session_id: session.id, space_id: room.space_id,
+    }) }))
+    await page.route('**/api/v1/runs/history-*/turn', route => {
+      const id = new URL(route.request().url()).pathname.split('/').at(-2)
+      onTurn(id)
+      return route.fulfill({ json: turn({ run_id: id }) })
+    })
+  }
+}
+
+for (const direct of [false, true]) test(`Agent Work opens ${direct ? 'direct chat' : 'Room'} history at the tail and follows viewport changes`, async () => {
+  for (const width of [390, 1280]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: width === 390, serviceWorkers: 'block' })
+    const history = Array.from({ length: 50 }, (_, index) => ({
+      ...message, id: 'row-' + index, run_id: direct ? null : 'history-' + index,
+      content: 'Reply ' + index + ' — ' + 'The saved conversation stays readable. '.repeat(5),
+    }))
+    const turns = new Set()
+    const details = Promise.withResolvers()
+    const backfill = Promise.withResolvers()
+    let pages = 0
+    let opening
+    try {
+      await page.addInitScript(() => localStorage.setItem('rainver:locale', 'en'))
+      // The page's timers advance only as given here, so opening is over before anything periodic is due however slow the
+      // machine is; polling is let through at the end. Frames stay the browser's own, because the first one is measured.
+      await page.addInitScript(() => { window.nativeFrames = [window.requestAnimationFrame, window.cancelAnimationFrame] })
+      await page.clock.install()
+      await page.addInitScript(() => { [window.requestAnimationFrame, window.cancelAnimationFrame] = window.nativeFrames })
+      await page.clock.pauseAt(Date.now() + 1000)
+      opening = shortTimers(page)
+      await mockApi(page, [session], history)
+      await mockOpening(page, direct, id => turns.add(id))
+      await page.route(direct ? '**/api/v1/agents/agent-layout' : '**/api/v1/rooms/room-layout', async route => {
+        await details.promise
+        await route.fallback()
+      })
+      await page.route('**/api/v1/**/messages**', async route => {
+        const probe = new URL(route.request().url()).searchParams.get('limit') === '1'
+        if (!probe && ++pages > 1) await backfill.promise
+        const rows = probe ? history.slice(-1) : history
+        await route.fulfill({ json: direct ? rows : { ...pageOf(rows), conversation: session, queued: [] } })
+      })
+      await page.goto(baseUrl + '/agent-work')
+      // Record the first frame, not just the eventual position after an animation: as it is painted, so after the
+      // transcript's resize observers, which make up for a composer that got its editor in this same frame.
+      await page.evaluate(() => {
+        const watch = () => {
+          const el = document.querySelector('[data-work-detail] [data-conversation-content]')?.parentElement
+          if (!el?.querySelector('[data-message-id="row-49"]')) return requestAnimationFrame(watch)
+          new ResizeObserver((_, observer) => {
+            observer.disconnect()
+            window.firstGap = el.scrollHeight - el.clientHeight - el.scrollTop
+          }).observe(el)
+        }
+        requestAnimationFrame(watch)
+      })
+      const newest = direct ? null : page.waitForRequest('**/runs/history-49/turn')
+      const historyReady = page.waitForResponse('**/api/v1/**/messages**', { timeout: 5000 })
+      const row = page.locator('[data-work-row]').first()
+      await row.click()
+      await historyReady
+      assert.equal(await page.locator('[data-message-id="row-49"]').count(), 0, 'wait for authorized detail')
+      details.resolve()
+      await page.waitForFunction(() => window.firstGap !== undefined)
+      assert.ok(Math.abs(await page.evaluate(() => window.firstGap)) < 3)
+      await newest
+      assert.ok(!turns.has('history-0'))
+      const content = page.locator('[data-work-detail] [data-conversation-content]')
+      // Run details can change the layout during any frame. Sample after the
+      // transcript's resize observers have run, still before the next paint.
+      const gap = () => content.evaluate(node => new Promise(resolve => {
+        const observer = new ResizeObserver(() => {
+          observer.disconnect()
+          const el = node.parentElement
+          resolve(el.scrollHeight - el.clientHeight - el.scrollTop)
+        })
+        observer.observe(node)
+      }))
+      const editor = page.locator('[data-work-detail] [data-conversation-input] textarea, [data-work-detail] [data-conversation-input] [contenteditable="true"]').first()
+      const height = await content.evaluate(node => node.parentElement.clientHeight)
+      await editor.fill('Long draft\n'.repeat(8))
+      assert.ok(Math.abs(await gap()) < 3)
+      assert.ok(await content.evaluate(node => node.parentElement.clientHeight) < height)
+      await editor.fill('')
+      assert.ok(Math.abs(await gap()) < 3)
+      await editor.fill('Another draft\n'.repeat(8))
+      assert.ok(Math.abs(await gap()) < 3)
+      const oldest = direct ? null : page.waitForRequest('**/runs/history-0/turn')
+      await content.evaluate(node => { node.parentElement.scrollTop = 0 })
+      await oldest
+      assert.ok(await gap() > 500)
+      await editor.fill('')
+      assert.ok(await gap() > 500)
+      await page.getByRole('button', { name: 'Scroll to latest' }).click()
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-work-detail] [data-conversation-content]').parentElement
+        return el.scrollHeight - el.clientHeight - el.scrollTop < 3
+      })
+      assert.equal(pages, 1, 'consume the parallel page exactly once')
+      if (width === 390) {
+        await page.locator('[data-detail-action=back]').click()
+        await row.click()
+        await page.locator('[data-message-id="row-49"]').waitFor()
+        assert.equal(await page.locator('[data-message-id="row-0"]').count(), 0)
+        assert.ok(Math.abs(await gap()) < 3)
+        backfill.resolve()
+        await page.locator('[data-message-id="row-0"]').waitFor()
+        assert.ok(Math.abs(await gap()) < 3)
+        assert.equal(pages, 2)
+      }
+      await opening.stop()
+      // The next poll waits for the one before it, so none may be held.
+      backfill.resolve()
+      // This conversation's own page reads: not the one-message probes, nor another conversation's.
+      const messages = direct ? `/api/v1/sessions/${session.id}/messages` : `/api/v1/rooms/${room.id}/conversations/${session.id}/messages`
+      let polls = 0
+      page.on('request', request => {
+        const url = new URL(request.url())
+        if (url.pathname === messages && url.searchParams.get('limit') !== '1') polls += 1
+      })
+      const advance = async time => {
+        await page.clock.runFor(time)
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      // Opening used part of the first interval. From the poll that ends it, the next is one whole interval away.
+      for (let time = 0; !polls && time < 5000; time += 100) await advance(100)
+      assert.equal(polls, 1, 'the open conversation is polled')
+      await advance(4800)
+      assert.equal(polls, 1, 'not again before five seconds')
+      const polled = page.waitForRequest(request => new URL(request.url()).pathname === messages, { timeout: 5000 })
+      await advance(300)
+      await polled
+      assert.equal(polls, 2)
+    } finally {
+      await opening?.stop().catch(() => {})
+      details.resolve()
+      backfill.resolve()
+      await page.close()
+    }
+  }
+})
+
+// `named`: the page says which Runs were delegated. A server before that does not, and their replies fold into cards only
+// once the Runs are read: the transcript then gets much shorter under its reader.
+for (const named of [true, false]) test(`Agent Work keeps the place someone reads while Runs and turns arrive late (delegated Runs ${named ? 'named' : 'not named'} by the page)`, async () => {
+  const at = minute => new Date(Date.parse('2026-10-23T08:00:00Z') + minute * 60_000).toISOString()
+  const prose = name => Array.from({ length: 5 }, (_, index) => `${name} paragraph ${index}. ${'It is read while the rest still loads. '.repeat(4)}`).join('\n\n')
+  const code = '\n\n```ts\n' + Array.from({ length: 30 }, (_, index) => `const line${index} = ${index}`).join('\n') + '\n```\n'
+  const runs = {}, history = []
+  const said = (id, runId, minute, content, more = {}) => {
+    runs[runId] = run({ id: runId, session_id: session.id, space_id: room.space_id, agent_id: 'agent-layout', created_at: at(minute), started_at: at(minute), ended_at: at(minute + 1), ...more })
+    history.push({ ...message, id, run_id: runId, sender_agent_id: 'agent-layout', content, created_at: at(minute + 1) })
+  }
+  for (let round = 0; round < 12; round++) {
+    const minute = round * 10
+    said(`answer-${round}`, `history-${round}`, minute + 6, prose(`Answer ${round}`) + code, { created_at: at(minute) })
+    if (round < 8) for (const child of [0, 1]) said(`child-${round}-${child}`, `history-child-${round}-${child}`, minute + 1, prose('Child'), { parent_run_id: `history-${round}`, delegation_id: `d-${round}-${child}` })
+  }
+  history.sort((a, b) => a.created_at.localeCompare(b.created_at))
+  for (const width of [390, 1280]) {
+    const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: width === 390, serviceWorkers: 'block' })
+    const details = Promise.withResolvers(), work = Promise.withResolvers()
+    try {
+      await page.addInitScript(() => localStorage.setItem('rainver:locale', 'en'))
+      await mockApi(page, [session], history)
+      await mockOpening(page, false)
+      await page.route('**/api/v1/runs/history-*', async route => { await details.promise; return route.fulfill({ json: runs[new URL(route.request().url()).pathname.split('/').at(-1)] }) })
+      await page.route('**/api/v1/runs/details?*', async route => {
+        await details.promise
+        return route.fulfill({ json: { items: new URL(route.request().url()).searchParams.getAll('run_id').map(id => ({ run_id: id, run: runs[id] })) } })
+      })
+      await page.route('**/api/v1/runs/history-*/turn', async route => {
+        const id = new URL(route.request().url()).pathname.split('/').at(-2)
+        await work.promise
+        return route.fulfill({ json: turn({ run_id: id, parts: [
+          ...Array.from({ length: 3 }, (_, index) => ({ type: 'tool_call', index, tool_call_id: `tool-${index}`, name: 'Read', status: 'completed' })),
+          { type: 'text', index: 3, text: history.find(item => item.run_id === id).content },
+        ] }) })
+      })
+      await page.route('**/api/v1/**/messages**', route => {
+        const rows = new URL(route.request().url()).searchParams.get('limit') === '1' ? history.slice(-1) : history
+        return route.fulfill({ json: { ...pageOf(rows), conversation: session, queued: [], ...named && { delegated_runs: Object.values(runs).filter(item => item.delegation_id) } } })
+      })
+      await page.goto(baseUrl + '/agent-work')
+      // As in Safari, which does not keep a place by itself.
+      await page.addStyleTag({ content: '* { overflow-anchor: none !important; }' })
+      await page.locator('[data-work-row]').first().click()
+      const content = page.locator('[data-work-detail] [data-conversation-content]')
+      await page.locator('[data-message-id="answer-0"]').waitFor({ state: 'attached' })
+      const cards = content.locator('[data-testid="delegation-card"]'), children = content.locator('[data-message-id^="child-"]')
+      assert.equal(await cards.count(), named ? 8 : 0)
+      assert.equal(await children.count(), named ? 0 : 16)
+
+      // Read in the middle of an answer: what is above it, and the line its work folds into, all come later.
+      const read = content.getByText(/^Answer 10 paragraph 3\./)
+      await read.evaluate(node => {
+        window.read = node
+        const viewport = node.closest('[data-conversation-content]').parentElement
+        viewport.scrollTop += node.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 40
+      })
+      await page.waitForTimeout(100)
+      const place = () => read.evaluate(node => ({ same: node === window.read,
+        top: node.getBoundingClientRect().top - node.closest('[data-conversation-content]').parentElement.getBoundingClientRect().top }))
+      const before = await place()
+      assert.ok(Math.abs(before.top - 40) < 3, JSON.stringify(before))
+      const stays = async what => {
+        await page.waitForTimeout(150)
+        const now = await place()
+        assert.ok(now.same, `${width} ${what}: the reply is drawn anew`)
+        assert.ok(Math.abs(now.top - before.top) < 3, `${width} ${what}: ${before.top} became ${now.top}`)
+      }
+      details.resolve()
+      await page.waitForFunction(count => document.querySelectorAll('[data-testid="delegation-card"]').length === count, 8)
+      assert.equal(await children.count(), 0)
+      await stays('Runs')
+      work.resolve()
+      await content.locator('[data-message-id="answer-10"]').getByRole('button', { name: /show work/ }).waitFor({ state: 'attached' })
+      await stays('turns')
+      // A code block further up is as high before it is seen as after: scrolling to it moves nothing else.
+      const heights = () => content.locator('[data-streamdown="code-block"]').evaluateAll(blocks => blocks.map(block => Math.round(block.getBoundingClientRect().height)))
+      assert.equal(new Set(await heights()).size, 1)
+      await page.getByRole('button', { name: 'Scroll to latest' }).click()
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-work-detail] [data-conversation-content]').parentElement
+        return el.scrollHeight - el.clientHeight - el.scrollTop < 3
+      })
+    } finally {
+      details.resolve()
+      work.resolve()
+      await page.close()
+    }
+  }
+})
+
+for (const direct of [false, true]) test(`Agent Work reopens ${direct ? 'direct chat' : 'Room'} history from its tail, once, and shows nothing kept that changed or was refused`, async () => {
+  const history = Array.from({ length: 50 }, (_, index) => ({ ...message, id: 'row-' + index, run_id: null, content: `Reply ${index}.` }))
+  // A Room listens to its Project first: the handshake comes before the Room's detail, long after it, or not at all.
+  for (const handshake of direct ? [0] : [0, 120, null]) for (const then of ['same', 'changed', 'refused']) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, serviceWorkers: 'block' })
+    const said = `${handshake}/${then}`
+    let revisit = false, reads = [], full = Promise.withResolvers()
+    try {
+      await page.addInitScript(({ handshake, project }) => {
+        localStorage.setItem('rainver:locale', 'en')
+        const fetch = window.fetch.bind(window)
+        window.fetch = (url, options) => {
+          if (handshake === null || !String(url).includes('/me/project-updates/stream')) return fetch(url, options)
+          return Promise.resolve(new Response(new ReadableStream({ start(controller) {
+            const frame = `event: project.ready\ndata: ${JSON.stringify({ type: 'ready', space_id: project.space_id, project_id: project.id })}\n\n`
+            setTimeout(() => { try { controller.enqueue(new TextEncoder().encode(frame)) } catch { /* The reader has left. */ } }, handshake)
+            options?.signal?.addEventListener('abort', () => { try { controller.error(options.signal.reason) } catch { /* Closed already. */ } })
+          } }), { headers: { 'Content-Type': 'text/event-stream' } }))
+        }
+      }, { handshake, project })
+      await mockApi(page, [session], history)
+      await mockOpening(page, direct)
+      await page.route('**/api/v1/**/messages**', async route => {
+        const probe = new URL(route.request().url()).searchParams.get('limit') === '1'
+        if (revisit) reads.push(probe ? 'probe' : 'page')
+        if (revisit && !probe) await full.promise
+        if (revisit && then === 'refused') return route.fulfill({ status: 404, json: { detail: 'Not found' } })
+        const now = revisit && then === 'changed' ? [...history.slice(1), { ...history[0], id: 'row-50', content: 'Reply 50.' }] : history
+        const rows = probe ? now.slice(-1) : now
+        return route.fulfill({ json: direct ? rows : { ...pageOf(rows), conversation: session, queued: [] } })
+      })
+      await page.goto(baseUrl + '/agent-work')
+      const rows = page.locator('[data-work-detail] [data-message-id^="row-"]'), work = page.locator('[data-work-row]').first()
+      await work.click()
+      await page.locator('[data-message-id="row-0"]').waitFor()
+      await page.locator('[data-detail-action=back]').click()
+      await rows.first().waitFor({ state: 'detached' })
+      revisit = true
+      await work.click()
+      if (then === 'same') {
+        await page.locator('[data-message-id="row-49"]').waitFor()
+        assert.equal(await rows.count(), 10, `${said}: only the tail before the whole page`)
+      } else {
+        for (let wait = 0; reads.length < 2 && wait < 40; wait++) await page.waitForTimeout(50)
+        await page.waitForTimeout(150)
+        assert.equal(await rows.count(), 0, `${said}: nothing kept is shown`)
+      }
+      full.resolve()
+      if (then === 'refused') {
+        await page.waitForTimeout(200)
+        assert.equal(await rows.count(), 0, said)
+      } else {
+        // The end is drawn first, then all that is above it.
+        await page.locator(`[data-message-id="${then === 'same' ? 'row-0' : 'row-50'}"]`).waitFor()
+        await page.locator(`[data-message-id="${then === 'same' ? 'row-0' : 'row-1'}"]`).waitFor({ state: 'attached' })
+        assert.equal(await rows.count(), 50, said)
+      }
+      if (then !== 'refused') assert.deepEqual(reads.toSorted(), ['page', 'probe'], `${said}: each read once`)
+    } finally {
+      full.resolve()
+      await page.close()
+    }
+  }
 })
 
 test('Agent Work shares one desktop frame with a draggable divider, hides and restores the list, and finds Projects by name', async () => {
@@ -1836,10 +2302,12 @@ test('Agent Work shares one desktop frame with a draggable divider, hides and re
     assert.ok(gap >= 0 && gap <= 16, `Unexpected space below the input: ${gap}px`)
     assert.ok(frame.width - input.width <= 32, JSON.stringify({ frame, input }))
     assert.equal(await page.locator('[data-floating-launcher]:visible').count(), 2)
-    // Both launchers centre on the line where the messages end, clear of the input.
-    for (const [kind, right] of [['', 18], ['personal', 65]]) {
+    const composer = await detail.locator('[data-conversation-composer]').boundingBox()
+    assert.ok(Math.abs(composer.y - transcript.y - transcript.height) <= 1, 'no spacer above composer')
+    // The buttons float above the divider without pushing the composer down.
+    for (const [kind, right] of [['', 18], ['personal', 64]]) {
       const box = await page.locator(`[data-floating-launcher="${kind}"]`).boundingBox()
-      assert.ok(Math.abs(box.width - 38) <= 1 && Math.abs(box.y + box.height / 2 - transcript.y - transcript.height) <= 1
+      assert.ok(Math.abs(box.width - 36) <= 1 && Math.abs(transcript.y + transcript.height - box.y - box.height - 16) <= 1
         && Math.abs(frame.x + frame.width - box.x - box.width - right) <= 1 && box.y + box.height <= input.y, JSON.stringify({ frame, transcript, input, box }))
     }
     return transcript.y + transcript.height
@@ -2292,6 +2760,7 @@ test('Agent Work switches between For me and the conversation directory and open
         if (path === '/runs/run-task/artifacts') return route.fulfill({ json: { items: [{ id: 'artifact-task', title: 'Migration plan', artifact_type: 'document' }], total: 1, limit: 100, offset: 0 } })
         if (path === '/runs/run-asked/artifacts') return route.fulfill({ json: { items: [], total: 0, limit: 100, offset: 0 } })
         if (path === '/runs/run-task') return route.fulfill({ json: run({ id: 'run-task', space_id: room.space_id, agent_id: 'agent-layout', session_id: 'session-task' }) })
+        if (path === '/me/agent-attention/conversation-status') return route.fulfill({ json: statusPage(url.searchParams.getAll('conversation'), [asked, taskOnly]) })
         if (path === '/me/agent-attention') return route.fulfill({ json: workPage([asked, taskOnly], { counts }) })
         if (path === '/me/agent-attention/snapshot') return route.fulfill({ json: { type: 'attention.snapshot', seq: 1, version: 'directory', unread_count: 1, page: workPage([asked, taskOnly], { counts }), notices: [] } })
         if (path === '/me/agent-attention/item') return route.fulfill(url.searchParams.get('source_id') === session.id ? { json: asked } : { status: 404, json: { detail: 'missing' } })
@@ -2312,7 +2781,7 @@ test('Agent Work switches between For me and the conversation directory and open
       assert.equal(await forMe.getAttribute('aria-selected'), 'true')
       const taskRow = page.locator('[data-work-row="task-key"]')
       assert.ok(await taskRow.getByText(en ? 'Needs action' : '需要行动', { exact: true }).isVisible())
-      assert.ok(await page.locator('[data-work-row="asked-key"]').getByText(en ? 'Unread' : '未读', { exact: true }).isVisible())
+      assert.ok(await page.locator('[data-work-row="asked-key"]').getByRole('status', { name: en ? 'Unread conversation' : '对话有未读内容' }).isVisible())
       await page.screenshot({ path: `${shots}/rainver-agent-work-for-me-${suffix}.png` })
       // The directory: a single Space starts open; Projects and Direct chats expand on demand.
       await page.getByRole('tab', { name: en ? /All conversations/ : /全部会话/ }).click()
@@ -2412,7 +2881,7 @@ test('Agent Work marks the exact rows while a Room send waits and clears them wh
     operations: [{ kind: 'open_session', space_id: room.space_id, session_id: 'session-other', room_id: room.id, agent_id: 'agent-layout' }] })
   const counts = { needs_you: 0, recently_finished: 2, working: 0, waiting: 0, idle: 0 }
   const conversations = [session.id, 'session-other'].map(id => ({ id, room_id: room.id, room_title: room.title, room_is_mainline: true, room_other_member_names: [], room_agent_count: 1,
-    title: id === session.id ? 'Release notes conversation' : 'Another conversation in this Project', created_at: now, last_message_at: now, last_message_role: 'assistant', last_message_preview: 'Done', message_count: 2, is_running: false }))
+    title: id === session.id ? 'Release notes conversation' : 'Another conversation in this Project', created_at: now, last_message_at: now, last_message_role: 'assistant', last_message_preview: 'Done', message_count: 2 }))
   for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for (const width of [390, 1280]) {
     const phone = width === 390
     const page = await browser.newPage({ viewport: { width, height: phone ? 844 : 820 }, isMobile: phone, hasTouch: phone, serviceWorkers: 'block' })
@@ -2438,6 +2907,7 @@ test('Agent Work marks the exact rows while a Room send waits and clears them wh
         if (path === `/rooms/${room.id}`) return route.fulfill({ json: writer })
         if (path === '/me/agent-attention/conversation') return route.fulfill({ json: { space_id: room.space_id, session_id: url.searchParams.get('session_id'), reasons: [], task_ids: [], runs: [], next_cursor: null } })
         if (path === '/me/agent-attention/item/results') return route.fulfill({ json: { runs: [], next_cursor: null } })
+        if (path === '/me/agent-attention/conversation-status') return route.fulfill({ json: statusPage(url.searchParams.getAll('conversation'), [finished, other]) })
         if (path === '/me/agent-attention') return route.fulfill({ json: workPage([finished, other], { counts }) })
         if (path === '/me/agent-attention/snapshot') return route.fulfill({ json: { type: 'attention.snapshot', seq: 1, version: 'send', unread_count: 0, page: workPage([finished, other], { counts }), notices: [] } })
         if (path === '/me/agent-attention/item') return route.fulfill({ json: url.searchParams.get('source_id') === session.id ? finished : other })
@@ -2515,11 +2985,12 @@ test('Agent Work keeps a long title and every status readable in a crowded narro
     const own = work({ identity: { kind: 'session', source_id: session.id }, work_key: 'crowded-session', title, group: 'needs_you', unread: true, read_states: [],
       space_id: room.space_id, project_id: project.id, project_name: project.name, runs: [held, live], reasons: [reason], visible_run_count: 2,
       operations: [{ kind: 'open_session', space_id: room.space_id, session_id: session.id, room_id: room.id, agent_id: 'agent-layout' }] })
-    const task = work({ identity: { kind: 'task', source_id: 'task-layout' }, work_key: 'crowded-task', title, group: 'needs_you', unread: true, read_states: [],
-      space_id: room.space_id, project_id: project.id, project_name: project.name, runs: [held, live], reasons: [reason], visible_run_count: 2,
+    // The fixture's unread result stays real in the data; the row shows it only once nothing runs.
+    const task = work({ identity: { kind: 'task', source_id: 'task-layout' }, work_key: 'crowded-task', title, group: 'needs_you', unread: true,
+      space_id: room.space_id, project_id: project.id, project_name: project.name, runs: [held, live, workRun()], reasons: [reason], visible_run_count: 3,
       operations: [{ kind: 'open_task', space_id: room.space_id, task_id: 'task-layout' }] })
     const listing = { items: [{ id: session.id, room_id: room.id, room_title: room.title, room_is_mainline: true, room_other_member_names: [], room_agent_count: 2,
-      title, created_at: now, last_message_at: now, last_message_role: 'assistant', last_message_preview: 'Waiting', message_count: 2, is_running: true, running_run_ids: ['run-live'] }],
+      title, created_at: now, last_message_at: now, last_message_role: 'assistant', last_message_preview: 'Waiting', message_count: 2 }],
       empty_rooms: [], total: 1, limit: 50, offset: 0, list_version: 'crowded', viewer_can_write: true }
     const page = await browser.newPage({ viewport: { width, height: phone ? 844 : 760 }, isMobile: phone, hasTouch: phone, serviceWorkers: 'block' })
     let release = () => {}
@@ -2545,8 +3016,9 @@ test('Agent Work keeps a long title and every status readable in a crowded narro
         if (path === `/rooms/${room.id}`) return route.fulfill({ json: writer })
         if (path === '/me/agent-attention/conversation') return route.fulfill({ json: { space_id: room.space_id, session_id: url.searchParams.get('session_id'), reasons: [reason], task_ids: [], runs: [held, live], next_cursor: null } })
         if (path === '/me/agent-attention/item/results') return route.fulfill({ json: { runs: [], next_cursor: null } })
+        if (path === '/me/agent-attention/conversation-status') return route.fulfill({ json: statusPage(url.searchParams.getAll('conversation'), [own, task]) })
         if (path === '/me/agent-attention') return route.fulfill({ json: workPage([own, task], { counts }) })
-        if (path === '/me/agent-attention/snapshot') return route.fulfill({ json: { type: 'attention.snapshot', seq: 1, version: 'crowded', unread_count: 2, page: workPage([own, task], { counts }), notices: [] } })
+        if (path === '/me/agent-attention/snapshot') return route.fulfill({ json: { type: 'attention.snapshot', seq: 1, version: 'crowded', unread_count: 0, page: workPage([own, task], { counts }), notices: [] } })
         if (path === '/me/agent-attention/item') return route.fulfill({ json: url.searchParams.get('source_id') === session.id ? own : task })
         if (path === `/projects/${project.id}/conversations`) return route.fulfill({ json: listing })
         if (path === '/sessions') return route.fulfill({ json: { items: [], total: 0, limit: 50, offset: 0 } })
@@ -2560,11 +3032,14 @@ test('Agent Work keeps a long title and every status readable in a crowded narro
       })
       await page.goto(baseUrl + '/agent-work')
       const suffix = `${width}-${locale}-${theme}`
-      const labels = { approving: en ? 'Submitting decision…' : '正在提交审批…', needs: en ? 'Needs action' : '需要行动', unread: en ? 'Unread' : '未读', running: en ? 'Conversation running' : '对话运行中' }
+      const labels = { approving: en ? 'Submitting decision…' : '正在提交审批…', needs: en ? 'Needs action' : '需要行动', unread: en ? 'Unread conversation' : '对话有未读内容', running: en ? 'Conversation running' : '对话运行中' }
       /** Title keeps a readable width and every status sits inside the row, with nothing overflowing the page. */
       const assertReadable = async (row, expected) => {
         for (const text of expected) await row.getByText(text, { exact: true }).first().waitFor()
         await row.getByRole('status', { name: labels.running }).first().waitFor()
+        // Real unread results are waiting, but not while an Agent of this row still runs: one activity mark, no unread.
+        assert.equal(await row.locator('[data-activity]').count(), 1)
+        assert.equal(await row.getByRole('status', { name: labels.unread }).count(), 0)
         const box = await row.evaluate(element => {
           const bounds = element.getBoundingClientRect()
           const heading = element.querySelector('[data-row-heading]')
@@ -2592,7 +3067,7 @@ test('Agent Work keeps a long title and every status readable in a crowded narro
         const detail = page.getByRole('complementary', { name: en ? 'Work detail' : '工作详情' })
         await detail.getByRole('button', { name: en ? 'Approve authorization' : '批准授权' }).first().click()
         // Narrow desktop: the list column beside the open detail carries the whole set at once.
-        await assertReadable(taskRow, [labels.approving, labels.needs, labels.unread])
+        await assertReadable(taskRow, [labels.approving, labels.needs])
         await taskRow.screenshot({ path: `${shots}/rainver-agent-work-crowded-row-${suffix}.png` })
         await page.screenshot({ path: `${shots}/rainver-agent-work-crowded-for-me-${suffix}.png` })
         await page.getByRole('tab', { name: en ? /All conversations/ : /全部会话/ }).click()
@@ -2608,7 +3083,7 @@ test('Agent Work keeps a long title and every status readable in a crowded narro
       } else {
         // Phone: the list is full width and hidden while a detail is open (a pending hint ends with
         // its surface), so it shows the crowded server state; the narrow desktop column is narrower.
-        await assertReadable(taskRow, [labels.needs, labels.unread])
+        await assertReadable(taskRow, [labels.needs])
         await page.screenshot({ path: `${shots}/rainver-agent-work-crowded-phone-${suffix}.png` })
         await page.getByRole('tab', { name: en ? /All conversations/ : /全部会话/ }).click()
         const directory = page.getByRole('region', { name: en ? 'All conversations' : '全部会话' })
@@ -2646,6 +3121,7 @@ test('Agent Work keeps focus, breakpoints, the Since calendar and crowded detail
   const writer = { room, viewer_can_write: true, other_member_names: [], agent_count: 1, agent_members: [{ agent_id: 'agent-layout', agent_name: 'Layout manager', role: 'manager' }], user_members: [] }
   // A long list, so returning from a phone detail must keep scroll as well as focus.
   const waiting = Array.from({ length: 24 }, (_, index) => work({ title: `Waiting dependency ${index + 1}`, work_key: `waiting-${index}`, group: 'waiting',
+    space_id: room.space_id, project_id: project.id,
     identity: { kind: 'run', source_id: `run-waiting-${index}` }, unread: false, read_states: [] }))
   // Every header action at once: conversation, Task, two Proposals and Mark unread.
   const crowded = work({ ...item, work_key: 'crowded-key', title: 'Coordinate the reviewer handoff and publication checklist for the quarterly report',
@@ -2667,6 +3143,12 @@ test('Agent Work keeps focus, breakpoints, the Since calendar and crowded detail
       const url = new URL(route.request().url())
       const path = url.pathname.replace('/api/v1', '')
       if (path === `/rooms/${room.id}`) return route.fulfill({ json: writer })
+      // Showing a proposal reads it; without an answer the page takes the refusal for lost access.
+      if (path === '/me/agent-attention/read-state') {
+        const { subject, state_version, action } = route.request().postDataJSON()
+        const unread = action === 'unread'
+        return route.fulfill({ json: { subject, unread, manual_unread: unread, read_at: unread ? null : '2026-10-20T12:00:00Z', state_version: state_version + 1 } })
+      }
       if (path === '/me/agent-attention/item') return route.fulfill({ json: items.find(candidate => candidate.identity.source_id === url.searchParams.get('source_id')) ?? crowded })
       if (path === '/me/agent-attention') return route.fulfill({ json: workPage(items, { counts }) })
       if (path === '/me/agent-attention/snapshot') return route.fulfill({ json: { type: 'attention.snapshot', seq: 1, version: 'focus', unread_count: 0, page: workPage(items, { counts }), notices: [] } })
@@ -3008,63 +3490,6 @@ test('Host Agent catalog keeps installed Agents first and upgrades the selected 
 })
 
 
-// ADR 0033 §6: a card the withdrawn Gmail hand-off left on a Room reply, as the Room message read projects
-// it for its owner: history only — no decision, no link to another conversation, no continuation — while
-// another reader's copy never carries it, and the card fits a phone.
-test('Room shows a withdrawn Gmail check card to its owner only, as history without a decision or link', async () => {
-  const shots = process.env.ROOM_LAYOUT_SHOTS ?? '/tmp/rainver-room-gmail-card-shots'
-  mkdirSync(shots, { recursive: true })
-  const card = { action_id: 'source.gmail.private_read.request', proposal_id: 'card-gmail', proposal_type: 'gmail_private_read', status: 'failed',
-    title: 'Private Gmail check · layout@example.test · Layout project',
-    summary: 'Earlier private Gmail check of “Did the builder send the revised kitchen quote this week?” against layout@example.test in Layout project.',
-    decidable_by_user_id: 'user-layout', scope: { project_id: project.id } }
-  const reply = { ...message, id: 'message-gmail', sender_agent_id: 'agent-layout', content: 'An earlier reply that left a Gmail check card.' }
-  for (const [width, locale, theme, owner] of [[1280, 'en', 'light', true], [390, 'zh-CN', 'dark', true], [1280, 'en', 'dark', false]]) {
-    const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' })
-    try {
-      await page.addInitScript(([locale, theme]) => {
-        localStorage.setItem('rainver:locale', locale)
-        localStorage.setItem('rainver:theme', theme)
-      }, [locale, theme])
-      await mockApi(page)
-      const posts = []
-      await page.route('**/api/v1/**', async route => {
-        const request = route.request(), path = new URL(request.url()).pathname.replace('/api/v1', '')
-        if (request.method() !== 'GET') posts.push(path)
-        // The server projects the card only into its owner's read of the Room message.
-        if (path.endsWith('/messages')) return route.fulfill({ json: { ...pageOf([{ ...reply, metadata_json: owner ? { action_previews: [card] } : {} }]), queued: [] } })
-        // Still pending in the database: the card itself never offers it.
-        if (path === '/proposals/card-gmail') return route.fulfill({ json: { id: 'card-gmail', status: 'pending', expired: false } })
-        return route.fallback()
-      })
-      await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`)
-      await page.getByText('An earlier reply that left a Gmail check card.').waitFor()
-      const previews = page.getByTestId('previews-message-gmail')
-      if (!owner) {
-        assert.equal(await page.getByText(card.title).count(), 0)
-        assert.equal(await previews.count(), 0)
-        continue
-      }
-      await previews.getByText('Did the builder send the revised kitchen quote').waitFor()
-      await previews.getByText(locale === 'en' ? 'This earlier Gmail check card is no longer in use and cannot start anything.' : '这张早先的 Gmail 查信卡片已停用，不会再启动任何操作。', { exact: true }).waitFor()
-      const status = previews.getByText(locale === 'en' ? 'Expired · not applied' : '已过期 · 未生效', { exact: true })
-      await status.waitFor()
-      assert.equal(await previews.getByRole('button').count(), 0)
-      assert.equal(await previews.getByRole('link').count(), 0)
-      await page.evaluate(() => document.fonts.ready)
-      const fit = await previews.evaluate(el => ({ right: el.getBoundingClientRect().right, scroll: el.scrollWidth, client: el.clientWidth, viewport: innerWidth }))
-      assert.ok(fit.right <= fit.viewport + 1 && fit.scroll <= fit.client + 1, JSON.stringify(fit))
-      // The status label stays on one line beside a long title, even on a phone.
-      const statusBox = await status.evaluate(el => ({ height: el.getBoundingClientRect().height, line: parseFloat(getComputedStyle(el).lineHeight) }))
-      assert.ok(statusBox.height <= statusBox.line + 1, JSON.stringify(statusBox))
-      await previews.screenshot({ path: `${shots}/${locale}-${theme}-${width}-card.png` })
-      await page.screenshot({ path: `${shots}/${locale}-${theme}-${width}-room.png` })
-      // Nothing was decided and nothing continued or started (read receipts aside).
-      assert.deepEqual(posts.filter(path => path !== '/me/agent-attention/views'), [])
-    } finally { await page.close() }
-  }
-})
-
 // ADR 0036: the owner's application-update card in the Room where they asked, with its scope and what it runs on chosen
 // on the card in two levels — an Agent with one runtime profile, then that configuration's model: an unavailable
 // configuration names why once, every model its picker offers is listed under it, accepting waits for a
@@ -3389,9 +3814,11 @@ test('Room quota clocks pair the composer reading with its own reset and open pe
       await page.screenshot({ path: prefix + '.png', animations: 'disabled' })
       await button.click()
       const detail = page.getByRole('dialog', { name: locale === 'en' ? 'Usage' : '用量', exact: true })
-      await detail.getByText(/25%/).waitFor()
+      await detail.getByText(locale === 'en' ? '· 21d' : '· 21天', { exact: true }).waitFor()
+      await detail.getByText(locale === 'en' ? '· awaiting a reading' : '· 等待新读数', { exact: true }).waitFor()
+      await detail.getByText(locale === 'en' ? '· 3d' : '· 3天', { exact: true }).waitFor()
+      await detail.getByRole('button', { name: 'Claude Code', exact: true }).click()
       await detail.getByText(/Previous: 93% used|上期已用 93%/).waitFor()
-      assert.match(await detail.innerText(), /57%/)
       assert.ok(await detail.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
       await page.screenshot({ path: prefix + '-detail.png', animations: 'disabled' })
       await page.keyboard.press('Escape')
@@ -3444,6 +3871,7 @@ test('Room usage reads the conversation\'s MiniMax plan once on entry and shows 
       await button.click()
       const detail = page.getByRole('dialog', { name: locale === 'en' ? 'Usage' : '用量', exact: true })
       await detail.getByText('My MiniMax Token Plan').waitFor()
+      await detail.getByRole('button', { name: 'My MiniMax Token Plan', exact: true }).click()
       await detail.getByText(locale === 'en' ? /API plan · your CLI copy/ : /API 套餐 · 你为 CLI 副本/).waitFor()
       await detail.getByRole('link', { name: locale === 'en' ? 'Manage on the Usage page' : '在用量页管理' }).waitFor()
       assert.match(await detail.innerText(), /18%/)
@@ -3912,7 +4340,7 @@ test('Project mobile full viewport preserves one transcript, Room drawer history
       await page.addInitScript(({locale,theme}) => {
         localStorage.setItem('rainver:locale',locale); localStorage.setItem('rainver:theme',theme)
       }, {locale,theme})
-      await mockApi(page, [session, {...session,id:'other-layout',title:'Other conversation',is_running:true}])
+      await mockApi(page, [session, {...session,id:'other-layout',title:'Other conversation',is_running:true,activity:'executing'}])
       await page.goto(baseUrl + '/home')
       await page.getByRole('navigation',{name:locale==='en'?'Primary':'主导航',exact:true}).waitFor()
       await page.waitForFunction(() => document.querySelector('.page-dashboard') && !document.querySelector('.page-dashboard .animate-pulse'))
@@ -4262,6 +4690,8 @@ test('Viewport probe survives the existing root service worker without registeri
     await mockApi(page)
     await page.goto(baseUrl + '/settings')
     await page.evaluate(() => navigator.serviceWorker.ready)
+    // The worker never claims a page that is already open; it controls the next load.
+    await page.reload()
     await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller))
     await page.goto(baseUrl + '/viewport-test/index.html')
     await page.getByRole('heading', { name: 'iPhone viewport test' }).waitFor()
@@ -4709,6 +5139,8 @@ test('Collaboration threshold reminder stays above the composer and dismisses on
     await page.route('**/api/v1/projects/*/mainline-room', route => route.fulfill({ json: { room, viewer_can_write: true } }))
     await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/files`)
     const sidecar = page.getByTestId('project-chat-sidecar')
+    // Beside Files, which has a sidebar of its own, the chat waits behind its button.
+    await page.getByRole('button', { name: 'Open Project chat', exact: true }).click()
     await sidecar.getByTestId('conversation-collaboration-reminder').getByText('Task collaboration reached 50 handoffs. Work continues.').waitFor()
     assert.equal(await sidecar.getByText('Task collaboration', { exact: true }).count(), 0)
     assert.equal(collaborationReads, 0, 'Room and Project chat do not fetch the removed collaboration controls')
@@ -4736,7 +5168,7 @@ test('Project Runtime settings opens the Assistant defaults on a phone', async (
   } finally { await page.close() }
 })
 
-test('Project chat header aligns with the Files toolbar', async () => {
+test('Project chat header keeps its size beside the Files sidebar, which names a long host and branch', async () => {
   const screenshots = process.env.PROJECT_CHAT_HEADER_SHOTS
   if (screenshots) mkdirSync(screenshots, { recursive: true })
   for (const [locale, theme] of [['en', 'dark'], ['zh-CN', 'light']]) {
@@ -4761,26 +5193,22 @@ test('Project chat header aligns with the Files toolbar', async () => {
         localStorage.setItem('rainver:theme', theme)
       }, { locale, theme })
       await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/files`)
-      const files = page.getByTestId('files-toolbar')
+      const files = page.getByTestId('files-sidebar')
       const switcher = page.getByTestId('sidecar-switcher')
       const header = page.getByTestId('sidecar-desktop-header')
+      // Beside Files, which has a sidebar of its own, the chat waits behind its button.
+      await page.getByRole('button', { name: locale === 'en' ? 'Open Project chat' : '打开项目对话', exact: true }).click()
       await switcher.getByText(/Rainver Agent/).waitFor({ timeout: 10_000 })
       await files.waitFor()
-      const hostBadge = files.getByTitle(host, { exact: true })
-      const branchBadge = files.getByTitle(branch, { exact: true })
+      const hostBadge = files.getByText(host, { exact: false })
+      const branchBadge = files.getByTitle(branch, { exact: true }).locator('.truncate')
       await hostBadge.waitFor({ timeout: 10_000 })
       await branchBadge.waitFor({ timeout: 10_000 })
       for (const badge of [hostBadge, branchBadge]) {
-        assert.ok(await badge.locator('span').evaluate(label => label.scrollWidth > label.clientWidth))
+        assert.ok(await badge.evaluate(label => label.scrollWidth > label.clientWidth))
       }
-      const hostBounds = await hostBadge.boundingBox()
-      const newFolderBounds = await files.getByRole('button', { name: 'New Folder' }).boundingBox()
-      assert.ok(hostBounds.x + hostBounds.width < newFolderBounds.x)
       assert.ok(await files.evaluate(el => el.scrollWidth <= el.clientWidth))
-      const fileBounds = await files.boundingBox()
       const chatBounds = await header.boundingBox()
-      assert.ok(Math.abs(fileBounds.y - chatBounds.y) <= 1)
-      assert.ok(Math.abs(fileBounds.height - chatBounds.height) <= 1)
       assert.ok(await header.getByTestId('sidecar-audience').isVisible())
       if (screenshots) await page.screenshot({ path: `${screenshots}/${locale}-${theme}.png` })
       await switcher.click()
@@ -4806,12 +5234,9 @@ test('Project chat header aligns with the Files toolbar', async () => {
       await page.mouse.down()
       await page.mouse.move(handle.x - 290, handle.y + 25, { steps: 8 })
       await page.mouse.up()
-      assert.ok(await files.getByRole('button', { name: 'New Folder' }).isVisible())
-      assert.ok(await files.getByRole('button', { name: 'New File' }).isVisible())
-      assert.equal(await files.getByText('New Folder', { exact: true }).isVisible(), false)
-      assert.equal(await hostBadge.isVisible(), false)
+      assert.ok(await files.getByRole('button', { name: locale === 'en' ? 'New Folder' : '新建文件夹' }).isVisible())
+      assert.ok(await files.getByRole('button', { name: locale === 'en' ? 'New File' : '新建文件', exact: true }).isVisible())
       assert.ok(await files.evaluate(el => el.scrollWidth <= el.clientWidth))
-      assert.equal((await files.boundingBox()).height, fileBounds.height)
       assert.equal((await header.boundingBox()).height, chatBounds.height)
       if (screenshots) await page.screenshot({ path: `${screenshots}/${locale}-${theme}-narrow.png` })
     } finally {
@@ -5200,6 +5625,12 @@ test('Conversation voice input can cancel in Agent Work, keep a draft, or send d
       await composer.locator('span[style*="scaleY(0.8"]').first().waitFor()
       assert.equal(uploads, 0)
       if (shots) await page.locator('[data-conversation-input]').screenshot({ path: `${shots}/${locale}-recording.png` })
+      await page.evaluate(() => {
+        const after = window.setTimeout
+        const held = []
+        window.setTimeout = (run, delay, ...args) => delay === 20 ? held.push(() => run(...args)) : after(run, delay, ...args)
+        window.runFocusRestores = () => { window.setTimeout = after; held.forEach(run => run()); return held.length }
+      })
       if (locale === 'en') {
         await page.clock.fastForward('04:59')
         assert.equal(uploads, 0)
@@ -5214,7 +5645,12 @@ test('Conversation voice input can cancel in Agent Work, keep a draft, or send d
       assert.equal(sent.length, 0)
       if (shots) await page.locator('[data-conversation-input]').screenshot({ path: `${shots}/${locale}-draft.png` })
       const draft = locale === 'en' ? '' : '与语音一起发送'
-      await editor.fill(draft)
+      // Replaced at once, as a person does: the cursor the editor restores 20ms after regaining focus lands between the two keys.
+      await page.keyboard.press('ControlOrMeta+a')
+      assert.ok(await page.evaluate(() => window.runFocusRestores()) > 0)
+      if (draft) await page.keyboard.insertText(draft)
+      else await page.keyboard.press('Backspace')
+      assert.equal((await editor.innerText()).trim(), draft)
       await editor.evaluate(element => {
         window.voiceDraftSeen = false
         const observer = new MutationObserver(records => {
@@ -5508,7 +5944,13 @@ test('Conversations shares the account draft and opens the exact sidecar session
       } }))
       const chats = Array.from({ length: 18 }, (_, i) => ({ ...session, id: 'direct-' + i, title: 'Chat ' + i,
         room_id: null, project_id: null, user_id: 'user-layout' }))
-      await page.route('**/api/v1/sessions?*', route => route.fulfill({ json: pageOf(chats) }))
+      const recentRoom = { id: session.id, room_id: room.id, project_id: project.id, project_name: project.name,
+        title: session.title, activity: now, agent_id: null }
+      const recentPage = items => ({ space_id: room.space_id, user_id: 'user-layout', list_version: 'v1', total: items.length, items })
+      const recentRoute = '**/api/v1/sessions/directory/recent?*'
+      await page.route(recentRoute, route => route.fulfill({ json: recentPage([recentRoom,
+        ...chats.map(({ id, title }) => ({ id, title, room_id: null, project_id: null, project_name: null,
+          activity: now, agent_id: 'agent-layout' }))]) }))
       await page.route('**/api/v1/me/agent-attention/conversation?*', route => route.fulfill({ json:
         { space_id: room.space_id, session_id: session.id, reasons: [], task_ids: [], runs: [], next_cursor: null } }))
       await page.goto(baseUrl + '/agent-work')
@@ -5582,13 +6024,23 @@ test('Conversations shares the account draft and opens the exact sidecar session
       await shot('queued')
       busy = false
       queued = undefined
-      await editor.fill(phone ? '请让 Assistant 主持' : 'Make Assistant the chair')
+      await editor.fill('Kept draft')
       await page.getByRole('button', { name: phone ? '取消排队' : 'Cancel queued send' }).waitFor({ state: 'hidden' })
-      await editor.press('Enter')
-      await page.locator('aside summary').filter({ hasText: /Assistant · Ada/ }).waitFor()
+      const chairControl = page.locator('aside').getByRole('button', { name: phone ? '更换本对话的主持' : 'Change the chair of this conversation' })
+      assert.equal((await chairControl.innerText()).trim(), 'Ada')
+      await chairControl.click()
+      await shot('chair-menu')
+      await page.getByRole('option', { name: 'Assistant', exact: true }).click()
+      await recipient('Assistant').waitFor()
+      assert.equal((await chairControl.innerText()).trim(), 'Assistant')
+      assert.equal(await editor.inputValue(), 'Kept draft')
+      await editor.fill('')
       await shot('chair')
       await page.getByRole('button', { name: phone ? '选择私人会话' : 'Choose private conversation' }).click()
       await page.getByRole('option', { name: phone ? '主会话' : 'Main conversation' }).click()
+      // The draft can restore before the selected thread has finished loading.
+      await page.getByRole('listbox').waitFor({ state: 'hidden' })
+      await page.getByText(phone ? '欢迎回来' : 'Welcome back').waitFor()
       assert.equal(await editor.inputValue(), 'Account draft')
       const send = page.locator('aside').getByRole('button', { name: phone ? '发送' : 'Send', exact: true })
       assert.ok(await send.evaluate(button => {
@@ -5651,10 +6103,14 @@ test('Conversations shares the account draft and opens the exact sidecar session
         await shot('sidecar')
         let attempts = 0
         await page.route('**/api/v1/projects?*', route => route.fulfill({ json: pageOf([]) }))
-        await page.route('**/api/v1/projects/project-layout', route => {
+        await page.route(recentRoute, route => {
+          const query = new URL(route.request().url()).searchParams
+          if (!query.has('session_id')) return route.fallback()
+          assert.equal(query.get('session_id'), session.id)
+          assert.equal(query.get('limit'), '1')
           assert.equal(route.request().headers()['x-rainver-space-id'], room.space_id)
           return route.fulfill(++attempts === 1 ? { status: 503, json: { detail: 'Unavailable' } }
-            : { json: { ...project, status: 'archived' } })
+            : { json: recentPage([recentRoom]) })
         })
         await expand.click()
         const retry = page.locator('#agent-work-list [role="alert"] button')
@@ -5849,7 +6305,7 @@ for (const width of [390, 1366]) test(`Room cites a pinned note paragraph withou
     await cite.waitFor({ timeout: 12000 })
     if (process.env.NOTE_SHOTS) await page.screenshot({path:`${process.env.NOTE_SHOTS}/composer-${width}.png`})
     await cite.click()
-    await page.getByText('Research · Literature review').click({timeout:5000})
+    await page.getByText('Layout Space · Literature review').click({timeout:5000})
     const block = page.getByText('¶ Methods and limitations')
     await block.waitFor({timeout:5000})
     if (process.env.NOTE_SHOTS) await page.screenshot({path:`${process.env.NOTE_SHOTS}/notes-${width}.png`})
@@ -5860,3 +6316,175 @@ for (const width of [390, 1366]) test(`Room cites a pinned note paragraph withou
     assert.ok(!value.includes('Methods and limitations') && !value.includes('Literature review'))
   } finally { await page.close() }
 })
+
+for (const [width, locale, theme] of [[390, 'zh-CN', 'light'], [1280, 'zh-CN', 'dark'], [390, 'en', 'dark'], [1280, 'en', 'light']]) {
+  test(`Room chair is changed from the line that names it at ${width}px in ${locale}/${theme}`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 844 }, hasTouch: width === 390, serviceWorkers: 'block' })
+    page.setDefaultTimeout(8000)
+    try {
+      await page.addInitScript(({ locale, theme }) => {
+        localStorage.setItem('rainver:locale', locale)
+        localStorage.setItem('rainver:theme', theme)
+      }, { locale, theme })
+      await mockApi(page)
+      const members = ['Assistant', 'Claude', 'Codex'].map((agent_name, index) => ({
+        agent_id: `agent-${index}`, agent_name, role: index ? 'member' : 'manager', status: 'active' }))
+      const runtimes = members.map(member => ({ agent_id: member.agent_id, runtime_profile_id: `profile-${member.agent_id}`,
+        runtime_key: 'claude_code', runtime_installation: 'managed:1.0.0' }))
+      const changes = []
+      let chair
+      await page.route('**/api/v1/**', async route => {
+        const path = new URL(route.request().url()).pathname
+        if (path.endsWith('/actions/conversation.execution.initialize')) {
+          const body = route.request().postDataJSON()
+          changes.push(body)
+          if (changes.length === 1) return route.fulfill({ status: 409, json: { detail: 'Participants changed or work is pending.' } })
+          chair = body.chair_agent_id
+          return route.fulfill({ json: { status: 'succeeded', data: { session_id: session.id, space_id: room.space_id } } })
+        }
+        if (path.endsWith(`/rooms/${room.id}`)) return route.fulfill({ json: {
+          room, viewer_can_write: true, other_member_names: [], agent_count: members.length, agent_members: members, user_members: [] } })
+        if (path.endsWith('/messages')) return route.fulfill({ json: { ...pageOf([message]), queued: [],
+          conversation: { ...session, ...(chair && { chair_agent_id: chair, chair_unavailable: false }) } } })
+        if (path.endsWith('/execution-context')) return route.fulfill({ json: {
+          summary: { session_id: session.id, state: 'initialized', can_send: true, dispatch_locked: false, participants_revision: 'v1',
+            participant_agent_ids: members.map(member => member.agent_id), runtime: runtimes[0], runtimes,
+            host: { host_id: 'host-layout', host_name: 'Laptop', online: true, managed_workspace_available: true },
+            primary: { kind: 'managed', managed_workspace_id: session.id }, attachments: [] },
+          available_hosts: [], available_runtime_profiles: [], available_primary_locations: [] } })
+        return route.fallback()
+      })
+      await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`)
+      const control = page.getByRole('button', { name: locale === 'en' ? 'Change the chair of this conversation' : '更换本对话的主持' })
+      await control.waitFor()
+      assert.equal((await control.innerText()).trim(), 'Assistant')
+      if (width === 390) assert.ok((await control.boundingBox()).height >= 44)
+      const choose = async name => { await control.click(); await page.getByRole('option', { name, exact: true }).click() }
+      const shot = name => process.env.LAYOUT_SCREENSHOT_DIR
+        && page.screenshot({ path: `${process.env.LAYOUT_SCREENSHOT_DIR}/room-chair-${width}-${locale}-${name}.png`, animations: 'disabled' })
+      await control.click()
+      const menu = await page.getByRole('listbox').boundingBox()
+      assert.ok(menu.x >= 0 && menu.y >= 0 && menu.x + menu.width <= width && menu.y + menu.height <= 844)
+      await shot('menu')
+      await page.keyboard.press('Escape')
+      // A queued message keeps the chair, and says why.
+      await choose('Claude')
+      await page.getByText(locale === 'en' ? /A message is still queued/ : /还有消息在排队/).waitFor()
+      assert.equal((await control.innerText()).trim(), 'Assistant')
+      await choose('Claude')
+      await control.filter({ hasText: 'Claude' }).waitFor()
+      assert.deepEqual(changes.map(body => [body.chair_agent_id, body.participants_revision, body.participant_changes]),
+        [['agent-1', 'v1', undefined], ['agent-1', 'v1', undefined]])
+      await shot('changed')
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth))
+    } finally { await page.close() }
+  })
+}
+
+for (const [width, locale, theme] of [[1280, 'zh-CN', 'light'], [390, 'zh-CN', 'dark'], [1280, 'en', 'dark'], [390, 'en', 'light']]) {
+  test(`One row sets the model an Agent's clones use at ${width}px in ${locale}/${theme}`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width === 390, serviceWorkers: 'block' })
+    page.setDefaultTimeout(8000)
+    try {
+      await page.addInitScript(({ locale, theme }) => {
+        localStorage.setItem('rainver:locale', locale)
+        localStorage.setItem('rainver:theme', theme)
+      }, { locale, theme })
+      await mockApi(page)
+      const members = ['Claude', 'Codex', 'Kimi'].map((agent_name, index) => ({
+        agent_id: `agent-${index}`, agent_name, role: index ? 'member' : 'manager', status: 'active' }))
+      const runtimes = members.map(member => ({ agent_id: member.agent_id, agent_name: member.agent_name, runtime_profile_id: `profile-${member.agent_id}`,
+        runtime_key: 'claude_code', runtime_installation: 'managed:1.0.0', usable: true }))
+      const select = (id, category, name, choices) => ({ id, name, description: null, type: 'select', category, current_value: choices[0].toLowerCase(),
+        options: choices.map(name => ({ value: name.toLowerCase(), name })) })
+      // Whatever each CLI reports; the third reports no model list at all.
+      const offered = [
+        [select('model', 'model', 'Model', ['Opus 5.6', 'Sonnet 5.6', 'Haiku 5.5']), select('effort', 'thought_level', 'Effort', ['High', 'Medium', 'Low'])],
+        [select('model', 'model', 'Model', ['GPT-6 Codex', 'GPT-6 Codex Mini'])],
+        [],
+      ]
+      const saved = []
+      const clones = {}
+      let refuse = true
+      await page.route('**/api/v1/**', async route => {
+        const path = new URL(route.request().url()).pathname
+        if (path.endsWith('/actions/conversation.session_config.save')) {
+          const body = route.request().postDataJSON()
+          AGENT_OPERATION_SCHEMAS['conversation.session_config.save'].input.parse(body)
+          if (refuse) { refuse = false; return route.fulfill({ status: 422, json: { detail: 'Value is not available' } }) }
+          saved.push([body.agent_id, body.clone_config?.map(item => item.value) ?? null])
+          clones[body.agent_id] = body.clone_config
+          return route.fulfill({ json: { status: 'succeeded', data: { id: session.id, session_id: session.id, space_id: room.space_id } } })
+        }
+        if (path.endsWith('/queries/room.settings.read')) return route.fulfill({ json: { status: 'succeeded', data: { room_id: room.id, session_id: null, revision: 1,
+          defaults: members.map((member, index) => ({ agent_id: member.agent_id, participating: true, runtime_profile_id: runtimes[index].runtime_profile_id, session_config: [] })),
+          agents: members.map((member, index) => ({ agent_id: member.agent_id, options: [{ ...runtimes[index], name: 'CLI', session_config_options: offered[index] }] })) } } })
+        if (path.endsWith('/conversation-backends')) {
+          const index = Number(path.split('/').at(-2).split('-')[1])
+          return route.fulfill({ json: { options: [{ ...runtimes[index], name: 'CLI', session_config_options: offered[index] }], binding: runtimes[index],
+            session_config: [], clone_config: clones[`agent-${index}`] ?? null } })
+        }
+        if (path.endsWith(`/rooms/${room.id}`)) return route.fulfill({ json: {
+          room, viewer_can_write: true, other_member_names: [], agent_count: members.length, agent_members: members, user_members: [] } })
+        if (path.endsWith('/messages')) return route.fulfill({ json: { ...pageOf([message]), queued: [], conversation: session } })
+        if (path.endsWith('/execution-context')) return route.fulfill({ json: {
+          summary: { session_id: session.id, state: 'initialized', can_send: true, dispatch_locked: false, participants_revision: 'v1',
+            participant_agent_ids: members.map(member => member.agent_id), runtime: runtimes[0], runtimes,
+            host: { host_id: 'host-layout', host_name: 'Laptop', online: true, managed_workspace_available: true },
+            primary: { kind: 'location', workspace_location_id: 'location-layout', display_path: '/work/app' }, attachments: [] },
+          available_hosts: [], available_runtime_profiles: runtimes, available_primary_locations: [] } })
+        return route.fallback()
+      })
+      await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`)
+      const zh = locale !== 'en'
+      await page.getByRole('button', { name: zh ? '对话设置 · 3' : 'Conversation settings · 3', exact: true }).click()
+      const dialog = page.getByRole('dialog')
+      const shot = name => process.env.LAYOUT_SCREENSHOT_DIR
+        && page.screenshot({ path: `${process.env.LAYOUT_SCREENSHOT_DIR}/clone-setting-${width}-${locale}-${name}.png`, animations: 'disabled' })
+      const card = name => dialog.locator('[data-agent-settings]').filter({ has: page.getByText(name, { exact: true }) })
+      const row = name => card(name).getByRole('group', { name: zh ? '派分身时用' : 'For its clones' })
+      const expand = name => card(name).getByText(name, { exact: true }).click()
+      const model = name => row(name).getByRole('button', { name: zh ? `${name} 派分身时用的模型` : `Model for clones of ${name}` })
+      const effort = row('Claude').getByRole('button', { name: zh ? 'Claude 派分身时用的思考强度' : 'Effort for clones of Claude' })
+      const choose = async (control, name) => { await control.click(); await page.getByRole('option', { name, exact: true }).click() }
+      await expand('Claude')
+      await model('Claude').filter({ hasText: zh ? '与自己相同' : 'Same as itself' }).waitFor()
+      assert.equal(await effort.count(), 0)
+      await shot('same')
+      await choose(model('Claude'), 'Sonnet 5.6')
+      await row('Claude').getByRole('alert').waitFor()
+      assert.equal(await effort.count(), 0)
+      await model('Claude').click()
+      await assertMenuUnclipped(page)
+      await shot('menu')
+      await page.getByRole('option', { name: 'Sonnet 5.6', exact: true }).click()
+      await choose(effort, 'Medium')
+      await effort.filter({ hasText: 'Medium' }).waitFor()
+      await row('Claude').getByRole('status').waitFor({ state: 'detached' })
+      await shot('chosen')
+      // A CLI without an effort choice is not asked for one; one without a model list has no row.
+      await expand('Codex')
+      await choose(model('Codex'), 'GPT-6 Codex Mini')
+      await row('Codex').getByRole('status').waitFor({ state: 'detached' })
+      assert.equal(await row('Codex').getByRole('button').count(), 1)
+      await expand('Kimi')
+      assert.equal(await row('Kimi').count(), 0)
+      await shot('all')
+      await choose(model('Claude'), zh ? '与自己相同' : 'Same as itself')
+      await effort.waitFor({ state: 'detached' })
+      await row('Claude').getByRole('status').waitFor({ state: 'detached' })
+      assert.deepEqual(saved, [['agent-0', ['sonnet 5.6']], ['agent-0', ['sonnet 5.6', 'medium']], ['agent-1', ['gpt-6 codex mini']], ['agent-0', null]])
+      assert.ok(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth + 1))
+      // The Room's defaults for new conversations carry the same row.
+      await page.goto(`${baseUrl}/spaces/${room.space_id}/projects/${project.id}/rooms?room=${room.id}&view=members`)
+      await page.getByRole('button', { name: zh ? '编辑默认设置' : 'Edit defaults' }).click()
+      const defaults = page.getByRole('group', { name: zh ? '派分身时用' : 'For its clones' }).first()
+      await defaults.getByRole('button').first().click()
+      await page.getByRole('option', { name: 'Sonnet 5.6', exact: true }).click()
+      await defaults.getByRole('button').nth(1).waitFor()
+      await defaults.scrollIntoViewIfNeeded()
+      await shot('defaults')
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth))
+    } finally { await page.close() }
+  })
+}

@@ -10,11 +10,12 @@ import { keyed, refused, succeeded } from "./support/systemCommandHarness.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { hostsModule } from "../src/modules/hosts/index.js";
 import { acpAgentsModule } from "../src/modules/acpAgents/index.js";
+import { startAcpAgentSpecRefresh } from "../src/modules/acpAgents/specRefresh.js";
 import { __setAcpRegistryForTests, type AcpRegistryEntry } from "../src/modules/acpAgents/registry.js";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests, __setAuthRepositoryForTests, type AuthRepository, type CurrentUser } from "../src/modules/auth/identity.js";
 import { getRuntimeAdapterSpec, listRuntimeAdapterSpecs } from "../src/modules/runtimeAdapters/specs.js";
-import { AcpAgentService } from "../src/modules/acpAgents/service.js";
+import { AcpAgentService, acpAgentRuntimeAdapterSpec } from "../src/modules/acpAgents/service.js";
 import { acpRuntimeProbe } from "../src/modules/hosts/runtimeProbes.js";
 import { MIN_HOST_DAEMON_VERSION } from "../src/modules/hosts/daemonCompatibility.js";
 import { getDbPool } from "../src/db/pool.js";
@@ -142,6 +143,22 @@ describe("ACP registry agents", () => {
     __setAcpRegistryForTests("unavailable");
     await service.refreshRuntimeAdapterSpecs();
     expect(acpRuntimeProbe("acp_goose")).toMatchObject({version:next.version,distribution:next.distribution});
+  });
+  it("names every enabled agent to a Host from the first moment the server listens, with the registry out of reach", async ctx => {
+    if (!db.available || !app) return ctx.skip();
+    await new AcpAgentService(db.pool).enableIn(GOOSE.id, ADMIN);
+    // A restarted process: nothing in memory. A Host answered without this agent would report its copies gone.
+    setDynamicRuntimeAdapterSpecs([]);
+    __setAcpRegistryForTests("unavailable");
+    expect(acpRuntimeProbe("acp_goose")).toBeNull();
+    // The background registry read answers whenever it can; nothing here may wait for it.
+    vi.spyOn(AcpAgentService.prototype, "refreshRuntimeAdapterSpecs").mockResolvedValue(0);
+    const error = vi.fn();
+    const refresh = await startAcpAgentSpecRefresh(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), { error });
+    try {
+      expect(acpRuntimeProbe("acp_goose")).toMatchObject({ distribution: GOOSE.distribution, own_candidates: [{ kind: "npm", package: "goose-acp" }] });
+      expect(error).not.toHaveBeenCalled();
+    } finally { refresh?.stop(); }
   });
   it("resolves the builtins' registry entries in the refresh loop and keeps them off the hello path, network or not", async (ctx) => {
     if (!db.available || !app) return ctx.skip();
@@ -360,6 +377,29 @@ describe("ACP registry agents", () => {
     });
     expect(noLogout.statusCode).toBe(422);
     expect(noLogout.json().detail).toMatch(/logout command/);
+    // Where the Host reports that it can run the copy's own logout, the action goes to it as such.
+    const { capabilities_json: before } = (await db.pool.query(`SELECT capabilities_json FROM hosts WHERE id = $1`, [hostId])).rows[0];
+    const able = structuredClone(before);
+    able.installations.acp_goose[0].logout_available = true;
+    await db.pool.query(`UPDATE hosts SET capabilities_json = $2::jsonb WHERE id = $1`, [hostId, JSON.stringify(able)]);
+    const logouts: Record<string, unknown>[] = [];
+    const answerLogout = (event: MessageEvent) => {
+      const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
+      if (frame.type !== "login_open") return;
+      logouts.push(frame);
+      socket.send(JSON.stringify({ type: "login_exit", session_id: frame.session_id, exit_code: 0, logged_in: false }));
+    };
+    socket.addEventListener("message", answerLogout);
+    const logout = await app.inject({
+      method: "GET",
+      url: `/api/v1/hosts/${hostId}/installations/acp_goose/managed:1.2.3/login/stream?login_action=logout`,
+      headers: { "sec-fetch-site": "same-origin" },
+    });
+    socket.removeEventListener("message", answerLogout);
+    expect(logout.statusCode).toBe(200);
+    expect(logout.body).toContain('"logged_in":false');
+    expect(logouts).toMatchObject([{ installation: "managed:1.2.3", login_action: "logout", login: null }]);
+    await db.pool.query(`UPDATE hosts SET capabilities_json = $2::jsonb WHERE id = $1`, [hostId, JSON.stringify(before)]);
     const badAction = await app.inject({
       method: "GET",
       url: `/api/v1/hosts/${hostId}/installations/acp_goose/managed:1.2.3/login/stream?login_action=bogus`,
@@ -481,6 +521,10 @@ describe("ACP registry agents", () => {
     expect((await refusal(guidedUrl("codex_cli", "telepathy")))[0]).toBe(400);
     expect(await refusal(guidedUrl("codex_cli"))).toEqual([409, "guided_login_host_update_required"]);
     await db.pool.query(`UPDATE hosts SET capabilities_json = capabilities_json || '{"guided_login":1}'::jsonb WHERE id = $1`, [hostId]);
+    // Antigravity's came with a later daemon, which says so separately.
+    setDynamicRuntimeAdapterSpecs([getRuntimeAdapterSpec("acp_goose")!, acpAgentRuntimeAdapterSpec({ id: "antigravity-acp", name: "Antigravity", description: "", version: "1.6.3",
+      license: null, icon: null, repository: null, distribution: { kind: "npx", package: "antigravity-acp-test", args: [], env: {} }, enabled_at: new Date(0).toISOString(), enabled_by_user_id: null })]);
+    expect(await refusal(guidedUrl("acp_antigravity_acp"))).toEqual([409, "guided_login_host_update_required"]);
     asUser(MEMBER);
     expect((await refusal(guidedUrl("codex_cli")))[0]).toBe(404);
     asUser(ADMIN);

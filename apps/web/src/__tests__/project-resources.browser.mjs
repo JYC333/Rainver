@@ -68,7 +68,7 @@ async function mockApi(page, unknown) {
     let data
     if (path === '/me') data = { id: 'user-avery', name: 'Avery', email: 'avery@example.test', default_space_id: space.id, instance_role: 'member' }
     else if (path === '/me/spaces') data = [space]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/projects') data = pageOf([project])
     else if (path === `/projects/${project.id}`) data = project
     else if (path === `/projects/${project.id}/overview`) data = { project, brief: null, attention: [] }

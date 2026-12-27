@@ -5,10 +5,10 @@ import { contentReadSql } from "../access/contentAccessSql.js";
 import { operationPluginEnabled } from "../plugins/operationEnablement.js";
 import { pluginOfAgentRole } from "../plugins/agentRoleAdmission.js";
 import { isPluginProjectBound, projectBoundManifest } from "../plugins/projectBindings.js";
-import { roomAgentUseSql } from "../rooms/agentUsageSql.js";
+import { roomAgentUseSql } from "../access/roomExecutionAccess.js";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import { declaredRoleSystemResources } from "../runtimeContext/roleSystemResources.js";
-import { BUILTIN_SKILL_PACKAGES, builtinSkillPackageId, roleSystemSkillPackage } from "../skills/builtinPackages.js";
+import { BUILTIN_SKILL_PACKAGES, builtinSkillPackageId, roleSystemSkillPackage } from "../skills/builtinSkillCatalog.js";
 import { dataPackApplies, dataPackDefect, SYSTEM_DATA_PACKS, systemDataPack } from "./catalog.js";
 
 export async function listResourceAgents(db: Queryable, config: ServerConfig, identity: SpaceUserIdentity) {

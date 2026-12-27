@@ -1,10 +1,14 @@
+import { holdAgentNotePrivacy } from "../access/noteAgentPrivacy.js";
+import { changeNoteMetadata } from "./noteMetadata.js";
+import { HttpError } from "../routeUtils/common.js";
+import { isDeepStrictEqual } from 'node:util';
 import type { ServerConfig } from '../../config.js';
 import {lockNoteAudienceRows, noteAudience} from '../agents/conversationNotes.js';
 import {personalContextHoldsOtherSpaces} from '../agents/personalModelSources.js';
 import {liveNoteGrant, requirePrivateNote} from '../agents/noteGrant.js';
 import {inheritConversationNotes, writeParagraph, requireNoteRead} from './noteParagraph.js';
 import {markdownToPm} from './noteDocument.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import type { Queryable, SpaceUserIdentity } from '../routeUtils/common.js';
 import {NoteObjectError} from './noteObjectErrors.js';
 import { assertWritableSpaceObject } from './knowledgeWriteAccess.js';
@@ -27,7 +31,7 @@ const person = (a: OperationActor) => ({
 // any blocker candidate is unreadable. Plain OperationError forces full rollback.
 async function throwCurrentBlocker(db: Queryable, p: SpaceUserIdentity, error: unknown, notes: readonly string[]): Promise<never> {
   if (error instanceof NoteObjectError && (error.responseBody as {code?: string})?.code === 'note_owning_entry_required') {
-    for (const note of notes) if (await contentDecisionFromDb(db, p, 'space_object', note, {includeOversight: false}) === 'deny') throw hidden();
+    for (const note of notes) if (await contentRowDecision(db, p, 'space_object', note, {includeOversight: false}) === 'deny') throw hidden();
     const refusal = noteObjectFailure(error)!;
     const fresh = new OperationError(refusal.code, refusal.httpStatus, false, 'knowledge');
     fresh.body = refusal.body.bind(refusal);
@@ -46,7 +50,9 @@ export function noteObjectRegistrations(defs: ReadonlyMap<string, RegisteredSyst
       const input = raw as Record<string, any>;
       let project: string | null = null;
       if (id === 'knowledge.note.create') project = input.collection_id ? await discoverNoteCreationParent(db, person(actor), input.collection_id) : input.primary_project_id ?? null;
-      if (actor.principal.kind === 'agent' && actor.effective_origin !== 'manual') throw hidden();
+      if (actor.principal.kind === 'agent' && (actor.effective_origin !== 'manual' || input.note_type_id || input.template_id ||
+          // What a folder opens with, and turning a Note into one, is the person's to decide.
+          input.folder_home || input.home_note_id || input.keep_notes)) throw hidden();
       if (actor.principal.kind === 'agent' && id === 'knowledge.note.create' && !input.collection_id && !project) {
         project = (await db.query<{project_id: string | null}>(
           'SELECT project_id FROM runs WHERE space_id=$1 AND id=$2', [actor.space_id, actor.run_id]
@@ -65,6 +71,7 @@ export function noteObjectRegistrations(defs: ReadonlyMap<string, RegisteredSyst
         resourceType: 'note',
         resourceId: input.note_id ?? null,
         project,
+        byPerson: actor.principal.kind !== 'agent',
         admission: await discoverNoteMutation(db, person(actor), id, admissionInput)
       };
     },
@@ -75,9 +82,10 @@ export function noteObjectRegistrations(defs: ReadonlyMap<string, RegisteredSyst
         collection_id:input.collection_id??null,created_from_activity_id:input.created_from_activity_id??null,primary_project_id: (scope as typeof scope & {
           project: string | null;
         }).project,
+        // A Project Note is shared unless a person asked to keep it theirs. An Agent's is never kept from the Project.
         visibility: (scope as typeof scope & {
           project: string | null;
-        }).project ? 'space_shared' : 'private'
+        }).project && !(input.visibility === 'private' && (scope as typeof scope & { byPerson: boolean }).byPerson) ? 'space_shared' : 'private'
       };
       if (id === 'knowledge.collection.create') return {
         ...input,
@@ -116,29 +124,46 @@ export function noteObjectRegistrations(defs: ReadonlyMap<string, RegisteredSyst
       }).admission);
       if (input.changes?.paragraph && (!input.changes.expect_version ||
         Object.keys(input.changes).some(k => !['paragraph','expect_version'].includes(k)) || actor.principal.kind !== 'agent')) throw hidden();
+      if (input.changes?.metadata && Object.keys(input.changes).some(key => key !== "metadata")) {
+        throw new NoteObjectError(422, "Edit metadata separately from the Note body");
+      }
       if (actor.principal.kind !== 'agent') return;
       if (!isProjectNoteAgentAction(id) || actor.effective_origin !== 'manual') throw hidden();
       if (!run || await personalContextHoldsOtherSpaces(db,run)) throw hidden();
       const project = run.project_id;
-      if (id === 'knowledge.note.update' && !input.changes.paragraph &&
+      if (id === 'knowledge.note.update' && !await holdAgentNotePrivacy(db, actor.space_id, input.note_id, actor.run_id!, true)) throw hidden();
+      if (id === 'knowledge.note.update' && !input.changes.paragraph && !input.changes.metadata &&
         Object.keys(input.changes).some(k => k !== 'title')) throw hidden();
       const citation = input.changes?.paragraph?.cite_note_id;
       if (input.changes?.paragraph) {
         if (citation === input.note_id) throw hidden();
         for (const note of [input.note_id, citation].filter(Boolean)) {
           await requireNoteRead(db,actor.space_id,person(actor).userId,actor.run_id!,note,note === input.note_id ? input.changes.expect_version : undefined);
-          if (await contentDecisionFromDb(db, person(actor), 'space_object', note, {includeOversight:false}) !== 'full') throw hidden();
+          if (await contentRowDecision(db, person(actor), 'space_object', note, {includeOversight:false}) !== 'full') throw hidden();
           if (project) await noteAudience(db, run!, person(actor).userId, {
             kind:'entry', space_id:actor.space_id, read:'notes.get', params:{noteId:note}, query:{}
           });
         }
+      }
+      if (input.changes?.metadata) {
+        const user = person(actor).userId;
+        await requireNoteRead(db, actor.space_id, user, actor.run_id!, input.note_id);
+        const change = input.changes.metadata;
+        if (change.action === 'property' && typeof change.value === 'string' && (change.definition?.kind === 'note' ||
+            (await db.query(`SELECT 1 FROM notes n LEFT JOIN note_types ty ON ty.space_id=n.space_id AND ty.id=n.note_type_id
+                WHERE n.space_id=$1 AND n.object_id=$2 AND (n.property_values->$3::text->'definition'->>'kind'='note'
+                  OR EXISTS (SELECT 1 FROM jsonb_array_elements(ty.properties) prop WHERE prop->>'id'=$3 AND prop->>'kind'='note'))`,
+              [actor.space_id, input.note_id, change.property_id])).rows.length)) {
+          await requireNoteRead(db, actor.space_id, user, actor.run_id!, change.value);
+        }
+        if (project) await noteAudience(db, run, user, { kind:'entry', space_id:actor.space_id, read:'notes.get', params:{noteId:input.note_id}, query:{} });
       }
       if (!project) {
         const user = person(actor).userId;
         const grant = await liveNoteGrant(db,actor.space_id,user,actor.run_id!,true);
         if (admission.projects.length || !['knowledge.note.create','knowledge.note.update','knowledge.collection.create'].includes(id)) throw hidden();
         if (id === 'knowledge.note.update') {
-          if (!input.changes.paragraph) throw hidden();
+          if (!input.changes.paragraph && !input.changes.metadata) throw hidden();
           await requirePrivateNote(db,actor.space_id,user,input.note_id,grant);
           if (citation) await requirePrivateNote(db,actor.space_id,user,citation,grant);
           if ((await listSpaceObjectProjectShares(db,actor.space_id,input.note_id)).length) throw hidden();
@@ -190,7 +215,7 @@ export function noteObjectRegistrations(defs: ReadonlyMap<string, RegisteredSyst
         try { return await persistNotesTreeReorder(db, p, parseNotesTreeReorder(input)); }
         catch (error) { return throwCurrentBlocker(db, p, error, input.kind === 'notes' ? input.updates.map((row: {note_id: string}) => row.note_id) : []); }
       }
-      let out: Record<string, unknown>;
+      let out: Record<string, unknown>, storedAsSubmitted: boolean | undefined;
       switch (id) {
         case 'knowledge.note.create':
           out = actor.principal.kind === 'agent'
@@ -200,9 +225,26 @@ export function noteObjectRegistrations(defs: ReadonlyMap<string, RegisteredSyst
             : await repo.createNote(p, input);
           break;
         case 'knowledge.note.update':
-          out = input.changes.paragraph
-            ? await writeParagraph(db,p.spaceId,input.note_id,actor.run_id!,input.changes.expect_version,input.changes.paragraph)
-            : await repo.updateNote(p, input.note_id, input.changes);
+          if (input.changes.metadata) {
+            try {
+              await changeNoteMetadata(db, p, input.note_id, input.changes.metadata, actor.run_id ?? undefined);
+            } catch (failure) {
+              if (failure instanceof HttpError) {
+                if (failure.statusCode === 404 || failure.statusCode === 403) throw hidden();
+                if (failure.statusCode === 409 || failure.statusCode === 422) throw new NoteObjectError(failure.statusCode, failure.message);
+              }
+              throw failure;
+            }
+            out = (await repo.getNote(p, input.note_id, { editor: 'project', withoutBody: true, logRead: false }))!;
+          } else if (input.changes.paragraph) {
+            out = await writeParagraph(db,p.spaceId,input.note_id,actor.run_id!,input.changes.expect_version,input.changes.paragraph);
+          } else {
+            const { stored, ...updated } = await repo.updateNote(p, input.note_id, input.changes);
+            out = updated;
+            // Compared with the row the write returned, so also what the database itself makes of a value counts.
+            if (stored) storedAsSubmitted = isDeepStrictEqual(stored.content_json, input.changes.content_json)
+              && (typeof input.changes.plain_text !== 'string' || stored.plain_text === input.changes.plain_text);
+          }
           break;
         case 'knowledge.note.placement.add':
           out = await repo.addNotePlacement(p, input.note_id, input.collection_id, input.share_with_project);
@@ -226,7 +268,7 @@ export function noteObjectRegistrations(defs: ReadonlyMap<string, RegisteredSyst
           {
             const scope = await import('./noteObjectAdmission.js').then(m => m.discoverNoteMutation(db, p, id, input));
             let reparented;
-            try { reparented = await repo.deleteNoteCollection(p, input.collection_id, input.expect_updated_at); }
+            try { reparented = await repo.deleteNoteCollection(p, input.collection_id, input.expect_updated_at, input.keep_notes); }
             catch(error){ await throwCurrentBlocker(db, p, error, scope.notes); }
             return {
               id: input.collection_id,
@@ -250,7 +292,8 @@ export function noteObjectRegistrations(defs: ReadonlyMap<string, RegisteredSyst
           deleted: false,
           updated_at: out.updated_at
         } : {
-          version: out.version
+          version: out.version,
+          ...(storedAsSubmitted !== undefined && { stored_as_submitted: storedAsSubmitted })
         })
       };
     },

@@ -24,14 +24,13 @@ type InboxTab = 'signals' | 'bundles' | 'evidence' | 'approval'
 
 
 export default function EvolutionInboxPage() {
-  const { activeSpaceId, preferredSpaceId, userId } = useSpace()
-  return <ScopedEvolutionInbox key={JSON.stringify([activeSpaceId ?? preferredSpaceId, userId])} />
+  const { activeSpaceId, userId } = useSpace()
+  return <ScopedEvolutionInbox key={JSON.stringify([activeSpaceId, userId])} />
 }
 
 function ScopedEvolutionInbox() {
   const { t } = useAppTranslation()
-  const { activeSpaceId, preferredSpaceId, userId } = useSpace()
-  const spaceId = activeSpaceId ?? preferredSpaceId
+  const { activeSpaceId: spaceId, userId } = useSpace()
   const [signals, setSignals] = useState<EvolutionSignal[]>([])
   const [bundles, setBundles] = useState<EvolutionBundle[]>([])
   const [proposals, setProposals] = useState<EvolutionProposal[]>([])

@@ -1,6 +1,7 @@
 export const personalAssistantZhCN = {
   personal_assistant: {
     unsent: '未发送',
+    members: '成员 · {{names}}',
     recipient: '发给 {{name}}',
     participant_on_send: '发送后更新成员或主持',
     participant_help: '直接发送“把 Ada 拉进来”“请让 Ada 主持”或“移除 Ada”。用 @Ada @Bob 依次点名，最多三人。成员只收到发给自己的消息，微信始终由个人助理回复。',

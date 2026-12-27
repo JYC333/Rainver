@@ -1,6 +1,6 @@
 import type { Queryable } from "../routeUtils/common.js";
-import { runAudience } from "../plugins/dataAccess.js";
-import { canReadProject } from "../projects/access.js";
+import { runAudience } from "../plugins/runAudience.js";
+import { canReadProject } from "./projectContentRead.js";
 
 /** The stored Run columns the check reads. */
 export interface ConversationRun {

@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {JobWorker} from '../src/modules/jobs/worker.js';
 import {JobHandlerRegistry} from '../src/modules/jobs/handlerRegistry.js';
 import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
@@ -148,7 +149,7 @@ it('preserves a visible Agent and real Run as Activity provenance',async()=>{
 const summary=(activityId:string,key=randomUUID())=>app.inject({method:'POST',url:'/api/v1/activity/summary-runs',payload:{activity_ids:[activityId],create_memory_proposal:true},headers:{'idempotency-key':key}});
 function summaryRegistry(){const registry=new JobHandlerRegistry();registerActivitySummaryJob(registry,config());return registry;}
 async function summaryClaim(){
- const queue=new PgJobQueueRepository(db.pool),worker=randomUUID(),job=(await queue.claimNext(worker,[ACTIVITY_SUMMARY_JOB]))!;expect(job).toBeTruthy();expect(await queue.startJob(job.id,worker)).toBe(true);
+ const queue=new PgJobQueueRepository(db.pool, settleRunBehindJob),worker=randomUUID(),job=(await queue.claimNext(worker,[ACTIVITY_SUMMARY_JOB]))!;expect(job).toBeTruthy();expect(await queue.startJob(job.id,worker)).toBe(true);
  return {job_id:job.id,space_id:job.space_id,user_id:job.user_id,job_type:job.job_type,attempts:job.attempts,max_attempts:job.max_attempts,worker_id:worker,payload:job.payload_json};
 }
 it('queues one summary intent and settles canonical Artifact/proposal and Job together',async()=>{
@@ -156,7 +157,7 @@ it('queues one summary intent and settles canonical Artifact/proposal and Job to
  expect((await summary(activity,key)).json()).toEqual(first.json());expect((await summary(activity)).statusCode).toBe(202);
  expect((await db.pool.query('SELECT id FROM jobs WHERE job_type=$1',[ACTIVITY_SUMMARY_JOB])).rows).toHaveLength(1);
  expect((await db.pool.query('SELECT id FROM artifacts')).rows).toHaveLength(0);
- const result=await new JobWorker(new PgJobQueueRepository(db.pool),summaryRegistry(),randomUUID(),[ACTIVITY_SUMMARY_JOB]).processOne();
+ const result=await new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob),summaryRegistry(),randomUUID(),[ACTIVITY_SUMMARY_JOB]).processOne();
  expect(result).toEqual({status:'completed',job_id:first.json().data.job_id});
  expect((await db.pool.query('SELECT id FROM artifacts')).rows).toHaveLength(1);
  expect((await db.pool.query('SELECT proposal_type,status FROM proposals')).rows).toMatchObject([{proposal_type:'memory_create',status:'pending'}]);

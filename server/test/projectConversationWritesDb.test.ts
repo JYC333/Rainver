@@ -8,7 +8,7 @@ import type { SystemActionId } from "@rainver/protocol";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedAgentWithVersion, seedSpaceMember } from "./support/domainSeeds.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgProjectRepository } from "../src/modules/projects/repository.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { ProjectDefinitionProposalService } from "../src/modules/projects/projectDefinitionProposalService.js";

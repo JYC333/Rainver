@@ -10,6 +10,7 @@ import {
   type ChildProposalDraft,
 } from "../proposals/reviewPackets.js";
 import type { Queryable } from "../routeUtils/common.js";
+import { finiteNumber, objectValue, optionalString } from "../routeUtils/values.js";
 
 /**
  * The discovery report becomes an owner-private (or
@@ -93,30 +94,30 @@ function applyRelationDiscoveryPacketProposal(
       const skipped: Array<Record<string, unknown>> = [];
       let reviewOnlyCandidateCount = 0;
       for (const candidate of candidates) {
-        const candidateRecord = record(candidate);
+        const candidateRecord = objectValue(candidate);
         if (!candidateRecord.proposed_action) {
           reviewOnlyCandidateCount += 1;
           skipped.push(cleanRecord({
-            candidate_id: stringValue(candidateRecord.id),
+            candidate_id: optionalString(candidateRecord.id),
             reason: "review_only_candidate",
-            candidate_kind: stringValue(candidateRecord.kind),
+            candidate_kind: optionalString(candidateRecord.kind),
           }));
           continue;
         }
         if (children.length >= MAX_CHILD_PROPOSALS) {
           skipped.push(cleanRecord({
-            candidate_id: stringValue(candidateRecord.id),
+            candidate_id: optionalString(candidateRecord.id),
             reason: "max_child_proposals_reached",
-            candidate_kind: stringValue(candidateRecord.kind),
+            candidate_kind: optionalString(candidateRecord.kind),
           }));
           continue;
         }
         const draft = childDraft(candidateRecord, ctx);
         if (!draft) {
           skipped.push(cleanRecord({
-            candidate_id: stringValue(candidateRecord.id),
+            candidate_id: optionalString(candidateRecord.id),
             reason: "invalid_proposed_action",
-            candidate_kind: stringValue(candidateRecord.kind),
+            candidate_kind: optionalString(candidateRecord.kind),
           }));
           continue;
         }
@@ -130,7 +131,7 @@ function applyRelationDiscoveryPacketProposal(
           review_only_candidate_count: reviewOnlyCandidateCount,
         },
         resultExtra: {
-          report_artifact_id: stringValue(payload.report_artifact_id),
+          report_artifact_id: optionalString(payload.report_artifact_id),
           canonical_write_performed: false,
           review_only_candidate_count: reviewOnlyCandidateCount,
         },
@@ -140,14 +141,14 @@ function applyRelationDiscoveryPacketProposal(
 }
 
 function childDraft(candidate: Record<string, unknown>, context: ProposalApplyContext): ChildProposalDraft | null {
-  const action = record(candidate.proposed_action);
-  const proposalType = stringValue(action.proposal_type);
+  const action = objectValue(candidate.proposed_action);
+  const proposalType = optionalString(action.proposal_type);
   const baseMeta = {
     relation_discovery_packet: {
       source_packet_proposal_id: context.proposal.id,
-      source_report_artifact_id: stringValue((context.proposal.payload_json ?? {}).report_artifact_id),
-      cluster_key: stringValue(candidate.cluster_key),
-      confidence_tier: stringValue(candidate.confidence_tier),
+      source_report_artifact_id: optionalString((context.proposal.payload_json ?? {}).report_artifact_id),
+      cluster_key: optionalString(candidate.cluster_key),
+      confidence_tier: optionalString(candidate.confidence_tier),
     },
   };
   const common = {
@@ -157,29 +158,29 @@ function childDraft(candidate: Record<string, unknown>, context: ProposalApplyCo
     projectId: context.proposal.project_id,
   };
   if (proposalType === "object_relation_create") {
-    const fromObjectId = stringValue(action.from_object_id);
-    const toObjectId = stringValue(action.to_object_id);
-    const linkType = stringValue(action.link_type);
+    const fromObjectId = optionalString(action.from_object_id);
+    const toObjectId = optionalString(action.to_object_id);
+    const linkType = optionalString(action.link_type);
     if (!fromObjectId || !toObjectId || fromObjectId === toObjectId || !linkType) return null;
     return {
       ...common,
       proposalType: "object_relation_create",
-      title: stringValue(candidate.title) ?? "Discovered object relation",
+      title: optionalString(candidate.title) ?? "Discovered object relation",
       payload: {
         operation: "object_relation_create",
         from_object_id: fromObjectId,
         to_object_id: toObjectId,
         link_type: linkType,
         status: "active",
-        confidence: numericOrNull(action.confidence),
-        evidence_summary: stringValue(action.evidence_summary) ?? "Discovered candidate relation.",
+        confidence: finiteNumber(action.confidence),
+        evidence_summary: optionalString(action.evidence_summary) ?? "Discovered candidate relation.",
         metadata: baseMeta,
       },
     };
   }
   if (proposalType === "knowledge_create") {
-    const title = stringValue(action.title);
-    const content = stringValue(action.content);
+    const title = optionalString(action.title);
+    const content = optionalString(action.content);
     if (!title || !content) return null;
     return {
       ...common,
@@ -187,11 +188,11 @@ function childDraft(candidate: Record<string, unknown>, context: ProposalApplyCo
       title: `Create: ${title}`,
       payload: {
         operation: "create",
-        knowledge_kind: stringValue(action.knowledge_kind) ?? "concept",
+        knowledge_kind: optionalString(action.knowledge_kind) ?? "concept",
         title,
         content,
-        content_format: stringValue(action.content_format) ?? "markdown",
-        visibility: stringValue(action.visibility) ?? "space_shared",
+        content_format: optionalString(action.content_format) ?? "markdown",
+        visibility: optionalString(action.visibility) ?? "space_shared",
         tags: [],
         source_refs: [],
         metadata: baseMeta,
@@ -275,18 +276,6 @@ function normalizedOwner(ownerUserId: string): string {
   const owner = ownerUserId.trim();
   if (!owner) throw new Error("relation discovery artifacts require owner_user_id");
   return owner;
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function numericOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function cleanRecord<T extends Record<string, unknown>>(value: T): T {

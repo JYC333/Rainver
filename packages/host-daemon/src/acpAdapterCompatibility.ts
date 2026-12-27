@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** Awaited SDK cleanup preparation for staged binaries.
@@ -7,7 +7,9 @@ import { join } from "node:path";
  * when upstream has made the fix obsolete.
  */
 export function prepareClaudeAcp(packageRoot: string): void {
-  const agentFile = join(packageRoot, "dist/acp-agent.js"), indexFile = join(packageRoot, "dist/index.js");
+  // The v1 agent moved into its own directory when upstream added ACP v2; Rainver speaks v1.
+  const moved = join(packageRoot, "dist/v1/acp-agent.js");
+  const agentFile = existsSync(moved) ? moved : join(packageRoot, "dist/acp-agent.js"), indexFile = join(packageRoot, "dist/index.js");
   const agent = readFileSync(agentFile, "utf8"), index = readFileSync(indexFile, "utf8");
   // Each file is patched on its own, so a run interrupted between the two
   // renames is completed by the next run instead of reading as a new layout.

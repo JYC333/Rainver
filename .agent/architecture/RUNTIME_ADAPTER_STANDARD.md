@@ -65,8 +65,9 @@ worktree isolation.
 Accepted Runtime Context Delivery is assembled by the Server and projected
 into ACP's prompt channel; the Host daemon relays the ACP transport and owns
 the runtime process. Runtime context is not copied into the real Project
-Folder. Host workspace isolation is enforced by the daemon namespace, not by
-the `PathPolicy` used for Rainver-mediated file operations.
+Folder. Host workspace isolation is enforced by the daemon namespace, for a Run
+that has one, and not by the `PathPolicy` used for Rainver-mediated file
+operations.
 
 Subscription CLIs are explicit `local_cli` external-egress destinations in the
 immutable execution-control snapshot. Preflight and live Delivery authorization
@@ -83,10 +84,16 @@ is still its trust mode and egress profile.
 
 CLI dispatch carries workspace identity, installation, runtime profile and an
 explicit isolation policy over the daemon WebSocket. Strict namespaces enforce
-filesystem isolation and fail closed. Verification recipes use `command_run`
-with no network. Only `none` confines a Run's network;
-`default` and `install` are policy and a record through the daemon's egress
-proxy.
+filesystem isolation and fail closed. In them only `none` confines a Run's
+network; `default` and `install` are policy and a record through the daemon's
+egress proxy. A paired host runs a CLI natively, on the machine's network, except
+in its [personal namespaces](../modules/hosts.md#personal-namespaces), which do
+not use that proxy.
+
+Verification commands are not CLI dispatch. The verifier sends them as
+`command_run` without an isolation policy; which of them get a namespace without
+network and which run natively is in the
+[verifier catalog](VERIFICATION_ENGINE.md#deterministic-verifier-catalog).
 
 Usage providers are runtime-generic. Adapters without a real probe return
 unknown accuracy plus fallback run statistics. A CLI copy's quota is read on

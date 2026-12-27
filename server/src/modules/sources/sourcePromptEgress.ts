@@ -73,12 +73,13 @@ export async function assertSourceEgressAllowedForDestination(
   }
 }
 
-/** Where an Agent's prompt goes under its selected (or default enabled) runtime Profile. */
+/** Where an Agent's prompt goes under its selected (or default enabled) runtime Profile; `model` when the caller sends to another of its provider's models. */
 export async function resolveAgentPromptEgressDestination(
   db: Queryable,
   spaceId: string,
   agentId: string,
   runtimeProfileId?:string,
+  model?: string,
 ): Promise<RetrievalEgressDestination> {
   const result = await db.query<{
     runtime_key: string;
@@ -131,7 +132,7 @@ export async function resolveAgentPromptEgressDestination(
       base_url: profile.base_url,
       config_json: profile.config_json,
       default_model: profile.default_model,
-      model: profile.model_name,
+      model: model ?? profile.model_name,
     }, spaceId);
   }
   if (profile.model_provider_id) {

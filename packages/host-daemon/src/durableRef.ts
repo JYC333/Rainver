@@ -26,19 +26,22 @@ export class RefReadError extends Error{
 }
 
 /**
- * The oid `name` holds, null only when Git cleanly answers that no such ref
- * exists. A failed read (exit, signal, timeout, any diagnostic) throws
- * `RefReadError`, so a fault is never taken for a deleted or absent ref.
+ * Every ref that is `name` or below it (`name/…`), by its full name; empty
+ * only when Git cleanly answers that there is none. A failed read (exit,
+ * signal, timeout, any diagnostic) throws `RefReadError`, so a fault is never
+ * taken for a deleted or absent ref: Git skips a ref it finds broken with a
+ * warning and exit 0.
  */
-export async function readRef(repoRoot:string,name:string):Promise<string|null>{
+export async function readRefsUnder(repoRoot:string,name:string):Promise<Map<string,string>>{
  // `for-each-ref` answers an absent ref with exit 0 and no line; `rev-parse --quiet` cannot tell absence from a fault.
  const out=await runLocationGit(['for-each-ref','--format=%(objectname) %(refname)',name],repoRoot,30_000,{maxOutputBytes:64*1024});
  if(out.code!==0||out.incomplete||out.stderr.trim())throw new RefReadError(name,out.stderr.trim().slice(0,200)||`exit ${out.code}`);
- for(const line of out.stdout.split('\n')){
-  const space=line.indexOf(' ');
-  if(space>0&&line.slice(space+1)===name)return line.slice(0,space);
- }
- return null;
+ return new Map(out.stdout.split('\n').filter(line=>line.indexOf(' ')>0).map(line=>[line.slice(line.indexOf(' ')+1),line.slice(0,line.indexOf(' '))]));
+}
+
+/** The oid `name` holds, null only when Git cleanly answers that no such ref exists (`readRefsUnder`). */
+export async function readRef(repoRoot:string,name:string):Promise<string|null>{
+ return (await readRefsUnder(repoRoot,name)).get(name)??null;
 }
 
 async function gitText(repoRoot:string,args:string[],name:string){

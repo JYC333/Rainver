@@ -13,6 +13,7 @@ import type {
   ProjectExtractionProfile,
   ProjectInstructionVersion,
   ProjectMainlineRoomResponse,
+  ProjectMovingTasksResponse,
   ProjectOperation,
   ProjectOverview,
   ProjectPublicSummary,
@@ -21,6 +22,8 @@ import type {
   ProjectPublicSummaryUpsertBody,
   ProjectReadersResponse,
   ProjectSourceBinding,
+  ProjectTasksAheadQuery,
+  ProjectTasksAheadResponse,
   ProjectUpdate,
   ProjectWorkUpdatesResponse,
   Proposal,
@@ -46,6 +49,7 @@ import type {
   ProjectMember,
   ProjectMemberInput,
   ProjectRoomsResponse,
+  ProjectUpdateFrame,
 } from '@rainver/protocol'
 import { ProjectUpdateFrameSchema } from '@rainver/protocol'
 
@@ -56,14 +60,16 @@ async function currentProjectVersion<T extends {id:string}>(kind:'brief'|'instru
 }
 
 export const projectsApi = {
-  streamUpdates: async(id:string,onFrame:(frame:import('@rainver/protocol').ProjectUpdateFrame)=>void,options:RequestOptions={})=>{
-    const headers:Record<string,string>={Accept:'text/event-stream','X-Rainver-Space-Id':options.spaceId??_spaceId,...accountHeaders()}
+  /** One stream for every watched Project (`projectWatch` keys), in whichever Spaces they are. Several tabs share it: `lib/projectUpdates.ts`.
+   *  `onSign`: the server sent something, at least a heartbeat every 30 seconds. */
+  streamUpdates: async(watch:readonly string[],onFrame:(frame:ProjectUpdateFrame)=>void,options:RequestOptions&{onSign?:()=>void}={})=>{
+    const headers:Record<string,string>={Accept:'text/event-stream',...accountHeaders()}
     const startedIn=sessionEpoch()
-    const response=await accountFetch(`${BASE}/projects/${encodeURIComponent(id)}/updates/stream`,{headers,signal:options.signal})
+    const response=await accountFetch(`${BASE}/me/project-updates/stream?${new URLSearchParams(watch.map(key=>['watch',key]))}`,{headers,signal:options.signal})
     if(!response.ok||!response.body)throw await streamRefusal(response,'Project stream unavailable',startedIn,options.signal)
-    for await(const frame of readServerSentEvents(response)){
+    for await(const event of readServerSentEvents(response,options.onSign)){
       if(options.signal?.aborted)return
-      onFrame(ProjectUpdateFrameSchema.parse(JSON.parse(frame.data)))
+      onFrame(ProjectUpdateFrameSchema.parse(JSON.parse(event.data)))
     }
     if(!options.signal?.aborted)throw new ApiRequestError('Project stream disconnected',502)
   },
@@ -112,7 +118,8 @@ export const projectsApi = {
   getOverview: (id: string) => get<ProjectOverview>(`/projects/${id}/overview`),
   hostExecutionTargets: (id: string) =>
     get<HostExecutionTargetsResponse>(`/projects/${encodeURIComponent(id)}/host-execution-targets`),
-  getMovingCards: (id: string) => get<{ cards: Pick<ProjectBoard['cards'][number], 'id' | 'title' | 'responsible' | 'active_run_count'>[] }>(`/projects/${id}/board?view=pulse`),
+  getMovingCards: (id: string) => get<ProjectMovingTasksResponse>(`/projects/${id}/board?view=pulse`),
+  getTasksAhead: (id: string, days: ProjectTasksAheadQuery) => get<ProjectTasksAheadResponse>(`/projects/${id}/board?${new URLSearchParams({ view: 'ahead', ...days })}`),
   getBoard: (id: string, options: RequestOptions = {}) => get<ProjectBoard>(`/projects/${id}/board`, options),
   configureBoardCommand: (id: string, body: Omit<OperationInput<'board.configure'>,'project_id'>, key: string) =>
     commandReceipt('board.configure', { ...body, project_id: id }, key),
@@ -227,8 +234,8 @@ export const projectsApi = {
     role?: ProjectCorpusItem['role']
     triage_status?: ProjectCorpusItem['triage_status']
     metadata_json?: Record<string, unknown>
-  },key:string=crypto.randomUUID()) => {
-    const result=await callOperation('project.corpus.upsert',{project_id:projectId,...data},key);
+  },key:string=crypto.randomUUID(),options:RequestOptions={}) => {
+    const result=await callOperation('project.corpus.upsert',{project_id:projectId,...data},key,options);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Corpus command did not complete');return {id:result.data.id};
   },
   updateCorpusItem: async (projectId: string, corpusItemId: string, data: Partial<{
@@ -252,9 +259,9 @@ export const projectsApi = {
     await commandReceipt('project.summary.feedback',{...data,object_type:'project_public_summary'},key);return {ok:true}
   },
   /** Queues one public-summary Context Brief, then reads its Job result; never resubmits. */
-  publicSummaryBrief: async (data: RetrievalBriefRequest, key:string=crypto.randomUUID()):Promise<RetrievalBriefResponse> => {
+  publicSummaryBrief: async (data: RetrievalBriefRequest, key:string=crypto.randomUUID(),options:RequestOptions={}):Promise<RetrievalBriefResponse> => {
     if(data.object_types?.some(type=>type!=='project_public_summary'))throw new Error('Project summary briefs only read public summaries')
-    const receipt=await commandReceipt('project.summary.brief.request',{...data,object_types:data.object_types?['project_public_summary']:undefined},key)
+    const receipt=await commandReceipt('project.summary.brief.request',{...data,object_types:data.object_types?['project_public_summary']:undefined},key,options)
     return waitForJobResult<RetrievalBriefResponse>(receipt,'Context Brief')
   },
   getActiveBriefVersion: (id: string) => get<ProjectBriefVersion | null>(`/projects/${id}/brief-versions/active`),

@@ -11,6 +11,7 @@ import { sha256Json } from "./hash.js";
 import { normalizeAssetOwnerScopeForCreate } from "./assetAccess.js";
 import { redactSecretPatterns } from "../runs/evidenceRedaction.js";
 import { materializePlanGraph, PlanGraphError } from "../plans/graph.js";
+import { objectValue } from "../routeUtils/values.js";
 
 /** `WorkflowDefinitionSchema.nodes` max; every source becomes one node. */
 const MAX_WORKFLOW_NODES = 30;
@@ -162,7 +163,7 @@ export class RunWorkflowService {
       );
     }
     const maxRisk = sources.reduce<string>((current, source) => {
-      const risk = normalizedRisk(contractRecord(source.contract_snapshot_json).risk_level);
+      const risk = normalizedRisk(objectValue(source.contract_snapshot_json).risk_level);
       return riskRank(risk) > riskRank(current) ? risk : current;
     }, "low");
     const definition = await this.buildDefinition(run, sources, artifacts, verification, input, maxRisk);
@@ -202,7 +203,7 @@ export class RunWorkflowService {
     risk: string,
   ): Promise<Record<string, unknown>> {
     const nodes = sources.map((source, index) => {
-      const contract = contractRecord(source.contract_snapshot_json);
+      const contract = objectValue(source.contract_snapshot_json);
       const capabilityId = boundedText(source.capability_id);
       return {
         id: `step_${index + 1}`,
@@ -309,10 +310,6 @@ export class RunWorkflowService {
       return { asset_id: assetId, version_id: versionId, version_status: "draft" as const };
     });
   }
-}
-
-function contractRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function sanitizedContract(contract: Record<string, unknown>, fallbackRisk: string): Record<string, unknown> {

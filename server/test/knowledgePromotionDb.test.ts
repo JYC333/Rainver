@@ -4,7 +4,7 @@ import { useTestDatabase } from "./support/testDatabase.js";
 import { waitForLockWaiter } from "./support/lockWait.js";
 import { seedServerRuntimeProfile, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { writeNote } from "../src/modules/knowledge/noteRevisionService.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { KnowledgePromotionCandidateService } from "../src/modules/knowledgePromotion/candidateService.js";
@@ -106,6 +106,32 @@ function proposalApplyService() {
 }
 
 describe("Knowledge promotion and revalidation (real Postgres)", () => {
+  it("revokes unprocessed candidates and stops revalidation when a Note becomes private", async () => {
+    const { changeNoteMetadata } = await import("../src/modules/knowledge/noteMetadata.js");
+    const { saveNoteType } = await import("../src/modules/knowledge/noteTypes.js");
+    const noteId = await seedNote(["Source text"]);
+    const service = new KnowledgePromotionCandidateService(db.pool);
+    const input = { note_id: noteId, candidate_kind: "concept", proposed_title: "Source title", proposed_content: "Source text" };
+    const original = await service.createFromNote(identity, PROJECT, input);
+    const promoted = await service.decideCandidate(identity, PROJECT, String(original.id), { decision: "promote" });
+    await proposalApplyService().accept(String(promoted.created_proposal_id), identity);
+    const pending = await service.createFromNote(identity, PROJECT, input);
+    const staged = await service.createFromNote(identity, PROJECT, input);
+    const proposed = await service.decideCandidate(identity, PROJECT, String(staged.id), { decision: "promote" });
+    const privateType = await saveNoteType(db.pool, identity, null, { name: "Private", active: true,
+      agent_private: true, display_mode: "document", properties: [], templates: [] });
+    await changeNoteMetadata(db.pool, identity, noteId, { action: "type", type_id: privateType.id, confirm_private: true });
+    expect((await db.pool.query("SELECT status,proposed_content FROM knowledge_promotion_candidates WHERE id=$1", [pending.id])).rows[0])
+      .toEqual({ status: "dismissed", proposed_content: "" });
+    await expect(service.createFromNote(identity, PROJECT, input)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(proposalApplyService().accept(String(proposed.created_proposal_id), identity)).rejects.toThrow(/source Note is no longer available/);
+    await writeNote(db.pool, { spaceId: SPACE, noteId, expectVersion: 1, source: "user_edit",
+      content: { kind: "doc", doc: doc(["Private revision"]) } });
+    const sweep = await processUnclaimedDomainChangeEvents(db.pool, SPACE);
+    expect(sweep.outcomes.candidate_created).toBe(0);
+    expect((await db.pool.query("SELECT content FROM knowledge_items")).rows).toEqual([{ content: "Source text" }]);
+  });
+
   it("queues AI extraction against an immutable source and reconciles only reviewable Candidates idempotently", async () => {
     if (!db.available) return;
     const noteId = await seedNote(["A durable finding worth reviewing."]);

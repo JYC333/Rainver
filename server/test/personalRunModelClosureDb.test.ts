@@ -1,3 +1,4 @@
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -59,7 +60,7 @@ const db = useTestDatabase(import.meta.filename, { max: 6 });
 const w = briefingWorld(db);
 const identity = { spaceId: SPACE, userId: OWNER };
 let root = "", itemId = "", deepRun = "";
-const config = () => ({ ...w.config(), rainverHome: root, artifactStorageRoot: join(root, "artifacts"), sandboxRoot: join(root, "sandbox") });
+const config = () => runtimeConfig({ ...w.config(), rainverHome: root, artifactStorageRoot: join(root, "artifacts"), sandboxRoot: join(root, "sandbox") });
 type Entry = Extract<PersonalAccountReadResult, { kind: "entry" }>;
 
 /** A Run of the given contract, otherwise as the formal deep read's row; settled with `text` as its output. */

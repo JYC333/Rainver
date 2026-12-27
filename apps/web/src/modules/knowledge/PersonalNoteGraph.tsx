@@ -9,7 +9,7 @@ import { useTheme } from '../../contexts/ThemeContext'
 import { subscribeNoteChanged } from '../../core/noteEvents'
 import { usePeriodicRefresh } from '../../hooks/usePeriodicRefresh'
 import { useAppTranslation } from '../../i18n'
-import { folderLabel } from './NotesWorkbenchResults'
+import { folderLabel } from './NoteRowMenu'
 
 const GraphView = lazy(() => import('../../components/graph/GraphView').then(module => ({ default: module.GraphView })))
 

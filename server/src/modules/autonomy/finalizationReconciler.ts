@@ -6,6 +6,7 @@ import {withRunTerminalOwner} from "../systemActions/operations/proposalTransiti
 import {PgRunRepository} from "../runs/repository.js";
 import type { Queryable, RunRecord } from "../runs/runRepositoryTypes.js";
 import { autonomyDiscovererRegistry, type AutonomyCandidateKind } from "./registry.js";
+import { objectValue, optionalString } from "../routeUtils/values.js";
 
 export function registerAutonomyRunFinalizationReconciler(): void {
   runFinalizationReconcilerRegistry.register("autonomy", {
@@ -62,10 +63,10 @@ async function reconcileAutonomyRunInTransaction(db: Queryable, run: RunRecord):
       now: nowDate,
     });
     artifactId = randomUUID();
-    const output = recordValue(run.output_json);
+    const output = objectValue(run.output_json);
     const content = redactEvidenceText(
-      stringValue(output.summary)
-      ?? stringValue(recordValue(output.result).report)
+      optionalString(output.summary)
+      ?? optionalString(objectValue(output.result).report)
       ?? report.fallbackContent,
     );
     await db.query(
@@ -152,16 +153,6 @@ export async function settleAutonomyCoordinator(db: Queryable, spaceId: string, 
       summary:tickFailed?'Autonomous tick failed before every candidate was admitted.':failed?'Autonomous tick completed with one or more failed candidates.':'Autonomous tick completed.',
       result:{autonomy_tick_id:tickId},output_manifest:[]},
   });
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 /** Nonlocking root discovery; the locked tick/candidate paths retain authority. */

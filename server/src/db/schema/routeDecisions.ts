@@ -1,5 +1,5 @@
 import { pgTable, index, unique, foreignKey, varchar, integer, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
-import { runs } from "./runs.js";
+import { runs } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
 
 export const routeDecisions = pgTable("route_decisions", {

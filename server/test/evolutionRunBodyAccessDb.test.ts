@@ -1,11 +1,12 @@
+import { readingGeneratedVersionReadable } from "../src/modules/prompts/reading/generationAuthority.js";
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,expect,it} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {seedRun,seedSpaceMember} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
-import {evolutionModule} from '../src/modules/evolution/index.js';
+import {createEvolutionModule} from '../src/modules/evolution/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
-import {runsModule} from '../src/modules/runs/index.js';
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {loadConfig} from '../src/config.js';
 import {insertInitialNoteRevision} from '../src/modules/knowledge/noteRevisionService.js';
@@ -29,7 +30,7 @@ beforeEach(async()=>{
  await db.pool.query("INSERT INTO spaces(id,name,type,created_at,updated_at) VALUES($1,'S','team',now(),now())",[space]);
  await seedSpaceMember(db.pool,{space,user:owner,role:'owner'});
  await seedSpaceMember(db.pool,{space,user:member,role:'member'});
- app=buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:`/tmp/rainver-evolution-run-body-${process.pid}`}),[evolutionModule,systemActionsModule,runsModule]);
+ app=buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:`/tmp/rainver-evolution-run-body-${process.pid}`}),[createEvolutionModule(readingGeneratedVersionReadable),systemActionsModule,runsModule]);
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
 

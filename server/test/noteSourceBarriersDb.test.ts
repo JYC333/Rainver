@@ -1,3 +1,4 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
 import {randomUUID} from 'node:crypto';
 import {beforeEach,afterEach,it,expect} from 'vitest';
 import type {PoolClient} from 'pg';
@@ -8,7 +9,7 @@ import {waitForBlockedBy} from './support/lockWait.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {loadConfig} from '../src/config.js';
 import {knowledgeModule} from '../src/modules/knowledge/index.js';
-import {sourcesModule} from '../src/modules/sources/index.js';
+import { sourcesModule } from "../src/modules/sources/routeModule.js";
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {PgProjectRepository} from '../src/modules/projects/repository.js';
@@ -41,7 +42,7 @@ async function joinProject(projectId:string,user:string){
 /** The canonical membership writer, left uncommitted on `holder`: its Project change lock is held. */
 async function removalHeld(holder:PoolClient,projectId:string,user:string){
   await holder.query('BEGIN');
-  await new PgProjectRepository(holder).removeMember({spaceId:space,userId:owner},projectId,user);
+  await new PgProjectRepository(holder).removeMember({spaceId:space,userId:owner},projectId,user, endProjectDataConsents);
   return pid(holder);
 }
 
@@ -85,7 +86,7 @@ it('Note purge receipt carries its batch scope: replay is released only while th
   const next=await note({project:null,owner:member,deletedDaysAgo:31});
   expect((await call('knowledge.note.trash.purge',{},key)).json()).toEqual(purged.json());
   expect(await rows('SELECT id FROM space_objects WHERE id=$1',[next])).toHaveLength(1);
-  await new PgProjectRepository(db.pool).removeMember({spaceId:space,userId:owner},project,member);
+  await new PgProjectRepository(db.pool).removeMember({spaceId:space,userId:owner},project,member, endProjectDataConsents);
   expect((await call('knowledge.note.trash.purge',{},key)).statusCode).toBe(404);
   expect(await rows('SELECT id FROM space_objects WHERE id=$1',[next])).toHaveLength(1);
 });

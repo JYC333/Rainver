@@ -1,3 +1,5 @@
+import { registerTaskMergeHandler } from "../src/composition/taskMergeHandler.js";
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {waitForLockWaiter} from './support/lockWait.js';
 import {insertProposalRow} from '../src/modules/proposals/reviewPackets.js';
 import {linkProposalOperation} from './support/linkedProposalOperation.js';
@@ -16,11 +18,10 @@ import type { HostServerFrame } from "@rainver/protocol";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedAgentWithVersion, seedServerHost, seedSpaceOwnerProject } from "./support/domainSeeds.js";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { HostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import {
   refreshBuiltinMergeLocations,
-  registerTaskMergeHandler,
   TASK_MERGE_JOB,
   wakeTaskMergesForLocations,
   type TaskMergeConflictResolver,
@@ -190,7 +191,7 @@ function worker(host: HostConnectionRegistry, options: { verify?: () => Promise<
     verify: options.verify ?? passes,
     ...(options.resolver ? { resolver: options.resolver } : {}),
   });
-  return new JobWorker(new PgJobQueueRepository(db.pool), registry, "test-worker", [TASK_MERGE_JOB]);
+  return new JobWorker(new PgJobQueueRepository(db.pool, settleRunBehindJob), registry, "test-worker", [TASK_MERGE_JOB]);
 }
 
 async function dueNow() {

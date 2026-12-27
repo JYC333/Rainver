@@ -16,6 +16,8 @@ import { Button } from '../../components/ui/button'
 import { DatePicker } from '../../components/ui/date-picker'
 import { calendarSpaceAvailable } from '../../core/navigation'
 import { useSpace } from '../../contexts/SpaceContext'
+import { PartialSpacesNotice } from '../../components/AllSpaces'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { useAppTranslation } from '../../i18n'
 import type { SpaceMember, SpaceWithMembership } from '../../types/api'
 import { CalendarEditor, type EditorTarget } from './CalendarEditor'
@@ -27,12 +29,15 @@ import './calendar.css'
 const plugins = [timeGridPlugin, interactionPlugin, householdDayPlugin]
 const locales = [zhCnLocale]
 const emptyEvents: CalendarEvent[] = []
+const emptyResults: [string, SpaceResult][] = []
 type View = 'timeGridWeek' | 'timeGridDay' | 'householdDay'
 type Range = { start_date: string; end_date: string }
 type LoadError = 'unavailable' | 'failed' | 'roster_failed' | 'write_refused'
 class RosterLoadError extends Error {}
 
-type Result = { range: Range; events: CalendarEvent[]; applicationTasks: PhdCalendarTask[]; members: SpaceMember[] | null; role?: SpaceWithMembership['role'] }
+type SpaceResult = { events: CalendarEvent[]; applicationTasks: PhdCalendarTask[]; members: SpaceMember[] | null; role?: SpaceWithMembership['role'] }
+/** What each Space on the page answered: its own calendar, or why that is not shown. */
+type Result = { range: Range; bySpace: ReadonlyMap<string, SpaceResult | LoadError> }
 
 function accessDenied(error: unknown) {
   return error instanceof ApiRequestError && [401, 403, 404].includes(error.status)
@@ -55,7 +60,12 @@ function initialDay(value: string | null) {
   return localDay(new Date())
 }
 
-function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: string }) {
+/**
+ * One calendar page, for one Space or for every Space that has a calendar. Each
+ * Space is read and written on its own: over all of them, one that cannot answer
+ * is named and the others stay, and a new event asks which calendar it goes to.
+ */
+function Calendar({ spaces, allSpaces, userId }: { spaces: SpaceWithMembership[]; allSpaces: boolean; userId: string }) {
   const { t, locale } = useAppTranslation()
   const navigate = useNavigate()
   const [search, setSearch] = useSearchParams()
@@ -67,7 +77,9 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
       return false
     }
   })
-  const isHousehold = space.type === 'household'
+  const spaceLabel = useSpaceLabel()
+  const space = allSpaces ? null : spaces[0]!
+  const isHousehold = space?.type === 'household'
   const calendar = useRef<FullCalendar>(null)
   const opener = useRef<HTMLElement | null>(null)
   const [view, setView] = useState<View>(() => firstView(search.get('view'), isHousehold))
@@ -81,14 +93,26 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
   const [eventMissing, setEventMissing] = useState(false)
   const activeRead = useRef<AbortController | null>(null)
   const verifyMembership = useRef(false)
-  const checkEvent = useRef<string | null>(null)
+  const spacesOnPage = useRef(spaces)
+  spacesOnPage.current = spaces
+  const spaceIds = spaces.map(item => item.id).join()
+  const checkEvent = useRef<{ spaceId: string; eventId: string } | null>(null)
   const [timeZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
   const byCreator = view === 'householdDay'
   const denied = loadError === 'unavailable' || loadError === 'write_refused'
-  const hasWriteRole = calendarWriteAllowed(result?.role ?? space.role)
   const current = !loadError && result?.range === range ? result : null
-  const canWrite = hasWriteRole && current !== null && (!byCreator || current.members !== null)
-  const events = current?.events ?? emptyEvents
+  const loaded = useMemo(() => current ? [...current.bySpace].filter((entry): entry is [string, SpaceResult] => typeof entry[1] !== 'string') : emptyResults, [current])
+  const events = useMemo(() => loaded.length ? loaded.flatMap(([, value]) => value.events) : emptyEvents, [loaded])
+  const hasWriteRole = spaces.some(item => {
+    const answered = result?.bySpace.get(item.id)
+    return calendarWriteAllowed((typeof answered === 'object' ? answered.role : undefined) ?? item.role)
+  })
+  /** The Spaces whose calendar is on the page and that the person may change. */
+  const writable = spaces.filter(item => {
+    const answered = loaded.find(([id]) => id === item.id)?.[1]
+    return answered && calendarWriteAllowed(answered.role ?? item.role) && (!byCreator || answered.members !== null)
+  })
+  const canWrite = writable.length > 0
 
   useEffect(() => {
     if (search.get('view') === view && search.get('date') === day) return
@@ -106,13 +130,14 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
     setLoading(true)
     setLoadError(null)
     setEventMissing(false)
-    const eventId = checkEvent.current
+    const check = checkEvent.current
 
-    async function load(visibleRange: Range) {
+    async function load(spaceId: string, visibleRange: Range): Promise<SpaceResult | LoadError> {
+      const eventId = check?.spaceId === spaceId ? check.eventId : null
       if (eventId) {
         // A write 404 also covers Space denial. Confirm both the missing event
         // and current Space access before showing any calendar data again.
-        const missing = await calendarApi.get(space.id, eventId, signal).then(
+        const missing = await calendarApi.get(spaceId, eventId, signal).then(
           () => false,
           error => {
             if (error instanceof ApiRequestError && error.status === 404) return true
@@ -124,50 +149,48 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
 
       let role: SpaceWithMembership['role'] | undefined
       if (verifyMembership.current) {
-        const membership = (await authApi.mySpaces({ signal })).find(item => item.id === space.id)
+        const membership = (await authApi.mySpaces({ signal })).find(item => item.id === spaceId)
         if (!membership || !calendarSpaceAvailable(membership)) return 'unavailable'
         role = membership.role
         if (eventId && !calendarWriteAllowed(role)) return 'write_refused'
       }
 
       const [events, members, applicationTasks] = await Promise.all([
-        calendarApi.list(space.id, { ...visibleRange, time_zone: timeZone }, signal),
-        byCreator ? spacesApi.members(space.id, { spaceId: space.id, signal }).catch(error => {
+        calendarApi.list(spaceId, { ...visibleRange, time_zone: timeZone }, signal),
+        byCreator ? spacesApi.members(spaceId, { spaceId, signal }).catch(error => {
           if (accessDenied(error)) throw error
           throw new RosterLoadError()
         }) : null,
-        byCreator ? {items: []} : calendarApi.applicationTasks(space.id, {...visibleRange, time_zone: timeZone}, signal)
+        byCreator ? {items: []} : calendarApi.applicationTasks(spaceId, {...visibleRange, time_zone: timeZone}, signal)
           .catch(error => {
             // Existing clients deploy independently from the new optional projection.
             if (error instanceof ApiRequestError && error.status === 404) return {items: []}
             throw error
           }),
       ])
-      return { range: visibleRange, events, members, role, applicationTasks: applicationTasks.items }
+      return { events, members, role, applicationTasks: applicationTasks.items }
     }
 
-    load(range).then(loaded => {
+    const ids = spacesOnPage.current.map(item => item.id)
+    void Promise.all(ids.map(async id => [id, await load(id, range).catch((error: unknown): LoadError =>
+      accessDenied(error) ? 'unavailable' : error instanceof RosterLoadError ? 'roster_failed' : 'failed')] as const)).then(answers => {
       if (signal.aborted) return
-      checkEvent.current = null
       setLoading(false)
-      if (typeof loaded === 'string') {
+      const refusals = answers.flatMap(([, answer]) => typeof answer === 'string' ? [answer] : [])
+      // The page is refused only when no Space answered; what one of several refused is named beside the rest.
+      if (refusals.length === answers.length) {
         setResult(null)
         setTarget(null)
-        setLoadError(loaded)
+        setLoadError(refusals.find(refusal => refusal !== 'unavailable') ?? 'unavailable')
+        if (refusals.every(refusal => refusal === 'unavailable' || refusal === 'write_refused')) checkEvent.current = null
         return
       }
-      setResult(loaded)
-      if (eventId) setEventMissing(true)
-    }, error => {
-      if (signal.aborted) return
-      controller.abort()
-      setResult(null)
-      setTarget(null)
-      setLoading(false)
-      setLoadError(accessDenied(error) ? 'unavailable' : error instanceof RosterLoadError ? 'roster_failed' : 'failed')
+      checkEvent.current = null
+      setResult({ range, bySpace: new Map(answers) })
+      if (check && typeof answers.find(([id]) => id === check.spaceId)?.[1] === 'object') setEventMissing(true)
     })
     return () => controller.abort()
-  }, [byCreator, denied, range, revision, space.id, timeZone])
+  }, [byCreator, denied, range, revision, spaceIds, timeZone])
 
   useEffect(() => {
     if (!target && !loading) calendar.current?.getApi().unselect()
@@ -208,14 +231,19 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
   const inputs = useMemo(() => {
     if (byCreator || !range) return events.map(calendarEventInput)
     const fold = visibleFold(range.start_date, range.end_date)
-    return [...events.flatMap(event => timeGridInputs(event, fold)), ...(current?.applicationTasks ?? []).map(task => ({
-      id: `task:${task.id}`, title: task.title, allDay: task.due_date_only,
-      start: task.due_date_only ? task.due_at.slice(0,10) : task.due_at,
-      extendedProps: {task},
-    }))]
-  }, [byCreator, current?.applicationTasks, events, range, locale])
-  const household = current?.members ? {
-    events: eventById, members: current.members,
+    return loaded.flatMap(([spaceId, answer]) => {
+      // Over several calendars each entry says whose it is.
+      const named = (title: string) => allSpaces ? `${title} · ${spaceLabel(spaceId) ?? t('space.unknown')}` : title
+      return [...answer.events.flatMap(event => timeGridInputs({ ...event, title: named(event.title) }, fold)), ...answer.applicationTasks.map(task => ({
+        id: `task:${task.id}`, title: named(task.title), allDay: task.due_date_only,
+        start: task.due_date_only ? task.due_at.slice(0,10) : task.due_at,
+        extendedProps: {task, spaceId},
+      }))]
+    })
+  }, [allSpaces, byCreator, events, loaded, range, locale, spaceLabel, t])
+  const members = space ? loaded[0]?.[1].members : null
+  const household = members ? {
+    events: eventById, members,
     openEvent: (event: CalendarEvent) => openEditor({ event, schedule: event.schedule }),
   } : null
   const views: { id: View; label: string }[] = [
@@ -233,14 +261,19 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
     setRevision(value => value + 1)
   }
 
-  function writeRefused(eventId: string | null) {
+  function writeRefused(spaceId: string, eventId: string | null) {
     activeRead.current?.abort()
     verifyMembership.current = true
     closeEditor()
     setResult(null)
     setEventMissing(false)
     if (eventId) {
-      checkEvent.current = eventId
+      checkEvent.current = { spaceId, eventId }
+      setLoading(true)
+      setRevision(value => value + 1)
+    } else if (allSpaces) {
+      // The other calendars stay; the refused one is read again with the membership it has now.
+      checkEvent.current = null
       setLoading(true)
       setRevision(value => value + 1)
     } else {
@@ -256,7 +289,8 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
         <div className="min-w-0">
           <h1 className="text-xl font-semibold">{t('nav.calendar')}</h1>
           <p className="break-words text-sm text-muted-foreground">
-            {isHousehold ? t('calendar_ui.shared_space', { name: space.name }) : space.name}
+            {!space ? t('calendar_ui.all_spaces', { names: spaces.map(item => spaceLabel(item.id) ?? item.name).join(t('space.list_separator')) })
+              : isHousehold ? t('calendar_ui.shared_space', { name: space.name }) : space.name}
             {!denied && !hasWriteRole && <span className="ml-2">· {t('calendar_ui.read_only')}</span>}
           </p>
         </div>
@@ -265,7 +299,7 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
             <Plus aria-hidden="true" />{t('calendar_ui.new')}
           </Button>
         )}
-        {userId && canWrite && !tipDismissed && (
+        {userId && space && canWrite && !tipDismissed && (
           <div className="flex basis-full flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2">
             <p className="text-sm text-muted-foreground">{t('calendar_ui.agent_tip')}</p>
             <Button variant="ghost" size="sm" className="max-sm:min-h-[44px]" onClick={() => {
@@ -307,6 +341,8 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
           <Button size="sm" variant="outline" onClick={retry}>{t('calendar_ui.retry')}</Button>
         </div>
       )}
+      {allSpaces && <PartialSpacesNotice onRetry={retry} sources={current ? [...current.bySpace].flatMap(([space_id, answer]) =>
+        answer === 'failed' || answer === 'roster_failed' || answer === 'write_refused' ? [{ space_id, status: 'failed' as const }] : []) : undefined} />}
       {eventMissing && !loadError && <p role="status" className="text-sm">{t('calendar_ui.event_missing')}</p>}
       <div className="min-w-0 overflow-x-auto rounded-lg border border-border bg-card" data-calendar-view={view}
         aria-busy={loading}>
@@ -316,10 +352,10 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
             initialView={view} initialDate={day} timeZone="local"
             firstDay={1} headerToolbar={false} height={view === 'householdDay' ? 'auto' : 'clamp(24rem, 64dvh, 52rem)'} scrollTime="08:00:00"
             datesSet={onDatesSet} events={inputs} nowIndicator
-            selectable={space.type === 'personal' && canWrite}
+            selectable={space?.type === 'personal' && canWrite}
             selectMinDistance={5} selectMirror unselectAuto={false}
             select={({ start, end, startStr, endStr, allDay, view: selectedView }) => {
-              if (space.type !== 'personal' || !canWrite) {
+              if (space?.type !== 'personal' || !canWrite) {
                 selectedView.calendar.unselect()
                 return
               }
@@ -343,7 +379,7 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
             eventClick={({ event, el }) => {
               const task = event.extendedProps.task as PhdCalendarTask | undefined
               if (task) {
-                void navigate(spacePath(space.id, task.application_id
+                void navigate(spacePath(event.extendedProps.spaceId as string, task.application_id
                   ? `/projects/${encodeURIComponent(task.project_id)}/plugins/phd_application/board?record=${encodeURIComponent(task.application_id)}`
                   : projectTaskHref(task.project_id, task.id)))
                 return
@@ -361,7 +397,8 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
           />
         </HouseholdDayContext.Provider>
       </div>
-      {target && !loadError && <CalendarEditor spaceId={space.id} target={target} canWrite={canWrite}
+      {target && !loadError && <CalendarEditor target={target} canWrite={target.event ? writable.some(item => item.id === target.event.space_id) : canWrite}
+        spaces={writable.map(item => ({ id: item.id, name: spaceLabel(item.id) ?? item.name, type: item.type }))} named={allSpaces}
         timeZone={timeZone} onClose={closeEditor}
         onChanged={() => { setLoading(true); closeEditor(); setEventMissing(false); setRevision(value => value + 1) }}
         onRefused={writeRefused}
@@ -373,8 +410,9 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
 export default function CalendarPage() {
   const { t } = useAppTranslation()
   const { activeSpaceId, spaces, spacesLoading, userId } = useSpace()
-  const space = spaces.find(item => item.id === activeSpaceId)
-  if (!space || !calendarSpaceAvailable(space)) {
+  // Personal and Household Spaces have a calendar; a Team has none to add to the page over all Spaces.
+  const shown = spaces.filter(item => (activeSpaceId === null || item.id === activeSpaceId) && calendarSpaceAvailable(item))
+  if (!shown.length) {
     return <section className="p-6">
       <h1 className="text-xl font-semibold">{t('nav.calendar')}</h1>
       <p role={spacesLoading ? 'status' : 'alert'} className="mt-2 text-sm text-muted-foreground">
@@ -382,5 +420,5 @@ export default function CalendarPage() {
       </p>
     </section>
   }
-  return <SpaceCalendar key={`${userId}:${space.id}`} space={space} userId={userId} />
+  return <Calendar key={`${userId}:${activeSpaceId}`} spaces={shown} allSpaces={activeSpaceId === null} userId={userId} />
 }

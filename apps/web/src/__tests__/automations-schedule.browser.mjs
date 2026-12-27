@@ -40,7 +40,7 @@ async function mockApi(page) {
     if (path === `/spaces/${space.id}/automations`) return ok(items)
     if (path === '/agents') return ok([agent])
     if (path === '/projects') return ok({ ...page0, items: [project], total: 1 })
-    if (path === '/plugins/effective') return ok({ plugins: {} })
+    if (path === '/me/plugins/effective') return ok({ spaces: [] })
     if (route.request().method() !== 'GET') return route.fulfill({ status: 404, json: { detail: 'Unavailable in Automations fixture' } })
     return ok([])
   })

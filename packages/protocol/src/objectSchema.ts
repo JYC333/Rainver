@@ -51,7 +51,8 @@ const ObjectProfileKeySchema = z
   .max(64)
   .regex(/^[a-z][a-z0-9_]*$/);
 
-function objectProfileConfigViolation(value: unknown, path: string, depth: number): string | null {
+/** Why this configuration may not be stored, or null. The one rule for the wire, a Proposal and its application. */
+export function objectProfileConfigViolation(value: unknown, path: string, depth = 0): string | null {
   if (depth > 8) return `${path} is too deeply nested`;
   if (Array.isArray(value)) {
     if (value.length > 200) return `${path} has too many array entries`;

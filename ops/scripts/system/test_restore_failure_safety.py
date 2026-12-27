@@ -10,9 +10,12 @@ database restore error stops the restore before any file is touched.
 from __future__ import annotations
 
 import fcntl
+import functools
+import hashlib
 import io
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -20,6 +23,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("restore.sh")
@@ -60,6 +64,8 @@ case "$*" in
   *"SELECT count(*)"*) printf '0\\n' ;;
   *"SHOW server_version"*) printf '18.1\\n' ;;
 esac
+# As Compose does: what a caller does not redirect is read to its end.
+if [[ "$*" == *" exec -T "* || "$*" == *" run --rm -T "* ]]; then cat >/dev/null; fi
 exit 0
 """
 # Stand in for the external libpq client, without storing its input URI.
@@ -76,7 +82,8 @@ case "$2" in
   *"SELECT to_regclass"*) printf 't\\n' ;;
   *"SELECT version FROM server_schema_migrations"*) printf '0000\\n' ;;
   *"SELECT count(*)"*) printf '0\\n' ;;
-  *"SELECT to_json(storage_path)"*)
+  *"SELECT json_build_array(l.bucket, l.object_key, b.byte_size, b.sha256)"*) ;;
+  *"SELECT json_build_array('artifacts', storage_path)"*)
     if [[ -n "${FAKE_ARTIFACT_PATHS:-}" ]]; then cat "$FAKE_ARTIFACT_PATHS"; fi ;;
   *) exit 42 ;;
 esac
@@ -129,7 +136,20 @@ class RestoreFailureSafetyTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def write_archive(self, **metadata: str) -> None:
+    def write_incremental(self, files: dict[str, bytes], **changes) -> Path:
+        """An archive that names `files`, with their bytes as objects beside it."""
+        objects = self.root / "objects"
+        rows = []
+        for path, data in files.items():
+            digest = hashlib.sha256(data).hexdigest()
+            (objects / digest[:2]).mkdir(parents=True, exist_ok=True)
+            (objects / digest[:2] / digest).write_bytes(data)
+            rows.append({"path": path, "size": len(data), "mtime_ns": "1700000000123456789", "mode": 0o640, "sha256": digest, "read_at": "", **changes})
+        lines = "".join(json.dumps(row) + "\n" for row in rows).encode()
+        self.write_archive(backup_format="rainver-backup.v2", storage={"files": len(rows), "manifest_sha256": hashlib.sha256(lines).hexdigest()}, lines=lines)
+        return objects
+
+    def write_archive(self, *, lines: bytes | None = None, **metadata) -> None:
         manifest = {"backup_format": "rainver-backup.v1", "postgres_server_version": "18.1", **metadata}
         files = {
             "backup_manifest.json": json.dumps(manifest).encode(),
@@ -138,8 +158,13 @@ class RestoreFailureSafetyTest(unittest.TestCase):
             "config/new.txt": b"new config",
             "workspaces/new.txt": b"new workspaces",
         }
+        directories = ["db", "storage", "config", "workspaces"]
+        if lines is not None:
+            files["storage.manifest.jsonl"] = lines
+            del files["storage/new.txt"]
+            directories.remove("storage")
         with tarfile.open(self.archive, "w:gz") as tar:
-            for directory in ("db", "storage", "config", "workspaces"):
+            for directory in directories:
                 info = tarfile.TarInfo(directory)
                 info.type = tarfile.DIRTYPE
                 info.mode = 0o755
@@ -150,9 +175,9 @@ class RestoreFailureSafetyTest(unittest.TestCase):
                 info.mode = 0o644
                 tar.addfile(info, io.BytesIO(data))
 
-    def run_restore(self, *, mode: str = "test", **extra: str) -> subprocess.CompletedProcess[str]:
+    def run_restore(self, *options: str, mode: str = "test", force: bool = True, **extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["bash", str(SCRIPT), str(self.archive), "--mode", mode, "--force"],
+            ["bash", str(SCRIPT), str(self.archive), "--mode", mode, *(["--force"] if force else []), *options],
             env={**self.env, **extra}, input="yes\n", text=True, capture_output=True, timeout=120,
         )
 
@@ -188,6 +213,25 @@ class RestoreFailureSafetyTest(unittest.TestCase):
                 else:
                     self.assertNotIn("postgres", queries)
 
+    def test_answer_on_the_input_is_read_and_a_missing_one_is_said(self) -> None:
+        dump = self.root / "backup.dump"
+        dump.write_bytes(b"PGDMP-synthetic")
+        full = ["bash", str(SCRIPT), str(self.archive), "--mode", "test", "--force"]
+        database = ["bash", str(SCRIPT.parent.parent / "db" / "restore.sh"), str(dump), "--mode", "test"]
+        for command in (full, database):
+            for answer, message in (("", "input ended before an answer"), ("no\n", "Aborted."), ("yes", None)):
+                with self.subTest(command=command[1], answer=answer):
+                    self.log.write_text("")
+                    result = subprocess.run(command, env=self.env, input=answer, text=True, capture_output=True, timeout=60)
+                    if message is None:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        continue
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stdout + result.stderr)
+                    self.assertNotIn("CREATE DATABASE", self.log.read_text())
+                    if command is full:
+                        self.assert_old_intact()
+
     def test_success_replaces_every_directory_and_leaves_nothing_behind(self) -> None:
         result = self.run_restore()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -199,6 +243,120 @@ class RestoreFailureSafetyTest(unittest.TestCase):
         self.assertIn("env:SERVER_DATABASE_URL", log)
         self.assertNotIn("owner-secret-value-123", log + result.stdout + result.stderr)
         self.assertIn("verify-restore.sh --mode test --bundled-postgres", result.stdout)
+
+    def test_incremental_archive_restores_its_files_from_the_objects_beside_it(self) -> None:
+        objects = self.write_incremental({"storage/files/space/one": b"first", "storage/files/space/two": b"first", "storage/notes.txt": b""})
+        result = self.run_restore()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.contents(), {"storage": ["files", "notes.txt"], "config": ["new.txt"], "workspaces": ["new.txt"]})
+        one = self.mode_root / "storage" / "files" / "space" / "one"
+        self.assertEqual(one.read_bytes(), b"first")
+        self.assertEqual((stat.S_IMODE(one.stat().st_mode), one.stat().st_mtime_ns), (0o640, 1700000000123456789))
+        self.assertEqual(self.leftovers(), [])
+        # Objects kept elsewhere are named by the caller; without them nothing starts.
+        objects.rename(self.root / "elsewhere")
+        self.log.write_text("")
+        refused = self.run_restore()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("missing object", refused.stderr)
+        self.assertNotIn("CREATE DATABASE", self.log.read_text())
+        moved = self.run_restore("--objects", str(self.root / "elsewhere"))
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+
+    def test_incremental_archive_counts_its_files_as_storage_that_needs_force(self) -> None:
+        self.write_incremental({"storage/notes.txt": b"notes"})
+        for name in ("config", "workspaces"):
+            (self.mode_root / name / "old.txt").unlink()
+            (self.mode_root / name).rmdir()
+        result = self.run_restore(force=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("storage already exists", result.stderr)
+        self.assertEqual((self.mode_root / "storage" / "old.txt").read_text(), "old storage")
+
+    def test_incremental_archive_without_files_leaves_an_empty_storage(self) -> None:
+        self.write_incremental({})
+        result = self.run_restore(force=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_old_intact()
+        result = self.run_restore()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.contents(), {"storage": [], "config": ["new.txt"], "workspaces": ["new.txt"]})
+        self.assertEqual(self.leftovers(), [])
+
+    def test_incremental_archive_names_files_with_unusual_line_ends(self) -> None:
+        names = ["one\u2028two", "one\u0085two", "one\x0ctwo"]
+        # As the server writes it, which leaves these characters as they are.
+        with unittest.mock.patch.object(json, "dumps", functools.partial(json.dumps, ensure_ascii=False)):
+            self.write_incremental({f"storage/{name}": name.encode() for name in names})
+        result = self.run_restore()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.contents()["storage"], sorted(names))
+
+    def test_incremental_archive_that_is_not_whole_changes_nothing(self) -> None:
+        digest = hashlib.sha256(b"notes").hexdigest()
+        path = self.root / "objects" / digest[:2] / digest
+
+        def damage(content: bytes):
+            self.write_incremental({"storage/notes.txt": b"notes"})
+            path.write_bytes(content)
+
+        def replace_object(make):
+            damage(b"notes")
+            path.unlink()
+            make(path)
+
+        def link_shard():
+            damage(b"notes")
+            path.parent.rename(self.root / "objects" / "real")
+            path.parent.symlink_to("real")
+
+        def two_sizes():
+            rows = [{"path": f"storage/{size}", "size": size, "mtime_ns": "1", "mode": 0o600, "sha256": digest} for size in (4, 5)]
+            damage(b"notes")
+            lines = "".join(json.dumps(row) + "\n" for row in rows).encode()
+            self.write_archive(backup_format="rainver-backup.v2", storage={"manifest_sha256": hashlib.sha256(lines).hexdigest()}, lines=lines)
+
+        def several():
+            self.write_incremental({"storage/a": b"a", "storage/b": b"b", "storage/c": b"c"})
+            for content in (b"a", b"b"):
+                bad = hashlib.sha256(content).hexdigest()
+                (self.root / "objects" / bad[:2] / bad).unlink()
+            bad = hashlib.sha256(b"a").hexdigest()
+            (self.root / "objects" / bad[:2] / bad).mkdir()
+
+        def cut_short():
+            self.write_incremental({"storage/a": b"a", "storage/b": b"b"})
+            self.write_archive(backup_format="rainver-backup.v2", storage={"files": 2, "manifest_sha256": digest}, lines=b"")
+
+        cases = {
+            "another content": (lambda: damage(b"NOTES"), "damaged object"),
+            "cut short": (lambda: damage(b"not"), "damaged object"),
+            "missing": (lambda: (damage(b""), path.unlink()), "missing object"),
+            "a pipe": (lambda: replace_object(os.mkfifo), "is not a file"),
+            "a linked object": (lambda: replace_object(lambda at: at.symlink_to("/etc/hostname")), "cannot be read"),
+            "a linked directory of objects": (link_shard, "cannot be read"),
+            "one object with two sizes": (two_sizes, "damaged object"),
+            "several bad objects": (several, "2 object(s)"),
+            "a path outside": (lambda: self.write_incremental({"storage/../config/x": b"x"}), "unsafe path"),
+            "another directory": (lambda: self.write_incremental({"config/x": b"x"}), "unsafe path"),
+            "an absolute path": (lambda: self.write_incremental({"/storage/x": b"x"}), "unsafe path"),
+            "a file inside a file": (lambda: self.write_incremental({"storage/a": b"x", "storage/a/b": b"y"}), "inside the file"),
+            "a manifest cut short": (cut_short, "incomplete"),
+            "no room": (lambda: self.write_incremental({"storage/a": b"x"}, size=1 << 62), "not enough free space"),
+            "files of its own": (lambda: self.write_archive(backup_format="rainver-backup.v2"), "unexpected archive path: storage"),
+        }
+        for what, (write, message) in cases.items():
+            with self.subTest(what):
+                self.log.write_text("")
+                shutil.rmtree(self.root / "objects", ignore_errors=True)
+                write()
+                result = self.run_restore()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertIn("before destructive DB operation started", result.stderr)
+                self.assertNotIn("CREATE DATABASE", self.log.read_text())
+                self.assert_old_intact()
+                self.assertEqual(self.leftovers(), [])
 
     def test_production_restore_checks_and_uses_the_same_revision(self) -> None:
         self.mode_root.rename(self.root / "prod")

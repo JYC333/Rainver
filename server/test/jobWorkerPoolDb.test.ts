@@ -1,3 +1,4 @@
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import { expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
@@ -13,7 +14,7 @@ it("claims and completes independent jobs concurrently without duplicate ownersh
   const space = "fc000000-0000-4000-8000-000000000001";
   const owner = "fc000000-0000-4000-8000-000000000002";
   await seedSpaceOwnerProject(db.pool, { space, owner, project: "fc000000-0000-4000-8000-000000000003" });
-  const queue = new PgJobQueueRepository(db.pool);
+  const queue = new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const handlers = new JobHandlerRegistry();
   let release!: () => void;
   const blocked = new Promise<void>(resolve => { release = resolve; });
@@ -51,7 +52,7 @@ it("ensures one active Agent Run job across concurrent transactions", async ctx 
   const space = "fc000000-0000-4000-8000-000000000011";
   const owner = "fc000000-0000-4000-8000-000000000012";
   await seedSpaceOwnerProject(db.pool, { space, owner, project: "fc000000-0000-4000-8000-000000000013" });
-  const queue = new PgJobQueueRepository(db.pool);
+  const queue = new PgJobQueueRepository(db.pool, settleRunBehindJob);
   const jobs = await Promise.all(Array.from({ length: 8 }, () => queue.ensureAgentRunJob({
     space_id: space,
     user_id: owner,

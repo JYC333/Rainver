@@ -1,4 +1,5 @@
 import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION } from "@rainver/protocol";
+import { objectValue } from "../routeUtils/values.js";
 
 /**
  * Tool calls whose arguments and result are private to the instructing person.
@@ -51,10 +52,6 @@ const CAPTURE_FILE = /browser[._-]page[._-]use[._-]capture[._-][0-9a-f]{8}(?:-[0
 
 function escape(part: string): string {
   return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function joined(values: unknown[]): string {
@@ -122,8 +119,8 @@ export function createPrivateToolCallFilter(): (event: Record<string, unknown>) 
   let anonymousPrivateSeen = false;
   return (event) => {
     if (event.method !== "session/update") return event;
-    const params = record(event.params);
-    const update = record(params.update);
+    const params = objectValue(event.params);
+    const update = objectValue(params.update);
     const start = update.sessionUpdate === "tool_call";
     if (!start && update.sessionUpdate !== "tool_call_update") return event;
     const rawId = update.toolCallId ?? update.tool_call_id;

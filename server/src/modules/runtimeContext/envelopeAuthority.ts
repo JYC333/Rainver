@@ -1,3 +1,5 @@
+import { briefingRunContext } from "../runs/briefingRunContract.js";
+import { readRunRecord } from "../runs/runRecordRead.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import type { ContextItem, ExecutionControlSnapshot, RetrievalObjectType, RuntimeContextEnvelope } from "@rainver/protocol";
 import { contentAclProjects, retrievalProjectsByItem } from "./retrievalProjects.js";
@@ -5,7 +7,7 @@ export { contentAclProjects } from "./retrievalProjects.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import type { RunRecord } from "../runs/repository.js";
 import { isVendorCliAdapter } from "../runtimeAdapters/specs.js";
-import { isRoomConversation } from "./productionAcquisition.js";
+import { isRoomConversation } from "./conversationMode.js";
 import { isExplicitReferenceType } from "./workContextService.js";
 
 /**
@@ -81,8 +83,7 @@ export async function discoverEnvelopeProjects(
     });
     add(await briefing.briefingReferenceProjects(db, spaceId, continuity.messages));
   }
-  const settlement = await import("../informationDigest/briefing/settlement.js");
-  const briefingRun = settlement.briefingRunContext(run);
+  const briefingRun = briefingRunContext(run);
   if (briefingRun) {
     const requester = (await db.query<{ requested_by_user_id: string }>(
       `SELECT requested_by_user_id FROM information_briefings WHERE space_id=$1 AND id=$2`, [spaceId, briefingRun.id],
@@ -91,8 +92,7 @@ export async function discoverEnvelopeProjects(
   }
   const workflow = (run.contract_snapshot_json as { workflow_input_json?: Record<string, unknown> } | null)?.workflow_input_json;
   if (workflow?.source_collection || workflow?.reading_method || workflow?.reading_method_trial || workflow?.reading_method_generation) {
-    const { PgRunRepository } = await import("../runs/repository.js");
-    const full = await new PgRunRepository(db).getRun(spaceId, input.invocationId);
+    const full = await readRunRecord(db, spaceId, input.invocationId);
     if (full) add(await readingRunProjects(db, full));
   }
   const retrievalItems = items.filter(item => item.acquisition === "retrieval").map(item => ({
@@ -142,7 +142,7 @@ export interface EnvelopeRun {
  * Following goal refs and the Project audiences in their canonical order.
  */
 export async function readingRunAuthority(db: Queryable, full: RunRecord) {
-  const reading = await import("../prompts/reading/dispatch.js");
+  const reading = await import("../prompts/reading/runReadDependencies.js");
   const generation = await import("../prompts/reading/generationContract.js");
   const ref = generation.generationOf(full);
   const runs = await reading.readingDependencyRuns(db, full);

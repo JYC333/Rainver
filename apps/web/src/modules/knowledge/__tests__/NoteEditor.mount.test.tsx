@@ -1,5 +1,5 @@
 import { clearTabResidue } from '../../../lib/sessionResidue'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act, within, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -19,6 +19,14 @@ vi.mock('../../../contexts/SpaceContext', () => ({
   }),
 }))
 
+vi.mock('../../../api/noteMetadata', () => ({
+  noteMetadataApi: {
+    get: vi.fn().mockResolvedValue({ type_id: null, revision: 0, values: {}, tags: [], can_edit: true,
+      can_manage_grants: false, grants: [] }),
+    types: vi.fn().mockResolvedValue({ items: [], can_manage: false }),
+  },
+}))
+
 vi.mock('../../../api/client', () => {
   const emptyPage = { items: [], total: 0, limit: 100, offset: 0 }
   return {
@@ -29,6 +37,7 @@ vi.mock('../../../api/client', () => {
       personalGraph: vi.fn(),
       citations: vi.fn().mockResolvedValue({ incoming: [], outgoing: [] }),
       get: vi.fn(),
+      head: vi.fn(),
       list: vi.fn().mockResolvedValue(emptyPage),
       updateReceipt: vi.fn(),
       links: vi.fn().mockResolvedValue([]),
@@ -50,21 +59,25 @@ vi.mock('../../../api/client', () => {
   }
 })
 
+/** Off: the editor holds nothing. On: it shows and hands back the document it was given, as the real one does. */
+const documents = vi.hoisted(() => ({ kept: false }))
 vi.mock('../../../components/editor', async () => {
   const React = await import('react')
+  const real = await vi.importActual<typeof import('../../../components/editor/document')>('../../../components/editor/document')
   return {
     RichTextEditor: React.forwardRef(function MockRichTextEditor(
-      _props: { initialContent: Record<string, unknown> },
+      props: { initialContent: Record<string, unknown> },
       ref: React.ForwardedRef<{ getSnapshot: () => Record<string, unknown>; focus: () => void }>,
     ) {
-      React.useImperativeHandle(ref, () => ({ getSnapshot: () => ({}), focus: vi.fn() }))
+      React.useImperativeHandle(ref, () => ({ getSnapshot: () => documents.kept ? { ...real.richTextSnapshotFromDocument(props.initialContent as never) } : {}, focus: vi.fn() }))
       return React.createElement('div', { 'data-testid': 'rich-text-editor', className: 'rich-text-editor-surface' },
         React.createElement('p', null, 'A selected question?'),
+        documents.kept && React.createElement('p', null, [...JSON.stringify(props.initialContent).matchAll(/"text":"([^"]*)"/g)].map(found => found[1]).join(' ')),
         React.createElement('div', { contentEditable: false }, 'Another note’s live excerpt'))
     }),
     emptyRichTextDocument: vi.fn(() => ({ type: 'doc', content: [] })),
-    normalizeNoteDocument: vi.fn(() => ({ type: 'doc', content: [] })),
-    richTextSnapshotFromDocument: vi.fn(() => ({})),
+    normalizeNoteDocument: vi.fn((note: never) => documents.kept ? real.normalizeNoteDocument(note) : { type: 'doc', content: [] }),
+    richTextSnapshotFromDocument: vi.fn((document: never) => documents.kept ? real.richTextSnapshotFromDocument(document) : {}),
     HistoryChip: () => React.createElement('button', { type: 'button' }, 'History'),
     AiEditBanner: () => React.createElement('div'),
     NoteRevisionHistory: () => React.createElement('div'),
@@ -111,9 +124,11 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(notesApi.mine).mockReset().mockResolvedValue({ items: [], has_more: false })
   vi.mocked(notesApi.get).mockReset()
+  vi.mocked(notesApi.head).mockReset().mockRejectedValue(new Error('No head read expected'))
   vi.mocked(notesApi.updateReceipt).mockReset()
   setSpaceContext('personal-1')
   sessionStorage.clear()
+  localStorage.removeItem('note-properties/user-1/note-1')
   vi.mocked(focusAreasApi.list).mockResolvedValue([])
 })
 
@@ -135,6 +150,9 @@ describe('NoteEditor is route-agnostic', () => {
       </MemoryRouter>,
     )
 
+    const expand = await screen.findByRole('button', { name: 'Expand properties' })
+    expect(screen.queryByRole('button', { name: 'Domain' })).not.toBeInTheDocument()
+    fireEvent.click(expand)
     const selector = await screen.findByRole('button', { name: 'Domain' })
     await waitFor(() => expect(selector).toHaveTextContent('Work'))
     fireEvent.click(selector)
@@ -152,6 +170,7 @@ describe('NoteEditor is route-agnostic', () => {
       </MemoryRouter>,
     )
 
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand properties' }))
     expect(await screen.findByText('Work')).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Domain' })).not.toBeInTheDocument()
     expect(focusAreasApi.setForObject).not.toHaveBeenCalled()
@@ -353,6 +372,30 @@ describe('NoteEditor keeps one save and one note in flight', () => {
     await waitFor(()=>expect(notesApi.updateReceipt).toHaveBeenCalledTimes(3))
     expect(vi.mocked(notesApi.updateReceipt).mock.calls[2][2]).not.toBe(vi.mocked(notesApi.updateReceipt).mock.calls[1][2])
   })
+  it('replaces a rejected snapshot after reload while keeping its original version', async () => {
+    vi.mocked(notesApi.get).mockResolvedValue(makeNote())
+    vi.mocked(notesApi.updateReceipt)
+      .mockRejectedValueOnce(Object.assign(new ApiRequestError('Invalid note document', 422), { status: 422, code: 'note_body_invalid' }))
+      .mockResolvedValueOnce({ ...receipt(2), stored_as_submitted: true })
+    const first = render(renderEditor('note-1'))
+    fireEvent.change(await screen.findByDisplayValue('Portable note'), { target: { value: 'Rejected title' } })
+    fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+    await screen.findByText(/correct the invalid content/i)
+    const [id, body, key] = vi.mocked(notesApi.updateReceipt).mock.calls[0]
+    expect(sessionStorage.getItem(draftStorage)).not.toContain('"pending"')
+    first.unmount()
+    render(renderEditor('note-1'))
+    const title = await screen.findByDisplayValue('Rejected title')
+    await screen.findByText(/correct the invalid content/i)
+    fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+    fireEvent.change(title, { target: { value: 'Fixed title' } })
+    fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+    await waitFor(() => expect(notesApi.updateReceipt).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(notesApi.updateReceipt).mock.calls[1]).toEqual(
+      [id, { ...body, title: 'Fixed title', expect_version: 1 }, expect.not.stringMatching(key), expect.anything()],
+    )
+  })
+
   it('keeps the note switched to when an earlier note read answers late', async () => {
     let finishA: (note: Note) => void = () => {}
     vi.mocked(notesApi.get).mockImplementation(id => id === 'note-a'
@@ -386,6 +429,137 @@ describe('NoteEditor keeps one save and one note in flight', () => {
     fireEvent.click(retry)
     await waitFor(() => expect(sessionStorage.getItem(draftStorage)).toBeNull())
     expect(notesApi.updateReceipt).toHaveBeenCalledOnce()
+  })
+
+  describe('after a save the server stored exactly as sent', () => {
+    beforeEach(() => { documents.kept = true })
+    afterEach(() => { documents.kept = false })
+    const saved = (version: number, stored?: boolean) => ({ ...receipt(version), ...(stored === undefined ? {} : { stored_as_submitted: stored }) })
+    /** What the read without a body answers: everything of the Note except its text. */
+    const headOf = (overrides: Partial<Note> = {}) => {
+      const { content_json: _body, plain_text: _text, ...head } = makeNote({ current_user_can_edit: true, content_schema_version: 2, ...overrides })
+      return head
+    }
+    const body = { type: 'doc', content: [{ type: 'paragraph', attrs: { blockId: 'b' }, content: [{ type: 'text', text: 'Kept words' }] }] }
+    const open = async (title = 'Portable note') => {
+      const view = render(renderEditor('note-1'))
+      return { view, title: await screen.findByDisplayValue(title) }
+    }
+    const save = (title: HTMLElement, value: string) => {
+      fireEvent.change(title, { target: { value } })
+      fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+    }
+    const draftGone = () => waitFor(() => expect(sessionStorage.getItem(draftStorage)).toBeNull())
+
+    it('reads everything but the body, keeps the text, and saves the next edit on that version', async () => {
+      vi.mocked(notesApi.get).mockResolvedValue(makeNote({ content_json: body }))
+      vi.mocked(notesApi.updateReceipt).mockResolvedValueOnce(saved(2, true)).mockResolvedValueOnce(saved(3, true))
+      vi.mocked(notesApi.head).mockResolvedValueOnce(headOf({ title: 'First', version: 2 })).mockResolvedValueOnce(headOf({ title: 'Second', version: 3 }))
+      const { title } = await open()
+      save(title, 'First')
+      await draftGone()
+      expect(notesApi.head).toHaveBeenCalledWith('note-1', { spaceId: 'personal-1', editor: 'project' })
+      expect(notesApi.get).toHaveBeenCalledTimes(1)
+      expect(screen.getByText('Kept words')).toBeVisible()
+      save(title, 'Second')
+      await waitFor(() => expect(notesApi.updateReceipt).toHaveBeenCalledTimes(2))
+      expect(notesApi.updateReceipt).toHaveBeenLastCalledWith('note-1', expect.objectContaining({ title: 'Second', expect_version: 2,
+        content_json: expect.objectContaining({ content: [expect.objectContaining({ attrs: expect.objectContaining({ blockId: 'b' }) })] }) }), expect.any(String), { spaceId: 'personal-1' })
+      await draftGone()
+      expect(notesApi.get).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps what was typed while it was being saved, as a draft on the saved version', async () => {
+      vi.mocked(notesApi.get).mockResolvedValue(makeNote({ content_json: body }))
+      vi.mocked(notesApi.updateReceipt).mockResolvedValueOnce(saved(2, true)).mockResolvedValueOnce(saved(3, true))
+      let answer!: () => void
+      vi.mocked(notesApi.head).mockImplementationOnce(() => new Promise(resolve => { answer = () => resolve(headOf({ title: 'First', version: 2 })) }))
+        .mockResolvedValueOnce(headOf({ title: 'Still typing', version: 3 }))
+      const { title } = await open()
+      save(title, 'First')
+      await waitFor(() => expect(answer).toBeDefined())
+      fireEvent.change(title, { target: { value: 'Still typing' } })
+      await act(async () => answer())
+      expect(title).toHaveValue('Still typing')
+      const draft = JSON.parse(sessionStorage.getItem(draftStorage)!)
+      expect(JSON.stringify(draft)).toContain('Still typing')
+      fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+      await waitFor(() => expect(notesApi.updateReceipt).toHaveBeenLastCalledWith('note-1', expect.objectContaining({ title: 'Still typing', expect_version: 2 }), expect.any(String), expect.anything()))
+      await draftGone()
+    })
+
+    it.each([
+      ['an older server says nothing', undefined],
+      ['the server changed the body (block ids added, embedded copies taken out)', false],
+    ])('reads the whole Note when %s', async (_why, stored) => {
+      vi.mocked(notesApi.get).mockResolvedValueOnce(makeNote({ content_json: body })).mockResolvedValue(makeNote({ title: 'First', version: 2, content_json: body }))
+      vi.mocked(notesApi.updateReceipt).mockResolvedValueOnce(saved(2, stored))
+      const { title } = await open()
+      save(title, 'First')
+      await draftGone()
+      expect(notesApi.head).not.toHaveBeenCalled()
+      expect(notesApi.get).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([
+      ['somebody else saved since (also a replayed receipt)', { version: 5 }],
+      ['its format is another', { version: 2, content_schema_version: 9 }],
+    ])('reads the whole Note, and shows it, when %s', async (_why, head) => {
+      const theirs = makeNote({ title: 'Theirs', version: 5, content_json: { type: 'doc', content: [{ type: 'paragraph', attrs: { blockId: 'c' }, content: [{ type: 'text', text: 'Their words' }] }] } })
+      vi.mocked(notesApi.get).mockResolvedValueOnce(makeNote({ content_json: body })).mockResolvedValue(theirs)
+      vi.mocked(notesApi.updateReceipt).mockResolvedValueOnce(saved(2, true))
+      vi.mocked(notesApi.head).mockResolvedValueOnce(headOf(head))
+      const { title } = await open()
+      save(title, 'First')
+      expect(await screen.findByText('Their words')).toBeVisible()
+      expect(notesApi.get).toHaveBeenCalledTimes(2)
+    })
+
+    it('keeps the draft when that read fails, and settles it later by the whole Note without a second write', async () => {
+      vi.mocked(notesApi.get).mockResolvedValueOnce(makeNote({ content_json: body })).mockResolvedValue(makeNote({ title: 'First', version: 2, content_json: body }))
+      vi.mocked(notesApi.updateReceipt).mockResolvedValueOnce(saved(2, true))
+      vi.mocked(notesApi.head).mockRejectedValueOnce(new Error('offline'))
+      const { title } = await open()
+      save(title, 'First')
+      const retry = await screen.findByRole('button', { name: 'Retry' })
+      expect(sessionStorage.getItem(draftStorage)).toContain('First')
+      fireEvent.click(retry)
+      await draftGone()
+      expect(notesApi.head).toHaveBeenCalledTimes(1)
+      expect(notesApi.updateReceipt).toHaveBeenCalledTimes(1)
+      expect(notesApi.get).toHaveBeenCalledTimes(2)
+    })
+
+    it('picks up a save whose answer was not read before the tab closed by the whole Note', async () => {
+      const edit = { editId: 'sent', baseVersion: 1, title: 'Sent', document: body }
+      sessionStorage.setItem(draftStorage, JSON.stringify({ ...edit, pending: { ...edit, committedVersion: 2 } }))
+      vi.mocked(notesApi.get).mockResolvedValue(makeNote({ title: 'Sent', version: 2, content_json: body }))
+      await open('Sent')
+      fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+      const retry = screen.queryByRole('button', { name: /^(Save|Retry)/ })
+      if (retry && sessionStorage.getItem(draftStorage)) fireEvent.click(retry)
+      await draftGone()
+      expect(notesApi.head).not.toHaveBeenCalled()
+      expect(notesApi.updateReceipt).not.toHaveBeenCalled()
+    })
+
+    it.each(['refused', 'read only'] as const)('seals the editor and keeps the draft when access is gone right after the save (%s)', async how => {
+      const refusal = Object.assign(new ApiRequestError('Not found', 404), { status: 404 })
+      vi.mocked(notesApi.get).mockResolvedValueOnce(makeNote({ content_json: body })).mockImplementation(async () => {
+        if (how === 'refused') throw refusal
+        return makeNote({ title: 'First', version: 2, content_json: body, current_user_can_edit: false })
+      })
+      vi.mocked(notesApi.updateReceipt).mockResolvedValueOnce(saved(2, true))
+      if (how === 'refused') vi.mocked(notesApi.head).mockRejectedValueOnce(refusal)
+      else vi.mocked(notesApi.head).mockResolvedValueOnce(headOf({ title: 'First', version: 2, current_user_can_edit: false }))
+      vi.mocked(notesApi.mine).mockResolvedValue(how === 'refused' ? { items: [], has_more: false } : { items: [{ id: 'note-1', space_id: 'personal-1', can_read_content: true, can_edit: false }], has_more: false } as never)
+      const { title } = await open()
+      save(title, 'First')
+      await waitFor(() => expect(screen.queryByDisplayValue('First')).toBeNull())
+      if (how === 'refused') await waitFor(() => expect(screen.queryByText('Kept words')).toBeNull())
+      fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+      expect(notesApi.updateReceipt).toHaveBeenCalledTimes(1)
+    })
   })
 
   it.each(['return', 'save'] as const)('does not roll back Project Notes when the %s read arrives last', async late => {
@@ -566,6 +740,18 @@ for (const sourceSpaceId of [undefined, 'personal-1']) {
   const host = () => <MemoryRouter>
     <NoteEditor noteId="note-1" sourceSpaceId={sourceSpaceId} onNoteResolved={vi.fn()} />
   </MemoryRouter>
+
+  it(surface + ' sends a same-version legacy draft over rich cloud content to comparison', async () => {
+    sessionStorage.setItem(draftStorage, JSON.stringify({ title: 'Old draft', document: makeNote().content_json, editId: 'old', baseVersion: 1 }))
+    vi.mocked(notesApi.get).mockResolvedValue(makeNote({ content_schema_version: 2,
+      content_json: { type: 'doc', content: [{ type: 'blockMath', attrs: { latex: 'x^2' } }] } }))
+    render(host())
+    const title = await screen.findByDisplayValue('Old draft')
+    fireEvent.change(title, { target: { value: 'Edited local draft' } })
+    fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+    expect(await screen.findByRole('button', { name: 'View latest version' })).toBeVisible()
+    expect(notesApi.updateReceipt).not.toHaveBeenCalled()
+  })
 
   it(surface + ' keeps a draft sealed across proxy errors and allows a verified retry', async () => {
     sessionStorage.setItem(draftStorage, JSON.stringify({ title: 'Local draft', document: makeNote().content_json, editId: 'local', baseVersion: 1 }))

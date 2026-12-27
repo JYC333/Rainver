@@ -223,16 +223,6 @@ export function optionalArrayBody(
   throw new AgentMutationError(422, `${key} must be an array or null`);
 }
 
-export function recordValue(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-export function stringValue(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
-}
-
 export function sendDomainError(reply: FastifyReply, error: unknown): FastifyReply {
   if (error instanceof HttpError) {
     return reply.code(error.statusCode).send({ detail: error.message });

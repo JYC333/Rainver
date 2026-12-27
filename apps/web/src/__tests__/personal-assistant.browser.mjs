@@ -104,7 +104,7 @@ for (const width of [1280, 390]) {
             spaces: [], accessible_spaces_count: 1, recent_runs: [], recent_participation: [],
             pending_proposals_count: 0, assigned_tasks_count: 0,
           })
-          case `/api/v1/spaces/${space.id}/reading`: return json({ items: [], total: 0, next_cursor: null })
+          case '/api/v1/me/reading': return json({ items: [], total: 0, limit: 3, offset: 0, has_more: false, spaces: [] })
           case '/api/v1/me/tasks': return json({ items: [], total: 0 })
           case '/api/v1/me/spaces': return json([space, { id: 'personal-space', name: 'Personal', type: 'personal', role: 'owner' }])
           case '/api/v1/conversation-inputs/media':
@@ -115,7 +115,7 @@ for (const width of [1280, 390]) {
           case '/api/v1/conversation-inputs/voice':
             assert.equal(route.request().headers()['x-rainver-space-id'], 'personal-space')
             return json(route.request().method() === 'GET' ? { available: true } : { text: voiceTranscript })
-          case '/api/v1/plugins/effective': return json({ plugins: {} })
+          case '/api/v1/me/plugins/effective': return json({ spaces: [] })
           case assistant: {
             if (delayPoll && attempts.length === 1) {
               markPollStarted()
@@ -467,6 +467,8 @@ for (const width of [1280, 390]) {
             return json({ items: [{ id: 'chapter-session', space_id: space.id, room_id: handoffRoom.id, project_id: 'thesis-project',
               title: 'Chapter 2 sources', status: 'active', created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-01T00:00:00.000Z' }],
             total: 1, limit: 50, offset: 0 })
+          // Not an empty list: the Connectors page would fail once it arrived.
+          case '/api/v1/me/connectors/browser': return json(null)
           default:
             if (url.pathname.endsWith('/stream')) return route.fulfill({ contentType: 'text/event-stream', body: '' })
             return json([])
@@ -1666,12 +1668,12 @@ for (const width of [1280, 390]) {
           case '/api/v1/me': return json({ id: 'current-user', display_name: 'Casey', default_space_id: space.id, account_handle: 'account-handle' })
           case '/api/v1/me/summary': return json({ spaces: [], accessible_spaces_count: 1, recent_runs: [], recent_participation: [],
             pending_proposals_count: 0, assigned_tasks_count: 0 })
-          case `/api/v1/spaces/${space.id}/reading`: return json({ items: [], total: 0, next_cursor: null })
+          case '/api/v1/me/reading': return json({ items: [], total: 0, limit: 3, offset: 0, has_more: false, spaces: [] })
           case '/api/v1/me/tasks': return json({ items: [], total: 0 })
           case '/api/v1/me/spaces': return json([space, { id: 'personal-space', name: 'Personal', type: 'personal', role: 'owner' }])
           case '/api/v1/me/keyboard-shortcuts/voice_record': return json({ binding: 'default' })
           case '/api/v1/conversation-inputs/voice': return json({ available: voiceOn })
-          case '/api/v1/plugins/effective': return json({ plugins: {} })
+          case '/api/v1/me/plugins/effective': return json({ spaces: [] })
           case assistant: {
             const offset = Number(url.searchParams.get('offset') ?? 0)
             offsets.push(offset)

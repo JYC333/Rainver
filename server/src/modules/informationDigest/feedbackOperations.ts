@@ -2,7 +2,7 @@ import type { RegisteredSystemActionDefinition, OperationInput } from '@rainver/
 import type { OperationRegistration } from '../systemActions/operations/types.js';
 import { hidden, markedRefusal } from '../systemActions/operations/errors.js';
 import { HttpError } from '../routeUtils/common.js';
-import { SpaceCommandError } from '../spaces/writers.js';
+import { SpaceCommandError } from '../spaces/roleLock.js';
 import { lockActivePeople } from '../access/activePerson.js';
 import { SerendipityFeedbackService } from './feedbackService.js';
 

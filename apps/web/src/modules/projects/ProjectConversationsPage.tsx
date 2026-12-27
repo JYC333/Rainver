@@ -1,4 +1,6 @@
+import { phoneCompact } from '../../components/ui/phoneCompact'
 import { ProjectPrivateChats } from "../personal_assistant/PrivateDirectory"
+import { ProjectConversationsHeader } from './ProjectConversationsHeader'
 import { ProjectHistoryImport } from './ProjectHistoryImport'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LimitedRoomDialog } from '../agent_groups/LimitedRoomDialog'
@@ -20,16 +22,15 @@ import { audienceLabel, conversationAudienceLabel } from '../agent_groups/audien
 import { useAppTranslation } from '../../i18n'
 import { formatDate, formatDateTime } from '../../i18n/format'
 import { useSpace } from '../../contexts/SpaceContext'
-import { useUnreadConversations } from '../conversation/useUnreadConversations'
 import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
 import { runFailureText } from '../conversation/runFailureText'
-import { ConversationRowStatus } from '../conversation/ConversationRowStatus'
+import { ConversationStatus } from '../conversation/ConversationStatus'
 
 /**
  * Project conversations and imported CLI history, each in its own tab.
  *
- * Reached from the Rooms index ("All conversations"), not from the Project
- * navigation: Rooms are the explicit entry (ADR 0018 decision 2). The
+ * The first of the Project's three conversation pages, beside its Rooms (the
+ * explicit visibility boundary, ADR 0018 decision 2) and its Agents. The
  * default Room's conversations lead with no heading; a conversation of a
  * limited Room appears in a section titled by *who can see it*, whose ⚙
  * opens that Room's members. Rooms the viewer is not in are absent.
@@ -179,23 +180,19 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
   const emptyLimitedRooms = emptyRooms.filter(room => !room.room_is_mainline)
 
   return (
-    <div className="space-y-4 p-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">{t('personal_assistant.directory_title')}</h1>
-          <p className="text-sm text-muted-foreground">{t('personal_assistant.directory_subtitle')}</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
+    <div className="space-y-4 p-4 md:p-6">
+      <ProjectConversationsHeader current="conversations" title={t('personal_assistant.directory_title')} description={t('personal_assistant.directory_subtitle')}
+        actions={<>
           <ProjectHistoryImport projectId={projectId!} showReminder={false} />
           {pendingExtraction && pendingExtraction.records > 0 && (
             <Button size="sm" variant="outline" disabled={extracting} onClick={() => void extract()}>
               <Sparkles className="size-4" />
-              Extract to Brief ({pendingExtraction.records} new record{pendingExtraction.records === 1 ? '' : 's'})
+              {t('project_ui.conversations.extract', { count: pendingExtraction.records })}
             </Button>
           )}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="sm">
+              <Button size="sm" className={phoneCompact}>
                 <Plus className="size-4" />{t('personal_assistant.directory_new')}<ChevronDown className="size-4" />
               </Button>
             </DropdownMenuTrigger>
@@ -222,8 +219,7 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
               )}
             </DropdownMenuContent>
           </DropdownMenu>
-        </div>
-      </div>
+        </>} />
 
       <LimitedRoomDialog
         open={pickerOpen}
@@ -238,9 +234,9 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
         else next.delete('tab')
         return next
       }, { replace: true, preventScrollReset: true })}>
-        <TabsList aria-label={t('conversation_ui.imported.conversation_tabs')} className="w-full sm:w-auto">
-          <TabsTrigger value="system" className="flex-1">{t('conversation_ui.imported.system_tab')}</TabsTrigger>
-          <TabsTrigger value="imported" className="flex-1">{t('conversation_ui.imported.imported_tab')}</TabsTrigger>
+        <TabsList aria-label={t('conversation_ui.imported.conversation_tabs')} className="w-full max-md:h-[52px] sm:w-auto">
+          <TabsTrigger value="system" className="flex-1 max-md:h-[44px]">{t('conversation_ui.imported.system_tab')}</TabsTrigger>
+          <TabsTrigger value="imported" className="flex-1 max-md:h-[44px]">{t('conversation_ui.imported.imported_tab')}</TabsTrigger>
         </TabsList>
         <TabsContent value="system" className="space-y-5">
           <ProjectPrivateChats projectId={projectId} />
@@ -248,8 +244,8 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
             <Skeleton className="h-40 w-full" />
           ) : failed ? (
             <Card className="flex items-center justify-between gap-3 p-4">
-              <p className="text-sm text-muted-foreground">Could not load this Project's conversations.</p>
-              <Button size="sm" variant="outline" onClick={() => void load()}><RefreshCw className="size-4" />Try again</Button>
+              <p className="text-sm text-muted-foreground">{t('project_ui.conversations.load_failed')}</p>
+              <Button size="sm" variant="outline" onClick={() => void load()}><RefreshCw className="size-4" />{t('conversation_ui.imported.choose_retry')}</Button>
             </Card>
           ) : items.length === 0 && emptyLimitedRooms.length === 0 ? (
             <EmptyState
@@ -289,7 +285,7 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
                       })}
                     </h2>
                     <Button size="sm" variant="ghost" asChild>
-                      <Link to={`/projects/${projectId}/rooms?room=${room.room_id}&view=members`} aria-label="Manage who can see this group">
+                      <Link to={`/projects/${projectId}/rooms?room=${room.room_id}&view=members`} aria-label={t('project_ui.conversations.manage_group')}>
                         <Settings2 className="size-4" />
                       </Link>
                     </Button>
@@ -297,7 +293,7 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
                   <Link to={`/projects/${projectId}/rooms?room=${room.room_id}&new=1`} className="block">
                     <Card className="flex items-center gap-3 p-3 text-sm text-muted-foreground hover:bg-muted/40">
                       <MessageSquare className="size-4 shrink-0" />
-                      Nothing said yet — start the conversation.
+                      {t('project_ui.conversations.nothing_said')}
                     </Card>
                   </Link>
                 </section>
@@ -334,7 +330,6 @@ function Section({ title, rosterHref, items, projectId }: {
 }) {
   const { activeSpaceId } = useSpace()
   const { t } = useAppTranslation()
-  const unreadConversations = useUnreadConversations(activeSpaceId ?? undefined, projectId)
   if (items.length === 0) return null
   return (
     <section className="space-y-2">
@@ -345,7 +340,7 @@ function Section({ title, rosterHref, items, projectId }: {
             // Roster management is reached from the section it governs, which
             // is the only place the question "who is in this?" comes up.
             <Button size="sm" variant="ghost" asChild>
-              <Link to={rosterHref} aria-label={`Manage who can see ${title}`}>
+              <Link to={rosterHref} aria-label={t('project_ui.conversations.manage_named', { title })}>
                 <Settings2 className="size-4" />
               </Link>
             </Button>
@@ -365,7 +360,7 @@ function Section({ title, rosterHref, items, projectId }: {
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="min-w-0 flex-1 truncate text-sm font-medium" title={item.title ?? undefined}>{item.title ?? 'Untitled conversation'}</span>
-                  <ConversationRowStatus integration={item.workspace_integration_status} running={item.is_running} unread={unreadConversations.has(item.id)} />
+                  <ConversationStatus spaceId={activeSpaceId} sessionId={item.id} />
                 </div>
                 {/* A conversation frozen when someone joined without its
                     history is read by fewer people than its section names. */}
@@ -378,16 +373,16 @@ function Section({ title, rosterHref, items, projectId }: {
                   <p className="min-w-0 flex-1 truncate">
                     {item.last_message_notice ? (item.last_message_notice.kind === 'review' ? t('conversation_ui.turn.review') : runFailureText(t, item.last_message_notice.error_code))
                       : item.last_message_preview ? <>
-                      <span className="uppercase">{item.last_message_role === 'user' ? 'You' : 'Agent'}</span>
+                      <span>{t(item.last_message_role === 'user' ? 'project_ui.conversations.from_you' : 'project_ui.conversations.from_agent')}</span>
                       {' · '}{item.last_message_preview}
-                    </> : 'Nothing said yet.'}
+                    </> : t('project_ui.conversations.no_messages')}
                   </p>
                   <time className="shrink-0 text-[11px]" dateTime={item.last_message_at ?? item.created_at}>
                     <span className="sm:hidden">{formatDate(item.last_message_at ?? item.created_at)}</span>
                     <span className="hidden sm:inline">{formatDateTime(item.last_message_at ?? item.created_at)}</span>
                   </time>
                   <span className="hidden shrink-0 text-[11px] lg:inline">
-                    {item.message_count} message{item.message_count === 1 ? '' : 's'}
+                    {t('project_ui.conversations.messages', { count: item.message_count })}
                   </span>
                 </div>
               </div>
@@ -407,6 +402,7 @@ function Section({ title, rosterHref, items, projectId }: {
  * expecting to be able to reply.
  */
 function ImportedSection({ items, projectId }: { items: ImportedSession[]; projectId: string }) {
+  const { t } = useAppTranslation()
   return (
     <div className="space-y-2">
       {items.map(session => (
@@ -420,17 +416,17 @@ function ImportedSection({ items, projectId }: { items: ImportedSession[]; proje
             <History className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-medium">{session.title ?? 'Imported session'}</span>
+                <span className="text-sm font-medium">{session.title ?? t('project_ui.conversations.imported_session')}</span>
                 <ImportedSessionBadges session={session} readOnly compact />
               </div>
               <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                Imported from {session.runtime_key}
+                {t('project_ui.conversations.imported_from', { runtime: session.runtime_key })}
                 {session.cwd && ` · ${session.cwd}`}
               </p>
             </div>
             <div className="shrink-0 text-right text-[11px] text-muted-foreground">
               {session.last_record_at && <time dateTime={session.last_record_at}>{formatDateTime(session.last_record_at, { timeStyle: 'medium' })}</time>}
-              <div>{session.record_count} record{session.record_count === 1 ? '' : 's'}</div>
+              <div>{t('project_ui.conversations.records', { count: session.record_count })}</div>
             </div>
           </Card>
         </Link>

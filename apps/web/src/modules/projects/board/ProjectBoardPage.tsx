@@ -1,9 +1,13 @@
+import { cn } from '../../../lib/utils'
+import { Select } from '../../../components/ui/select'
+import { phoneCompact } from '../../../components/ui/phoneCompact'
 import { isAccountSwitch } from '../../../api/transport'
 import SavedRefreshError from '../../tasks/SavedRefreshError'
 import {BoardConfigurationInputSchema,type OperationInput} from '@rainver/protocol'
 import BoardColumnLane from './BoardColumnLane'
-import { BoardColumnDraft, BoardColumnRemoval } from './BoardColumnControls'
+import { BoardColumnDraft, BoardColumnRemoval, type BoardColumnDraftFields } from './BoardColumnControls'
 import BoardTaskEditor from './BoardTaskEditor'
+import { useProjectQuickAction } from '../quickAction'
 import { useAppTranslation } from '../../../i18n'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -21,7 +25,7 @@ import { useMountedSession } from '../../../hooks/useMountedSession'
 import { errMsg } from '../../../lib/utils'
 import type { ProjectBoard, ProjectBoardCard } from '../../../types/api'
 import { Button } from '../../../components/ui/button'
-import { Badge } from '../../../components/ui/badge'
+import { Label } from '../../../components/ui/label'
 import { Skeleton } from '../../../components/ui/skeleton'
 import { EmptyState } from '../../../components/ui/empty-state'
 import { useSpace } from '../../../contexts/SpaceContext'
@@ -30,12 +34,7 @@ import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '../../../components/ui/dialog'
 
-const FILTER_LABELS: Record<BoardFilter, string> = {
-  all: 'All',
-  mine: 'Mine',
-  agent_held: 'Agent working',
-  needs_me: 'Needs me',
-}
+const FILTERS: readonly BoardFilter[] = ['all', 'mine', 'agent_held', 'needs_me']
 
 
 export default function ProjectBoardPage() {
@@ -46,18 +45,27 @@ export default function ProjectBoardPage() {
 
 function ProjectBoardContent({projectId}:{projectId:string}) {
   const { t } = useAppTranslation()
-  const [addingColumn,setAddingColumn]=useState<{after:string|null; base: ProjectBoard}|null>(null)
-  const [removingColumn,setRemovingColumn]=useState<{column: ProjectBoard['columns'][number]; base: ProjectBoard}|null>(null)
+  const [addingColumn,setAddingColumn]=useState<BoardColumnDraftFields & {after:string|null}|null>(null)
+  const [removingColumn,setRemovingColumn]=useState<{key:string; revision:string}|null>(null)
   const [columnSaving,setColumnSaving]=useState(false)
   const columnPending=useRef(false)
   const pendingMoves = useRef(new Set<string>())
   const refreshOwed = useRef(false)
   const awaitingWriteRead = useRef(false)
-  const [savedReadFailed, setSavedReadFailed] = useState(false)
+  const [readFailed, setReadFailed] = useState<'saved' | 'changed' | null>(null)
+  // The columns drawn are known to be out of date: a column write landed, or the server refused one for its revision.
+  // Nothing may be sent against that revision until a read made since then is applied.
+  const columnsStaleRef = useRef(false)
+  const [columnsStale, setColumnsStale] = useState(false)
   const loadVersion=useRef(0)
   const appliedVersion=useRef(0)
   const [cardAction,setCardAction]=useState<{card:ProjectBoardCard;mode:'edit'|'delete'}|null>(null)
-  const [createColumn,setCreateColumn]=useState<OperationInput<'task.create'>['board_column']>()
+  // Where the new Task goes, and the columns that was chosen from. Null once the server refused it for their revision:
+  // the person then says again where it goes, against the columns read since.
+  const [createTarget,setCreateTarget]=useState<{column?:string;revision:string}|null>(null)
+  const [createRefused,setCreateRefused]=useState(false)
+  const createPending=useRef(false)
+  const canWrite=useRef(false)
   const onCardAction=useCallback((card:ProjectBoardCard,mode:'edit'|'delete')=>setCardAction({card,mode}),[])
   const [board, setBoard] = useState<ProjectBoard | null>(null)
   const [loading, setLoading] = useState(true)
@@ -78,6 +86,12 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
   )
 
   const inScope = useMountedSession()
+  const markColumnsStale = useCallback((stale: boolean) => {
+    // A read sent before this may still carry the old columns.
+    if (stale) appliedVersion.current = loadVersion.current
+    columnsStaleRef.current = stale
+    setColumnsStale(stale)
+  }, [])
   const load = useCallback(async (quiet = false) => {
     if (!inScope()) return
     if (columnPending.current || pendingMoves.current.size) {
@@ -92,16 +106,20 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
       const next = await projectsApi.getBoard(projectId)
       if (!isCurrent()) return
       appliedVersion.current = version
+      canWrite.current = next.viewer_can_write
       setLoading(false)
       awaitingWriteRead.current = false
-      setSavedReadFailed(false)
+      setReadFailed(null)
+      markColumnsStale(false)
       // A read without changes keeps the same board and card identities.
       setBoard(current => mergeBoard(current, next))
     } catch (error) {
       if (!isCurrent()) return
-      if (awaitingWriteRead.current) setSavedReadFailed(true)
+      if (awaitingWriteRead.current) setReadFailed('saved')
+      else if (columnsStaleRef.current) setReadFailed('changed')
       if (error instanceof ApiRequestError && [401, 403, 404].includes(error.status)) {
         appliedVersion.current = version
+        canWrite.current = false
         setBoard(null)
         setLoading(false)
       }
@@ -110,7 +128,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
         setLoading(false)
       }
     }
-  }, [projectId, inScope])
+  }, [projectId, inScope, markColumnsStale])
 
   useEffect(() => {
     void load()
@@ -146,7 +164,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
   ) => {
     const destination=board?.columns.find(c=>c.key===toStatus)
     const card = board?.cards.find(item => item.id === cardId)
-    if (!card || !destination?.status_key || columnPending.current || pendingMoves.current.has(cardId)) return
+    if (!card || !destination?.status_key || columnPending.current || columnsStaleRef.current || pendingMoves.current.has(cardId)) return
     if (!inScope()) return
     let switched = false
     pendingMoves.current.add(card.id)
@@ -170,7 +188,10 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
       // Back to its lane with the status it had: a blocked card shares the
       // In Progress lane, and must come back blocked, not in progress.
       setBoard(current => current ? replaceMovedCard(current, card) : current)
-      if (error instanceof ApiRequestError && error.status === 409) refreshOwed.current = true
+      if (error instanceof ApiRequestError && error.status === 409) {
+        refreshOwed.current = true
+        markColumnsStale(true)
+      }
       const missing = blockedCompletion(error)
       if (missing) {
         setBlockedClose({ card, missing, destination:toStatus, revision })
@@ -181,11 +202,13 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
       pendingMoves.current.delete(card.id)
       if (!switched && inScope() && refreshOwed.current && !pendingMoves.current.size) void load(true)
     }
-  }, [markWriteCommitted,load,board,inScope])
+  }, [markWriteCommitted,markColumnsStale,load,board,inScope])
 
   const saveColumns=useCallback(async(revision:string,columns:ProjectBoard['columns'],moves:Record<string,string>={})=>{
     if (!inScope()) return false
     if(columnPending.current||pendingMoves.current.size)throw new Error(t('board_ui.saving'))
+    if(columnsStaleRef.current)throw new Error(t('board_ui.columns_updating'))
+    if(!canWrite.current)throw new Error(t('board_ui.read_only'))
     let switched = false
     columnPending.current=true
     if (loadVersion.current > appliedVersion.current) refreshOwed.current = true
@@ -198,12 +221,16 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
         moves,
       }),crypto.randomUUID())
       if (!inScope()) return false
+      markColumnsStale(true)
       markWriteCommitted()
       return true
     } catch (error) {
       switched = isAccountSwitch(error)
       if (switched || !inScope()) return false
-      if (error instanceof ApiRequestError && error.status === 409) refreshOwed.current = true
+      if (error instanceof ApiRequestError && error.status === 409) {
+        refreshOwed.current = true
+        markColumnsStale(true)
+      }
       throw error
     } finally {
       columnPending.current=false
@@ -212,7 +239,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
         if (!switched && refreshOwed.current) void load(true)
       }
     }
-  },[load,markWriteCommitted,projectId,t,inScope])
+  },[load,markWriteCommitted,markColumnsStale,projectId,t,inScope])
 
   const onDragStart = useCallback((event: DragStartEvent) => {
     if(event.active.data.current?.type==='column'){
@@ -228,7 +255,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
     if (!inScope()) return
     setDragPreview(null)
     const toStatus = event.over?.id
-    if (typeof toStatus !== 'string'||columnPending.current) return
+    if (typeof toStatus !== 'string'||columnPending.current||columnsStaleRef.current) return
     if(event.active.data?.current?.type==='column'){
       if(!board||pendingMoves.current.size)return
       const columns=board.columns.filter(c=>c.status_key)
@@ -256,7 +283,8 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
   const openCreate = useCallback(async (column?:ProjectBoard['columns'][number]) => {
     if (!board || !inScope()) return
     const selected = column ?? board.columns.find(c => c.status_key === 'ready') ?? board.columns.find(c => c.status_key && c.status_key !== 'done')
-    setCreateColumn(selected && { column_key: selected.key, columns_revision: board.columns_revision })
+    setCreateTarget({ column: selected?.key, revision: board.columns_revision })
+    setCreateRefused(false)
     setCreating(true)
     try {
       const choices = await agentsApi.list({ limit: '100' })
@@ -266,40 +294,78 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
     }
   }, [board, inScope])
 
+  // Sent here by the overview's "Add a task": opens the form once, then forgets it.
+  const askedToCreate = useProjectQuickAction('task')
+  const opened = useRef(false)
+  useEffect(() => {
+    if (!askedToCreate || opened.current || !board?.viewer_can_write) return
+    opened.current = true
+    void openCreate()
+  }, [askedToCreate, board, openCreate])
+
+  const createColumns = board?.columns.filter(c => c.status_key && c.status_key !== 'done') ?? []
+  // After a refusal only a choice made from the columns now drawn counts.
+  const createReady = createTarget !== null && (!createRefused || createTarget.revision === board?.columns_revision)
+
   const createTask = useCallback(async (body: Record<string, unknown>) => {
     // Created here, in the Project: the daily action of putting work on the
     // Board must not mean leaving the Board for the cross-Project list.
     if (!inScope()) return
+    if (createPending.current || columnPending.current) throw new Error(t('board_ui.saving'))
+    if (columnsStaleRef.current) throw new Error(t('board_ui.columns_updating'))
+    if (!canWrite.current) throw new Error(t('board_ui.read_only'))
+    if (!createTarget || !createReady) throw new Error(t('board_ui.choose_again'))
     const {board_id: _spaceBoard, ...fields} = body
+    const {column, revision} = createTarget
+    createPending.current = true
     try {
-      await tasksApi.create({ ...fields, project_id: projectId, board_column: createColumn, ...(!createColumn && {status:'ready'}) } as OperationInput<'task.create'>)
+      await tasksApi.create({ ...fields, project_id: projectId, ...(column ? {board_column:{column_key:column,columns_revision:revision}} : {status:'ready'}) } as OperationInput<'task.create'>)
     } catch (error) {
       if (!inScope() || isAccountSwitch(error)) return
-      if (error instanceof ApiRequestError && error.status === 409) void load(true)
+      if (error instanceof ApiRequestError && error.status === 409) {
+        setCreateTarget(null)
+        setCreateRefused(true)
+        markColumnsStale(true)
+        void load(true)
+      }
       throw error
+    } finally {
+      createPending.current = false
     }
     if (!inScope()) return
-    toast.success('Task created')
+    toast.success(t('board_ui.created'))
     setCreating(false)
     // Quiet for the same reason a move is: the new card arrives in its lane
     // without the rest of the Board blinking through a skeleton.
     await refreshAfterWrite()
-  }, [projectId, refreshAfterWrite, createColumn, load, inScope])
+  }, [projectId, refreshAfterWrite, markColumnsStale, createTarget, createReady, load, inScope, t])
 
-  async function addColumn(label: string, status_key: string) {
-    if (!addingColumn) return
-    const {base, after} = addingColumn
-    const columns = base.columns.filter(c => c.status_key)
-    const index = after === null ? columns.length : columns.findIndex(c => c.key === after) + 1
-    columns.splice(index, 0, {key:`new:${crypto.randomUUID()}`, label, status_key, wip_limit:null, board_id:null, count:0})
-    if (await saveColumns(base.columns_revision, columns) && inScope()) setAddingColumn(null)
+  // The draft stands among the columns now drawn, and is saved where it stands: at the end once its neighbour is gone.
+  const addingAfter = addingColumn && board?.columns.some(c => c.key === addingColumn.after) ? addingColumn.after : null
+
+  const startColumn = (after: string | null) => setAddingColumn({ after, name: '', status: 'ready', error: '' })
+  const editColumn = (change: Partial<BoardColumnDraftFields>) => setAddingColumn(current => current && { ...current, ...change })
+
+  async function addColumn() {
+    if (!addingColumn || !board) return
+    const columns = board.columns.filter(c => c.status_key)
+    const index = addingAfter === null ? columns.length : columns.findIndex(c => c.key === addingAfter) + 1
+    columns.splice(index, 0, {key:`new:${crypto.randomUUID()}`, label:addingColumn.name.trim(), status_key:addingColumn.status, wip_limit:null, board_id:null, count:0})
+    try {
+      if (await saveColumns(board.columns_revision, columns) && inScope()) setAddingColumn(null)
+    } catch (error) {
+      if (inScope()) editColumn({ error: errMsg(error) })
+    }
   }
 
+  // Asked again from the start, destination included, whenever the columns it was asked about have changed.
+  const removing = removingColumn && board?.columns.find(c => c.key === removingColumn.key)
+
   async function removeColumn(target: string) {
-    if (!removingColumn) return
-    const {base, column} = removingColumn
-    const remaining = base.columns.filter(item => item.key !== column.key)
-    const saved = await saveColumns(base.columns_revision, remaining, {[column.key]: target})
+    if (!removing || !board) return
+    const column = removing
+    const remaining = board.columns.filter(item => item.key !== column.key)
+    const saved = await saveColumns(board.columns_revision, remaining, {[column.key]: target})
     if (saved && inScope()) setRemovingColumn(null)
   }
 
@@ -309,49 +375,51 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
     void refreshAfterWrite()
   }
 
-  const draft = addingColumn && <BoardColumnDraft disabled={columnSaving} onCancel={() => setAddingColumn(null)} onCreate={addColumn} />
-  const readFeedback = savedReadFailed && <SavedRefreshError onRetry={refresh} />
+  const columnsBusy = columnSaving || columnsStale
+  const draft = addingColumn && <BoardColumnDraft draft={addingColumn} onEdit={editColumn} disabled={columnsBusy} saving={columnSaving} onCancel={() => setAddingColumn(null)} onCreate={addColumn} />
+  const readFeedback = readFailed && <SavedRefreshError saved={readFailed === 'saved'} onRetry={refresh} />
   if (loading) return <div className="p-6 space-y-3"><Skeleton className="h-8 w-64" /><Skeleton className="h-64 w-full" /></div>
   if (!board) {
-    return <div className="p-6">{readFeedback}<EmptyState title="Board unavailable" description="This Project's board could not be loaded." /></div>
+    return <div className="p-6">{readFeedback}<EmptyState title={t('board_ui.unavailable')} description={t('board_ui.unavailable_help')} /></div>
   }
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 p-4 sm:p-6">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">{t('project_ui.nav.board')}</h1>
-          <p className="text-sm text-muted-foreground">{board.project.name}</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-1">
-          {board.viewer_can_write && (
-            <Button size="sm" className="mr-2" disabled={columnSaving} onClick={() => void openCreate()}>{t('board_ui.new_task')}</Button>
-          )}
-          {(Object.keys(FILTER_LABELS) as BoardFilter[]).map(key => (
-            <Button
-              key={key}
-              size="sm"
-              variant={filter === key ? 'default' : 'outline'}
-              onClick={() => setFilter(key)}
-            >
-              {FILTER_LABELS[key]}
-              <Badge variant="secondary" className="ml-1.5">{board.filters[key]}</Badge>
+      <h1 className="sr-only">{t('project_ui.nav.board')}</h1>
+      <div className="flex shrink-0 items-center gap-2">
+        <div role="group" aria-label={t('project_ui.nav.board')} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+          {FILTERS.map(key => (
+            <Button key={key} size="sm" variant={filter === key ? 'secondary' : 'ghost'} aria-pressed={filter === key} className="shrink-0 max-md:min-h-[44px]" onClick={() => setFilter(key)}>
+              {t(`board_ui.filter.${key}`)}
+              <span className="text-xs tabular-nums text-muted-foreground">{board.filters[key]}</span>
             </Button>
           ))}
         </div>
+        {board.viewer_can_write && (
+          <Button size="sm" className={cn('shrink-0', phoneCompact)} disabled={columnsBusy} onClick={() => void openCreate()}>{t('board_ui.new_task')}</Button>
+        )}
       </div>
 
       {readFeedback}
-      {removingColumn&&<BoardColumnRemoval column={removingColumn.column} columns={removingColumn.base.columns} disabled={columnSaving}
+      {removingColumn&&removing&&<BoardColumnRemoval key={board.columns_revision} column={removing} columns={board.columns} changed={removingColumn.revision!==board.columns_revision} disabled={columnsBusy||!board.viewer_can_write} saving={columnSaving}
         onClose={()=>setRemovingColumn(null)} onDelete={removeColumn}/>}
       {cardAction&&<BoardTaskEditor key={cardAction.card.id+cardAction.mode} {...cardAction} onClose={()=>setCardAction(null)} onSaved={onTaskSaved}/>}
-      <Dialog open={creating} onOpenChange={setCreating}>
+      <Dialog open={creating} onOpenChange={open => { if (open || !createPending.current) setCreating(open) }}>
         <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>New Task</DialogTitle>
-            <DialogDescription className="sr-only">Create a Task in this Project.</DialogDescription>
+            <DialogTitle>{t('board_ui.new_task')}</DialogTitle>
+            <DialogDescription className="sr-only">{t('board_ui.create_help')}</DialogDescription>
           </DialogHeader>
-          <TaskCreateForm boards={[]} agents={agents} submitLabel="Create Task" onSubmit={createTask} onCancel={() => setCreating(false)} />
+          {readFeedback}
+          {!board.viewer_can_write ? <p role="alert" className="text-sm text-destructive">{t('board_ui.read_only')}</p> : createRefused && <div className="mb-4 space-y-1.5">
+            <Label>{t('board_ui.create_column')}</Label>
+            <Select ariaLabel={t('board_ui.create_column')} disabled={columnsStale} value={createReady ? createTarget.column ?? 'unassigned' : ''}
+              onChange={key => setCreateTarget({ column: createColumns.find(c => c.key === key)?.key, revision: board.columns_revision })}
+              options={[{ value: '', label: t('board_ui.choose_column'), disabled: true },
+                ...(createColumns.length ? createColumns.map(c => ({ value: c.key, label: c.label })) : [{ value: 'unassigned', label: t('board_ui.unassigned') }])]} />
+            <p role="status" className="text-xs text-muted-foreground">{t(columnsStale ? 'board_ui.columns_updating' : 'board_ui.choose_again')}</p>
+          </div>}
+          <TaskCreateForm boards={[]} agents={agents} quick submitLabel={t('board_ui.create_submit')} onSubmit={createTask} onCancel={() => setCreating(false)} />
         </DialogContent>
       </Dialog>
 
@@ -361,7 +429,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
             <Fragment key={column.key}>
               <BoardColumnLane column={column} revision={board.columns_revision}
                 cards={visibleCards.filter(card=>card.column_key===column.key)} projectId={projectId}
-                canWrite={board.viewer_can_write} busy={columnSaving}
+                canWrite={board.viewer_can_write} busy={columnsBusy} saving={columnSaving}
                 draggingColumn={dragPreview?.kind==='column'}
                 canDelete={board.columns.filter(c=>c.status_key).length>1}
                 canAdd={board.columns.filter(c=>c.status_key).length<30}
@@ -369,15 +437,15 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
                 onCreate={column.status_key&&column.status_key!=='done'?()=>void openCreate(column):undefined}
                 onRename={name=>saveColumns(board.columns_revision,board.columns.map(c=>c.key===column.key?{...c,label:name}:c))}
                 onMeaning={status_key=>saveColumns(board.columns_revision,board.columns.map(c=>c.key===column.key?{...c,status_key}:c))}
-                onAdd={()=>setAddingColumn({after:column.key,base:board})}
-                onRemove={()=>setRemovingColumn({column,base:board})}
+                onAdd={()=>startColumn(column.key)}
+                onRemove={()=>setRemovingColumn({key:column.key,revision:board.columns_revision})}
               />
-              {addingColumn?.after === column.key && draft}
+              {addingAfter === column.key && draft}
             </Fragment>
           ))}
-          {board.viewer_can_write&&(addingColumn&&addingColumn.after===null
+          {board.viewer_can_write&&(addingColumn&&addingAfter===null
             ? draft
-            :<Button variant="outline" className="self-start justify-start" disabled={columnSaving||board.columns.filter(c=>c.status_key).length>=30} onClick={()=>setAddingColumn({after:null,base:board})}>+ {t('board_ui.add')}</Button>)}
+            :<Button variant="outline" className="self-start justify-start" disabled={columnsBusy||board.columns.filter(c=>c.status_key).length>=30} onClick={()=>startColumn(null)}>+ {t('board_ui.add')}</Button>)}
         </div>
         {createPortal(<DragOverlay dropAnimation={null}>
           {dragPreview&&<div aria-hidden="true" className="pointer-events-none rounded-lg border border-border bg-card p-3 text-sm font-medium shadow-lg">{dragPreview.title}</div>}
@@ -400,7 +468,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
           <DialogFooter>
             <Button variant="outline" onClick={() => setBlockedClose(null)}>Cancel</Button>
             <Button
-              disabled={overriding}
+              disabled={overriding || columnsStale}
               onClick={async () => {
                 if (!blockedClose) return
                 setOverriding(true)

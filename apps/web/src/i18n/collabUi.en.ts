@@ -114,7 +114,15 @@ export const collabUiEn = { collab_ui: {
     visible_to: 'Visible to {{who}}',
   },
   room: {
-    running: 'Conversation running',
+    activity: {
+      executing: 'Conversation running',
+      cancelling: 'Stopping',
+      merging: 'Merging changes',
+      waiting: 'Waiting to continue',
+      queued: 'Queued',
+      awaiting_person: 'Waiting for a decision',
+      active: 'Conversation active',
+    },
     unread: 'Unread conversation',
     last_message: 'Last message {{when}}',
     back: 'All Rooms',

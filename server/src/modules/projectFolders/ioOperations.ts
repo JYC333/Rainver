@@ -2,9 +2,9 @@ import {createHash,randomUUID} from 'node:crypto';
 import {PROJECT_FOLDER_IO_SCHEMAS,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
-import {canonical} from '../systemActions/operations/repository.js';
+import {OperationBusinessError,hidden} from '../systemActions/operations/errors.js';
+import {assertProjectWriter,assertProjectWriterForMutation} from '../projects/access.js';
+import { canonical } from "../systemActions/operations/requestIdentity.js";
 import {PgJobQueueRepository} from '../jobs/repository.js';
 import {PgProjectFolderRepository} from './repository.js';
 import {folderIoKind,discoverFolderIo,lockFolderIoAuthority} from './ioAdmission.js';
@@ -13,6 +13,7 @@ import {ProjectFolderMutationError} from './operationErrors.js';
 import {terminalFolderIoProjection} from './ioTerminalProjection.js';
 import {objectValue} from '../routeUtils/common.js';
 import {savedDraftBytes} from './ioDomain.js';
+import { lockActiveProjectForOperation } from '../projects/operationPlacement.js';
 export {PROJECT_FOLDER_IO_JOB} from './ioIntentRepository.js';
 function refusal(error:FolderIoRefusal){
   if(error.code==='operation_not_found')return hidden();
@@ -26,7 +27,7 @@ export function projectFolderIoRegistrations(definitions:ReadonlyMap<string,Regi
     async authorize(db,raw,actor){
       const input=raw as Record<string,unknown>,user=actor.on_behalf_of_user_id!;
       await assertProjectWriter(db,actor.space_id,String(input.project_id),user,{allowArchived:true});
-      try{await lockActiveProjectForMutation(db,actor.space_id,String(input.project_id));}catch(error){if(error instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409);throw error;}
+      await lockActiveProjectForOperation(db,actor.space_id,String(input.project_id));
       await assertProjectWriterForMutation(db,actor.space_id,String(input.project_id),user);
       if(input.folder_id){await db.query('SELECT id FROM project_folders WHERE id=$1 AND space_id=$2 AND project_id=$3 FOR UPDATE',[input.folder_id,actor.space_id,input.project_id]);await new PgProjectFolderRepository(db,config).writableFolderForIo({spaceId:actor.space_id,userId:user},String(input.project_id),String(input.folder_id));}
       // Admission owns the Folder. Frozen private-source and Host checks run in

@@ -1,6 +1,5 @@
 import {HttpError,type Queryable} from '../routeUtils/common.js';
-import {contentReadSql,contentAccessLevelSql} from '../access/contentAccessSql.js';
-import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
+import {contentFullReadSql, contentReadSql} from '../access/contentAccessSql.js';
 import {lockActivePerson} from '../access/activePerson.js';
 import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation} from '../projects/access.js';
 import {TaskControlError} from './controlErrors.js';
@@ -87,8 +86,7 @@ async function taskScope(db:Queryable,spaceId:string,id:string):Promise<Scope|nu
 type Edited={id:string;project_id:string|null;project_folder_id:string|null};
 async function readEdited(db:Queryable,w:TaskWriter,id:string,lock:boolean):Promise<Edited|null>{
   return (await db.query<Edited>(`SELECT t.id,t.project_id,t.project_folder_id FROM tasks t
-    WHERE t.id=$1 AND t.space_id=$2 AND t.deleted_at IS NULL AND ${contentReadSql('task','t','$3')}
-    AND ${contentAccessLevelSql({definition:contentResourceDefinition('task')!,alias:'t',userExpr:'$3'})}='full'
+    WHERE t.id=$1 AND t.space_id=$2 AND t.deleted_at IS NULL AND ${contentFullReadSql('task','t','$3')}
     ${lock?'FOR UPDATE OF t':''}`,[id,w.spaceId,w.userId])).rows[0]??null;
 }
 /** The writer's grant rows on a referenced resource, held after the resource row (the sharing writer's order). */

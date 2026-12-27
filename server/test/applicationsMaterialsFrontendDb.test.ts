@@ -1,19 +1,20 @@
 import { agentsModule } from '../src/modules/agents/index.js';
-import { projectFoldersModule } from '../src/modules/projectFolders/index.js';
+import { projectFoldersModule } from "../src/modules/projectFolders/routeModule.js";
 import { projectWorkModule } from '../src/modules/projectWork/index.js';
 import { agentAttentionModule } from '../src/modules/agentAttention/index.js';
 import { focusAreasModule } from '../src/modules/focusAreas/index.js';
-import { roomsModule } from '../src/modules/rooms/index.js';
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { knowledgeModule } from '../src/modules/knowledge/index.js';
 import { it, expect, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import type { RainverPlugin } from '@rainver/protocol';
+import { serveBuiltWeb, signedInPerson } from './support/builtWeb.js';
+import { webRoot } from './support/webDist.js';
 import { useTestDatabase } from './support/testDatabase.js';
 import { seedSpaceOwnerProject, seedMainlineRoomsForAllProjects } from './support/domainSeeds.js';
 import { buildModuleServer } from './support/moduleServer.js';
@@ -23,7 +24,7 @@ import { pluginsModule } from '../src/modules/plugins/index.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { proposalsModule, __setProposalIdentityForTests } from '../src/modules/proposals/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { PluginHost } from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { BUILT_IN_PLUGINS } from '../src/modules/plugins/builtInPlugins.js';
 import { migrateOperationPlugin } from '../src/modules/plugins/operationMigrations.js';
 import { markdownToPm } from '../src/modules/knowledge/noteDocument.js';
@@ -62,7 +63,7 @@ it('drafts a material from pinned sources, previews it and saves it to Notes fro
   const config = loadConfig({ ...process.env, SERVER_DEBUG: 'false', SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: await mkdtemp(join(tmpdir(), 'rainver-materials-')), PUBLIC_BASE_URL: `http://127.0.0.1:${port}` });
   await seedTestModelProvider(db.pool, { space, owner: user, config });
   const app = buildModuleServer(config, [projectsModule, pluginsModule, systemActionsModule, proposalsModule, roomsModule, agentsModule, projectFoldersModule, projectWorkModule, agentAttentionModule, focusAreasModule, knowledgeModule]);
-  new PluginHost([plugin]).activate(app, config);
+  createPluginHost([plugin]).activate(app, config);
   __setAuthIdentityForTests(request => ({ spaceId: String(request.headers['x-rainver-space-id'] ?? request.headers['x-space-id'] ?? space), userId: user }));
   __setProposalIdentityForTests(() => ({ spaceId: space, userId: user }));
   __setProviderHttpClientForTests({ fetch: async () => openAiChatResponse({ choices: [{ message: { content: JSON.stringify({
@@ -71,6 +72,7 @@ it('drafts a material from pinned sources, previews it and saves it to Notes fro
     verify: ['Confirm the MSc graduation year', 'The Systems Group lead is named only from the call text'],
     sources_used: [],
   }) } }], model: 'test-model', usage: {} }) });
+  let spaceType = 'personal';
   const api = await app.listen({ host: '127.0.0.1', port: 0 });
   const post = async (path: string, body: unknown) => {
     const r = await fetch(`${api}/api/v1/${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-space-id': space, 'idempotency-key': randomUUID() }, body: JSON.stringify(body) });
@@ -90,30 +92,22 @@ it('drafts a material from pinned sources, previews it and saves it to Notes fro
   const edited = 'Alice Example. MSc ETH 2024, thesis on proof-carrying code. Now at a startup.';
   await post('actions/knowledge.note.update', { note_id: master.data.id, changes: { content_json: markdownToPm(edited), plain_text: edited, expect_version: 1 } });
 
-  const web = join(import.meta.dirname, '../../apps/web'), shots = process.env.APPLICATIONS_VISUAL_OUT ?? '/tmp/rainver-applications-visual';
+  const shots = process.env.APPLICATIONS_VISUAL_OUT ?? '/tmp/rainver-applications-visual';
   await mkdir(shots, { recursive: true });
-  const vite = spawn(process.execPath, [join(web, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
-    cwd: web, env: { PATH: process.env.PATH, API_URL: api }, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let viteLog = '';
-  vite.stdout.on('data', d => { viteLog += d; });
-  vite.stderr.on('data', d => { viteLog += d; });
+  const { chromium } = await import(pathToFileURL(join(webRoot, 'node_modules/playwright-core/index.mjs')).href);
   const base = `http://127.0.0.1:${port}`;
-  const { chromium } = await import(pathToFileURL(join(web, 'node_modules/playwright-core/index.mjs')).href);
+  let web: Awaited<ReturnType<typeof serveBuiltWeb>> | undefined;
   let browser: any;
   try {
-    await expect.poll(async () => { try { return (await fetch(base)).status; } catch { return 0; } }, { timeout: 30000 }).toBe(200);
+    web = await serveBuiltWeb(port, api, signedInPerson(() => ({ userId: user, spaceId: space, spaceType, role: 'owner' })));
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
-    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
     // Full verification runs this browser beside the database suites.
     page.setDefaultTimeout(60000);
     page.setDefaultNavigationTimeout(60000);
     const pageErrors: string[] = [];
     page.on('pageerror', (e: Error) => { pageErrors.push(e.message); });
     page.on('response', async (r: any) => { if (r.url().includes('/actions/plugin.phd_application') && r.status() >= 400) console.error('Operation response', r.status(), await r.text()); });
-    await page.route('**/api/v1/me', (route: any) => route.fulfill({ json: { id: user, email: 'fixture@test.invalid', display_name: 'Fixture person', default_space_id: space, created_at: new Date().toISOString(), avatar_url: null, last_login_at: null } }));
-    let spaceType = 'personal';
-    await page.route('**/api/v1/me/spaces', (route: any) => route.fulfill({ json: [{ id: space, name: 'Test Space', type: spaceType, role: 'owner', status: 'active' }] }));
     await page.addInitScript(() => {
       if (!localStorage.getItem('rainver:locale')) localStorage.setItem('rainver:locale', 'en');
       if (!localStorage.getItem('rainver:theme')) localStorage.setItem('rainver:theme', 'dark');
@@ -246,12 +240,9 @@ it('drafts a material from pinned sources, previews it and saves it to Notes fro
     await noOverflow();
     await shoot('phone-unified-notes-light-en');
     expect(pageErrors).toEqual([]);
-  } catch (error) {
-    console.error(viteLog.slice(-4000));
-    throw error;
   } finally {
     await browser?.close();
-    vite.kill();
+    await web?.close();
     await app.close();
   }
 }, 300000);

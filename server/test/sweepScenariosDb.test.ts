@@ -12,12 +12,12 @@ import { SourceChannelService } from "../src/modules/sources/channels/sourceChan
 import { openSubscriptionWindow } from "../src/modules/sources/channels/subscriptionWindows.js";
 import { sourceItemReadableClause } from "../src/modules/sources/sourceItemAccess.js";
 import { PgReaderRepository } from "../src/modules/reader/repository.js";
-import { PgArtifactRepository } from "../src/modules/artifacts/repository.js";
+import { PgArtifactFileReader } from "../src/modules/artifacts/fileReader.js";
 import { PgFrontendSupportService } from "../src/modules/frontendSupport/service.js";
 import { PgMemoryReadRepository } from "../src/modules/memory/repository.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { canConfigureAssistant } from "../src/modules/agents/agentAccess.js";
-import { informationDigestModule } from "../src/modules/informationDigest/index.js";
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 
 /**
@@ -142,8 +142,8 @@ async function seedItem(domain?: string): Promise<string> {
 
 async function markRead(userId: string, itemId: string): Promise<void> {
   await db.pool.query(
-    `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, library_status, read_status, last_opened_at, read_origin, progress_json, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,'new','read',now(),'library','{}'::jsonb,now(),now())`,
+    `INSERT INTO source_item_user_states (id, space_id, source_item_id, user_id, read_status, last_opened_at, read_origin, progress_json, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,'read',now(),'library','{}'::jsonb,now(),now())`,
     [randomUUID(), SPACE, itemId, userId],
   );
 }
@@ -222,7 +222,7 @@ describe("leaving a source and losing it", () => {
       [artifactId, SPACE, OWNER],
     );
     await db.pool.query(`UPDATE source_items SET extracted_artifact_id = $2 WHERE id = $1`, [item, artifactId]);
-    const artifacts = new PgArtifactRepository(db.pool, { artifactStorageRoot: "/nonexistent", sandboxRoot: "/nonexistent" });
+    const artifacts = new PgArtifactFileReader(db.pool, { artifactStorageRoot: "/nonexistent", sandboxRoot: "/nonexistent" });
     const everyPath = async () => ({
       library: await libraryReadable(READER, item),
       reader: await readerServes(READER, item),

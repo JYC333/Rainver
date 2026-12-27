@@ -6,6 +6,7 @@ import {
   contentReadSql,
   contentVisibilityFilterSql,
 } from "../access/contentAccessSql.js";
+import { arrayValue, finiteNumber, nonBlankStrings, nonNegativeInteger, objectValue, optionalString } from "../routeUtils/values.js";
 
 interface BriefArtifactRow {
   id: string;
@@ -200,14 +201,14 @@ function aggregateArtifactMetadata(metadata: Array<{ artifactType?: string; meta
 
   for (const entry of metadata) {
     const raw = entry.metadata;
-    const brief = record(raw);
-    const kind = stringValue(brief.kind) ?? entry.artifactType ?? "unknown";
+    const brief = objectValue(raw);
+    const kind = optionalString(brief.kind) ?? entry.artifactType ?? "unknown";
     if (kind === "retrieval_maintenance_report") {
       aggregate.maintenanceReports += 1;
-      const counts = record(brief.counts);
+      const counts = objectValue(brief.counts);
       let total = 0;
       for (const [key, value] of Object.entries(counts)) {
-        const count = integerValue(value) ?? 0;
+        const count = nonNegativeInteger(value) ?? 0;
         if (count <= 0) continue;
         total += count;
         incrementBy(aggregate.maintenanceCounts, safeKey(key), count);
@@ -221,12 +222,12 @@ function aggregateArtifactMetadata(metadata: Array<{ artifactType?: string; meta
     if (kind === "retrieval_eval_report") {
       if (isFeedbackLoopDiagnosticsReport(brief)) continue;
       aggregate.evalReports += 1;
-      for (const code of stringArray(brief.diagnostic_codes)) {
+      for (const code of nonBlankStrings(brief.diagnostic_codes)) {
         increment(aggregate.evalDiagnosticCounts, safeKey(code));
       }
-      const metrics = record(brief.metrics);
+      const metrics = objectValue(brief.metrics);
       for (const [key, value] of Object.entries(metrics)) {
-        const metric = numberValue(value);
+        const metric = finiteNumber(value);
         if (metric === null) continue;
         const safe = safeKey(key);
         aggregate.evalMetricSums[safe] = (aggregate.evalMetricSums[safe] ?? 0) + metric;
@@ -237,20 +238,20 @@ function aggregateArtifactMetadata(metadata: Array<{ artifactType?: string; meta
     if (kind !== "retrieval_brief") continue;
     aggregate.totalBriefs += 1;
     if (brief.synthesized === true) aggregate.synthesized += 1;
-    increment(aggregate.surfaceCounts, safeKey(stringValue(brief.surface) ?? "unknown"));
+    increment(aggregate.surfaceCounts, safeKey(optionalString(brief.surface) ?? "unknown"));
 
-    const itemRefs = arrayValue(brief.item_refs).map(record);
-    const sourceCount = integerValue(brief.source_count) ?? itemRefs.length;
+    const itemRefs = arrayValue(brief.item_refs).map(objectValue);
+    const sourceCount = nonNegativeInteger(brief.source_count) ?? itemRefs.length;
     aggregate.totalSources += sourceCount;
     for (const ref of itemRefs) {
-      increment(aggregate.objectTypeCounts, safeKey(stringValue(ref.object_type) ?? "unknown"));
-      for (const field of stringArray(ref.matched_fields)) {
+      increment(aggregate.objectTypeCounts, safeKey(optionalString(ref.object_type) ?? "unknown"));
+      for (const field of nonBlankStrings(ref.matched_fields)) {
         increment(aggregate.matchedFieldCounts, safeKey(field));
       }
-      increment(aggregate.scoreBuckets, scoreBucket(numberValue(ref.score)));
+      increment(aggregate.scoreBuckets, scoreBucket(finiteNumber(ref.score)));
     }
 
-    const gap = record(brief.gap_analysis);
+    const gap = objectValue(brief.gap_analysis);
     if (gap.low_coverage === true) aggregate.lowCoverage += 1;
     aggregate.staleRefs += arrayValue(gap.stale).length;
     aggregate.thinRefs += arrayValue(gap.thin).length;
@@ -429,8 +430,8 @@ function delta(current: number, previous: number): number {
 }
 
 function isFeedbackLoopDiagnosticsReport(recordValue: Record<string, unknown>): boolean {
-  return stringValue(recordValue.source) === "product_diagnostic"
-    || stringValue(recordValue.suite) === "retrieval_quality_feedback_loop";
+  return optionalString(recordValue.source) === "product_diagnostic"
+    || optionalString(recordValue.suite) === "retrieval_quality_feedback_loop";
 }
 
 function briefTrendSampleSufficient(current: BriefAggregate, previous: BriefAggregate): boolean {
@@ -464,34 +465,6 @@ function increment(target: Record<string, number>, key: string): void {
 
 function incrementBy(target: Record<string, number>, key: string, count: number): void {
   target[key] = (target[key] ?? 0) + count;
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function numberValue(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function integerValue(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
 function safeKey(value: string): string {

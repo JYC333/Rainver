@@ -197,13 +197,29 @@ export const browserInteraction = String.raw`
     // Check the hit target before a single mouse dispatch. Playwright's click
     // retry (including trial clicks) dispatches input while checking actionability.
     if (!await safeCurrent()) return changed;
-    await target.el.scrollIntoViewIfNeeded({ timeout: 800 });
-    const box = await target.el.boundingBox();
-    if (!box) return changed;
-    const point = [box.x + box.width / 2, box.y + box.height / 2];
-    const hit = await target.el.evaluate((e, [x, y]) => e.contains(document.elementFromPoint(x, y)), point);
+    // Waiting for complete rest would throw on a page that keeps moving, and pause it.
+    // The control only has to be uncovered and stay under its own center.
+    const point = await target.el.evaluate(async (e) => {
+      const aim = () => {
+        const { x, y, width, height } = e.getBoundingClientRect();
+        const at = [x + width / 2, y + height / 2];
+        return e.contains(document.elementFromPoint(...at)) ? { at, width, height } : null;
+      };
+      if (!aim()) e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const deadline = Date.now() + 800;
+      let last = aim();
+      do {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const next = aim();
+        if (last && next && Math.abs(next.at[0] - last.at[0]) < next.width / 4 &&
+            Math.abs(next.at[1] - last.at[1]) < next.height / 4) return next.at;
+        last = next;
+      } while (Date.now() < deadline);
+      return null;
+    });
+    if (!point) return changed;
     const form = await target.el.evaluate(ordinaryForm);
-    if (!hit || form?.unsupported || (form && !settings.forms)) return changed;
+    if (form?.unsupported || (form && !settings.forms)) return changed;
     if (!await perform(() => page.mouse.click(...point), [['pointerdown', 0]], form))
       return effectStarted ? uncertain() : changed;
   } else {

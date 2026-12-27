@@ -5,15 +5,14 @@ import { readFollows, readItems } from "../src/modules/informationCenter/readMod
 import { ReadingService } from "../src/modules/informationDigest/readingService.js";
 import { SourceGoalService } from "../src/modules/sources/goals/service.js";
 import { enqueueDueSourceGoals } from "../src/modules/sources/goals/worker.js";
-import { retireLegacyChannelSchedules, syncChannelCollectionSchedule } from "../src/modules/sources/sourceConnectionScheduler.js";
+import { syncChannelCollectionSchedule } from "../src/modules/sources/sourceConnectionScheduler.js";
 import { seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { seedArxivSourceChain } from "./support/researchSeeds.js";
 import { resetTables } from "./support/resetTables.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 
-// Real PostgreSQL, isolated rows only (no real instance, migration or model): Channel topics after the stock migration
-// are collected only under their owner's live authority, keep a stopped schedule stopped, and read their Channel's
-// own collected items and scans as their results and state.
+// Real PostgreSQL, isolated rows only (no real instance, migration or model): Channel topics are collected only under
+// their owner's live authority, and read their Channel's own collected items and scans as their results and state.
 
 const db = useTestDatabase(import.meta.filename, { max: 10 });
 const config = () => loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
@@ -22,13 +21,6 @@ let ch: { a: string; b: string };
 const goals = () => new SourceGoalService(db.pool, config(), { async execute() { throw new Error("no collection is authorized here"); } });
 const past = () => new Date(Date.now() - 3_600_000).toISOString();
 
-async function legacyRow(channel: string, status: string, nextRunAt: string | null) {
-  await db.pool.query(
-    `INSERT INTO scheduler_tasks(id, task_type, task_key, scope_type, scope_id, space_id, user_id, status, next_run_at, metadata_json, created_at, updated_at)
-     VALUES ($1, 'source_channel_scan', $2, 'space', $3, $3, $4, $5, $6, '{}'::jsonb, now(), now())`,
-    [randomUUID(), channel, space, owner, status, nextRunAt],
-  );
-}
 const topic = async (channel: string) => (await db.pool.query(
   `SELECT g.id, g.status, g.owner_user_id, g.compatibility_json, t.status AS tick_status, t.next_run_at, t.metadata_json AS tick
      FROM source_goals g LEFT JOIN scheduler_tasks t ON t.task_type='source_goal_tick' AND t.task_key=g.id WHERE g.legacy_channel_id=$1`, [channel])).rows[0];
@@ -47,8 +39,8 @@ async function seed(sourceOwner: () => string, inProject: boolean) {
   await seedArxivSourceChain(db.pool, { connector: randomUUID(), connection, space, owner: sourceOwner(), now: new Date().toISOString(),
     channel: [{ id: ch.a, fingerprint: "fp-a" }, { id: ch.b, fingerprint: "fp-b" }] });
   if (inProject) await db.pool.query(`UPDATE source_connections SET project_id=$2 WHERE id=$1`, [connection, project]);
-  await legacyRow(ch.a, "active", past());
-  await legacyRow(ch.b, "active", past());
+  // Each Channel's collection timing is its channel topic's tick, as every Channel writer sets it, due now.
+  for (const channel of [ch.a, ch.b]) await syncChannelCollectionSchedule(db.pool, channel, { nextRunAt: past() });
 }
 
 describe("a due Channel topic is collected only under its owner's live authority", () => {
@@ -56,7 +48,6 @@ describe("a due Channel topic is collected only under its owner's live authority
     if (!db.available) return;
     // A Project topic of a Project writer who is an ordinary Space member, so each authority can be taken away alone.
     await seed(() => writer, true);
-    await retireLegacyChannelSchedules(db.pool, 25);
   });
 
   it("queues the normal case once, and a topic refused in the same pass blocks nothing else", async () => {
@@ -146,60 +137,6 @@ describe("a due Channel topic is collected only under its owner's live authority
   });
 });
 
-describe("a stopped schedule is never started by the migration or a later sync", () => {
-  beforeEach(async () => {
-    if (!db.available) return;
-    await seed(() => owner, false);
-  });
-
-  it("holds a retired row paused on an active Channel, and a topic already paused there, until the owner resumes it", async () => {
-    if (!db.available) return;
-    // `a`: the retired row was stopped while the Channel stayed active (the old scheduler never collected it).
-    await db.pool.query(`UPDATE scheduler_tasks SET status='paused', next_run_at=NULL WHERE task_type='source_channel_scan' AND task_key=$1`, [ch.a]);
-    // `b`: its topic was already paused while the Channel and its row are active and due.
-    const paused = randomUUID();
-    await db.pool.query(`INSERT INTO source_goals(id, space_id, owner_user_id, intent_json, budget_json, status, legacy_channel_id, compatibility_json)
-      VALUES ($1,$2,$3,'{"intent":"Old"}','{}','paused',$4,'{"scheduler_owner":"legacy"}')`, [paused, space, owner, ch.b]);
-    expect(await retireLegacyChannelSchedules(db.pool, 25)).toBe(2);
-
-    const a = await topic(ch.a), b = await topic(ch.b);
-    expect(a).toMatchObject({ status: "paused", tick_status: "paused", next_run_at: null, compatibility_json: expect.objectContaining({ schedule_hold: expect.objectContaining({ reason: "legacy_schedule_paused" }) }) });
-    expect(b).toMatchObject({ id: paused, status: "paused", tick_status: "paused", next_run_at: null, compatibility_json: expect.objectContaining({ schedule_hold: expect.objectContaining({ reason: "topic_paused" }) }) });
-    await enqueueDueSourceGoals(db.pool, config());
-    expect(await jobs(ch.a)).toEqual([]);
-    expect(await jobs(ch.b)).toEqual([]);
-
-    // An edit of the Channel (rule, name) syncs without resuming: still held.
-    await syncChannelCollectionSchedule(db.pool, ch.a, { nextRunAt: past() });
-    expect(await topic(ch.a)).toMatchObject({ status: "paused", tick_status: "paused", next_run_at: null });
-    await enqueueDueSourceGoals(db.pool, config());
-    expect(await jobs(ch.a)).toEqual([]);
-
-    // The view says why it is stopped.
-    const list = (await goals().list({ spaceId: space, userId: owner })).goals;
-    expect(list.find((g) => g.id === a.id)?.follow_state).toMatchObject({ intent: "paused", phase: "stopped", blocked_reason: "legacy_schedule_paused" });
-
-    // Only the owner's explicit resume starts it, at the Channel rule's next slot.
-    await goals().resume({ spaceId: space, userId: owner }, a.id, "legacy");
-    const resumed = await topic(ch.a);
-    expect(resumed).toMatchObject({ status: "running", tick_status: "active" });
-    expect(resumed.compatibility_json.schedule_hold).toBeUndefined();
-    expect(Date.parse(resumed.next_run_at)).toBeGreaterThan(Date.now());
-  });
-
-  it("pausing the Channel releases the hold (the two agree again); a plain resume of the Channel then collects", async () => {
-    if (!db.available) return;
-    await db.pool.query(`UPDATE scheduler_tasks SET status='paused', next_run_at=NULL WHERE task_type='source_channel_scan' AND task_key=$1`, [ch.a]);
-    await retireLegacyChannelSchedules(db.pool, 25);
-    await db.pool.query(`UPDATE source_channels SET status='paused' WHERE id=$1`, [ch.a]);
-    await syncChannelCollectionSchedule(db.pool, ch.a);
-    expect((await topic(ch.a)).compatibility_json.schedule_hold).toBeUndefined();
-    await db.pool.query(`UPDATE source_channels SET status='active' WHERE id=$1`, [ch.a]);
-    await syncChannelCollectionSchedule(db.pool, ch.a, { resume: true });
-    expect(await topic(ch.a)).toMatchObject({ status: "running", tick_status: "active" });
-  });
-});
-
 describe("a Channel topic reads its own Channel's results and scans", () => {
   const items: Record<string, string[]> = {};
   async function collected(channel: string, title: string, at: string) {
@@ -229,7 +166,6 @@ describe("a Channel topic reads its own Channel's results and scans", () => {
     for (const channel of [ch.a, ch.b]) await db.pool.query(
       `INSERT INTO source_channel_user_subscriptions (id,space_id,source_channel_id,user_id,status,library_enabled,digest_enabled,created_at,updated_at) VALUES ($1,$2,$3,$4,'subscribed',true,true,now() - interval '1 day',now())`,
       [randomUUID(), space, channel, owner]);
-    await retireLegacyChannelSchedules(db.pool, 25);
     await collected(ch.a, "History of A", ago(600));
     await collected(ch.b, "Only B", ago(600));
   });

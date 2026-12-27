@@ -1,5 +1,6 @@
-import {readerModule} from '../src/modules/reader/index.js';
-import {PgReaderRepository,assertDocumentReadable} from '../src/modules/reader/repository.js';
+import { readerModule } from "../src/modules/reader/routeModule.js";
+import { PgReaderRepository } from "../src/modules/reader/repository.js";
+import { assertDocumentReadable } from "../src/modules/reader/documentAccess.js";
 import {listRunningProjectOperations} from '../src/modules/projects/runningOperations.js';
 import {ProjectAttentionService,registerBuiltInAttentionAdapters} from '../src/modules/projects/attentionService.js';
 import { randomUUID } from 'node:crypto';

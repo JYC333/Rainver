@@ -16,7 +16,7 @@ import { confirmAdoption, previewAdoption } from "../src/modules/informationDige
 import { RoomService } from "../src/modules/rooms/service.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { buildModuleServer } from "./support/moduleServer.js";
-import { informationDigestModule } from "../src/modules/informationDigest/index.js";
+import { informationDigestModule } from "../src/modules/informationDigest/routeModule.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 

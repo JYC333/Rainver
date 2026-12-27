@@ -1,5 +1,12 @@
 import { getRuntimeAdapterSpec } from "./specs.js";
 
+/** The instant a value names, without asking whether it is still ahead. */
+function resetInstant(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value < 1e12 ? value * 1000 : value
+    : typeof value === "string" && /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? Date.parse(value) : NaN;
+}
+
 /** Only formats declared by the runtime count as a reset time. Unknown prose stays unknown. */
 export function runtimeQuotaResetAt(runtimeKey: string | null, text: string | null, now: Date, timeZone?: string): string | null {
   if (!runtimeKey || !text) return null;
@@ -52,9 +59,43 @@ export function runtimeQuotaResetAt(runtimeKey: string | null, text: string | nu
 
 /** A reset must be an explicit instant within the vendor's maximum known window. */
 export function validQuotaResetAt(value: unknown, now: Date): string | null {
-  const time = typeof value === "number" && Number.isFinite(value)
-    ? value < 1e12 ? value * 1000 : value
-    : typeof value === "string" && /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? Date.parse(value) : NaN;
+  const time = resetInstant(value);
   return Number.isFinite(time) && time > now.getTime() && time < now.getTime() + 8 * 86400_000
     ? new Date(time).toISOString() : null;
+}
+
+/**
+ * The reset time a refusal named, whether it has already passed. A refusal
+ * whose window has reset no longer holds the account, so its named time must
+ * stay readable after the fact — a time already behind is what says so.
+ *
+ * `base` is the refusal's own instant, never "now": a vendor that says
+ * "resets 3pm" or "try again in 2 hours" named one moment, and reading it
+ * again later must not name another one (a clock time read against the
+ * reading's own clock is the next 3pm tomorrow, and the wait grows by a day
+ * on every pass).
+ */
+export function namedQuotaResetAt(
+  runtimeKey: string | null,
+  text: string | null,
+  failureResetsAt: unknown,
+  base: Date,
+  timeZone?: string,
+): string | null {
+  const direct = resetInstant(failureResetsAt);
+  if (Number.isFinite(direct) && Math.abs(direct - base.getTime()) <= 8 * 86400_000) return new Date(direct).toISOString();
+  if (!runtimeKey || !text) return null;
+  for (const pattern of getRuntimeAdapterSpec(runtimeKey)?.usage.quota_reset_patterns ?? []) {
+    const fields = new RegExp(pattern, "i").exec(text)?.groups;
+    if (!fields) continue;
+    if (fields.epoch) {
+      const epoch = resetInstant(Number(fields.epoch));
+      if (Number.isFinite(epoch) && Math.abs(epoch - base.getTime()) <= 8 * 86400_000) return new Date(epoch).toISOString();
+      continue;
+    }
+    // A clock time names the next such moment after the refusal, so it is
+    // always ahead of it.
+    return runtimeQuotaResetAt(runtimeKey, text, base, timeZone);
+  }
+  return null;
 }

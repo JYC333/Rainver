@@ -15,9 +15,18 @@ import { normalizeReaderDocumentBounded, type ReaderDocument, type ReaderMark, t
  * character, indentation included. The result passes through
  * the shared bounded normalizer, so anything unexpected degrades to text.
  */
-const parser = new MarkdownIt("default", { html: false, linkify: false, breaks: false });
+export function makeMarkdownReader(configure?: (parser: MarkdownIt) => void) {
+  const parser = new MarkdownIt("default", { html: false, linkify: false, breaks: false });
+  configure?.(parser);
+  return (markdown: string, resolveUrl: ResolveUrl = value => value, env = {}) => {
+    const tokens = parser.parse(markdown ?? "", env);
+    return normalizeReaderDocumentBounded({ type: "doc", content: blocksFromTokens(tokens, { index: 0, resolveUrl }, null) });
+  };
+}
 
-type Token = ReturnType<typeof parser.parse>[number];
+const parseMarkdown = makeMarkdownReader();
+
+type Token = ReturnType<MarkdownIt["parse"]>[number];
 type ResolveUrl = (value: string | null) => string | null;
 interface Cursor { index: number; resolveUrl: ResolveUrl }
 
@@ -26,8 +35,7 @@ export function markdownToReaderDocument(markdown: string): ReaderDocument {
 }
 
 export function markdownToReaderDocumentBounded(markdown: string, resolveUrl: ResolveUrl = value => value) {
-  const tokens = parser.parse(markdown ?? "", {});
-  return normalizeReaderDocumentBounded({ type: "doc", content: blocksFromTokens(tokens, { index: 0, resolveUrl }, null) });
+  return parseMarkdown(markdown, resolveUrl);
 }
 
 function blocksFromTokens(tokens: Token[], cursor: Cursor, stopType: string | null): ReaderNode[] {

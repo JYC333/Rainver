@@ -55,7 +55,7 @@ async function fixtures(page, counts, recoveryRun = failed, blockedReason = null
     if(path==='/actions/workspace.change.complete') {counts.commands=(counts.commands??0)+1;counts.commandBody=route.request().postDataJSON();data={status:'completed',data:{change_set_id:change.change_set_id,state:'ready',revision:3,integration_id:null}}}
     else if (path === '/me') data = { id: 'user-recovery', name: 'Recovery tester', email: 'recovery@example.test', default_space_id: space, instance_role: 'admin', is_instance_admin: true }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Recovery Space', type: 'personal', role: 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/projects') data = pageOf([project])
     else if (path === `/projects/${project.id}`) data = project
     else if (path === `/projects/${project.id}/overview`) data = { project, brief: null, attention: [] }
@@ -270,4 +270,86 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
    assert.deepEqual(asked,['notes.md']);assert.deepEqual(counts.writePaths.filter(p=>p!=='/me/agent-attention/views'),[]);assert.deepEqual(errors,[]);
   }finally{await context.close()}
  });
+}
+
+// The merge entry in the conversation, its details, and the same batch opened from the conversation list.
+const tick=seconds=>new Date(Date.parse(now)+seconds*1000).toISOString()
+const mergeSteps={as_of:tick(80),clicked_at:tick(0),ended_at:null,steps:[{step:'queued',started_at:tick(0),ended_at:tick(1)},{step:'prepare',started_at:tick(1),ended_at:tick(5)},{step:'verify',started_at:tick(5),ended_at:null}],
+ checks:{kinds:['test','typecheck','command'],passed:1,reused:null,running_since:tick(50)},waiting:null,recovery:null,agent_reason:null}
+const merging={...change,state:'integrating',summary:'Show the order total on the receipt.',native_integration:true,integration_id:'integration',integration_revision:4,integration_status:'verifying',attempt_id:'attempt',integration_at:tick(5),merge_progress:mergeSteps}
+const precheck={state:'conflict',source_commit:change.source_commit,target_ref:'refs/heads/dev',target_commit:'c'.repeat(40),checked_at:tick(-600),conflicted_files:['apps/web/src/modules/checkout/OrderReceiptSummary.tsx','server/src/orders/total.ts'],more_files:false,stopped_commit:'d'.repeat(40),reason:null}
+for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const width of [320,390,900,1280]){
+ test(`merge progress and early conflict check, entry and destination: ${locale}/${theme}/${width}`,async()=>{
+  const context=await browser.newContext({viewport:{width,height:900},serviceWorkers:'block'});await context.addInitScript(locale=>localStorage.setItem('rainver:locale',locale),locale)
+  const page=await context.newPage(),counts={writes:0,logins:0,writePaths:[]},errors=[];page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(e.message));
+  const en=locale==='en',name=scene=>`merge-${scene}-${locale}-${theme}-${width}`
+  try{
+   let current={...change,native_integration:true,summary:merging.summary,merge_check:precheck}
+   await fixtures(page,counts);
+   const finished=()=>({...failed,status:'succeeded',workspace_changes:[current]})
+   await page.route(`**/api/v1/runs/${failed.id}`,route=>route.fulfill({json:finished()}))
+   await page.route(`**/api/v1/sessions/${session.id}/workspace-changes**`,route=>route.fulfill({json:{items:['integrated'].includes(current.state)?[]:[{change:current,run:{id:failed.id,status:'succeeded',agent_id:agent.id}}],next_cursor:null}}))
+   const open=async()=>{await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`);if(theme==='light')await page.evaluate(()=>document.documentElement.classList.add('theme-light'))}
+   const show=async(locator,scene)=>{await locator.evaluate(e=>e.scrollIntoView({block:'center'}));await capture(page,name(scene))}
+   const expand=async line=>{if(!await line.evaluate(e=>e.open))await line.locator('summary').first().click()}
+   // Saved work beside its merge action: the conflict is known before anyone clicks.
+   await open();const saved=page.getByTestId('turn-workspace-summary').first();await saved.waitFor()
+   assert.match(await saved.innerText(),en?/conflicts with dev expected/:/预计与 dev 冲突/)
+   await page.getByRole('button',{name:en?'Merge into dev':'合并到 dev',exact:true}).waitFor()
+   await show(saved,'precheck-entry');await expand(saved)
+   assert.match(await saved.getByTestId('merge-check').innerText(),en?/not a verification/:/不是正式验证/)
+   await show(saved,'precheck-details')
+   // After the click the conversation's own line carries the merge.
+   current=merging;await open();const line=page.getByTestId('conversation-pending-work');await line.waitFor()
+   assert.match(await line.innerText(),en?/1\/3 checks · 1m/:/检查 1\/3 · 1 分/)
+   await show(line,'running-entry');await line.locator('summary').first().focus();await page.keyboard.press('Enter');assert.equal(await line.evaluate(e=>e.open),true)
+   const steps=line.getByTestId('merge-steps');assert.equal(await steps.getByRole('listitem').count(),3)
+   const before=await steps.innerText();await page.waitForFunction(({before,selector})=>document.querySelector(selector)?.innerText!==before,{before,selector:'[data-testid="conversation-pending-work"] [data-testid="merge-steps"]'})
+   await show(steps,'running-details')
+   // The open details follow the server without a reload.
+   current={...merging,merge_progress:{...mergeSteps,as_of:tick(200),waiting:{reason:'check_result',since:tick(190)},checks:{...mergeSteps.checks,running_since:null},recovery:{reason:'timed_out',times:1,at:tick(90)}}}
+   await line.getByText(en?/Asking the Host for its result/:/正在向 Host 取回结果/).waitFor();await show(steps,'recovering-details')
+   current={...merging,state:'blocked',integration_status:'failed',integration_detail:{error:'integration_verification_failed',checks:[{verifier_type:'test',status:'passed'},{verifier_type:'typecheck',status:'failed',summary:'typecheck command failed (exit 2). src/orders/total.ts(14,3): error TS2322: Type string is not assignable to type number.'},{verifier_type:'command',status:'skipped'}]},merge_progress:{...mergeSteps,as_of:tick(260),ended_at:tick(250),checks:{...mergeSteps.checks,running_since:null}}}
+   await line.getByText(en?/Check 2 \(type check\) did not pass/:/第 2 项检查（类型检查）未通过/).waitFor()
+   await page.getByRole('button',{name:en?'Merge into dev':'合并到 dev',exact:true}).waitFor();await show(steps,'failed-details')
+   // The same batch from the conversation list.
+   current=merging;await openOutputs(page,theme);const card=page.getByTestId(`workspace-changes-${failed.id}`).first();await card.getByTestId('merge-steps').waitFor();await show(card.getByTestId('merge-steps'),'running-destination')
+   current={...merging,state:'integrated',landing:'target',integration_status:'merged',cleanup_state:'cleaned',merge_progress:{...mergeSteps,as_of:tick(300),ended_at:tick(170),steps:[...mergeSteps.steps.slice(0,2),{step:'verify',started_at:tick(5),ended_at:tick(168)},{step:'publish',started_at:tick(168),ended_at:tick(170)}],checks:{...mergeSteps.checks,passed:3,reused:1,running_since:null}}}
+   await card.getByText(en?/Merge took 2m 50s/:/合并用时 2 分 50 秒/).waitFor();await show(card.getByTestId('merge-steps'),'done-destination')
+   assert.deepEqual(errors,[]);assert.deepEqual(counts.writePaths.filter(p=>p!=='/me/agent-attention/views'),[])
+  }finally{await context.close()}
+ })
+}
+
+for(const locale of ['en','zh-CN'])for(const theme of ['light','dark'])for(const width of [390,900,1280]){
+ test(`review isolated workspace folders: ${locale}/${theme}/${width}`,async()=>{
+  const context=await browser.newContext({viewport:{width,height:960},serviceWorkers:'block'})
+  await context.addInitScript(locale=>localStorage.setItem('rainver:locale',locale),locale)
+  const page=await context.newPage(),counts={writes:0,logins:0,writePaths:[]},errors=[]
+  page.setDefaultTimeout(8000);page.on('pageerror',e=>errors.push(e.message))
+  try{
+   const copy={...change,cleanup_state:'blocked',cleanup_retryable:false,inventory:{quarantined_whole:1,quarantine_review:{
+    token:'a'.repeat(64),status:'duplicate',verified_files:488,created_at:now}},integration_detail:{checkpoint_recovery:{state:'exhausted',proof_paused:true}}}
+   await fixtures(page,counts,{...failed,workspace_changes:[copy]})
+   await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`)
+   if(theme==='light')await page.evaluate(()=>document.documentElement.classList.add('theme-light'))
+   const card=await openSummary(page),en=locale==='en'
+   const inspect=container=>container.getByRole('button',{name:en?'Review old folder':'查看旧目录'})
+   await inspect(card).scrollIntoViewIfNeeded()
+   await capture(page,`folder-entry-${locale}-${theme}-${width}`)
+   await inspect(card).focus();await page.keyboard.press('Enter')
+   await card.getByRole('button',{name:en?'Clean up copy':'清理副本'}).click()
+   const confirm=card.getByRole('button',{name:en?'Delete old copy':'永久删除旧副本'})
+   await confirm.evaluate(el=>el.scrollIntoView({block:'center'}))
+   await capture(page,`folder-confirm-${locale}-${theme}-${width}`)
+   await card.getByRole('button',{name:en?'Cancel':'取消',exact:true}).first().click()
+   await openOutputs(page,theme)
+   const detail=page.getByTestId(`workspace-changes-${failed.id}`).first()
+   await inspect(detail).click()
+   await detail.getByRole('button',{name:en?'Recover separately':'单独恢复'}).click()
+   await detail.getByRole('button',{name:en?'Recover folder':'确认恢复',exact:true}).evaluate(el=>el.scrollIntoView({block:'center'}))
+   await capture(page,`folder-recovery-${locale}-${theme}-${width}`)
+   assert.deepEqual(counts.writePaths.filter(path=>path!=='/me/agent-attention/views'),[]);assert.deepEqual(errors,[])
+  }finally{await context.close()}
+ })
 }

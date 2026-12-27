@@ -12,22 +12,20 @@ if (resolveCandidates) {
   args.shift();
   const require = createRequire(resolve("packages/host-adapters/package.json"));
   for (const adapter of Object.values(catalog)) {
-    const entry = require.resolve(`${adapter.package}/dist/index.js`);
-    const manifest = JSON.parse(readFileSync(resolve(dirname(entry), "../package.json"), "utf8"));
-    adapter.version = manifest.version;
+    adapter.version = JSON.parse(readFileSync(require.resolve(`${adapter.package}/package.json`), "utf8")).version;
   }
 }
 for (const root of args.length ? args : ["packages/host-adapters", "packages/host-daemon"]) {
   const require = createRequire(resolve(root, "package.json"));
   for (const adapter of Object.values(catalog)) {
-    let entry;
-    try { entry = require.resolve(`${adapter.package}/dist/index.js`); }
+    let manifestFile;
+    try { manifestFile = require.resolve(`${adapter.package}/package.json`); }
     catch (error) {
       if (!args.length && error.code === "MODULE_NOT_FOUND") continue;
       throw error;
     }
-    const packageRoot = resolve(dirname(entry), "..");
-    const manifest = JSON.parse(readFileSync(resolve(packageRoot, "package.json"), "utf8"));
+    const packageRoot = dirname(manifestFile);
+    const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
     if (manifest.name !== adapter.package || manifest.version !== adapter.version) {
       throw new Error(`${root}: installed ${manifest.name}@${manifest.version} does not match the repository ACP release`);
     }

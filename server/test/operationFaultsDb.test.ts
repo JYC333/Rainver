@@ -13,7 +13,7 @@ import {seedSpaceOwnerProject,seedRun} from './support/domainSeeds.js';
 import {resetTables} from './support/resetTables.js';
 import {buildServerDist,until} from './support/briefingWorkerHarness.js';
 import {operationFaultProcess,holdCommitAcknowledgement} from './support/operationFaultHarness.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 import {operationRuntime} from '../src/modules/systemActions/operations/runtime.js';
 import {sessionActor} from '../src/modules/systemActions/operations/actor.js';
 import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
@@ -141,7 +141,8 @@ it('runs the pre-core server code against the additive schema and interleaves ol
   await symlink(join(root,'packages/protocol/node_modules'),join(old,'packages/protocol/node_modules'),'dir');
   const tsc=join(root,'server/node_modules/typescript/bin/tsc');
   await promisify(execFile)(process.execPath,[tsc,'-p',join(old,'packages/protocol/tsconfig.build.json')],{maxBuffer:16*1024*1024});
-  await writeFile(join(old,'server/tsconfig.compat.json'),JSON.stringify({extends:'./tsconfig.json',compilerOptions:{paths:{'@rainver/protocol':['../packages/protocol/dist/index.d.ts']}}}));
+  // Emitted, not checked: the installed dependencies' types move on from what this code was written against.
+  await writeFile(join(old,'server/tsconfig.compat.json'),JSON.stringify({extends:'./tsconfig.json',compilerOptions:{noCheck:true,paths:{'@rainver/protocol':['../packages/protocol/dist/index.d.ts']}}}));
   await promisify(execFile)(process.execPath,[tsc,'-p',join(old,'server/tsconfig.compat.json')],{maxBuffer:16*1024*1024});
   // At run time the old server also loads its own archived protocol, not the current workspace package.
   await mkdir(join(old,'server/dist/node_modules/@rainver'),{recursive:true});

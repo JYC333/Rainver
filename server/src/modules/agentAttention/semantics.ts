@@ -1,4 +1,4 @@
-import type { AgentAttentionReason, AgentAttentionRevision, AgentWorkIdentity, AgentWorkItem } from "@rainver/protocol";
+import type { AgentAttentionReason, AgentAttentionRevision, AgentWorkIdentity } from "@rainver/protocol";
 
 /** Facts loaded in batches by an owning reader, not raw user input.
  * task_ids are task_runs links; plan_task_id comes from plan_node_runs → plans.
@@ -149,6 +149,52 @@ export function supersededAgentRuns(rows: readonly (WorkRunFacts & {
   }
   return replaced;
 }
+/** What decides, beside lineage, whether a Run is current work or routine background. */
+export interface CurrentRunFacts extends WorkRunFacts {
+  retry_superseded: boolean;
+  /** Its own persisted origin is routine (Following, Gmail, scheduled, autonomous, tidying documents); never a workspace merge. */
+  routine_background?: boolean;
+  /** A product's own upkeep (a Gmail digest, a PhD search, an annotation, tidying Project documents), whichever turn set it off. */
+  domain_background?: boolean;
+  is_workspace_merge?: boolean;
+}
+
+/**
+ * Which Runs are current work: one rule for the list's members, a conversation's
+ * activity and the Runs a viewer cannot read. A Run replaced by a retry of the
+ * same work never is. A routine Run, or a background child of one, is only
+ * while it needs the viewer or belongs to a Task they can read. A missing
+ * ancestor proves nothing, so its child stays.
+ */
+export function currentRunRules<T extends CurrentRunFacts>(rows: readonly T[], viewer: {
+  /** Whether the viewer has that work; a Run whose work they do not have is its own. */
+  hasWork: (run: T, identity: AgentWorkIdentity) => boolean;
+  needsViewer: (run: T) => boolean;
+}) {
+  const byId = new Map(rows.map(run => [run.id, run]));
+  const runs = [...byId.values()];
+  const resolve = createAgentWorkResolver(runs);
+  const replaced = supersededAgentRuns(runs, resolve);
+  const identity = (run: T): AgentWorkIdentity | null => {
+    const work = resolve(run.id);
+    // A product's upkeep is no step of the Task whose Run only set it off, and its answer is not that Task's result.
+    const setOff = work?.kind === "task" && run.domain_background && !run.task_ids?.length && !run.plan_task_id && !run.contract_task_id;
+    return !work || viewer.hasWork(run, work) && !setOff ? work : { kind: "run", source_id: run.id };
+  };
+  const routine = (run: T) => {
+    if (run.routine_background) return true;
+    if (run.is_workspace_merge || !["job", "delegation", "continuation"].includes(run.trigger_origin ?? "")) return false;
+    return [run.root_run_id, run.parent_run_id, run.cause_run_id].some(id => {
+      const ancestor = id ? byId.get(id) : undefined;
+      return ancestor?.space_id === run.space_id && ancestor.routine_background;
+    });
+  };
+  /** Routine whatever it currently waits for, so seeing its reply never says the person's own ones were seen. */
+  const background = (run: T) => routine(run) && identity(run)?.kind !== "task";
+  /** History only: the current list, its badges and its activity leave it out, and history calls none of it unread. */
+  const quiet = (run: T) => background(run) && (replaced.has(run.id) || !viewer.needsViewer(run));
+  return { runs, byId, replaced, identity, background, quiet, current: (run: T) => !replaced.has(run.id) && !quiet(run) };
+}
 export function reasonNeedsUser(reason: AgentAttentionReason, userId: string): boolean {
   return reason.kind !== "resource" && reason.responsible.kind === "user" && reason.responsible.id === userId;
 }
@@ -169,25 +215,6 @@ export function isMine(input: {
   return input.owner_user_ids.includes(input.viewer_user_id) || input.instructed_by_user_ids.includes(input.viewer_user_id) || input.responsible.kind === "user" && input.responsible.id === input.viewer_user_id || input.reasons.some(reason => reasonNeedsUser(reason, input.viewer_user_id));
 }
 
-/** Presentation only: Run/Turn/Task axes supplied by their owning readers. */
-export function attentionGroup(input: {
-  viewer_user_id: string;
-  reasons: readonly AgentAttentionReason[];
-  active: boolean;
-  /** Owning status says admitted/queued, but no member has begun executing. */
-  queued: boolean;
-  resource_wait: boolean;
-  /** Readable blocked status, including a summary-only member with withheld reason. */
-  blocked?: boolean;
-  terminal: boolean;
-  unread: boolean;
-}): AgentWorkItem["group"] {
-  if (input.reasons.some(reason => reasonNeedsUser(reason, input.viewer_user_id))) return "needs_you";
-  if (input.active) return "working";
-  if (input.queued || input.resource_wait || input.blocked || input.reasons.length > 0) return "waiting";
-  if (input.terminal && input.unread) return "recently_finished";
-  return "idle";
-}
 /** Attempt identity is part of the displayed result, not an orderable global cursor. */
 export function runResultRevision(input: {
   run_id: string;

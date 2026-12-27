@@ -1,3 +1,4 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
 import { ResumeCheckBusy } from "../src/modules/runs/resumeCheck.js";
 import { prepareHostConversationDispatch } from "../src/modules/agentGroups/service.js"
 import { seedRelevantCorpusItem } from "./support/researchSeeds.js"
@@ -12,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SystemActionId } from "@rainver/protocol";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig, runtimeConfig } from "./support/runtimeConfig.js";
 import {
   adoptLaunchContext, launchBindGuard, lockPersonalAssistant, personalHistoryWithheld, personalResumeStale, recordModelContextSources, retireStaleModelContext,
 } from "../src/modules/agents/personalModelSources.js";
@@ -468,8 +469,9 @@ describe("a personal Assistant launch records its model context only once bound 
     const before = await meta();
     let stopAsked = false;
     const hostStops: string[] = [];
+    const unconfirmed = { confirmed_exit: false, force_kill_escalated: true, released: false };
     // A Host that never answers: a stop that waited on it would stay unconfirmed.
-    const hosts = { isOnline: () => true, stopAttempt: async (_host: string, _run: string, launch: string) => { hostStops.push(launch); return false; } };
+    const hosts = { isOnline: () => true, stopAttempt: async (_host: string, _run: string, launch: string) => { hostStops.push(launch); return unconfirmed; } };
     const control = new RunExecutionControl(new PgRunRepository(db.pool), async () => HOST, undefined, hosts as never);
     const runRecord = async (run: Run) => (await new PgRunRepository(db.pool).getRun(PERSONAL, run.id))!;
 
@@ -523,7 +525,7 @@ describe("a personal Assistant launch records its model context only once bound 
     const releasing = { ...hosts, stopAttempt: async (_host: string, _run: string, launch: string) => {
       hostStops.push(launch);
       await new PgRunRepository(db.pool).releaseUnsentLaunch({ space_id: PERSONAL, run_id: late.id, launch_id: launch });
-      return false;
+      return unconfirmed;
     } };
     expect(await new RunExecutionControl(new PgRunRepository(db.pool), async () => HOST, undefined, releasing as never)
       .stop(await runRecord(late))).toMatchObject({ confirmed_exit: true });
@@ -537,15 +539,17 @@ describe("a personal Assistant launch records its model context only once bound 
     // Given back during the graceful wait: the stop is confirmed without escalating to a forced stop.
     const graceful = await personalRun();
     const gracefulBind = await bind(graceful);
-    const forced: boolean[] = [];
-    const releasedMeanwhile = { ...hosts, stopAttempt: async (_host: string, _run: string, launch: string, _ms: number, force: boolean) => {
-      forced.push(force);
-      if (!force) await new PgRunRepository(db.pool).releaseUnsentLaunch({ space_id: PERSONAL, run_id: graceful.id, launch_id: launch });
-      return false;
+    const readings: boolean[] = [];
+    const releasedMeanwhile = { ...hosts, stopAttempt: async (_host: string, _run: string, launch: string, request: { force: boolean; released: () => Promise<boolean> }) => {
+      expect(request.force).toBe(false);
+      readings.push(await request.released());
+      await new PgRunRepository(db.pool).releaseUnsentLaunch({ space_id: PERSONAL, run_id: graceful.id, launch_id: launch });
+      readings.push(await request.released());
+      return { confirmed_exit: true, force_kill_escalated: false, released: true };
     } };
     expect(await new RunExecutionControl(new PgRunRepository(db.pool), async () => HOST, undefined, releasedMeanwhile as never)
       .stop(await runRecord(graceful))).toMatchObject({ confirmed_exit: true, force_kill_escalated: false, confirmed_host_launch_id: null });
-    expect(forced).toEqual([false]);
+    expect(readings).toEqual([false, true]);
     expect(await launchOf(graceful)).toBeNull();
     expect(gracefulBind.launchId).toEqual(expect.any(String));
 
@@ -1142,7 +1146,7 @@ describe("a retained Team context rests on the Projects and Rooms read there (re
     expect(projectOnly.rooms).toEqual({});
     await retained(serializeReaderAuthority(projectOnly));
     expect(await stale()).toBe(false);
-    await new PgProjectRepository(db.pool).removeMember({ spaceId: TEAM, userId: MATE }, PROJECT, OWNER);
+    await new PgProjectRepository(db.pool).removeMember({ spaceId: TEAM, userId: MATE }, PROJECT, OWNER, endProjectDataConsents);
     expect(await bind(await personalRun(), { session: "vendor-2" })).toMatchObject({ bound: false, refusal: "model_sources_changed" });
 
     // A retained Team context recorded without its Projects and Rooms (before they were kept, malformed, the
@@ -1186,7 +1190,7 @@ describe("a retained Team context rests on the Projects and Rooms read there (re
 
     // Removed from the Project and added back: a new membership row, so a new generation; the earlier rows stay out.
     const projects = new PgProjectRepository(db.pool);
-    await projects.removeMember(mate, PROJECT, OWNER);
+    await projects.removeMember(mate, PROJECT, OWNER, endProjectDataConsents);
     await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at)
       VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), TEAM, PROJECT, OWNER]);
     expect(Object.keys((await pinReaderAuthority(db.pool, TEAM, OWNER)).projects)).toEqual([PROJECT]);
@@ -1888,7 +1892,7 @@ describe("a Host launch's resume is judged by the lease and grant that launch ac
     const { join } = await import("node:path");
     // The instance's own secrets directory, where the master key the pool key is sealed with lives.
     const home = await mkdtemp(join(tmpdir(), "proxy-send-admission-"));
-    const cfg = { ...config(), rainverHome: home };
+    const cfg = runtimeConfig({ ...config(), rainverHome: home });
     const upstream = await startMockUpstream(), moved = await startMockUpstream();
     const leases = new ProviderProxyLeaseRegistry();
     // The production Proxy: no command store, binding or transport injected — it resolves the credential from this database.

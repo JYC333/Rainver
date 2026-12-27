@@ -410,6 +410,10 @@ the screening/idea checkpoints.
 - `server/src/modules/scheduler/`
 - `apps/web/src/modules/automations/AutomationsPage.tsx`
 
+`/automations` lists the automatic work of every Space, each read and labelled on
+its own, so a slow or failing Space leaves the others. Creating asks for the Space
+first; run, pause and edit act in the Space a card is listed under.
+
 The Automation UI shows up to five Workflow Executions per card in descending
 creation time order. Each row displays its creation time, pending and total
 node counts, execution status, and **View source work** when a root Run exists.
@@ -437,7 +441,7 @@ Agents change schedules through the `schedule.*` tools
 |---|---|---|---|---|
 | `automation` | yes, any `ScheduleSpec`; manual becomes scheduled; a Project Agent task or Workflow by any of its managers, who then becomes its responsible person | yes (its managers; a non-managing admin may only pause) | yes, next run unchanged | `schedule.create_automation` creates an Agent task (`prompt`) or a Workflow Automation (`workflow.asset_key`, key or exact name, among the Space's/system's, the bound Project's and, where only the person reads, their own for a personal Automation; the service pins the approved version and runs its preflight). Members below admin keep the policy's limit (Project-bound Agent tasks and Workflows) and are told so first; a Project reader who does not manage it is told who can (`schedule_not_manager`) |
 | `source_processing_rule` | yes, any `ScheduleSpec` (other trigger settings kept); manual or new-item rule becomes scheduled. A Project's rule on its own Source by any writer who manages the Source or is within its owner's offer for the rule's actions, who then becomes its responsible person (`responsible_user_id`; the creator is provenance) | yes (pause: any writer of its Project; resume: as a change, handing it over; a change or resume beyond the offer changes nothing and asks the Source owner, reported as waiting, `owner_request`) | yes (manual dispatch) for the person who starts it, under their own access; next run unchanged and it stays the responsible person's: a manual run never takes or moves the scheduled or one-time slot; the sweep claims a due slot under rule and task locks and re-checks it, so concurrent sweeps fire it once and a reschedule in between is kept | Runs the `source.processing.rule.update` / `.dispatch` steps (managed Source or offer, Project writer, monitor-parent and rule locks; a change or resume runs with an Agent the person may use: `agent_id` named, else its own when usable, else the system Source processing Agent, said in the reply; a pause takes none; run now with an Agent the person cannot use is refused with `schedule_agent_unusable`; beyond the offer the choice is frozen in the owner's request and rechecked at approval). Shared kind since ADR 0039 §1: where others read, only the conversation's Project's rules on its own Sources (name, state, trigger, times; never actions or settings); personal rules stay where only the person reads |
-| `gmail_application_update` | missed-mail check: any `ScheduleSpec` with any gap (also a start or end, or one check at a later time, unlike a check now), by drafting the owner's schedule-only card for a private rule (ADR 0034 §1a; nothing changes until accepted); a live rule shared with the turn's Project is changed at once by any of its editors, the owner too, within the owner's live Project consent, without reading the mailbox ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md) §2; `.project_set_schedule` is the same path for people). An ended, unreplaced shared rule whose earlier Gmail authorization was lost (`gmail_reauth_required`, within 30 days) on a reconnected mailbox is recovered by `schedule.update` with its id: when covered by a live current-generation Project offer (`project_resource_grants`), a covered Project writer (or the owner under their own live offer) creates the replacement automation at once (`rebuilt_from_digest_id` linked, old history and shared destination kept, requested `ScheduleSpec` applied, no owner re-confirmation); without a covering current-generation offer (no offer, stale-generation offer from before reconnect, expired or exceeded), a non-owner's call sends a private `project_resource_request` (`owner_request`; approval rechecks and continues automatically without switching accounts) and the owner's own turn drafts their rebuild card (`confirmation`). Covered writers see `ended` with `can_recover: true` in `monitoring.status.list`. Manually stopped, upgrade-retired and already-replaced rules are refused and never revived; disconnected/reauth/reads-off mailboxes fail accurately without requesting. After a one-time or ended rule's last check nothing is due and the mailbox is not switched back to frequent checks by itself (only a card does); a last slot reached while a check runs waits for it | pause (owner; a shared rule by any Project editor); resume under its live consent (ended rules refused) | yes (a live shared rule by any Project editor): the current catch-up slot becomes due, later slots unchanged; without a rule, one mailbox check | New mail keeps triggering it (push, other rules' mailbox checks, the watch's own renewal schedule, also after its last check); next slots shown only where the owner alone reads |
+| `gmail_application_update` | missed-mail check: any `ScheduleSpec` with any gap (also a start or end, or one check at a later time, unlike a check now), by drafting the owner's schedule-only card for a private rule (ADR 0034 §1a; nothing changes until accepted); a live Project rule (`ownership='project'`) of the turn's Project is changed at once by whoever the work authority lets manage it, without reading the mailbox; a personal rule, wherever it posts, only by its owner ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md) §2; `.project_set_schedule` is the same path for people). An ended personal rule whose earlier Gmail authorization was lost (`gmail_reauth_required`, within 30 days) stays its owner's: `schedule.update` in the owner's own turn drafts their rebuild card (`confirmation`); any other member gets `schedule_not_manager` and nothing is requested, whatever the Project offers (ADR 0040 §1). Manually stopped and already-replaced rules are refused and never revived; disconnected/reauth/reads-off mailboxes fail accurately without requesting. After a one-time or ended rule's last check nothing is due and the mailbox is not switched back to frequent checks by itself (only a card does); a last slot reached while a check runs waits for it | pause (a personal rule's owner; a Project rule's managers); resume under its live consent (ended rules refused) | yes (a personal rule by its owner; a live Project rule by its managers): the current catch-up slot becomes due, later slots unchanged; without a rule, one mailbox check | New mail keeps triggering it (push, other rules' mailbox checks, the watch's own renewal schedule, also after its last check); next slots shown only where the owner alone reads |
 | `gmail_digest` | scheduled summary: any `ScheduleSpec` with any gap (every 17 minutes as well as monthly), a start or end, or one delivery at a later time after which nothing is due (one plain daily time stays its daily time), in place without a card; a card can also be drafted with a rule | yes (owner) | yes: one extra delivery of the mail since the previous one (`run_requested_at`, cleared only when a delivery covering it is delivered, so a failed one is retried after its backoff even with no slot left); next slot unchanged | A matching-mail summary follows its monitor (no clock); consecutive windows start at `covered_until`, so slots never repeat or skip mail. An interval given without a zone keeps the summary's zone. A new time or a request now keeps only the hard cooldown (15 min after the last failure) of an earlier failure's backoff; a busy-conversation wait and the mailbox's own pacing and quota stay |
 | `gmail_mailbox` | no — derived | no | no | No clock of its own: checks follow the monitors, summaries and application updates that use it; one mailbox serves them all and is not slowed or sped per item |
 | `gmail_monitor` | no — event-triggered | yes (owner, `setGmailMonitorStatusIn`) | no — event-triggered | Reminds when matching mail arrives |
@@ -463,12 +467,12 @@ ambiguous request asks. Per kind, as implemented now:
 |---|---|---|---|
 | `automation` | yes (no uniqueness) | its id | — |
 | `gmail_digest` | yes, also identical (migration `0052_gmail_independent_digests`) | its id; propose tools take `digest_id` / `create_new`, naming none while some exist asks with candidates; consent per task (`plugin_data_grants.subject_id`) | — |
-| `gmail_application_update` | yes, also identical, for the same mailbox and Project | as `gmail_digest`; facts deduplicated by business effect across them | one mailbox ↔ one Project pairing kept (`gmail_application_mailbox_conflict`): a mailbox updates one Project and a Project's updates come from one mailbox (cross-project isolation) |
+| `gmail_application_update` | yes, also identical, for the same mailbox and Project | as `gmail_digest`; facts deduplicated by business effect across them | mailboxes and Projects pair many-to-many (ADR 0040 §2); each rule is isolated to its own Project and consent |
 | `gmail_monitor` | yes, also identical when asked explicitly (`source.gmail.monitor.propose` `create_new`) | its id | without `create_new` an identical monitor of the owner is kept or resumed on its card (`identicalGmailMonitor`); at most `rulesPerConnection` per mailbox |
 | `source_channel` | yes, with different queries | its id | an identical query on the same connection is one shared collection (`uq_source_channels_active_fingerprint`), by design the shared fetch unit |
 | `source_processing_rule` | yes, also with the same name and configuration (migration `0055_source_processing_rules_independent` drops `uq_source_post_processing_rules_active_name`) | its id (`rule_id`; a create always creates, a retry with its idempotency key returns the same rule) | — |
 | `source_goal` | yes, also several confirmed topics on one Channel, each with its own tick, cursor, limits and pause; they share the Channel's fetch unit (items once, each topic its own link; the account's request quota) | its id; a retried creation is idempotent (`uq_source_goal_creation`) | Project monitoring of a Channel a topic follows stays paused (`assertMonitoringOwnsSource`) |
-| `project_monitoring` | yes, also identical when asked (migration `0056_project_independent_monitorings`, a `project_information_monitorings` row each, versions keyed by monitoring) | its id (`monitoring_id`; propose takes `monitoring_id` / `create_new`, naming none while several exist drafts nothing and returns content-free candidates, `MonitoringTargetChoice`); the Project id names its only one in status and schedule control | one daily total per Project shared by all its monitorings (never raised by adding one), one Project digest, items deduplicated by Source item across them; all monitorings of a Project share one day boundary (`timezone`) and digest time (`assertProjectMonitoringClock`), while each collection rule keeps its own zone (one on Tokyo time, another on New York time); no create form in the UI (a new one is drafted from the conversation) |
+| `project_monitoring` | yes, also identical when asked (migration `0056_project_independent_monitorings`, a `project_information_monitorings` row each, versions keyed by monitoring) | its id (`monitoring_id`; propose takes `monitoring_id` / `create_new`, naming none while several exist drafts nothing and returns content-free candidates, `MonitoringTargetChoice`); status, schedule control and the work authority take the monitoring id only (a Project id is `schedule_target_not_found`) | one daily total per Project shared by all its monitorings (never raised by adding one), one Project digest, items deduplicated by Source item across them; all monitorings of a Project share one day boundary (`timezone`) and digest time (`assertProjectMonitoringClock`), while each collection rule keeps its own zone (one on Tokyo time, another on New York time); no create form in the UI (a new one is drafted from the conversation) |
 | `phd_opportunity_search` | yes, also identical, per person and Project (`opportunity_schedule.confirm` / `configure` `create_new`; further searches keyed `[project, user, id]`) | its id (`search_id`, the status list's id); naming none while several exist asks with candidates (`opportunity_search_ambiguous`) | opportunities deduplicated by business key across them; the plugin has no Project run budget of its own |
 | `daily_capture_report` | no: one per person (personal kind) | the person | personal by definition |
 | `phd_reminders`, `gmail_mailbox` | derived | — | no task of their own |
@@ -482,9 +486,8 @@ A Project keeps any number of independent monitorings
 `0056_project_independent_monitorings` turned each Project's live pointer into
 its first monitoring, re-keyed its `project_information_monitoring` task and
 live operation keys to the monitoring, and dropped the Project's
-`active_information_monitoring_version_id` / `information_monitoring_paused`.
-A configuration retired by `0049` stays history (its version has no monitoring)
-and never runs again; nothing reads the old Project columns.
+`active_information_monitoring_version_id` / `information_monitoring_paused`;
+nothing reads the old Project columns.
 
 - Target: `resolveMonitoringTarget` (`projects/monitoring/monitorings.ts`).
   `create_new` always drafts another one, identical ones too; `monitoring_id`
@@ -498,6 +501,15 @@ and never runs again; nothing reads the old Project columns.
   are `information_monitoring:<monitoring>:<key>`, the session lock is per
   monitoring; each has its own slots, pause/resume, check now and audit, and
   monitorings due at one slot each run once even under concurrent sweeps.
+- Execution basis (ADR 0040, `monitoringExecutionBasis` in
+  `projects/monitoring/budget.ts`): read live when a collection starts, at every
+  dispatch and again at the seal: its Project active, the monitoring not paused,
+  and its responsible person now (its schedule's person, who last set it up or
+  turned it on) still writing the Project and standing on the Source as its
+  manager or within its owner's offer. The collection runs as that person; who
+  started the operation is provenance (a handover mid-run continues as the new
+  person). A refusal at the seal (archived, paused, person gone) delivers no
+  recommendation and ends the run with the reason.
 - Budget: one ledger per Project and local day, bounded by the lowest daily
   limits among its confirmed monitorings (`projectDailyLimits`), so adding one
   never raises the total; one day boundary (`timezone`) and digest time per
@@ -510,8 +522,9 @@ and never runs again; nothing reads the old Project columns.
   delivered again); the Project digest reads every confirmed monitoring and
   reports `analysis_pending` while another one still runs in its window.
 - Status and schedule control: one status item per monitoring (id = the
-  monitoring, titled "N of M" when there are several); a Project id names its
-  only monitoring and is `schedule_target_ambiguous` (409) with several.
+  monitoring, titled "N of M" when there are several); schedule control and
+  the work authority address a monitoring by that id only (a Project id is
+  `schedule_target_not_found`).
 - Topic takeover (`sources/goals/{compatibility,transferState}.ts`) pauses and
   snapshots every monitoring of the Project on that Channel; resume stays
   refused while the topic follows it.
@@ -520,7 +533,6 @@ and never runs again; nothing reads the old Project columns.
   recovers only that one.
 
 Evidence: `server/test/projectMonitoringIndependentDb.test.ts`,
-`server/test/upgradeRetirementDb.test.ts` (0049 then 0056),
 `apps/web/src/__tests__/project-monitoring.browser.mjs`.
 
 ### Shortest intervals and their basis
@@ -572,53 +584,163 @@ can update `automation`, `gmail_digest`, `source_channel`,
 commit, `scheduleRequestAfterCommit`); and run those once. Project monitoring and Gmail
 application updates are the Project's and are changed directly there.
 
-## One-time retirement of pre-upgrade task configuration
+## Automation center (ADR 0040)
 
-[ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md) §4
-(owner decision, option A). Migration `0049_retire_legacy_user_automations`
-is maintenance-only (`-- rainver:maintenance`): `start.sh --prod --maintenance`
-waits for Runs, stops the old Server, takes the pre-migration dump and applies
-it only after the dump succeeded. One PL/pgSQL block, in the migration's
-transaction, retires per category and records the counts in
-`upgrade_retirement_runs` (key `project_collaboration_2026_12`); when that row
-exists the block returns at once, so a repeated run never touches a task
-created after the upgrade.
+`/automations` opens with `WorkCenter`: every recurring item of the 12 kinds the
+person reads (`monitoring.status.mine`, all Projects), filterable as all /
+Project / personal, or scoped to one Project (`/automations?project=<id>`). A
+Project's **Automations** tab (`/projects/:projectId/automations`, `ProjectAutomations`) is the same
+page fixed to that Project: it asks the server for that Project's items and Automations only,
+drops any other row, offers no wider list, binds what is created there to the Project, leaves out
+Space-wide targets and rebinding, and offers creation only to a Project writer. With nothing
+in the center it says which kinds that covers (Gmail, sources, monitoring, reports) and that
+Agent tasks and Workflows are listed below, so an empty center never contradicts the rows under it. It adds no route,
+permission or executor. Each card shows ownership,
+event or scheduled trigger, state, last and next run, verification, the failure
+next step, why something is read-only or cannot run, and the kind's limits; its
+buttons are exactly the server's `work.operations` (pause, resume, check now,
+change time), sent through `work.center.control` and followed by a reread.
+Its trigger line is the item's actual capability (`work.trigger`, computed by
+the server: a Gmail item without push is "On a schedule"; a processing rule by
+its own trigger). A running item without a next time says why (no clock: it
+runs on arrival; for a personal item, the mailbox owner alone sees its next
+missed-mail check; no time rule; its rule has no time left). A hidden rule is
+not "no rule": `work.has_schedule` tells readers a rule exists, and a Project
+rule's next missed-mail check is shown to every member who reads it. A Gmail item says how new mail actually reaches it: push live
+(`delivery: realtime`), push set up but not reaching the mailbox now (its
+regular checks find mail meanwhile), or no Gmail push on this instance.
+Creating stays on each kind's home page (Open). Failures are routed by `access/workFailureRouting.ts`
+(ADR 0040 *Implementation (stage 2)*).
 
-| Category | Effect |
-|---|---|
-| `automation` | user targets (`agent_run`, `workflow`, knowledge/context maintenance, `autonomous_tick`): deleted when no fire record, execution or tick references them; otherwise archived in place, configuration replaced by `{target_type, retired_by_upgrade}`, schedule archived. Grants revoked, queued `automation_fire` Jobs cancelled. `information_digest` and the Project Research workflow bridge are system jobs and stay. A retired Automation refuses every change and fire (409) |
-| `gmail_digest`, `gmail_application_update` | `status='ended'` (deliveries, mail ledger and shared results stay; application facts live in the package); their `daily_digest`/`rule_digest`/`application_update` consents revoked. On-demand grants and read delegations stay |
-| `gmail_monitor` | rules set `retired` in place, never deleted (a delete would cascade the match ledger): never matched, listed, reused by an identical card or resumed (`gmail_monitor_retired`, 409); matches, rule-summary items and Inbox history stay (the ledger's normal retention still applies) |
-| `gmail_mailbox` | derived; connections and sync state stay |
-| `daily_capture_report` | settings deleted (= off); its schedule row paused with its last reported day kept |
-| `phd_opportunity_search` | its scheduler row (the whole configuration) deleted; opportunities stay |
-| `phd_reminders` | unchanged: derived from item due dates and the person's own preference (deleting it would turn reminders back on) |
-| `source_processing_rule` | archived with their schedules and their queued `source_post_processing_event` Jobs (scheduled or run-once) cancelled; Project Research intake rules (`research_question_version`) and their Jobs stay |
-| `source_channel` | collection schedule removed (`manual`, no rule) and pending `connection_scan` extraction jobs `skipped` (`retired_by_upgrade`); Source backfill segments (an independent authorization) stay; the channel, its items and subscriptions stay |
-| `source_goal` | paused, `compatibility_json.retired_by_upgrade` set, tick archived; items and reads stay visible, resume refused (`source_goal_stopped`) |
-| `project_monitoring` | active version pointer cleared, schedule row deleted, queued `project_information_monitoring` Jobs cancelled; versions, operations and results stay as history |
+**Run records, verification and history** (`access/workRuns.ts`, migration
+`0029_work_run_records`). Each run of an item writes one `work_run_records` row,
+idempotent per `run_key`, keyed by the item's current configuration version
+(`access/workRunRead.ts`, `CONFIG_VERSION_SQL` per kind: what the item does, not its
+schedule, so rescheduling keeps the proof and a changed prompt, criteria or plan
+starts afresh) and by its real trigger (`scheduled`, `manual`, `push`,
+`catch_up`, `event`). A run is `started`, then finished as `wrote` (a recorded
+result: artifacts, collected items, recorded application facts, findings),
+`no_match` (the run positively checked and found nothing), `failed` (with its
+code) or `unverified` (finished without evidence either way: a proposal alone, a
+skipped round, a superseded rule). Policy allows, proposals and an older
+version's runs prove nothing; a missing record is `unverified`, never "no
+match". The card's verification reads only current-version records
+(`running`, `wrote`, `checked_no_match`, `failed`, `unverified`) and says which
+trigger proved it; a manual check proves only itself
+(`manual_check_no_schedule_proof`): it does not move the schedule nor prove
+push or the timer. The history (10 newest, redacted: times,
+trigger, outcome, failure code, whether the version is current) is shown to
+people who can manage the item. Recording never undoes the caller's work: inside
+its transaction each record runs behind a savepoint, and on a pool or an idle
+client (the heartbeats hand over a pool) each write stands by itself, a failure
+state with its routing in one transaction. `queryableState` reads which it is
+from the connection; no caller declares it and no savepoint is sent outside a
+transaction. Wired: Automations (native and Agent runs),
+Gmail rounds (application, daily, rule; an application round takes the trigger of
+the mail it processes, `gmail_digest_mail_items.found_by`: manual > catch-up >
+push > scheduled > event; migration 0030) and the missed-mail check itself
+(`catch_up_trigger`: a hand check stays requested until it finishes, then
+records `manual`; it moves no slot; a check stopped by a pause, an end, a
+revocation, a disconnect, or a version change is closed
+`unverified` by the write that stops it, `closeStoppedCatchUpRuns`, with the
+heartbeat as a backstop),
+Source processing runs, Source topic rounds, Source channel scans (backfill pages
+excluded; an HTTP status reads `source_http_<status>`), Project monitoring
+operations, daily reports (the report job; a slot every day of which was
+refused fails) and PhD searches (queued Run, saved batch, a fault of the slot).
+Gmail monitors and their mailbox record one run per sync (`gmail_sync:<lease>`,
+trigger from `sync_requested_by`: push, else the monitor's own schedule; `wrote`
+only when the sync recorded mail; a sync superseded by a reconnect, whose lease
+went, or that waits on a quota ends them `unverified`; the next claim closes a
+lost lease's runs, also one that parks the mailbox and clears that lease). A finish without a recorded start
+(`start_unrecorded`) never proves the current version; a skipped round or a
+success without an explicit zero count is `unverified`, not `no_match`; a Run
+orphaned by a restart ends its record `failed` (`automation_run_orphaned`).
+PhD reminders are derived from due dates and have no runs.
 
-Pending `schedule_request`, `gmail_digest_create`, `gmail_setup`,
-`gmail_monitor_create`, Project monitoring activation/details,
-`source_channel_activation` and `source_recipe_activation` cards are
-superseded; a superseded card is never accepted again. Foreign keys were checked:
-no step deletes a row that history or business data references (NO ACTION
-references block such deletes, so history-bearing rows are retired in place).
+**Execution gates added at the remaining entry points.** A channel scan is
+decided on its connection's real scope (`workSubjects.ts` `source_channel`: the
+connection's Project and status), so an archived Project, a creator who no
+longer reads it, or an archived or soft-deleted (`deleted_at`) connection stops
+automatic scans, and a paused connection pauses them. A queued scan refused at
+dequeue as a stop (`workRefusalIsStop`) ends `skipped` with its `work_<reason>`
+code, collects nothing, closes its run `unverified` and opens no failure, backoff
+or schedule change; a lost basis (its creator no longer reading its Project or
+Space) fails like any scan. A topic batch
+takes the `write` decision inside the shared commit (`materializeGoalBatch`,
+under its locks, after the lease check and before any item, membership or
+cursor write) for a collection, a history read and an Agent search landing
+later; the native landing decides it first, so an archive is never read as a
+revoked Source (no pause, no notice). A refused landing ends its own claim's
+collection in one transaction (topic, then binding locked) and returns its
+binding from `collecting` to `active` only when it is still that claim's
+(revision, lease); a binding changed, claimed again or stopped meanwhile is
+left as it is. A refused ordinary collection keeps its binding's state, so the
+next due round decides again. A processing rule's automatic deep analysis takes
+`execute` before it collects a batch. A personal Gmail application rule's
+missed-mail check takes `execute` before it starts (any rule of an archived
+Project likewise): only its slot moves and no run opens. A Gmail round whose
+rule's `write` is refused at settlement as a stop (`workRefusalIsStop`) fails
+its delivery with `gmail_work_<reason>` and changes nothing else (no failure
+count, pause, end or revocation; its window and mail stay for after an
+unarchive). An ended consent keeps its own refusal and path; a refusal for a
+lost basis (an offer expired or narrowed) fails like any refused delivery:
+nothing is posted, it is counted, backs off and is routed, and the next start
+waits on the basis (a Project rule pauses `waiting_on` the offer; an editor's
+resume clears that code, `projectRuleWaitCode`). A stop by the
+decision itself (`paused`, `stopped`, `project_not_active`,
+`workRefusalIsStop`) closes its run `unverified` and opens no failure; a lost
+basis is a failure.
 
-**Upgrade check.** Before: `node dist/db/migrateCli.js maintenance-pending`
-(exit 10 lists 0049). After: `SELECT applied_at, summary_json FROM
-upgrade_retirement_runs WHERE key = 'project_collaboration_2026_12'` shows the
-counts per category; `SELECT count(*) FROM automations WHERE status <> 'archived'
-AND config_json->>'target_type' IN ('agent_run','workflow')` is 0 until people
-create new ones.
+**Failure timing.** `work_failure_states` holds one row per item: the first and
+last failure and when it escalated. A failure records it (keeping the first
+time); a `wrote` or `no_match` run clears it; closing an old alert changes
+nothing. After 24 hours of continuous failure it routes once to the Project
+lead, also when the lead is a manager too (dedupe is per code, role and
+person), and also without a new attempt: the scheduler's
+`work_failure_escalation` sweep (every 15 minutes) escalates each due item in
+one transaction under the item's own lock (try-lock: an item a failure or
+clearing holds waits for the next sweep), re-reading its state there and
+routing in the same transaction, so a success that cleared it first sends no
+late alert and two sweeps escalate it once. A different code restarts the timing and
+archives the old code's alerts; a successful run clears it and archives its
+alerts, but only a run with a recorded start after the last failure (a stale
+success, or one whose start was never recorded, clears nothing). Recording and
+clearing serialize per item (a transaction-scoped advisory lock,
+`lockWorkFailureItem`), so concurrent first failures leave one state and the
+open alerts always match it. Automation failures go only through this routing: a Project
+Automation sends no `automation_fire_failed` to its creator; a personal one
+sends its owner a generic, content-free notice.
 
-**Failure and recovery.** Any failing step rolls the whole migration back
-(nothing partially retired, no marker); the maintenance path leaves the
-applications stopped with the dump kept. Fix the cause and rerun the same
-command, or restore the pre-migration dump (`ops/scripts/db/restore.sh`, see
-[COMMANDS](../COMMANDS.md)) to return to the pre-upgrade configuration.
-Changing image tags alone is not a recovery. Never run the block against a
-live instance by hand; the isolated drill is `server/test/upgradeRetirementDb.test.ts`.
+The center (`WorkCenter.tsx`) is separate from the Agent task and Workflow
+list below it (`AutomationsPage`, its own heading and empty state). A Project
+view lists only that Project's items, decided on the server
+(`monitoring.status.mine` with `scope: "project"`: collectors read within the
+Project in their query, before the bound — Source channels by their Source's
+Project, PhD searches by theirs — then each item's work subject must belong to
+it; counts are of it
+alone; a Project the person does not read is refused, never widened to the
+Space); the Space-wide view lists the person's own
+and unscoped items plus the shared Gmail rules of every Project they read
+(deduplicated, one bound, each with its Project's name; more than 200 such
+Projects is reported `truncated`). A Gmail summary or application rule is bound
+to its Project: it leaves its owner's center when they leave the Project or it
+is deleted; a private rule that concerns a Project is never listed to its other
+readers, and mailbox monitors stay the person's own. The center reads 50-item
+pages, ten at once, then offers "Load more" (a cursor returned twice ends the
+list; the cursors read are kept only with a batch that succeeded, so a retry
+after a failed page reads it again) and says which kinds the server could not
+read whole. Only people who can
+manage an item receive its stored rule and history; readers get its safe
+state, result and next time. Leaving a Project removes its items at once. The time editor starts from the item's stored rule
+(`work.schedule`, read for every reschedulable kind in `monitoringStatus/workItemAuthority.ts`
+`storedSchedule`: an Automation's or processing rule's `schedule` or legacy
+`{cron, timezone}`, a Gmail summary's or missed-mail check's rule or daily time,
+a Project monitoring's collection rule, a topic's rule or elapsed interval, a
+channel's rule or legacy UTC scan label, the daily report's, a PhD search's or
+its older daily/weekly 09:00) and keeps its kind (calendar, interval or cron),
+its other fields and its timezone. Where no rule can be read it says so and
+prefills nothing (no default time).
 
 ## Related Architecture
 

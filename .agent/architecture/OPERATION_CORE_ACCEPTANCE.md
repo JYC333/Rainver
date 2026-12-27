@@ -86,7 +86,7 @@ These are repository checks and do not establish production deployment.
 
 ## Executable matrix
 
-Run from `server/` with Node 24 and `REQUIRE_TEST_POSTGRES=true`. Use the shared
+Run from `server/` with Node 26 and `REQUIRE_TEST_POSTGRES=true`. Use the shared
 `useTestDatabase` fixture, never product connections or another test container.
 `pnpm exec vitest run test/operationFaultsDb.test.ts test/operationExecutorDb.test.ts`
 runs the new core fault/transaction cases. `buildServerDist` rebuilds actual

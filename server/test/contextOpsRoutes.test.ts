@@ -1,3 +1,4 @@
+import { fakeDbPool } from "./support/fakePool.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { getDbPool } from "../src/db/pool.js";
@@ -6,7 +7,8 @@ import { contextOpsModule } from "../src/modules/contextOps/index.js";
 import { loadConfig } from "../src/config.js";
 import { __setAuthRepositoryForTests, type AuthRepository } from "../src/modules/auth/identity.js";
 
-vi.mock("../src/db/pool.js", () => ({
+vi.mock("../src/db/pool.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/db/pool.js")>(),
   getDbPool: vi.fn(),
 }));
 
@@ -148,7 +150,7 @@ describe("Context Ops routes", () => {
   it("returns an aggregate summary for the authenticated space/user", async () => {
     __setAuthRepositoryForTests(auth());
     const db = new EmptyContextOpsDb();
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -175,7 +177,7 @@ describe("Context Ops routes", () => {
   it("rejects invalid windows before querying the read model", async () => {
     __setAuthRepositoryForTests(auth());
     const db = new EmptyContextOpsDb();
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -191,7 +193,7 @@ describe("Context Ops routes", () => {
   it("requires owner/admin or enabled member Context Ops access", async () => {
     __setAuthRepositoryForTests(auth("member"));
     const db = new EmptyContextOpsDb();
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -208,7 +210,7 @@ describe("Context Ops routes", () => {
     __setAuthRepositoryForTests(auth("member"));
     const db = new EmptyContextOpsDb();
     db.contextOpsReviewMode = "members";
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -230,7 +232,7 @@ describe("Context Ops routes", () => {
     __setAuthRepositoryForTests(auth("member"));
     const db = new EmptyContextOpsDb();
     db.contextOpsScanMode = "members";
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -248,7 +250,7 @@ describe("Context Ops routes", () => {
     __setAuthRepositoryForTests(auth("reviewer"));
     const reviewerDb = new EmptyContextOpsDb();
     reviewerDb.contextOpsReviewMode = "members";
-    vi.mocked(getDbPool).mockReturnValue(reviewerDb as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(reviewerDb));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const reviewerRes = await app.inject({
@@ -262,7 +264,7 @@ describe("Context Ops routes", () => {
     __setAuthRepositoryForTests(auth("guest"));
     const guestDb = new EmptyContextOpsDb();
     guestDb.contextOpsReviewMode = "members";
-    vi.mocked(getDbPool).mockReturnValue(guestDb as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(guestDb));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const guestRes = await app.inject({
@@ -275,7 +277,7 @@ describe("Context Ops routes", () => {
   it("serves a drill-down section for an authorized operator", async () => {
     __setAuthRepositoryForTests(auth("admin"));
     const db = new EmptyContextOpsDb();
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -296,7 +298,7 @@ describe("Context Ops routes", () => {
   it("serves the embedding backlog drill-down section for an authorized operator", async () => {
     __setAuthRepositoryForTests(auth("admin"));
     const db = new EmptyContextOpsDb();
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -317,7 +319,7 @@ describe("Context Ops routes", () => {
   it("rejects an unknown drill-down section before querying", async () => {
     __setAuthRepositoryForTests(auth("admin"));
     const db = new EmptyContextOpsDb();
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -332,7 +334,7 @@ describe("Context Ops routes", () => {
   it("denies drill-down to members without Context Ops access", async () => {
     __setAuthRepositoryForTests(auth("member"));
     const db = new EmptyContextOpsDb();
-    vi.mocked(getDbPool).mockReturnValue(db as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(db));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const res = await app.inject({
@@ -347,7 +349,7 @@ describe("Context Ops routes", () => {
     __setAuthRepositoryForTests(auth("admin"));
     const adminDb = new EmptyContextOpsDb();
     adminDb.contextOpsReviewMode = "admins";
-    vi.mocked(getDbPool).mockReturnValue(adminDb as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(adminDb));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const adminRes = await app.inject({
@@ -361,7 +363,7 @@ describe("Context Ops routes", () => {
     __setAuthRepositoryForTests(auth("member"));
     const memberDb = new EmptyContextOpsDb();
     memberDb.contextOpsReviewMode = "admins";
-    vi.mocked(getDbPool).mockReturnValue(memberDb as never);
+    vi.mocked(getDbPool).mockReturnValue(fakeDbPool(memberDb));
     app = buildModuleServer(config(), [contextOpsModule]);
 
     const memberRes = await app.inject({

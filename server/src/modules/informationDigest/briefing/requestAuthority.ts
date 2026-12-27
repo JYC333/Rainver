@@ -5,7 +5,7 @@ import {personalBriefingScope} from './personalScope.js';
 import {comparisonClosure,inputDeps,type ComparisonEntry} from './authorization.js';
 import {PgBriefingRepository} from './repository.js';
 import {selectExecution,type BriefingExecution} from './execution.js';
-import {canonical} from '../../systemActions/operations/repository.js';
+import { canonical } from "../../systemActions/operations/requestIdentity.js";
 
 /** Authority-free scope discovery precedes the shared Project/person/Space/
  * Folder/Source lock phases. Include old comparison/carry dependencies, not

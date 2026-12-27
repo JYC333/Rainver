@@ -3,13 +3,14 @@ import type {ServerConfig} from '../../config.js';
 import {type Queryable} from '../routeUtils/common.js';
 import {contentReadSql} from '../access/contentAccessSql.js';
 import {isSpaceOwnerOrAdmin} from '../access/roles.js';
-import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
+import {assertProjectWriter,assertProjectWriterForMutation,ProjectArchivedMutationError} from '../projects/access.js';
 import {RunBudgetExceededError,RunBudgetSourceReferenceError} from '../runs/budgetEnforcement.js';
 import {RunCreateValidationError} from '../runs/runRepositoryTypes.js';
-import {OperationError,hidden,markedRefusal} from '../systemActions/operations/errors.js';
+import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {PlanControlError} from './controlErrors.js';
 import {PgPlanRepository} from './repository.js';
+import { lockActiveProjectForOperation } from '../projects/operationPlacement.js';
 
 type Id='plan.execute'|'plan.reconcile';
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
@@ -24,8 +25,7 @@ async function readablePlan(db:Queryable,a:OperationActor,planId:string){
 async function projectGate(db:Queryable,a:OperationActor,projectId:string){
   const p=person(a);
   await assertProjectWriter(db,p.spaceId,projectId,p.userId,{allowArchived:true});
-  try{await lockActiveProjectForMutation(db,p.spaceId,projectId);}
-  catch(e){if(e instanceof ProjectArchivedMutationError)throw new OperationError('operation_conflict',409,false,'plans');throw e;}
+  await lockActiveProjectForOperation(db,p.spaceId,projectId,'plans');
   await assertProjectWriterForMutation(db,p.spaceId,projectId,p.userId);
 }
 function classify(e:unknown){

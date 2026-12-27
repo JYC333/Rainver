@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AgentAttentionResultPage, AgentAttentionRun } from '@rainver/protocol'
-import { runsApi } from '../../api/client'
-import type { Run } from '../../types/api'
 import { Button } from '../../components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../components/ui/dialog'
 import { useAppTranslation } from '../../i18n'
@@ -11,8 +9,11 @@ import { useSpace } from '../../contexts/SpaceContext'
 import { RunPluginDataPanel } from '../runs/RunPluginDataPanel'
 import { WorkOptions } from '../runs/WorkOptions'
 import { WorkOutputs } from '../runs/WorkOutputs'
+import { useListedRuns, useRunAccess, useShownRun, useShownRuns, type RunListing } from '../runs/shownRuns'
 import { WorkspaceChangesCard } from '../runs/WorkspaceChangesCard'
 import { workspaceEnabled } from '../runs/useRunWorkspaceChanges'
+import { listedRuns } from './listedRuns'
+import { nextOrder } from './localActivity'
 import { failureKind } from './useAgentWorkList'
 
 /** Results per server page. */
@@ -53,10 +54,14 @@ export function ResultsDrawer({ open, onOpenChange, title, source }: {
 }
 
 type ResultsState = { runs: AgentAttentionRun[]; cursor: string | null; loaded: boolean; loading: boolean; error: string | null }
+const UNREAD: ResultsState = { runs: [], cursor: null, loaded: false, loading: false, error: null }
 
 function RunResults({ source }: { source: ResultsSource }) {
   const { t } = useAppTranslation()
-  const [state, setState] = useState<ResultsState>({ runs: [], cursor: null, loaded: false, loading: false, error: null })
+  const scope = useConversationScope()
+  const [state, setState] = useState(UNREAD)
+  const [listings, setListings] = useState<readonly RunListing[]>([])
+  useListedRuns(useShownRuns(scope), listings)
   const [presence, setPresence] = useState<Record<string, boolean>>({})
   const reportPresence = useCallback((runId: string, present: boolean) => setPresence(current => current[runId] === present ? current : { ...current, [runId]: present }), [])
   const busy = useRef<AbortController | null>(null)
@@ -66,10 +71,12 @@ function RunResults({ source }: { source: ResultsSource }) {
     // One page request at a time: a second Load more is ignored until it settles.
     if (busy.current) return
     const controller = new AbortController()
+    const asked = nextOrder()
     busy.current = controller
     setState(value => ({ ...value, loading: true, error: null }))
     loadRef.current(cursor, controller.signal).then(page => {
       if (controller.signal.aborted) return
+      setListings([listedRuns(page, asked)])
       setState(value => {
         const seen = new Set(value.runs.map(run => run.run_id))
         return { runs: [...value.runs, ...page.runs.filter(run => !seen.has(run.run_id))], cursor: page.next_cursor, loaded: true, loading: false, error: null }
@@ -78,13 +85,15 @@ function RunResults({ source }: { source: ResultsSource }) {
       if (controller.signal.aborted) return
       const kind = failureKind(cause)
       // A refusal removes what was read under the old access.
-      setState(value => kind === 'denied' ? { runs: [], cursor: null, loaded: false, loading: false, error: kind } : { ...value, loading: false, error: kind })
+      setState(value => kind === 'denied' ? { ...UNREAD, error: kind } : { ...value, loading: false, error: kind })
     }).finally(() => { if (busy.current === controller) busy.current = null })
   }, [])
+  // Every page belongs to the access it was read with: another starts again from the first.
   useEffect(() => {
+    setState(UNREAD)
     read(null)
     return () => { busy.current?.abort(); busy.current = null }
-  }, [read])
+  }, [read, scope])
   // The current work is the newest of the conversation's own, not a helper it
   // delegated to; one page can be all helpers, so the search goes on.
   const own = state.runs.find(run => !run.delegation_id && !run.retry_superseded)
@@ -116,18 +125,24 @@ function WorkResult({ summary, current, onPresence }: { summary: AgentAttentionR
   const scope = useConversationScope()
   const { userId } = useSpace()
   const { t } = useAppTranslation()
-  const [run, setRun] = useState<Run | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  // The page's own Run (`ShownRuns`): one it was refused is neither shown nor asked for here, and one it may ask for again is.
+  const runs = useShownRuns(scope)
+  const run = useShownRun(runs, summary.run_id)
+  const access = useRunAccess(runs, summary.run_id)
+  const [failure, setFailure] = useState<string | null>(null)
+  const error = access ? failure : 'denied'
   // Unknown until read, so a part still loading is never said to have left nothing.
   const [outputs, setOutputs] = useState<boolean | null>(null)
   const [changes, setChanges] = useState(true)
   const [reads, setReads] = useState(false)
   useEffect(() => {
+    if (!access) return
     let active = true
-    void runsApi.get(summary.run_id, scope).then(value => { if (active) { setRun(value); setError(null) } })
-      .catch(cause => { if (active) setError(failureKind(cause)) })
+    setFailure(null)
+    setOutputs(null)
+    void runs.read(summary.run_id, scope).catch(cause => { if (active && !scope.signal?.aborted) setFailure(failureKind(cause)) })
     return () => { active = false }
-  }, [summary.run_id, scope])
+  }, [runs, summary.run_id, scope, access])
   const loading = !error && (!run || outputs === null)
   const present = loading || Boolean(error) || outputs === true || reads || Boolean(run && workspaceEnabled(run) && changes)
   useEffect(() => onPresence(summary.run_id, present), [onPresence, summary.run_id, present])

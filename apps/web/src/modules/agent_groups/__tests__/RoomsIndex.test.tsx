@@ -5,8 +5,9 @@ import { RoomsIndex } from '../RoomsIndex'
 import { projectsApi } from '../../../api/client'
 import type { ProjectRoomSummary, Room } from '../../../types/api'
 
-vi.mock('../../../api/client', () => ({
-  projectsApi: { rooms: vi.fn(), conversations: vi.fn() },
+vi.mock('../../../api/client', async () => ({
+  ...await import('../../../test/apiClientMock'),
+  projectsApi: { rooms: vi.fn(), conversations: vi.fn(), streamUpdates: vi.fn(() => new Promise<void>(() => {})) },
 }))
 vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({ activeSpaceId: 'space-1', userId: 'user-1' }),

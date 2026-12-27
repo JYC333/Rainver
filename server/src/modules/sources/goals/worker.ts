@@ -8,7 +8,7 @@ import {createHash} from 'node:crypto';
 import {JobDeferredError} from '../../jobs/handlerRegistry.js';
 import {enqueueGoalCollection} from './collectionQueue.js';
 import {dispatchChannelTopic} from './channelTopics.js';
-import {channelTopicSql,isChannelTopic,retireLegacyChannelSchedules} from '../sourceConnectionScheduler.js';
+import {channelTopicSql,isChannelTopic} from '../sourceConnectionScheduler.js';
 import {recoverGoalWatermark} from './watermark.js';
 import {MaterialItemProcessingService} from '../materialProcessing/items.js';
 import {NativeSearchPending} from './nativeSearch.js';
@@ -44,8 +44,6 @@ export async function enqueueDueSourceGoals(db:Pool,config:ServerConfig){
  // still settle their own completion immediately; this pass recovers crashes,
  // expired deadlines and interrupted materialization without a page read.
  const recoveryFailures:unknown[]=[];
- // Stock migration of the retired per-Channel scan schedules onto channel topic ticks, bounded per pass.
- try{await retireLegacyChannelSchedules(db,25);}catch(error){recoveryFailures.push(error);}
  const pending=await db.query<{goal_id:string}>(`SELECT goal_id FROM source_goal_runs WHERE status IN ('queued','accepted','materializing') AND result_json ? 'native_run_id' GROUP BY goal_id ORDER BY min(started_at),goal_id LIMIT 25`);
  for(const {goal_id} of pending.rows)try{await reconcileNativeSearch(db,config,goal_id);}catch(error){recoveryFailures.push(error);}
 
@@ -104,6 +102,9 @@ export async function enqueueDueSourceGoals(db:Pool,config:ServerConfig){
 }
 export async function runSourceGoalTick(db:Pool,config:ServerConfig,goalId:string,spaceId:string,executor:GoalExecutionPort=new SourceGoalExecutor(db,config),expectedVersionId?:string,roundId?:string,readingDay?:EditionDay){
  const gr=await db.query<GoalRow>('SELECT * FROM source_goals WHERE id=$1 AND space_id=$2',[goalId,spaceId]);let g=gr.rows[0];if(!g || g.status!=='running')return {status:'stopped'};
+ // The work decision as the work itself (ADR 0040): its status, its Project and its owner's live standing, read now.
+ const {workCapabilityRefusal,workRefusalCode}=await import('../../access/workSubjects.js');const {WorkAuthorityRefusal}=await import('../../access/workAuthority.js');
+ const refusedAtStart=await workCapabilityRefusal(db,'source_goal',spaceId,goalId,'execute');if(refusedAtStart)return {status:'refused',error:workRefusalCode(refusedAtStart)};
  if(expectedVersionId!==undefined&&g.active_version_id!==expectedVersionId)return {status:'superseded'};
  readingDay??=await readingDayForRun(db,g,roundId);
  await reconcileNativeSearch(db,config,goalId);
@@ -122,6 +123,12 @@ export async function runSourceGoalTick(db:Pool,config:ServerConfig,goalId:strin
  if(roundId&&!targets)return {status:'superseded'};
  let waitingRecovery=false;
  const results=[];
+ // What started this collection (ADR 0040 run records): a person's check now opens a `manual:` round; any other is its schedule.
+ const slot=roundId?(await db.query<{slot_key:string}>('SELECT slot_key FROM project_reading_rounds WHERE id=$1 AND space_id=$2',[roundId,spaceId])).rows[0]?.slot_key:null;
+ const trigger=slot?.startsWith('manual:')?'manual' as const:'scheduled' as const;
+ const {recordWorkRunStarted,recordWorkRunFinished}=await import('../../access/workRuns.js');
+ const goalVersion=String(g.active_version_id??g.current_version_id??g.id);
+ const finishRun=(runId:string,outcome:'wrote'|'no_match'|'failed'|'unverified',code:string|null)=>recordWorkRunFinished(db,{spaceId,category:'source_goal',itemId:goalId,configVersion:goalVersion,trigger,runKey:`source_goal_run:${runId}`,outcome,failureCode:code});
  for(const b of rows.rows){
   const target=targets?.find(t=>t.binding_id===b.id&&t.revision===b.revision);if(targets&&!target)continue;
   const old=target?(await db.query<{status:string}>("SELECT status FROM source_goal_runs WHERE id=$1",[target.audit_id])).rows[0]:null;
@@ -133,6 +140,7 @@ export async function runSourceGoalTick(db:Pool,config:ServerConfig,goalId:strin
   if(old&&roundId&&target){const next=await withDbTransaction(db,tx=>retryThemeCollectionTarget(tx,roundId,b.id,target.audit_id));if(!next){await db.query("UPDATE source_goal_runs SET status='interrupted',ended_at=now(),result_json=COALESCE(result_json,'{}'::jsonb)||'{\"error\":\"source_collection_recovery_exhausted\"}'::jsonb WHERE id=$1 AND status='running'",[target.audit_id]);await db.query('UPDATE source_goal_bindings SET lease_token=NULL,lease_until=NULL WHERE id=$1 AND lease_token=$2',[b.id,token]);continue;}runId=next;}
   await db.query(`UPDATE source_goal_runs SET status='interrupted',ended_at=now() WHERE binding_id=$1 AND status='running'`,[b.id]);
   await db.query(`INSERT INTO source_goal_runs(id,space_id,goal_id,binding_id,version_id,status,reading_date,reading_timezone) VALUES($1,$2,$3,$4,$5,'running',$6::date,$7)`,[runId,spaceId,goalId,b.id,g.active_version_id,readingDay?.date??null,readingDay?.timezone??null]);
+  await recordWorkRunStarted(db,{spaceId,category:'source_goal',itemId:goalId,configVersion:goalVersion,trigger,runKey:`source_goal_run:${runId}`,runId:null});
   let committed=false;
   let phase:'authorization'|'execution'|'materialization'='authorization';
   try{
@@ -146,16 +154,22 @@ export async function runSourceGoalTick(db:Pool,config:ServerConfig,goalId:strin
    let run;try{run=await selectGoalResult(db,g,b.spec_json,{...b.cursor_json,__goal_history:false},rawRun);}catch(e){await rawRun.cleanup();throw e;}
    try{
     const valid=validateGoalSample(run.output,{allowUndated:run.source_kind==='search',budget:g.budget_json,...g.intent_json,allowEmpty:true});if(!valid.ok)throw new Error('source_parser_validation_failed');
+    // Before its write the decision is taken again inside the shared commit (`materializeGoalBatch`, under its locks), so a
+    // handover, pause, archive or revocation during the collection writes nothing; its refusal is handled below.
     phase='materialization';const materialized=await materializeGoalBatch(db,config,g,b,token,runId,{...run,output:valid.output});committed=true;
     await db.query(`UPDATE source_goal_runs SET status=$3,result_json=$2,ended_at=now() WHERE id=$1`,[runId,{validation:publicGoalValidation(valid),selection:run.selection,...materialized,cursor:materialized.cursor},valid.count?'succeeded':'insufficient']);
+    // New items it kept are what it wrote; a collection that found nothing valid to keep is a real "no match".
+    await finishRun(runId,Number((materialized as {goal_items_new?:unknown}).goal_items_new??valid.count)>0?'wrote':'no_match',null);
     try{await recoverGoalGap(db,config,g,{...b,cursor_json:materialized.cursor},token,runId,executor);}catch{results.push({binding_id:b.id,status:valid.count?'succeeded':'insufficient',history_error:'source_backfill_failed'});continue;}
     results.push({binding_id:b.id,status:'succeeded'});
     await clearSourceStopped(db,spaceId,goalId,b.spec_json.source_connection_id);
    }finally{await run.cleanup();}
   }catch(error){
    if(error instanceof NativeSearchPending){results.push({binding_id:b.id,status:'queued',run_id:error.runId});continue;}
+   // A refused decision is a wait on the work's basis, not a fault of the Source: the binding keeps its state.
+   if(error instanceof WorkAuthorityRefusal){const code=workRefusalCode(error);const stop=(await import('../../access/workSubjects.js')).workRefusalIsStop(error);await db.query(`UPDATE source_goal_runs SET status='failed',result_json=$2,ended_at=now() WHERE id=$1`,[runId,{error:code}]);await finishRun(runId,stop?'unverified':'failed',stop?null:code);results.push({binding_id:b.id,status:'failed',error:code});continue;}
    // An offer's daily cap only defers the collection (below), for an Agent search too; its other refusals pause it.
-   if(b.spec_json.implementation.kind==='agent_search'&&!(error instanceof Error&&error.message==='source_grant_daily_limit')){const code=nativeRefusalCode(error);await db.query(`UPDATE source_goal_runs SET status='failed',result_json=$2,ended_at=now() WHERE id=$1`,[runId,{error:code}]);await db.query(`UPDATE source_goal_bindings SET status='paused',retry_at=NULL,fixture_json=fixture_json||$2::jsonb WHERE id=$1 AND lease_token=$3`,[b.id,{collection_error:code},token]);results.push({binding_id:b.id,status:'failed',error:code});await notifySourceStopped(db,g,b.spec_json.source_connection_id,code);continue;}
+   if(b.spec_json.implementation.kind==='agent_search'&&!(error instanceof Error&&error.message==='source_grant_daily_limit')){const code=nativeRefusalCode(error);await db.query(`UPDATE source_goal_runs SET status='failed',result_json=$2,ended_at=now() WHERE id=$1`,[runId,{error:code}]);await finishRun(runId,'failed',code);await db.query(`UPDATE source_goal_bindings SET status='paused',retry_at=NULL,fixture_json=fixture_json||$2::jsonb WHERE id=$1 AND lease_token=$3`,[b.id,{collection_error:code},token]);results.push({binding_id:b.id,status:'failed',error:code});await notifySourceStopped(db,g,b.spec_json.source_connection_id,code);continue;}
    if(committed){results.push({binding_id:b.id,status:'succeeded',history_error:'source_backfill_failed'});continue;}
    const code=error instanceof HttpError?[403,404,409].includes(error.statusCode)?'source_authority_revoked':error.statusCode===429?'source_quota_exhausted':'source_contract_refused':error instanceof Error && /^source_[a-z_]+$/.test(error.message)?error.message:phase==='execution'?'source_execution_failed':phase==='authorization'?'source_authority_revoked':'source_materialization_failed';
    const retryAt=(error as {retryAt?:string}).retryAt;
@@ -166,7 +180,7 @@ export async function runSourceGoalTick(db:Pool,config:ServerConfig,goalId:strin
    if(rolledBack)await db.query(`UPDATE source_goal_bindings SET spec_json=previous_spec_json,previous_spec_json=NULL,${GOAL_CURSOR_RESET_SQL},fixture_json=COALESCE(fixture_json->'previous',fixture_json),revision=revision+1 WHERE id=$1 AND lease_token=$2 AND revision=$3`,[b.id,token,b.revision]);
    const nextStatus=b.gaps_json.filter(x=>!['covered','unrecoverable'].includes((x as {status?:string}).status??'')).length>=63?'paused':temporary||rolledBack?'cooldown':repairable?'repair_required':'paused';
    await db.query(`UPDATE source_goal_bindings SET failures=failures+1,status=$3,retry_at=$4,gaps_json=CASE WHEN (SELECT count(*) FROM jsonb_array_elements(gaps_json) x WHERE COALESCE(x->>'status','') NOT IN ('covered','unrecoverable'))<64 THEN gaps_json || $5::jsonb ELSE gaps_json END,updated_at=now() WHERE id=$1 AND lease_token=$2`,[b.id,token,nextStatus,retryAt??new Date(Date.now()+60000).toISOString(),JSON.stringify([{from:rolledBack?{watermark:b.cursor_json.watermark??null}:b.cursor_json,at:new Date().toISOString(),reason:code,recoverable:b.spec_json.supports_history}])]);
-   await db.query(`UPDATE source_goal_runs SET status='failed',result_json=$2,ended_at=now() WHERE id=$1`,[runId,{error:code,retry_at:retryAt??null,rolled_back:rolledBack}]);results.push({binding_id:b.id,status:'failed',error:code});
+   await db.query(`UPDATE source_goal_runs SET status='failed',result_json=$2,ended_at=now() WHERE id=$1`,[runId,{error:code,retry_at:retryAt??null,rolled_back:rolledBack}]);await finishRun(runId,'failed',code);results.push({binding_id:b.id,status:'failed',error:code});
    // Only a real stop notifies: a back-off retries and a repair_required binding's automatic repair is queued below.
    if(nextStatus==='paused')await notifySourceStopped(db,g,b.spec_json.source_connection_id,code);
   }finally{await db.query('UPDATE source_goal_bindings SET lease_token=NULL,lease_until=NULL WHERE id=$1 AND lease_token=$2',[b.id,token]);}
@@ -182,7 +196,7 @@ export async function runSourceGoalTick(db:Pool,config:ServerConfig,goalId:strin
  return {results};
 }
 export function registerSourceGoalJob(registry:JobHandlerRegistry,config:ServerConfig){
- runFinalizationReconcilerRegistry.register('source_material_processing',{
+ registry.registerWorkerSetup(() => runFinalizationReconcilerRegistry.register('source_material_processing',{
   async reconcile(_db,run){
    const db=getDbPool(config.databaseUrl!);
    const ctx=(run.contract_snapshot_json as {workflow_input_json?:{source_goal?:{purpose?:string;goal_id?:string}}})?.workflow_input_json?.source_goal;
@@ -193,7 +207,7 @@ export function registerSourceGoalJob(registry:JobHandlerRegistry,config:ServerC
     await wakeThemeRounds(db,run.space_id,ctx.goal_id);
    }
   }
- },'sources');
+ },'sources'));
  registry.register('source_goal_tick',async job=>runSourceGoalTick(getDbPool(config.databaseUrl!),config,String(job.payload.goal_id),job.space_id,undefined,typeof job.payload.version_id==='string'?job.payload.version_id:undefined,typeof job.payload.round_id==='string'?job.payload.round_id:undefined,job.payload.edition as EditionDay|undefined));
 }
 

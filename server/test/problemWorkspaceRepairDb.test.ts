@@ -14,8 +14,8 @@ import {ResearchAcquisitionService} from '../src/modules/projectResearch/pipelin
 import {ProjectResearchAreaService} from '../src/modules/projectResearch/areaService.js';
 import {ProjectResearchRepository} from '../src/modules/projectResearch/repository.js';
 import {ProjectResearchReportRepository} from '../src/modules/projectResearch/reportRepository.js';
-import {PgArtifactRepository} from '../src/modules/artifacts/repository.js';
-import {assertDocumentReadable} from '../src/modules/reader/repository.js';
+import { PgArtifactFileReader } from "../src/modules/artifacts/fileReader.js";
+import { assertDocumentReadable } from "../src/modules/reader/documentAccess.js";
 import {assertProblemReferences} from '../src/modules/inquiry/problemReferences.js';
 import {inquiryModule} from '../src/modules/inquiry/index.js';
 import {projectResearchModule} from '../src/modules/projectResearch/index.js';
@@ -28,7 +28,7 @@ let space:string,owner:string,peer:string,project:string,thread:string,operation
 const actor=()=>({spaceId:space,userId:peer}),author=()=>({spaceId:space,userId:owner});
 const config=()=>loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:'/tmp/rainver-p5-repair'});
 const area=()=>new ProjectResearchAreaService(db.pool,config());
-const artifacts=()=>new PgArtifactRepository(db.pool,config());
+const artifacts=()=>new PgArtifactFileReader(db.pool,config());
 beforeEach(async()=>{
  await resetTables(db.pool,['spaces','users'],{cascade:true});space=randomUUID();owner=randomUUID();peer=randomUUID();project=randomUUID();
  await seedSpaceOwnerProject(db.pool,{space,owner,project,spaceType:'household'});await seedSpaceMember(db.pool,{space,user:peer});
@@ -155,6 +155,6 @@ it('propagates genuine PostgreSQL failures instead of treating them as missing c
   await client.query('BEGIN');
   // Transaction-local schema fault in this isolated fixture, always rolled back.
   await client.query('ALTER TABLE project_operations RENAME TO unavailable_operations');
-  await expect(new PgArtifactRepository(client,config()).getVisible(space,peer,artifact,true)).rejects.toMatchObject({code:'42P01'});
+  await expect(new PgArtifactFileReader(client,config()).getVisible(space,peer,artifact,true)).rejects.toMatchObject({code:'42P01'});
  }finally{await client.query('ROLLBACK');client.release();}
 });

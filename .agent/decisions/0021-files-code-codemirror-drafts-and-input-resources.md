@@ -33,8 +33,9 @@ Three tempting shortcuts would violate those boundaries:
 
 Use CodeMirror 6's official modular packages through a small local React
 adapter for complete text files in Files & Code. TipTap remains the rich
-document editor, Shiki remains the renderer for static snippets, and the Git
-diff surface remains separate. A writable supported text file opens directly in
+document editor, static snippets stay outside CodeMirror, and the Git diff
+surface remains separate. (Shiki rendered those snippets at the time. Its last
+use was plain tool text, so it was removed on 2026-12-24.) A writable supported text file opens directly in
 an editable CodeMirror instance; there is no View/Edit/Done/Cancel mode.
 
 The first release provides syntax highlighting, line numbers, search/replace,

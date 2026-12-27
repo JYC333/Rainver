@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   assertIncompleteCodePatchConfirmation,
   canRejectProposalWithRole,
-  ProposalApplyHttpError,
 } from "../src/modules/proposals/applyService.js";
+import { ProposalApplyHttpError } from "../src/modules/proposals/applyErrors.js";
 
 describe("proposal apply service guards", () => {
   it("requires explicit confirmation before applying incomplete code patches", () => {

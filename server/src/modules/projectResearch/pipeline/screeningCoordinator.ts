@@ -8,15 +8,8 @@ import {
   screeningExceedsAutoBudget,
   waiveCheckpointAutomatically,
 } from "../researchCheckpointPolicy.js";
-import {
-  applyResearchStatePatch,
-  deriveSkippedAfterScreeningSteps,
-  researchStage,
-  researchState,
-  advanceOperation as advanceResearchOperation,
-  type ResearchOperationState,
-  type ResearchStepOverride,
-} from "../operationProjection.js";
+import { applyResearchStatePatch, deriveSkippedAfterScreeningSteps, advanceOperation as advanceResearchOperation, type ResearchOperationState, type ResearchStepOverride } from "../operationProjection.js";
+import { researchStage, researchState } from "../operationState.js";
 
 export interface ScreeningOperationRow {
   id: string;

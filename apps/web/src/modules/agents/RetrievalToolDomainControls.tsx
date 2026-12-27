@@ -1,6 +1,7 @@
 import { Database, FolderKanban, Inbox } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
 import { useAppTranslation } from '../../i18n'
+import { isRecord } from '../../lib/values'
 
 export interface RetrievalToolDomainState {
   memory: boolean
@@ -153,8 +154,4 @@ export function RetrievalToolDomainControls({
       </div>
     </div>
   )
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
 }

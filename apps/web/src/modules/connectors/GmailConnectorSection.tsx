@@ -4,12 +4,14 @@ import { Button } from '../../components/ui/button'
 import { Select } from '../../components/ui/select'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { GmailConnectionsCard } from '../sources/gmail/GmailConnectionsCard'
 import { GmailMonitorsCard } from '../sources/gmail/GmailMonitorsCard'
 import { GMAIL_APPLICATION_RULES_ANCHOR, gmailApplicationRulesLink, gmailConnectorLink } from '../sources/gmail/navigation'
 
 export function GmailConnectorSection() {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const { preferredSpaceId, spaces, userId } = useSpace()
   const [params, setParams] = useSearchParams()
   const { hash } = useLocation()
@@ -31,7 +33,7 @@ export function GmailConnectorSection() {
         <span className="text-sm">{t('gmail_ui.connector.rules_space')}</span>
         <Select ariaLabel={t('gmail_ui.connector.rules_space')} value={selected.id} onChange={spaceId => {
           const next = new URLSearchParams(params); next.set('gmailSpace', spaceId); setParams(next)
-        }} options={spaces.map(space => ({ value: space.id, label: space.name }))} />
+        }} options={spaces.map(space => ({ value: space.id, label: spaceLabel(space.id) ?? space.name }))} />
         <Button variant="outline" size="sm" asChild><Link to="/connectors#gmail">{t('gmail_ui.connector.hide_rules')}</Link></Button>
       </div>
       <GmailConnectionsCard key={`${userId}:${selected.id}`} spaceId={selected.id} revision={rulesRevision} onChange={() => setAccountRevision(previous => previous + 1)} />

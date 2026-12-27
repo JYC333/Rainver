@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../../src/composition/proposalAppliers.js";
 import { randomUUID } from 'node:crypto';
 import { beforeEach } from 'vitest';
 import { useTestDatabase } from './testDatabase.js';
@@ -7,7 +8,7 @@ import { seedArxivSourceChain } from './researchSeeds.js';
 import { ProjectMonitoringService } from '../../src/modules/projects/monitoring/service.js';
 import { ProjectSourceBindingService } from '../../src/modules/projects/projectSourceBindingService.js';
 import { PgProposalApplyService } from '../../src/modules/proposals/applyService.js';
-import { loadConfig } from '../../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './runtimeConfig.js';
 import { ProjectMonitoringConfigSchema } from '@rainver/protocol';
 export function monitoringFixture(filename: string) {
   const db = useTestDatabase(filename);
@@ -106,7 +107,7 @@ export function monitoringFixture(filename: string) {
   async function accept(scopeConfig = scope()) {
     const result = await propose(scopeConfig);
     const draft = (await service().state(identity, project)).draft!;
-    const apply = new PgProposalApplyService(config());
+    const apply = new PgProposalApplyService(config(), createDefaultProposalApplierRegistry());
     for (const dep of result.dependencies ?? []) await apply.accept(String(dep.id), identity);
     await apply.accept(String(result.proposal!.id), identity);
     await service().setPaused(identity, project, draft.id, false);

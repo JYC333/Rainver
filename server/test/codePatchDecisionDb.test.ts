@@ -8,6 +8,7 @@ import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import {tryWithDedicatedSessionAdvisoryLock} from '../src/db/advisoryLock.js';
 import { SYSTEM_ACTION_REGISTRY } from '@rainver/protocol';
 import { useTestDatabase } from './support/testDatabase.js';
+import { saturateLockConnections } from './support/lockSaturation.js';
 import { resetTables } from './support/resetTables.js';
 import { seedSpaceOwnerProject, seedServerHost,seedSpaceMember } from './support/domainSeeds.js';
 import {lockProposalTransitions} from '../src/modules/systemActions/operations/proposalTransitions.js';
@@ -15,7 +16,7 @@ import { linkProposalOperation } from './support/linkedProposalOperation.js';
 import { insertProposalRow } from '../src/modules/proposals/reviewPackets.js';
 import { PgProposalApplyService } from '../src/modules/proposals/applyService.js';
 import { operationProposalService } from '../src/modules/systemActions/operations/approvals.js';
-import { createDefaultProposalApplierRegistry } from '../src/modules/proposals/applierRegistry.js';
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import type { OperationRegistration } from '../src/modules/systemActions/operations/types.js';
 import { executeCodePatchDecision, recoverCodePatchDecisions,registerCodePatchDecisionHandler } from '../src/modules/projectFolders/codePatchDecision.js';
 import { CodePatchFileTransaction } from '../src/modules/projectFolders/codePatch.js';
@@ -23,7 +24,7 @@ import {JobHandlerRegistry} from '../src/modules/jobs/handlerRegistry.js';
 import {JobWorker} from '../src/modules/jobs/worker.js';
 import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
 import {PgProposalRepository} from '../src/modules/proposals/repository.js';
-import { loadConfig } from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 const db = useTestDatabase(import.meta.filename);
 const space = randomUUID(),
   owner = randomUUID(),
@@ -430,6 +431,42 @@ describe('standalone code patch durable decision boundary', () => {
     });
     await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[f.out.result.job_id]);
     expect((await worker.processOne()).status).toBe('completed');expect((await state(f.id)).status).toBe('failed');expect(await readFile(join(root,'one.txt'),'utf8')).toBe('before');
+  });
+  it.each(['outermost','nested'] as const)('waits without an attempt, an effect or a compensation while no %s lock connection is free, then applies once',async level=>{
+    const f=await enqueue(),applied=vi.spyOn(CodePatchFileTransaction.prototype,'applyPrepared');
+    const registry=new JobHandlerRegistry();registerCodePatchDecisionHandler(registry,config());const worker=new JobWorker(new PgJobQueueRepository(db.pool),registry,'patch-worker',['code_patch_decision']);
+    const job=async()=>(await db.pool.query('SELECT status,attempts FROM jobs WHERE id=$1',[f.out.result.job_id])).rows[0];
+    const free=await saturateLockConnections(db.pool,level);
+    try{
+      expect((await worker.processOne()).status).toBe('deferred');
+      expect(await job()).toEqual({status:'pending',attempts:0});
+      expect(await state(f.id)).toMatchObject({status:level==='nested'?'applying':'pending',error:null});
+      expect(applied).not.toHaveBeenCalled();
+      expect(await readFile(join(root,'one.txt'),'utf8')).toBe('before');
+    }finally{await free();}
+    await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[f.out.result.job_id]);
+    expect((await worker.processOne()).status).toBe('completed');
+    expect((await state(f.id)).status).toBe('succeeded');
+    expect(applied).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(root,'one.txt'),'utf8')).toBe('after');
+  });
+  it('keeps an owed compensation owed while no lock connection is free, and restores the file once',async()=>{
+    const f=await enqueue(),effect=(await state(f.id)).effect_json,files=new CodePatchFileTransaction(root,false);
+    effect.before=await files.prepare(effect.operations);await files.applyPrepared(effect.operations,effect.before);
+    await db.pool.query("UPDATE code_patch_decisions SET status='compensating',effect_json=$2::jsonb WHERE id=$1",[f.id,JSON.stringify(effect)]);
+    const restored=vi.spyOn(CodePatchFileTransaction.prototype,'compensatePrepared');
+    const registry=new JobHandlerRegistry();registerCodePatchDecisionHandler(registry,config());const worker=new JobWorker(new PgJobQueueRepository(db.pool),registry,'cleanup-worker',['code_patch_decision']);
+    const free=await saturateLockConnections(db.pool,'nested');
+    try{
+      expect((await worker.processOne()).status).toBe('deferred');
+      expect((await state(f.id)).status).toBe('compensating');
+      expect(restored).not.toHaveBeenCalled();
+    }finally{await free();}
+    await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[f.out.result.job_id]);
+    expect((await worker.processOne()).status).toBe('completed');
+    expect((await state(f.id)).status).toBe('failed');
+    expect(restored).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(root,'one.txt'),'utf8')).toBe('before');
   });
   it('recovers orphan effects via a required cleanup Job; cleanup never overwrites an unrelated edit', async () => {
     if (!db.available) return;

@@ -1,3 +1,4 @@
+import type { SourceScanCompletedInput } from "../sources/scanCompletion.js";
 import { ProjectResearchQuestionRefineService, QUESTION_REFINE_JOB_TYPE } from "./questionRefineService.js";
 import {ResearchWorkspaceMutationError} from './workspaceErrors.js';
 import {withRunTerminalOwner} from '../systemActions/operations/proposalTransitions.js';
@@ -39,19 +40,8 @@ import {
   ProjectResearchExecutionProfileService,
   type ResearchExecutionSelection,
 } from "./executionProfileService.js";
-import {
-  deriveSkippedAfterScreeningSteps,
-  deriveStepStates,
-  operationSteps,
-  researchStageIndex,
-  researchState,
-  type HistoryMode,
-  type ResearchOperationError,
-  type ResearchOperationState,
-  type ResearchReportDepth,
-  type ResearchStepOverride,
-  type ResearchMutationResult,
-} from "./operationProjection.js";
+import { deriveSkippedAfterScreeningSteps, deriveStepStates, operationSteps, researchStageIndex, type HistoryMode, type ResearchOperationError, type ResearchOperationState, type ResearchReportDepth, type ResearchStepOverride, type ResearchMutationResult } from "./operationProjection.js";
+import { researchState } from "./operationState.js";
 import { ProjectResearchIntegrityMonitorService } from "./integrityMonitorService.js";
 import {
   ProjectResearchStandingComparisonService,
@@ -96,6 +86,7 @@ import {
 } from "./monitoringWindow.js";
 import { SCREENING_AUTO_CONTINUE_CORPUS_LIMIT } from "./researchCheckpointPolicy.js";
 import { offerEarlierHistoryExtension } from "./researchHistoryExtendOffer.js";
+import { nonBlankStrings } from "../routeUtils/values.js";
 
 const MONITORING_FIELDS = new Set(["submittedDate", "lastUpdatedDate"]);
 const MAX_ITEMS_DEFAULT = 10_000;
@@ -172,28 +163,12 @@ export class ProjectResearchOrchestrator {
 
   /** Records a successful zero-item source scan and closes an explicit
    * incremental operation once every channel scan it started has settled. */
-  async onSourceScanCompleted(input: {
-    spaceId: string;
-    sourceChannelId: string | null;
-    scanJobId: string;
-    scannedAt: string;
-    scanWindowStart: string | null;
-    scanWindowEnd: string | null;
-    newItemCount: number;
-  }): Promise<void> {
+  async onSourceScanCompleted(input: SourceScanCompletedInput): Promise<void> {
     return this.monitoringCoordinator().onSourceScanCompleted(input);
   }
 
   private async startEmptyScanPass(
-    input: {
-      spaceId: string;
-      sourceChannelId: string | null;
-      scanJobId: string;
-      scannedAt: string;
-      scanWindowStart: string | null;
-      scanWindowEnd: string | null;
-      newItemCount: number;
-    },
+    input: SourceScanCompletedInput,
     operationId: string,
   ): Promise<void> {
     const operation = await this.operation(input.spaceId, operationId);
@@ -641,7 +616,7 @@ export class ProjectResearchOrchestrator {
     if (currentFrom && Date.parse(currentFrom) <= Date.parse(ARXIV_HISTORY_FLOOR)) {
       throw new ResearchWorkspaceMutationError(409, "This research workflow already covers the earliest available history");
     }
-    const channelIds = stringArray(workflowState.channel_ids);
+    const channelIds = nonBlankStrings(workflowState.channel_ids);
     const bindingIds = workflowBindingIds(workflowState);
     const ruleIds = workflowRuleIds(workflowState);
     if (!channelIds.length || channelIds.length !== bindingIds.length || channelIds.length !== ruleIds.length) throw new ResearchWorkspaceMutationError(409, "The research workflow has not completed monitor setup");
@@ -765,9 +740,9 @@ export class ProjectResearchOrchestrator {
     if (historical) throw new ResearchWorkspaceMutationError(409, "A historical backfill is already updating this research workflow");
     const key = optionalString(body.idempotency_key) ?? `incremental:${workflowId}:${new Date().toISOString().slice(0, 13)}`;
     const workflowState = objectValue(workflow.state_json);
-    const pendingItemIds = stringArray(workflowState.pending_incremental_source_item_ids);
+    const pendingItemIds = nonBlankStrings(workflowState.pending_incremental_source_item_ids);
     // Backlog first, so nothing scanned long ago starves behind today's items.
-    const scannedItemIds = unique([...pendingItemIds, ...stringArray(body.source_item_ids)]);
+    const scannedItemIds = unique([...pendingItemIds, ...nonBlankStrings(body.source_item_ids)]);
     /**
      * A daily update is bounded the same way a baseline is. Do not run it
      * unbounded, and do not stop for a decision. A monitor that scans more
@@ -1926,7 +1901,7 @@ export class ProjectResearchOrchestrator {
       if (!workflow || workflow.status !== "active") return;
       const value = objectValue(workflow.state_json);
       const state = researchState(value);
-      if (!stringArray(value.pending_incremental_source_item_ids).length
+      if (!nonBlankStrings(value.pending_incremental_source_item_ids).length
         || !state.channel_ids.length || state.project_source_binding_ids?.length !== state.channel_ids.length
         || (objectValue(value.monitoring).active !== true && state.monitoring_active !== true)
         || await service.hasResearchQuestionDrift(spaceId, projectId, value)) return;
@@ -2672,7 +2647,7 @@ export class ProjectResearchOrchestrator {
     const workflow = await this.workflow(spaceId, projectId, workflowId, true);
     if (!workflow) return;
     const state = objectValue(workflow.state_json);
-    const pending = unique([...stringArray(state.pending_incremental_source_item_ids), ...itemIds]);
+    const pending = unique([...nonBlankStrings(state.pending_incremental_source_item_ids), ...itemIds]);
     const now = new Date().toISOString();
     await this.db.query(
       `WITH changed AS (UPDATE project_research_workflows
@@ -2689,7 +2664,7 @@ export class ProjectResearchOrchestrator {
     if (!workflow) return;
     if (await this.hasResearchQuestionDrift(spaceId, projectId, workflow.state_json)) return;
     const state = objectValue(workflow.state_json);
-    const pending = unique(stringArray(state.pending_incremental_source_item_ids));
+    const pending = unique(nonBlankStrings(state.pending_incremental_source_item_ids));
     if (pending.length === 0) return;
     const actorUserId = await this.projectWriterActor(spaceId, projectId);
     if (!actorUserId) return;
@@ -2965,8 +2940,10 @@ export function registerProjectResearchHandler(registry: JobHandlerRegistry, con
   // Research's bounded ProviderTask Runs — ad-hoc analysis and the queued
   // monitoring-comparison/synthesis/critique stages — are performed by the
   // shared `provider_task_run` worker; this is where the module says how.
-  registerResearchProviderTaskRuns();
-  registerResearchStageProviderTaskRuns();
+  registry.registerWorkerSetup(() => {
+    registerResearchProviderTaskRuns();
+    registerResearchStageProviderTaskRuns();
+  });
   // One admitted question-refinement turn, performed with the person's spend and current reach.
   registry.register(QUESTION_REFINE_JOB_TYPE, async (job): Promise<JobHandlerResult> => {
     const messageId = optionalString(job.payload.message_id), projectId = optionalString(job.payload.project_id);
@@ -3266,14 +3243,14 @@ function incrementalStateFromWorkflow(
     research_scope: normalizeResearchScope(workflow.research_scope),
     report_depth: normalizeReportDepth(workflow.report_depth),
     question_refine_skipped: workflow.question_refine_skipped === true,
-    channel_ids: stringArray(workflow.channel_ids),
+    channel_ids: nonBlankStrings(workflow.channel_ids),
     project_source_binding_ids: workflowBindingIds(workflow),
     source_post_processing_rule_ids: workflowRuleIds(workflow),
     source_backfill_plan_id: null,
     source_backfill_plan_ids: [],
     query: {
-      source_channel_ids: stringArray(workflow.source_channel_ids ?? workflow.channel_ids),
-      fingerprint: fingerprintOf({ source_channel_ids: stringArray(workflow.source_channel_ids ?? workflow.channel_ids), monitoring_field: monitoringField }),
+      source_channel_ids: nonBlankStrings(workflow.source_channel_ids ?? workflow.channel_ids),
+      fingerprint: fingerprintOf({ source_channel_ids: nonBlankStrings(workflow.source_channel_ids ?? workflow.channel_ids), monitoring_field: monitoringField }),
       sort_by: monitoringField,
       history_mode: null,
       from: null,
@@ -3317,14 +3294,14 @@ function historicalBackfillStateFromWorkflow(
     research_scope: normalizeResearchScope(workflow.research_scope),
     report_depth: normalizeReportDepth(workflow.report_depth),
     question_refine_skipped: workflow.question_refine_skipped === true,
-    channel_ids: stringArray(workflow.channel_ids),
+    channel_ids: nonBlankStrings(workflow.channel_ids),
     project_source_binding_ids: workflowBindingIds(workflow),
     source_post_processing_rule_ids: workflowRuleIds(workflow),
     source_backfill_plan_id: null,
     source_backfill_plan_ids: [],
     query: {
-      source_channel_ids: stringArray(workflow.source_channel_ids ?? workflow.channel_ids),
-      fingerprint: fingerprintOf({ source_channel_ids: stringArray(workflow.source_channel_ids ?? workflow.channel_ids), monitoring_field: monitoringField, from, to }),
+      source_channel_ids: nonBlankStrings(workflow.source_channel_ids ?? workflow.channel_ids),
+      fingerprint: fingerprintOf({ source_channel_ids: nonBlankStrings(workflow.source_channel_ids ?? workflow.channel_ids), monitoring_field: monitoringField, from, to }),
       sort_by: monitoringField,
       history_mode: "bounded_range",
       from,
@@ -3371,10 +3348,6 @@ function withOperationCoverageStatus(
   };
 }
 
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
-}
-
 function unique(values: string[]): string[] { return [...new Set(values)]; }
 
 function fingerprintOf(value: unknown): string {
@@ -3389,11 +3362,11 @@ function canonical(value: unknown): unknown {
 
 /** A Workflow's monitor bindings and screening rules, one per channel. */
 function workflowBindingIds(state: Record<string, unknown>): string[] {
-  return stringArray(state.project_source_binding_ids);
+  return nonBlankStrings(state.project_source_binding_ids);
 }
 
 function workflowRuleIds(state: Record<string, unknown>): string[] {
-  return stringArray(state.source_post_processing_rule_ids);
+  return nonBlankStrings(state.source_post_processing_rule_ids);
 }
 
 /**

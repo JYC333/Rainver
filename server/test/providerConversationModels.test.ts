@@ -1,6 +1,9 @@
-import { beforeEach, assert, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, assert, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { __setProviderCommandStoreForTests, type ProviderCommandStore } from "../src/modules/providers/commands/store.js";
+import type { listProviderModels as readProviderModels } from "../src/modules/providers/invocation/invocation.js";
 import {
+  __setConversationModelCatalogForTests,
   liveMiniMaxConversationModels,
   providerConversationModels,
   resolveConversationModelChoice,
@@ -10,9 +13,7 @@ import {
 } from "../src/modules/sessions/providerConversationModels.js";
 import { reconcileSavedSessionConfig } from "../src/modules/sessions/sessionConfig.js";
 
-const listProviderModels = vi.hoisted(() => vi.fn());
-vi.mock("../src/modules/providers/commands/store.js", () => ({ resolveProviderCommandStore: () => ({}) }));
-vi.mock("../src/modules/providers/invocation/invocation.js", () => ({ listProviderModels }));
+const listProviderModels = vi.fn<typeof readProviderModels>();
 
 const allowed = new Set(providerConversationModels({
   fixed: "vendor-a",
@@ -28,7 +29,15 @@ const config = loadConfig({
 const spend = { spaceId: "space-1", providerId: "provider-1", spend: { kind: "person" as const, user_id: "user-1" } };
 
 describe("conversation model choice within one service", () => {
-  beforeEach(() => listProviderModels.mockReset());
+  beforeEach(() => {
+    listProviderModels.mockReset();
+    __setProviderCommandStoreForTests({} as ProviderCommandStore);
+    __setConversationModelCatalogForTests(listProviderModels);
+  });
+  afterEach(() => {
+    __setConversationModelCatalogForTests(null);
+    __setProviderCommandStoreForTests(null);
+  });
 
   it("keeps the profile model for default and accepts only that service's models", () => {
     expect(allowed.has("vendor-a")).toBe(true);
@@ -77,6 +86,22 @@ describe("conversation model choice within one service", () => {
     expect(reconcileSavedSessionConfig(saved, advertised).dropped.map(item => item.value)).toEqual(["MiniMax-M2.7"]);
     expect(reconcileSavedSessionConfig(saved, advertised, undefined, true).selections.map(item => item.value)).toEqual(["MiniMax-M2.7"]);
     expect(reconcileSavedSessionConfig(saved, advertised, "claude_code").selections.map(item => item.value)).toEqual(["MiniMax-M2.7"]);
+  });
+});
+
+describe("saved toggles the current model does not offer", () => {
+  const toggle = (value: boolean) => ({ id: "fast", type: "boolean" as const, category: "model_config", value });
+  const asSelect = [{ id: "fast", name: "Fast mode", description: null, category: "model_config", type: "select" as const,
+    current_value: "off", options: [{ value: "off", name: "Off", description: null, group: null }] }];
+
+  it("keeps one that is off without reporting it, so the live session can still turn it off", () => {
+    expect(reconcileSavedSessionConfig([toggle(false)], [])).toEqual({ selections: [toggle(false)], dropped: [] });
+  });
+
+  it("still reports one that was on, and one whose option changed shape", () => {
+    const dropped = (value: boolean) => [{ id: "fast", category: "model_config", value, reason: "option_unavailable" }];
+    expect(reconcileSavedSessionConfig([toggle(true)], [])).toEqual({ selections: [], dropped: dropped(true) });
+    expect(reconcileSavedSessionConfig([toggle(false)], asSelect)).toEqual({ selections: [], dropped: dropped(false) });
   });
 });
 

@@ -1,7 +1,8 @@
+import type { LockReadingRunAuthority } from "../../runtimeContext/readingReadLocks.js";
+import { cancelComposedRun } from "../../runs/executionPolicyRuntime.js";
 import type {ReadingVersionRow} from './rows.js';
 import { EvolutionAssetRefusal } from "../../evolution/assetRefusal.js";
 import { readingMethodContext } from './methodContext.js';
-import { startProviderGeneration } from './providerGeneration.js';
 import { resolveRevisionMethod } from './revisionMethod.js';
 import { ReadingMethodGenerationSchema, type ReadingMethodGenerationView } from '@rainver/protocol';
 import { HttpError, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from '../../routeUtils/common.js';
@@ -18,11 +19,15 @@ import { lockEvolutionAssets } from '../../evolution/assetLocks.js';
 import { normalizeVersionScopeForWrite, canViewVersionScope } from '../../evolution/assetAccess.js';
 import { readingAsset } from './access.js';
 import { freezeReadingMethod, READING_METHOD_KEY, readingStrategy } from './runtime.js';
-import { closeReadingContext } from './closedContext.js';
+import {closeReadingContext} from './closedContext.js';
 import { sha256Json } from '../hash.js';
 import { PromptRepository } from '../repository.js';
-import { assertGenerationDispatch, assertGenerationReadable } from './generationAuthority.js';
+import { assertGenerationDispatch, assertGenerationReadable, readingGeneratedVersionReadable } from './generationAuthority.js';
 import { GENERATION_KIND, GENERATION_SCHEMA, generationOf, generationTerminal, generatedOutput, type GenerationRef } from './generationContract.js';
+import type { ReadingCountRow } from "./rows.js";
+import type { z } from "zod";
+import { enqueueProviderTaskRunJob } from "../../runs/providerTaskRunHandler.js";
+import { revisionProvider, REVISION_TASK } from "./revisionProvider.js";
 async function ownedRun(db: Queryable, identity: SpaceUserIdentity, id: string) {
   const run = await new PgRunRepository(db).getRun(identity.spaceId, id);
   if (!run || run.instructed_by_user_id !== identity.userId || !generationOf(run)) throw new HttpError(404, 'Generation not found');
@@ -48,7 +53,7 @@ export async function startReadingGeneration(db: Queryable, identity: SpaceUserI
     }, null,input.target_key);
     if (effective.frozen.version_id !== input.parent_version_id || effective.frozen.content_hash !== input.parent_content_hash) throw new EvolutionAssetRefusal(409, 'Effective method changed; refresh before generating');
     const parent = (await tx.query<ReadingVersionRow>(`SELECT * FROM evolvable_asset_versions WHERE id=$1 AND asset_id=$2`, [input.parent_version_id, asset.id])).rows[0];
-    if (!parent || !(await canViewVersionScope(tx, identity, parent))) throw new HttpError(404, 'Parent method not found');
+    if (!parent || !(await canViewVersionScope(tx, identity, parent, readingGeneratedVersionReadable))) throw new HttpError(404, 'Parent method not found');
     await tx.query(`SELECT id FROM agents WHERE id=$1 AND space_id=$2 FOR SHARE`, [input.agent_id, identity.spaceId]);
     await tx.query(`SELECT id FROM agent_runtime_profiles WHERE id=$1 AND space_id=$2 AND agent_id=$3 FOR SHARE`, [input.runtime_profile_id, identity.spaceId, input.agent_id]);
     const option = (await new PgConversationBackendRepository(tx).listOptions(identity.spaceId, identity.userId, input.agent_id!)).find(p => p.runtime_profile_id === input.runtime_profile_id && p.usable !== false);
@@ -233,14 +238,14 @@ export async function requestReadingGenerationCancel(db: Queryable, identity: Sp
 }
 /** Process stop after the cancellation intent committed; never inside a transaction. */
 export async function stopReadingRun(config: ServerConfig, identity: SpaceUserIdentity, runId: string): Promise<void> {
-  await (await import('../../runs/orchestrationFactory.js')).buildRunOrchestration(config).orchestration.cancelRun({ space_id: identity.spaceId, run_id: runId, requested_by_user_id: identity.userId });
+  await cancelComposedRun(config, { space_id: identity.spaceId, run_id: runId, requested_by_user_id: identity.userId });
 }
 export async function cancelReadingGeneration(db: Queryable, config: ServerConfig, identity: SpaceUserIdentity, id: string) {
   const out = await withQueryableTransaction(db, tx => requestReadingGenerationCancel(tx, identity, id));
   if (out.stop_process) await stopReadingRun(config, identity, id);
   return readReadingGeneration(db, identity, id);
 }
-export function registerReadingGenerationSettlement() {
+export function registerReadingGenerationSettlement(lockReadingRunAuthority: LockReadingRunAuthority) {
   runFinalizationReconcilerRegistry.register('reading_method_generation', {
     async reconcile(pool, snapshot) {
       if (!generationOf(snapshot)) return;
@@ -254,7 +259,7 @@ export function registerReadingGenerationSettlement() {
         try{asset=await readingAsset(tx,identity,false,generationOf(snapshot)?.target_key);}catch(e){if(e instanceof HttpError&&[403,404,409].includes(e.statusCode))return;throw e;}
         await lockEvolutionAssets(tx, [asset.id]);
         try {
-          await (await import('../../runtimeContext/index.js')).lockReadingRunAuthority(tx, snapshot);
+          await lockReadingRunAuthority(tx, snapshot);
         } catch (e) {
           if (e instanceof HttpError && [403, 404, 409].includes(e.statusCode)) return;
           throw e;
@@ -293,7 +298,7 @@ export function registerReadingGenerationSettlement() {
           if (e instanceof HttpError) return;
           throw e;
         }
-        await new PromptRepository(tx).createVersion(identity, ref.target_key??READING_METHOD_KEY, {
+        await new PromptRepository(tx, readingGeneratedVersionReadable).createVersion(identity, ref.target_key??READING_METHOD_KEY, {
           parent_version_id: ref.parent_version_id,
           scope_type: ref.project_id ? 'project' : 'space',
           scope_id: ref.project_id ?? identity.spaceId,
@@ -305,4 +310,99 @@ export function registerReadingGenerationSettlement() {
       });
     }
   }, 'prompts');
+}
+
+export async function startProviderGeneration(db: Queryable, identity: SpaceUserIdentity, input: z.infer<typeof ReadingMethodGenerationSchema>) {
+  return withQueryableTransaction(db, async tx => {
+    await tx.query(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, [`prompt-generation:${identity.spaceId}:${identity.userId}`]);
+    const asset = await readingAsset(tx, identity, true, input.target_key);
+    await lockEvolutionAssets(tx, [asset.id]);
+    const ctx = await readingMethodContext(tx, identity, input.item_id, input.project_id);
+    await normalizeVersionScopeForWrite(tx, identity, ctx.projectId ? 'project' : 'space', ctx.projectId ?? identity.spaceId);
+    const target = await freezeReadingMethod(tx, {
+      ...identity,
+      projectId: ctx.projectId
+    }, null, input.target_key);
+    if (target.frozen.version_id !== input.parent_version_id || target.frozen.content_hash !== input.parent_content_hash) throw new EvolutionAssetRefusal(409, 'Effective target changed; refresh');
+    const method = await resolveRevisionMethod(tx, identity, ctx.projectId);
+    const provider = await revisionProvider(tx, identity, input.provider_id, input.model, true);
+    if (input.retry_of) {
+      const prior = await new PgRunRepository(tx).getRun(identity.spaceId, input.retry_of);
+      if (!prior || prior.instructed_by_user_id !== identity.userId || generationOf(prior)?.item_id !== (ctx.item?.id ?? null) || generationOf(prior)?.project_id !== ctx.projectId || (generationOf(prior)?.target_key ?? 'reading.project_investigation') !== (input.target_key ?? 'reading.project_investigation') || !generationTerminal.has(prior.status) || !['failed', 'degraded', 'cancelled', 'blocked', 'orphaned'].includes((await readReadingGeneration(tx, identity, prior.id)).status)) throw new EvolutionAssetRefusal(409, 'Retry must name an unsuccessful terminal generation of this item');
+    }
+    const inputKey = sha256Json([identity.userId, {
+      ...input,
+      retry_of: undefined
+    }, ctx.projectId, ctx.authority, provider, method.version_id, method.content_hash]);
+    const key = sha256Json([inputKey, input.retry_of ?? null]);
+    const field = input.retry_of ? 'request_key' : 'input_key';
+    const prior = (await tx.query<{id:string}>(`SELECT id FROM runs WHERE space_id=$1 AND instructed_by_user_id=$2 AND contract_snapshot_json->'workflow_input_json'->'reading_method_generation'->>$3=$4 ORDER BY created_at DESC,id DESC LIMIT 1`, [identity.spaceId, identity.userId, field, input.retry_of ? key : inputKey])).rows[0];
+    if (prior) return readReadingGeneration(tx, identity, prior.id);
+    const count = (await tx.query<ReadingCountRow>(`SELECT count(*) FILTER(WHERE status IN ('queued','running','waiting_review','waiting_user'))::int active,count(*) FILTER(WHERE created_at>now()-interval '1 day')::int daily FROM runs WHERE space_id=$1 AND instructed_by_user_id=$2 AND contract_snapshot_json->'workflow_input_json'->'reading_method_generation' IS NOT NULL`, [identity.spaceId, identity.userId])).rows[0];
+    if (count.active) throw new EvolutionAssetRefusal(409, 'A revision is already running');
+    if (count.daily >= 3) throw new EvolutionAssetRefusal(429, 'At most three revisions per day');
+    const prompt = `${method.text}\nReturn ONLY JSON with schema "${GENERATION_SCHEMA}", method (40..12000 characters), summary (1..1600 characters), changes (1..8 strings, each 1..400 characters).\n<revision_input>${JSON.stringify({
+      baseline_method: target.text,
+      description: input.description
+    })}</revision_input>`;
+    const ref = {
+      target_key: input.target_key,
+      kind: GENERATION_KIND,
+      source_kind: 'description',
+      provider,
+      revision_method: method,
+      item_id: ctx.item?.id ?? null,
+      ...(!ctx.item ? {scope_only:true as const} : {}),
+      project_id: ctx.projectId,
+      authority: ctx.authority,
+      parent_version_id: input.parent_version_id,
+      parent_hash: input.parent_content_hash,
+      description: input.description,
+      prompt_hash: sha256Json(prompt),
+      profile_hash: '',
+      session_config: [],
+      execution_name: provider.name,
+      request_key: key,
+      input_key: inputKey
+    };
+    const queued = await new PgRunRepository(tx).createQueuedProviderTaskRun({
+      visibility: "private",
+      space_id: identity.spaceId,
+      user_id: identity.userId,
+      task: REVISION_TASK,
+      trigger_origin: 'manual',
+      run_type: 'agent',
+      project_id: null,
+      capability_id: REVISION_TASK,
+      prompt,
+      instruction: prompt,
+      contract_snapshot: {
+        source: {
+          kind: 'direct',
+          id: ctx.item?.id ?? asset.id
+        },
+        workflow_input_json: {
+          reading_method_generation: ref
+        },
+        max_attempts: 1,
+        max_duration_seconds: 180,
+        structured_output_json: {
+          schema: GENERATION_SCHEMA
+        },
+        route_hints_json: {
+          provider_id: provider.id,
+          model: provider.model
+        }
+      }
+    });
+    const run = (await new PgRunRepository(tx).getRun(identity.spaceId, queued.id))!;
+    await assertGenerationDispatch(tx, run);
+    await enqueueProviderTaskRunJob(tx, {
+      run_id: run.id,
+      space_id: identity.spaceId,
+      user_id: identity.userId,
+      max_attempts: 1
+    });
+    return readReadingGeneration(tx, identity, run.id);
+  });
 }

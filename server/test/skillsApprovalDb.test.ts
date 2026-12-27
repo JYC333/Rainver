@@ -1,3 +1,4 @@
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import {lockProposalTransitions} from '../src/modules/systemActions/operations/proposalTransitions.js';
 import {linkProposalOperation} from './support/linkedProposalOperation.js';
 import { SkillPackageSchema, type SystemActionId } from "@rainver/protocol";
@@ -23,8 +24,9 @@ import { insertProposalRow } from "../src/modules/proposals/reviewPackets.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { loadSystemActionRegistry } from "../src/modules/systemActions/registry.js";
 import { SystemActionGateway } from "../src/modules/systemActions/gateway.js";
-import { BUILTIN_SKILL_PACKAGES, seedBuiltinSkillPackages, syncBuiltinSkillPackages } from "../src/modules/skills/builtinPackages.js";
-import * as builtinPackages from "../src/modules/skills/builtinPackages.js";
+import { BUILTIN_SKILL_PACKAGES, builtinSkillPackageId } from "../src/modules/skills/builtinSkillCatalog.js";
+import { seedBuiltinSkillPackages, syncBuiltinSkillPackages } from "../src/modules/skills/builtinPackages.js";
+import * as builtinPackageSeeding from "../src/modules/skills/builtinPackages.js";
 import { runBuiltInSeeds } from "../src/db/seeds.js";
 import { builtinSkillFixture } from "./support/builtinSkillFixture.js";
 import { resolveSkillImportPreview } from "../src/modules/skills/service.js";
@@ -227,7 +229,7 @@ describe("builtin Skill packages (real Postgres)", () => {
     if (!db.available) return;
     await resetTables(db.pool, ["evolution_strategy_assets", "source_connectors", "evolvable_assets"], { cascade: true });
     const failure = new Error("Builtin catalog unavailable");
-    const sync = vi.spyOn(builtinPackages, "syncBuiltinSkillPackages").mockRejectedValueOnce(failure);
+    const sync = vi.spyOn(builtinPackageSeeding, "syncBuiltinSkillPackages").mockRejectedValueOnce(failure);
     const errors: Array<{ error: unknown; message: string }> = [];
     try {
       await runBuiltInSeeds(db.pool, { info: () => {}, error: (error, message) => errors.push({ error, message }) },
@@ -334,7 +336,7 @@ describe("builtin Skill packages (real Postgres)", () => {
     const retained = { ...builtinSkillFixture("0.9.0"), key: roleSkill.key };
     const ordinary = builtinSkillFixture();
     await syncBuiltinSkillPackages(db.pool, [roleSkill, retained, ordinary]);
-    const id = (pkg: typeof ordinary) => builtinPackages.builtinSkillPackageId(SPACE, pkg);
+    const id = (pkg: typeof ordinary) => builtinSkillPackageId(SPACE, pkg);
     const { pkg: user, reference: userReference } = await reviewedSkill();
     const identity = { spaceId: SPACE, userId: USER };
     const repo = new PgSkillsRepository(db.pool);
@@ -519,7 +521,7 @@ describe("skill Review/Convert proposals (real Postgres)", () => {
     const own = await repo.createSkillImportApprovalProposal({ identity: { spaceId: SPACE, userId: USER }, skillPackageId: pkg.id });
     const others = await repo.createSkillImportApprovalProposal({ identity: { spaceId: SPACE, userId: MEMBER }, skillPackageId: pkg.id,
       binding: { scope_type: "user", scope_id: MEMBER, enabled: true } });
-    const service = new PgProposalApplyService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+    const service = new PgProposalApplyService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), createDefaultProposalApplierRegistry());
     // The first decision admits the complete set then waits on the package.
     // The second must conflict before it acquires Proposal/domain locks.
     const holder = await db.pool.connect();
@@ -674,7 +676,7 @@ describe('linked Skill review closure',()=>{
    await db.pool.query(`CREATE TRIGGER refuse_skill_review BEFORE ${event} ON ${table} FOR EACH ROW EXECUTE FUNCTION refuse_skill_review()`);
   }
   try{
-   const accept=new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri})).accept(root.proposal.id,{spaceId:SPACE,userId:USER});
+   const accept=new PgProposalApplyService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}), createDefaultProposalApplierRegistry()).accept(root.proposal.id,{spaceId:SPACE,userId:USER});
    if(mode==='success')await accept;else await expect(accept).rejects.toThrow();
    expect((await db.pool.query('SELECT state FROM operation_idempotency WHERE id=$1',[request])).rows[0]!.state).toBe(mode==='success'?'superseded':'pending_approval');
    const rows=(await db.pool.query('SELECT id,status FROM proposals WHERE id=ANY($1::varchar[]) ORDER BY id',[[root.proposal.id,sibling.proposal.id]])).rows;

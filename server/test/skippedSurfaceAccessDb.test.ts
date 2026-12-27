@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { PgActivityRepository } from "../src/modules/activity/repository.js";
 import { PgAgentRepository } from "../src/modules/agents/repository.js";
-import { PgArtifactRepository } from "../src/modules/artifacts/repository.js";
+import { PgArtifactFileReader } from "../src/modules/artifacts/fileReader.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { insertProposalRow } from "../src/modules/proposals/reviewPackets.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import { runToOut } from "../src/modules/runs/runReadModel.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
@@ -162,7 +162,7 @@ describe("skipped-surface access (real Postgres)", () => {
     });
     await expect(activity.consolidate(other, ACTIVITY)).rejects.toMatchObject({ statusCode: 404 });
 
-    const artifacts = new PgArtifactRepository(db.pool, {
+    const artifacts = new PgArtifactFileReader(db.pool, {
       artifactStorageRoot: "/tmp",
       sandboxRoot: "/tmp",
     });

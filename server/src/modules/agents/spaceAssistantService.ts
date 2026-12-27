@@ -13,6 +13,7 @@ import { PgAgentRepository, type AgentCreateInput } from "./repository.js";
 import { normalizeHostCapabilities } from "../hosts/capabilities.js";
 import { isStale } from "../hosts/liveness.js";
 import { TASK_CONTRACT_POLICY } from "../systemActions/conversationPolicy.js";
+import { optionalObject, optionalString } from "../routeUtils/values.js";
 
 const MANAGED_ASSISTANT_NAME = "Space Assistant";
 const MANAGED_ASSISTANT_ROLE_KEY = "personal_assistant";
@@ -509,8 +510,9 @@ async function listHostBackends(
     // that would leak across Spaces.
     const runtimeKeys = Object.keys(capabilities.installations).sort((a, b) => rank(a) - rank(b));
     for (const runtimeKey of runtimeKeys) {
-      const installation = capabilities.installations[runtimeKey]?.find((copy) =>
-        copy.logged_in === true || copy.options?.session_available === true);
+      // An added account is only ever used where a person chose it.
+      const installation = capabilities.installations[runtimeKey]?.find((copy) => !copy.native_account && (
+        copy.logged_in === true || copy.options?.session_available === true));
       if (!installation) continue;
       backends.push({ hostId: host.id, hostName: host.name, runtimeKey, installation: installation.id });
     }
@@ -548,16 +550,16 @@ async function loadManagedAssistantSeed(config: ServerConfig): Promise<ManagedAs
   }
   return {
     systemPrompt,
-    name: stringField(document.name) ?? "Personal Assistant",
-    description: stringField(document.description),
-    contextPolicyJson: objectRecord(document.context_policy) ?? {},
-    memoryPolicyJson: objectRecord(document.memory_policy) ?? {},
-    riskLevel: riskLevelField(objectRecord(document.execution_constraints)?.risk_level),
-    maxRunTimeSeconds: boundedDurationField(objectRecord(document.execution_constraints)?.max_run_time_seconds),
-    toolPolicyJson: objectRecord(document.tool_policy) ?? {},
-    outputPolicyJson: objectRecord(document.output_policy) ?? {},
-    scheduleConfigJson: objectRecord(document.schedule_defaults) ?? {},
-    outputSchemaJson: objectRecord(document.output_schema) ?? {},
+    name: optionalString(document.name) ?? "Personal Assistant",
+    description: optionalString(document.description),
+    contextPolicyJson: optionalObject(document.context_policy) ?? {},
+    memoryPolicyJson: optionalObject(document.memory_policy) ?? {},
+    riskLevel: riskLevelField(optionalObject(document.execution_constraints)?.risk_level),
+    maxRunTimeSeconds: boundedDurationField(optionalObject(document.execution_constraints)?.max_run_time_seconds),
+    toolPolicyJson: optionalObject(document.tool_policy) ?? {},
+    outputPolicyJson: optionalObject(document.output_policy) ?? {},
+    scheduleConfigJson: optionalObject(document.schedule_defaults) ?? {},
+    outputSchemaJson: optionalObject(document.output_schema) ?? {},
   };
 }
 
@@ -571,14 +573,4 @@ function boundedDurationField(value: unknown): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 3600
     ? value
     : 300;
-}
-
-function objectRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function stringField(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

@@ -1,5 +1,6 @@
 import { getRuntimeAdapterSpec } from "../runtimeAdapters/specs.js";
 import { runOutputResult } from "./orchestrationResults.js";
+import { arrayValue, optionalObject } from "../routeUtils/values.js";
 
 /**
  * A vendor CLI's own interactive question, translated into the turn's reply
@@ -47,8 +48,8 @@ export function permissionRequestQuestion(
   params: Record<string, unknown>,
 ): AskedUser | null {
   const detector = getRuntimeAdapterSpec(runtimeKey)?.interaction?.question_detector;
-  if (!detector?.permission_without_tool_call || recordOrNull(params.toolCall)) return null;
-  const options = arrayOf(params.options).map(choiceLabel).filter(isString);
+  if (!detector?.permission_without_tool_call || optionalObject(params.toolCall)) return null;
+  const options = arrayValue(params.options).map(choiceLabel).filter(isString);
   return {
     question: text(params, "message") ?? text(params, "question") ?? text(params, "title")
       ?? "Which of these should I do?",
@@ -67,14 +68,14 @@ export function interactiveRequestQuestion(
   method: string,
   params: Record<string, unknown>,
 ): AskedUser {
-  const schema = recordOrNull(params.requestedSchema);
+  const schema = optionalObject(params.requestedSchema);
   if (schema) return formQuestion(runtimeKey, params, schema);
   const question = text(params, "message") ?? text(params, "question") ?? text(params, "prompt")
     ?? text(params, "title");
   return {
     question: question
       ?? `${runtimeLabel} stopped to ask for input ('${method}') that Rainver cannot show here. What should it do?`,
-    options: arrayOf(params.options).map(choiceLabel).filter(isString),
+    options: arrayValue(params.options).map(choiceLabel).filter(isString),
   };
 }
 
@@ -86,8 +87,8 @@ function formQuestion(
   const questionText = getRuntimeAdapterSpec(runtimeKey)?.interaction?.question_detector
     .form_elicitation?.question_text;
   const message = text(params, "message");
-  const fields = Object.values(recordOrNull(schema.properties) ?? {})
-    .map(recordOrNull)
+  const fields = Object.values(optionalObject(schema.properties) ?? {})
+    .map(optionalObject)
     .filter((field): field is Record<string, unknown> => field !== null && !isCompanionField(field));
   if (fields.length <= 1) {
     const field = fields[0] ?? {};
@@ -120,21 +121,21 @@ function formQuestion(
  * a way to answer it, not a question of their own.
  */
 function isCompanionField(field: Record<string, unknown>): boolean {
-  const meta = recordOrNull(field._meta) ?? {};
-  return Boolean(recordOrNull(meta._askUserQuestionCustomAnswer))
-    || recordOrNull(meta.codex)?.role === "user_note";
+  const meta = optionalObject(field._meta) ?? {};
+  return Boolean(optionalObject(meta._askUserQuestionCustomAnswer))
+    || optionalObject(meta.codex)?.role === "user_note";
 }
 
 function fieldChoices(field: Record<string, unknown>): string[] {
-  const items = recordOrNull(field.items) ?? {};
+  const items = optionalObject(field.items) ?? {};
   const choices = [field.oneOf, field.anyOf, items.oneOf, items.anyOf, field.enum, items.enum]
     .find((candidate) => Array.isArray(candidate) && candidate.length > 0);
-  return arrayOf(choices).map(choiceLabel).filter(isString);
+  return arrayValue(choices).map(choiceLabel).filter(isString);
 }
 
 function choiceLabel(value: unknown): string | null {
   if (typeof value === "string") return value.trim() || null;
-  const choice = recordOrNull(value);
+  const choice = optionalObject(value);
   if (!choice) return null;
   const label = text(choice, "title") ?? text(choice, "label") ?? text(choice, "name")
     ?? (typeof choice.const === "string" && choice.const.trim() ? choice.const : null);
@@ -145,10 +146,10 @@ function choiceLabel(value: unknown): string | null {
 
 /** The question a finished Run asked, from its canonical output. */
 export function askedUserFromRunOutput(outputJson: unknown): AskedUser | null {
-  const asked = recordOrNull(runOutputResult(outputJson).asked_user);
+  const asked = optionalObject(runOutputResult(outputJson).asked_user);
   const question = asked ? text(asked, "question") : null;
   if (!asked || !question) return null;
-  return { question, options: arrayOf(asked.options).filter(isNonEmptyString) };
+  return { question, options: arrayValue(asked.options).filter(isNonEmptyString) };
 }
 
 /**
@@ -166,16 +167,6 @@ export function awaitingAnswerReply(asked: AskedUser, preamble: string | null): 
 function text(value: Record<string, unknown>, key: string): string | null {
   const candidate = value[key];
   return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
-}
-
-function recordOrNull(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-function arrayOf(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
 }
 
 function isString(value: string | null): value is string {

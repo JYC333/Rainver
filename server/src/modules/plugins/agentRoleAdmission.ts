@@ -1,8 +1,10 @@
+import {phdSearchRunAdmissionFor} from "./registry.js";
 import type {OperationActor} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import {projectReadAccessSql, roomConversationAudienceSql} from '../access/contentAccessSql.js';
-import {lockRoomExecutionAuthority, roomAgentUseSql, runExecutionPlacement} from '../rooms/agentUsageSql.js';
+import { lockRoomExecutionAuthority } from "../rooms/agentUsageSql.js";
+import { roomAgentUseSql, runExecutionPlacement } from "../access/roomExecutionAccess.js";
 import {managedExecutionPolicyFromContract} from '../policy/managedExecutionPolicy.js';
 import {OperationRefusal} from '../systemActions/operations/errors.js';
 import {lockOperationPluginScope, operationPluginEnabled} from './operationEnablement.js';
@@ -82,8 +84,9 @@ export async function pluginRoleAgentRefusal(db: Queryable, config: ServerConfig
     return refusal('plugin_agent_project_unbound', 'This assistant\'s plugin is no longer set up in this Project, so it was not run.');
   }
   if (pluginId === 'phd_application') {
-    const {phdSearchRunAdmission} = await import('./phdSearchSchedule.js');
-    const scheduled = await phdSearchRunAdmission(db, run);
+    const admit = phdSearchRunAdmissionFor(config);
+    if (!admit) return refusal('phd_search_revoked', 'The recurring search changed, was paused, or lost access.');
+    const scheduled = await admit(db, run);
     if (scheduledSearch || scheduled !== null) return scheduled ? null : refusal('phd_search_revoked', 'The recurring search changed, was paused, or lost access.');
   }
   const placement = await runExecutionPlacement(db, run.space_id, run);

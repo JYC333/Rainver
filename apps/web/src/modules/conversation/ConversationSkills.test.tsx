@@ -15,7 +15,7 @@ function Harness({ initialText = '', initialParts = [] }: { initialText?: string
   const [parts, setParts] = useState<ConversationInputPart[]>(initialParts)
   const [sent, setSent] = useState<unknown>(null)
   return <>
-    <ConversationView entries={[]} sending={false} loadingHistory={false} input={text} onInputChange={setText}
+    <ConversationView empty awaitingTurn={false} sending={false} loadingHistory={false} input={text} onInputChange={setText}
       onSend={() => setSent({ text, parts })} placeholder="Message" emptyTitle="Start" emptyDescription="Choose a Skill"
       inputParts={parts} onInputPartsChange={setParts} skillAgentId="agent-1" sessionId="session-1" />
     <output data-testid="parts">{JSON.stringify(parts)}</output>

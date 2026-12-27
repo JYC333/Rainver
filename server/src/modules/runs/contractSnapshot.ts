@@ -1,4 +1,5 @@
 import { RunContractSourceKindSchema, type RunContractSourceKind } from "@rainver/protocol";
+import { finiteNumber, nonNegativeNumber, positiveInteger, positiveNumber } from "../routeUtils/values.js";
 export type { RunContractSourceKind } from "@rainver/protocol";
 
 const RUN_CONTRACT_VERSION = "run_contract.v1" as const;
@@ -238,14 +239,6 @@ function cloneJson(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value)) as unknown;
 }
 
-function finiteNumberOrNull(value: number | null | undefined): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function positiveIntegerOrNull(value: number | null | undefined): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
-}
-
 const BUDGET_DIMENSIONS: Array<keyof EffectiveRunBudget> = [
   "max_runs",
   "max_attempts",
@@ -266,10 +259,10 @@ function normalizeBudgetSources(
   const legacy: RunBudgetSource = {
     source: { kind: source.kind, id: source.id ?? null },
     precedence: normalizeBudgetPrecedence(input?.budget_precedence),
-    max_runs: positiveIntegerOrNull(input?.max_runs),
-    max_attempts: positiveIntegerOrNull(input?.max_attempts),
-    max_cost: nonNegativeNumberOrNull(input?.max_cost),
-    max_duration_seconds: positiveNumberOrNull(input?.max_duration_seconds),
+    max_runs: positiveInteger(input?.max_runs),
+    max_attempts: positiveInteger(input?.max_attempts),
+    max_cost: nonNegativeNumber(input?.max_cost),
+    max_duration_seconds: positiveNumber(input?.max_duration_seconds),
   };
   const hasLegacyValue = BUDGET_DIMENSIONS.some((dimension) => legacy[dimension] !== null && legacy[dimension] !== undefined);
   if (explicit.length === 0) return hasLegacyValue ? [legacy] : [];
@@ -278,7 +271,7 @@ function normalizeBudgetSources(
 }
 
 function normalizeBudgetPrecedence(value: number | null | undefined): number | null {
-  const precedence = finiteNumberOrNull(value);
+  const precedence = finiteNumber(value);
   return precedence === null ? null : Math.max(0, Math.floor(precedence));
 }
 
@@ -287,10 +280,10 @@ function normalizeBudgetSource(input: RunBudgetSource): RunBudgetSource | null {
   return {
     source: { kind: input.source.kind, id: input.source.id ?? null },
     precedence: normalizeBudgetPrecedence(input.precedence),
-    max_runs: positiveIntegerOrNull(input.max_runs),
-    max_attempts: positiveIntegerOrNull(input.max_attempts),
-    max_cost: nonNegativeNumberOrNull(input.max_cost),
-    max_duration_seconds: positiveNumberOrNull(input.max_duration_seconds),
+    max_runs: positiveInteger(input.max_runs),
+    max_attempts: positiveInteger(input.max_attempts),
+    max_cost: nonNegativeNumber(input.max_cost),
+    max_duration_seconds: positiveNumber(input.max_duration_seconds),
   };
 }
 
@@ -354,12 +347,4 @@ function resolveBudget(sources: RunBudgetSource[]): {
 function isSourceKind(value: unknown): value is RunContractSourceKind {
   // AgentVersion provenance is readable, but was never an admitted budget source.
   return RunContractSourceKindSchema.exclude(["agent_version"]).safeParse(value).success;
-}
-
-function nonNegativeNumberOrNull(value: number | null | undefined): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-function positiveNumberOrNull(value: number | null | undefined): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }

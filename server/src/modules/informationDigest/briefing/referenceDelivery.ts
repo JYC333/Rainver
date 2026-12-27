@@ -1,3 +1,5 @@
+import { lockSourceConnectionDependencies, lockSourceItemDependencies } from "../../runtimeContext/deliveryReadLocks.js";
+import { briefingRunContext } from "../../runs/briefingRunContract.js";
 import { HttpError, type Queryable } from "../../routeUtils/common.js";
 import { visibleMessagePathSql } from "../../sessions/messagePath.js";
 import type { RetrievalEgressDestination } from "../../retrieval/egress/egressPolicy.js";
@@ -8,7 +10,8 @@ import { lockReadingPreferencesShared, ReadingPreferences } from "../readingPref
 import { authorizedHighlight } from "./highlight.js";
 import { PgBriefingRepository, type BriefingRow } from "./repository.js";
 import { highlightDependencies, type ValidatedBriefing } from "./result.js";
-import { adapterForRow } from "./settlement.js";
+import { adapterForRow } from "./scopeAdapter.js";
+import { objectValue } from "../../routeUtils/values.js";
 
 /** A `briefing_highlight` reference message of a Room conversation, as stored at attach time. */
 export interface BriefingReferenceMessage {
@@ -17,11 +20,8 @@ export interface BriefingReferenceMessage {
   metadata_json: unknown;
 }
 
-const record = (value: unknown): Record<string, unknown> =>
-  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-
 export const isBriefingReference = (message: { metadata_json?: unknown }) =>
-  record(record(message.metadata_json).reference).kind === "briefing_highlight";
+  objectValue(objectValue(message.metadata_json).reference).kind === "briefing_highlight";
 
 /**
  * The briefing references attached for this Agent's next turn: those on the
@@ -66,7 +66,7 @@ export async function pendingBriefingReferences(
 
 /** What a briefing reference names: its briefing, highlight and attacher, or a refusal when it cannot be verified. */
 function referenceOf(message: { metadata_json?: unknown }): { briefingId: string; index: number; attacher: string } {
-  const provenance = record(record(message.metadata_json).reference);
+  const provenance = objectValue(objectValue(message.metadata_json).reference);
   const briefingId = typeof provenance.source_id === "string" ? provenance.source_id : null;
   const index = provenance.highlight;
   const attacher = typeof provenance.attached_by_user_id === "string" ? provenance.attached_by_user_id : null;
@@ -336,5 +336,20 @@ export async function assertBriefingReferencesDeliverable(
     const row = await repository.get(spaceId, reference.briefingId);
     if (!row) throw new HttpError(409, "The briefing a reference points at is not available", { code: "reference_source_unavailable" });
     await authorizedHighlight(db, adapterForRow(row), row.id, reference.index, reference.attacher, { egress: [{ destination }] });
+  }
+}
+
+/** Canonical whole-version fence, shared by physical Delivery and theme
+ * publication. The caller re-authorizes its actual destination after locking. */
+export async function lockBriefingGenerationAuthority(db: Queryable, run: import('./settlement.js').BriefingDispatchRun): Promise<void> {
+  const context=briefingRunContext(run);if(!context)return;
+  const requester = (await db.query<{ requested_by_user_id: string }>(
+    `SELECT requested_by_user_id FROM information_briefings WHERE space_id=$1 AND id=$2`,
+    [run.space_id, context.id],
+  )).rows[0]?.requested_by_user_id;
+  if (requester) {
+    const closure = await lockBriefingVersionClosure(db, run.space_id, context.id, requester);
+    for (const itemId of closure.itemIds) await lockSourceItemDependencies(db, run.space_id, itemId, requester);
+    for (const connectionId of closure.connectionIds) await lockSourceConnectionDependencies(db, run.space_id, connectionId, requester);
   }
 }

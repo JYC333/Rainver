@@ -1,7 +1,7 @@
 import type { ServerConfig } from "../../config.js";
 import { listResourceAgents } from "../dataPacks/library.js";
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
-import { roleInternalSkillKeys, roleInternalSkillPackageSql, roleSystemSkillPackage } from "./builtinPackages.js";
+import { roleInternalSkillKeys, roleInternalSkillPackageSql, roleSystemSkillPackage } from "./builtinSkillCatalog.js";
 
 export async function hiddenBuiltinKeys(db: Queryable, config: ServerConfig, identity: SpaceUserIdentity): Promise<string[]> {
   const keys = roleInternalSkillKeys();

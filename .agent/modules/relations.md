@@ -225,7 +225,7 @@ Use real-Postgres tests for schema/FK/constraint behavior:
 - `server/test/relationsDb.test.ts`
 - `server/test/decisionRelationContentAccessDb.test.ts` (summary projection, B11 audit)
 - `server/test/academicDb.test.ts`
-- `server/test/personReadsDb.test.ts` (Relations and Academic reads shared with the personal Assistant)
+- `server/test/personReadsDb.suite.ts` (Relations and Academic reads shared with the personal Assistant)
 - `server/test/projectCorpusGraph.test.ts`
 
 Use route/service unit tests for route contracts and authorization where a fake

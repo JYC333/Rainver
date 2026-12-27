@@ -4,6 +4,7 @@ import { errMsg } from '../../lib/utils'
 import { openSafeHttpUrl } from '../../lib/safeHttpUrl'
 import { Button } from '../../components/ui/button'
 import { Input } from '../../components/ui/input'
+import { useAppTranslation } from '../../i18n'
 import LoginTerminalView from './LoginTerminalView'
 
 const PENDING_OUTPUT_MAX_CHARS = 64 * 1024
@@ -30,6 +31,7 @@ export default function RuntimeLoginTerminal({
   onDone: (loggedIn: boolean | null) => void
   onRestart?: () => void
 }) {
+  const { t } = useAppTranslation()
   const callbackId = useId()
   const [disconnected, setDisconnected] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -65,7 +67,7 @@ export default function RuntimeLoginTerminal({
           if (event.type === 'exit') finished = true
           handle(event)
         }
-        if (!cancelled && !finished) { setDisconnected(true); setError('Connection closed before login finished. Start again to reconnect.') }
+        if (!cancelled && !finished) { setDisconnected(true); setError(t('login_ui.connection_closed')) }
       } catch (caught) {
         if (!cancelled) { setDisconnected(true); setError(errMsg(caught)) }
       }
@@ -110,13 +112,13 @@ export default function RuntimeLoginTerminal({
   return (
     <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2" data-testid="runtime-login-terminal">
       {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
-      {!started && !exit && <p className="text-xs text-muted-foreground">Starting login…</p>}
+      {!started && !exit && <p className="text-xs text-muted-foreground">{t('login_ui.starting_terminal')}</p>}
       {callback && !exit && !disconnected && (
         <section className="space-y-4 rounded-md border border-border bg-background p-4 text-sm" data-testid="login-callback-panel">
           <div className="space-y-2">
-            <p className="font-medium">1. Authorize in your browser</p>
+            <p className="font-medium">{t('login_ui.authorize_step')}</p>
             <Button type="button" variant="outline" onClick={() => openSafeHttpUrl(callback.authorize_url)}>
-              Open authorization link
+              {t('login_ui.open_authorization')}
             </Button>
           </div>
           <form className="space-y-2" onSubmit={event => {
@@ -124,9 +126,9 @@ export default function RuntimeLoginTerminal({
             const url = callbackUrl.trim()
             if (!url || submitting) return
             let parsed: URL
-            try { parsed = new URL(url) } catch { setError('Paste the full address from your browser after authorization.'); return }
+            try { parsed = new URL(url) } catch { setError(t('login_ui.address_incomplete')); return }
             if (parsed.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) || Number(parsed.port || '80') !== callback.port) {
-              setError('This address does not match the current login. Paste the complete return address from this authorization attempt.')
+              setError(t('login_ui.address_mismatch'))
               return
             }
             setError(null)
@@ -137,27 +139,23 @@ export default function RuntimeLoginTerminal({
               .catch(caught => setError(errMsg(caught)))
               .finally(() => setSubmitting(false))
           }}>
-            <label htmlFor={callbackId} className="block font-medium">2. Paste the return address</label>
+            <label htmlFor={callbackId} className="block font-medium">{t('login_ui.paste_step')}</label>
             <p id={callbackId + '-help'} className="text-muted-foreground">
-              If authorization ends on a “site cannot be reached” page, this is expected for remote login.
-              Copy the full address from the browser’s address bar and paste it here.
-              If login finishes automatically, no paste is needed.
+              {t('login_ui.paste_help')}
             </p>
             <div className="flex flex-col gap-2 sm:flex-row">
-              <Input id={callbackId} aria-label="Callback address" aria-describedby={callbackId + '-help'}
+              <Input id={callbackId} aria-label={t('login_ui.callback_label')} aria-describedby={callbackId + '-help'}
                 className="min-w-0 flex-1 font-mono" autoComplete="off" spellCheck={false}
                 placeholder={`http://127.0.0.1:${callback.port}/?state=…&code=…`}
                 value={callbackUrl} disabled={submitting}
                 onChange={event => { setCallbackUrl(event.target.value); setCallbackSent(false); setError(null) }} />
               <Button type="submit" disabled={!callbackUrl.trim() || submitting}>
-                {submitting ? 'Sending…' : callbackSent ? 'Retry submission' : 'Complete login'}
+                {t(submitting ? 'login_ui.sending' : callbackSent ? 'login_ui.retry_submission' : 'login_ui.complete')}
               </Button>
             </div>
           </form>
           <p role="status" className="text-muted-foreground">
-            {submitting ? 'Sending the return address…' : callbackSent
-              ? '3. Waiting for login confirmation. If it does not finish, check login details below or start again.'
-              : '3. Login completes after the return address is verified.'}
+            {t(submitting ? 'login_ui.sending_address' : callbackSent ? 'login_ui.confirm_waiting' : 'login_ui.confirm_pending')}
           </p>
         </section>
       )}
@@ -176,7 +174,7 @@ export default function RuntimeLoginTerminal({
       />
       ) : (
         <details className="text-sm">
-          <summary className="cursor-pointer text-muted-foreground">Login details</summary>
+          <summary className="cursor-pointer text-muted-foreground">{t('login_ui.details')}</summary>
       <LoginTerminalView
         interactive={interactive && !exit && !disconnected}
         onData={send}
@@ -193,14 +191,14 @@ export default function RuntimeLoginTerminal({
       )}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {onRestart && target?.kind !== 'logout' && (callback || disconnected || (exit && !exit.logged_in)) && (
-        <Button type="button" variant="outline" onClick={onRestart}>Start login again</Button>
+        <Button type="button" variant="outline" onClick={onRestart}>{t('login_ui.restart')}</Button>
       )}
-      {callback && !exit && <p className="text-xs text-muted-foreground">Closing this panel may leave browser authorization running briefly. Returning starts a new attempt.</p>}
+      {callback && !exit && <p className="text-xs text-muted-foreground">{t('login_ui.closing_note')}</p>}
       {exit && (
         <p className="text-xs">
           {target?.kind === 'logout'
-            ? exit.exit_code === 0 ? 'Logged out.' : `Logout ended with exit ${exit.exit_code}.`
-            : exit.logged_in === true ? 'Logged in.' : exit.logged_in === false ? `Login ended without a credential (exit ${exit.exit_code}).` : `Session ended (exit ${exit.exit_code}).`}
+            ? exit.exit_code === 0 ? t('login_ui.logged_out') : t('login_ui.logout_ended', { code: exit.exit_code })
+            : exit.logged_in === true ? t('login_ui.logged_in') : t(exit.logged_in === false ? 'login_ui.ended_without_login' : 'login_ui.ended', { code: exit.exit_code })}
         </p>
       )}
     </div>

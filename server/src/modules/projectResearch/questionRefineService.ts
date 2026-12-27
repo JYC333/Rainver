@@ -4,7 +4,7 @@ import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import { HttpError, objectValue, optionalString, requiredString, withQueryableTransaction } from "../routeUtils/common.js";
 import { assertProjectWriter } from "../projects/access.js";
 import { lineageRelease } from "../retrieval/lineageRelease.js";
-import { sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
+import { sourcedObjectKey } from "../retrieval/objectLineageRead.js";
 import type { RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
 import { runDestination } from "../runtimeContext/runDestination.js";
 import { sourceItemReadableClause } from "../sources/sourceItemAccess.js";
@@ -38,6 +38,7 @@ import {
   type QuestionRefineJobLease,
   type QuestionAssessmentConversation,
 } from "./questionAssessmentRepository.js";
+import { trimmedStrings } from "../routeUtils/values.js";
 
 export interface QuestionRefinementClarifyingQuestion {
   question: string;
@@ -418,7 +419,7 @@ export class ProjectResearchQuestionRefineService {
             if (replacementsByIndex.has(sourceIndex as number)) {
               throw new Error("Question sub-question repair returned a duplicate source index");
             }
-            const replacements = strings(repair.replacements);
+            const replacements = trimmedStrings(repair.replacements);
             if (replacements.length === 0) {
               throw new Error("Question sub-question repair returned an empty replacement list");
             }
@@ -564,14 +565,14 @@ async function normalizeResult(
   const finer = objectValue(assessment.finer);
   const scores = ["feasible", "interesting", "novel", "ethical", "relevant"] as const;
   const normalizedScores = Object.fromEntries(scores.map((key) => [key, score(finer[key])])) as Omit<QuestionRefinementResult, "research_context_version_id">["assessment"]["finer"];
-  const suggested = strings(value.suggested_questions).slice(0, 3);
+  const suggested = trimmedStrings(value.suggested_questions).slice(0, 3);
   if (typeof assessment.answerable !== "boolean" || suggested.length === 0) throw new HttpError(502, "Question refinement output is invalid");
   const normalized = {
     reply: requiredOutputString(value.reply, "Question refinement reply is invalid"),
     recommended_question: requiredOutputString(value.recommended_question, "Question refinement recommended question is invalid"),
-    assessment: { answerable: assessment.answerable, finer: normalizedScores, issues: strings(assessment.issues) },
+    assessment: { answerable: assessment.answerable, finer: normalizedScores, issues: trimmedStrings(assessment.issues) },
     suggested_questions: suggested,
-    sub_questions: strings(value.sub_questions).slice(0, 10),
+    sub_questions: trimmedStrings(value.sub_questions).slice(0, 10),
     scope: { in: boundedCriteria(objectValue(value.scope).in), out: boundedCriteria(objectValue(value.scope).out) },
     clarifying_questions: clarifyingQuestions(value.clarifying_questions),
   };
@@ -617,7 +618,7 @@ function clarifyingQuestions(value: unknown): QuestionRefinementClarifyingQuesti
     const record = objectValue(item);
     const question = optionalString(record.question);
     if (!question) throw new HttpError(502, "Question refinement clarifying question is invalid");
-    return { question, options: strings(record.options).slice(0, 6), allow_multiple: record.allow_multiple === true };
+    return { question, options: trimmedStrings(record.options).slice(0, 6), allow_multiple: record.allow_multiple === true };
   });
 }
 
@@ -626,10 +627,6 @@ function score(value: unknown): number {
   return value;
 }
 
-function strings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim()) : [];
-}
-
 function boundedCriteria(value: unknown): string[] {
-  return strings(value).map((item) => item.length <= 200 ? item : `${item.slice(0, 199).trimEnd()}…`).slice(0, 10);
+  return trimmedStrings(value).map((item) => item.length <= 200 ? item : `${item.slice(0, 199).trimEnd()}…`).slice(0, 10);
 }

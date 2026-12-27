@@ -1,3 +1,4 @@
+import { installationText } from '../../lib/installationText'
 import { Unplug } from 'lucide-react'
 import type { ConversationExecutionSummary, ConversationExecutionRuntimeProfile, RoomDetail } from '../../types/api'
 import i18n, { useAppTranslation } from '../../i18n'
@@ -32,7 +33,7 @@ export function InitializedSummary({ summary, profiles, participants, cacheNotic
             label={participants.find(participant => participant.agent_id === pinned.agent_id)?.agent_name
               ?? profiles.find(profile => profile.runtime_profile_id === pinned.runtime_profile_id)?.agent_name
               ?? t('conversation_ui.preflight.unknown_agent')}
-            value={`${pinned.runtime_key} · ${pinned.runtime_installation} · ${('session_config' in pinned ? pinned.session_config?.find(option=>option.category==='model')?.value : null)??t('conversation_ui.participants.model_default')}${sessionOccupancy(pinned)}`}
+            value={`${pinned.runtime_key} · ${installationText(pinned.runtime_installation, profiles.find(profile => profile.execution_host_id === host?.host_id && profile.runtime_key === pinned.runtime_key && profile.runtime_installation === pinned.runtime_installation)?.account_label)} · ${('session_config' in pinned ? pinned.session_config?.find(option=>option.category==='model')?.value : null)??t('conversation_ui.participants.model_default')}${sessionOccupancy(pinned)}`}
           />
           {pinned.session_config_dropped && <p className="text-muted-foreground">{t('conversation_ui.participants.model_unavailable')}</p>}
           {pinned.handoff_artifact_id ? (
@@ -75,5 +76,8 @@ export function localizedWorkspaceReason(reason:string|null|undefined,t:(key:str
  if(reason==='waiting_for_baseline')return t('workspace_ui.execution.baseline_required');
  if(reason==='execution_workspace_host_upgrade_required')return t('workspace_ui.execution.host_upgrade_required');
  if(reason==='provider_proxy_unreachable')return t('conversation_ui.preflight.reason.proxy_unreachable');
+ if(reason==='The selected CLI account is disabled on the Host')return t('native_accounts.unusable_disabled');
+ if(reason==='The selected CLI account is signed in as a different vendor account')return t('native_accounts.unusable_mismatch');
+ if(reason==='The Host cannot confirm which vendor account the selected CLI account is signed in as')return t('native_accounts.unusable_unconfirmed');
  return reason;
 }

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { IdSchema, ISODateTimeSchema } from './common.js';
 
 export const ReadingPreferenceSchema = z.object({ show_in_my_reading: z.boolean() }).strict();
-export const ReadingQuerySchema = z.object({
+const readingQueryFields = z.object({
   favorite: z.literal('only').optional(),
   view: z.enum(['pending', 'read', 'all']).default('pending'),
   limit: z.coerce.number().int().min(1).max(100).default(30),
@@ -13,12 +13,18 @@ export const ReadingQuerySchema = z.object({
   /** Within a topic: `important` = selected by topic judgment; `all` = every
    * collected matching material (only what was actually collected). */
   topic_selection: z.enum(['important', 'all']).default('all'),
-  /** `newest`: most recently arrived in the queue first; `oldest`: longest waiting first. */
-  sort: z.enum(['newest', 'oldest']).default('newest'),
+  /** `newest`: most recently arrived in the queue first; `oldest`: longest waiting first; `opened`: only what the
+   * reader has opened in the Reader, their latest opening first. */
+  sort: z.enum(['newest', 'oldest', 'opened']).default('newest'),
   /** Project lists only: why an item is there — a Project topic, Project material (including the reader's own private
    * link), or a same-Space supply. Omitted = all of them, merged by address. */
   origin: z.enum(['following', 'material', 'supply']).optional(),
-}).strict().refine(v => v.topic !== undefined || v.topic_selection === 'all', 'topic_selection requires topic');
+}).strict();
+export const ReadingQuerySchema = readingQueryFields.refine(v => v.topic !== undefined || v.topic_selection === 'all', 'topic_selection requires topic');
+/** The person's reading over every Space: topics and Project lists belong to one Space, and the cursor holds one place per Space. */
+export const AllSpacesReadingQuerySchema = readingQueryFields.pick({ favorite: true, view: true, limit: true, q: true, sort: true })
+  .extend({ cursor: z.string().max(12_000).optional() }).strict();
+export type AllSpacesReadingQuery = z.input<typeof AllSpacesReadingQuerySchema>;
 export const ReadingTopicSelectionSchema = z.enum(['unjudged', 'important', 'not_selected', 'judgment_failed']);
 /** A goal the viewer may see that recorded this material; reason is the
  * topic judgment's stated reason, never a claim that the content is verified. */
@@ -63,6 +69,14 @@ export const ReadingContributionSchema = z.object({
   /** For `project_supply`: the supplier's display name (never the topic, its Sources or reasons). */
   supplied_by: z.string().nullable().optional(),
 });
+/** Set where the person may delete something they added themselves: a `file` goes to the recycle bin
+ * (`file.use.remove`), a saved `page` is only taken away (`source.item.remove`). */
+export const ItemDeletionSchema = z.object({
+  kind: z.enum(['file', 'page']),
+  /** The Project whose people all lose it; null for a personal item. */
+  project_name: z.string().nullable(),
+}).strict();
+export type ItemDeletion = z.infer<typeof ItemDeletionSchema>;
 export const ReadingItemSchema = z.object({
   key: z.string(),
   material_project_id: IdSchema.nullable().optional(),
@@ -80,10 +94,16 @@ export const ReadingItemSchema = z.object({
   dismissed: z.boolean(),
   favorite: z.boolean().optional(),
   available_at: ISODateTimeSchema,
+  /** With `sort=opened` only: when the viewer last opened it. Theirs alone. */
+  opened_at: ISODateTimeSchema.optional(),
   contributions: z.array(ReadingContributionSchema),
   topics: z.array(ReadingTopicLinkSchema).default([]),
   /** The viewer's own reading progress in this material (0–1), from their private Reader position; null if none. */
   reading_progress: z.object({ current: z.number().min(0).max(1), furthest: z.number().min(0).max(1) }).strict().nullable().optional(),
+  /** The saved PDF version whose cover (`/reader/source-items/:id/original/:snapshotId/cover`) shows this material; null without one. */
+  cover_snapshot_id: IdSchema.nullable().optional(),
+  /** Only on a row of this list's own scope that stands for one item. */
+  deletion: ItemDeletionSchema.nullable().optional(),
   material_links: z.array(z.object({
     kind: z.enum(['saved', 'source_link', 'corpus', 'private_link']), reference_id: IdSchema, source_item_id: IdSchema, project_id: IdSchema,
   })),

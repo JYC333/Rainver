@@ -3,14 +3,14 @@ import {MemoryRouter,Routes,Route} from 'react-router-dom'
 import {beforeEach,it,expect,vi} from 'vitest'
 import ProjectReadingPage from './ProjectReadingPage'
 import {readingReturnTo} from '../../library/readingLinks'
-import {projectReadingApi,sourceGoalsApi,informationDigestsApi,projectsApi,notesApi} from '../../../api/client'
+import {projectReadingApi,sourceGoalsApi,informationDigestsApi,projectsApi,notesApi,projectFoldersApi,sourcesApi} from '../../../api/client'
 import {informationCenterApi} from '../../../api/informationCenter'
 import {useReadingResource} from './useReadingResource'
 import {clearSessionResidue} from '../../../lib/sessionResidue'
 import {ApiRequestError} from '../../../api/transport'
 vi.mock('../../../contexts/SpaceContext',()=>({useSpace:()=>({activeSpaceId:'space',userId:'reader'})}))
-vi.mock('../../../core/spaceNav',async()=>({SpaceLink:(await import('react-router-dom')).Link}))
-vi.mock('../../../api/client',()=>({projectsApi:{get:vi.fn()},projectReadingApi:{archivedTheme:vi.fn(),retryComposition:vi.fn(),composition:vi.fn(),operations:vi.fn(),favorite:vi.fn(),favoriteStatus:vi.fn(),records:vi.fn(),record:vi.fn(),purposes:vi.fn(),start:vi.fn(),cancel:vi.fn(),cancelEligibility:vi.fn()},sourceGoalsApi:{list:vi.fn()},informationDigestsApi:{reading:vi.fn(),readingState:vi.fn()},notesApi:{jot:vi.fn()}}))
+vi.mock('../../../core/spaceNav',async()=>{const router=await import('react-router-dom');return{SpaceLink:router.Link,useSpaceNavigate:router.useNavigate}})
+vi.mock('../../../api/client',()=>({projectFoldersApi:{list:vi.fn(async()=>({items:[],total:0})),locations:vi.fn(async()=>[]),searchFiles:vi.fn()},projectsApi:{get:vi.fn()},projectReadingApi:{archivedTheme:vi.fn(),retryComposition:vi.fn(),composition:vi.fn(),operations:vi.fn(),favorite:vi.fn(),favoriteStatus:vi.fn(),records:vi.fn(),record:vi.fn(),purposes:vi.fn(),start:vi.fn(),cancel:vi.fn(),cancelEligibility:vi.fn()},sourceGoalsApi:{list:vi.fn()},informationDigestsApi:{reading:vi.fn(),readingState:vi.fn()},notesApi:{jot:vi.fn()},sourcesApi:{removeItem:vi.fn()}}))
 vi.mock('../../../api/informationCenter',()=>({informationCenterApi:{projectSupply:vi.fn(async()=>({items:[],truncated:false,supplies:[]}))}}))
 vi.mock('../../sources/topics/TopicMaterialFeedback', () => ({
  TopicMaterialFeedback: ({onSaved}: {onSaved: () => void}) => <button onMouseDown={event => {
@@ -189,6 +189,17 @@ it.each(['overview', 'materials'])('generates a valid materials return address f
  expect(readingReturnTo(returnTo,'p')).toBe('/projects/p/sources?tab=materials&view=read')
 })
 
+it('opens and confirms exactly the topic update a row delivers, never its material',async()=>{
+ const change={...item,key:'topic-change:c1',topic_change:{id:'c1',goal_id:'g',kind:'evidenced_change' as const,evidence_url:'https://example.test/v2'}}
+ vi.mocked(informationDigestsApi.reading).mockResolvedValue({items:[change],total:1,next_cursor:null} as never)
+ vi.mocked(informationDigestsApi.readingState).mockResolvedValue({updated:1})
+ page('?tab=materials')
+ const href=(await screen.findByRole('link',{name:'Author evidence'})).getAttribute('href')!
+ expect(new URL(href,'http://local').searchParams.get('change')).toBe('c1')
+ expect(new URL(href,'http://local').searchParams.get('projectId')).toBe('p')
+ fireEvent.click(screen.getByRole('button',{name:'Mark read'}))
+ await waitFor(()=>expect(informationDigestsApi.readingState).toHaveBeenCalledWith('space','m',{topic_change_id:'c1',read_status:'read'},'p'))
+})
 it('restores a discussed project material to unread', async () => {
  vi.mocked(informationDigestsApi.reading).mockResolvedValue({items:[{...item,read_status:'discussed'}],total:1,next_cursor:null})
  vi.mocked(informationDigestsApi.readingState).mockResolvedValueOnce({updated:1})
@@ -995,10 +1006,55 @@ it('one material list: says why each item is here, filters by it, keeps topic fa
  expect(screen.getByRole('button',{name:'Save 0 to the Project note'})).toBeDisabled()
 })
 
+it('deletes a material somebody added to the Project, after saying who loses it', async () => {
+ vi.mocked(informationDigestsApi.reading).mockResolvedValueOnce({items:[{...item,deletion:{kind:'page',project_name:'Thesis'}}],total:1,next_cursor:null}).mockResolvedValue({items:[],total:0,next_cursor:null})
+ page('?tab=materials')
+ fireEvent.click(await screen.findByRole('button',{name:'Delete Author evidence'}))
+ const dialog=screen.getByRole('dialog')
+ expect(dialog).toHaveAccessibleDescription(/^Everyone in “Thesis” loses it\./)
+ fireEvent.click(within(dialog).getByRole('button',{name:'Delete'}))
+ await waitFor(()=>expect(sourcesApi.removeItem).toHaveBeenCalledWith('space','m',expect.any(String)))
+ await waitFor(()=>expect(screen.queryByRole('link',{name:'Author evidence'})).not.toBeInTheDocument())
+})
 it('a host page with its own view parameter reads the material filter from another parameter', async () => {
  const {ProjectMaterials}=await import('./ProjectMaterials')
- vi.mocked(projectsApi.get).mockResolvedValue({current_user_can_write:false} as never)
  vi.mocked(informationDigestsApi.reading).mockResolvedValue({items:[],total:0,next_cursor:null})
- render(<MemoryRouter initialEntries={['/x?view=reading&read=pending']}><Routes><Route path="/x" element={<ProjectMaterials space="space" project="p" user="u" goals={[]} readParam="read"/>}/></Routes></MemoryRouter>)
+ render(<MemoryRouter initialEntries={['/x?view=reading&read=pending']}><Routes><Route path="/x" element={<ProjectMaterials space="space" project="p" user="u" goals={[]} canWrite={false} readParam="read"/>}/></Routes></MemoryRouter>)
  await waitFor(()=>expect(informationDigestsApi.reading).toHaveBeenLastCalledWith('space',expect.objectContaining({view:'pending'}),'p',expect.anything()))
+})
+
+it('searches reading materials and every Folder from one place, keeping same-name files apart and saying what was not searched',async()=>{
+ vi.mocked(projectFoldersApi.list).mockResolvedValue({items:[{id:'a',name:'app',system_managed:true},{id:'b',name:'app'},{id:'c',name:'away'}],total:3} as never)
+ vi.mocked(projectFoldersApi.locations).mockImplementation(async(_project,id)=>[{status:'active',execution_host_kind:id==='a'?'server':'remote',host_name:'Laptop',host_online:id!=='c',display_path:`/work/${id}`,branch:id==='b'?'main':null}] as never)
+ vi.mocked(projectFoldersApi.searchFiles).mockImplementation(async(_project,id)=>{
+  if(id==='c')throw Object.assign(new Error('offline'),{code:'host_offline',payload:{code:'host_offline',host_name:'Laptop'}})
+  return {items:[{path:'docs/plan.md',name:'plan.md'}],incomplete:id==='b'}
+ })
+ page('?tab=search&q=plan')
+ expect(await screen.findByRole('link',{name:/Author evidence/})).toHaveAttribute('href',expect.stringContaining('original=1'))
+ expect(informationDigestsApi.reading).toHaveBeenCalledWith('space',expect.objectContaining({q:'plan',view:'all'}),'p',expect.anything())
+ const places=await screen.findAllByRole('region',{name:'app'})
+ expect(await within(places[0]!).findByText('Kept by Rainver · /work/a')).toBeVisible()
+ expect(await within(places[1]!).findByText('Laptop · Git · /work/b')).toBeVisible()
+ expect(await within(places[1]!).findByText(/Not everything in this Folder/)).toBeVisible()
+ expect(within(places[0]!).getByRole('link')).toHaveAttribute('href','/projects/p/files?folder=a&path=docs%2Fplan.md')
+ expect(within(places[1]!).getByRole('link')).toHaveAttribute('href','/projects/p/files?folder=b&path=docs%2Fplan.md')
+ expect(await screen.findByText('Laptop is offline, so its files were not searched.')).toBeVisible()
+ fireEvent.click(screen.getByRole('button',{name:'Search in'}));fireEvent.click(screen.getByRole('option',{name:'away'}))
+ await waitFor(()=>expect(screen.queryByRole('region',{name:'app'})).toBeNull())
+})
+it('starts on the list of places at the bare address and shows content once one is chosen',async()=>{
+ page();const sidebar=screen.getByTestId('materials-sidebar')
+ expect(sidebar).not.toHaveClass('max-md:hidden')
+ fireEvent.click(screen.getByRole('tab',{name:'Overview'}))
+ await waitFor(()=>expect(sidebar).toHaveClass('max-md:hidden'))
+ fireEvent.click(screen.getByRole('link',{name:'All materials'}))
+ await waitFor(()=>expect(sidebar).not.toHaveClass('max-md:hidden'))
+})
+it('opens favorites as their own entry and leaves them again for all materials',async()=>{
+ page('?tab=materials&favorite=only')
+ expect(screen.getByRole('tab',{name:'Favorites'})).toHaveAttribute('aria-selected','true')
+ await waitFor(()=>expect(informationDigestsApi.reading).toHaveBeenLastCalledWith('space',expect.objectContaining({favorite:'only'}),'p',expect.anything()))
+ fireEvent.keyDown(screen.getByRole('tab',{name:'Original materials'}),{key:'Enter'})
+ await waitFor(()=>expect(informationDigestsApi.reading).toHaveBeenLastCalledWith('space',expect.objectContaining({favorite:undefined}),'p',expect.anything()))
 })

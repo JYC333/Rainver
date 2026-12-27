@@ -17,10 +17,11 @@ vi.mock('../../../api/client', () => ({
   },
 }))
 
+let activeSpaceId: string | null = 'space-2'
 vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({
-    activeSpaceId: 'space-2',
-    spaces: [{ id: 'space-2', name: 'Target space', type: 'team', role: 'member' }],
+    activeSpaceId,
+    spaces: [{ id: 'space-2', name: 'Target space', type: 'team', role: 'member' }, { id: 'space-3', name: 'Family', type: 'household', role: 'member' }],
   }),
 }))
 
@@ -52,6 +53,19 @@ const publication = {
 }
 
 describe('PublicationsPage', () => {
+  it('lists what every Space received and imports into the row’s own Space', async () => {
+    activeSpaceId = null
+    listPublications.mockResolvedValue({ items: [publication] })
+    importPublication.mockResolvedValue({ imported_resource_id: 'artifact-copy' })
+    render(<MemoryRouter><PublicationsPage /></MemoryRouter>)
+    // Sent to two of the person's Spaces: one row of each, not one of them dropped.
+    const imports = await screen.findAllByRole('button', { name: 'Import' })
+    expect(imports).toHaveLength(2)
+    fireEvent.click(imports[1]!)
+    await waitFor(() => expect(importPublication).toHaveBeenCalledWith('publication-1', undefined, { spaceId: 'space-3' }))
+    activeSpaceId = 'space-2'
+  })
+
   it('imports a received snapshot without linking to the source resource', async () => {
     listPublications
       .mockResolvedValueOnce({ items: [publication] })
@@ -79,7 +93,7 @@ describe('PublicationsPage', () => {
     expect(screen.queryByRole('link', { name: 'Open source' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Import' }))
 
-    await waitFor(() => expect(importPublication).toHaveBeenCalledWith('publication-1'))
+    await waitFor(() => expect(importPublication).toHaveBeenCalledWith('publication-1', undefined, { spaceId: 'space-2' }))
     expect(await screen.findByRole('link', { name: 'Open copy' })).toHaveAttribute(
       'href',
       '/spaces/space-2/artifacts/artifact-copy',

@@ -4,6 +4,7 @@ import { withQueryableTransaction, type Queryable } from "../routeUtils/common.j
 import { inheritContentAccessGrants } from "../access/contentAccessInheritance.js";
 import type { ExtractionProfileMaterializationInput } from "../extractionProfiles/registry.js";
 import { canonicalAcademicIdentity } from "./identity.js";
+import { nonBlankStrings, objectValue, optionalString } from "../routeUtils/values.js";
 
 interface SourceItemForMaterialization {
   id: string;
@@ -47,48 +48,34 @@ export interface MaterializeAcademicPaperResult {
   created: boolean;
 }
 
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-}
-
-function stringOrNull(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function stringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
-}
-
 /** Reads the normalized metadata emitted by supported academic connectors. */
 function academicMetadataFromItem(item: SourceItemForMaterialization): AcademicItemMetadata | null {
-  const meta = record(item.metadata_json);
-  const arxivId = canonicalAcademicIdentity(stringOrNull(meta.arxiv_id));
-  const openalexId = canonicalAcademicIdentity(stringOrNull(meta.openalex_id));
-  const semanticScholarId = canonicalAcademicIdentity(stringOrNull(meta.semantic_scholar_id));
-  const provider = stringOrNull(meta.academic_provider) ?? (arxivId ? "arxiv" : null);
+  const meta = objectValue(item.metadata_json);
+  const arxivId = canonicalAcademicIdentity(optionalString(meta.arxiv_id));
+  const openalexId = canonicalAcademicIdentity(optionalString(meta.openalex_id));
+  const semanticScholarId = canonicalAcademicIdentity(optionalString(meta.semantic_scholar_id));
+  const provider = optionalString(meta.academic_provider) ?? (arxivId ? "arxiv" : null);
   if (!provider || !["arxiv", "openalex", "semantic_scholar"].includes(provider)) return null;
-  if (!arxivId && !openalexId && !semanticScholarId && !stringOrNull(meta.doi)) return null;
+  if (!arxivId && !openalexId && !semanticScholarId && !optionalString(meta.doi)) return null;
   return {
     provider: provider as AcademicItemMetadata["provider"],
     arxivId,
-    doi: canonicalAcademicIdentity(stringOrNull(meta.doi)),
+    doi: canonicalAcademicIdentity(optionalString(meta.doi)),
     openalexId,
     semanticScholarId,
-    authors: stringArray(meta.authors),
-    categories: stringArray(meta.categories),
-    primaryCategory: stringOrNull(meta.primary_category),
-    publishedAt: stringOrNull(meta.published_at),
-    updatedAt: stringOrNull(meta.updated_at),
-    absUrl: stringOrNull(meta.abs_url) ?? stringOrNull(meta.source_url),
-    htmlUrl: stringOrNull(meta.html_url),
-    pdfUrl: stringOrNull(meta.pdf_url),
-    journalRef: stringOrNull(meta.journal_ref),
-    comment: stringOrNull(meta.comment),
-    venue: stringOrNull(meta.venue),
-    paperType: PAPER_TYPES.has(stringOrNull(meta.paper_type) ?? "")
-      ? stringOrNull(meta.paper_type)!
+    authors: nonBlankStrings(meta.authors),
+    categories: nonBlankStrings(meta.categories),
+    primaryCategory: optionalString(meta.primary_category),
+    publishedAt: optionalString(meta.published_at),
+    updatedAt: optionalString(meta.updated_at),
+    absUrl: optionalString(meta.abs_url) ?? optionalString(meta.source_url),
+    htmlUrl: optionalString(meta.html_url),
+    pdfUrl: optionalString(meta.pdf_url),
+    journalRef: optionalString(meta.journal_ref),
+    comment: optionalString(meta.comment),
+    venue: optionalString(meta.venue),
+    paperType: PAPER_TYPES.has(optionalString(meta.paper_type) ?? "")
+      ? optionalString(meta.paper_type)!
       : provider === "arxiv" ? "preprint" : "other",
     citedByCount: Number.isInteger(meta.cited_by_count) ? Number(meta.cited_by_count) : null,
     referenceCount: Number.isInteger(meta.reference_count) ? Number(meta.reference_count) : null,

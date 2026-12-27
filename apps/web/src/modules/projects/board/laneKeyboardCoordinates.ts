@@ -14,6 +14,9 @@ export const laneKeyboardCoordinates: KeyboardCoordinateGetter = (event, { conte
   const { active, collisionRect, droppableRects, droppableContainers } = context
   if (!active || !collisionRect) return undefined
   if (event.code !== KeyboardCode.Right && event.code !== KeyboardCode.Left) return undefined
+  // When the next lane is reached by scrolling the Board, dnd-kit starts that scroll and leaves the key's own
+  // default in place; the browser's 40px arrow scroll would then replace it, short of the lane.
+  event.preventDefault()
 
   const lanes = droppableContainers
     .getEnabled()

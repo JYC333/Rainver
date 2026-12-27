@@ -1,6 +1,15 @@
 import {expect,expectTypeOf,it} from 'vitest';
 import {randomUUID} from 'node:crypto';
-import {ExecutionWorkspaceRefSchema,HostServerFrameSchema,HostDaemonFrameSchema,WorkspaceChangeCompleteInputSchema,WorkspaceIntegrationRetryInputSchema,WorkspaceIntegrationNoticeSchema} from '../src/index.js';
+import {WorkspaceRetentionUpdateInputSchema,ExecutionWorkspaceRefSchema,HostServerFrameSchema,HostDaemonFrameSchema,WorkspaceChangeCompleteInputSchema,WorkspaceIntegrationRetryInputSchema,WorkspaceIntegrationNoticeSchema} from '../src/index.js';
+it('requires a versioned review for folder cleanup or recovery and never accepts a caller path',()=>{
+ const item={change_set_id:'c',expected_revision:1,quarantine_token:'a'.repeat(64)};
+ for(const action of ['cleanup_quarantine','restore_quarantine']){
+  expect(WorkspaceRetentionUpdateInputSchema.safeParse({...item,action}).success).toBe(true);
+  for(const patch of [{expected_revision:undefined},{quarantine_token:undefined},{quarantine_token:'../other'},{destination:'/tmp/other'}])
+   expect(WorkspaceRetentionUpdateInputSchema.safeParse({...item,action,...patch}).success).toBe(false);
+ }
+ expect(WorkspaceRetentionUpdateInputSchema.safeParse({...item,action:'recover'}).success).toBe(false);
+});
 it('rejects caller paths, unsafe generations and extra authority',()=>{
  const ref={id:randomUUID(),generation:1};
  expect(ExecutionWorkspaceRefSchema.parse(ref)).toEqual(ref);
@@ -96,4 +105,11 @@ it('exposes bounded obligation recovery with revision fencing and path-free diag
   actions:[{operation:'workspace.retention.update',action:'recover',available:true,blocker:null,guidance:'Recover existing obligations',requirements:[]}],
   diagnostics:[{kind:'checkpoint',state:'pending',reason:'workspace_source_unconfirmed',next_retry_at:null,attempts:0,recovery_action:'workspace.retention.update',guidance:'Preserve unknown content'}],
  }).success).toBe(true);
+});
+
+it('allows selecting checks only on a background merge, never with a native Agent action',()=>{
+ const input={change_set_id:'saved',expected_revision:1,summary:'merge',merge_mode:'quick'};
+ expect(WorkspaceChangeCompleteInputSchema.safeParse({...input,background:true}).success).toBe(true);
+ for(const other of [{},{action:'prepare'},{background:true,merge_mode:'skip'},{background:true,action:'publish'}])
+  expect(WorkspaceChangeCompleteInputSchema.safeParse({...input,...other}).success).toBe(false);
 });

@@ -133,6 +133,8 @@ export interface SourceRow {
 }
 
 export interface NoteRow {
+  display_mode?: "document" | "outline" | null;
+  type_display_mode?: "document" | "outline" | null;
   id: string;
   space_id: string;
   owner_user_id?: string | null;
@@ -161,6 +163,9 @@ export interface NoteRow {
   role_project_id: string | null;
 }
 
+/** A Note without its body, which only a reader of the text needs (`noteColumnsWithAccess`). */
+export type NoteHeadRow = Omit<NoteRow, "content_json" | "plain_text">;
+
 export type NoteSummaryRow = Omit<NoteRow, "content_json" | "plain_text" | "content_schema_version" | "created_from_activity_id" | "created_by_user_id" | "archived_at" | "owner_user_id">;
 
 export interface NoteCollectionRow {
@@ -173,6 +178,7 @@ export interface NoteCollectionRow {
   is_system: boolean;
   is_hidden: boolean;
   project_id: string | null;
+  home_note_id: string | null;
   created_at: unknown;
   updated_at: unknown;
 }
@@ -307,10 +313,14 @@ export function sourceColumnsWithAccess(userExpr: string): string {
   ${spaceObjectAccessLevelSql(userExpr)} AS effective_access_level`;
 }
 
-/** Viewer-facing note SELECT: includes owner and effective access level for summary redaction. */
-export function noteColumnsWithAccess(userExpr: string, includeBody = true): string {
+/**
+ * Viewer-facing note SELECT: includes owner and effective access level for summary redaction.
+ * `list`: what a list row shows. `head`: everything of one Note but its body. `full`: with the body.
+ */
+export function noteColumnsWithAccess(userExpr: string, part: "list" | "head" | "full"): string {
   return `${NOTE_SUMMARY_COLUMNS},
-  ${includeBody ? "n.content_json, n.content_schema_version, n.plain_text, n.created_from_activity_id, so.created_by_user_id, so.archived_at, so.owner_user_id, n.status_before_trash," : ""}
+  ${part === "list" ? "" : "n.content_schema_version, n.display_mode, (SELECT ty.display_mode FROM note_types ty WHERE ty.id=n.note_type_id AND ty.space_id=n.space_id) AS type_display_mode, n.created_from_activity_id, so.created_by_user_id, so.archived_at, so.owner_user_id, n.status_before_trash,"}
+  ${part === "full" ? "n.content_json, n.plain_text," : ""}
   ${spaceObjectAccessLevelSql(userExpr)} AS effective_access_level`;
 }
 
@@ -364,7 +374,7 @@ export const notePlacementsJoin = (userExpr: string) => `
 
 export const NOTE_COLLECTION_COLUMNS = `
   id, space_id, parent_id, name, system_role, sort_order, is_system,
-  is_hidden, project_id, created_at, updated_at
+  is_hidden, project_id, home_note_id, created_at, updated_at
 `;
 
 export const KNOWLEDGE_KINDS = new Set(["concept", "lesson", "procedure", "decision", "question", "answer", "summary"]);

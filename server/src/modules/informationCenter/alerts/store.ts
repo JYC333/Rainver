@@ -6,7 +6,8 @@ import { readablePreferenceTarget } from "../recommendation/preferences.js";
 import { validTimeZone } from "./quiet.js";
 import { PgJobQueueRepository } from "../../jobs/repository.js";
 import { judgeAlert, type DeliveryRow } from "./assess.js";
-import { ALERT_DISPATCH_JOB } from "./queue.js";
+import { ALERT_DISPATCH_JOB } from "./dispatchContract.js";
+import { settingsRow } from "./settingsRead.js";
 
 /**
  * The one writer and reader of a person's alert rules and settings, shared by their own commands (`operations.ts`)
@@ -21,14 +22,6 @@ type RuleRow = {
   id: string; kind: InformationAlertRule["kind"]; status: "active" | "paused"; urgent: boolean; goal_id: string | null; source_connection_id: string | null;
   target_space_id: string | null; keyword: string | null; created_at: string; updated_at: string;
 };
-
-const DEFAULT_SETTINGS = { proactive: true, quiet_enabled: false, quiet_start: "22:00", quiet_end: "07:00", time_zone: "UTC", urgent_during_quiet: true, wechat: false };
-export type SettingsRow = typeof DEFAULT_SETTINGS;
-
-export async function settingsRow(db: Queryable, userId: string): Promise<SettingsRow> {
-  return (await db.query<SettingsRow>(
-    `SELECT proactive, quiet_enabled, quiet_start, quiet_end, time_zone, urgent_during_quiet, wechat FROM information_alert_settings WHERE user_id=$1`, [userId])).rows[0] ?? DEFAULT_SETTINGS;
-}
 
 export async function readSettings(db: Queryable, userId: string): Promise<InformationAlertSettings> {
   const row = await settingsRow(db, userId);

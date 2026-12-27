@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, LogIn, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
+import { installationAccountId } from '@rainver/protocol'
 import { hostsApi } from '../../api/client'
 import type { HostExecutionTarget, HostRuntimeDefinitionOption, HostRuntimeProvisioningStatus } from '../../types/api'
 import { Badge } from '../../components/ui/badge'
@@ -9,9 +10,10 @@ import { Select } from '../../components/ui/select'
 import { Input } from '../../components/ui/input'
 import HostDirectoryBrowser from './HostDirectoryBrowser'
 import { errMsg } from '../../lib/utils'
+import { installationText } from '../../lib/installationText'
 import { SpaceLink } from '../../core/spaceNav'
 import { useAppTranslation } from '../../i18n'
-import { commandCenterHostPath } from './hostLinks'
+import { commandCenterHostPath, commandCenterRuntimePath } from './hostLinks'
 import { installationVersion } from './runtimeVersions'
 import { useIsInstanceAdmin } from '../../contexts/AuthContext'
 import type { NativeSourceCopy } from '../providers/nativeSource'
@@ -23,6 +25,9 @@ export interface HostExecutionSelection {
   runtime_key: string
   installation: string
 }
+
+/** Where a choice starts: a copy with its own login. An added account is only ever chosen by the person. */
+const firstCopy = <T extends { native_account?: unknown }>(installations: T[] | undefined): T | undefined => installations?.find(item => !item.native_account)
 
 /**
  * What Rainver's own provisioner is doing to the Server Runtime's pinned copy.
@@ -188,7 +193,8 @@ export default function HostExecutionTargetPicker({
     return [...byType.values()]
   }, [adapterCatalog, runtimeKey, t, target])
   const selectedAdapter = adapters.find(item => item.runtime_key === runtimeKey) ?? null
-  const installations = selectedAdapter?.installations ?? []
+  // A Provider-bound Agent spends no account, so an added one is offered only where it is already chosen.
+  const installations = (selectedAdapter?.installations ?? []).filter(item => backendMode === 'runtime_native' || !item.native_account || item.id === value?.installation)
   const selectedInstallation = installations.find(item => item.id === value?.installation) ?? null
   const copy = useMemo<NativeSourceCopy | null>(() => target && selectedInstallation && selectedAdapter ? {
     hostName: target.host_name, hostKind: target.host_kind, runtimeKey: selectedAdapter.runtime_key, runtimeName: selectedAdapter.display_name, installation: selectedInstallation,
@@ -197,7 +203,8 @@ export default function HostExecutionTargetPicker({
   // Lifecycle, not label: a Server Runtime target is `hosts.kind === 'server'`.
   const isServerTarget = target?.host_kind === 'server'
   const selectedInstallationUnreported = Boolean(
-    isServerTarget && value?.host_id === hostId && value.installation && !selectedInstallation,
+    // A removed account stays named as the choice it is: nothing stands in for it.
+    (isServerTarget || installationAccountId(value?.installation)) && value?.host_id === hostId && value.installation && !selectedInstallation,
   )
 
   // Presentational and cheap: read once when the chosen target becomes a
@@ -223,11 +230,13 @@ export default function HostExecutionTargetPicker({
   const provisioningNote = isServerTarget && serverProvisioning
     ? serverProvisioningNote(t, serverProvisioning.installation)
     : null
-  const signedOut = backendMode === 'runtime_native' && value !== null && selectedInstallation?.logged_in === false
+  const accountProblem = backendMode === 'runtime_native' && selectedInstallation?.native_account
+    ? selectedInstallation.native_account.disabled ? 'disabled' : selectedInstallation.native_account.identity_mismatch ? 'mismatch' : selectedInstallation.native_account.identity_unconfirmed ? 'unconfirmed' : null : null
+  const signedOut = backendMode === 'runtime_native' && value !== null && !accountProblem && selectedInstallation?.logged_in === false
 
   // Both notes lead to another tab, so what is being filled in here stays.
   // Coming back reads the facts again and selects nothing.
-  const awaitingFix = provisioningNote !== null || signedOut
+  const awaitingFix = provisioningNote !== null || signedOut || accountProblem !== null
   // A layout effect: it stops listening in the commit that takes the note away,
   // not in a later task, where one more return would still ask again.
   useLayoutEffect(() => {
@@ -273,7 +282,7 @@ export default function HostExecutionTargetPicker({
     setDraftRuntimeKey(nextRuntimeKey ?? '')
     setDraftMode(nextMode)
     if (nextRuntimeKey) onRuntimeChange?.(nextRuntimeKey)
-    const nextInstallation = nextInstalledRuntime?.installations[0]
+    const nextInstallation = firstCopy(nextInstalledRuntime?.installations)
     if (!nextRuntimeKey || !nextInstallation) onChange(null)
     else onChange({
       host_id: nextHostId,
@@ -289,13 +298,13 @@ export default function HostExecutionTargetPicker({
     setDraftMode(nextMode)
     const nextLocationId = nextMode === 'managed' ? null : locations.find(location => location.execution_ready)?.id ?? locations[0]?.id ?? null
     setDraftLocationId(nextLocationId ?? '')
-    if (selectedAdapter && installations[0]) emitSelection(nextMode, nextLocationId, runtimeKey, value?.installation ?? installations[0].id)
+    if (selectedAdapter && installations[0]) emitSelection(nextMode, nextLocationId, runtimeKey, value?.installation ?? (firstCopy(installations) ?? installations[0]).id)
   }
 
   function selectLocation(nextLocationId: string) {
     selectionGeneration.current += 1
     setDraftLocationId(nextLocationId)
-    if (selectedAdapter && installations[0]) emitSelection('location', nextLocationId, runtimeKey, value?.installation ?? installations[0].id)
+    if (selectedAdapter && installations[0]) emitSelection('location', nextLocationId, runtimeKey, value?.installation ?? (firstCopy(installations) ?? installations[0]).id)
   }
 
   function selectAdapter(nextRuntimeKey: string) {
@@ -303,7 +312,7 @@ export default function HostExecutionTargetPicker({
     setDraftRuntimeKey(nextRuntimeKey)
     onRuntimeChange?.(nextRuntimeKey)
     const nextAdapter = adapters.find(item => item.runtime_key === nextRuntimeKey)
-    const nextInstallation = nextAdapter?.installations[0]
+    const nextInstallation = firstCopy(nextAdapter?.installations)
     if (nextInstallation) emitSelection(workspaceMode, workspaceMode === 'managed' ? null : locationId, nextRuntimeKey, nextInstallation.id)
     else onChange(null)
   }
@@ -355,6 +364,9 @@ export default function HostExecutionTargetPicker({
   }
 
   function copyAccountNote(installation: NonNullable<NativeSourceCopy['installation']>): string | null {
+    if (installation.native_account?.disabled) return t('native_accounts.disabled')
+    if (installation.native_account?.identity_mismatch) return t('native_accounts.mismatch')
+    if (installation.native_account?.identity_unconfirmed) return t('native_accounts.unconfirmed')
     if (installation.login_unshareable) return t('model_source.copy_unshareable')
     if (installation.logged_in === null || installation.logged_in === undefined) return null
     return t(installation.logged_in ? 'model_source.copy_signed_in' : 'model_source.copy_signed_out')
@@ -492,11 +504,13 @@ export default function HostExecutionTargetPicker({
                   ? [{ value: '', label: t('management_ui.host_target.choose_installation'), disabled: true }]
                   : []),
                 ...(selectedInstallationUnreported && value?.installation
-                  ? [{ value: value.installation, label: `${value.installation} · ${t('execution_target.not_reported')}`, disabled: true }]
+                  ? [{ value: value.installation, label: `${installationText(value.installation)} · ${t('execution_target.not_reported')}`, disabled: true }]
                   : []),
                 ...installations.map(installation => ({
                   value: installation.id,
-                  label: [installation.id, installationVersion(installation, adapterCatalog.find(item => item.runtime_key === runtimeKey)), ...(backendMode === 'runtime_native' ? [copyAccountNote(installation)] : [])].filter(Boolean).join(' · '),
+                  // Kept selectable while it is the choice, so the page can say why it does not work.
+                  disabled: backendMode === 'runtime_native' && installation.id !== value?.installation && Boolean(installation.native_account?.disabled || installation.native_account?.identity_mismatch || installation.native_account?.identity_unconfirmed),
+                  label: [installationText(installation.id, installation.native_account?.label), installationVersion(installation, adapterCatalog.find(item => item.runtime_key === runtimeKey)), ...(backendMode === 'runtime_native' ? [copyAccountNote(installation)] : [])].filter(Boolean).join(' · '),
                 })),
               ]}
               disabled={disabled}
@@ -531,6 +545,17 @@ export default function HostExecutionTargetPicker({
                 aria-label={`${t('execution_target.retry_provisioning')} (${t('runtime_trial.new_tab')})`}>
                 {t('execution_target.retry_provisioning')}
               </SpaceLink> : <p className="text-muted-foreground">{t('execution_target.ask_admin')}</p>}
+            </div>
+          )}
+          {accountProblem && value && (
+            <div className="space-y-1 text-xs" role="status">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Badge variant="warning">{t('native_accounts.blocked')}</Badge>
+                {isServerTarget && !isInstanceAdmin ? <span className="text-muted-foreground">{t('model_source.sign_in_admin')}</span>
+                  : <SpaceLink to={commandCenterRuntimePath({ host_id: value.host_id, runtime_key: value.runtime_key, installation: value.installation })} target="_blank" rel="noreferrer" className="underline underline-offset-2"
+                    aria-label={`${t('native_accounts.manage')} (${t('runtime_trial.new_tab')})`}>{t('native_accounts.manage')}</SpaceLink>}
+              </div>
+              <p className="text-muted-foreground">{t(`native_accounts.${accountProblem}_help`)}</p>
             </div>
           )}
           {signedOut && value && (

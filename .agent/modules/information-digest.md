@@ -122,8 +122,7 @@ Read material contributes recency-weighted domain coverage and
 recurring topic phrases only when the read is interest evidence: the reader
 reached it themselves (not through the serendipity section,
 `source_item_user_states.read_origin`) and still follows or owns its source
-(`modules/library.md`, "Interest evidence"); items explicitly marked
-`ignored` contribute neither coverage nor topic candidates. Leaving a source
+(`modules/library.md`, "Interest evidence"). Leaving a source
 resets the derived facts so the next pass rebuilds them from current sources. The Source subscription core command commits the subscription/window change and this cleanup together; the canonical service also joins cleanup for direct transaction/Pool callers. An observation ledger makes repeated passes
 idempotent.
 
@@ -198,6 +197,10 @@ recommendations. This state never changes interest-profile facts or topics
 (B54).
 
 ## Project pipeline and privacy
+
+Collection workers read the admitted theme round’s edition from the read-only day
+projection. Direct collection without an admitted round resolves the Project’s
+configured local day through the same module.
 
 Project selection reads annotated Source items entering the Project Corpus
 during the digest day's interval and ranks by Project triage/confidence, not personal interests. It
@@ -724,7 +727,9 @@ newest; part of the cursor, so a cursor of the other order is refused with 422;
 cursors issued before sorting read as newest) and an opaque `cursor`. Each item
 carries the viewer's own `reading_progress` ({current, furthest} or null) from
 their private Reader position (see [Reader](../architecture/READER.md)); it is
-never read state. The same path
+never read state. `deletion` says that the viewer may
+[delete the item](sources.md#deleting-a-persons-own-material). It is null on a row that stands for several copies
+or a topic change, and on one that does not belong to the list's own scope. The same path
 under `/projects/:projectId/reading` scopes it to a readable Project without
 requiring the personal opt-in. Neither GET generates, fetches, ranks, writes a
 snapshot or runs a model. `pending` is the default: unread/skimmed recommendations
@@ -745,9 +750,15 @@ date/timezone (null for initial delivery), and actual availability time.
 `occurred_at` remains article time. Existing edition routes/snapshots are unchanged.
 
 All eligible deliveries are authorized before grouping, filtering and keyset
-pagination. Source members and private state are joined in bulk; summary, search
-matches, reasons and material references aggregate once per group, without a
-per-group Space scan or correlated scan of the authorized CTE. Search reuses
+pagination. The statement works in two steps. First the whole list is authorized,
+grouped, filtered, counted and paged as narrow rows: each group's facts (time,
+state, search or topic match) come from one aggregation by reading key, without a
+per-group scan of the authorized rows. Then titles, summaries, reasons, topics and
+material references are composed for the page's rows alone; do not add a shown
+field to the first step. A `scoped` row has passed the item's access and its
+connection's consent, so later gates use its `effective_level` and ask only what
+they add. Branches that a read does not need (another scope's, search, topic,
+supply without a live grant) are not written into the statement. Search reuses
 `escapeLikePattern` with an explicit SQL escape character, so percent,
 underscore and backslash match literally. A group sorts by its first eligible delivery time plus its stable
 Sources revision key; an additional recommendation adds a reason without moving
@@ -755,6 +766,16 @@ or duplicating it. A cursor binds the Space, caller, view, search and Project,
 and freezes delivery arrival time. New arrivals appear on a fresh read. A changed
 permission/preference/content-membership fingerprint returns 409 and requires
 restarting pagination, rather than using stale authorization or a shifted group.
+Reading over all Spaces (`GET /me/reading`) continues a Space from the end of the
+merged page (`ReadingService.listFrom`), which can lie past that Space's own last
+shown row. Only there the fingerprint also covers what could bring a row in between
+(`bindEntries`): the keys and times of all rows the filters take, for `view=pending`
+whatever their reading state, plus the pending items set to unread since the list
+began or with a dismissal undone. A change is 409. Taking an ordinary pending item
+out does not change it; one given back since the list began and then opened or read does. A Space with
+no shown row is read from its start, so a row that came into it is shown. A material
+that becomes unread because its retained text changed is not covered. One Space's
+cursor is unchanged.
 Counts are computed only after current authorization and grouping.
 
 `GET/PUT .../projects/:projectId/reading-preference` reads/sets
@@ -773,7 +794,7 @@ skimmed, not completed. Explicit read/restore actions outrank later incidental
 opens on a new duplicate; only a changed retained body revision invalidates completion.
 Metadata/raw hash changes and the first extracted body do not invalidate it.
 Dismissal changes only `progress_json.reading_dismissed`, without changing
-Library triage, Project relevance or interest feedback. The authenticated context resolves the anchor's origin: personal interest
+Project relevance or interest feedback. The authenticated context resolves the anchor's origin: personal interest
 recommendation/Library material is `library`, a personal serendipity slot is
 `serendipity`, and a Project context is `project`. Copied members have no new
 interest evidence and retain existing origins, including NULL. A non-reading

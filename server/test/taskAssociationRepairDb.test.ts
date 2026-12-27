@@ -16,7 +16,7 @@ import {resolveAgentActorId} from '../src/db/actorResolver.js';
 import {setTaskStatus} from '../src/modules/projectWork/taskActions.js';
 import {getTaskWorkView} from '../src/modules/projectWork/boardReadModel.js';
 import {CliAgentToolTransport} from '../src/modules/runs/cliToolTransport.js';
-import {loadConfig} from '../src/config.js';
+import { loadRuntimeConfig as loadConfig } from './support/runtimeConfig.js';
 const db=useTestDatabase(import.meta.filename);
 let space:string,owner:string,project:string,thread:string,agent:string,room:string,run:RunRecord;
 const identity=()=>({spaceId:space,userId:owner});

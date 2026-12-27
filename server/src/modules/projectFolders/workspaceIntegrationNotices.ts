@@ -4,11 +4,12 @@ import {PgSessionRepository} from '../sessions/repository.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {OperationalAlertService} from '../notifications/operationalAlerts.js';
 import {bodyWithheld} from '../access/contentAccessTypes.js';
+import {automaticMerge} from './workspaceAutomaticMerge.js';
 
 const PUBLIC_REASONS=new Set(['integration_agent_verification_failed','integration_agent_verification_unavailable','integration_agent_verification_incomplete','integration_not_yet_adopted','verification_unconfigured','integration_verification_failed','workspace_verification_layout_missing',
  'integration_requires_semantic_decision','integration_repair_failed','integration_repair_incomplete','integration_repair_unavailable',
  'integration_resolution_scope_changed','integration_resolution_unavailable','workspace_egress_review_required','workspace_checkpoint_blocked',
- 'integration_waiting_local_changes','integration_target_keeps_moving','integration_retry_exhausted','location_busy','integration_current_run_ended']);
+ 'integration_waiting_local_changes','integration_target_keeps_moving','integration_verification_keeps_changing','integration_candidate_unidentified','integration_retry_exhausted','location_busy','integration_current_run_ended']);
 
 /** Joins the caller transaction. The same event key also repairs a missing
  * terminal notice on Job replay without reposting an already delivered result. */
@@ -22,7 +23,7 @@ export async function postWorkspaceIntegrationNotice(db:Queryable,id:string,atte
   WHERE m.id=$1 AND m.attempt_id=$2`,[id,attemptId])).rows[0];
  if(!row||row.detail_json.reply_owner_run_id&&!row.detail_json.background_merge_run_id)return;
  const inboxOnly=!row.session_id;
- const alertOnSuccess=Boolean(row.detail_json.native_publication_handoff||row.detail_json.background_merge_run_id)&&outcome==='integrated';
+ const alertOnSuccess=Boolean(row.detail_json.native_publication_handoff||row.detail_json.background_merge_run_id||automaticMerge(row.detail_json))&&outcome==='integrated';
  if(inboxOnly&&!alertOnSuccess)return;
  const runs=new PgRunRepository(db);
  const visible=await runs.getVisibleRun(row.space_id,row.requested_by_user_id,row.originating_run_id);
@@ -48,7 +49,7 @@ export async function postWorkspaceIntegrationNotice(db:Queryable,id:string,atte
   candidate_ready:Boolean(row.task_commit),preserved:outcome!=='integrated'&&outcome!=='no_changes',
  });
  const target=row.target_ref.replace(/^refs\/heads\//,'');
- const result=outcome==='integrated'?`Changes integrated into ${target}. Verification passed.`
+ const result=outcome==='integrated'?`Changes integrated into ${target}. ${verification?.level==='basic'?'Basic Git checks passed.':'Verification passed.'}`
   :outcome==='no_changes'?`No new changes need integration into ${target}.`
   :outcome==='repair_started'?`Agent preparation or repair queued. Changes have not been integrated into ${target}.`
   :`Changes have not been integrated into ${target}. ${details.candidate_ready?'An isolated candidate was built.':'The saved source changes remain preserved.'}`;

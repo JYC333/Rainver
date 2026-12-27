@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { useAppTranslation } from '../../../i18n'
+import { formatDateTime } from '../../../i18n/format'
 import { Button } from '../../../components/ui/button'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '../../../components/ui/dropdown-menu'
 import { useDraggable } from '@dnd-kit/core'
@@ -133,7 +134,7 @@ const BoardCard = memo(function BoardCard({ card, projectId, canMove, onAction }
       )}
 
       <p className="mt-2 text-[11px] text-muted-foreground">
-        Updated {new Date(card.updated_at).toLocaleString()}
+        {t('board_ui.updated_at', { at: formatDateTime(card.updated_at) })}
       </p>
     </div>
     <DropdownMenuContent align="start" onPointerUpCapture={preventRightRelease}>{actions}</DropdownMenuContent>

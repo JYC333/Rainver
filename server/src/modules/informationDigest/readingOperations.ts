@@ -5,7 +5,7 @@ import type { OperationActor, OperationInput, RegisteredSystemActionDefinition }
 import type { Queryable, SpaceUserIdentity } from '../routeUtils/common.js';
 import { HttpError } from '../routeUtils/common.js';
 import { assertProjectReadableLocked, lockProjectAudience } from '../projects/access.js';
-import { lockSpaceRole } from '../spaces/writers.js';
+import { lockSpaceRole } from '../spaces/roleLock.js';
 import { hidden, markedRefusal } from '../systemActions/operations/errors.js';
 import type { OperationRegistration } from '../systemActions/operations/types.js';
 import { ReadingPreferences } from './readingPreferences.js';

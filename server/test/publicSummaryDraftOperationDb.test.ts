@@ -1,3 +1,5 @@
+import { endProjectDataConsents } from "../src/composition/projectConsentRevocation.js";
+import { settleRunBehindJob } from "../src/modules/runs/jobSettlement.js";
 import {randomUUID} from 'node:crypto';
 import {beforeEach,afterEach,it,expect,vi} from 'vitest';
 import {withTransaction} from '../src/db/tx.js';
@@ -187,13 +189,13 @@ it.each(['before attempt','during local request','Source consent during local re
  await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'failed'});
  expect(sent).toHaveBeenCalled();
  expect((await new PgRunRepository(db.pool).getRun(space,runId))?.status).toBe('running');
- expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'pending',attempts:1});
+ expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(jobId)).toMatchObject({status:'pending',attempts:1});
  const fallbackAttempts=(await db.pool.query("SELECT provider_id FROM provider_task_deliveries WHERE provider_id=$1",[fallback])).rows;
  expect(fallbackAttempts).toEqual(timing==='before attempt'?[]:[{provider_id:fallback}]);
  recovering=true;
  await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 minute' WHERE id=$1",[jobId]);
  await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'completed'});
- expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'completed',attempts:2});
+ expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(jobId)).toMatchObject({status:'completed',attempts:2});
  expect((await db.pool.query("SELECT summary_text FROM project_public_summaries WHERE project_id=$1",[project])).rows)
   .toEqual([{summary_text:'Retried draft.'}]);
 });
@@ -514,7 +516,7 @@ it('leaves the draft and Run untouched when the Job claim moves after a send',as
  await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'skipped'});
  expect(sent).toHaveBeenCalledTimes(1);
  expect((await new PgRunRepository(db.pool).getRun(space,runId))?.status).toBe('running');
- expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'running',claimed_by:'new-worker',attempts:2});
+ expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(jobId)).toMatchObject({status:'running',claimed_by:'new-worker',attempts:2});
  expect((await db.pool.query("SELECT id FROM project_public_summaries WHERE project_id=$1",[project])).rows).toEqual([]);
 });
 
@@ -544,7 +546,7 @@ it.each(['frozen reader', 'live reader', 'Provider destination'] as const)(
  await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'completed'});
  expect(sent).toHaveBeenCalledTimes(1);
  expect(changedAfterSend).toBe(true);
- expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'completed',attempts:1});
+ expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(jobId)).toMatchObject({status:'completed',attempts:1});
  expect((await db.pool.query('SELECT connection_id FROM source_items WHERE id=$1',[source.item])).rows)
   .toEqual([{connection_id:destination}]);
  const run=await new PgRunRepository(db.pool).getRun(space,runId);
@@ -593,7 +595,7 @@ it('waits for an in-flight reader consent withdrawal before settling a sent draf
  expect(await job).toMatchObject({ok:true,v:{status:'failed'}});
  expect((await new PgRunRepository(db.pool).getRun(space,runId))?.status).toBe('running');
  expect((await db.pool.query('SELECT id FROM project_public_summaries WHERE project_id=$1',[project])).rows).toEqual([]);
- expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'pending',attempts:1});
+ expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).getJob(jobId)).toMatchObject({status:'pending',attempts:1});
  await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 minute' WHERE id=$1",[jobId]);
  await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'completed'});
  expect(sent).toHaveBeenCalledTimes(1);
@@ -695,7 +697,7 @@ it('re-checks the whole frozen source closure without oversight before each prov
 it('publishes nothing for a cancelled Run and rolls the draft back when the Run terminal write fails',async()=>{
  const receipt=(await draft({model_provider_id:'provider-1'})).json().data,request=await workerRequest(receipt.run_id);
  // The queue cancels the Job and its backing Run while the worker holds the claim.
- expect(await new PgJobQueueRepository(db.pool).cancelJob(receipt.job_id,null,new Date(),['running'])).toBe(true);
+ expect(await new PgJobQueueRepository(db.pool, settleRunBehindJob).cancelJob(receipt.job_id,null,new Date(),['running'])).toBe(true);
  await request.finalize!(completion('Too late'),receipt.run_id);
  expect((await db.pool.query('SELECT id FROM project_public_summaries WHERE project_id=$1',[project])).rows).toEqual([]);
  const second=(await draft({model_provider_id:'provider-1'})).json().data,retry=await workerRequest(second.run_id);
@@ -1207,7 +1209,7 @@ async function seedFolderRun(folder:string){
  await db.pool.query('UPDATE runs SET project_id=$2,project_folder_id=$3 WHERE id=$1',[run,project,folder]);
  return run;
 }
-const removeFromProject=(peer:string,projectId:string)=>new PgProjectRepository(db.pool).removeMember({spaceId:space,userId:peer},projectId,owner);
+const removeFromProject=(peer:string,projectId:string)=>new PgProjectRepository(db.pool).removeMember({spaceId:space,userId:peer},projectId,owner, endProjectDataConsents);
 /** An attempt that has passed its check and holds its locks until told to commit. */
 function heldAttempt(request:Awaited<ReturnType<typeof workerRequest>>){
  let checked!:()=>void,commit!:()=>void;

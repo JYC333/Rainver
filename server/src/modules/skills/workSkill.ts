@@ -8,6 +8,7 @@ import {
   ACTION_FAILURE_RECOVERY_POLICY,
   TASK_CLOSE_OUT_POLICY,
   TASK_CONTRACT_POLICY,
+  PROJECT_WORK_DOCS_POLICY,
 } from "../systemActions/conversationPolicy.js";
 
 /**
@@ -59,6 +60,12 @@ export interface WorkSkillOptions {
   /** Account reads granted to the signed-in person's Web personal Assistant. */
   personalAccountReads?: boolean;
   noteReads?: boolean;
+  /**
+   * Whether the Run may record into and read the Project work documents (a Room
+   * or direct conversation in a Project). Its rule is the same constant the Room
+   * execution rules carry, so a direct chat records and continues the same way.
+   */
+  workDocs?: boolean;
   /** Exact grants for a headless domain Run without Task/Artifact reporting. */
   domainActions?: readonly string[];
   materialProcessing?: boolean;
@@ -313,8 +320,10 @@ the prior findings, changed files, checks already run and any relevant document
 sections. The server decides whether the previous reviewer session can be reused.
 To continue the same implementation in an isolated Git Location-backed Room,
 delegate \`"write"\` to the same Agent with \`continuation.previous_run_id\` set to
-its last completed write Run in this open workspace batch. A later turn
-can receive authorized saved progress, with a fresh session. Give the remaining
+its last completed write Run in this open workspace batch. Both fields also
+accept a Run you delegated in an earlier turn, and a Run that a usage limit or
+server restart interrupted: name it so the work continues where it stopped, in
+the session that already holds it when that can be resumed. Give the remaining
 findings, changed files and checks to rerun. Use an ordinary delegation for
 independent work. The server checks session and workspace continuity.
 Use new findings and changes to decide what to recheck. Reuse successful
@@ -326,6 +335,8 @@ yield: children start after the parent yields or finishes, not while it keeps
 working. FIFO, same-Agent sessions and Host capacity still apply; later readers
 wait behind earlier writers. Inspect \`agent.list_runs\` for actual access and
 scheduling waits instead of treating "queued" as proof of parallel execution.
+To pass a new requirement to a delegated Agent that is already working, use
+\`agent.message_run\`; do not cancel and restart it for an addition.
 For explicitly requested sustained collaboration, declare the task and fixed
 participants through \`agent.delegate\`'s collaboration budget before that
 Task's first collaboration delegation — only \`task_id\` and
@@ -377,6 +388,7 @@ export function workSkillPromptPointer(
       "When asked to consult another Room Agent, use `agent.delegate` through `$RAINVER_CLI` if listed. Use `workspace_access: \"read\"` for independent research or review.",
       "If delegation is unavailable or refused, report the reason. Do not launch a vendor CLI to stand in for the Room Agent.",
     ] : []),
+    ...(options.workDocs ? [PROJECT_WORK_DOCS_POLICY] : []),
     ...(options.noteReads ? [NOTE_WORK + " Use conversation.notes.read with notes.list then notes.get. For a pinned link pass text_version to notes.revisions or notes.block_reference. A link never grants access."] : []),
     ...(options.personalAccountReads ? ["", PERSONAL_PROJECT_READS] : resumed ? [] : options.domainActions
       ? ["Use only this Run’s listed domain actions; finish through the bound domain write.","Do not call Task, artifact or delegation actions that are absent from list."]

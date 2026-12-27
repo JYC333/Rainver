@@ -9,7 +9,7 @@ import { withProviderRouteHold } from "../providers/routeHold.js";
 import { providerProxyLeases } from "../providers/proxy/lease.js";
 import { resolveRuntimeContextPolicyForExecution, runtimeContextPolicyFence } from "../policy/runtimeContextPolicyRepository.js";
 import type { RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
-import { objectSourceLineage, retrievalLineageRef, sourcedObjectKey, type SourcedObjectRef } from "../retrieval/objectSourceConnections.js";
+import { objectSourceLineage, retrievalLineageRef, sourcedObjectKey, type SourcedObjectRef } from "../retrieval/objectLineageRead.js";
 import type { RetrievalRegistry } from "../retrieval/registry.js";
 import { lockRetrievalReleaseBatch, releaseRootResource, type RetrievalReleaseScope } from "../retrieval/releaseClosure.js";
 import { RetrievalSearchService } from "../retrieval/searchService.js";

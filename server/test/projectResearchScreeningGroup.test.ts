@@ -3,7 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { upsertPendingResearchCheckpoint } from "../src/modules/projectResearch/checkpointWriter.js";
 import { registerProjectResearchExecutionHandlers } from "../src/modules/projectResearch/executionRegistration.js";
-import { researchState } from "../src/modules/projectResearch/operationProjection.js";
+import { researchState } from "../src/modules/projectResearch/operationState.js";
 import { ProjectResearchOrchestrator } from "../src/modules/projectResearch/orchestrator.js";
 import { ProjectResearchScreeningCoordinator } from "../src/modules/projectResearch/pipeline/screeningCoordinator.js";
 import { ProjectResearchRepository } from "../src/modules/projectResearch/repository.js";

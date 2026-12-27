@@ -122,11 +122,11 @@ export async function sendNotificationWebhook(
   }
   const timeoutMs = Math.min(config.requestTimeoutMs, 30_000);
   const send: WebhookTransport = transportOverride ?? (async (url, outbound, timeout) => {
+    // `request` follows no redirect, so the target the policy allowed is the only one reached.
     const upstream = await undiciRequest(url, {
       method: "POST",
       headers: { "content-type": "application/json", "user-agent": "rainver-server" },
       body: outbound,
-      maxRedirections: 0,
       signal: AbortSignal.timeout(timeout),
     });
     await drainResponseBody(upstream.body);

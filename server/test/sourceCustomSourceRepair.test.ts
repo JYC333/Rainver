@@ -9,11 +9,12 @@ import { seedLegacyCustomSourceVersion, seedCustomSourceWorld, upsertCustomSourc
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { loadConfig, type ServerConfig } from "../src/config.js";
+import { runtimeConfig } from "./support/runtimeConfig.js";
 import { CustomSourceCreateFlowService } from "../src/modules/sources/customSources/customSourceCreateFlowService.js";
 import { CustomSourceRepairService } from "../src/modules/sources/customSources/customSourceRepairService.js";
 import { HttpError } from "../src/modules/routeUtils/common.js";
 import { PgCustomSourceHandlerRepository } from "../src/modules/sources/customSources/customSourceHandlerRepository.js";
-import { createDefaultProposalApplierRegistry } from "../src/modules/proposals/applierRegistry.js";
+import { createDefaultProposalApplierRegistry } from "../src/composition/proposalAppliers.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 
 // Real-Postgres integration tests for repair and rollback.
@@ -39,12 +40,12 @@ beforeEach(async () => {
   );
   await seedCustomSourceWorld(db.pool, IDENTITY);
   artifactStorageRoot = await mkdtemp(join(tmpdir(), "custom-source-repair-artifacts-"));
-  config = {
+  config = runtimeConfig({
     ...loadConfig({}),
     databaseUrl: db.connectionUri,
     artifactStorageRoot,
     customSourceAllowedLanguages: ["typescript_node", "declarative_pipeline_v1"],
-  };
+  });
   createFlow = new CustomSourceCreateFlowService(db.pool, config);
   repairService = new CustomSourceRepairService(db.pool, config);
 });

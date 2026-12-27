@@ -6,7 +6,8 @@ import { useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { BarChart3, FilePlus2, FileSearch, FolderKanban, Loader2, Package, SlidersHorizontal, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { artifactsApi, knowledgeApi } from '../../api/client'
+import type { AllSpacesSource } from '@rainver/protocol'
+import { allSpacesApi, artifactsApi, knowledgeApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg, isNotFoundError } from '../../lib/utils'
 import type {
@@ -25,7 +26,11 @@ import { Select } from '../../components/ui/select'
 import { Skeleton } from '../../components/ui/skeleton'
 import { PreviewBadge } from '../../components/PreviewBadge'
 import { ScopeBadge } from '../../components/ScopeBadge'
+import { PartialSpacesNotice, TargetSpaceSelect } from '../../components/AllSpaces'
+import { SpaceBadge } from '../../components/SpaceBadge'
 import { ProjectFolderSelectors } from '../../components/ProjectFolderSelectors'
+import { FileCover } from '../../components/file/FileCover'
+import { isPdfArtifact } from '../../components/pdf/pdfArtifact'
 import { TechnicalIdField } from '../../components/TechnicalIdField'
 
 const MAX_CALIBRATION_DRAFTS = 10
@@ -53,6 +58,10 @@ function ScopedArtifacts() {
   const typeScope = JSON.stringify([projectFilter, folderFilter])
   const [knownTypes, setKnownTypes] = useState<{ scope: string; values: string[] }>({ scope: typeScope, values: [] })
   const [items, setItems] = useState<Artifact[]>([])
+  const [sources, setSources] = useState<AllSpacesSource[]>()
+  // The retrieval reports read and write in one Space; over all Spaces the person names it.
+  const [chosenSpaceId, setChosenSpaceId] = useState<string | null>(null)
+  const reportSpaceId = activeSpaceId ?? chosenSpaceId
   const [loading, setLoading] = useState(true)
   const [fType, setFType] = useState(artifactTypeFilter)
   const pageScope = JSON.stringify([typeScope, fType])
@@ -91,27 +100,26 @@ function ScopedArtifacts() {
   const listRequest = useRef(0)
 
   const load = useCallback(async () => {
-    if (!activeSpaceId) {
-      setItems([])
-      setTotal(0)
-      setLoading(false)
-      return
-    }
     const request = ++listRequest.current
     setLoading(true)
     try {
-      const p = await artifactsApi.list({
+      const query = {
         limit: pageSize,
         offset,
         artifact_type: fType.trim() || undefined,
         project_id: projectFilter || undefined,
         project_folder_id: folderFilter || undefined,
-      })
+      }
+      const p = activeSpaceId
+        ? await artifactsApi.list(query, { spaceId: activeSpaceId })
+        : await allSpacesApi.list<Artifact>('artifacts', query)
+      const total = p.total ?? 0
       if (request !== listRequest.current) return
       setItems(p.items)
-      setTotal(p.total)
-      if (offset > 0 && offset >= p.total) {
-        setPage({ scope: pageScope, offset: Math.floor(Math.max(0, p.total - 1) / pageSize) * pageSize })
+      setTotal(total)
+      setSources('spaces' in p ? p.spaces : undefined)
+      if (offset > 0 && offset >= total) {
+        setPage({ scope: pageScope, offset: Math.floor(Math.max(0, total - 1) / pageSize) * pageSize })
       }
       setKnownTypes(previous => ({
         scope: typeScope,
@@ -154,9 +162,9 @@ function ScopedArtifacts() {
     fType,
   ])].filter(Boolean).sort()
 
-  async function dl(id: string) {
+  async function dl({ id, space_id }: Artifact) {
     try {
-      await artifactsApi.export(id, { project_folder_id: folderFilter || undefined })
+      await artifactsApi.export(id, { project_folder_id: folderFilter || undefined }, { spaceId: space_id })
       toast.success('Download started')
     } catch (e) {
       if (isNotFoundError(e)) {
@@ -167,7 +175,20 @@ function ScopedArtifacts() {
     }
   }
 
+  /** What was typed or made for one Space does not carry over to another. */
+  function chooseReportSpace(spaceId: string) {
+    setChosenSpaceId(spaceId || null)
+    setGeneratedArtifactId(null)
+    setGeneratedProposalId(null)
+    setExplainArtifactId(null)
+    setExplainObjectId('')
+    setCalibrationArtifactId(null)
+    setCalibrationEvidenceIds('')
+    setCalibrationDrafts([])
+  }
+
   async function generateDiagnostics() {
+    if (!reportSpaceId) return
     setGenerating(true)
     setGeneratedArtifactId(null)
     setGeneratedProposalId(null)
@@ -176,7 +197,7 @@ function ScopedArtifacts() {
         window_days: reportLimit(windowDays, 30, 365),
         limit: reportLimit(diagnosticLimit, 200, 1000),
         create_packet: createDiagnosticsPacket,
-      })
+      }, { spaceId: reportSpaceId })
       setGeneratedArtifactId(result.artifact_id)
       setGeneratedProposalId(result.proposal_id ?? null)
       setArtifactTypeFilter('retrieval_eval_report')
@@ -194,7 +215,7 @@ function ScopedArtifacts() {
   async function generateExplainReport() {
     const query = explainQuery.trim()
     const objectId = explainObjectId.trim()
-    if (!query || !objectId) return
+    if (!query || !objectId || !reportSpaceId) return
     setExplaining(true)
     setExplainArtifactId(null)
     try {
@@ -206,7 +227,7 @@ function ScopedArtifacts() {
         mode: explainMode,
         max_results: reportLimit(explainMaxResults, 10, 50),
         persist_artifact: true,
-      })
+      }, { spaceId: reportSpaceId })
       setExplainArtifactId(result.artifact_id ?? null)
       setArtifactTypeFilter('retrieval_explain_report')
       toast.success(result.target.returned ? 'Explain report created: target returned' : 'Explain report created: target missed')
@@ -264,7 +285,7 @@ function ScopedArtifacts() {
   async function createCalibrationDecision() {
     const inline = calibrationDrafts.length === 0 ? currentCalibrationDecision() : null
     const decisions = calibrationDrafts.length > 0 ? calibrationDrafts : inline ? [inline] : []
-    if (decisions.length === 0) return
+    if (decisions.length === 0 || !reportSpaceId) return
     setCalibrating(true)
     setCalibrationArtifactId(null)
     try {
@@ -273,7 +294,7 @@ function ScopedArtifacts() {
         suite: calibrationSuite.trim() || undefined,
         review_scope: 'private',
         decisions,
-      })
+      }, { spaceId: reportSpaceId })
       setCalibrationArtifactId(result.artifact_id)
       setCalibrationDrafts([])
       setArtifactTypeFilter('retrieval_calibration_decision')
@@ -300,8 +321,8 @@ function ScopedArtifacts() {
         </div>
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Artifacts</h1>
-          <p className="text-sm text-muted-foreground">Browse and export space-scoped artifacts.</p>
-          <p className="text-xs text-muted-foreground">Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}</p>
+          <p className="text-sm text-muted-foreground">Browse and export artifacts.</p>
+          <p className="text-xs text-muted-foreground">{t('space.viewing', { name: activeSpaceId ? activeSpaceName ?? activeSpaceId : t('space.all') })}</p>
           {projectFilter && (
             <span className="inline-flex items-center gap-1 mt-0.5 px-2 py-0.5 rounded-full bg-accent/40 text-xs text-accent-foreground">
               <FolderKanban className="size-3" />
@@ -326,8 +347,10 @@ function ScopedArtifacts() {
             onChange={setArtifactTypeFilter}
           />
         </div>
-        <div className="grid min-w-[360px] grid-cols-2 gap-2">
+        {/* A Project belongs to one Space, so its filter is offered inside one. */}
+        {activeSpaceId && <div className="grid min-w-[360px] grid-cols-2 gap-2">
           <ProjectFolderSelectors
+            spaceId={activeSpaceId}
             projectId={projectFilter}
             folderId={folderFilter}
             onProjectChange={value => setSearchParams(params => {
@@ -343,9 +366,12 @@ function ScopedArtifacts() {
             projectLabel="Project"
             folderLabel="Project Folder"
           />
-        </div>
+        </div>}
         <Button variant="secondary" size="sm" onClick={load}>Refresh</Button>
       </div>
+
+      {!activeSpaceId && <TargetSpaceSelect value={chosenSpaceId} onChange={chooseReportSpace}
+        disabled={generating || explaining || calibrating} className="sm:max-w-xs" />}
 
       <Card className="p-4 space-y-3">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
@@ -389,7 +415,7 @@ function ScopedArtifacts() {
                 />
                 create packet
               </label>
-              <Button size="sm" onClick={generateDiagnostics} disabled={generating || !activeSpaceId}>
+              <Button size="sm" onClick={generateDiagnostics} disabled={generating || !reportSpaceId}>
                 {generating ? <Loader2 className="size-3.5 animate-spin" /> : <FilePlus2 className="size-3.5" />}
                 Generate
               </Button>
@@ -399,12 +425,12 @@ function ScopedArtifacts() {
         {(generatedArtifactId || generatedProposalId) && (
           <div className="flex flex-wrap gap-3 text-xs">
             {generatedArtifactId && (
-              <Link to={artifactHref(generatedArtifactId)} className="text-accent-foreground hover:underline">
+              <Link spaceId={reportSpaceId} to={artifactHref(generatedArtifactId)} className="text-accent-foreground hover:underline">
                 Open generated diagnostics report
               </Link>
             )}
             {generatedProposalId && (
-              <Link to={`/proposals/${generatedProposalId}`} className="text-accent-foreground hover:underline">
+              <Link spaceId={reportSpaceId} to={`/proposals/${generatedProposalId}`} className="text-accent-foreground hover:underline">
                 Open diagnostics packet
               </Link>
             )}
@@ -413,7 +439,7 @@ function ScopedArtifacts() {
       </Card>
 
       <Card className="p-4 space-y-3">
-        <div className="flex flex-col gap-3 xl:flex-row xl:items-end xl:justify-between">
+        <div className="flex flex-col gap-3 2xl:flex-row 2xl:items-end 2xl:justify-between">
           <div className="flex items-start gap-3">
             <div className="mt-0.5 rounded-md border border-border bg-muted/30 p-2">
               <FileSearch className="size-4 text-accent-foreground" />
@@ -425,7 +451,7 @@ function ScopedArtifacts() {
               </p>
             </div>
           </div>
-          <div className="grid gap-2 md:grid-cols-[minmax(180px,1fr)_140px_minmax(220px,1fr)_90px_120px_auto] xl:min-w-[840px]">
+          <div className="grid gap-2 md:grid-cols-[minmax(180px,1fr)_140px_minmax(220px,1fr)_90px_120px_auto] 2xl:min-w-[840px]">
             <div className="space-y-1">
               <Label className="text-xs">query</Label>
               <input
@@ -473,7 +499,7 @@ function ScopedArtifacts() {
             <Button
               size="sm"
               onClick={generateExplainReport}
-              disabled={explaining || !activeSpaceId || !explainQuery.trim() || !explainObjectId.trim()}
+              disabled={explaining || !reportSpaceId || !explainQuery.trim() || !explainObjectId.trim()}
               className="self-end"
             >
               {explaining ? <Loader2 className="size-3.5 animate-spin" /> : <FileSearch className="size-3.5" />}
@@ -482,7 +508,7 @@ function ScopedArtifacts() {
           </div>
         </div>
         {explainArtifactId && (
-          <Link to={artifactHref(explainArtifactId)} className="text-xs text-accent-foreground hover:underline">
+          <Link spaceId={reportSpaceId} to={artifactHref(explainArtifactId)} className="text-xs text-accent-foreground hover:underline">
             Open generated explain report
           </Link>
         )}
@@ -501,7 +527,7 @@ function ScopedArtifacts() {
               </p>
             </div>
           </div>
-          <div className="grid gap-2 lg:grid-cols-[150px_150px_180px_110px_minmax(220px,1fr)_minmax(180px,1fr)_auto] 2xl:min-w-[1080px]">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-[150px_150px_180px_110px_minmax(220px,1fr)_minmax(180px,1fr)_auto] 2xl:min-w-[1080px]">
             <div className="space-y-1">
               <Label className="text-xs">label</Label>
               <input
@@ -561,7 +587,7 @@ function ScopedArtifacts() {
                 size="sm"
                 variant="outline"
                 onClick={addCalibrationDecision}
-                disabled={calibrating || calibrationDraftsFull || !activeSpaceId || !calibrationProof.trim()}
+                disabled={calibrating || calibrationDraftsFull || !reportSpaceId || !calibrationProof.trim()}
               >
                 <FilePlus2 className="size-3.5" />
                 Add
@@ -569,7 +595,7 @@ function ScopedArtifacts() {
               <Button
                 size="sm"
                 onClick={createCalibrationDecision}
-                disabled={calibrating || !activeSpaceId || (!calibrationProof.trim() && calibrationDrafts.length === 0)}
+                disabled={calibrating || !reportSpaceId || (!calibrationProof.trim() && calibrationDrafts.length === 0)}
               >
                 {calibrating ? <Loader2 className="size-3.5 animate-spin" /> : <SlidersHorizontal className="size-3.5" />}
                 Save {calibrationDrafts.length > 0 ? `(${calibrationDrafts.length})` : ''}
@@ -608,7 +634,7 @@ function ScopedArtifacts() {
           </div>
         </div>
         {calibrationArtifactId && (
-          <Link to={artifactHref(calibrationArtifactId)} className="text-xs text-accent-foreground hover:underline">
+          <Link spaceId={reportSpaceId} to={artifactHref(calibrationArtifactId)} className="text-xs text-accent-foreground hover:underline">
             Open calibration decision
           </Link>
         )}
@@ -627,23 +653,26 @@ function ScopedArtifacts() {
         )}
       </Card>
 
+      {!loading && <PartialSpacesNotice sources={sources} onRetry={() => void load()} />}
       {loading ? (
         <Card className="p-6"><Skeleton className="h-24 w-full" /></Card>
       ) : items.length === 0 ? (
         <Card className="p-10 text-center text-sm text-muted-foreground">
-          {activeSpaceId ? 'No artifacts.' : 'Select an operational space to browse artifacts.'}
+          No artifacts.
         </Card>
       ) : (
         <div className="space-y-3">
           {items.map(a => (
             <Card key={a.id} className="p-4 flex flex-wrap justify-between gap-3">
-              <div className="min-w-0">
+              {isPdfArtifact(a) && <FileCover address={a.has_cover ? artifactsApi.coverAddress(a.id, {}, a.space_id) : null} />}
+              <div className="min-w-0 flex-1">
                 <div className="font-medium text-sm truncate">
-                  <Link to={artifactHref(a.id)} className="text-accent-foreground hover:underline">
+                  <Link spaceId={a.space_id} to={artifactHref(a.id)} className="text-accent-foreground hover:underline">
                     {a.title}
                   </Link>
                 </div>
                 <div className="flex flex-wrap gap-1.5 mt-1 items-center">
+                  {!activeSpaceId && <SpaceBadge spaceId={a.space_id} />}
                   <Badge variant="secondary">{a.artifact_type}</Badge>
                   <ScopeBadge visibility={a.visibility} omitShared />
                   {a.project_folder_id && <Badge variant="outline">folder</Badge>}
@@ -651,13 +680,13 @@ function ScopedArtifacts() {
                   <span className="text-xs text-muted-foreground">{formatDateTime(a.created_at, { timeStyle: 'medium' })}</span>
                 </div>
                 {a.run_id && (
-                  <Link to={sourceWorkPath(a.run_id)} className="text-xs text-accent-foreground hover:underline mt-2 inline-block">
+                  <Link spaceId={a.space_id} to={sourceWorkPath(a.run_id)} className="text-xs text-accent-foreground hover:underline mt-2 inline-block">
                     {t('work_ui.view_source')}
                   </Link>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" variant="outline" disabled={!a.exportable} onClick={() => dl(a.id)}>Export</Button>
+                <Button size="sm" variant="outline" disabled={!a.exportable} onClick={() => dl(a)}>Export</Button>
               </div>
             </Card>
           ))}

@@ -137,4 +137,4 @@ describe("networkProfiles", () => {
 });
 
 // The settings routes' owner/admin gate (a member is refused 403, a non-member 404) is the shared read's own,
-// checked on real PostgreSQL route-for-route against the personal Assistant's read (`personReadsDb.test.ts`).
+// checked on real PostgreSQL route-for-route against the personal Assistant's read (`personReadsDb.suite.ts`).

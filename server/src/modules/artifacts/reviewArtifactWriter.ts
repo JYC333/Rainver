@@ -22,7 +22,8 @@ interface InsertArtifactRowInput {
   artifactType: string;
   title: string;
   content: string | null;
-  storagePath?: string;
+  /** The stored file this row shows. */
+  fileVersionId?: string;
   metadata: unknown;
   canonicalFormat: string;
   visibility: string;
@@ -52,13 +53,13 @@ export async function insertArtifactRow(db: Queryable, input: InsertArtifactRowI
        storage_ref, storage_path, mime_type, exportable, export_formats_json,
        canonical_format, preview, relevant_period_start, relevant_period_end,
        created_at, updated_at, metadata_json, visibility, owner_user_id,
-       trust_level, project_id, surface_role
+       trust_level, project_id, surface_role, file_version_id
      ) VALUES (
        $1, $2, $3, $4, $5, $6, $7,
-       NULL, $20, $8, $9, $10::jsonb,
+       NULL, NULL, $8, $9, $10::jsonb,
        $11, $12, NULL, NULL,
        $13, $13, $14::jsonb, $15, $16,
-       $17, $18, $19
+       $17, $18, $19, $20
      )`,
     [
       id,
@@ -80,7 +81,7 @@ export async function insertArtifactRow(db: Queryable, input: InsertArtifactRowI
       input.trustLevel ?? "medium",
       input.projectId ?? null,
       input.surfaceRole ?? "user_output",
-      input.storagePath ?? null,
+      input.fileVersionId ?? null,
     ],
   );
   noteReportOutput(db,"artifact",id);

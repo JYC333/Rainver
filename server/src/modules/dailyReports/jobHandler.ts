@@ -3,7 +3,7 @@ import type {ServerConfig} from '../../config.js';
 import {dbPool,withQueryableTransaction,HttpError,type Queryable} from '../routeUtils/common.js';
 import type {JobHandlerRegistry} from '../jobs/handlerRegistry.js';
 import {JobEffectLeaseLost,lockCurrentJobClaim,withJobEffectAuthority} from '../jobs/effectAuthority.js';
-import {PgJobQueueRepository} from '../jobs/repository.js';
+import {PgJobQueueRepository,type RunJobSettlement} from '../jobs/repository.js';
 import {failBoundedProviderTaskRun} from '../runs/boundedProviderTaskRun.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {canonicalRunOutput} from '../runs/orchestrationResults.js';
@@ -14,7 +14,7 @@ import {DailyCaptureReportService,type DailyReportResult} from './service.js';
 import {authorizeDailyReport,reportFingerprint,type DailyReportSnapshot} from './authority.js';
 import {DAILY_REPORT_JOB} from './runOperation.js';
 
-export function registerDailyCaptureReportHandler(registry:JobHandlerRegistry,config:ServerConfig):void{
+export function registerDailyCaptureReportHandler(registry:JobHandlerRegistry,config:ServerConfig,settleRun:RunJobSettlement):void{
  if(!config.databaseUrl)return;
  registry.register(DAILY_REPORT_JOB,async job=>{
   const db=dbPool(config),stored=await new PgJobQueueRepository(db).getJob(job.job_id);
@@ -25,6 +25,9 @@ export function registerDailyCaptureReportHandler(registry:JobHandlerRegistry,co
   try {
   const gate=async(tx:Queryable)=>{
    await authorizeDailyReport(tx,snapshot,attempt?.provider_id,attempt?.model);
+   // Its schedule's run asks the work decision as the report itself at every step (ADR 0040): still on, its owner still
+   // in the Space. A person's own report now is decided as that person by its route.
+   if(snapshot.triggerOrigin==='automation'){const {assertWorkCapability}=await import('../access/workSubjects.js');await assertWorkCapability(tx,'daily_capture_report',snapshot.spaceId,snapshot.setting.id,'execute',snapshot.userId);}
    // Authority closure first, then Run -> Job claim: the order queue cancel,
    // final failure and reclaim take (lockBackingRun before the Job row).
    const run=(await tx.query<{status:string;owner_user_id:string;execution_kind:string;provider_task_control_id:string|null;provider_task_delivery_id:string|null;provider_task_snapshot_id:string|null}>('SELECT status,owner_user_id,execution_kind,provider_task_control_id,provider_task_delivery_id,provider_task_snapshot_id FROM runs WHERE space_id=$1 AND id=$2 FOR UPDATE',[job.space_id,runId])).rows[0];
@@ -44,6 +47,8 @@ export function registerDailyCaptureReportHandler(registry:JobHandlerRegistry,co
    await lockCurrentJobClaim(tx,job);
    const result={...output,run_id:runId};
    if(!await new PgJobQueueRepository(tx).completeJob(job.job_id,result,job.worker_id))throw new JobEffectLeaseLost();
+   // ADR 0040 run record: a report artifact is what it wrote; a day with no captures is a real no match.
+   await reportRunFinished(tx,snapshot,job.job_id,runId,output.status==='succeeded'&&output.artifact_id?'wrote':output.capture_count===0&&output.status!=='failed'?'no_match':'unverified');
    return result;
   });
   // Admission cannot be replayed after an unknown external effect. Reclaim's
@@ -52,6 +57,10 @@ export function registerDailyCaptureReportHandler(registry:JobHandlerRegistry,co
    await gate(tx);await audit(tx);
    const started=await tx.query("UPDATE jobs SET result_json=COALESCE(result_json,'{}'::jsonb)||'{\"source_dispatch\":\"started\"}'::jsonb WHERE id=$1 AND result_json->>'source_dispatch' IS DISTINCT FROM 'started' RETURNING id",[job.job_id]);
    if(!started.rows.length)throw new JobEffectLeaseLost('Daily report outcome unknown; do not repeat');
+   // ADR 0040 run record: started here, with the configuration it runs (a change meanwhile does not count it).
+   const {workRunStarted}=await import('../access/workRuns.js');
+   await workRunStarted(tx,{spaceId:snapshot.spaceId,category:'daily_capture_report',itemId:snapshot.setting.id,trigger:snapshot.triggerOrigin==='automation'?'scheduled':'manual',
+    runKey:`daily_report_job:${job.job_id}`,runId});
   });
   // Set only once this claim's own marker committed; an earlier claim's marker never sets it.
   startedHere=true;
@@ -87,9 +96,17 @@ export function registerDailyCaptureReportHandler(registry:JobHandlerRegistry,co
     // left by an earlier claim (refused at this claim's gate) or of unknown
     // commit outcome stays fenced; with no start there is nothing to mark.
     if(startedHere)await tx.query(`UPDATE jobs SET result_json=COALESCE(result_json,'{}'::jsonb)||'{"daily_report_retry_safe":true}'::jsonb WHERE id=$1 AND result_json->>'daily_report_send_admitted' IS DISTINCT FROM 'true' AND result_json->>'effect_started' IS DISTINCT FROM 'true'`,[job.job_id]);
-    if(await new PgJobQueueRepository(tx).failJob(job.job_id,'Daily report failed; external work will not be repeated',job.worker_id)!=='failed')throw new JobEffectLeaseLost();
+    if(await new PgJobQueueRepository(tx,settleRun).failJob(job.job_id,'Daily report failed; external work will not be repeated',job.worker_id)!=='failed')throw new JobEffectLeaseLost();
+    await reportRunFinished(tx,snapshot,job.job_id,runId,'failed');
    });
    throw error;
   }
  });
+}
+
+/** The report's run record (ADR 0040 `access/workRuns.ts`), in the settling transaction; never undoes it. */
+async function reportRunFinished(tx:Queryable,snapshot:DailyReportSnapshot,jobId:string,runId:string,outcome:'wrote'|'no_match'|'unverified'|'failed'):Promise<void>{
+ const {workRunFinished}=await import('../access/workRuns.js');
+ await workRunFinished(tx,{spaceId:snapshot.spaceId,category:'daily_capture_report',itemId:snapshot.setting.id,trigger:snapshot.triggerOrigin==='automation'?'scheduled':'manual',
+  runKey:`daily_report_job:${jobId}`,runId,outcome,failureCode:outcome==='failed'?'daily_report_failed':null});
 }

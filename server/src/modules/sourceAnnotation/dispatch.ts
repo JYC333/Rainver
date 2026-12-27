@@ -7,7 +7,7 @@ import type {JobEnvelopeForHandler} from '../jobs/handlerRegistry.js';
 import {lockCurrentJobClaim} from '../jobs/effectAuthority.js';
 import {lockReadingMutations} from '../sources/readingMutationAccess.js';
 import {sourceItemFullContentReadClause} from '../sources/sourceItemAccess.js';
-import {assertReadingRunEgress} from '../sources/readingMethods/context.js';
+import {assertReadingConnectionEgress} from '../sources/readingMethods/connectionEgress.js';
 import {PgSourceAnnotationRepository} from './repository.js';
 
 type Input={id:string;hash:string;connection_id:string|null;responsible_user_id:string};
@@ -38,6 +38,6 @@ export async function assertAnnotationRunDispatch(db:Queryable,run:RunRecord){
  for(const item of context.items){
   const readable=(await db.query(`SELECT i.id FROM source_items i WHERE i.space_id=$1 AND i.id=$2 AND ${sourceItemFullContentReadClause('i','$3')}`,[run.space_id,item.id,item.responsible_user_id])).rows[0];
   if(!readable)throw new HttpError(403,'Annotation Source access withdrawn');
-  await assertReadingRunEgress(db,run,item.connection_id);
+  await assertReadingConnectionEgress(db,run,item.connection_id);
  }
 }

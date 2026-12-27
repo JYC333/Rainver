@@ -430,7 +430,7 @@ test('The Project chat follows the window until the person chooses, and never sq
     await to(1440)
     await chat.waitFor()
     assert.doesNotMatch(await chat.innerText(), /Half a thought/)
-    await page.locator('[data-project-navigation]').getByRole('link', { name: 'Projects', exact: true }).click()
+    await page.locator('[data-project-header-slot]').getByRole('link', { name: 'Back to projects', exact: true }).click()
     await page.getByRole('link', { name: /Team knowledge base/ }).first().click()
     await chat.waitFor()
 

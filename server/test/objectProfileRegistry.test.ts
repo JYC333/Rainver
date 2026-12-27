@@ -1,3 +1,4 @@
+import { fakeDbPool } from "./support/fakePool.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeAuthRepository } from "./support/routeFakes.js";
 import type { FastifyInstance } from "fastify";
@@ -14,10 +15,11 @@ import { useReviewPacketDatabase } from "./support/reviewPacketDatabase.js";
 import { insertProposalRow } from "../src/modules/proposals/reviewPackets.js";
 import { __setContentCreationContextResolverForTests } from "../src/modules/access/creationContext.js";
 
-vi.mock("../src/db/pool.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../src/db/pool.js")>(),
-  getDbPool: vi.fn(),
-}));
+vi.mock("../src/db/pool.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/db/pool.js")>();
+  // The real-database tests below use the pool of their own database.
+  return { ...actual, getDbPool: vi.fn(actual.getDbPool) };
+});
 
 let app: FastifyInstance | undefined;
 
@@ -491,13 +493,13 @@ interface Handler {
 function mockPool(handler: Handler): void {
   const query = async (sql: string, params: readonly unknown[] = []) =>
     handler(sql, params) ?? { rows: [], rowCount: 0 };
-  vi.mocked(getDbPool).mockReturnValue({
+  vi.mocked(getDbPool).mockReturnValue(fakeDbPool({
     query,
     connect: async () => ({
       query,
       release: () => undefined,
     }),
-  } as never);
+  } as never));
 }
 
 

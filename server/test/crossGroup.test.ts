@@ -1,3 +1,4 @@
+import { contentDecisionFromDb } from "../src/modules/access/contentAccessQuery.js";
 import {randomUUID} from 'node:crypto';
 import {seedSpaceOwnerProject,seedSpaceMember,seedMainlineRoomsForAllProjects} from './support/domainSeeds.js';
 import {waitForBlockedBy} from './support/lockWait.js';
@@ -9,7 +10,9 @@ import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { crossSpaceRetrievalModule } from "../src/modules/crossSpaceRetrieval/index.js";
 import { __setCrossSpaceRetrievalServiceFactoryForTests } from "../src/modules/crossSpaceRetrieval/routes.js";
-import { CrossSpaceRetrievalService, PERSONAL_AGGREGATED_RESOURCE_TYPES, personalAggregatedRetrievalRegistry } from "../src/modules/crossSpaceRetrieval/service.js";
+import { personalAggregatedRetrievalRegistry } from "../src/composition/runReadAuthority.js";
+import { PERSONAL_AGGREGATED_RESOURCE_TYPES } from "../src/modules/crossSpaceRetrieval/pointerRegistry.js";
+import { CrossSpaceRetrievalService } from "../src/modules/crossSpaceRetrieval/requestService.js";
 import { RetrievalProjectionService } from "../src/modules/retrieval/projectionService.js";
 import { insertKnowledgeItem } from "./support/knowledgeFixtures.js";
 import { buildModuleServer } from "./support/moduleServer.js";
@@ -381,7 +384,7 @@ describe("crossSpaceRetrievalDb", () => {
       const {a,b}=await pointers(),disclosure=await service().discloseEgress(USER,[a,b]);
       const summary=await service().storeSingleSourceSummary(USER,[a],'PRIVATE summary body');
       const fused=await service().storeFusedConclusion({userId:USER,disclosureId:disclosure.disclosure_id,pointerIds:[a,b],conclusion:'PRIVATE fused body'});
-      const {assertArtifactReadable}=await import('../src/modules/reader/repository.js');
+      const {assertArtifactReadable}=await import('../src/modules/reader/documentAccess.js');
       for(const [artifact,space,text] of [[summary.artifact_id,SPACE_A,'PRIVATE summary body'],[fused.artifact_id,PERSONAL,'PRIVATE fused body']] as const){
         __setAuthIdentityForTests({spaceId:space,userId:USER});
         const before=await app.inject({method:'GET',url:'/api/v1/artifacts/'+artifact});expect(before.statusCode,before.body).toBe(200);expect(before.body).toContain(text);
@@ -392,6 +395,15 @@ describe("crossSpaceRetrievalDb", () => {
         await expect(assertArtifactReadable(db.pool,{spaceId:space,userId:USER},artifact,"Not found")).rejects.toMatchObject({statusCode:404});
         await db.pool.query("UPDATE space_memberships SET status='active' WHERE user_id=$1",[USER]);
       }
+    });
+    it('withholds a stored result when a source pointer only survives under oversight',async()=>{
+      const {a}=await pointers();
+      const summary=await service().storeSingleSourceSummary(USER,[a],'summary');
+      await db.pool.query("UPDATE spaces SET oversight_mode='full' WHERE id=$1",[SPACE_A]);
+      await db.pool.query("UPDATE space_objects SET visibility='private',owner_user_id=$2,created_by_user_id=$2 WHERE id=$1",[A_SHARED,OTHER]);
+      const identity={spaceId:SPACE_A,userId:USER};
+      expect(await contentDecisionFromDb(db.pool,identity,'artifact',summary.artifact_id)).toBe('full');
+      expect(await contentDecisionFromDb(db.pool,identity,'artifact',summary.artifact_id,{includeOversight:false})).toBe('deny');
     });
     it('replay rereads current per-object grant authority and resolve withholds withdrawn content',async()=>{
       await db.pool.query("UPDATE space_objects SET visibility='selected_users',owner_user_id=$2,created_by_user_id=$2 WHERE id=$1",[A_SHARED,OTHER]);

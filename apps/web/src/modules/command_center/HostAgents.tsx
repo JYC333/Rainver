@@ -1,4 +1,4 @@
-import { repositoryAcpAdapter, isRepositoryAcpRegistryId, supportsGuidedLogin } from "@rainver/protocol"
+import { repositoryAcpAdapter, isRepositoryAcpRegistryId, hostOffersGuidedLogin, supportsGuidedLogin } from "@rainver/protocol"
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { useAppTranslation } from '../../i18n'
@@ -9,8 +9,11 @@ import { hasManagedUpdate, hasStableUpdate } from './runtimeVersions'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { errMsg } from '../../lib/utils'
+import { installationText } from '../../lib/installationText'
 import type { Host, HostRuntimeDefinitionOption, HostRuntimeUsage, RuntimeInstallation } from '../../types/api'
-import HostAgentRow, { type HostAgentLoginTarget } from './HostAgentRow'
+import HostAgentRow from './HostAgentRow'
+import { isAddedAccount, type NativeAccountChange } from './HostNativeAccounts'
+import type { HostAgentLoginTarget } from './RuntimeLoginActions'
 import RuntimeLoginTerminal from './RuntimeLoginTerminal'
 import GuidedLoginPanel from './GuidedLoginPanel'
 import { useHostToolOperations } from './useHostToolOperations'
@@ -28,8 +31,12 @@ function newerRelease(definition: string | null | undefined, catalog: string | u
   return catalog && hasStableUpdate(definition, catalog) ? catalog : definition
 }
 
-/** The copies of an adapter a host reports, in the shape the server stored. */
+/** The copies of an adapter a host reports, in the shape the server stored; an added account is not another copy. */
 function installationsOn(host: Host, adapter: HostRuntimeDefinitionOption): RuntimeInstallation[] {
+  return reportedOn(host, adapter).filter(entry => !isAddedAccount(entry))
+}
+
+function reportedOn(host: Host, adapter: HostRuntimeDefinitionOption): RuntimeInstallation[] {
   return host.capabilities_json?.installations?.[adapter.runtime_key] ?? []
 }
 
@@ -94,7 +101,10 @@ export default function HostAgents({
     terminal?: boolean
   } | null>(null)
   const guidable = loginOpen?.target.kind === 'configured' && supportsGuidedLogin(loginOpen.runtimeKey)
-  const guided = guidable && !loginOpen.terminal && host.capabilities_json?.guided_login === 1
+  const guided = guidable && !loginOpen.terminal && hostOffersGuidedLogin(host.capabilities_json, loginOpen.runtimeKey)
+  // Where a CLI has no login command of its own (Antigravity), its advertised terminal method is the terminal.
+  const terminalMethod = loginOpen ? host.capabilities_json?.installations?.[loginOpen.runtimeKey]
+    ?.find(copy => copy.id === loginOpen.installation)?.options?.auth_methods?.find(method => method.type === 'terminal') : undefined
   const loginRuntimeName = loginOpen && (adapters.find(adapter => adapter.runtime_key === loginOpen.runtimeKey)?.display_name ?? loginOpen.runtimeKey)
   const [adding, setAdding] = useState(false)
   const [registry, setRegistry] = useState<AcpRegistryEntry[] | null>(null)
@@ -168,7 +178,7 @@ export default function HostAgents({
       const next = new Map(previous)
       for (const [id,version] of previous) {
         const key = builtinAdaptersByRegistryId.get(id)?.runtime_key ?? enabledRegistryById.get(id)?.runtime_key
-        if (key && host.capabilities_json?.installations?.[key]?.some(copy => copy.id !== 'own' && copy.version === version)) next.delete(id)
+        if (key && host.capabilities_json?.installations?.[key]?.some(copy => copy.id !== 'own' && !isAddedAccount(copy) && copy.version === version)) next.delete(id)
       }
       return next.size === previous.size ? previous : next
     })
@@ -304,6 +314,28 @@ export default function HostAgents({
       if (!result.ok) throw new Error(result.error ?? 'rollback failed')
     })
 
+  /** Rejects with the Host's reason, which the dialog that asked shows; a change made from the menu has only the toast. */
+  async function changeAccount(adapter: HostRuntimeDefinitionOption, change: NativeAccountChange, name: string) {
+    const key = `${adapter.runtime_key}:accounts`
+    if (!startBusy(key)) throw new Error(t('management_ui.host_catalog.operation_in_progress'))
+    try {
+      const result = await (change.action === 'add' ? hostsApi.addNativeAccount(host.id, adapter.runtime_key, change.installation, change.label)
+        : change.action === 'remove' ? hostsApi.removeNativeAccount(host.id, adapter.runtime_key, change.installation)
+          : hostsApi.updateNativeAccount(host.id, adapter.runtime_key, change.installation, { ...(change.label !== undefined ? { label: change.label } : {}), ...(change.disabled !== undefined ? { disabled: change.disabled } : {}) }))
+      if (!result.ok) throw new Error(result.error ?? 'account change failed')
+      toast.success(t(`native_accounts.${change.action === 'add' ? 'added' : change.action === 'remove' ? 'removed' : 'updated'}`, { name }))
+    } catch (error) {
+      if (change.action === 'update' && change.disabled !== undefined) toast.error(errMsg(error))
+      throw error
+    } finally {
+      endBusy(key)
+    }
+  }
+
+  /** What to call a copy or account in a sentence: the name its owner gave it, where it has one. */
+  const nameOf = (runtimeKey: string, installation: string) => installationText(installation,
+    host.capabilities_json?.installations?.[runtimeKey]?.find(copy => copy.id === installation)?.native_account?.label)
+
   const loginDone = (loggedIn: boolean | null) => {
     setUsageReload(previous => previous + 1)
     void onChanged()
@@ -318,7 +350,6 @@ export default function HostAgents({
   }
 
   const runtimeRow = (adapter: HostRuntimeDefinitionOption) => {
-    const copies = installationsOn(host, adapter)
     const registryId = adapter.registry_id ?? enabledRegistryAgents?.find(agent => agent.runtime_key === adapter.runtime_key)?.id
     const catalogVersion = registry?.find(entry => entry.id === registryId)?.version
     const targetVersion = newerRelease(adapter.latest_managed_version, catalogVersion)
@@ -331,7 +362,7 @@ export default function HostAgents({
         key={adapter.runtime_key}
         host={host}
         adapter={{ ...adapter, latest_managed_version: targetVersion }}
-        copies={copies}
+        installations={reportedOn(host, adapter)}
         managedCopyVersion={registryVersion}
         targetInstallation={runtimeTarget?.runtime_key === adapter.runtime_key ? runtimeTarget.installation : undefined}
         installBusy={busy}
@@ -341,6 +372,7 @@ export default function HostAgents({
         onUpdateOwn={() => { void updateOwn(adapter) }}
         onUninstall={entry => { void uninstall(adapter, entry) }}
         onRollback={() => { void rollback(adapter) }}
+        onAccountChange={(change, name) => changeAccount(adapter, change, name)}
         onLogin={(installation, target) => {
           setUsage(previous => { const next = new Map(previous); next.delete(`${adapter.runtime_key}:${installation}`); return next })
           clearLoginCloseTimer()
@@ -386,7 +418,7 @@ export default function HostAgents({
         {t(host.capabilities_json?.installations?.[runtimeTarget.runtime_key]?.some(copy => copy.id === runtimeTarget.installation)
           ? 'runtime_failure_ui.located' : 'runtime_failure_ui.target_missing', {
           runtime: adapters.find(adapter => adapter.runtime_key === runtimeTarget.runtime_key)?.display_name ?? runtimeTarget.runtime_key,
-          installation: runtimeTarget.installation,
+          installation: nameOf(runtimeTarget.runtime_key, runtimeTarget.installation),
         })}
       </p>}
       <ul className="space-y-1">
@@ -412,8 +444,8 @@ export default function HostAgents({
         <Dialog open onOpenChange={open => { if (!open) { clearLoginCloseTimer(); setLoginOpen(null) } }}>
           <DialogContent className="max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto">
             <DialogHeader>
-              <DialogTitle>{guided ? t('guided_login.title', { runtime: loginRuntimeName }) : `${loginOpen.target.kind === 'logout' ? 'Logout' : 'Login'} · ${loginRuntimeName}`}</DialogTitle>
-              <DialogDescription>{guided ? t('guided_login.description', { host: host.name, installation: loginOpen.installation }) : `${host.name} · ${loginOpen.installation}`}</DialogDescription>
+              <DialogTitle>{guided ? t('guided_login.title', { runtime: loginRuntimeName }) : t(loginOpen.target.kind === 'logout' ? 'login_ui.logout_title' : 'login_ui.login_title', { runtime: loginRuntimeName })}</DialogTitle>
+              <DialogDescription>{guided ? t('guided_login.description', { host: host.name, installation: nameOf(loginOpen.runtimeKey, loginOpen.installation) }) : `${host.name} · ${nameOf(loginOpen.runtimeKey, loginOpen.installation)}`}</DialogDescription>
             </DialogHeader>
           {guided ? (
             <GuidedLoginPanel
@@ -421,11 +453,11 @@ export default function HostAgents({
               hostId={host.id} hostName={host.name} runtimeKey={loginOpen.runtimeKey} runtimeName={loginRuntimeName ?? loginOpen.runtimeKey}
               installation={loginOpen.installation}
               onDone={loginDone}
-              onUseTerminal={() => { clearLoginCloseTimer(); setLoginOpen(current => current && { ...current, terminal: true, attempt: current.attempt + 1 }) }}
+              onUseTerminal={() => { clearLoginCloseTimer(); setLoginOpen(current => current && { ...current, terminal: true, attempt: current.attempt + 1, ...(terminalMethod ? { target: { kind: 'acp' as const, method: terminalMethod } } : {}) }) }}
             />
           ) : (
           <>
-          {guidable && host.capabilities_json?.guided_login !== 1 && <p className="text-sm text-muted-foreground">{t('guided_login.host_update_hint', { host: host.name })}</p>}
+          {guidable && !hostOffersGuidedLogin(host.capabilities_json, loginOpen.runtimeKey) && <p className="text-sm text-muted-foreground">{t('guided_login.host_update_hint', { host: host.name })}</p>}
           <RuntimeLoginTerminal
             key={`${loginOpen.attempt}:${loginOpen.runtimeKey}:${loginOpen.installation}:${loginOpen.target.kind === 'acp' ? loginOpen.target.method.id : loginOpen.target.kind}`}
             hostId={host.id}

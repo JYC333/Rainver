@@ -1,7 +1,7 @@
 import type {CalendarRange, PhdCalendarTask} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {operationTransaction} from '../../db/operationTransaction.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import {ContentAccessAuditService} from '../contentAccess/audit.js';
 import {assertProjectReadableLocked} from '../projects/access.js';
 import {HttpError, type Queryable} from '../routeUtils/common.js';
@@ -48,7 +48,7 @@ export async function readPhdCalendarTasks(db: Queryable, config: ServerConfig,
     const taskById = new Map(tasks.map(task => [task.id, task]));
     for (const item of visible) {
       const linked = item.task_id ? taskById.get(item.task_id) : undefined;
-      const task = linked && await contentDecisionFromDb(db, identity, 'task', linked.id, {includeOversight: false}) === 'full' ? linked : undefined;
+      const task = linked && await contentRowDecision(db, identity, 'task', linked.id, {includeOversight: false}) === 'full' ? linked : undefined;
       if (!activeItem(item, task)) continue;
       const date = scheduledDate(item, task);
       if (!date) continue;

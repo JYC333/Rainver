@@ -2,10 +2,10 @@ import {SPACE_OPERATION_SCHEMAS,type OperationActor,type RegisteredSystemActionD
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import {HttpError,type SpaceUserIdentity} from '../routeUtils/common.js';
-import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
-import {lockSpaceRole} from '../spaces/writers.js';
+import { contentRowDecision } from "../access/contentRowAccess.js";
+import {lockSpaceRole} from '../spaces/roleLock.js';
 import {ContentAccessService} from './service.js';
-import {ContentDemotionService} from './demotion.js';
+import {ContentDemotionService,lockGuardedContent} from './demotion.js';
 
 type Input=Record<string,any>;
 const CONTENT_IDS=Object.keys(SPACE_OPERATION_SCHEMAS).filter(id=>id.startsWith('content.')) as SpaceOperationId[];
@@ -23,14 +23,16 @@ export function contentAccessRegistrations(defs:ReadonlyMap<string,RegisteredSys
   return CONTENT_IDS.map(id=>({
     definition:defs.get(id)!,
     successStatus:id==='content.access.update'?200:201,
+    // The rows a guard holds come after their Projects, which come before any person.
+    domainAuthorizationFirst:true,
     async resolve(_db,raw,a){
       const i=raw as Input;
       return {authority:`content:${i.resource_type}:${i.resource_id}`,targets:{resource_type:i.resource_type,resource_id:i.resource_id},resourceType:i.resource_type,resourceId:i.resource_id};
     },
     async authorize(db,raw,a){
       const i=raw as Input;
-      // The person's Space role is held until commit, so a demotion of the manager cannot interleave.
-      try{await lockSpaceRole(db,a.space_id,a.on_behalf_of_user_id!);}catch{throw hidden();}
+      // The person's Space role is held until commit, so a demotion of the manager cannot interleave; a guarded row holds it.
+      if(!await lockGuardedContent(db,identity(a),i.resource_type,i.resource_id))try{await lockSpaceRole(db,a.space_id,a.on_behalf_of_user_id!);}catch{throw hidden();}
       const allowed=id==='content.demotion.disclose'
         ?await new ContentDemotionService(db).ownsResource(identity(a),i.resource_type,i.resource_id)
         :await new ContentAccessService(db).manages(identity(a),i.resource_type,i.resource_id);
@@ -40,7 +42,7 @@ export function contentAccessRegistrations(defs:ReadonlyMap<string,RegisteredSys
       const out=raw as {space_id:string;resource_type?:string;resource_id?:string;proposal_id?:string};
       if(out.space_id!==a.space_id)throw hidden();
       if(id==='content.publication.request'){
-        if(await contentDecisionFromDb(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'proposal',out.proposal_id!,{includeOversight:false})==='deny')throw hidden();
+        if(await contentRowDecision(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'proposal',out.proposal_id!,{includeOversight:false})==='deny')throw hidden();
         return;
       }
       const allowed=id==='content.demotion.disclose'

@@ -1,6 +1,4 @@
-import { sessionEpoch } from '../lib/sessionResidue'
 import type {
-  ApiError,
   Artifact,
   EgressApprovalRequest,
   Page,
@@ -12,7 +10,8 @@ import type {
 } from '../types/api'
 import { operationAt } from './operations'
 import type { RequestOptions } from './transport'
-import { _spaceId, ACCOUNT_SWITCHED_HEADER, accountFetch, accountHeaders, ApiRequestError, BASE, formatApiErrorMessage, get, noteAccountSwitched, requestSessionCheck } from './transport'
+import { downloadFile, mediaAddress } from './fileContent'
+import { get } from './transport'
 import type { OperationOutput } from '@rainver/protocol'
 
 // ── Personal Memory Grants ─────────────────────────────────────────────────
@@ -34,6 +33,13 @@ export const personalMemoryGrantsApi = {
 }
 
 // ── Artifacts ─────────────────────────────────────────────────────────────
+interface ArtifactFileParams { project_folder_id?: string; project_id?: string; version_id?: string }
+
+function filePath(id: string, what: 'content' | 'cover' | 'export', params: ArtifactFileParams): string {
+  const query = new URLSearchParams(Object.entries(params).filter((entry): entry is [string, string] => entry[1] !== undefined))
+  return `/artifacts/${encodeURIComponent(id)}/${what}${query.size ? `?${query}` : ''}`
+}
+
 export const artifactsApi = {
   list: (params: {
     artifact_type?: string
@@ -54,79 +60,18 @@ export const artifactsApi = {
     if (params.offset !== undefined) q.offset = String(params.offset)
     return get<Page<Artifact>>('/artifacts?' + new URLSearchParams(q), options)
   },
-  get: (id: string, params: { project_folder_id?: string } = {}, options: RequestOptions = {}) => {
+  get: (id: string, params: { project_folder_id?: string; project_id?: string } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
     if (params.project_folder_id !== undefined) q.project_folder_id = params.project_folder_id
+    if (params.project_id !== undefined) q.project_id = params.project_id
     const suffix = new URLSearchParams(q).toString()
     return get<Artifact>(`/artifacts/${id}${suffix ? `?${suffix}` : ''}`, options)
   },
-  uploadDocument: (projectId: string, file: File, key: string, options: RequestOptions) => {
-    const form = new FormData()
-    form.append('file', file)
-    return operationAt<OperationOutput<'artifact.document.upload'>>(
-      'POST', `/projects/${encodeURIComponent(projectId)}/artifacts/documents`, form, key, options,
-    )
-  },
-  export: (id: string, params: { project_folder_id?: string; project_id?: string } = {}, options: RequestOptions = {}) => downloadArtifactExport(id, params, options),
-}
-
-async function downloadArtifactExport(
-  artifactId: string,
-  params: { project_folder_id?: string; project_id?: string } = {},
-  options: RequestOptions = {},
-): Promise<void> {
-  const authGeneration = sessionEpoch()
-  const assertCurrent = () => {
-    if (authGeneration !== sessionEpoch() || options.signal?.aborted) {
-      throw new DOMException('Download cancelled', 'AbortError')
-    }
-  }
-  const headers: Record<string, string> = { ...accountHeaders() }
-  headers['X-Rainver-Space-Id'] = options.spaceId ?? _spaceId
-  const sep = '/artifacts/' + encodeURIComponent(artifactId) + '/export'
-  const query = new URLSearchParams()
-  if (params.project_folder_id !== undefined) query.set('project_folder_id', params.project_folder_id)
-  if (params.project_id !== undefined) query.set('project_id', params.project_id)
-  const artifactParams = query.toString()
-  const url = BASE + sep + (artifactParams ? `?${artifactParams}` : '')
-  const startedIn = sessionEpoch()
-  const r = await accountFetch(url, { method: 'GET', headers, signal: options.signal })
-  assertCurrent()
-  if (r.status === 401) requestSessionCheck(startedIn)
-  noteAccountSwitched(r.status, r.headers.get(ACCOUNT_SWITCHED_HEADER), startedIn, options.signal)
-  if (r.status === 404) throw new ApiRequestError('Artifact not found or not exportable', 404)
-  if (!r.ok) {
-    let msg = `${r.status} ${r.statusText}`
-    try {
-      const err = await r.json() as ApiError
-      msg = formatApiErrorMessage(err, msg)
-    } catch {
-      const text = await r.text().catch(() => '')
-      if (text) msg = text
-    }
-    throw new ApiRequestError(msg, r.status)
-  }
-  const cd = r.headers.get('Content-Disposition')
-  let filename = 'artifact'
-  if (cd) {
-    const m = /filename="([^"]+)"/.exec(cd) ?? /filename=([^;]+)/.exec(cd)
-    if (m) filename = m[1].trim()
-    const original = /;\s*filename\*=UTF-8''([^;]+)/i.exec(cd)
-    if (original) {
-      try { filename = decodeURIComponent(original[1]) } catch { /* Keep the ASCII fallback. */ }
-    }
-  }
-  const blob = await r.blob()
-  assertCurrent()
-  const href = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = href
-  a.download = filename
-  a.rel = 'noopener'
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  URL.revokeObjectURL(href)
+  /** The stored file, for a viewer. It needs reading access, not `exportable`. `version_id` names one version of a Project document. */
+  contentPath: (id: string, params: ArtifactFileParams = {}) => filePath(id, 'content', params),
+  /** An address of the picture of a PDF's first page. */
+  coverAddress: (id: string, params: ArtifactFileParams = {}, spaceId?: string) => mediaAddress(filePath(id, 'cover', params), spaceId),
+  export: (id: string, params: ArtifactFileParams = {}, options: RequestOptions = {}) => downloadFile(filePath(id, 'export', params), options),
 }
 
 // ── Proposals (canonical list) ────────────────────────────────────────────

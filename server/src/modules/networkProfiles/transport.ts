@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Agent, ProxyAgent, fetch as undiciFetch } from "undici";
+import { optionalString } from "../routeUtils/values.js";
 
 // undici's default 60s TCP keepalive initial delay can lose the race against a
 // NAT/idle-connection timeout in front of a provider (observed with MiniMax:
@@ -93,9 +94,9 @@ export function validateNetworkProfileInput(input: {
   if (mode !== "direct" && mode !== "http_proxy") {
     throw new Error("mode must be one of: direct, http_proxy");
   }
-  const proxyUrl = trimmed(input.proxy_url);
+  const proxyUrl = optionalString(input.proxy_url);
   if (mode === "direct") {
-    return { mode, proxy_url: null, no_proxy: trimmed(input.no_proxy) };
+    return { mode, proxy_url: null, no_proxy: optionalString(input.no_proxy) };
   }
   if (!proxyUrl) {
     throw new Error("proxy_url is required when mode is http_proxy");
@@ -107,7 +108,7 @@ export function validateNetworkProfileInput(input: {
   if (parsed.username || parsed.password) {
     throw new Error("proxy_url must not contain credentials");
   }
-  return { mode, proxy_url: proxyUrl, no_proxy: trimmed(input.no_proxy) };
+  return { mode, proxy_url: proxyUrl, no_proxy: optionalString(input.no_proxy) };
 }
 
 export function envForNetworkProfile(
@@ -130,7 +131,7 @@ export function envForNetworkProfile(
 }
 
 export function shouldBypassProxy(url: string, noProxy: string | null | undefined): boolean {
-  const value = trimmed(noProxy);
+  const value = optionalString(noProxy);
   if (!value) return false;
   const target = tryParseUrl(url);
   if (!target?.hostname) return false;
@@ -213,8 +214,4 @@ function parseUrl(value: string, message: string): URL {
   } catch {
     throw new Error(message);
   }
-}
-
-function trimmed(value: string | null | undefined): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
 }

@@ -6,6 +6,9 @@ import type { InformationLibraryEntrySummary, InformationLibraryList } from '@ra
 import { LibraryPanel } from '../LibraryPanel'
 import { informationCenterApi } from '../../../api/informationCenter'
 
+const people = vi.hoisted(() => ({ spaces: [] as { id: string; name: string; type: string }[] }))
+vi.mock('../ReaderSearchResults', () => ({ ReaderSearchResults: () => null }))
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ spaces: people.spaces }) }))
 vi.mock('../../../api/informationCenter', () => ({
   informationCenterApi: {
     library: vi.fn(), librarySearch: vi.fn(), libraryEntry: vi.fn(), libraryRemove: vi.fn(), libraryBlock: vi.fn(), libraryUnblock: vi.fn(),
@@ -35,7 +38,7 @@ describe('LibraryPanel', () => {
   })
 
   it('shows provenance, versions, capacity and the re-collection hint, and removes only after confirmation', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<MemoryRouter><LibraryPanel /></MemoryRouter>)
     expect(await screen.findByText('CFP 2027')).toBeInTheDocument()
     expect(screen.getByText('Project · Applications')).toBeInTheDocument()
@@ -57,8 +60,24 @@ describe('LibraryPanel', () => {
     expect(informationCenterApi.library).toHaveBeenCalledTimes(2)
   })
 
+  it('lists and searches the Space the page is narrowed to, and its own Space filter changes the page', async () => {
+    const user = userEvent.setup({ delay: null })
+    const onSpaceChange = vi.fn()
+    const spaceOptions = [{ value: '', label: 'Any Space' }, { value: 'team', label: 'Lab' }]
+    const panel = (spaceId: string) => <MemoryRouter><LibraryPanel spaceId={spaceId} spaceOptions={spaceOptions} onSpaceChange={onSpaceChange} /></MemoryRouter>
+    const { rerender } = render(panel(''))
+    await screen.findByText('CFP 2027')
+    await user.click(screen.getByRole('button', { name: 'Space' }))
+    await user.click(screen.getByRole('option', { name: 'Lab' }))
+    expect(onSpaceChange).toHaveBeenCalledWith('team')
+    rerender(panel('team'))
+    await waitFor(() => expect(informationCenterApi.library).toHaveBeenLastCalledWith(expect.objectContaining({ space_id: 'team' })))
+    await user.type(screen.getByRole('textbox'), 'grant{Enter}')
+    await waitFor(() => expect(informationCenterApi.librarySearch).toHaveBeenLastCalledWith({ q: 'grant', space_id: 'team' }))
+  })
+
   it('confirms "Never keep" for the whole merged result and reports a changed scope', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const { ApiRequestError } = await import('../../../api/transport')
     vi.mocked(informationCenterApi.libraryBlock).mockReset().mockRejectedValue(Object.assign(Object.create(ApiRequestError.prototype), { code: 'information_library_scope_changed', message: 'x' }))
     render(<MemoryRouter><LibraryPanel /></MemoryRouter>)
@@ -72,7 +91,7 @@ describe('LibraryPanel', () => {
   })
 
   it('reconfirms a stale scope with the current whole result instead of retrying the old one', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const { ApiRequestError } = await import('../../../api/transport')
     const stale = new ApiRequestError('x', 409, 'operation_conflict', { error: { metadata: { code: 'information_library_scope_changed', scope_entry_ids: ['e1', 'e2', 'e4'] } } })
     vi.mocked(informationCenterApi.libraryRemove).mockReset().mockRejectedValueOnce(stale).mockResolvedValueOnce({ removed: 3 })
@@ -87,7 +106,7 @@ describe('LibraryPanel', () => {
   })
 
   it('moves past a backfill window with nothing to add, applies the previewed window and offers to continue', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const empty = { spaces: [{ space_id: 'personal', space_name: 'Mine', new_entries: 0, new_versions: 0, skipped_removed_or_blocked: 0, skipped_unproven: 0 }], complete: false, cursor: null, next_cursor: 'w2' }
     const second = { spaces: [{ space_id: 'personal', space_name: 'Mine', new_entries: 2, new_versions: 2, skipped_removed_or_blocked: 0, skipped_unproven: 3 }], complete: false, cursor: 'w2', next_cursor: 'w3' }
     vi.mocked(informationCenterApi.libraryBackfillPreview).mockReset().mockResolvedValueOnce(empty).mockResolvedValueOnce(second).mockResolvedValueOnce({ ...second, cursor: 'w3', next_cursor: null, complete: true })
@@ -107,7 +126,7 @@ describe('LibraryPanel', () => {
   })
 
   it('clears the continuation once a run completes the walk, so no stale "Continue" is left', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const window = (cursor: string | null, next: string | null, complete: boolean) => ({ spaces: [{ space_id: 'personal', space_name: 'Mine', new_entries: 1, new_versions: 1, skipped_removed_or_blocked: 0, skipped_unproven: 0 }], complete, cursor, next_cursor: next })
     vi.mocked(informationCenterApi.libraryBackfillPreview).mockReset().mockResolvedValueOnce(window(null, 'w2', false)).mockResolvedValueOnce(window('w2', null, true))
     vi.mocked(informationCenterApi.libraryBackfill).mockReset()
@@ -124,7 +143,7 @@ describe('LibraryPanel', () => {
   })
 
   it('offers per-Space export when the whole library is over the export limit', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const { ApiRequestError } = await import('../../../api/transport')
     vi.mocked(informationCenterApi.libraryExport).mockReset()
       .mockRejectedValueOnce(new ApiRequestError('x', 413, 'information_library_export_too_large', { code: 'information_library_export_too_large', limit: 20000, spaces: [
@@ -145,7 +164,7 @@ describe('LibraryPanel', () => {
   })
 
   it('keeps loaded entries when loading more fails, and never links a non-web address', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const unsafe = { ...entry, id: 'e3', title: 'Script', url: 'javascript:alert(1)', same_text_entry_ids: [] }
     vi.mocked(informationCenterApi.library).mockReset()
       .mockResolvedValueOnce({ ...list, entries: [entry, unsafe], next_cursor: 'next' })
@@ -160,7 +179,7 @@ describe('LibraryPanel', () => {
   })
 
   it('searches the server with the submitted text and filter, not a local filter', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<MemoryRouter><LibraryPanel /></MemoryRouter>)
     await screen.findByText('CFP 2027')
     await user.type(screen.getByRole('textbox', { name: 'Search' }), 'deadline')
@@ -175,11 +194,11 @@ describe('LibraryPanel', () => {
     expect(screen.getByText('Read under its own permission')).toBeInTheDocument()
     expect(screen.getByText((_, node) => node?.tagName === 'LI' && node.textContent === 'Current · Lab / Proposal · upload')).toBeInTheDocument()
     expect(screen.getByText('Starred')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Read' })).toHaveAttribute('href', '/spaces/team/library/items/i9')
+    expect(screen.getByRole('link', { name: 'Read' })).toHaveAttribute('href', '/spaces/team/library/items/i9?find=deadline')
   })
 
   it('searches a Project view within that Project on the server', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     render(<MemoryRouter><LibraryPanel projectScope={{ spaceId: 'team', projectId: 'p1' }} /></MemoryRouter>)
     await user.type(await screen.findByRole('textbox', { name: 'Search' }), 'grant')
     await user.click(screen.getByRole('button', { name: 'Search' }))
@@ -187,7 +206,7 @@ describe('LibraryPanel', () => {
   })
 
   it('reads a kept copy through the Project in a Project view and leaves removing a wider result to My library', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     const wider = { ...entry, id: 'e3', title: 'Also kept elsewhere', same_text_entry_ids: [], scope_partial: true }
     vi.mocked(informationCenterApi.library).mockResolvedValue({ ...list, entries: [{ ...entry, same_text_entry_ids: [] }, wider] })
     vi.mocked(informationCenterApi.libraryEntry).mockResolvedValue({ entry: wider, versions: [{ id: 'v1', captured_at: '2026-12-17T08:00:00Z', byte_size: 10, current: true }], version_id: 'v1', text: 'Kept text', compare: null, live_reader_path: null })
@@ -202,7 +221,7 @@ describe('LibraryPanel', () => {
   })
 
   it('never links a search result address that is not http(s)', async () => {
-    const user = userEvent.setup()
+    const user = userEvent.setup({ delay: null })
     vi.mocked(informationCenterApi.librarySearch).mockResolvedValue({ next_cursor: null, results: [{
       key: 'url:javascript:alert(1)', title: 'Odd address', url: 'javascript:alert(1)', published_at: null, first_seen_at: '2026-12-01T00:00:00Z', last_seen_at: '2026-12-02T00:00:00Z',
       retained: [{ entry_id: 'e1', space_id: 'personal', space_name: 'Mine', captured_at: '2026-12-01T00:00:00Z', version_count: 1, freshness: 'retained', trust: 'public_capture' }], live: [],

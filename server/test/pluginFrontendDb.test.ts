@@ -1,11 +1,11 @@
 import { postgresFixtureCommand } from "./support/pgFixtureCommand.js";
 import { agentsModule } from '../src/modules/agents/index.js';
-import { projectFoldersModule } from '../src/modules/projectFolders/index.js';
+import { projectFoldersModule } from "../src/modules/projectFolders/routeModule.js";
 import { projectWorkModule } from '../src/modules/projectWork/index.js';
 import { agentAttentionModule } from '../src/modules/agentAttention/index.js';
 import { focusAreasModule } from '../src/modules/focusAreas/index.js';
 import { setOperationPluginEnabled } from '../src/modules/plugins/lifecycle.js';
-import { roomsModule } from '../src/modules/rooms/index.js';
+import { roomsModule } from "../src/modules/rooms/routeModule.js";
 import { it, expect, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -22,7 +22,7 @@ import { pluginsModule } from '../src/modules/plugins/index.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { proposalsModule, __setProposalIdentityForTests } from '../src/modules/proposals/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { PluginHost } from '../src/modules/plugins/host/index.js';
+import { createPluginHost } from "../src/composition/pluginHost.js";
 import { createLifecycleProbe, jobId } from './fixtures/pluginOperation/lifecycleRuntime.js';
 import { migrateOperationPlugin, reconcileOperationPlugins } from '../src/modules/plugins/operationMigrations.js';
 import { JobHandlerRegistry } from '../src/modules/jobs/handlerRegistry.js';
@@ -78,7 +78,7 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
       PUBLIC_BASE_URL: `http://127.0.0.1:${port}`
     }),
     plugin = createLifecycleProbe(),
-    host = new PluginHost([plugin]);
+    host = createPluginHost([plugin]);
   const app = buildModuleServer(config, [projectsModule, pluginsModule, systemActionsModule, proposalsModule, roomsModule, agentsModule, projectFoldersModule, projectWorkModule, agentAttentionModule, focusAreasModule]);
   host.activate(app, config);
   let actorUser = user;
@@ -182,12 +182,15 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
     });
     const pulse = `${base}/spaces/${space}/projects/${project}`,
       slot = `${pulse}/plugins/operation_probe/records`;
+    // A package without a Project layout of its own is entered from the menu beside the Project's name.
+    const projectMenu = page.getByTestId('project-menu');
+    // Its screenshots show the visible page only: a full-page one resizes the window, which closes an open menu.
+    const entry = (name: string) => page.getByRole('menuitem', { name, exact: true });
     await page.goto(pulse);
     await page.getByText('Operation platform', { exact: true }).first().waitFor();
-    expect(await page.getByRole('link', {
-      name: 'Records',
-      exact: true
-    }).count()).toBe(0);
+    await projectMenu.click();
+    await page.getByRole('menuitem', { name: 'Notifications' }).waitFor();
+    expect(await entry('Records').count()).toBe(0);
     await migrateOperationPlugin(db.pool, plugin);
     const enable = await fetch(`${api}/api/v1/plugins/${plugin.id}/enable`, {
       method: 'POST',
@@ -201,14 +204,6 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
     expect(enable.status).toBe(200);
     expect(((await enable.json()) as {status: string}).status).toBe('succeeded');
     await page.reload();
-    await page.getByRole('navigation', {
-      name: 'Project navigation'
-    }).getByRole('link', {
-      name: 'Records',
-      exact: true
-    }).waitFor({
-      timeout: 30000
-    });
     await page.getByLabel('Record text', {
       exact: true
     }).waitFor();
@@ -216,12 +211,8 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
       path: join(shots, 'desktop-parent-dark-en.png'),
       fullPage: true
     });
-    await page.getByRole('navigation', {
-      name: 'Project navigation'
-    }).getByRole('link', {
-      name: 'Records',
-      exact: true
-    }).click();
+    await projectMenu.click();
+    await entry('Records').click();
     await page.waitForURL(slot);
     const field = page.locator('[data-plugin-page]').getByLabel('Record text', {
       exact: true
@@ -398,13 +389,14 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
     await page.getByLabel('记录内容', {
       exact: true
     }).waitFor();
-    await page.getByRole('button', {
-      name: /^项目导航/
-    }).click();
+    await projectMenu.click();
+    await entry('记录').waitFor();
     await page.screenshot({
       path: join(shots, 'phone-parent-light-zh.png'),
-      fullPage: true
+      animations: 'disabled'
     });
+    await page.keyboard.press('Escape');
+    await entry('记录').waitFor({ state: 'hidden' });
     await page.getByLabel('记录内容', {
       exact: true
     }).scrollIntoViewIfNeeded();
@@ -412,12 +404,8 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
       path: join(shots, 'phone-overview-light-zh.png'),
       fullPage: true
     });
-    await page.getByRole('navigation', {
-      name: 'Project 导航'
-    }).getByRole('link', {
-      name: '记录',
-      exact: true
-    }).click();
+    await projectMenu.click();
+    await entry('记录').click();
     await page.locator('[data-plugin-page]').getByLabel('记录内容', {
       exact: true
     }).waitFor();
@@ -442,12 +430,8 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
       path: join(shots, 'desktop-parent-light-zh.png'),
       fullPage: true
     });
-    await page.getByRole('navigation', {
-      name: 'Project 导航'
-    }).getByRole('link', {
-      name: '记录',
-      exact: true
-    }).click();
+    await projectMenu.click();
+    await entry('记录').click();
     await page.locator('[data-plugin-page]').getByLabel('记录内容', {
       exact: true
     }).waitFor();
@@ -467,13 +451,14 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
     await page.getByLabel('Record text', {
       exact: true
     }).waitFor();
-    await page.getByRole('button', {
-      name: /^Project navigation/
-    }).click();
+    await projectMenu.click();
+    await entry('Records').waitFor();
     await page.screenshot({
       path: join(shots, 'phone-parent-dark-en.png'),
-      fullPage: true
+      animations: 'disabled'
     });
+    await page.keyboard.press('Escape');
+    await entry('Records').waitFor({ state: 'hidden' });
     await page.getByLabel('Record text', {
       exact: true
     }).scrollIntoViewIfNeeded();
@@ -481,12 +466,8 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
       path: join(shots, 'phone-overview-dark-en.png'),
       fullPage: true
     });
-    await page.getByRole('navigation', {
-      name: 'Project navigation'
-    }).getByRole('link', {
-      name: 'Records',
-      exact: true
-    }).click();
+    await projectMenu.click();
+    await entry('Records').click();
     await field.waitFor();
     await page.screenshot({
       path: join(shots, 'phone-slot-dark-en.png'),

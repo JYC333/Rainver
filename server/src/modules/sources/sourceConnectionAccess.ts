@@ -1,4 +1,4 @@
-import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { contentRowDecision } from "../access/contentRowAccess.js";
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 
 /**
@@ -15,7 +15,7 @@ export async function assertSourceConnectionReadable(
   identity: SpaceUserIdentity,
   connectionId: string,
 ): Promise<void> {
-  if ((await contentDecisionFromDb(db, identity, "source_connection", connectionId)) === "deny") {
+  if ((await contentRowDecision(db, identity, "source_connection", connectionId)) === "deny") {
     throw new HttpError(404, "Source connection not found");
   }
 }
@@ -29,7 +29,7 @@ export async function assertSourceConnectionManageable(
   identity: SpaceUserIdentity,
   connectionId: string,
 ): Promise<void> {
-  const decision = await contentDecisionFromDb(db, identity, "source_connection", connectionId, { includeOversight: false });
+  const decision = await contentRowDecision(db, identity, "source_connection", connectionId, { includeOversight: false });
   if (decision === "deny") throw new HttpError(404, "Source connection not found");
   const manager = await db.query(
     `SELECT 1

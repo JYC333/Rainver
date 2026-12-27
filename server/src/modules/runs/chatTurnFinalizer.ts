@@ -1,3 +1,4 @@
+import { gmailDigestRunContext } from "./gmailDigestContract.js";
 import { WECHAT_MODEL_UNAVAILABLE } from "./wechatReplyStatus.js";
 import { producingOutputRef } from "../hosts/runOutputDelivery.js";
 import { RUN_NOTICE_KEY, RUN_OUTPUT_LINK_PREFIX, TurnOutputRefSchema, roomFailurePrefix } from "@rainver/protocol";
@@ -13,9 +14,9 @@ import {
   loadProjectChatActionPreviews,
   sharedActionPreviews,
 } from "../agents/projectChatActionPreviews.js";
-import { gmailDigestRunContext, settleGmailDigestRun } from "../sources/gmail/gmailDigests.js";
+import { runExecutionPolicy } from "./executionPolicyRuntime.js";
 import { PgSessionRepository } from "../sessions/repository.js";
-import { RuntimeContextContinuityService } from "../runtimeContext/index.js";
+import { RuntimeContextContinuityService } from "../runtimeContext/continuity/service.js";
 import { runOutputResult } from "./orchestrationResults.js";
 import { askedUserFromRunOutput, awaitingAnswerReply } from "./vendorQuestion.js";
 import {
@@ -26,6 +27,7 @@ import {
 import { handoffArtifactIdForRun } from "../agentGroups/sessionHandoff.js";
 import { RoomDiscussionService } from "../rooms/discussionService.js";
 import { InvocationAuthorityNotFoundError } from "../runtimeContext/continuity/service.js";
+import { nonBlankString, objectValue } from "../routeUtils/values.js";
 
 const TERMINAL_STATUSES = new Set([
   "succeeded",
@@ -57,6 +59,12 @@ export interface ChatTurnFinalizerDeps {
   discussions?: Pick<RoomDiscussionService, "afterTurnFinalized">;
 }
 
+/** Append a coordinator's interim reply through the canonical conversation append path. */
+export function appendRunInterimReply(db: ConstructorParameters<typeof PgSessionRepository>[0],
+  input: Parameters<PgSessionRepository["addRoomAgentInterimMessage"]>[0]) {
+  return new PgSessionRepository(db).addRoomAgentInterimMessage(input);
+}
+
 export async function finalizeChatTurn(
   config: ServerConfig,
   repository: Pick<PgRunRepository, "appendRunEvent" | "listRunEventsPage">,
@@ -68,7 +76,7 @@ export async function finalizeChatTurn(
   if (!metadata) return null;
   if (run.status === "waiting_for_review") {
     if (isRoomConversationRun(run)) {
-      const errorJson = recordValue(run.error_json);
+      const errorJson = objectValue(run.error_json);
       const sessions = deps.sessions ?? PgSessionRepository.fromConfig(config);
       await requiredRoomMessageWriter(sessions)({
         space_id: run.space_id,
@@ -83,11 +91,11 @@ export async function finalizeChatTurn(
           attention_kind: errorJson.supervisor_review === true
             ? "run_decision"
             : "authorization",
-          ...(stringValue(errorJson.authorization_request_id)
-            ? { authorization_request_id: stringValue(errorJson.authorization_request_id) }
+          ...(nonBlankString(errorJson.authorization_request_id)
+            ? { authorization_request_id: nonBlankString(errorJson.authorization_request_id) }
             : {}),
-          ...(stringValue(errorJson.error_code)
-            ? { error_code: stringValue(errorJson.error_code) }
+          ...(nonBlankString(errorJson.error_code)
+            ? { error_code: nonBlankString(errorJson.error_code) }
             : {}),
         },
       });
@@ -111,7 +119,7 @@ export async function finalizeChatTurn(
 
   const digest = gmailDigestRunContext(run);
   let outcome = chatOutcome(run);
-  const wechatReply = recordValue(run.model_override_json).wechat_reply === true;
+  const wechatReply = objectValue(run.model_override_json).wechat_reply === true;
   if (wechatReply && !outcome.ok) outcome = { ok: false, error: WECHAT_MODEL_UNAVAILABLE, errorCode: outcome.errorCode };
   // Proposals belong to Runs, not Projects. Direct chat deliberately has no
   // Project and still needs the same decision card as a Room turn.
@@ -131,13 +139,13 @@ export async function finalizeChatTurn(
   let terminalMessageId: string | null = null;
   // A handoff turn talks to the Agent's next session, not to the Room: what
   // it produced is the handoff Artifact, and its reply is never posted.
-  const handoffTurn = recordValue(recordValue(run.model_override_json).chat_turn).kind === "handoff";
+  const handoffTurn = objectValue(objectValue(run.model_override_json).chat_turn).kind === "handoff";
 
   if (digest) {
     const reply = outcome.ok && !outcome.awaitingAnswer && outcome.reply.trim() ? outcome.reply : null;
     // The reply belongs to the conversation the digest was set up in: the owner's private one, or a Room or
     // the mainline, where it is the Room's message for its audience (ADR 0033 phase B).
-    const message = await settleGmailDigestRun(getDbPool(config.databaseUrl!), config, run, reply, (db, content) => isRoomConversationRun(run)
+    const message = await runExecutionPolicy(config).settleGmailDigest(getDbPool(config.databaseUrl!), run, reply, (db, content) => isRoomConversationRun(run)
       ? new PgSessionRepository(db).addRoomAgentMessageForRun({
         space_id: run.space_id, session_id: metadata.session_id, sender_agent_id: metadata.agent_id, run_id: run.id, content,
         metadata: { ...(run.run_group_id ? { task_group_id: run.run_group_id } : {}), status: run.status },
@@ -155,14 +163,22 @@ export async function finalizeChatTurn(
   } else if (handoffTurn) {
     // Completed below like any turn, so nothing waits on it. A summary the
     // person asked for is the one handoff turn that is announced: its
-    // document is for them, and the Room is where they asked.
-    const summaryTurn = recordValue(recordValue(run.model_override_json).handoff).manual_summary === true;
-    if (summaryTurn && outcome.ok && isRoomConversationRun(run) && metadata.room_id && config.databaseUrl) {
-      const artifactId = await handoffArtifactIdForRun(getDbPool(config.databaseUrl), run);
+    // document is for them, and the Room is where they asked. So is one that
+    // was not finished, because no other list or notice speaks of this turn.
+    // An idle summary was nobody's request just now, so nothing is said of it.
+    const handoff = objectValue(objectValue(run.model_override_json).handoff);
+    const summaryTurn = handoff.manual_summary === true && handoff.idle !== true;
+    if (summaryTurn && isRoomConversationRun(run) && metadata.room_id && config.databaseUrl) {
+      const agent = run.agent_name ?? "The Agent";
+      // The next turn opens only from the document of a turn that ended so (`summaryToOpenFrom`), whatever its reply said.
+      const finished = run.status === "succeeded" || run.status === "degraded";
+      const artifactId = finished ? await handoffArtifactIdForRun(getDbPool(config.databaseUrl), run) : null;
       await PgSessionRepository.fromConfig(config).addRoomSystemNotice(run.space_id, metadata.user_id, metadata.room_id, metadata.session_id, {
         content: artifactId
-          ? `${run.agent_name ?? "The Agent"} wrote a summary of this conversation`
-          : `${run.agent_name ?? "The Agent"} finished the summary turn without writing a summary`,
+          ? `${agent} wrote a summary of this conversation${handoff.compact === true ? "; its next turn starts from it" : ""}`
+          : finished
+            ? `${agent} finished the summary turn without writing a summary`
+            : `${agent} did not finish the summary of this conversation${outcome.ok || run.status === "cancelled" ? "" : `: ${outcome.error}`}`.slice(0, 2_000),
         metadata: {
           host_thread_id: run.host_task_thread_id ?? null,
           host_thread_event: "context_summary",
@@ -186,7 +202,7 @@ export async function finalizeChatTurn(
     // The personal Assistant's reply always names it, links or not: its history
     // rule judges a reply by the launch that produced it (`historyRecordWithheld`),
     // and a Supervisor retry of the same Run is another launch.
-    const personalReply = recordValue(run.model_override_json).wechat_personal_reply === true;
+    const personalReply = objectValue(run.model_override_json).wechat_personal_reply === true;
     const replyRef = config.databaseUrl && (personalReply || outcome.reply?.includes(RUN_OUTPUT_LINK_PREFIX))
       ? await producingOutputRef(getDbPool(config.databaseUrl), run.space_id, run.id, run.output_json, { strict: personalReply }) : null;
     const outputRefMetadata = replyRef ? { output_ref: replyRef } : {};
@@ -379,7 +395,7 @@ export async function recordChatTurnFinalizationFailure(
     return { attempts, completed: false };
   }
   if (digest && config.databaseUrl) {
-    await settleGmailDigestRun(getDbPool(config.databaseUrl), config, run, null, async () => null);
+    await runExecutionPolicy(config).settleGmailDigest(getDbPool(config.databaseUrl), run, null, async () => null);
   }
   const resolveActor = deps.resolveAgentActorId
     ?? ((spaceId: string, agentId: string) => resolveAgentActorId(getDbPool(config.databaseUrl!), spaceId, agentId));
@@ -440,32 +456,32 @@ function requiredRoomMessageWriter(
 }
 
 function isRoomConversationRun(run: AgentRunRecord): boolean {
-  return recordValue(run.model_override_json).execution_mode
+  return objectValue(run.model_override_json).execution_mode
     === "room_conversation.v1";
 }
 
 function chatTurnMetadata(value: unknown): ChatTurnMetadata | null {
-  const root = recordValue(value);
-  const chatTurn = recordValue(root.chat_turn);
+  const root = objectValue(value);
+  const chatTurn = objectValue(root.chat_turn);
   if (
     chatTurn.schema_version !== "chat_turn.v1" ||
-    !stringValue(chatTurn.session_id) ||
-    !stringValue(chatTurn.user_id) ||
-    !stringValue(chatTurn.user_message_id) ||
-    !stringValue(chatTurn.agent_id) ||
-    !stringValue(chatTurn.agent_version_id)
+    !nonBlankString(chatTurn.session_id) ||
+    !nonBlankString(chatTurn.user_id) ||
+    !nonBlankString(chatTurn.user_message_id) ||
+    !nonBlankString(chatTurn.agent_id) ||
+    !nonBlankString(chatTurn.agent_version_id)
   ) {
     return null;
   }
   return {
     schema_version: "chat_turn.v1",
-    session_id: stringValue(chatTurn.session_id)!,
-    user_id: stringValue(chatTurn.user_id)!,
-    user_message_id: stringValue(chatTurn.user_message_id)!,
-    agent_id: stringValue(chatTurn.agent_id)!,
-    agent_version_id: stringValue(chatTurn.agent_version_id)!,
-    project_id: stringValue(chatTurn.project_id),
-    room_id: stringValue(chatTurn.room_id),
+    session_id: nonBlankString(chatTurn.session_id)!,
+    user_id: nonBlankString(chatTurn.user_id)!,
+    user_message_id: nonBlankString(chatTurn.user_message_id)!,
+    agent_id: nonBlankString(chatTurn.agent_id)!,
+    agent_version_id: nonBlankString(chatTurn.agent_version_id)!,
+    project_id: nonBlankString(chatTurn.project_id),
+    room_id: nonBlankString(chatTurn.room_id),
   };
 }
 
@@ -482,11 +498,11 @@ function chatOutcome(
   errorCode: string;
   reply?: string;
 } {
-  const outputEnvelope = recordValue(run.output_json);
+  const outputEnvelope = objectValue(run.output_json);
   const output = runOutputResult(run.output_json);
   const reply =
-    stringValue(outputEnvelope.summary) ??
-    stringValue(output.output_text) ??
+    nonBlankString(outputEnvelope.summary) ??
+    nonBlankString(output.output_text) ??
     "";
   // A degraded managed Run can still contain the complete model reply. The
   // degraded status records a non-blocking tool/materialization warning; it
@@ -495,8 +511,8 @@ function chatOutcome(
   const asked = run.status === "succeeded" || run.status === "degraded" ? askedUserFromRunOutput(run.output_json) : null;
   if (asked) return { ok: true, reply: awaitingAnswerReply(asked, reply), awaitingAnswer: true };
   if (run.status === "succeeded"
-    && recordValue(run.model_override_json).wechat_personal_reply === true
-    && recordValue(run.model_override_json).wechat_reply !== true
+    && objectValue(run.model_override_json).wechat_personal_reply === true
+    && objectValue(run.model_override_json).wechat_reply !== true
     && !reply) {
     return { ok: false, errorCode: "assistant_reply_missing", error: "The model ended the turn without a usable reply." };
   }
@@ -504,11 +520,11 @@ function chatOutcome(
     return { ok: true, reply };
   }
   if (run.status !== "succeeded") {
-    const errorJson = recordValue(run.error_json);
-    const errorCode = stringValue(errorJson.error_code) ?? "run_failed";
+    const errorJson = objectValue(run.error_json);
+    const errorCode = nonBlankString(errorJson.error_code) ?? "run_failed";
     const error =
-      stringValue(errorJson.error_text) ??
-      stringValue(errorJson.error) ??
+      nonBlankString(errorJson.error_text) ??
+      nonBlankString(errorJson.error) ??
       `The assistant run ended with status '${run.status}'.`;
     // Validation failure is a fact about the work, not a reason to discard the
     // runtime's completed explanation. Retain failed status and show both.
@@ -521,10 +537,10 @@ function chatOutcome(
 }
 
 function roomReviewReply(run: AgentRunRecord): string {
-  const errorJson = recordValue(run.error_json);
-  const reason = stringValue(errorJson.error_text)
-    ?? stringValue(errorJson.error)
-    ?? stringValue(run.error_message)
+  const errorJson = objectValue(run.error_json);
+  const reason = nonBlankString(errorJson.error_text)
+    ?? nonBlankString(errorJson.error)
+    ?? nonBlankString(run.error_message)
     ?? "The run cannot continue without your input.";
   if (errorJson.supervisor_review === true) {
     return [
@@ -548,17 +564,7 @@ function artifactReferences(value: unknown): string[] {
   const materialization = runOutputResult(value).materialization;
   if (!Array.isArray(materialization)) return [];
   return [...new Set(materialization.flatMap((item) => {
-    const artifactId = stringValue(recordValue(item).artifact_id);
+    const artifactId = nonBlankString(objectValue(item).artifact_id);
     return artifactId ? [artifactId] : [];
   }))];
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
 }

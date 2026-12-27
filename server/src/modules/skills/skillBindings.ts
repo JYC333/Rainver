@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto";
 import { SkillBindingRequestSchema, type SkillBindingRequest, type SkillBinding } from "@rainver/protocol";
 import type { ProposalApplyContext, ProposalApplyResult } from "../proposals/applierRegistry.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
-import { proposalToOut, type ProposalRow } from "../proposals/repository.js";
+import { proposalToOut, type ProposalRow } from "../proposals/rowProjection.js";
 import { HttpError, objectValue, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
-import { canChangeAgent, canConfigureAssistant } from "../agents/agentAccess.js";
+import { canConfigureLoadedAgent } from "../agents/agentAccess.js";
 import { loadSkillPackageContent } from "./skillPackageContent.js";
-import { isRoleInternalSkillPackage, roleInternalSkillKeys, roleInternalSkillPackageSql } from "./builtinPackages.js";
+import { isRoleInternalSkillPackage, roleInternalSkillKeys, roleInternalSkillPackageSql } from "./builtinSkillCatalog.js";
 
 /**
  * A Role-internal Skill (`roleInternalSkillKeys`) is never enabled for a
@@ -67,8 +67,8 @@ export async function applySkillPackageBinding(context: ProposalApplyContext): P
  * must be the scope the proposal was approved under, and the package must
  * still be the reviewed snapshot the proposal named. An Agent binding is
  * re-checked at apply: the Agent must still exist and not be archived, and
- * its proposer must still manage it (`canChangeAgent`, or
- * `canConfigureAssistant` for a managed Assistant), as when it was filed.
+ * its proposer must still configure it (`canConfigureLoadedAgent`), as when it
+ * was filed.
  */
 export async function applySkillBindingRequest(
   context: ProposalApplyContext, skillPackageId: string, packageHash: unknown, binding: SkillBindingRequest,
@@ -107,9 +107,7 @@ async function assertAgentBindingTarget(context: ProposalApplyContext, agentId: 
   if (!agent || agent.status === "archived") throw new HttpError(409, "The Agent for this Skill binding is no longer available");
   const proposer = context.proposal.created_by_user_id;
   const identity = { spaceId, userId: proposer ?? "" };
-  const allowed = Boolean(proposer) && (agent.agent_kind === "system_assistant"
-    ? await canConfigureAssistant(context.db, identity, { projectId: agent.project_id })
-    : await canChangeAgent(context.db, identity, agentId));
+  const allowed = Boolean(proposer) && await canConfigureLoadedAgent(context.db, identity, agentId, agent);
   if (!allowed) throw new HttpError(403, "The proposer no longer manages the Agent for this Skill binding");
 }
 

@@ -1,6 +1,6 @@
 import { assertProjectWriter, lockProjectAudience } from "../projects/access.js";
 import type { Queryable } from "../routeUtils/common.js";
-import { lockRoomConversationQueue } from "./messageQueue.js";
+import { lockRoomConversationQueue } from "./messageQueueState.js";
 import { PgRoomRepository } from "./repository.js";
 import type { RoomIdentity } from "./service.js";
 

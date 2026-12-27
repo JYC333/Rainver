@@ -9,13 +9,18 @@ const evidenceStatus=z.enum(['candidate','active','rejected','archived']);
 /** Placement follows the connection when one is named; otherwise the access
  * owner places the item (Project when given, else the caller's Personal Space).
  * With a connection, project_id must name the connection's own Project, or,
- * for a connection without one, a Project the caller writes. */
-export const SourceItemSaveUrlInputSchema=z.object({url,title:z.string().trim().min(1).max(2000).optional(),project_id:id.nullable().default(null),connection_id:id.nullable().default(null),queue_content:z.boolean().default(false)}).strict();
+ * for a connection without one, a Project the caller writes. `visibility`
+ * applies to an item a person adds to a Project without a connection, which
+ * is shared with the Project unless it says private. */
+export const SourceItemSaveUrlInputSchema=z.object({url,title:z.string().trim().min(1).max(2000).optional(),project_id:id.nullable().default(null),connection_id:id.nullable().default(null),visibility:z.enum(['private','space_shared']).optional(),queue_content:z.boolean().default(false)}).strict()
+ .refine(input=>!input.visibility||(input.project_id&&!input.connection_id),{message:'visibility applies only to an item added to a Project without a connection'});
 export const SourceItemUpdateInputSchema=z.object({source_item_id:id,connection_id:id.nullable()}).strict();
-/** Retention-widening processing requests: they write an extraction Job intent only. */
-export const SourceItemQueueInputSchema=z.object({source_item_id:id,action:z.enum(['queue_content','archive_snapshot'])}).strict();
-/** The reader's own triage state, or one candidate excerpt Evidence row. */
-export const SourceItemTriageInputSchema=z.object({source_item_id:id,action:z.enum(['mark_selected','mark_ignored','read_later','mark_discussed','extract_evidence'])}).strict();
+/** Retention-widening processing requests: they write an extraction Job intent only. `queue_content` and
+ * `archive_snapshot` save the original (a page with its text, a PDF without); `extract_text` asks for the text,
+ * reusing the PDF version already saved. */
+export const SourceItemQueueInputSchema=z.object({source_item_id:id,action:z.enum(['queue_content','archive_snapshot','extract_text'])}).strict();
+/** The reader discussed the item, or wants one candidate excerpt Evidence row of it. */
+export const SourceItemTriageInputSchema=z.object({source_item_id:id,action:z.enum(['mark_discussed','extract_evidence'])}).strict();
 /** Structured metadata of the consent refusal: the connection's retention
  * policy forbids the requested level. Carried in `error.metadata`. */
 export const SOURCE_RETENTION_REFUSAL_CODE='source_retention_policy' as const;
@@ -73,17 +78,25 @@ export const SOURCE_OBJECT_SCHEMAS={
   'source.evidence.update':{input:SourceEvidenceUpdateInputSchema,output:SourceEvidenceReceiptSchema},
   'source.evidence.link':{input:SourceEvidenceLinkInputSchema,output:SourceEvidenceLinkReceiptSchema},
 } as const;
+const itemTarget=z.object({source_item_id:id}).strict();
+/** Takes away a page somebody saved, and brings it back. An item with a file goes through the recycle bin instead. */
+export const SOURCE_ITEM_DELETION_SCHEMAS={
+  'source.item.remove':{input:itemTarget,output:SourceItemReceiptSchema},
+  'source.item.restore':{input:itemTarget,output:SourceItemReceiptSchema},
+} as const;
 export const NOTE_LINK_SCHEMAS={
   'knowledge.note.link.create':{input:NoteLinkCreateInputSchema,output:NoteLinkReceiptSchema},
   'knowledge.note.link.delete':{input:NoteLinkDeleteInputSchema,output:NoteLinkReceiptSchema},
   'knowledge.note.jot':{input:NoteJotInputSchema,output:NoteJotReceiptSchema},
 } as const;
 /** [title, owning module, application service, policy action, side effects]. */
-export const SOURCE_OBJECT_DEFINITIONS:Record<keyof typeof SOURCE_OBJECT_SCHEMAS|keyof typeof NOTE_LINK_SCHEMAS,readonly [string,string,string,string,'durable']>={
+export const SOURCE_OBJECT_DEFINITIONS:Record<keyof typeof SOURCE_OBJECT_SCHEMAS|keyof typeof SOURCE_ITEM_DELETION_SCHEMAS|keyof typeof NOTE_LINK_SCHEMAS,readonly [string,string,string,string,'durable']>={
   'source.item.save_url':['Save a URL as a Source item','sources','PgSourcesRepository.createManualUrl','source.item_create','durable'],
   'source.item.update':['Change a saved URL item\'s Source','sources','PgSourcesRepository.updateItem','source.item_update','durable'],
   'source.item.queue':['Queue Source item content or snapshot','sources','PgSourcesRepository.itemAction','source.item_create','durable'],
   'source.item.triage':['Triage a Source item','sources','PgSourcesRepository.itemAction','source.item_update','durable'],
+  'source.item.remove':['Delete a saved page','sources','itemFileWrites.detach','source.item_update','durable'],
+  'source.item.restore':['Bring a deleted page back','sources','itemFileWrites.restore','source.item_update','durable'],
   'source.evidence.create':['Create extracted evidence','sources','PgSourcesRepository.createEvidence','evidence.create','durable'],
   'source.evidence.update':['Review extracted evidence','sources','PgSourcesRepository.updateEvidence','evidence.update','durable'],
   'source.evidence.link':['Link extracted evidence','sources','PgSourcesRepository.createEvidenceLink','evidence.link','durable'],

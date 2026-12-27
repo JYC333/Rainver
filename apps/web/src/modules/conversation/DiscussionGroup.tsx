@@ -37,15 +37,18 @@ export function discussionNoticeOf(message: RoomMessage): RoomDiscussionNotice |
   return metadata.discussion_notice ?? null
 }
 
+/** The discussion a message names itself: the column when set, a notice's own reference otherwise. */
+export function namedDiscussionId(message: RoomMessage): string | null {
+  return message.discussion_id ?? discussionNoticeOf(message)?.discussion_id ?? null
+}
+
 /**
- * Which discussion a message belongs to.
- *
- * The column when set; a notice's own reference otherwise; and, for an
+ * Which discussion a message belongs to: the one it names, and, for an
  * emergent discussion, the person's message that started it — the row names it
  * as its origin, and the replies to it are what carry the id.
  */
 function messageDiscussionId(message: RoomMessage, originIds: ReadonlyMap<string, string>): string | null {
-  return message.discussion_id ?? discussionNoticeOf(message)?.discussion_id ?? originIds.get(message.id) ?? null
+  return namedDiscussionId(message) ?? originIds.get(message.id) ?? null
 }
 
 /**
@@ -76,14 +79,6 @@ export function groupDiscussionMessages(
     items.push({ kind: 'discussion', discussionId, segment, messages: [message] })
   }
   return items
-}
-
-/** Every discussion id this page of messages names, for deciding whether to re-read them. */
-export function referencedDiscussionIds(messages: readonly RoomMessage[]): string[] {
-  return [...new Set(messages.flatMap(message => {
-    const id = message.discussion_id ?? discussionNoticeOf(message)?.discussion_id
-    return id ? [id] : []
-  }))]
 }
 
 /** How many rounds one "add rounds" action asks for: a fresh discussion's default for its shape. */

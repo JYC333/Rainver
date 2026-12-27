@@ -14,7 +14,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
-import { projects } from "./projects.js";
+import { projects } from "./coreSchemaTables.js";
 import { spaces } from "./spaces.js";
 
 /** Immutable semantic input shared by discovery, screening, and synthesis. */

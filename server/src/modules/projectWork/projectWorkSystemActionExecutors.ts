@@ -15,10 +15,10 @@ import { PgTaskRepository } from "../tasks/repository.js";
 import { PgRunRepository } from "../runs/repository.js";
 import { assertProjectWriterForMutation, lockActiveProjectForMutation } from "../projects/access.js";
 import {
-  linkTaskEntities,
   requireProjectTask,
   type AgentActionContext,
 } from "./taskActions.js";
+import { linkTaskEntities } from "./taskLinks.js";
 import { declareRunArtifact, type RunArtifactRole } from "./artifactDeclarations.js";
 
 /**

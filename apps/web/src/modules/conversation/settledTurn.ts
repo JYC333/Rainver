@@ -1,4 +1,5 @@
 import { TurnOutputRefSchema } from '@rainver/protocol'
+import { isConversationAccessRefusal } from '../../lib/conversationPageCache'
 import type { RunTurn } from '../../types/api'
 import { turnFailure } from './runFailureText'
 
@@ -51,7 +52,7 @@ export function settledTurn(
   // message can bind its own prose to an output launch.
   const preservedParts = !replyOutputRef
     ? recordedParts.map(part => part.type === 'text' && part.output_ref
-      ? { type: part.type, index: part.index, text: part.text }
+      ? withoutOutputRef(part)
       : part)
     : recordedParts
   const steps = streamed.parts.filter(part => part.type !== 'text')
@@ -69,6 +70,21 @@ export function settledTurn(
     blocked_on: state === 'blocked' ? streamed.blocked_on : null,
     parts: preserveSegments ? preservedParts : [...steps, { type: 'text', index: textIndex, text, ...(replyOutputRef ? { output_ref: replyOutputRef } : {}) }],
   }
+}
+
+/**
+ * A saved reply whose turn has not been read yet, as the turn it will be: the same words in the same place. The turn
+ * then adds its work to what is on screen, where drawing the reply anew would move it from under its reader.
+ */
+export function unreadTurn(runId: string, text: string, outputRef?: string | null): RunTurn {
+  return {
+    schema_version: 'run_turn.v1', source: 'run_events', cursor: 0, updated_at: null, run_id: runId, state: 'done', blocked_on: null,
+    parts: [{ type: 'text', index: 0, text, ...(outputRef ? { output_ref: outputRef } : {}) }],
+  }
+}
+
+function withoutOutputRef({ output_ref: _ref, ...part }: Extract<RunTurn['parts'][number], { type: 'text' }>) {
+  return part
 }
 
 /**
@@ -114,6 +130,18 @@ export function refusedReplySettlement(
 ): { content: string; error?: true; turn: RunTurn | null } {
   if (state === 'done') return { content: message.content, turn: settledTurn(message.turn, 'done', message.content) }
   return failedSettlement(message.turn, message.content, note)
+}
+
+/**
+ * How a message settles when its turn could not be followed to its end. What
+ * the Agent did before a break explains the break, so it stays above `note`.
+ * A refusal takes it away: the session ended or the Run is no longer this
+ * reader's to read in full, and neither its words nor its steps are kept.
+ */
+export function brokenSettlement(error: unknown, turn: RunTurn | null | undefined, streamed: string, note: string): { content: string; error: true; turn: RunTurn | null } {
+  if (isConversationAccessRefusal(error)) return { content: note, error: true, turn: null }
+  const content = streamed ? `${streamed}\n\n${note}` : note
+  return { content, error: true, turn: settledTurn(turn, 'failed', content) }
 }
 
 /**

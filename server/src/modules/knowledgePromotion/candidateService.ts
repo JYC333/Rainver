@@ -1,3 +1,4 @@
+import { holdPublicAgentNote } from "../access/noteAgentPrivacy.js";
 import {CandidateMutationError} from './candidateErrors.js';
 import {insertProposalRow} from '../proposals/reviewPackets.js';
 import { createHash, randomUUID } from "node:crypto";
@@ -12,7 +13,7 @@ import {
   type SpaceUserIdentity,
 } from "../routeUtils/common.js";
 import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation } from "../projects/access.js";
-import { contentReadSql } from "../access/contentAccessSql.js";
+import { contentFullReadSql, contentReadSql } from "../access/contentAccessSql.js";
 import { knowledgeItemReadableSql } from "../knowledge/knowledgeRepositoryRows.js";
 import { inheritContentAccessGrants } from "../access/contentAccessInheritance.js";
 import { assertThreadReadable } from "../inquiry/threadAccess.js";
@@ -129,12 +130,16 @@ export class KnowledgePromotionCandidateService {
       ? body.block_anchors.filter((value): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0)
       : [];
     return this.create(identity, projectId, body, async (db) => {
+      if (!await holdPublicAgentNote(db, identity.spaceId, noteId) ||
+          !(await sourceLineageReadableTargets(db, identity.spaceId, "note", [noteId], { viewerUserId: identity.userId })).has(noteId)) {
+        throw new HttpError(404, "Note not found or inaccessible");
+      }
       const revision = await db.query<{ id: string; version: number; content_hash: string; visibility: string; owner_user_id: string | null }>(
         `SELECT nr.id, nr.version, nr.content_hash, so.visibility, so.owner_user_id
            FROM note_revisions nr
            JOIN space_objects so ON so.id=nr.note_id AND so.space_id=nr.space_id
           WHERE nr.note_id=$1 AND nr.space_id=$2
-            AND ${contentReadSql("space_object", "so", "$3")}
+            AND ${contentFullReadSql("space_object", "so", "$3")}
           ORDER BY nr.version DESC LIMIT 1`,
         [noteId, identity.spaceId, identity.userId],
       );

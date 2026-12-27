@@ -9,6 +9,7 @@ import { compileOpenAlexSemanticQuery } from "./providers/openAlex.js";
 import { compileSemanticScholarSemanticQuery } from "./providers/semanticScholar.js";
 import { compileWebSearchSemanticQuery } from "./providers/webSearch.js";
 import { HttpError } from "../../routeUtils/common.js";
+import { objectValue, optionalString } from "../../routeUtils/values.js";
 
 interface ResearchProviderCompileOptions {
   pageSize?: number;
@@ -74,7 +75,7 @@ function normalizeNativeProviderQuery(providerKey: ResearchProviderKey, input: R
   if (providerKey === "arxiv") {
     const allPapers = query.mode === "all";
     const categories = Array.isArray(query.categories) ? [...new Set(query.categories.map(String).filter(Boolean))] : [];
-    const raw = stringValue(query.search_query);
+    const raw = optionalString(query.search_query);
     if (!allPapers && !raw && categories.length === 0) throw new ResearchQueryInputError(422, "arXiv query requires search_query, categories, or mode=all");
     const searchQuery = allPapers
       ? "all:*"
@@ -93,7 +94,7 @@ function normalizeNativeProviderQuery(providerKey: ResearchProviderKey, input: R
     };
   }
   if (providerKey === "openalex") {
-    const search = stringValue(query.search);
+    const search = optionalString(query.search);
     if (!search) throw new ResearchQueryInputError(422, "OpenAlex query requires search");
     return {
       search,
@@ -104,7 +105,7 @@ function normalizeNativeProviderQuery(providerKey: ResearchProviderKey, input: R
     };
   }
   if (providerKey === "semantic_scholar") {
-    const search = stringValue(query.query);
+    const search = optionalString(query.query);
     if (!search) throw new ResearchQueryInputError(422, "Semantic Scholar query requires query");
     return {
       query: search,
@@ -112,9 +113,9 @@ function normalizeNativeProviderQuery(providerKey: ResearchProviderKey, input: R
       publication_date_or_year: dateRange(query.from_publication_date, query.to_publication_date),
     };
   }
-  const q = stringValue(query.q);
+  const q = optionalString(query.q);
   if (!q) throw new ResearchQueryInputError(422, "Web search query requires q");
-  return { q, count: boundedInt(query.count, 20, 1, 20), freshness: stringValue(query.freshness) };
+  return { q, count: boundedInt(query.count, 20, 1, 20), freshness: optionalString(query.freshness) };
 }
 
 const ARXIV_FIELD_PREFIX_RE = /\b(ti|au|abs|co|jr|cat|rn|id|all|submittedDate|lastUpdatedDate)\s*:/i;
@@ -125,21 +126,13 @@ function normalizeArxivSearchQuery(raw: string): string {
   return `all:"${trimmed.replace(/^["']|["']$/g, "").replace(/"/g, "'")}"`;
 }
 
-function objectValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
 function boundedInt(value: unknown, fallback: number, min: number, max: number): number {
   const number = Number(value);
   return Number.isInteger(number) ? Math.max(min, Math.min(max, number)) : fallback;
 }
 
 function isoDate(value: unknown): string | null {
-  const text = stringValue(value);
+  const text = optionalString(value);
   if (!text) return null;
   const date = new Date(text);
   if (Number.isNaN(date.getTime())) throw new ResearchQueryInputError(422, "Provider date filter must be a valid date");

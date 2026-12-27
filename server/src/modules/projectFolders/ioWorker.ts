@@ -3,7 +3,7 @@ import {z} from 'zod';
 import {FolderWriteError,type FileContent} from '@rainver/folder-read';
 import type {ServerConfig} from '../../config.js';
 import {getDbPool} from '../../db/pool.js';
-import {tryWithDedicatedSessionAdvisoryLock} from '../../db/advisoryLock.js';
+import {tryWithJobAdvisoryLock} from '../jobs/jobLock.js';
 import {withQueryableTransaction,type Queryable} from '../routeUtils/common.js';
 import {withPolicyAuditRecovery} from '../policy/auditWriter.js';
 import {enforce} from '../policy/service.js';
@@ -42,12 +42,12 @@ export function registerProjectFolderIoHandler(registry:JobHandlerRegistry,confi
 }
 export async function executeProjectFolderIo(config:ServerConfig,id:string,job:JobEnvelopeForHandler):Promise<Record<string,unknown>>{
   if(!config.databaseUrl)throw new Error('Folder IO requires a database');
-  const pool=getDbPool(config.databaseUrl),locked=await tryWithDedicatedSessionAdvisoryLock(pool,`folder-io-intent:${id}`,async()=>{
+  const pool=getDbPool(config.databaseUrl),locked=await tryWithJobAdvisoryLock(pool,`folder-io-intent:${id}`,async()=>{
     let intent=await loadFolderIoIntent(pool,id,job.space_id);
     if(intent.job_id!==job.job_id||intent.user_id!==job.user_id)throw new FolderIoLeaseLost('Folder request does not own this Job');
     if(intent.status==='succeeded')return{intent_id:id,status:'succeeded'};
     if(intent.status==='failed')return{intent_id:id,status:'failed'};
-    const gate=await tryWithDedicatedSessionAdvisoryLock(pool,`code-patch-folder:${intent.folder_id??intent.id}`,async()=>{
+    const gate=await tryWithJobAdvisoryLock(pool,`code-patch-folder:${intent.folder_id??intent.id}`,async()=>{
       const effect=intent.effect_json as Effect,repo=new PgProjectFolderRepository(pool,config),frozen=intent.frozen_json;
       const identity={spaceId:intent.space_id,userId:intent.user_id};
       const assertLease=async(db:Queryable=pool,lock=false)=>{

@@ -1,3 +1,4 @@
+import { readingGeneratedVersionReadable } from "./generationAuthority.js";
 import { EvolutionAssetRefusal } from "../../evolution/assetRefusal.js";
 import { readingMethodContext } from './methodContext.js';
 import { resolveRevisionMethod, REVISION_METHOD_KEY } from './revisionMethod.js';
@@ -17,7 +18,8 @@ import {readingAsset} from './access.js';
 import {READING_METHOD_KEY,freezeReadingMethod,readingStrategy} from './runtime.js';
 import {sha256Json} from '../hash.js';
 import {assertSafeGoalMessage} from '../../sources/goals/messageSafety.js';
-import {prepareSampleAuthority,assertSampleAuthority,sampleContentChanged} from './sampleAuthority.js';
+import { prepareSampleAuthority } from "./prepareSampleAuthority.js";
+import {assertSampleAuthority, sampleContentChanged} from './sampleAuthority.js';
 import {canWriteProject} from '../../projects/access.js';
 import {PAIR_EVALUATOR,readReadingTrial} from './trials.js';
 
@@ -53,7 +55,7 @@ export async function readingWorkspace(db:Queryable,identity:SpaceUserIdentity,i
  const rewriter=await resolveRevisionMethod(db,identity,ctx.projectId).catch(()=>null);if(rewriter){const v=(await db.query(`SELECT version FROM evolvable_asset_versions WHERE id=$1`,[rewriter.version_id])).rows[0];base.revision_method={version_id:rewriter.version_id,version:Number(v?.version),method:rewriter.text};}
  base.generations=await listReadingGenerations(db,identity,itemId,ctx.projectId,targetKey);
  base.effective_content_hash=base.effective_version_id?(await db.query<{content_hash:string}>(`SELECT content_hash FROM evolvable_asset_versions WHERE id=$1`,[base.effective_version_id])).rows[0]?.content_hash??null:null;
- const versions=await new PromptRepository(db).listVersions(identity,targetKey);
+ const versions=await new PromptRepository(db, readingGeneratedVersionReadable).listVersions(identity,targetKey);
  base.versions=versions.filter(v=>v.scope_type===(ctx.projectId?'project':'space')&&v.scope_id===(ctx.projectId??identity.spaceId)).map(v=>({id:String(v.id),version:Number(v.version),status:String(v.status),content_hash:String(v.content_hash),method:String((v.content as {template?:string})?.template??''),reason:((v.content as {reading_reason?:string})?.reading_reason)??null}));
  if(!itemId)return base;
  base.cases=(await db.query<{id:string;name:string}>(`SELECT id,name,(input_json->>'context_hash'<>$5 OR input_json->>'authority'<>$6) AS stale FROM evaluation_cases WHERE space_id=$1 AND asset_id=$2 AND created_by_user_id=$3 AND status='active' AND input_json->>'reading_item_id'=$4 ORDER BY created_at DESC LIMIT 20`,[identity.spaceId,asset.id,identity.userId,itemId,sha256Json(ctx.context),ctx.authority])).rows;
@@ -73,10 +75,10 @@ export async function saveReadingDraft(db:Queryable,identity:SpaceUserIdentity,r
  return withQueryableTransaction(db,async tx=>{
   const ctx=await readingMethodContext(tx,identity,input.item_id,input.project_id);const asset=await readingAsset(tx,identity,true,input.target_key);await lockEvolutionAssets(tx,[asset.id]);
   const current=await freezeReadingMethod(tx,{...identity,projectId:ctx.projectId},ctx.context,input.target_key);
-  if(current.frozen.version_id!==input.parent_version_id){const candidate=await (await import('./access.js')).readingCandidate(tx,identity,input.parent_version_id,ctx.projectId,input.target_key);readingStrategy(candidate.version.content);}
+  if(current.frozen.version_id!==input.parent_version_id){const candidate=await (await import('./access.js')).readingCandidate(tx,identity,input.parent_version_id,ctx.projectId,readingGeneratedVersionReadable,input.target_key);readingStrategy(candidate.version.content);}
   const parent=(await tx.query(`SELECT content_json,status FROM evolvable_asset_versions WHERE id=$1 AND asset_id=$2`,[input.parent_version_id,asset.id])).rows[0];
   const inherited={...(parent.content_json as Record<string,unknown>)};if(['approved','deprecated'].includes(String(parent.status))){delete inherited.reading_generation;delete inherited.reading_change_summary;delete inherited.reading_changes;}
-  return new PromptRepository(tx).createVersion(identity,input.target_key??READING_METHOD_KEY,{parent_version_id:input.parent_version_id,scope_type:ctx.projectId?'project':'space',scope_id:ctx.projectId??identity.spaceId,content_json:{...inherited,template:input.method,messages:undefined,reading_reason:input.reason}});
+  return new PromptRepository(tx, readingGeneratedVersionReadable).createVersion(identity,input.target_key??READING_METHOD_KEY,{parent_version_id:input.parent_version_id,scope_type:ctx.projectId?'project':'space',scope_id:ctx.projectId??identity.spaceId,content_json:{...inherited,template:input.method,messages:undefined,reading_reason:input.reason}});
  });
 }
 export async function saveReadingSample(db:Queryable,identity:SpaceUserIdentity,itemId:string,projectId:string|null,raw:unknown,config:ServerConfig,targetKey=READING_METHOD_KEY){

@@ -1,3 +1,4 @@
+import type { AssertReadingPromotion } from "../evolution/readingPromotionAuthority.js";
 import {PROMPT_QUERY_IDS,type OperationActor,type PromptOperationId,type PromptOperationInput as In,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {FastifyInstance} from 'fastify';
 import type {ServerConfig} from '../../config.js';
@@ -5,7 +6,7 @@ import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {hidden} from '../systemActions/operations/errors.js';
 import {registerOperationAdapters} from '../systemActions/operations/routeAdapter.js';
 import {lockEvolutionAssets} from '../evolution/assetLocks.js';
-import {assertCanResolveForScopes} from '../evolution/assetAccess.js';
+import {assertCanResolveForScopes,type ReadGeneratedVersion} from '../evolution/assetAccess.js';
 import {assertProposalVisible,evolutionAssetRefusal} from '../evolution/assetOperations.js';
 import {PromptRepository,findPromptAssetForKey} from './repository.js';
 import {resolvePrompt} from './resolver.js';
@@ -24,7 +25,7 @@ const drop=(input:Record<string,unknown>,...keys:string[])=>Object.fromEntries(O
  * Production promotion is a Proposal for the canonical applier. Render
  * preview and resolution are read-only queries.
  */
-export function promptOperationRegistrations(defs:ReadonlyMap<string,RegisteredSystemActionDefinition>):OperationRegistration[]{
+export function promptOperationRegistrations(defs:ReadonlyMap<string,RegisteredSystemActionDefinition>,assertReadingPromotion:AssertReadingPromotion,readGeneratedVersion:ReadGeneratedVersion):OperationRegistration[]{
  return IDS.map(id=>({
   definition:defs.get(id)!,
   ...(QUERIES.has(id)?{readKind:'metadata' as const}:{}),
@@ -43,23 +44,23 @@ export function promptOperationRegistrations(defs:ReadonlyMap<string,RegisteredS
    if(QUERIES.has(id))return;
    const out=raw as {space_id:string;asset_key?:string;proposal_id?:string};
    if(out.space_id!==a.space_id)throw hidden();
-   if(out.asset_key)await new PromptRepository(db).getAsset(who(a),out.asset_key);
+   if(out.asset_key)await new PromptRepository(db,readGeneratedVersion).getAsset(who(a),out.asset_key);
    if(out.proposal_id)await assertProposalVisible(db,a,out.proposal_id);
   },
   classifyError:error=>evolutionAssetRefusal(error,'prompts'),
   async execute(db,raw,a){
-   const p=who(a),repo=new PromptRepository(db),i=raw as In<Id>&{asset_key:string},base={space_id:a.space_id,asset_key:i.asset_key};
+   const p=who(a),repo=new PromptRepository(db,readGeneratedVersion),i=raw as In<Id>&{asset_key:string},base={space_id:a.space_id,asset_key:i.asset_key};
    switch(id){
     case 'prompt.version.create':return {...base,version_id:String((await repo.createVersion(p,i.asset_key,drop(i,'asset_key'))).id)};
     case 'prompt.deployment.set':{const d=raw as In<'prompt.deployment.set'>;return {...base,deployment_id:String((await repo.setDeployment(p,d.asset_key,d.label,drop(d,'asset_key','label'))).id)};}
     case 'prompt.deployment.rollback':return {...base,deployment_id:String((await repo.rollbackDeployment(p,i.asset_key,drop(i,'asset_key'))).id)};
     case 'prompt.evaluation.record':return {...base,evaluation_run_id:String((await repo.recordEvaluation(p,i.asset_key,drop(i,'asset_key'))).id)};
-    case 'prompt.promotion.propose':{const out=await repo.createPromotionProposal(p,i.asset_key,drop(i,'asset_key'));return {space_id:a.space_id,proposal_id:String(out.proposal_id),status:String(out.status),proposal_type:String(out.proposal_type)};}
+    case 'prompt.promotion.propose':{const out=await repo.createPromotionProposal(p,i.asset_key,drop(i,'asset_key'),assertReadingPromotion);return {space_id:a.space_id,proposal_id:String(out.proposal_id),status:String(out.status),proposal_type:String(out.proposal_type)};}
     case 'prompt.render_preview':return repo.renderPreview(p,i.asset_key,drop(i,'asset_key'));
     case 'prompt.resolve':{
      const r=raw as In<'prompt.resolve'>,projectId=r.project_id??null,agentId=r.agent_id??null;
      await assertCanResolveForScopes(db,p,{projectId,agentId});
-     return resolvePrompt(db,{spaceId:p.spaceId,userId:p.userId,assetKey:r.asset_key,projectId,agentId,explicitVersionId:r.explicit_version_id??null,allowUserPin:r.allow_user_pin===true,label:r.label??null,variables:r.variables});
+     return resolvePrompt(db,{spaceId:p.spaceId,userId:p.userId,assetKey:r.asset_key,projectId,agentId,explicitVersionId:r.explicit_version_id??null,allowUserPin:r.allow_user_pin===true,label:r.label??null,variables:r.variables},readGeneratedVersion);
     }
    }
   },

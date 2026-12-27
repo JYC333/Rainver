@@ -2,7 +2,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/pop
 import { ObjectNoteReferences } from '../knowledge/ObjectNoteReferences'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { takeReferences } from './pendingReferences'
-import { useLocation, useParams, useSearchParams } from 'react-router-dom'
+import { useLocation, useOutletContext, useParams, useSearchParams } from 'react-router-dom'
 import { Archive, ArchiveRestore, Trash2, ArrowLeft, Info, Loader2, MessageSquare, MessageSquarePlus, RefreshCw, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, projectFoldersApi, projectsApi, roomsApi, spacesApi } from '../../api/client'
@@ -10,7 +10,8 @@ import { SpaceLink as Link } from '../../core/spaceNav'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
-import { errMsg } from '../../lib/utils'
+import { cn, errMsg } from '../../lib/utils'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { isConversationAccessRefusal } from '../../lib/conversationPageCache'
 import type {
   ThreadReferencePick,
@@ -42,15 +43,17 @@ import { displayRoomTitle as roomTitle } from './roomTitle'
 import { CREATED_AGENT_PARAM } from '../projects/agentCreationReturn'
 import { ROOM_RECIPIENT_PARAM, atRecipientTarget, roomRecipientTarget, type RoomRecipientTarget } from './roomRecipient'
 import { ConversationSurface } from '../conversation/ConversationSurface'
+import { openingRoom } from '../conversation/openingHistory'
+import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
 import { readRoomConversations, sortRoomConversations, useRoomConversationRefresh, type RoomConversationRefresh } from '../conversation/useRoomConversationRefresh'
-import { useUnreadConversations } from '../conversation/useUnreadConversations'
-import { ConversationStatusIndicator } from '../conversation/ConversationUnreadDot'
+import { ConversationStatus } from '../conversation/ConversationStatus'
 import { ConversationExecutionPreflight } from '../conversation/ConversationExecutionPreflight'
 import { conversationInputSourcesFromExecutionSummary } from '../conversation/ConversationInputComposer'
 
 import { useMobileBreakpoint, useMobileConversation } from '../conversation/mobile/useMobileConversation'
 import { ConversationResults } from '../agent_work/ConversationResults'
 import { MobileConversationNavigation } from '../conversation/mobile/MobileConversationNavigation'
+import type { ProjectAreaOutletContext } from '../projects/ProjectAreaLayout'
 
 /**
  * A Project's Rooms, one Room, and one Room conversation.
@@ -70,7 +73,7 @@ import { MobileConversationNavigation } from '../conversation/mobile/MobileConve
  */
 export default function AgentGroupsPage() {
   const { t } = useAppTranslation()
-  const { activeSpaceId, userId } = useSpace()
+  const { activeSpaceId, userId, spaces } = useSpace()
   const { projectId: projectRouteId } = useParams()
   const [search, setSearch] = useSearchParams()
   const location = useLocation()
@@ -116,6 +119,23 @@ export default function AgentGroupsPage() {
   })
   const roomId = search.get('room')
   const conversationId = search.get('conversation')
+  /**
+   * The named conversation's first page, asked for beside the Room instead of
+   * after it. The transcript takes it over once the Room and its list have
+   * authorized the conversation, and reads for itself if anything it depends on
+   * changed meanwhile. The identity is the one ConversationSurface reads under.
+   */
+  const actionRole = spaces?.find(space => space.id === activeSpaceId)?.role ?? 'member'
+  const opening = useMemo(() => roomId && conversationId && activeSpaceId
+    ? openingRoom({ spaceId: activeSpaceId, actionUserId: userId, actionRole }, roomId, conversationId) : undefined,
+  [activeSpaceId, userId, actionRole, roomId, conversationId])
+  const openingRef = useRef(opening)
+  openingRef.current = opening
+  useProjectLiveRefresh(projectRouteId ?? '', () => {}, Boolean(projectRouteId && opening), version => {
+    // Inside a Room already on screen the transcript mounts at once and reads for itself.
+    if (detail?.room.id !== roomId) opening?.start(version)
+  }, opening)
+  useEffect(() => () => opening?.discard(), [opening])
   /**
    * The Agent the person chose elsewhere (the personal Assistant's Room
    * handoff) to receive their next messages, read once from the address with
@@ -196,7 +216,6 @@ export default function AgentGroupsPage() {
   const searchRef = useRef(search)
   useEffect(() => { searchRef.current = search }, [search])
   const projectFilter = projectRouteId || search.get('project') || undefined
-  const unreadConversations = useUnreadConversations(activeSpaceId ?? undefined, projectFilter, Boolean(roomId))
   const [projects, setProjects] = useState<Project[]>([])
   const [agents, setAgents] = useState<AgentOut[]>([])
   const [spaceMembers, setSpaceMembers] = useState<SpaceMember[]>([])
@@ -208,7 +227,11 @@ export default function AgentGroupsPage() {
   const [projectReaders, setProjectReaders] = useState<ProjectReader[]>([])
   const [pendingApprovals, setPendingApprovals] = useState<RoomPendingApproval[]>([])
   const [detail, setDetail] = useState<RoomDetail | null>(null)
-  const [overview, setOverview] = useState<ProjectOverview | null>(null)
+  // Inside a Project its layout already reads, and keeps current, the overview shown beside the Room.
+  const layout = useOutletContext<Partial<ProjectAreaOutletContext> | null>()?.snapshot
+  const layoutProjectId = layout && projectRouteId
+  const [ownOverview, setOverview] = useState<ProjectOverview | null>(null)
+  const overview = layout && detail?.room.project_id === layoutProjectId ? layout.overview : ownOverview
   const [boundFolderName, setBoundFolderName] = useState<string | null>(null)
   const [conversationToDelete, setConversationToDelete] = useState<RoomConversationRecord | null>(null)
   const [archivedConversations, setArchivedConversations] = useState<RoomConversationRecord[]>([])
@@ -240,6 +263,7 @@ export default function AgentGroupsPage() {
    */
   const wholeListAt = useRef<{ roomId: string; at: number } | null>(null)
   const [executionReady, setExecutionReady] = useState(false)
+  const [delegatedPane, setDelegatedPane] = useState(false)
   const [executionSummary, setExecutionSummary] = useState<ConversationExecutionSummary | null>(null)
   const catalogRequestSequence = useRef(0)
   const roomRequestSequence = useRef(0)
@@ -366,6 +390,7 @@ export default function AgentGroupsPage() {
     // Room again later is a new visit, not the old handoff coming back.
     // The page then says so with a retry, whichever caller started the read.
     const dropRoom = (error: unknown) => {
+      openingRef.current?.discard()
       setRoomLoadError(errMsg(error))
       setDetail(null)
       setConversations([])
@@ -386,6 +411,23 @@ export default function AgentGroupsPage() {
       return read
     }
     const detailRead = refusalDrops(roomsApi.get(roomId))
+    // What stands beside the conversation needs only the Room, not its list,
+    // however many pages that has.
+    const contextRead = detailRead.then(({ room }) => Promise.all([
+      room.project_folder_id
+        ? projectFoldersApi.listExecutionReady(room.project_id, {
+            status: 'active',
+            limit: String(LIST_PAGE_SIZE),
+          })
+        : Promise.resolve({ items: [] as ProjectFolder[] }),
+      // Ambient Project state beside the conversation: the
+      // same Overview contract the Project Overview page renders, never a
+      // Room-specific read. A failure here should not block the Room from
+      // loading.
+      room.project_id === layoutProjectId ? null : projectsApi.getOverview(room.project_id).catch(() => null),
+    ]))
+    // Awaited below, after the Room itself; its failure is reported there.
+    contextRead.catch(() => {})
     // The list is read as the background refresh reads it: every page at one
     // visible revision, or no whole list this time. `first` is the latest
     // attempt's first page, which says what it holds as of when it was asked for.
@@ -432,19 +474,7 @@ export default function AgentGroupsPage() {
       if (list.state === 'incomplete') listIncomplete(roomId, list.requestedAt, 'loading')
     }
 
-    const [folderPage, nextOverview] = await Promise.all([
-      nextDetail.room.project_folder_id
-        ? projectFoldersApi.listExecutionReady(nextDetail.room.project_id, {
-            status: 'active',
-            limit: String(LIST_PAGE_SIZE),
-          })
-        : Promise.resolve({ items: [] as ProjectFolder[] }),
-      // Ambient Project state beside the conversation: the
-      // same Overview contract the Project Overview page renders, never a
-      // Room-specific read. A failure here should not block the Room from
-      // loading.
-      projectsApi.getOverview(nextDetail.room.project_id).catch(() => null),
-    ])
+    const [folderPage, nextOverview] = await contextRead
     if (requestSequence !== roomRequestSequence.current) return
     setOverview(nextOverview)
     setBoundFolderName(
@@ -454,7 +484,7 @@ export default function AgentGroupsPage() {
           ?? t('collab_ui.conversation.folder_unavailable')
         : null,
     )
-  }, [applyConversationList, dropRoomHandoffs, listIncomplete, roomId, t])
+  }, [applyConversationList, dropRoomHandoffs, layoutProjectId, listIncomplete, roomId, t])
 
   useEffect(() => {
     loadCatalog().catch(error => toast.error(errMsg(error)))
@@ -519,6 +549,7 @@ export default function AgentGroupsPage() {
     // the page holds nothing of the Room for a second report to be about.
     if (!roomId || !isConversationAccessRefusal(error) || !roomHeld.current) return
     roomHeld.current = false
+    openingRef.current?.discard()
     // Its handoffs go with it, a new conversation's too: reading the Room
     // again is a new visit, not the old handoff coming back.
     dropRoomHandoffs(roomId)
@@ -630,6 +661,11 @@ export default function AgentGroupsPage() {
   }
 
   const currentConversation = conversations.find(item => item.id === conversationId) ?? null
+  // Not in what was read of the Room: its own read or the whole list decides,
+  // and the page asked for earlier may be a refusal that no longer holds.
+  useEffect(() => {
+    if (detail && !currentConversation) openingRef.current?.discard()
+  }, [detail, currentConversation])
   /**
    * A conversation the address names that the Room's list does not hold
    * while the list is incomplete — its older pages are still being read or
@@ -965,7 +1001,7 @@ export default function AgentGroupsPage() {
                     <p className="truncate text-sm font-medium">{conversation.title || t('collab_ui.room.untitled')}</p>
                     <p className="text-xs text-muted-foreground">{t(conversation.last_message_at ? 'collab_ui.room.last_message' : 'collab_ui.room.started', { when: formatDateTime(conversation.last_message_at ?? conversation.created_at) })}</p>
                   </div>
-                  <ConversationStatusIndicator running={conversation.is_running} unread={unreadConversations.has(conversation.id)} />
+                  <ConversationStatus spaceId={detail.room.space_id} sessionId={conversation.id} />
                 </button>
                 {detail.viewer_can_write && (
                   <div className="flex shrink-0 items-center gap-1">
@@ -1022,7 +1058,7 @@ export default function AgentGroupsPage() {
       {mobile && <MobileConversationNavigation
         title={conversationTitle}
         room={titleOf(detail.room)} audience={visibility} conversationAudience={conversationAudience}
-        conversations={conversations} selected={conversationId} unread={unreadConversations}
+        conversations={conversations} selected={conversationId} spaceId={detail.room.space_id}
         onSelect={openConversation} onNew={() => startConversation()}
         onCarry={currentConversation ? () => startConversation([{ kind: 'thread', id: currentConversation.id }]) : undefined}
         carryLabel={t('collab_ui.conversation.carry')}
@@ -1037,7 +1073,8 @@ export default function AgentGroupsPage() {
       </MobileConversationNavigation>}
       {(overview?.attention.length ?? 0) > 0 && <div className="conversation-mobile-attention max-h-[20dvh] shrink-0 overflow-y-auto px-2 lg:hidden"><RoomProjectStatePanel overview={overview} /></div>}
       {approvalsCard && <div className="conversation-approvals">{approvalsCard}</div>}
-      <section className="grid min-w-0 grid-cols-1 items-start gap-4 lg:min-h-0 lg:flex-1 lg:grid-rows-[minmax(0,1fr)] lg:items-stretch lg:grid-cols-[220px_minmax(0,1fr)] xl:grid-cols-[230px_minmax(0,1fr)_240px]">
+      <section className={cn('grid min-w-0 grid-cols-1 items-start gap-4 lg:min-h-0 lg:flex-1 lg:grid-rows-[minmax(0,1fr)] lg:items-stretch lg:grid-cols-[220px_minmax(0,1fr)]',
+        delegatedPane ? 'xl:grid-cols-[230px_minmax(0,1fr)]' : 'xl:grid-cols-[230px_minmax(0,1fr)_240px]')}>
         <aside aria-label={t('collab_ui.conversation.navigation')} className="conversation-desktop-navigation flex min-w-0 flex-col gap-3 lg:min-h-0 lg:overflow-hidden">
           <Card className="mb-0 shrink-0 space-y-3 p-3">
             <div className="space-y-1">
@@ -1071,7 +1108,7 @@ export default function AgentGroupsPage() {
                 >
                   <span className="flex items-center gap-2">
                     <span className="min-w-0 flex-1 truncate">{conversation.title || t('collab_ui.room.untitled')}</span>
-                    <ConversationStatusIndicator running={conversation.is_running} unread={unreadConversations.has(conversation.id)} />
+                    <ConversationStatus spaceId={detail.room.space_id} sessionId={conversation.id} />
                   </span>
                 </button>
               ))}
@@ -1137,6 +1174,7 @@ export default function AgentGroupsPage() {
                     page's — run settings and per-agent backends. Where a
                     message goes is shown and chosen in the composer. */}
                 <ConversationSurface
+                  openingHistory={opening?.take}
                   // Each draft is its own: another draft, or a conversation
                   // this draft did not become, starts with nothing written,
                   // chosen or set up in it.
@@ -1173,6 +1211,8 @@ export default function AgentGroupsPage() {
                   onReferencesRejected={() => setPendingReferences(null)}
                   onConversationUpdated={upsertConversation}
                   onReadError={roomUnreadable}
+                  // A delegated Agent's process takes the Project state column's room while it is open.
+                  onDelegatedPaneChange={setDelegatedPane}
                   siblingConversations={conversations}
                   recipientAgentId={recipient && recipient.roomId === detail.room.id
                     && atRecipientTarget(recipient, roomId, currentConversation?.id ?? null, draftInstance)
@@ -1191,17 +1231,19 @@ export default function AgentGroupsPage() {
                     if (referencesForThisThread) setPendingReferences(null)
                   }}
                   onBeforeContinue={async () => {
+                    if (layout && detail.room.project_id === layoutProjectId) return layout.refreshOverview()
+                    const load = roomRequestSequence.current, session = sessionEpoch()
                     const refreshed = await projectsApi.getOverview(detail.room.project_id).catch(() => null)
-                    if (refreshed) setOverview(refreshed)
+                    // Another Room, or this one read anew, has its own overview by now.
+                    if (refreshed && load === roomRequestSequence.current && session === sessionEpoch()) setOverview(refreshed)
                   }}
-
                 />
               </>
             )}
           </Card>
         </main>
 
-        <aside aria-label={t('collab_ui.conversation.project_state')} className="conversation-desktop-state lg:hidden xl:col-start-auto xl:block xl:min-h-0 xl:overflow-y-auto xl:overscroll-y-contain">
+        <aside aria-label={t('collab_ui.conversation.project_state')} className={cn('conversation-desktop-state lg:hidden xl:col-start-auto xl:min-h-0 xl:overflow-y-auto xl:overscroll-y-contain', !delegatedPane && 'xl:block')}>
           <RoomProjectStatePanel overview={overview} />
         </aside>
       </section>

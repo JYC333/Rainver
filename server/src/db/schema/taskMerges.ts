@@ -1,9 +1,8 @@
 import { pgTable, index, unique, check, foreignKey, varchar, jsonb, integer, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { spaces } from "./spaces.js";
-import { tasks } from "./tasks.js";
+import { tasks, workspaceLocations } from "./coreSchemaTables.js";
 import {executionWorkspaces,workspaceChangeSets} from "./executionWorkspaces.js";
-import { workspaceLocations } from "./workspaceLocations.js";
 
 /**
  * One merge of a done Task's branch into a Location's main branch (ADR 0016

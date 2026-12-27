@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DEVELOPMENT_VERIFICATION_JOB, type HostServerFrame } from "@rainver/protocol";
 import { beforeEach, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { loadRuntimeConfig as loadConfig } from "./support/runtimeConfig.js";
 import { HostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";

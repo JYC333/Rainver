@@ -3,14 +3,14 @@ import { givenOrSummary, ownGatedSummary, pathGated, personReadEntry, pointerAt,
 import { relationsReleased, spaceObjectsHeldInFull } from "../agents/relationRoots.js";
 import { AcademicRepository } from "./repository.js";
 import { AcademicService } from "./service.js";
+import { optionalObject } from "../routeUtils/values.js";
 
 const deps = (db: Queryable) => new AcademicService(db, new AcademicRepository(db));
 
 type Reader = { spaceId: string; userId: string };
-const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const items = (body: unknown): unknown[] => (Array.isArray(body) ? body : record(body)?.items as unknown[] | undefined) ?? [];
+const items = (body: unknown): unknown[] => (Array.isArray(body) ? body : optionalObject(body)?.items as unknown[] | undefined) ?? [];
 const ids = (rows: readonly unknown[], key: string) =>
-  rows.flatMap(row => typeof record(row)?.[key] === "string" ? [record(row)![key] as string] : []);
+  rows.flatMap(row => typeof optionalObject(row)?.[key] === "string" ? [optionalObject(row)![key] as string] : []);
 
 /**
  * Beside a row on the model path alone (`modelBody`): whether the model may be given what the row's owners recorded —
@@ -20,7 +20,7 @@ const ids = (rows: readonly unknown[], key: string) =>
  * receives it. A row without it is not released.
  */
 const MODEL = "model_content_released";
-const released = (row: unknown) => record(row)?.[MODEL] === true;
+const released = (row: unknown) => optionalObject(row)?.[MODEL] === true;
 /** The row's `object_relation`, kept for its attribution alone: neither the browser nor the model receives it. */
 const RELATION = "object_relation_id";
 
@@ -36,16 +36,16 @@ const PAPER_BODY = [
 /** The model path's mark on paper rows: released when the reader holds the paper in full through its own gate. */
 async function paperModelBody(db: Queryable, reader: Reader, body: unknown) {
   // A list's rows, or the one paper a detail read returns.
-  const list = !!record(body)?.items;
+  const list = !!optionalObject(body)?.items;
   const rows = list ? items(body) : [body];
   const full = await spaceObjectsHeldInFull(db, reader, ids(rows, "object_id"));
-  const mark = (row: unknown) => ({ ...record(row), [MODEL]: full.has(record(row)?.object_id as string) });
-  return list ? { ...record(body), items: rows.map(mark) } : mark(body);
+  const mark = (row: unknown) => ({ ...optionalObject(row), [MODEL]: full.has(optionalObject(row)?.object_id as string) });
+  return list ? { ...optionalObject(body), items: rows.map(mark) } : mark(body);
 }
 
 /** A paper row as the model receives it: whole when released, else by its name, status and kind alone. */
 const paperModelRow = (row: unknown) => {
-  const { [MODEL]: _released, ...rest } = record(row) ?? {};
+  const { [MODEL]: _released, ...rest } = optionalObject(row) ?? {};
   if (released(row)) return rest;
   return { ...rest, ...Object.fromEntries(PAPER_BODY.filter(key => key in rest).map(key => [key, null])) };
 };
@@ -65,7 +65,7 @@ const paperPointers = (row: unknown): Array<ReadPointer | null> => [givenOrSumma
 const relationModelBody = (positioned: boolean) => async (db: Queryable, reader: Reader, body: unknown) => {
   const rows = items(body);
   const releasedRelations = await relationsReleased(db, reader, ids(rows, RELATION));
-  const marked = rows.map(row => ({ ...record(row), [MODEL]: releasedRelations.has(record(row)?.[RELATION] as string) }));
+  const marked = rows.map(row => ({ ...optionalObject(row), [MODEL]: releasedRelations.has(optionalObject(row)?.[RELATION] as string) }));
   if (!positioned) return marked;
   const position = (row: Record<string, unknown>) =>
     row[MODEL] === true && typeof row.author_position === "number" ? row.author_position : Number.POSITIVE_INFINITY;
@@ -93,7 +93,7 @@ const relationRowPointers = (end: string, metadata: boolean) => (row: unknown, {
 
 /** The browser's row: without the relation it is attributed by. */
 const withoutRelation = (row: unknown) => {
-  const { [RELATION]: _relation, [MODEL]: _released, ...rest } = record(row) ?? {};
+  const { [RELATION]: _relation, [MODEL]: _released, ...rest } = optionalObject(row) ?? {};
   return rest;
 };
 const browserRows = (body: unknown) => Array.isArray(body) ? body.map(withoutRelation) : body;

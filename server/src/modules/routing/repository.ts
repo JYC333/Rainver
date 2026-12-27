@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { stripSecretFields, type JsonValue } from "@rainver/protocol";
+import { baseInstallation, isOwnInstallation, stripSecretFields, type JsonValue } from "@rainver/protocol";
 import { getRuntimeAdapterSpec, isLocalCliRuntimeAdapter, isRunnableAgentRuntime } from "../runtimeAdapters/index.js";
 import {
   effectiveProviderDefault,
@@ -17,6 +17,7 @@ import { normalizeHostCapabilities } from "../hosts/capabilities.js";
 import { projectRunRuntimeProfileSnapshot } from "../sessions/runtimeProfileSnapshot.js";
 import { candidateForPersistedDecision, DeterministicRouteSelector, mergeRouteHints } from "./router.js";
 import type { RouteCandidate, RouteHints } from "./types.js";
+import { nonBlankStrings, objectValue } from "../routeUtils/values.js";
 
 interface RuntimeCandidateRow extends ProviderEligibilityRow {
   agent_kind: string;
@@ -76,9 +77,9 @@ export class PgRouteDecisionRepository {
       run.agent_id,
       run.owner_user_id ?? null,
     );
-    const override = record(run.model_override_json);
+    const override = objectValue(run.model_override_json);
     const workspaceAccess = workspaceAccessFromOverride(override.workspace_access);
-    const hostThread = record(override.host_thread);
+    const hostThread = objectValue(override.host_thread);
     // The host_thread override is the discriminator, not the surface: a Room
     // turn and a direct chat both pin their run to a host thread, while
     // execution_mode differs per surface (room_conversation.v1 vs the chat
@@ -266,6 +267,22 @@ export class PgRouteDecisionRepository {
           [run.id, run.space_id, run.project_folder_id, run.project_id, run.workspace_location_id],
         )).rows[0] ?? null
       : null;
+    // A conversation may run on another account of the copy its Profile names
+    // (`modules/rooms.md`, "Conversation accounts"). Its thread was admitted
+    // on that account, so the Run launches there and nowhere else.
+    if (pinnedHostThread?.container_kind === "conversation" && !conversationSnapshot?.model_provider_id) {
+      const capabilities = (await this.db.query<{ kind: string; capabilities_json: unknown }>(
+        "SELECT kind, capabilities_json FROM hosts WHERE id = $1", [pinnedHostThread.execution_host_id])).rows[0];
+      for (const [index, candidate] of rawCandidates.entries()) {
+        if (candidate.runtime_profile_id !== run.requested_runtime_profile_id || candidate.runtime_key !== pinnedHostThread.runtime_key
+          || candidate.execution_host_id !== pinnedHostThread.execution_host_id || !candidate.runtime_installation
+          || candidate.runtime_installation === pinnedHostThread.runtime_installation
+          || baseInstallation(candidate.runtime_installation) !== baseInstallation(pinnedHostThread.runtime_installation)) continue;
+        rawCandidates[index] = { ...candidate, runtime_installation: pinnedHostThread.runtime_installation,
+          installation_ready: isRuntimeInstallationReady({ execution_host_kind: capabilities?.kind ?? null, host_capabilities_json: capabilities?.capabilities_json,
+            runtime_key: candidate.runtime_key, runtime_installation: pinnedHostThread.runtime_installation }) };
+      }
+    }
     const scopedCandidates = preserveWorkspace ? rawCandidates.map(candidate =>
       candidate.runtime_profile_id === run.requested_runtime_profile_id
         && candidate.execution_host_id === pinnedHostThread.execution_host_id
@@ -411,7 +428,7 @@ export class PgRouteDecisionRepository {
     const selectedRuntimeInstallation = pinnedHostThread?.runtime_installation ?? selected.runtime_installation ?? null;
 
     const modelOverride = {
-      ...record(run.model_override_json),
+      ...objectValue(run.model_override_json),
       ...(selected.model_name ? { model: selected.model_name } : {}),
       route_decision_id: persistedDecisionId,
       route_source: "deterministic_policy",
@@ -507,7 +524,7 @@ export class PgRouteDecisionRepository {
       [run.space_id, run.id],
     );
     const tried = new Set(attempted.rows.map((row) => row.selected_runtime_profile_id));
-    const chain = stringArray(latest.rows[0]?.fallback_chain_json);
+    const chain = nonBlankStrings(latest.rows[0]?.fallback_chain_json);
     return chain.some((profileId) => !tried.has(profileId));
   }
 
@@ -649,7 +666,7 @@ export class PgRouteDecisionRepository {
       return {
         excludedProfileIds: [],
         fallbackProfileIds: [previous.selected_runtime_profile_id],
-        retainedFallbackChain: stringArray(previous.fallback_chain_json),
+        retainedFallbackChain: nonBlankStrings(previous.fallback_chain_json),
       };
     }
 
@@ -666,7 +683,7 @@ export class PgRouteDecisionRepository {
         .map((row) => row.selected_runtime_profile_id)
         .filter((profileId): profileId is string => Boolean(profileId)),
     );
-    const fallbackProfileIds = unique(stringArray(previous.fallback_chain_json))
+    const fallbackProfileIds = unique(nonBlankStrings(previous.fallback_chain_json))
       .filter((profileId) => !excludedProfileIds.includes(profileId));
     return {
       // An empty remainder means C2 has no alternate route; preserve the
@@ -684,7 +701,7 @@ export function routeHintsForRun(
   },
 ): RouteHints {
   const contract = contractRecord(run.contract_snapshot_json);
-  const raw = record(contract.route_hints_json);
+  const raw = objectValue(contract.route_hints_json);
   const sources: Array<{ source: string; value: unknown }> = [];
   if (raw.task_contract !== undefined) sources.push({ source: "task_contract", value: raw.task_contract });
   if (raw.workflow_node !== undefined) sources.push({ source: "workflow_node", value: raw.workflow_node });
@@ -696,7 +713,7 @@ export function routeHintsForRun(
     result.sources.push("run_session");
   } else if (
     !result.execution_shape &&
-    Object.keys(record(contract.structured_output_json)).length > 0
+    Object.keys(objectValue(contract.structured_output_json)).length > 0
   ) {
     result.execution_shape = "structured_generation";
     result.sources.push("structured_output_contract");
@@ -757,8 +774,8 @@ function candidateFromRow(
     host_dispatch_permitted: hostDispatchPermitted,
     is_default: isDefault,
     credential_available: credentialAvailable,
-    capabilities: stringArray(row.capabilities_json),
-    tools: stringArray(runtimeConfig.tools ?? runtimeConfig.tool_ids),
+    capabilities: nonBlankStrings(row.capabilities_json),
+    tools: nonBlankStrings(runtimeConfig.tools ?? runtimeConfig.tool_ids),
     minimum_sandbox_level: sandboxLevel(spec?.sandbox.minimum_sandbox_level),
     requires_file_access: Boolean(spec?.sandbox.requires_file_access),
     requires_workspace_for_execution: Boolean(spec?.sandbox.requires_workspace_for_execution),
@@ -796,7 +813,7 @@ export function isRuntimeInstallationReady(target: {
   try {
     const installation = normalizeHostCapabilities(target.host_capabilities_json).installations[target.runtime_key]
       ?.find((copy) => copy.id === installationId);
-    return Boolean(installation && (installationId === "own" || installation.health_check_protocol === "acp"));
+    return Boolean(installation && (isOwnInstallation(installationId) || installation.health_check_protocol === "acp"));
   } catch {
     return false;
   }
@@ -866,7 +883,7 @@ function applyConversationSnapshot(
     }),
     runtime_config_json: runtimeConfig,
     runtime_policy_json: runtimePolicy,
-    tools: stringArray(runtimeConfig.tools ?? runtimeConfig.tool_ids),
+    tools: nonBlankStrings(runtimeConfig.tools ?? runtimeConfig.tool_ids),
     supports_live: runtimeConfig.supports_live !== false,
     supports_dry_run: runtimeConfig.supports_dry_run !== false,
     // `host_dispatch_permitted` carries the ownership fact `candidateFromRow`
@@ -880,9 +897,8 @@ function applyConversationSnapshot(
   };
 }
 
-function record(value: unknown): Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function secretFreeRecord(value: unknown): Record<string, unknown> {
-  return stripSecretFields(record(value) as JsonValue) as Record<string, unknown>;
+  return stripSecretFields(objectValue(value) as JsonValue) as Record<string, unknown>;
 }
 function workspaceAccessFromOverride(
   value: unknown,
@@ -919,7 +935,7 @@ function workspaceAccessFromOverride(
   });
 }
 export async function runtimeRequiredCapabilities(value: unknown): Promise<string[]> {
-  const declared = stringArray(value);
+  const declared = nonBlankStrings(value);
   if (declared.length === 0) return declared;
   const systemActions = await loadSystemActionRegistry();
   const systemActionIds = new Set<string>(systemActions.keys());
@@ -935,7 +951,6 @@ export async function runtimeRequiredCapabilities(value: unknown): Promise<strin
   return declared.filter((capability) => !systemActionIds.has(capability) && !PLUGIN_OPERATION_ID.test(capability));
 }
 const PLUGIN_OPERATION_ID = /^plugin\.[^.]+\.[^.]+\.[^.]+$/;
-function stringArray(value: unknown): string[] { return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : []; }
 function unique(values: string[]): string[] { return [...new Set(values)]; }
 function numberOrNull(value: unknown): number | null { const number = typeof value === "string" ? Number(value) : value; return typeof number === "number" && Number.isFinite(number) ? number : null; }
 function sandboxLevel(value: unknown): "none" | "dry_run" | "ephemeral" | "read_only" | "worktree" | "one_shot_docker" { return value === "dry_run" || value === "ephemeral" || value === "read_only" || value === "worktree" || value === "one_shot_docker" ? value : "none"; }

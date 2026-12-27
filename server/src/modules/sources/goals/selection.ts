@@ -6,6 +6,10 @@ import type {Pool} from '../../routeUtils/common.js';
 export function canEnrichGoalItem(existing:{content_state:string;excerpt:string|null}|undefined,item:CustomSourceHandlerOutput['items'][number]){
  return !!existing&&existing.content_state!=='content_saved'&&(!!item.reading_content||item.snapshots.length>0||!!item.excerpt&&!existing.excerpt);
 }
+/** The items of a batch that are written: new ones and, with `enrich`, known ones that gain content. What is stored for a batch beforehand is chosen by this too. */
+export function goalItemsToWrite(items:CustomSourceHandlerOutput['items'],known:readonly {source_external_id:string;source_uri:string|null;content_state:string;excerpt:string|null}[],enrich:boolean){
+ return items.filter(item=>{const existing=known.find(row=>row.source_external_id===item.external_id||row.source_uri===item.source_uri);return !existing||enrich&&canEnrichGoalItem(existing,item);});
+}
 export function indexGoalItemMatches<Row extends {source_external_id:string;source_uri:string}>(
  items:readonly {external_id:string;source_uri:string}[],
  storedRows:readonly Row[],

@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { GMAIL_MANUAL_REVOCATION_URL, type GmailConnection, type GmailConnectionList, type GmailConnectorState, type GmailProjectApplicationAutomation } from '@rainver/protocol'
+import { GMAIL_MANUAL_REVOCATION_URL, type GmailConnection, type GmailConnectionList, type GmailConnectorState, type GmailProjectApplicationAutomation, type ProjectResourceGrant, type ProjectResourceGrantList } from '@rainver/protocol'
 import { ApiRequestError } from '../../../api/client'
 import { gmailApi, gmailConnectorApi } from '../../../api/gmail'
+import { projectResourcesApi } from '../../../api/projectResources'
 import { GmailConnectorSection } from '../../connectors/GmailConnectorSection'
 import { ProjectGmailUpdates } from '../gmail/ProjectGmailUpdates'
 import { GmailConnectionsCard } from '../gmail/GmailConnectionsCard'
@@ -13,8 +14,12 @@ vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => space }))
 vi.mock('../../../api/gmail', async importOriginal => ({
   ...await importOriginal<typeof import('../../../api/gmail')>(),
   gmailConnectorApi: { state: vi.fn(), start: vi.fn(), changeProjects: vi.fn(), disconnect: vi.fn(), forget: vi.fn() },
-  gmailApi: { connections: vi.fn(), digests: vi.fn(), projectApplicationUpdates: vi.fn(), setProjectApplicationUpdateStatus: vi.fn(), setDigestStatus: vi.fn(), endDigest: vi.fn(), startOAuth: vi.fn(), disconnect: vi.fn(), forget: vi.fn(), setAgentRead: vi.fn(), revokeAgentReadGrant: vi.fn(), revokeDelegation: vi.fn() },
+  gmailApi: { connections: vi.fn(), digests: vi.fn(), projectApplicationUpdates: vi.fn(), setProjectApplicationUpdateStatus: vi.fn(), checkProjectApplicationUpdateNow: vi.fn(), createProjectApplicationUpdate: vi.fn(), changeProjectApplicationUpdate: vi.fn(), setProjectApplicationUpdateSchedule: vi.fn(), setDigestStatus: vi.fn(), endDigest: vi.fn(), startOAuth: vi.fn(), disconnect: vi.fn(), forget: vi.fn(), setAgentRead: vi.fn(), revokeAgentReadGrant: vi.fn(), revokeDelegation: vi.fn() },
 }))
+
+vi.mock('../../../api/projectResources', () => ({ projectResourcesApi: { list: vi.fn(), save: vi.fn(), revoke: vi.fn() } }))
+const grantList = (grants: ProjectResourceGrant[] = [], canWrite = false): ProjectResourceGrantList =>
+  ({ grants, options: [], events: [], requests: [], can_write: canWrite, writers: [], tasks: [] })
 
 const now = '2026-11-16T09:00:00.000Z'
 const connection = (id: string, status: GmailConnection['status'] = 'active'): GmailConnection => ({ id, mailbox_email: `${id}@example.test`, status, granted_scopes: [], last_error_class: null, connected_at: now, disconnected_at: status === 'disconnected' ? now : null, agent_read_enabled: false, agent_read_grants: [], updated_at: now })
@@ -28,7 +33,7 @@ const view = (entry = '/spaces/space-a/sources/access') => <MemoryRouter initial
 
 const accountView = (entry = '/connectors#gmail') => <MemoryRouter initialEntries={[entry]}><GmailConnectionsCard /><Location /></MemoryRouter>
 const connector = (data: GmailConnectionList, projects: GmailConnectorState['projects'] = []): GmailConnectorState =>
-  ({ owner_user_id: space.userId, configured: data.configured, projects, mailboxes: data.connections.map(connection => ({ connection, project_ids: [], owner_only_project_ids: [] })) })
+  ({ owner_user_id: space.userId, configured: data.configured, projects, mailboxes: data.connections.map(connection => ({ connection, project_ids: [], member_read_project_ids: [], owner_only_project_ids: [] })) })
 
 const projectView = () => <MemoryRouter initialEntries={['/spaces/space-a/projects/p1/plugins/phd_application/board']}>
   <ProjectGmailUpdates projectId="p1" spaceId="space-a" scopeKey="user-a|space-a|p1" />
@@ -40,6 +45,7 @@ beforeEach(() => {
   vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [] })
   vi.mocked(gmailApi.digests).mockResolvedValue([])
   vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ automations: [], ended: [] })
+  vi.mocked(projectResourcesApi.list).mockResolvedValue(grantList())
   vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [] }))
 })
 
@@ -51,7 +57,7 @@ describe('Personal Gmail connections', () => {
     const section = await screen.findByLabelText('Agent access')
     expect(within(section).getByText('Off')).toBeInTheDocument()
     expect(within(section).getByText(/5 messages per page by default and up to 500/)).toBeInTheDocument()
-    expect(within(section).getByText(/Choose Projects under Manage Project access in Connectors/)).toBeInTheDocument()
+    expect(within(section).getByText(/without choosing Projects/)).toBeInTheDocument()
     // Only an active connection offers it.
     expect(screen.getAllByLabelText('Agent access')).toHaveLength(1)
     expect(gmailApi.setAgentRead).not.toHaveBeenCalled()
@@ -72,7 +78,7 @@ describe('Personal Gmail connections', () => {
     vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [{ ...connection('c1'), agent_read_enabled: true, agent_read_grants: [grant, unused] }] })
     vi.mocked(gmailApi.revokeAgentReadGrant).mockResolvedValue({} as never)
     render(view())
-    const list = await screen.findByRole('list', { name: 'Projects you allowed' })
+    const list = await screen.findByRole('list', { name: 'In use by Project' })
     expect(within(list).getByText('Thesis')).toBeInTheDocument()
     expect(within(list).getByText('A Project you no longer work in')).toBeInTheDocument()
     expect(within(list).getByText(/not used yet/)).toBeInTheDocument()
@@ -219,7 +225,135 @@ describe('Personal Gmail connections', () => {
   const sharedAutomation = (over: Partial<GmailProjectApplicationAutomation> = {}): GmailProjectApplicationAutomation => ({
     digest_id: 'd9', owner_user_id: 'user-b', owner_name: 'Alex', mine: false, status: 'paused', effects: ['interview'], agent_name: 'Claude',
     model_label: 'opus (Default)', covered_until: now, last_delivered_at: now, last_run: { status: 'failed', finished_at: now, error_code: 'gmail_digest_run_failed' },
-    last_error_code: null, retry_at: null, failure_count: 0, can_pause: false, can_resume: true, monitoring: { mode: 'paused', check_interval_seconds: 300, action: 'none' }, ...over })
+    last_error_code: null, retry_at: null, failure_count: 0, can_pause: false, can_resume: true, monitoring: { mode: 'paused', check_interval_seconds: 300, action: 'none' },
+    ownership: 'personal', waiting_on: null, can_stop: false, can_change_schedule: false, can_check_now: false,
+    authority: { ownership: 'personal', manage: { capability: 'manage', allowed: false, reason: 'personal_owner_only', next_step: 'ask_resource_owner' },
+      execute: { capability: 'execute', allowed: true, reason: null, next_step: 'none' }, notify: { capability: 'notify', allowed: true, reason: null, next_step: 'none' } }, ...over })
+
+  // ADR 0040: a Project-owned rule names its waiting dependency, and an editor checks it now or stops it (confirmed) from here.
+  it('shows an editor a Project rule waiting for its mailbox, checks another now without moving its schedule, and stops one only after confirming', async () => {
+    const projectRule = (over: Partial<GmailProjectApplicationAutomation>) => sharedAutomation({ ownership: 'project', status: 'active', can_pause: true, can_resume: false, can_stop: true,
+      can_change_schedule: true, can_check_now: true, ...over })
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ ended: [], automations: [
+      projectRule({ digest_id: 'waiting', waiting_on: 'gmail_connection_unavailable' }),
+      projectRule({ digest_id: 'live', owner_name: 'Sam' }),
+    ] })
+    vi.mocked(gmailApi.checkProjectApplicationUpdateNow).mockResolvedValue({ digest_id: 'live', project_id: 'p1', state: 'requested', push_configured: false, explanation: '' })
+    vi.mocked(gmailApi.setProjectApplicationUpdateStatus).mockResolvedValue({ digest_id: 'live', project_id: 'p1', status: 'ended' })
+    render(projectView())
+    expect(await screen.findByText(/Waiting: the mailbox owner's Gmail is disconnected/)).toBeInTheDocument()
+    // It reads nothing while it waits: its badge says so, not "Active".
+    expect(screen.getByText('Waiting', { exact: true })).toBeInTheDocument()
+    expect(screen.getAllByText('Active', { exact: true })).toHaveLength(1)
+    expect(screen.getAllByText(/The Project's rule, running on the mailbox owner's offer/)).toHaveLength(2)
+    // A waiting rule offers no check (nothing would be read); the live one does.
+    expect(screen.getAllByRole('button', { name: 'Check now' })).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Check now' }))
+    await waitFor(() => expect(gmailApi.checkProjectApplicationUpdateNow).toHaveBeenCalledWith('p1', 'live', expect.any(String), expect.objectContaining({ spaceId: 'space-a' })))
+    expect(await screen.findByText(/its scheduled checks stay where they are\. Gmail push is not configured/)).toBeInTheDocument()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Stop' })[1]!)
+    expect(gmailApi.setProjectApplicationUpdateStatus).not.toHaveBeenCalled()
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText(/Results it already recorded stay in the Project/)).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Stop' }))
+    await waitFor(() => expect(gmailApi.setProjectApplicationUpdateStatus).toHaveBeenCalledWith('p1', 'live', 'stopped', expect.any(String), expect.objectContaining({ spaceId: 'space-a' })))
+  })
+
+  // ADR 0040 §2, §6: every editor — the mailbox owner too — sets up rules on an offer they choose and changes them here.
+  it('lets an editor set up a Project rule on an explicitly chosen offer, lists the rule on their own mailbox with the Project’s, and changes its facts', async () => {
+    const offer = (id: string, owner: string): ProjectResourceGrant => ({ grant_id: id, project_id: 'p1', owner_user_id: `u-${id}`, owner_name: owner, mine: false,
+      resource_kind: 'gmail_mailbox', resource_id: `c-${id}`, resource_label: `Gmail mailbox · ${id}aaaa`, purposes: ['application_update'], member_scope: 'future', member_user_ids: null,
+      task_ids: null, hidden_task_count: 0, read_scope: { mail: 'inbox' }, outputs: ['interview', 'deadline'], max_tasks: null, max_runs_per_day: null, expires_at: null,
+      status: 'active', end_reason: null, revision: 1, created_at: now, updated_at: now, can_use: true, unavailable_reason: null, tasks_in_use: 0, runs_last_day: 0,
+      execution_label: 'Claude · opus', execution_agent_id: 'agent-1' })
+    vi.mocked(projectResourcesApi.list).mockResolvedValue(grantList([offer('g1', 'Alex'), offer('g2', 'Sam')], true))
+    // A Project rule on the caller's own mailbox is not shown as their personal rule.
+    vi.mocked(gmailApi.digests).mockResolvedValue([{ id: 'own-rule', connection_id: 'c', project_id: 'p1', project_name: 'P', session_id: 's', agent_id: 'a', kind: 'application',
+      ownership: 'project', status: 'active', created_at: now } as never])
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ ended: [], automations: [sharedAutomation({ digest_id: 'own-rule', mine: true, ownership: 'project', status: 'active',
+      can_pause: true, can_resume: false, can_stop: true, can_change_schedule: true, can_check_now: true, include_sent: false })] })
+    vi.mocked(gmailApi.createProjectApplicationUpdate).mockResolvedValue({ state: 'requested', project_id: 'p1', digest_id: null, request_id: 'r1', exceeded: ['read_scope'], explanation: '' })
+    vi.mocked(gmailApi.changeProjectApplicationUpdate).mockResolvedValue({ state: 'changed', project_id: 'p1', digest_id: 'own-rule', request_id: null, exceeded: [], explanation: '' })
+    render(projectView())
+    // Listed once, with the Project's rules and their controls — no personal Pause for it.
+    expect(await screen.findByRole('button', { name: 'Change' })).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Pause' })).toHaveLength(1)
+    // Two offers: none is picked for the editor.
+    fireEvent.click(screen.getByRole('button', { name: 'New Project rule' }))
+    const form = screen.getByRole('form', { name: 'New Project rule' })
+    expect(within(form).getByRole('button', { name: 'Set up' })).toBeDisabled()
+    expect(within(form).queryByText('Facts it records')).not.toBeInTheDocument()
+    fireEvent.click(within(form).getByRole('button', { name: 'Mailbox offered to this Project' }))
+    fireEvent.click(await screen.findByRole('option', { name: /^Gmail mailbox · g2aaaa · Sam's mailbox · Claude · opus/ }))
+    // It starts from what the offer allows; sent mail is outside this inbox-only offer and says the owner is asked first.
+    expect(within(form).getByRole('checkbox', { name: 'interview invitations' })).toBeChecked()
+    expect(within(form).getByRole('checkbox', { name: 'offers' })).not.toBeChecked()
+    fireEvent.click(within(form).getByRole('checkbox', { name: /Also cover sent mail \(outside this offer/ }))
+    fireEvent.click(within(form).getByRole('button', { name: 'Set up' }))
+    await waitFor(() => expect(gmailApi.createProjectApplicationUpdate).toHaveBeenCalledWith({ project_id: 'p1', grant_id: 'g2', effects: ['interview', 'deadline'], include_sent: true,
+      fallback_check: { mode: 'frequent' } }, expect.any(String), expect.objectContaining({ spaceId: 'space-a' })))
+    expect(await screen.findByText(/Outside the owner's offer: a request went to them/)).toBeInTheDocument()
+    // Change the rule's facts in place.
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }))
+    const edit = screen.getByRole('form', { name: 'Facts it records' })
+    fireEvent.click(within(edit).getByRole('checkbox', { name: 'offers' }))
+    fireEvent.click(within(edit).getByRole('button', { name: 'Save facts' }))
+    await waitFor(() => expect(gmailApi.changeProjectApplicationUpdate).toHaveBeenCalledWith({ project_id: 'p1', digest_id: 'own-rule', effects: ['interview', 'offer'], include_sent: false },
+      expect.any(String), expect.objectContaining({ spaceId: 'space-a' })))
+    expect(await within(edit).findByText('Changed.')).toBeInTheDocument()
+    // The schedule is its own save: saving the facts never touched it.
+    expect(gmailApi.setProjectApplicationUpdateSchedule).not.toHaveBeenCalled()
+    expect(gmailApi.setDigestStatus).not.toHaveBeenCalled()
+  })
+
+  it('saves a rule’s facts and its schedule independently, and keeps showing the running facts while a change waits for the owner', async () => {
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ ended: [], automations: [
+      sharedAutomation({ digest_id: 'r1', ownership: 'project', status: 'active', can_pause: true, can_stop: true, can_change_schedule: true, can_check_now: true,
+        include_sent: false, effects: ['interview'], mailbox_tag: 'a1b2c3' }),
+      sharedAutomation({ digest_id: 'r2', ownership: 'project', status: 'active', can_change_schedule: false, effects: ['interview'], mailbox_tag: 'd4e5f6' }),
+    ] })
+    vi.mocked(gmailApi.changeProjectApplicationUpdate).mockResolvedValue({ state: 'requested', project_id: 'p1', digest_id: 'r1', request_id: 'q1', exceeded: ['output'], explanation: '' })
+    vi.mocked(gmailApi.setProjectApplicationUpdateSchedule).mockRejectedValue(new Error('refused'))
+    render(projectView())
+    // One member's two mailboxes on the same Agent are told apart by the server's marker, never an address.
+    expect(await screen.findByText("Alex's mailbox · Mailbox a1b2c3")).toBeInTheDocument()
+    expect(screen.getByText("Alex's mailbox · Mailbox d4e5f6")).toBeInTheDocument()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Change' })[0]!)
+    const facts = screen.getByRole('form', { name: 'Facts it records' })
+    fireEvent.click(within(facts).getByRole('checkbox', { name: 'offers' }))
+    fireEvent.click(within(facts).getByRole('button', { name: 'Save facts' }))
+    expect(await within(facts).findByText(/Until they approve, the rule keeps recording the facts shown above/)).toBeInTheDocument()
+    expect(within(facts).getByRole('checkbox', { name: 'offers' })).not.toBeChecked()
+    expect(within(facts).getByRole('checkbox', { name: 'interview invitations' })).toBeChecked()
+    expect(gmailApi.setProjectApplicationUpdateSchedule).not.toHaveBeenCalled()
+    // A refused schedule save reports on its own form and leaves the facts' result alone.
+    const schedule = screen.getByRole('form', { name: 'Looking for missed mail' })
+    fireEvent.click(within(schedule).getByRole('button', { name: 'Looking for missed mail' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Once a day' }))
+    fireEvent.click(within(schedule).getByRole('button', { name: 'Save schedule' }))
+    expect(await within(schedule).findByRole('alert')).toHaveTextContent('Could not save')
+    expect(within(facts).getByText(/Until they approve/)).toBeInTheDocument()
+    expect(gmailApi.changeProjectApplicationUpdate).toHaveBeenCalledTimes(1)
+  })
+
+  it('offers a read-only member no rule set-up even where mailboxes are offered', async () => {
+    vi.mocked(projectResourcesApi.list).mockResolvedValue(grantList([], false))
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ ended: [], automations: [sharedAutomation({ ownership: 'project', status: 'active', can_resume: false })] })
+    render(projectView())
+    expect(await screen.findByText(/You can see this rule/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'New Project rule' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Change' })).not.toBeInTheDocument()
+  })
+
+  it('shows a viewer a Project rule read-only, with why it paused and no controls', async () => {
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ ended: [], automations: [
+      sharedAutomation({ ownership: 'project', status: 'paused', can_resume: false, waiting_on: 'gmail_resource_authorization_ended' }),
+    ] })
+    render(projectView())
+    expect(await screen.findByText(/Paused: the mailbox owner's offer ended/)).toBeInTheDocument()
+    expect(screen.getByText('You can see this rule. Ask someone who can edit this Project to change it.')).toBeInTheDocument()
+    for (const name of ['Pause', 'Resume', 'Stop', 'Check now']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+  })
 
   it('shows a Project editor another member’s shared automation without its mail, and resumes one paused by hand under its existing permission', async () => {
     vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ automations: [sharedAutomation()], ended: [] })
@@ -372,15 +506,70 @@ describe('Personal Gmail connections', () => {
     const dialog = within(await screen.findByRole('dialog'))
     const thesis = dialog.getByRole('checkbox', { name: /Thesis/ })
     expect(thesis).not.toBeChecked()
-    expect(dialog.getByText(/Your own access is already enabled/)).toBeInTheDocument()
+    expect(dialog.getByText(/You already allowed your own reads here/)).toBeInTheDocument()
     fireEvent.click(thesis)
     fireEvent.click(dialog.getByRole('checkbox', { name: /Archive/ }))
     expect(gmailConnectorApi.changeProjects).not.toHaveBeenCalled()
     fireEvent.click(dialog.getByRole('button', { name: 'Save Project access' }))
     await waitFor(() => expect(gmailConnectorApi.changeProjects).toHaveBeenCalledWith(
-      'c1', { connected_at: now, share_with_project_members: true, allow: ['p1', 'p2'], revoke: [] }, expect.any(AbortSignal),
+      'c1', { connected_at: now, share_project_results: true, allow: ['p1', 'p2'], revoke: [] }, expect.any(AbortSignal),
     ))
     expect(gmailConnectorApi.start).not.toHaveBeenCalled()
+  })
+
+  it('adds automation to an existing Project share only with explicit permission, leaving other Projects unchanged', async () => {
+    const state = connector({ configured: true, connections: [connection('c1')] }, [
+      { id: 'p1', space_id: 'space-a', name: 'Thesis', space_name: 'Lab', can_offer_application_updates: true },
+      { id: 'p2', space_id: 'space-a', name: 'Archive', space_name: 'Lab', can_offer_application_updates: true },
+    ])
+    state.push_configured = false
+    state.mailboxes[0]!.project_ids = ['p1', 'p2']
+    state.mailboxes[0]!.application_update_project_ids = ['p2']
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(state)
+    render(accountView())
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage Project access' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    const save = dialog.getByRole('button', { name: 'Save Project access' })
+    const updates = () => dialog.getByRole('checkbox', { name: 'Allow automatic application updates for Thesis' })
+    expect(save).toBeDisabled()
+    expect(dialog.getByText(/Gmail push is not configured/)).toBeInTheDocument()
+    expect(dialog.getByText(/Automatic updates authorized/)).toBeInTheDocument()
+    expect(updates()).not.toBeChecked()
+    fireEvent.click(updates())
+    const project = dialog.getByRole('checkbox', { name: /Thesis.*Lab/ })
+    fireEvent.click(project)
+    fireEvent.click(project)
+    expect(updates()).not.toBeChecked()
+    expect(save).toBeDisabled()
+    fireEvent.click(updates())
+    fireEvent.click(save)
+    await waitFor(() => expect(gmailConnectorApi.changeProjects).toHaveBeenCalledWith('c1', {
+      connected_at: now, share_project_results: true, allow: ['p1'], revoke: [], allow_application_updates: ['p1'],
+    }, expect.any(AbortSignal)))
+    expect(gmailConnectorApi.start).not.toHaveBeenCalled()
+  })
+
+  it('gives members the original mail only by its own box, and withdraws it alone', async () => {
+    const state = connector({ configured: true, connections: [connection('c1')] }, [
+      { id: 'p1', space_id: 'space-a', name: 'Thesis', space_name: 'Lab' },
+      { id: 'p2', space_id: 'space-a', name: 'Archive', space_name: 'Lab' },
+    ])
+    Object.assign(state.mailboxes[0]!, { project_ids: ['p2'], member_read_project_ids: ['p2'] })
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(state)
+    render(accountView())
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage Project access' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    const mail = (name: string) => dialog.queryByRole('checkbox', { name: `Let members of ${name} search and read the original mail` })
+    expect(mail('Thesis')).toBeNull()
+    fireEvent.click(dialog.getByRole('checkbox', { name: /^Thesis/ }))
+    expect(mail('Thesis')).not.toBeChecked()
+    fireEvent.click(mail('Thesis')!)
+    expect(mail('Archive')).toBeChecked()
+    fireEvent.click(mail('Archive')!)
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Project access' }))
+    await waitFor(() => expect(gmailConnectorApi.changeProjects).toHaveBeenCalledWith('c1', {
+      connected_at: now, share_project_results: true, allow: ['p1'], revoke: [], allow_member_reads: ['p1'], revoke_member_reads: ['p2'],
+    }, expect.any(AbortSignal)))
   })
 
   it('opens Google only through the person’s own click on the returned consent link', async () => {

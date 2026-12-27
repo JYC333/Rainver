@@ -14,12 +14,14 @@ import { ProviderCommandForbiddenError } from "./store.js";
 import { listProviderModels } from "../invocation/invocation.js";
 import { getDbPool } from "../db.js";
 import {
+  assertManagedSubscriptionTarget,
   createManagedSubscriptionLoginSession,
   loginManagedSubscription,
   parseManagedSubscriptionType,
   type ManagedSubscriptionLoginSession,
 } from "../subscriptionOAuth.js";
 import { sseResponseHeaders } from "../../../gateway/sse.js";
+import { bodyText } from "../../routeUtils/common.js";
 
 const provider = { configId: "provider_id" };
 const cliCopy = { hostId: "host_id", runtimeKey: "runtime_key", installation: "installation" };
@@ -48,10 +50,6 @@ export const PROVIDER_OPERATION_ROUTES: readonly OperationAdapterRoute[] = [
   { method: "DELETE", url: "/api/v1/providers/plan-usage/links/:hostId/:runtimeKey/:installation", operation: "provider.plan_usage.link.delete", params: cliCopy },
   { method: "POST", url: "/api/v1/providers/:configId/subscription/quota", operation: "provider.subscription.quota.refresh", params: provider },
 ];
-
-function bodyText(request: FastifyRequest): string {
-  return request.body instanceof Buffer ? request.body.toString("utf8") : "";
-}
 
 function jsonBody(request: FastifyRequest): unknown {
   const text = bodyText(request);
@@ -110,7 +108,7 @@ async function requireInstanceAdmin(config: ServerConfig, userId: string): Promi
   }
 }
 
-const subscriptionLoginSessions = new Map<string, ManagedSubscriptionLoginSession>();
+const subscriptionLoginSessions = new Map<string, { spaceId: string; session: ManagedSubscriptionLoginSession }>();
 
 async function parseWith<T>(
   schemaName: string,
@@ -142,6 +140,12 @@ export function registerProviderCommandRoutes(
     try {
       await requireInstanceAdmin(config, identity.userId);
       const type = parseManagedSubscriptionType(query(request).type ?? "");
+      const connection = query(request).connection;
+      if (connection !== undefined && (typeof connection !== "string" || !connection.trim() || connection.length > 128)) {
+        return reply.code(400).send({ detail: "Invalid subscription connection" });
+      }
+      // Before the stream opens: a wrong target must not cost the person a whole vendor sign-in.
+      await assertManagedSubscriptionTarget(config, type, identity.spaceId, identity.userId, connection);
       const sessionKey = `${identity.userId}:${type}`;
       if (subscriptionLoginSessions.has(sessionKey)) {
         return reply.code(409).send({ detail: `A ${type} subscription login is already active` });
@@ -151,7 +155,7 @@ export function registerProviderCommandRoutes(
         if (!reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
       };
       const session = createManagedSubscriptionLoginSession(type, emit);
-      subscriptionLoginSessions.set(sessionKey, session);
+      subscriptionLoginSessions.set(sessionKey, { spaceId: identity.spaceId, session });
       const close = () => session.cancel();
       reply.raw.once("close", close);
       try {
@@ -161,6 +165,7 @@ export function registerProviderCommandRoutes(
           identity.spaceId,
           identity.userId,
           session.interaction,
+          connection,
         );
         emit({ type: "connected", provider });
       } catch (error) {
@@ -190,8 +195,8 @@ export function registerProviderCommandRoutes(
       await requireInstanceAdmin(config, identity.userId);
       const type = parseManagedSubscriptionType(query(request).type ?? "");
       const body = await parseWith<{ input: string }>("ManagedSubscriptionLoginInputSchema", jsonBody(request));
-      const session = subscriptionLoginSessions.get(`${identity.userId}:${type}`);
-      if (!session?.submit(body.input)) {
+      const active = subscriptionLoginSessions.get(`${identity.userId}:${type}`);
+      if (active?.spaceId !== identity.spaceId || !active.session.submit(body.input)) {
         return reply.code(404).send({ detail: `No ${type} subscription login is awaiting input` });
       }
       return reply.send({ status: "sent" });

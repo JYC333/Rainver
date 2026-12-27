@@ -3,7 +3,7 @@ import type { FastifyInstance } from "fastify";
 import * as protocol from "@rainver/protocol";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { resolveIdentity, sendRouteError } from "../routeUtils/common.js";
-import { CrossSpaceRetrievalService } from "./service.js";
+import { CrossSpaceRetrievalService } from "./requestService.js";
 
 type RouteService = Pick<CrossSpaceRetrievalService,"listNotifications">;
 type ServiceFactory = (context: ModuleContext) => RouteService;

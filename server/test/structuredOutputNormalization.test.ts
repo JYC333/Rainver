@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { structuredOutputFromText, type ProviderStructuredOutput } from "../src/modules/providers/invocation/invocation.js";
+import { structuredOutputFromText, type ProviderStructuredOutput } from "../src/modules/providers/invocation/structuredOutput.js";
 import { RESEARCH_SYNTHESIS_OUTPUT_CONTRACT } from "../src/modules/projectResearch/outputSchemas.js";
 
 // Reasoning models wrap the contractual JSON in combinable transport noise:

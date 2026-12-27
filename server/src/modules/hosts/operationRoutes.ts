@@ -21,6 +21,9 @@ export const HOST_OPERATION_ROUTES:readonly OperationAdapterRoute[]=[
   {method:'POST',url:`${RUNTIME}/own/update`,operation:'host.runtime.own_update',params:runtime},
   {method:'POST',url:`${RUNTIME}/managed/update`,operation:'host.runtime.managed_update',params:runtime},
   {method:'POST',url:`${RUNTIME}/rollback`,operation:'host.runtime.rollback',params:runtime},
+  {method:'POST',url:`${RUNTIME}/:installation/accounts`,operation:'host.runtime.account.add',params:{...runtime,installation:'installation'}},
+  {method:'PATCH',url:`${RUNTIME}/:installation/account`,operation:'host.runtime.account.update',params:{...runtime,installation:'installation'}},
+  {method:'DELETE',url:`${RUNTIME}/:installation/account`,operation:'host.runtime.account.remove',params:{...runtime,installation:'installation'}},
   {method:'POST',url:`${RUNTIME}/:installation/usage`,operation:'host.runtime.usage.refresh',params:{...runtime,installation:'installation'}},
   {method:'POST',url:`/api/v1/hosts/${HOST}/runtime-provisioning/opencode/retry`,operation:'host.runtime.provisioning.retry',params:host},
   {method:'PUT',url:`/api/v1/hosts/${HOST}/provider-proxy-url`,operation:'host.provider_proxy.set',params:host},
@@ -46,7 +49,7 @@ async function refreshInstallableRelease(context:ModuleContext,identity:{userId:
 }
 
 /** Durable commands in flight, as the Host card's operation list reads them (`tool-operations`). */
-const KIND_ACTION:Record<string,string>={runtime_install:'install_tool',runtime_uninstall:'uninstall_tool',runtime_own_update:'update_own_tool',runtime_managed_update:'managed_cli',runtime_rollback:'rollback_tool'};
+const KIND_ACTION:Record<string,string>={runtime_install:'install_tool',runtime_uninstall:'uninstall_tool',runtime_own_update:'update_own_tool',runtime_managed_update:'managed_cli',runtime_rollback:'rollback_tool',runtime_account:'native_account'};
 export async function activeRuntimeCommands(db:Queryable,hostId:string):Promise<Array<{runtime_key:string;action:string}>>{
   const rows=(await db.query<{kind:string;runtime_key:string}>(
     `SELECT kind,frozen_json->>'runtime_key' AS runtime_key FROM host_command_intents WHERE host_id=$1 AND status IN ('pending','dispatched') AND kind LIKE 'runtime_%' AND kind<>'runtime_usage_refresh'`,[hostId])).rows;

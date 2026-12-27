@@ -1,3 +1,4 @@
+import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import { registerPersonalAssistantRoutes } from "./personalAssistantRoutes.js";
 import { registerRuntimeTrialRoutes } from "./runtimeTrialRoutes.js";
 import { registerOperationAdapters, type OperationAdapterRoute } from "../systemActions/operations/routeAdapter.js";
@@ -23,7 +24,7 @@ import { assertProjectReadable } from "../projects/access.js";
 import { canChangeAgent } from "./agentAccess.js";
 import { agentRunDetailPersonRead, agentRunListPersonRead, agentRunsPersonRead, myAgentsPersonRead, runtimeDefaultPersonRead } from "./personReads.js";
 import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
-import { stringValue } from "./agentRouteInputs.js";
+import { stringOrNull } from "../routeUtils/values.js";
 
 type AgentChatIdentity = { spaceId: string; userId: string };
 type AgentChatIdentityOverride =
@@ -237,8 +238,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;
     const agentId = params(request).agentId ?? "";
-    const sessionId = stringValue(routeQuery(request).session_id);
-    const requestedProjectId = stringValue(routeQuery(request).project_id);
+    const sessionId = stringOrNull(routeQuery(request).session_id);
+    const requestedProjectId = stringOrNull(routeQuery(request).project_id);
     const sessions = new PgSessionRepository(dbPool(context.config));
     const visibleSession = sessionId
       ? await sessions.getConversationForBackendSelection(identity.spaceId, identity.userId, sessionId)
@@ -303,7 +304,11 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const change = sessionId ? await conversationBackendChange(dbPool(context.config), {
       spaceId: identity.spaceId, userId: identity.userId, sessionId, agentId,
     }) : null;
+    // Offered only where a clone can run: a started Room conversation in a project folder.
+    const clones = sessionId && binding && visibleSession?.room_id
+      && (await new PgConversationExecutionContextRepository(dbPool(context.config)).getContext(identity.spaceId, sessionId))?.primary_workspace_mode === "location";
     return reply.send({
+      ...(clones ? { clone_config: await repository.cloneConfig(identity.spaceId, sessionId, agentId) } : {}),
       ...(change ? { backend_change: change } : {}),
       options, binding, session_config: sessionConfig, allow_quota_model_switch: allowSwitch, allow_quota_auto_continue: allowContinue,
       ...(projectDraft ? { project_draft: true } : {}),

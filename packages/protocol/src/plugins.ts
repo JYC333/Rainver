@@ -206,6 +206,11 @@ export interface OfficialPluginEffectiveResponse {
   plugins: OfficialPluginEffectiveMap;
 }
 
+/** Response for GET /api/v1/me/plugins/effective: that map for each Space the person is an active member of. */
+export interface OfficialPluginSpacesEffectiveResponse {
+  spaces: Array<{ space_id: string; plugins: OfficialPluginEffectiveMap }>;
+}
+
 // ── Request types ─────────────────────────────────────────────────────────────
 
 // ── Plugin Host API ───────────────────────────────────────────────────────────

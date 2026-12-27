@@ -21,7 +21,7 @@ vi.mock('../../../core/spaceNav', () => ({
 }))
 
 vi.mock('../../../api/client', () => ({
-  pluginsApi: { effective: vi.fn() },
+  pluginsApi: { effectiveBySpace: vi.fn() },
   projectsApi: {
     list: vi.fn(),
     create: vi.fn(),
@@ -31,7 +31,7 @@ vi.mock('../../../api/client', () => ({
 beforeEach(() => {
   vi.clearAllMocks()
   access.role = 'owner'
-  vi.mocked(pluginsApi.effective).mockResolvedValue({plugins: {}} as never)
+  vi.mocked(pluginsApi.effectiveBySpace).mockResolvedValue({spaces: []})
   vi.mocked(projectsApi.list).mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 })
   vi.mocked(projectsApi.create).mockResolvedValue({
     id: 'project-1',
@@ -92,13 +92,13 @@ describe('ProjectsPage', () => {
         goal: null,
         scope_included: null,
         success_definition: null,
-      })
+      }, expect.any(String), { spaceId: 'space-1' })
     })
     expect(navigateMock).toHaveBeenCalledWith('/projects/project-1')
   })
 
   it('offers PhD creation inside New project and retries with the same key', async () => {
-    vi.mocked(pluginsApi.effective).mockResolvedValue({plugins: {phd_application: {enabled: true, visible: true}}} as never)
+    vi.mocked(pluginsApi.effectiveBySpace).mockResolvedValue({spaces: [{space_id: 'space-1', plugins: {phd_application: {enabled: true, visible: true}}}]} as never)
     vi.mocked(projectsApi.create).mockRejectedValueOnce(new Error('Connection lost'))
     render(<MemoryRouter><ProjectsPage /></MemoryRouter>)
     expect(screen.queryByRole('button', { name: 'New PhD application project' })).toBeNull()
@@ -122,10 +122,10 @@ describe('ProjectsPage', () => {
 
   it.each(['owner', 'member'])('hides PhD creation while the plugin is disabled for a Space %s', async role => {
     access.role = role
-    vi.mocked(pluginsApi.effective).mockResolvedValue({plugins: {phd_application: {enabled: false, visible: true}}} as never)
+    vi.mocked(pluginsApi.effectiveBySpace).mockResolvedValue({spaces: [{space_id: 'space-1', plugins: {phd_application: {enabled: false, visible: true}}}]} as never)
     render(<MemoryRouter><ProjectsPage /></MemoryRouter>)
     await openCreateDialog()
-    await waitFor(() => expect(pluginsApi.effective).toHaveBeenCalled())
+    await waitFor(() => expect(pluginsApi.effectiveBySpace).toHaveBeenCalled())
     expect(screen.queryByRole('group', { name: 'Project type' })).toBeNull()
     expect(screen.getByRole('textbox', {name: /Name/})).toBeVisible()
   })
@@ -180,9 +180,9 @@ it('opens the next project page and resets pagination when switching status', as
   render(<MemoryRouter><ProjectsPage /></MemoryRouter>)
   await userEvent.click(await screen.findByRole('button', { name: 'Next page' }))
   expect(await screen.findByText('Older project')).toBeVisible()
-  expect(projectsApi.list).toHaveBeenLastCalledWith({ status: 'active', limit: 100, offset: 100 })
+  expect(projectsApi.list).toHaveBeenLastCalledWith({ status: 'active', limit: 100, offset: 100 }, { spaceId: 'space-1' })
   await userEvent.click(screen.getByRole('button', { name: 'Active' }))
   await userEvent.click(await screen.findByRole('option', { name: 'Archived' }))
   expect(await screen.findByText('Archived result')).toBeVisible()
-  expect(projectsApi.list).toHaveBeenLastCalledWith({ status: 'archived', limit: 100, offset: 0 })
+  expect(projectsApi.list).toHaveBeenLastCalledWith({ status: 'archived', limit: 100, offset: 0 }, { spaceId: 'space-1' })
 })

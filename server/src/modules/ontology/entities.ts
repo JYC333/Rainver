@@ -26,7 +26,7 @@ import { BROWSER_PAGE_READ } from "@rainver/protocol";
  * and the Run that drafted it name what one person waits for in their own
  * mailbox, so no Space-shared visibility, grant or oversight role may read them.
  */
-export const OWNER_ONLY_PROPOSAL_TYPES: readonly string[] = Object.freeze(["gmail_monitor_create", "gmail_digest_create", "gmail_setup", "gmail_read_delegation", "project_member_mailbox_approval", "project_resource_grant_revoke", "gmail_private_read", "gmail_private_check", "schedule_request", "information_follow", "project_resource_grant", "project_resource_request"]);
+export const OWNER_ONLY_PROPOSAL_TYPES: readonly string[] = Object.freeze(["gmail_monitor_create", "gmail_digest_create", "gmail_setup", "gmail_read_delegation", "project_member_mailbox_approval", "project_resource_grant_revoke", "schedule_request", "information_follow", "file_share", "project_resource_grant", "project_resource_request"]);
 export const OWNER_ONLY_ALERT_KINDS: readonly string[] = Object.freeze(["gmail_monitor_matches", "gmail_monitoring_health", "phd_opportunity_update", "phd_application_reminder", "project_daily_digest"]);
 /** Agent tools whose pin makes a Run owner-only: they hand the owner's mail to the model (ADR 0032). */
 /**
@@ -37,6 +37,12 @@ export const OWNER_ONLY_ALERT_KINDS: readonly string[] = Object.freeze(["gmail_m
 export const OWNER_ONLY_RUN_TOOLS: readonly string[] = Object.freeze(["source.gmail.mail.read", "source.gmail.digest.read",
   // A member's private Run reading mail delegated to them (ADR 0035 §4) is theirs alone, like the owner's own.
   "source.gmail.delegated.read"]);
+
+/**
+ * Kinds of Run that no ordinary read shows, not even to their owner (see `withheldPredicate`): what they were sent and
+ * answered is given only by the reads of the domain that started them.
+ */
+export const WITHHELD_RUN_KINDS: readonly string[] = Object.freeze(["reader_question"]);
 
 /**
  * Where a resource's *additional* Project scopes live.
@@ -92,8 +98,16 @@ export interface ContentAccessibleDeclaration {
    * itself the leak.
    */
   ownerOnlyPredicate?: (alias: string) => string;
+  /**
+   * Rows matching this predicate are readable through no content gate, by nobody: neither their owner nor
+   * oversight finds them in a list, a detail, a trace, a search or a policy. The domain that writes such a row has
+   * reads of its own for its owner.
+   */
+  withheldPredicate?: (alias: string) => string;
   /** Whether this entity may be published into another Space. */
   publishable: boolean;
+  /** Reading and changing the policy also asks the owner's `ContentPolicyGuard` (`access/contentPolicyGuards.ts`). */
+  guarded?: true;
 }
 
 interface EntityDefinition {
@@ -455,18 +469,11 @@ function registerCoreEntities(): void {
         // later Run of a conversation that already holds sensitive plugin data (`sensitive_conversation`):
         // their prompts, traces and replies carry that content. A Room or mainline Run that may read Gmail
         // keeps its conversation's audience (ADR 0033 §6).
-        ownerOnlyPredicate: (alias) => `(EXISTS (SELECT 1 FROM proposals owner_only_draft
-          WHERE owner_only_draft.space_id = ${alias}.space_id AND owner_only_draft.created_by_run_id = ${alias}.id
-            AND owner_only_draft.proposal_type IN (${OWNER_ONLY_PROPOSAL_TYPES.map((type) => `'${type}'`).join(",")}))
-          OR EXISTS (SELECT 1 FROM proposal_card_placements owner_only_placement JOIN proposals placed_draft
-              ON placed_draft.id = owner_only_placement.proposal_id AND placed_draft.space_id = owner_only_placement.space_id
-            WHERE owner_only_placement.space_id = ${alias}.space_id AND owner_only_placement.run_id = ${alias}.id
-              AND placed_draft.proposal_type IN (${OWNER_ONLY_PROPOSAL_TYPES.map((type) => `'${type}'`).join(",")}))
-          OR (${alias}.visibility = 'private' AND COALESCE(${alias}.permission_snapshot_json->'plugin_tool_pins' ?| ARRAY[${OWNER_ONLY_RUN_TOOLS.map((tool) => `'${tool}'`).join(",")}]::text[], false))
-          OR (COALESCE(${alias}.context_taint_json->'plugin_reads' @> '[{"plugin_id":"${BROWSER_PAGE_READ}"}]'::jsonb, false)
-            AND NOT EXISTS (SELECT 1 FROM sessions browser_session WHERE browser_session.id=${alias}.session_id
-              AND browser_session.space_id=${alias}.space_id AND browser_session.room_id IS NOT NULL))
-          OR COALESCE(jsonb_typeof(${alias}.permission_snapshot_json) = 'object' AND ${alias}.permission_snapshot_json ? 'sensitive_conversation', false))`,
+        // The rule is `ownerOnlyRunRuleSql`, which `access_owner_only_run` holds.
+        ownerOnlyPredicate: (alias) => `EXISTS (SELECT 1 FROM access_owner_only_run(${alias}.id, ${alias}.space_id, ${alias}.visibility, ${alias}.session_id, ${alias}.permission_snapshot_json, ${alias}.context_taint_json))`,
+        // Such a Run never has a conversation or a Project, so for most others the contract is not read.
+        withheldPredicate: (alias) => `(${alias}.session_id IS NULL AND ${alias}.project_id IS NULL
+          AND ${alias}.contract_snapshot_json #>> '{policy_context_json,managed_execution}' IN (${WITHHELD_RUN_KINDS.map((kind) => `'${kind}'`).join(",")}))`,
         publishable: false,
       },
     },
@@ -603,6 +610,7 @@ function registerCoreEntities(): void {
         projectColumn: "project_id",
         activePredicate: (alias) => `${alias}.status = 'active'`,
         publishable: false,
+        guarded: true,
       },
     },
     // Retrieval-only entities: projected and searchable, with no content-access
@@ -668,3 +676,17 @@ function registerCoreEntities(): void {
 }
 
 registerCoreEntities();
+
+/** The condition of `access_owner_only_run` on a Run (`alias`): see the Run's `ownerOnlyPredicate` above. */
+export const ownerOnlyRunRuleSql = (alias: string): string => `(EXISTS (SELECT 1 FROM proposals owner_only_draft
+  WHERE owner_only_draft.space_id = ${alias}.space_id AND owner_only_draft.created_by_run_id = ${alias}.id
+    AND owner_only_draft.proposal_type IN (${OWNER_ONLY_PROPOSAL_TYPES.map((type) => `'${type}'`).join(",")}))
+  OR EXISTS (SELECT 1 FROM proposal_card_placements owner_only_placement JOIN proposals placed_draft
+      ON placed_draft.id = owner_only_placement.proposal_id AND placed_draft.space_id = owner_only_placement.space_id
+    WHERE owner_only_placement.space_id = ${alias}.space_id AND owner_only_placement.run_id = ${alias}.id
+      AND placed_draft.proposal_type IN (${OWNER_ONLY_PROPOSAL_TYPES.map((type) => `'${type}'`).join(",")}))
+  OR (${alias}.visibility = 'private' AND COALESCE(${alias}.permission_snapshot_json->'plugin_tool_pins' ?| ARRAY[${OWNER_ONLY_RUN_TOOLS.map((tool) => `'${tool}'`).join(",")}]::text[], false))
+  OR (COALESCE(${alias}.context_taint_json->'plugin_reads' @> '[{"plugin_id":"${BROWSER_PAGE_READ}"}]'::jsonb, false)
+    AND NOT EXISTS (SELECT 1 FROM sessions browser_session WHERE browser_session.id=${alias}.session_id
+      AND browser_session.space_id=${alias}.space_id AND browser_session.room_id IS NOT NULL))
+  OR COALESCE(jsonb_typeof(${alias}.permission_snapshot_json) = 'object' AND ${alias}.permission_snapshot_json ? 'sensitive_conversation', false))`;

@@ -114,7 +114,15 @@ export const collabUiZhCN = { collab_ui: {
     visible_to: '可见范围：{{who}}',
   },
   room: {
-    running: '对话运行中',
+    activity: {
+      executing: '对话运行中',
+      cancelling: '正在停止',
+      merging: '正在合并变更',
+      waiting: '等待继续',
+      queued: '排队中',
+      awaiting_person: '等待处理决定',
+      active: '对话仍在进行',
+    },
     unread: '对话有未读内容',
     last_message: '最近消息 {{when}}',
     back: '全部 Room',

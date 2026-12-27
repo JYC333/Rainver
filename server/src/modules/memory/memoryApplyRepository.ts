@@ -1,3 +1,5 @@
+import { MemoryApplyError, MemoryAudienceError, MemoryOperatorEditRequiredError } from "./memoryApplyErrors.js";
+export { MemoryApplyError, MemoryAudienceError, MemoryOperatorEditRequiredError } from "./memoryApplyErrors.js";
 import { assertPersonaRunNotIsolated, assertPersonaMemoryNotIsolated } from "./personaIsolation.js";
 /**
  * Memory proposal appliers.
@@ -35,7 +37,7 @@ import {
 } from "./sourceMonitoring.js";
 import { recordDomainWorkEvent } from "../projectWork/domainWorkEvents.js";
 import { withQueryableTransaction } from "../routeUtils/common.js";
-import { RetrievalProjectionService } from "../retrieval/index.js";
+import { RetrievalProjectionService } from "../retrieval/projectionService.js";
 import { memoryRetrievalRegistry } from "./retrievalAdapter.js";
 import { assertProjectInSpace } from "../projects/access.js";
 import { isContentAccessLevel, isContentVisibility } from "../access/contentAccessTypes.js";
@@ -52,6 +54,7 @@ import {
   type MemoryAudiencePlacement,
   type MemoryGrant,
 } from "./memoryAudience.js";
+import { nonEmptyString } from "../routeUtils/values.js";
 
 // The memory retrieval projection is a derived index. A projection failure must
 // not roll back an accepted canonical memory write, but the reindex runs inside
@@ -65,10 +68,8 @@ async function reindexMemoryWithinApply(
 ): Promise<void> {
   await db.query("SAVEPOINT memory_retrieval_reindex");
   try {
-    const projection = new RetrievalProjectionService(db, memoryRetrievalRegistry);
-    for (const memoryId of memoryIds) {
-      await projection.reindex(spaceId, "memory_entry", memoryId);
-    }
+    await new RetrievalProjectionService(db, memoryRetrievalRegistry)
+      .reindexTogether(spaceId, memoryIds.map(objectId => ({ objectType: "memory_entry", objectId })));
     await db.query("RELEASE SAVEPOINT memory_retrieval_reindex");
   } catch (error) {
     await db.query("ROLLBACK TO SAVEPOINT memory_retrieval_reindex").catch(() => undefined);
@@ -79,43 +80,12 @@ async function reindexMemoryWithinApply(
   }
 }
 
-export class MemoryApplyError extends Error {
-  readonly statusCode = 422;
-}
-
-/**
- * A maintenance finding that needs a person's revision was accepted as it
- * was generated: accepting it would write the old content back under a
- * "fixed" label. The revision is written first, then accepted.
- */
-export class MemoryOperatorEditRequiredError extends Error {
-  readonly statusCode = 409;
-  readonly code = "memory_operator_edit_required";
-  constructor() {
-    super("Revise this memory in the proposal before accepting it; the finding cannot be fixed by accepting it unchanged");
-    this.name = "MemoryOperatorEditRequiredError";
-  }
-}
-
 /**
  * Maintenance actions whose fix is a person's revision of the content. Each
  * action that reaches the applier names the change it makes; there is no
  * action that is accepted by writing the entry back unchanged.
  */
 const OPERATOR_EDIT_MAINTENANCE_ACTIONS = new Set(["review_contradiction", "attach_or_review_external_source"]);
-
-/**
- * The accepted change would show this Memory to someone it may not reach: a
- * person other than its owner widened it, or a reader it adds cannot read
- * what it was derived from.
- */
-export class MemoryAudienceError extends Error {
-  readonly statusCode = 409;
-  constructor(readonly code: string, message: string, readonly detail: Record<string, unknown> = {}) {
-    super(message);
-    this.name = "MemoryAudienceError";
-  }
-}
 
 /** Raised when a memory proposal needs a grant-derived egress apply capability
  * the server authority does not serve. Fails closed so it is never applied by
@@ -485,21 +455,21 @@ export class PgMemoryApplyRepository {
   /** Apply a memory_create proposal: one new active memory + provenance. */
   async applyCreate(proposal: ApplyProposal, userId: string): Promise<MemoryApplyResult> {
     const payload = proposal.payload_json ?? {};
-    const explicitVisibility = strOr(payload.target_visibility) ?? strOr(payload.visibility);
+    const explicitVisibility = nonEmptyString(payload.target_visibility) ?? nonEmptyString(payload.visibility);
     const vis = lower(explicitVisibility ?? "private");
-    const accessLevel = lower(strOr(payload.target_access_level) ?? strOr(payload.access_level) ?? "full");
-    const sens = lower(strOr(payload.sensitivity_level) ?? "normal");
+    const accessLevel = lower(nonEmptyString(payload.target_access_level) ?? nonEmptyString(payload.access_level) ?? "full");
+    const sens = lower(nonEmptyString(payload.sensitivity_level) ?? "normal");
     assertContentPolicyFields(vis, accessLevel, sens);
-    const content = strOr(payload.proposed_content) ?? strOr(payload.content) ?? "";
-    const memType = strOr(payload.memory_type) ?? "semantic";
-    const scope = memoryScope(strOr(payload.target_scope) ?? strOr(payload.scope_type) ?? "user");
-    const namespace = strOr(payload.target_namespace) ?? strOr(payload.namespace) ?? "user.default";
+    const content = nonEmptyString(payload.proposed_content) ?? nonEmptyString(payload.content) ?? "";
+    const memType = nonEmptyString(payload.memory_type) ?? "semantic";
+    const scope = memoryScope(nonEmptyString(payload.target_scope) ?? nonEmptyString(payload.scope_type) ?? "user");
+    const namespace = nonEmptyString(payload.target_namespace) ?? nonEmptyString(payload.namespace) ?? "user.default";
 
-    if (scope === "agent" && memType === PERSONA_MEMORY_TYPE) await this.assertPersonaProposal(proposal, strOr(payload.agent_id) ?? proposal.created_by_agent_id ?? null);
+    if (scope === "agent" && memType === PERSONA_MEMORY_TYPE) await this.assertPersonaProposal(proposal, nonEmptyString(payload.agent_id) ?? proposal.created_by_agent_id ?? null);
 
     const acting = String(proposal.created_by_user_id ?? userId);
     const entries = provenanceEntriesFromPayload(payload);
-    const ownerUserId = this.resolveOwner(strOr(payload.owner_user_id), vis, acting);
+    const ownerUserId = this.resolveOwner(nonEmptyString(payload.owner_user_id), vis, acting);
     const projectId = scope === "agent" ? null : await this.resolveProjectId(proposal, payload, null);
     assertMemoryPlacement(scope, vis, ownerUserId, projectId);
     const grants = targetGrants(payload, vis, ownerUserId) ?? [];
@@ -521,14 +491,14 @@ export class PgMemoryApplyRepository {
       namespace,
       title: proposal.title ?? "",
       ownerUserId,
-      subjectUserId: strOr(payload.subject_user_id),
+      subjectUserId: nonEmptyString(payload.subject_user_id),
       projectId,
       // For the `agent` scope the payload names the owning Agent, which is
       // more than provenance there; everywhere else the producing Agent is
       // whoever created the proposal.
-      agentId: (scope === "agent" ? strOr(payload.agent_id) : null) ?? proposal.created_by_agent_id ?? null,
-      originRoomId: scope === "agent" ? strOr(payload.origin_room_id) : null,
-      originSessionId: scope === "agent" ? strOr(payload.origin_session_id) : null,
+      agentId: (scope === "agent" ? nonEmptyString(payload.agent_id) : null) ?? proposal.created_by_agent_id ?? null,
+      originRoomId: scope === "agent" ? nonEmptyString(payload.origin_room_id) : null,
+      originSessionId: scope === "agent" ? nonEmptyString(payload.origin_session_id) : null,
       memoryLayer: memoryLayer(payload),
       sourceTrust: dominantSourceTrust(entries),
       rootMemoryId: null,
@@ -571,7 +541,7 @@ export class PgMemoryApplyRepository {
   /** Apply a memory_update proposal: new version row, supersede the old. */
   async applyUpdate(proposal: ApplyProposal, userId: string): Promise<MemoryApplyResult> {
     const payload = proposal.payload_json ?? {};
-    const targetId = strOr(payload.target_memory_id);
+    const targetId = nonEmptyString(payload.target_memory_id);
     if (!targetId) {
       throw new MemoryApplyError("memory_update proposal is missing target_memory_id in payload");
     }
@@ -584,23 +554,23 @@ export class PgMemoryApplyRepository {
     assertMaintenanceRevision(payload);
 
     const vis = lower(
-      strOr(payload.target_visibility) ?? strOr(payload.visibility) ?? old.visibility,
+      nonEmptyString(payload.target_visibility) ?? nonEmptyString(payload.visibility) ?? old.visibility,
     );
-    const sens = lower(strOr(payload.sensitivity_level) ?? old.sensitivity_level ?? "normal");
+    const sens = lower(nonEmptyString(payload.sensitivity_level) ?? old.sensitivity_level ?? "normal");
     const accessLevel = lower(
-      strOr(payload.target_access_level) ?? strOr(payload.access_level) ?? old.access_level ?? "full",
+      nonEmptyString(payload.target_access_level) ?? nonEmptyString(payload.access_level) ?? old.access_level ?? "full",
     );
     assertContentPolicyFields(vis, accessLevel, sens);
-    const content = strOr(payload.proposed_content) ?? strOr(payload.content) ?? old.content;
-    const title = strOr(payload.proposed_title) ?? strOr(payload.title) ?? old.title ?? "";
-    const scope = memoryScope(strOr(payload.target_scope) ?? old.scope_type);
+    const content = nonEmptyString(payload.proposed_content) ?? nonEmptyString(payload.content) ?? old.content;
+    const title = nonEmptyString(payload.proposed_title) ?? nonEmptyString(payload.title) ?? old.title ?? "";
+    const scope = memoryScope(nonEmptyString(payload.target_scope) ?? old.scope_type);
     // An Agent's memory and a person's are decided by different people (ADR
     // 0003 §5); a revision never moves an entry from one to the other.
     if ((scope === "agent") !== (old.scope_type === "agent")) {
       throw new MemoryApplyError("A revision cannot move a memory into or out of an Agent's scope");
     }
-    const namespace = strOr(payload.target_namespace) ?? old.namespace ?? "user.default";
-    const memType = strOr(payload.memory_type) ?? old.memory_type;
+    const namespace = nonEmptyString(payload.target_namespace) ?? old.namespace ?? "user.default";
+    const memType = nonEmptyString(payload.memory_type) ?? old.memory_type;
     if (scope === "agent" && memType === PERSONA_MEMORY_TYPE) {
       await this.assertPersonaProposal(proposal, old.agent_id);
       await assertPersonaMemoryNotIsolated(this.db, proposal.space_id, old.agent_id!, old.id);
@@ -609,7 +579,7 @@ export class PgMemoryApplyRepository {
 
     const entries = provenanceEntriesFromPayload(payload);
     const ownerUserId = this.resolveOwner(
-      strOr(payload.owner_user_id) ?? old.owner_user_id,
+      nonEmptyString(payload.owner_user_id) ?? old.owner_user_id,
       vis,
       userId,
     );
@@ -634,7 +604,7 @@ export class PgMemoryApplyRepository {
 
     // Accepting what the entry already is writes nothing: a version is a
     // change, not a record that someone looked.
-    const subjectUserId = strOr(payload.subject_user_id) ?? old.subject_user_id;
+    const subjectUserId = nonEmptyString(payload.subject_user_id) ?? old.subject_user_id;
     const layer = memoryLayer(payload) ?? old.memory_layer;
     if (
       content === old.content && title === (old.title ?? "") && vis === old.visibility
@@ -670,7 +640,7 @@ export class PgMemoryApplyRepository {
       // A revision keeps the Room the note was learned in: the audience that
       // may receive it is a fact about where it came from, not about who
       // revised it.
-      originRoomId: scope === "agent" ? (strOr(payload.origin_room_id) ?? old.origin_room_id) : null,
+      originRoomId: scope === "agent" ? (nonEmptyString(payload.origin_room_id) ?? old.origin_room_id) : null,
       // A revision's origin conversation is unknown (`proposalRepository`).
       originSessionId: null,
       memoryLayer: layer,
@@ -789,7 +759,7 @@ export class PgMemoryApplyRepository {
   /** Apply a memory_archive proposal: mark the target archived (soft delete). */
   async applyArchive(proposal: ApplyProposal, _userId: string): Promise<MemoryApplyResult> {
     const payload = proposal.payload_json ?? {};
-    const targetId = strOr(payload.target_memory_id);
+    const targetId = nonEmptyString(payload.target_memory_id);
     if (!targetId) {
       throw new MemoryApplyError("memory_archive proposal is missing target_memory_id in payload");
     }
@@ -838,7 +808,7 @@ export class PgMemoryApplyRepository {
    */
   async applyDirect(input: DirectWriteInput): Promise<MemoryApplyResult> {
     const command = input.command;
-    const rationale = strOr(command.rationale);
+    const rationale = nonEmptyString(command.rationale);
     if (!rationale) {
       throw new MemoryApplyError("a direct memory write must carry the rationale for writing it");
     }
@@ -847,15 +817,15 @@ export class PgMemoryApplyRepository {
     // kinds and the persona are the Agent's own (ADR 0003 §4), everything else
     // is about the person in the turn. A revision keeps the scope it is
     // revising, so an Agent cannot move an entry between the two.
-    const memoryType = strOr(command.memory_type) ?? old?.memory_type ?? "semantic";
+    const memoryType = nonEmptyString(command.memory_type) ?? old?.memory_type ?? "semantic";
     const scope: MemoryScope = old
       ? memoryScope(old.scope_type)
       : (AGENT_SCOPE_MEMORY_TYPES.has(memoryType) ? "agent" : "user");
     // ADR 0003 §1: the four things that change reach. A revision inherits the
     // target's fields, so revising an entry that is already wider than private
     // is itself a reach-changing write.
-    const visibility = lower(strOr(command.visibility) ?? old?.visibility ?? "private");
-    const sensitivity = lower(strOr(command.sensitivity_level) ?? old?.sensitivity_level ?? "normal");
+    const visibility = lower(nonEmptyString(command.visibility) ?? old?.visibility ?? "private");
+    const sensitivity = lower(nonEmptyString(command.sensitivity_level) ?? old?.sensitivity_level ?? "normal");
     if (visibility !== "private") throw new MemoryReachError(`its visibility is '${visibility}'`);
     if (sensitivity !== "normal") throw new MemoryReachError(`its sensitivity is '${sensitivity}'`);
     if (scope === "agent" && old && old.agent_id !== input.agentId) {
@@ -928,12 +898,12 @@ export class PgMemoryApplyRepository {
     const memory = await this.insertMemory(proposalShape, {
       scope,
       memoryType,
-      content: strOr(command.content) ?? old?.content ?? "",
+      content: nonEmptyString(command.content) ?? old?.content ?? "",
       visibility,
       accessLevel: lower(old?.access_level ?? "full"),
       sensitivity,
       namespace: old?.namespace ?? (scope === "agent" ? "agent.default" : "user.default"),
-      title: strOr(command.title) ?? old?.title ?? "",
+      title: nonEmptyString(command.title) ?? old?.title ?? "",
       ownerUserId: agentWrite ? agentWrite.ownerUserId : input.actingUserId,
       subjectUserId,
       originRoomId: agentWrite ? agentWrite.originRoomId : null,
@@ -998,7 +968,7 @@ export class PgMemoryApplyRepository {
           // `memory.revise` carries no title at all, so preferring one would
           // put the old entry's title opposite the new entry's content and
           // read as a change that did not happen.
-          summary: personaRevision ? truncate(memory.content) : strOr(command.title) ?? truncate(memory.content),
+          summary: personaRevision ? truncate(memory.content) : nonEmptyString(command.title) ?? truncate(memory.content),
           rationale,
           // What it replaced, so the owner can weigh the change without
           // leaving the feed for the version chain.
@@ -1561,7 +1531,7 @@ export class PgMemoryApplyRepository {
     payload: Record<string, unknown>,
     fallbackProjectId: string | null,
   ): Promise<string | null> {
-    const projectId = proposal.project_id ?? strOr(payload.project_id) ?? fallbackProjectId;
+    const projectId = proposal.project_id ?? nonEmptyString(payload.project_id) ?? fallbackProjectId;
     try {
       await assertProjectInSpace(this.db, proposal.space_id, projectId);
     } catch (error) {
@@ -1618,10 +1588,6 @@ export class PgMemoryApplyRepository {
 function truncate(content: string): string {
   const line = content.trim().split("\n")[0] ?? "";
   return line.length > 120 ? `${line.slice(0, 119)}…` : line;
-}
-
-function strOr(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 function lower(value: string): string {
@@ -1684,7 +1650,7 @@ function assertContentPolicyFields(
 }
 
 function memoryLayer(payload: Record<string, unknown>): string | null {
-  const raw = strOr(payload.target_layer) ?? strOr(payload.memory_layer);
+  const raw = nonEmptyString(payload.target_layer) ?? nonEmptyString(payload.memory_layer);
   return raw ? raw.toLowerCase() : null;
 }
 
@@ -1724,7 +1690,7 @@ function retainedGrants(grants: readonly MemoryGrant[], visibility: string, owne
  * under a "fixed" label.
  */
 function assertMaintenanceRevision(payload: Record<string, unknown>): void {
-  const maintenanceAction = strOr(payload.maintenance_action);
+  const maintenanceAction = nonEmptyString(payload.maintenance_action);
   if (maintenanceAction !== null && !OPERATOR_EDIT_MAINTENANCE_ACTIONS.has(maintenanceAction)) {
     throw new MemoryApplyError(`unknown maintenance action '${maintenanceAction}'`);
   }
@@ -1736,8 +1702,8 @@ function assertMaintenanceRevision(payload: Record<string, unknown>): void {
 /** Whether a person has written the revision a maintenance finding asked for. */
 function hasOperatorEdit(payload: Record<string, unknown>): boolean {
   const edit = payload.operator_edit;
-  return Boolean(edit && typeof edit === "object" && strOr((edit as Record<string, unknown>).edited_by_user_id))
-    && strOr(payload.proposed_content) !== null;
+  return Boolean(edit && typeof edit === "object" && nonEmptyString((edit as Record<string, unknown>).edited_by_user_id))
+    && nonEmptyString(payload.proposed_content) !== null;
 }
 
 function sameGrants(left: readonly MemoryGrant[], right: readonly MemoryGrant[]): boolean {

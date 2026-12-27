@@ -1,5 +1,5 @@
 import type { PublicSummaryDraftLineage } from "./publicSummaryDraftLineage.js";
-import { isSourceDecisionProposalSql } from "../retrieval/proposalReportRelease.js";
+import { isSourceDecisionProposalSql } from "../retrieval/sourceDecisionProposalSql.js";
 import {
   HttpError,
   type Queryable,

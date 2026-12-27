@@ -4,6 +4,7 @@ import {HttpError,type Queryable} from '../routeUtils/common.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import type {RunRecord} from '../runs/runRepositoryTypes.js';
 import type {ExecutionWorkspaceRow} from './executionWorkspaces.js';
+import {MAX_PARALLEL_CLONES} from './delegatedWorkspaceCapacity.js';
 
 /** Only this admission wait may commit before propagating a deferred Job. */
 export class WorkspaceSlotDeferred extends JobDeferredError {}
@@ -13,14 +14,14 @@ export class WorkspaceSlotDeferred extends JobDeferredError {}
  * Only a confirmed full release permits reuse, never an idle-looking directory.
  */
 export async function delegatedWorkspaceSlot(tx:Queryable,run:RunRecord,parent:ExecutionWorkspaceRow,checkpoint:string):Promise<ExecutionWorkspaceRow|null>{
- const scope=(await tx.query<{scope:string;capacity:number}>(`SELECT COALESCE(d.budget_json->>'collaboration_task_id',d.group_id) AS scope,
-  CASE WHEN c.budget_json->'collaboration'->>'task_id'=d.budget_json->>'collaboration_task_id'
+ const scope=(await tx.query<{scope:string;capacity:number;clone:boolean}>(`SELECT COALESCE(d.budget_json->>'collaboration_task_id',d.group_id) AS scope,d.requesting_agent_id=d.target_agent_id AS clone,
+  CASE WHEN d.requesting_agent_id=d.target_agent_id THEN $3::int WHEN c.budget_json->'collaboration'->>'task_id'=d.budget_json->>'collaboration_task_id'
    THEN jsonb_array_length(c.budget_json->'collaboration'->'participant_agent_ids')
    ELSE (SELECT GREATEST(1,count(*)::int-1) FROM room_agent_members a WHERE a.space_id=g.space_id AND a.room_id=g.room_id AND a.status='active') END AS capacity
   FROM run_delegations d JOIN agent_run_groups g ON g.id=d.group_id AND g.space_id=d.space_id
-  JOIN agent_run_groups c ON c.id=COALESCE(g.budget_json->>'container_group_id',g.id) AND c.space_id=g.space_id AND c.room_id IS NOT DISTINCT FROM g.room_id AND c.session_id IS NOT DISTINCT FROM g.session_id WHERE d.id=$1 AND d.space_id=$2`,[run.delegation_id,run.space_id])).rows[0];
+  JOIN agent_run_groups c ON c.id=COALESCE(g.budget_json->>'container_group_id',g.id) AND c.space_id=g.space_id AND c.room_id IS NOT DISTINCT FROM g.room_id AND c.session_id IS NOT DISTINCT FROM g.session_id WHERE d.id=$1 AND d.space_id=$2`,[run.delegation_id,run.space_id,MAX_PARALLEL_CLONES])).rows[0];
  if(!scope)throw new HttpError(409,'workspace_placement_blocked:delegation_scope_unavailable');
- const slots=(await tx.query<ExecutionWorkspaceRow&{slot_scope:string;reusable:boolean;live:boolean}>(`SELECT w.*,COALESCE(d.budget_json->>'collaboration_task_id',d.group_id) AS slot_scope,
+ const slots=(await tx.query<ExecutionWorkspaceRow&{slot_scope:string;clone:boolean;reusable:boolean;live:boolean}>(`SELECT w.*,COALESCE(d.budget_json->>'collaboration_task_id',d.group_id) AS slot_scope,d.requesting_agent_id=d.target_agent_id AS clone,
   w.state IN ('ready','retired') AND COALESCE((w.retention_json->>'hold_until')::timestamptz,'-infinity')<=now()
    AND (w.retention_json->>'state'='reclaimed' OR w.retention_json->>'preserved_commit'=w.head_commit) AND w.cleanup_state='cleaned'
    AND w.inventory_json->>'worktree'='false' AND w.inventory_json->>'registration'='false' AND w.inventory_json->>'branch'='false'
@@ -36,7 +37,9 @@ export async function delegatedWorkspaceSlot(tx:Queryable,run:RunRecord,parent:E
   FROM execution_workspaces w JOIN run_delegations d ON d.id=w.delegation_id AND d.space_id=w.space_id
   WHERE w.parent_workspace_id=$1 AND w.space_id=$2 AND w.project_id=$3 AND w.execution_host_id=$4 AND w.workspace_location_id=$5
   ORDER BY w.created_at,w.id FOR UPDATE OF w`,[parent.id,run.space_id,run.project_id,parent.execution_host_id,parent.workspace_location_id])).rows;
- const idle=slots.find(s=>s.slot_scope===scope.scope&&s.reusable&&!s.live);
+ // Clones and other Agents have separate bounds, so a slot stays with the kind it was made for.
+ const own=slots.filter(s=>s.clone===scope.clone);
+ const idle=own.find(s=>s.slot_scope===scope.scope&&s.reusable&&!s.live);
  if(idle){
   // Settle the exact old use while its confirmed inventory/resources still
   // belong to it. Resetting the use first would orphan its API lifecycle.
@@ -72,10 +75,10 @@ export async function delegatedWorkspaceSlot(tx:Queryable,run:RunRecord,parent:E
   throw new WorkspaceSlotDeferred(held?'workspace_placement_blocked:child_release_hold':'workspace_placement_blocked:child_release_pending',held?Math.max(1,hold-Date.now()):30000);
  }
  await clearSlotWait(tx,run.id);
- if(slots.filter(s=>!s.reusable||s.live).length>=scope.capacity){
+ if(own.filter(s=>!s.reusable||s.live).length>=scope.capacity){
   // A different Task cannot inherit this slot's assets or bypass its safety
   // block. Fail visibly at the existing bound rather than queue forever.
-  const blocked=slots.filter(s=>s.slot_scope!==scope.scope&&!s.reusable);
+  const blocked=own.filter(s=>s.slot_scope!==scope.scope&&!s.reusable);
   const unsafe=blocked.length?(await tx.query<{id:string}>(`SELECT w.id FROM execution_workspaces w WHERE w.id=ANY($1::varchar[]) AND
    (w.state='blocked' OR w.cleanup_state='blocked' OR EXISTS(SELECT 1 FROM workspace_change_sets c WHERE c.workspace_id=w.id AND c.state='blocked' AND NOT COALESCE(c.verification_json->>'slot_recovery'='true',false)) OR EXISTS(SELECT 1 FROM execution_workspace_runs b WHERE b.workspace_id=w.id AND b.checkpoint_state='blocked')) ORDER BY w.id LIMIT 1`,[blocked.map(s=>s.id)])).rows[0]:null;
   if(unsafe)throw new HttpError(409,`workspace_placement_blocked:capacity_occupied_by_blocked_workspace:${unsafe.id}`);

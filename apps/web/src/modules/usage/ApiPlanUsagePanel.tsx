@@ -1,3 +1,4 @@
+import { installationText } from '../../lib/installationText'
 import { QuotaProgress, quotaTiming, useQuotaClock } from './QuotaProgress'
 import { useEffect, useRef, useState } from 'react'
 import type { ApiPlanUsageCliCopy, ApiPlanUsageList, ApiPlanUsageProvider, ApiPlanUsageSnapshot } from '@rainver/protocol'
@@ -153,7 +154,7 @@ export default function ApiPlanUsagePanel({ refreshKey = 0, onBusyChange, onPlan
         </div>)}<p className="text-xs text-muted-foreground">{t('subscription_usage.checked', { time: formatDateTime(snapshot.checked_at) })}</p></div>}
         {shared.length > 0 && <div className="mt-3 border-t pt-3 text-xs">
           <p className="text-muted-foreground">{t('cli_plan_links.shared', { count: shared.length })}</p>
-          <ul className="mt-1 space-y-1">{shared.map(copy => <li key={copyKey(copy)} className="break-words [overflow-wrap:anywhere]">{copy.host_name} · {copy.runtime_name} · {copy.installation}</li>)}</ul>
+          <ul className="mt-1 space-y-1">{shared.map(copy => <li key={copyKey(copy)} className="break-words [overflow-wrap:anywhere]">{copy.host_name} · {copy.runtime_name} · {installationText(copy.installation, copy.account_label)}</li>)}</ul>
         </div>}
       </Card>
     })}</div>

@@ -1,11 +1,11 @@
 import {registerOperationAdapters} from '../systemActions/operations/routeAdapter.js';
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { AgentAttentionConversationQuerySchema, AgentAttentionItemResultsQuerySchema, AgentAttentionQuerySchema, IdSchema } from "@rainver/protocol";
+import { AgentAttentionConversationQuerySchema, AgentAttentionItemResultsQuerySchema, AgentAttentionQuerySchema, ATTENTION_CONVERSATIONS_HEADER, ATTENTION_OUTLINE_HEADER, CONVERSATION_STATUS_BATCH, IdSchema } from "@rainver/protocol";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { dbPool, parseBody, resolveIdentity, resolvePerson, sendRouteError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { assertConversationReadable } from "../sessions/index.js";
-import { framePage, readAttentionPage, readAttentionSnapshot } from "./snapshot.js";
+import { framePage, readAttentionPage, readAttentionSnapshot, readConversationStatuses } from "./snapshot.js";
 import { AgentAttentionRepository } from "./repository.js";
 import { boundWork, conversationSlice, resultPage } from "./readModel.js";
 import { findOwningWork, findWork, loadWorks } from "./readStateService.js";
@@ -15,22 +15,47 @@ const itemQuery = z.object({
   source_id: IdSchema,
   runs_cursor: z.string().min(1).max(2048).optional()
 }).strict();
+/** `conversation=<space id>:<session id>`, repeated. */
+const statusQuery = z.object({
+  conversation: z.preprocess(value => Array.isArray(value) ? value : [value],
+    z.array(z.string().regex(/^[^:]+:.+$/).max(512)).min(1).max(CONVERSATION_STATUS_BATCH)),
+}).strict();
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   app.get('/api/v1/me/agent-attention/snapshot', async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {
       const result = await readAttentionSnapshot(dbPool(context.config), identity.userId);
-      const readingReceipts = (request.query as { reading_receipts?: string }).reading_receipts === '1';
-      return reply.send({ type: 'attention.snapshot', seq: 1, page: framePage(result.page, readingReceipts), version: result.version, unread_count: result.unread_count, notices: [] });
+      const query = request.query as { reading_receipts?: string; activity?: string; unread_prompt?: string; conversations?: string; known_version?: string };
+      // Read and judged all the same; a reader that holds this version, which covers the statuses too, is spared the page it already has.
+      const page = query.known_version === result.version ? null : framePage(result.page, { readingReceipts: query.reading_receipts === '1', activity: query.activity === '1',
+        unreadPrompt: query.unread_prompt === '1', conversations: query.conversations === '1' });
+      return reply.send({ type: 'attention.snapshot', seq: 1, page, version: result.version, unread_count: result.unread_count, notices: [] });
     } catch (error) { return sendRouteError(reply, error); }
   });
   app.get('/api/v1/me/agent-attention', async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {
-      const query = parseBody(AgentAttentionQuerySchema, request.query);
-      return reply.send(await readAttentionPage(dbPool(context.config), identity.userId, query));
+      const query = parseBody(AgentAttentionQuerySchema, request.query), outline = request.headers[ATTENTION_OUTLINE_HEADER] === '1';
+      const { conversations, version, unread_count, ...page } = await readAttentionPage(dbPool(context.config), identity.userId, query, outline);
+      return reply.send(request.headers[ATTENTION_CONVERSATIONS_HEADER] === '1' ? { ...page, conversations, version, unread_count } : outline ? { ...page, conversations } : page);
+    } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
+  // The statuses every conversation list shows, for exactly the rows it shows, in one read.
+  app.get('/api/v1/me/agent-attention/conversation-status', async (request, reply) => {
+    const identity = await resolveIdentity(context.config, request, reply);
+    if (!identity) return reply;
+    try {
+      const { conversation } = parseBody(statusQuery, request.query);
+      const answer = await readConversationStatuses(dbPool(context.config), identity.userId, conversation.map(value => {
+        const split = value.indexOf(':');
+        return { space_id: value.slice(0, split), session_id: value.slice(split + 1) };
+      }));
+      return reply.send(request.headers[ATTENTION_CONVERSATIONS_HEADER] === '1' ? answer
+        : { as_of: answer.as_of, items: answer.items.map(({ unread_states: _versions, ...status }) => status) });
     } catch (error) {
       return sendRouteError(reply, error);
     }

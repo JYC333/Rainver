@@ -16,15 +16,16 @@ import type {
   ReflectResult,
   RunTurn,
   Session,
-  TurnPart,
   TurnStreamFrame,
 } from '../types/api'
 import { commandReceipt, queryOperation } from './operations'
 import { readServerSentEvents } from './streams'
+import { turnConnections } from './turnConnections'
+import { receiveTurnFrame, shownTurn, type ReceivedTurn } from './turnFrames'
 import type { RequestOptions } from './transport'
 import { _spaceId, accountFetch, accountHeaders, ApiRequestError, BASE, del, formatApiErrorMessage, get, noteAccountSwitched, requestSessionCheck, streamRefusal } from './transport'
-import type { ConversationInputFileSearchResponse, ConversationInputMediaOut, OperationInput } from '@rainver/protocol'
-import { ATTENTION_READING_RECEIPTS_HEADER, ConversationInputMediaOutSchema, TurnOutputRefSchema, TurnStreamErrorSchema } from '@rainver/protocol'
+import type { ConversationInputFileSearchResponse, ConversationInputMediaOut, FollowedTurn, OperationInput } from '@rainver/protocol'
+import { RecentConversationPageSchema, ATTENTION_READING_RECEIPTS_HEADER, ConversationInputMediaOutSchema, TURN_TEXT_APPENDED_HEADER, TurnOutputRefSchema, TurnStreamErrorSchema } from '@rainver/protocol'
 
 export const conversationInputApi = {
   uploadImage: (file: File, onProgress?: (progress: number) => void, options: RequestOptions = {}): Promise<ConversationInputMediaOut> => {
@@ -100,65 +101,9 @@ function turnStreamUrl(runId: string): string {
 }
 
 function streamHeaders(spaceId?: string): Record<string, string> {
-  const headers: Record<string, string> = { ...accountHeaders(), [ATTENTION_READING_RECEIPTS_HEADER]: '1' }
+  const headers: Record<string, string> = { ...accountHeaders(), [ATTENTION_READING_RECEIPTS_HEADER]: '1', [TURN_TEXT_APPENDED_HEADER]: '1' }
   headers['X-Rainver-Space-Id'] = spaceId ?? _spaceId
   return headers
-}
-
-/**
- * Folds one stream frame into the turn so far.
- *
- * A snapshot replaces; a state change replaces the state; an appended or
- * updated part lands at its own index. Both are one case: a
- * tool call finishing writes over the part it started as.
- *
- * A `streamed` text part is the exception: it is live prose the projection
- * does not hold, so it is kept at the end of the list rather than at an index
- * the next projected part would claim. It survives only until the projection
- * has prose of its own — the persisted reply says the same thing, and showing
- * both reads the answer out twice.
- */
-function applyTurnFrame(turn: RunTurn | null, frame: TurnStreamFrame): RunTurn | null {
-  if (frame.type === 'turn.snapshot') {
-    // The snapshot is the projection; anything streamed is superseded by it.
-    return frame.turn
-  }
-  if (!turn) return null
-  if (frame.type === 'turn.model_changed') {
-    return { ...turn, model_selection: frame.model_selection }
-  }
-  if (frame.type === 'turn.state_changed') {
-    return { ...turn, state: frame.state, blocked_on: frame.blocked_on, result_version: frame.result_version,
-      ...(frame.queue_wait_reason !== undefined ? {queue_wait_reason:frame.queue_wait_reason} : {}),
-      ...(frame.outputs !== undefined ? { outputs: frame.outputs } : {}) }
-  }
-
-  const projected = turn.parts.filter(part => !(part.type === 'text' && part.streamed))
-  const held = turn.parts.find(part => part.type === 'text' && part.streamed)
-
-  if (frame.part.type === 'text' && frame.part.streamed) {
-    const live = frame.part.text ? frame.part : null
-    return { ...turn, parts: withLiveProse(projected, live), cursor: frame.cursor }
-  }
-  // At or one past the end. Anything further would leave a hole, and the
-  // consumers that scan backwards for the newest part dereference holes.
-  if (frame.part.index > projected.length) return turn
-  const parts = [...projected]
-  parts[frame.part.index] = frame.part
-  return { ...turn, parts: withLiveProse(parts, held ?? null), cursor: frame.cursor }
-}
-
-/**
- * Puts the live prose back on the end of a projected list, unless the
- * projection now has prose of its own.
- *
- * The retraction frame the server sends is a frame behind the projected reply
- * it replaces, so a client that waited for it would show the answer twice in
- * between. This condition is local and needs no such coordination.
- */
-function withLiveProse(projected: TurnPart[], live: TurnPart | null): TurnPart[] {
-  if (!live || projected.some(part => part.type === 'text')) return projected
-  return [...projected, { ...live, index: projected.length }]
 }
 
 type TurnStreamOptions = {
@@ -166,13 +111,17 @@ type TurnStreamOptions = {
   signal?: AbortSignal
   onTurn: (turn: RunTurn) => void
 }
+const isSettled = (turn: RunTurn | null) => turn?.state === 'done' || turn?.state === 'failed'
 
 /**
  * Reads one connection of a turn stream and returns the turn it ended on.
  *
  * Every frame hands the caller the whole turn so far. How the ending is
  * judged belongs to the caller: `streamTurnParts` reports a stream that
- * ended on `working`, `followTurn` opens another connection.
+ * ended on `working`, `followTurn` opens another connection. A frame that does
+ * not follow from the ones before it (`receiveTurnFrame`) ends the read as a
+ * broken connection does, so what is shown stays and is put right by the
+ * snapshot the next connection begins with.
  *
  * The read ends at the first settled frame (`done` or `failed`), whether
  * it is the opening snapshot or a state change. The server sends nothing
@@ -188,17 +137,81 @@ async function readTurnStream(url: string, options: TurnStreamOptions): Promise<
     signal: options.signal,
   })
   if (!response.ok || !response.body) throw await streamRefusal(response, 'Live progress could not be read.', startedIn, options.signal)
+  let received: ReceivedTurn | null = null
   let turn: RunTurn | null = null
   for await (const { event, data } of readServerSentEvents(response)) {
     if (event === 'server.error') throw turnStreamFailure(data, startedIn)
     const frame = JSON.parse(data) as TurnStreamFrame | { error?: string; message?: string }
     if (!('type' in frame)) continue
-    turn = applyTurnFrame(turn, frame)
-    if (!options.signal?.aborted && turn) options.onTurn(turn)
+    received = receiveTurnFrame(received, frame)
+    if (!received) throw turnStreamInterrupted()
+    turn = shownTurn(received)
+    if (!options.signal?.aborted) options.onTurn(turn)
     // Returning cancels the body (`readServerSentEvents`'s `finally`).
-    if (turn && (turn.state === 'done' || turn.state === 'failed')) return turn
+    if (isSettled(turn)) return turn
   }
   return turn
+}
+
+/** How often a turn is read that has no stream of its own. */
+export const TURN_READ_MS = 2500
+/** Reads the turn until it has settled; `onTurn` hears of each change. The parts already here are not sent again. */
+async function readTurnAgain(runId: string, options: TurnStreamOptions): Promise<RunTurn> {
+  let turn: RunTurn | undefined, held = ''
+  while (true) {
+    const { held: next, parts_from: from = 0, ...read } = await get<FollowedTurn>(`/runs/${encodeURIComponent(runId)}/turn?${new URLSearchParams({ held })}`,
+      { spaceId: options.spaceId, signal: options.signal })
+    const kept = turn?.parts.slice(0, from) ?? []
+    const changed = !turn || JSON.stringify({ ...turn, parts: turn.parts.slice(from) }) !== JSON.stringify(read)
+    turn = { ...read, parts: [...kept, ...read.parts] }
+    held = next
+    if (changed && !options.signal?.aborted) options.onTurn(turn)
+    if (isSettled(turn)) return turn
+    await pauseFor(TURN_READ_MS, options.signal)
+  }
+}
+/** Ends early when the browser comes back online, and rejects when it is cancelled. Without `ms` only that ends it. */
+function pauseFor(ms: number | null, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new DOMException('Request aborted', 'AbortError')); return }
+    // Absent outside a browser, where there is no such event to wait for.
+    const browser = typeof window === 'undefined' || ms === null ? null : window
+    const release = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', aborted)
+      browser?.removeEventListener('online', online)
+    }
+    const online = () => { release(); resolve() }
+    const aborted = () => { release(); reject(new DOMException('Request aborted', 'AbortError')) }
+    const timer = ms === null ? undefined : setTimeout(online, ms)
+    signal?.addEventListener('abort', aborted, { once: true })
+    browser?.addEventListener('online', online, { once: true })
+  })
+}
+
+/**
+ * One reading of a turn, over its stream or without one (`TurnConnections`).
+ * Which of them it is can change meanwhile; both begin with the whole turn.
+ * Ends like `readTurnStream`.
+ */
+async function readLiveTurn(runId: string, { url = turnStreamUrl(runId), ...options }: TurnStreamOptions & { url?: string }): Promise<RunTurn | null> {
+  const startedIn = sessionEpoch()
+  const seat = turnConnections.follow()
+  try {
+    while (true) {
+      // Another way to read it is another request: never for a session that has ended.
+      if (sessionEpoch() !== startedIn) throw new DOMException('Account changed', 'AbortError')
+      const { access, changed } = seat
+      const reading = { ...options, signal: mergeAbortSignals(options.signal, changed) }
+      try {
+        if (access === 'wait') { await pauseFor(null, reading.signal); continue }
+        const turn = access === 'stream' ? await readTurnStream(url, reading) : await readTurnAgain(runId, reading)
+        if (!changed.aborted || isSettled(turn)) return turn
+      } catch (error) {
+        if (!changed.aborted || options.signal?.aborted) throw error
+      }
+    }
+  } finally { seat.leave() }
 }
 
 /**
@@ -209,7 +222,7 @@ async function readTurnStream(url: string, options: TurnStreamOptions): Promise<
  * correctly than replaying appends and updates into a local copy.
  */
 export async function streamTurnParts(runId: string, options: TurnStreamOptions): Promise<void> {
-  const turn = await readTurnStream(turnStreamUrl(runId), options)
+  const turn = await readLiveTurn(runId, options)
   // The server sends the settled state before it closes, so a stream that
   // ends on `working` ended for some other reason — the poll hit a database
   // error, the connection dropped, a proxy timed out. Resolving quietly here
@@ -226,12 +239,14 @@ export async function streamTurnParts(runId: string, options: TurnStreamOptions)
   //
   // A stream that closed without one frame — an empty 200 from a proxy —
   // ended the same way: nothing says the turn settled.
-  if (!turn || turn.state === 'working') {
-    throw new ApiRequestError('Live progress stopped before the reply was finished.', 502, TURN_STREAM_INTERRUPTED)
-  }
+  if (!turn || turn.state === 'working') throw turnStreamInterrupted()
 }
 
-const TURN_STREAM_INTERRUPTED = 'turn_stream_interrupted'
+/** The stream is of no more use before the turn settled; the turn itself goes on (`isTurnStreamInterruption`). */
+function turnStreamInterrupted(): ApiRequestError {
+  return new ApiRequestError('Live progress stopped before the reply was finished.', 502, 'turn_stream_interrupted')
+}
+
 const TURN_STREAM_RECONNECT_BASE_MS = 1_000
 const TURN_STREAM_RECONNECT_MAX_MS = 10_000
 /** A connection held open this long worked, whatever ended it. */
@@ -285,22 +300,7 @@ export function isCommandOutcomeUnknown(error: unknown): boolean {
  * once, so a reply is not held back by a delay chosen while offline.
  */
 function recoveryDelay(failures: number, signal?: AbortSignal): Promise<void> {
-  const ms = Math.min(TURN_STREAM_RECONNECT_MAX_MS, TURN_STREAM_RECONNECT_BASE_MS * 2 ** (failures - 1))
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(new DOMException('Request aborted', 'AbortError')); return }
-    // Absent outside a browser, where there is no such event to wait for.
-    const browser = typeof window === 'undefined' ? null : window
-    const release = () => {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', aborted)
-      browser?.removeEventListener('online', online)
-    }
-    const online = () => { release(); resolve() }
-    const aborted = () => { release(); reject(new DOMException('Request aborted', 'AbortError')) }
-    const timer = setTimeout(online, ms)
-    signal?.addEventListener('abort', aborted, { once: true })
-    browser?.addEventListener('online', online, { once: true })
-  })
+  return pauseFor(Math.min(TURN_STREAM_RECONNECT_MAX_MS, TURN_STREAM_RECONNECT_BASE_MS * 2 ** (failures - 1)), signal)
 }
 
 type FollowTurnOptions = TurnStreamOptions & {
@@ -343,7 +343,7 @@ export async function followTurn(runId: string, options: FollowTurnOptions): Pro
     let opening: string | null = null
     const openedAt = Date.now()
     try {
-      const turn = await readTurnStream(options.url ?? turnStreamUrl(runId), {
+      const turn = await readLiveTurn(runId, {
         ...options,
         onTurn: next => {
           frames += 1
@@ -357,7 +357,7 @@ export async function followTurn(runId: string, options: FollowTurnOptions): Pro
         },
       })
       if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
-      if (turn && (turn.state === 'done' || turn.state === 'failed')) return turn
+      if (turn && isSettled(turn)) return turn
     } catch (error) {
       if (options.signal?.aborted || !isTurnStreamInterruption(error)) throw error
     }
@@ -536,27 +536,32 @@ export async function postChatTurn(
 
 // ── Sessions ──────────────────────────────────────────────────────────────
 export const sessionsApi = {
+  recent: async (page: { limit: number; offset: number; session_id?: string }, options: RequestOptions) => {
+    const params = new URLSearchParams({ limit: String(page.limit), offset: String(page.offset) })
+    if (page.session_id) params.set('session_id', page.session_id)
+    return RecentConversationPageSchema.parse(await get<unknown>('/sessions/directory/recent?' + params, options))
+  },
   list:       (params: Record<string, string> = {}, options?: RequestOptions) =>
     get<Page<Session>>('/sessions?' + new URLSearchParams(params), options),
-  create:     async (data: { title?: string | null; project_id?: string | null; project_folder_id?: string | null; metadata?: Record<string, unknown> | null }, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('session.create', data, key)
+  create:     async (data: { title?: string | null; project_id?: string | null; project_folder_id?: string | null; metadata?: Record<string, unknown> | null }, key: string = crypto.randomUUID(), options: RequestOptions = {}) => {
+    const receipt = await commandReceipt('session.create', data, key, options)
     return get<Session>(`/sessions/${encodeURIComponent(receipt.session_id)}`, { spaceId: receipt.space_id })
   },
   get:        (id: string, options: RequestOptions = {})                          => get<Session>(`/sessions/${id}`, options),
-  messages:   (id: string, options: RequestOptions = {}, view?: 'workspace_integration' | { replyToRun: string }) => {
-    const query = typeof view === 'object' ? new URLSearchParams({ reply_to_run: view.replyToRun })
+  messages:   (id: string, options: RequestOptions = {}, view?: 'workspace_integration' | { replyToRun: string } | { limit: 1 }) => {
+    const query = typeof view === 'object' ? new URLSearchParams('limit' in view ? { limit: String(view.limit) } : { reply_to_run: view.replyToRun })
       : new URLSearchParams(view ? { view } : {})
     return get<Message[]>(`/sessions/${encodeURIComponent(id)}/messages${query.size ? `?${query}` : ''}`, options)
   },
-  addMessage: async (id: string, data: { content: string }, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('session.message.add', { ...data, session_id: id }, key)
+  addMessage: async (id: string, data: { content: string }, key: string = crypto.randomUUID(), options: RequestOptions = {}) => {
+    const receipt = await commandReceipt('session.message.add', { ...data, session_id: id }, key, options)
     const messages = await get<Message[]>(`/sessions/${encodeURIComponent(receipt.session_id)}/messages`, { spaceId: receipt.space_id })
     const message = messages.find(item => item.id === receipt.message_id)
     if (!message) throw new Error('Message no longer available')
     return message
   },
-  reflect:    async (id: string, key: string = crypto.randomUUID()): Promise<ReflectResult> => {
-    const receipt = await commandReceipt('session.reflect', { session_id: id }, key)
+  reflect:    async (id: string, key: string = crypto.randomUUID(), options: RequestOptions = {}): Promise<ReflectResult> => {
+    const receipt = await commandReceipt('session.reflect', { session_id: id }, key, options)
     return { session_id: receipt.session_id, proposals_created: receipt.proposals_created }
   },
   executionContext: (id: string, options: RequestOptions = {}) => get<ConversationExecutionPreflightResponse>(`/sessions/${encodeURIComponent(id)}/execution-context`, options),

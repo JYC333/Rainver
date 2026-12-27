@@ -74,6 +74,8 @@ export class ContentAccessAuditService {
     runId?: string | null;
     /** Executor-routed Agent reads also attribute same-owner rows (ADR 0030); B11 rows stay cross-person only. */
     actionId?: string | null;
+    /** Writes nothing where this viewer's last such read is younger: one reading of a large file asks for it many times. */
+    unlessReadWithinMinutes?: number;
   }): Promise<number> {
     const definition = contentResourceDefinition(input.resourceType);
     if (!definition) throw new HttpError(404, "Content type not found");
@@ -104,10 +106,15 @@ export class ContentAccessAuditService {
             AND ${alias}.id = ANY($2::varchar[])
             AND ${active}
             AND ${alias}.${definition.ownerColumn} IS NOT NULL
-            AND ${alias}.${definition.ownerColumn} <> $4::varchar(36)`,
+            AND ${alias}.${definition.ownerColumn} <> $4::varchar(36)
+            AND ($9::int IS NULL OR NOT EXISTS (
+              SELECT 1 FROM content_access_logs recent
+               WHERE recent.space_id = ${alias}.space_id AND recent.resource_type = $3::varchar(64) AND recent.resource_id = ${alias}.id
+                 AND recent.viewer_user_id = $4::varchar(36) AND recent.agent_id IS NULL AND recent.access_type = $7::varchar(64)
+                 AND recent.accessed_at > now() - make_interval(mins => $9::int)))`,
         [input.spaceId, resourceIds, input.resourceType, input.viewerUserId,
           input.agentId ?? null, input.runId ?? null, input.accessType,
-          input.reason ?? null],
+          input.reason ?? null, input.unlessReadWithinMinutes ?? null],
       );
       if (input.agentId && input.runId && input.actionId) {
         const own = await db.query<{ id: string }>(
@@ -189,6 +196,7 @@ export async function recordDetailRead(
     resourceType: string;
     resourceId: string;
     accessType?: string;
+    unlessReadWithinMinutes?: number;
   },
 ): Promise<void> {
   await new ContentAccessAuditService(db).recordReads({
@@ -197,5 +205,6 @@ export async function recordDetailRead(
     resourceIds: [input.resourceId],
     viewerUserId: input.viewerUserId,
     accessType: input.accessType ?? "detail_read",
+    unlessReadWithinMinutes: input.unlessReadWithinMinutes,
   });
 }

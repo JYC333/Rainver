@@ -2,7 +2,7 @@ import type {OperationActor} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {projectReaderIds} from '../projects/access.js';
 import {HttpError, type Queryable} from '../routeUtils/common.js';
-import {PgRunRepository} from '../runs/repository.js';
+import {readRunRecord} from '../runs/runRecordRead.js';
 import {currentWebOriginal, evidenceAttempt, originalReadDigest, originalReadReceiptSchema, publicEvidenceUrl, publicReadReceiptSchema} from './webOriginal.js';
 import {ProjectReadingTools} from './projectReadingTools.js';
 
@@ -10,7 +10,7 @@ import {ProjectReadingTools} from './projectReadingTools.js';
 export async function runOriginalEvidence(db: Queryable, config: ServerConfig, actor: OperationActor, project: string, refs: string[]) {
   const resolved = new Map<string, {url: string; requested_url?: string; text: string; captured_at: string}>();
   if (!refs.length || actor.principal.kind !== 'agent' || !actor.run_id) return resolved;
-  const run = await new PgRunRepository(db).getRun(actor.space_id, actor.run_id);
+  const run = await readRunRecord(db, actor.space_id, actor.run_id);
   if (!run || run.project_id !== project || run.status !== 'running'
     || run.agent_id !== actor.agent_id || run.instructed_by_user_id !== actor.on_behalf_of_user_id) return resolved;
   const attempt = await evidenceAttempt(db, actor.space_id, run.id);

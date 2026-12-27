@@ -1,4 +1,5 @@
-export { RetrievalProjectionService, objectRefKey } from "./projectionService.js";
+export { RetrievalProjectionService } from "./projectionService.js";
+export type { ProjectedObject } from "./projectionRows.js";
 export { RetrievalSearchService } from "./searchService.js";
 export type { RetrievalCandidateScope, RetrievalSearchServiceOptions } from "./searchService.js";
 export {

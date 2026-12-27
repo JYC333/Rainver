@@ -15,7 +15,8 @@ bindings. There are no capability definitions, packs, conversion APIs or product
   owned-Host CLI imports. Preview/import hashes must match;
   scripts, dependencies, tools, hooks and MCP declarations grant no execution.
 - `NormalizedSkill`: parser and risk-scan result, never a replacement content authority.
-- `builtinPackages.ts`: code-owned immutable releases, synced per Space at
+- `builtinSkillCatalog.ts` defines the code-owned immutable releases.
+  `builtinPackages.ts` syncs them per Space at
   startup and new-Space bootstrap. Uses the existing `source_type = 'builtin'`
   kind, pure package builder and snapshot writer. No import/review path and no
   bindings are seeded. The shipped catalog holds `phd-opportunity-discovery`
@@ -163,3 +164,10 @@ Evidence: `skillsRoutes`, `skillsOverlay`, `skillsApprovalDb`, the protocol
 `skillsFramework` and web `skill-operation-api` tests. The Project-writer race
 fails when the new scope lock is temporarily removed; the restored path passes.
 No production approval mapping is enabled by these adapters.
+
+### Builtin catalog and scope authority
+
+`builtinSkillCatalog.ts` owns the builtin descriptors and Role-only
+predicates. `builtinPackages.ts` seeds the catalog through the existing package
+snapshot writer. Binding and overlay writes share `scopeAuthority.ts`; the
+binding lock and the repository's overlay checks use the same scope decision.

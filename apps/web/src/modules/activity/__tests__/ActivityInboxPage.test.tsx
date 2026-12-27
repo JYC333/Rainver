@@ -7,7 +7,7 @@ import { deferred } from '../../projects/__tests__/deferred.test-support'
 import { clearTabResidue } from '../../../lib/sessionResidue'
 import ActivityDetailPage from '../ActivityDetailPage'
 import ActivityInboxPage from '../ActivityInboxPage'
-import { activityApi, projectsApi } from '../../../api/client'
+import { activityApi, allSpacesApi, projectsApi } from '../../../api/client'
 import type { ActivityInboxRecord, Project } from '../../../types/api'
 import i18n from '../../../i18n'
 import { formatDateTime } from '../../../i18n/format'
@@ -16,19 +16,24 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }))
 
+const scope = vi.hoisted(() => ({ activeSpaceId: 'space-1' as string | null }))
+
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Space One' }),
+  useSpace: () => ({ activeSpaceId: scope.activeSpaceId, activeSpaceName: 'Space One', userId: 'user-1', spaces: [
+    { id: 'space-1', name: 'Space One', type: 'personal' }, { id: 'space-2', name: 'Space Two', type: 'team' },
+  ] }),
 }))
 
 vi.mock('../../../core/spaceNav', () => ({
-  SpaceLink: ({ to, children, ...props }: { to: string; children: ReactNode }) => (
-    <Link to={to} {...props}>{children}</Link>
+  SpaceLink: ({ to, spaceId, children, ...props }: { to: string; spaceId?: string; children: ReactNode }) => (
+    <Link to={spaceId && !scope.activeSpaceId ? `/spaces/${spaceId}${to}` : to} {...props}>{children}</Link>
   ),
 }))
 
 vi.mock('../../../components/ContentAccessControl', () => ({ ContentAccessControl: () => null }))
 
 vi.mock('../../../api/client', () => ({
+  allSpacesApi: { list: vi.fn() },
   activityApi: {
     list: vi.fn(),
     review: vi.fn(),
@@ -122,6 +127,23 @@ function renderPage() {
 describe('ActivityInboxPage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    scope.activeSpaceId = 'space-1'
+  })
+
+  it('over all Spaces shows each record with its Space, and reviews and archives it there', async () => {
+    scope.activeSpaceId = null
+    const rows = [activityRecord({ id: 'a', title: 'Mine' }), activityRecord({ id: 'b', space_id: 'space-2', title: 'Theirs', project_id: 'project-2' })]
+    vi.mocked(allSpacesApi.list).mockResolvedValue({ items: rows, total: null, limit: 50, offset: 0, has_more: false,
+      spaces: [{ space_id: 'space-1', status: 'ok', total: null }, { space_id: 'space-2', status: 'ok', total: null }] })
+    vi.mocked(projectsApi.list).mockResolvedValue({ items: [project({ id: 'project-2', space_id: 'space-2', name: 'Shared work' })], total: 1, limit: 200, offset: 0 })
+    renderPage()
+    expect(await screen.findByText('Theirs')).toBeInTheDocument()
+    expect(screen.getByText('Space Two')).toBeInTheDocument()
+    expect(activityApi.list).not.toHaveBeenCalled()
+    expect(await screen.findByText('Shared work')).toBeInTheDocument()
+    expect(projectsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 }, { spaceId: 'space-2' })
+    fireEvent.click(screen.getAllByRole('button', { name: 'Archive' }).at(-1)!)
+    await waitFor(() => expect(activityApi.archive).toHaveBeenCalledWith('b', undefined, { spaceId: 'space-2' }))
   })
 
   it('returns to the previous page after archiving the last filtered row', async () => {
@@ -385,6 +407,7 @@ describe('ActivityInboxPage', () => {
 describe('ActivityInboxPage project ownership', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    scope.activeSpaceId = 'space-1'
     vi.mocked(projectsApi.list).mockResolvedValue({
       items: [project()], total: 1, limit: 200, offset: 0,
     })

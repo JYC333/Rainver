@@ -5,7 +5,8 @@ import { ProblemTaskLinkRequestSchema, ProblemWorkRequestSchema } from '@rainver
 import { resolveAgentActorId, resolveUserActorId } from '../../db/actorResolver.js';
 import { HttpError, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from '../routeUtils/common.js';
 import { PgTaskRepository } from '../tasks/repository.js';
-import { linkTaskEntities, requireProjectTask } from '../projectWork/taskActions.js';
+import { requireProjectTask } from '../projectWork/taskActions.js';
+import { linkTaskEntities } from '../projectWork/taskLinks.js';
 import { assertProjectReadable } from '../projects/access.js';
 import { referenceReadableSql } from './problemReferences.js';
 import { assertThreadReadable, threadReadableSql } from './threadAccess.js';

@@ -5,6 +5,8 @@ export interface CheckpointRecovery {
  request_id?: string;
  error?: string;
  launch_sequence?: number;
+ proof_attempts?: number;
+ proof_paused?: boolean;
  outcome?: 'not_started'|'unchanged';
 }
 

@@ -4,12 +4,14 @@ import { getDbPool } from "../../db/pool.js";
 import { JobDeferredError } from "../jobs/handlerRegistry.js";
 import type { JobHandlerRegistry } from "../jobs/handlerRegistry.js";
 import { SourceExtractionWorker } from "./extractionWorker.js";
+import { registerLinkDownloadHandler } from "./linkDownload.js";
 
 export function registerSourceExtractionHandler(
   registry: JobHandlerRegistry,
   config: ServerConfig,
 ): void {
   if (!config.databaseUrl) return;
+  registerLinkDownloadHandler(registry, config);
   registry.register('source_extraction_manual',async job=>{
     const id=stringValue(job.payload.extraction_job_id),user=stringValue(job.payload.user_id);
     if(!id||!user||user!==job.user_id)throw new Error('Invalid extraction dispatch identity');

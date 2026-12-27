@@ -1,17 +1,19 @@
+import { getSession, getRoomConversation, getConversationForBackendSelection, notebookChatSql, sessionSelectSql, sessionToOut, type SessionRow } from "./sessionRecordRead.js";
+import { lockConversationForAppend, insertAttributedMessage, withBranchPositionRetry, messageMetadataParam, type AddMessageInput } from "./messageAppend.js";
+import { addExecutionSystemEvent } from "./executionSystemEvent.js";
+import { messageToOut, type MessageRow } from "./messageProjection.js";
+export type { AddMessageInput } from "./messageAppend.js";
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import {
-  MessageMetadataSchema,
   type InternalMessageMetadata,
   type MessageMetadata,
   type SystemNoticeMessageMetadata,
   type MessageOut,
   type SessionOut,
   type SessionPage,
-  type ConversationInputPart,
-  ConversationMessageInputPartSchema,
 } from "@rainver/protocol";
 import { projectReadAccessSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { sensitiveConversationReads } from "../runs/contextTaint.js";
@@ -30,25 +32,6 @@ interface CreateSessionInput {
   metadata?: Record<string, unknown> | null;
 }
 
-export interface AddMessageInput {
-  role: string;
-  content: string;
-  /** Normalized by ConversationInputService in the same transaction. */
-  input_parts?: ConversationInputPart[];
-  metadata?: MessageMetadata | null;
-  /**
-   * Overrides the wall clock. Every ordering in the system is
-   * `(created_at, id)` and `created_at` is millisecond precision, so two
-   * messages written in one transaction can collide and fall back to a random
-   * UUID. A caller writing several in sequence — references and then the
-   * message that carried them — stamps them explicitly so the order it
-   * intends is the order that is stored.
-   */
-  created_at?: string;
-  /** The Run this message belongs to, when the caller already knows it. */
-  run_id?: string | null;
-}
-
 export interface QueryResult<Row> {
   rows: Row[];
   rowCount: number | null;
@@ -60,37 +43,6 @@ export interface Queryable {
     params?: readonly unknown[],
   ): Promise<QueryResult<Row>>;
 }
-
-interface SessionRow {
-  notebook_chat?: boolean;
-  id: string;
-  space_id: string;
-  user_id: string | null;
-  project_folder_id: string | null;
-  project_id:string|null;
-  room_id: string | null;
-  title: string | null;
-  status: string;
-  created_at: unknown;
-  updated_at: unknown;
-}
-
-interface MessageRow {
-  id: string;
-  session_id: string;
-  space_id: string;
-  user_id: string | null;
-  sender_agent_id: string | null;
-  role: string;
-  content: string;
-  metadata_json: unknown;
-  parent_message_id: string | null;
-  run_id: string | null;
-  discussion_id?: string | null;
-  created_at: unknown;
-  input_parts?: unknown;
-}
-
 
 /**
  * Server repository for the public `sessions` command surface. A session/message is
@@ -145,18 +97,7 @@ export class PgSessionRepository {
         versionKeys: ["id", "updated_at"],
         limit: "$3",
         offset: "$4",
-        pageColumns: `${notebookChatSql("list_page")} AS notebook_chat, COALESCE(
-                list_page.agent_id,
-                (SELECT b.agent_id FROM session_conversation_backends b
-                  WHERE b.space_id = list_page.space_id AND b.session_id = list_page.id
-                  ORDER BY b.updated_at DESC, b.id DESC LIMIT 1),
-                (SELECT COALESCE(m.sender_agent_id, r.agent_id) FROM messages m
-                   LEFT JOIN runs r ON r.id = m.run_id AND r.space_id = m.space_id
-                  WHERE m.space_id = list_page.space_id AND m.session_id = list_page.id
-                    AND m.role = 'assistant'
-                    AND COALESCE(m.sender_agent_id, r.agent_id) IS NOT NULL
-                  ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
-              ) AS direct_agent_id`,
+        pageColumns: directPageColumns(),
       }),
       [spaceId, userId, limit, offset],
     )).rows);
@@ -193,20 +134,8 @@ export class PgSessionRepository {
     )).rows;
   }
 
-  async getSession(
-    spaceId: string,
-    userId: string,
-    sessionId: string,
-  ): Promise<SessionOut | null> {
-    const result = await this.db.query<SessionRow>(
-      `${sessionSelectSql()}
-        WHERE s.id = $1
-          AND s.space_id = $2
-          AND ${directSessionReadableSql("s", "$3")}`,
-      [sessionId, spaceId, userId],
-    );
-    const row = result.rows[0];
-    return row ? sessionToOut(row) : null;
+  async getSession(spaceId: string, userId: string, sessionId: string): Promise<SessionOut | null> {
+    return getSession(this.db, spaceId, userId, sessionId);
   }
 
   async privateParticipantSession(spaceId: string, userId: string, sessionId: string) {
@@ -219,7 +148,7 @@ export class PgSessionRepository {
 
   async addPrivateParticipantInput(spaceId: string, userId: string, sessionId: string, content: string) {
     if (!await this.privateParticipantSession(spaceId,userId,sessionId)) return null;
-    return this.insertAttributedMessage(spaceId,userId,sessionId,{role:"user",content});
+    return insertAttributedMessage(this.db, spaceId,userId,sessionId,{role:"user",content});
   }
 
   async listPrivateAssistantThreads(spaceId: string, userId: string) {
@@ -262,35 +191,8 @@ export class PgSessionRepository {
     return result.rows[0] ? sessionToOut(result.rows[0]) : null;
   }
 
-  async getRoomConversation(
-    spaceId: string,
-    userId: string,
-    sessionId: string,
-    roomId?: string | null,
-  ): Promise<SessionOut | null> {
-    const result = await this.db.query<SessionRow>(
-      `${sessionSelectSql()}
-        JOIN rooms room
-          ON room.id = s.room_id
-         AND room.space_id = s.space_id
-         AND room.project_id = s.project_id
-         AND room.status = 'active'
-        JOIN room_user_members room_member
-          ON room_member.room_id = room.id
-         AND room_member.space_id = room.space_id
-         AND room_member.user_id = $3
-         AND room_member.status = 'active'
-        WHERE s.id = $1
-          AND s.space_id = $2
-          AND s.room_id IS NOT NULL
-          AND ($4::varchar IS NULL OR s.room_id = $4)
-          AND ${projectReadAccessSql("s.space_id", "s.project_id", "$3")}
-          AND ${roomConversationAudienceSql("s.space_id", "s.id", "$3")}
-          AND s.status = 'active'`,
-      [sessionId, spaceId, userId, roomId ?? null],
-    );
-    const row = result.rows[0];
-    return row ? sessionToOut(row) : null;
+  async getRoomConversation(spaceId: string, userId: string, sessionId: string, roomId?: string | null): Promise<SessionOut | null> {
+    return getRoomConversation(this.db, spaceId, userId, sessionId, roomId);
   }
 
   async getConversationKnowledgeRetrieval(spaceId: string, userId: string, sessionId: string): Promise<Record<string, unknown> | null> {
@@ -315,13 +217,8 @@ export class PgSessionRepository {
     return (result.rowCount ?? 0) > 0;
   }
 
-  async getConversationForBackendSelection(
-    spaceId: string,
-    userId: string,
-    sessionId: string,
-  ): Promise<SessionOut | null> {
-    return await this.getSession(spaceId, userId, sessionId)
-      ?? this.getRoomConversation(spaceId, userId, sessionId);
+  async getConversationForBackendSelection(spaceId: string, userId: string, sessionId: string): Promise<SessionOut | null> {
+    return getConversationForBackendSelection(this.db, spaceId, userId, sessionId);
   }
 
   async listMessages(
@@ -759,7 +656,7 @@ export class PgSessionRepository {
 
   async addWechatPersonalMessage(spaceId: string, userId: string, sessionId: string, content: string, requestId?: string, inputFingerprint?: string): Promise<MessageOut | null> {
     if (!await this.getWechatPersonalSession(spaceId, userId, sessionId)) return null;
-    return this.insertAttributedMessage(spaceId, userId, sessionId, { role: "user", content }, userId, requestId, inputFingerprint);
+    return insertAttributedMessage(this.db, spaceId, userId, sessionId, { role: "user", content }, userId, requestId, inputFingerprint);
   }
 
   async addMessage(
@@ -772,7 +669,7 @@ export class PgSessionRepository {
     // session is 404 (null), not an error.
     const session = await this.getSession(spaceId, userId, sessionId);
     if (!session) return null;
-    return this.insertAttributedMessage(spaceId, userId, sessionId, input);
+    return insertAttributedMessage(this.db, spaceId, userId, sessionId, input);
   }
 
   async attachRunToUserMessage(input: {
@@ -880,7 +777,7 @@ export class PgSessionRepository {
       roomId,
     );
     if (!session) return null;
-    const message = await this.insertAttributedMessage(spaceId, userId, sessionId, {
+    const message = await insertAttributedMessage(this.db, spaceId, userId, sessionId, {
       ...input,
       role: "user",
     });
@@ -903,7 +800,7 @@ export class PgSessionRepository {
       roomId,
     );
     if (!session) return null;
-    return this.insertAttributedMessage(spaceId, userId, sessionId, {
+    return insertAttributedMessage(this.db, spaceId, userId, sessionId, {
       ...input,
       role: "system",
       metadata: {
@@ -927,7 +824,7 @@ export class PgSessionRepository {
   ): Promise<MessageOut | null> {
     const session = await this.getRoomConversation(spaceId, userId, sessionId, roomId);
     if (!session) return null;
-    return this.insertAttributedMessage(spaceId, userId, sessionId, {
+    return insertAttributedMessage(this.db, spaceId, userId, sessionId, {
       ...input,
       role: "system",
       metadata: {
@@ -956,7 +853,7 @@ export class PgSessionRepository {
       [spaceId, sessionId],
     );
     if (!session.rows[0]) return null;
-    return this.insertAttributedMessage(spaceId, "", sessionId, {
+    return insertAttributedMessage(this.db, spaceId, "", sessionId, {
       ...input,
       role: "system",
       metadata: { ...(input.metadata ?? {}), room_display: "system_notice" },
@@ -973,38 +870,9 @@ export class PgSessionRepository {
     spaceId: string,
     userId: string,
     sessionId: string,
-    input: {
-      event: string;
-      eventKey: string;
-      content: string;
-      details: Record<string, unknown>;
-    },
+    input: Parameters<typeof addExecutionSystemEvent>[4],
   ): Promise<MessageOut | null> {
-    const session = await this.getConversationForBackendSelection(spaceId, userId, sessionId);
-    if (!session) return null;
-    const existing = await this.db.query<MessageRow>(
-      `SELECT id, session_id, space_id, user_id, sender_agent_id, role,
-              content, metadata_json, parent_message_id, run_id, discussion_id, created_at
-         FROM messages
-        WHERE space_id = $1 AND session_id = $2 AND role = 'system'
-          AND metadata_json->>'room_display' = 'system_notice'
-          AND metadata_json->>'execution_event' = $3
-          AND metadata_json->>'execution_event_key' = $4
-        ORDER BY created_at ASC, id ASC
-        LIMIT 1`,
-      [spaceId, sessionId, input.event, input.eventKey],
-    );
-    if (existing.rows[0]) return messageToOut(existing.rows[0]);
-    return this.insertAttributedMessage(spaceId, userId, sessionId, {
-      role: "system",
-      content: input.content,
-      metadata: {
-        room_display: "system_notice",
-        execution_event: input.event,
-        execution_event_key: input.eventKey,
-        execution_details: input.details,
-      },
-    });
+    return addExecutionSystemEvent(this.db, spaceId, userId, sessionId, input);
   }
 
   /** Locate a previously committed execution mutation by its client-stable key. */
@@ -1061,7 +929,7 @@ export class PgSessionRepository {
   ): Promise<MessageOut | null> {
     const session = await this.getRoomConversation(spaceId, userId, sessionId, roomId);
     if (!session) return null;
-    return this.insertAttributedMessage(spaceId, userId, sessionId, {
+    return insertAttributedMessage(this.db, spaceId, userId, sessionId, {
       content: input.content,
       role: "system",
       created_at: input.created_at,
@@ -1123,106 +991,6 @@ export class PgSessionRepository {
     return result.rows[0] ? messageToOut(result.rows[0]) : null;
   }
 
-  /**
-   * Takes the conversation's append lock, in a statement of its own.
-   *
-   * The lock has to be a separate statement, not a CTE inside the insert.
-   * Under READ COMMITTED a statement's snapshot is taken before it starts
-   * waiting on a lock, so an insert that locks and reads the head in one
-   * statement reads the head as it was *before* it waited — the other
-   * writer's message is invisible and the new row lands on a position that is
-   * already taken.
-   *
-   * This only holds the lock when the caller gave us a client inside their
-   * transaction; on a pool each statement is its own transaction and the lock
-   * is released as this one ends. That split is deliberate, because the two
-   * cases need opposite things:
-   *
-   * - **Inside a transaction** a collision is unrecoverable — the failed
-   *   statement poisons the transaction, so every retry returns 25P02 and the
-   *   caller's whole unit of work is lost. The lock has to prevent it.
-   * - **On a pool** this lock does nothing: each statement is its own
-   *   transaction, so it is released before the insert runs. Nothing is
-   *   poisoned there either, so `uq_messages_branch_position` plus
-   *   `withBranchPositionRetry` handle the collision. The extra round trip
-   *   buys nothing on that path. It stays because the method cannot tell
-   *   which kind of client it has.
-   */
-  private async lockConversationForAppend(spaceId: string, sessionId: string): Promise<boolean> {
-    const locked = await this.db.query(
-      `SELECT 1 FROM sessions WHERE id = $1 AND space_id = $2 FOR UPDATE`,
-      [sessionId, spaceId],
-    );
-    return (locked.rowCount ?? 0) > 0;
-  }
-
-  private async insertAttributedMessage(
-    spaceId: string,
-    userId: string,
-    sessionId: string,
-    input: AddMessageInput,
-    storedUserId: string | null = userId,
-    personalRequestId?: string,
-    personalInputFingerprint?: string,
-  ): Promise<MessageOut> {
-    const now = input.created_at ?? new Date().toISOString();
-    // The append lock is taken first, in its own statement, so this insert's
-    // snapshot includes the message a concurrent writer may just have
-    // committed — see `lockConversationForAppend`.
-    await this.lockConversationForAppend(spaceId, sessionId);
-    // Atomic: insert the message and touch the session's updated_at in one
-    // statement (data-modifying CTEs run to completion regardless of the final
-    // SELECT).
-    const result = await withBranchPositionRetry(() => this.db.query<MessageRow>(
-      `WITH locked AS (
-         SELECT session_row.id, session_row.head_message_id
-           FROM sessions session_row
-          WHERE session_row.id = $3 AND session_row.space_id = $2
-            AND (session_row.room_id IS NULL OR session_row.status = 'active')
-          FOR UPDATE
-       ), inserted AS (
-         INSERT INTO messages
-           (id, space_id, session_id, user_id, sender_agent_id, role, content, metadata_json,
-            parent_message_id, run_id, path_depth, branch_path, created_at)
-         SELECT $1, $2, $3, $4, NULL, $5, $6, $7::jsonb,
-                locked.head_message_id, $9,
-                COALESCE((SELECT head.path_depth + 1 FROM messages head
-                           WHERE head.id = locked.head_message_id
-                             AND head.space_id = $2 AND head.session_id = $3), 0),
-                COALESCE((SELECT head.branch_path FROM messages head
-                           WHERE head.id = locked.head_message_id
-                             AND head.space_id = $2 AND head.session_id = $3), $10),
-                $8
-           FROM locked
-         RETURNING id, space_id, session_id, user_id, sender_agent_id, role, content, metadata_json, parent_message_id, run_id, discussion_id, created_at
-       ), touched AS (
-         UPDATE sessions
-            SET updated_at = $8,
-                head_message_id = (SELECT id FROM inserted)
-          WHERE id = $3 AND space_id = $2 AND EXISTS (SELECT 1 FROM inserted)
-         RETURNING 1
-       )
-       SELECT * FROM inserted`,
-      [
-        randomUUID(),
-        spaceId,
-        sessionId,
-        storedUserId,
-        input.role,
-        input.content,
-        personalRequestId ? JSON.stringify({ ...input.metadata, personal_request_id: personalRequestId, personal_input_fingerprint: personalInputFingerprint }) : messageMetadataParam(input.metadata),
-        now,
-        input.run_id ?? null,
-        ROOT_BRANCH_PATH,
-      ],
-    ));
-    const inserted = result.rows[0];
-    if (!inserted) {
-      throw new Error(`Session '${sessionId}' is unavailable for an append`);
-    }
-    return messageToOut(inserted);
-  }
-
   async addAssistantMessageForRun(
     spaceId: string,
     userId: string,
@@ -1238,7 +1006,7 @@ export class PgSessionRepository {
           [spaceId,sessionId,runId])).rowCount && await this.privateParticipantSession(spaceId,userId,sessionId));
     if (!session) return null;
     const now = new Date().toISOString();
-    await this.lockConversationForAppend(spaceId, sessionId);
+    await lockConversationForAppend(this.db, spaceId, sessionId);
     const inserted = await withBranchPositionRetry(() => this.db.query<MessageRow>(
       // `uq_messages_assistant_run` makes the reply for one Run unique, so a
       // retried finalization inserts nothing and falls through to the read
@@ -1313,6 +1081,17 @@ export class PgSessionRepository {
     return existing.rows[0] ? messageToOut(existing.rows[0]) : null;
   }
 
+  /**
+   * What an Agent answered the person before its turn is over: a coordinator
+   * woken while its delegated Agents still work. It is no Run's reply — that
+   * one is written when the Run ends — so it names the Run in its metadata.
+   */
+  async addRoomAgentInterimMessage(input: { space_id: string; session_id: string; sender_agent_id: string; run_id: string; content: string }): Promise<MessageOut> {
+    return insertAttributedMessage(this.db, input.space_id, "", input.session_id, {
+      role: "assistant", content: input.content, metadata: { interim_run_id: input.run_id },
+    }, null, undefined, undefined, input.sender_agent_id);
+  }
+
   async addRoomAgentMessageForRun(input: {
     space_id: string;
     session_id: string;
@@ -1323,7 +1102,7 @@ export class PgSessionRepository {
     reviewPause?: { updatedAt?: string };
   }): Promise<MessageOut | null> {
     const now = new Date().toISOString();
-    await this.lockConversationForAppend(input.space_id, input.session_id);
+    await lockConversationForAppend(this.db, input.space_id, input.session_id);
     const inserted = await withBranchPositionRetry(() => this.db.query<MessageRow>(
       // Insert-or-update on the Run: a Room turn is written once when it
       // finishes and rewritten if the Run finalizes again. The update keeps
@@ -1522,60 +1301,6 @@ export class PgSessionRepository {
 
 }
 
-/** Postgres unique-violation. */
-const UNIQUE_VIOLATION = "23505";
-
-/**
- * Retries a message append that lost a race for its position on the branch.
- *
- * Two concurrent appends to one conversation each derive their depth from the
- * session head. The session-row lock serializes them, but under READ COMMITTED
- * the waiting statement's snapshot was taken before the lock was granted, so
- * it still computes the depth the other writer just used.
- * `uq_messages_branch_position` rejects that second row; a fresh attempt runs
- * a new statement, takes a new snapshot, and sees the committed head.
- *
- * The wait between attempts is what makes the bound sufficient rather than
- * merely generous. Retrying immediately puts every loser back on the same
- * lock the winner is about to release, so they wake together and collide
- * again — with N contenders that burns roughly N attempts. Jittered backoff
- * spreads them out, so the attempt count bounds genuine contention instead of
- * a thundering herd of the losers' own making.
- */
-async function withBranchPositionRetry<T>(attempt: () => Promise<T>): Promise<T> {
-  const maxAttempts = 8;
-  const baseDelayMs = 4;
-  for (let tries = 1; ; tries += 1) {
-    try {
-      return await attempt();
-    } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code;
-      const constraint = (error as { constraint?: unknown } | null)?.constraint;
-      if (
-        tries >= maxAttempts
-        || code !== UNIQUE_VIOLATION
-        || constraint !== "uq_messages_branch_position"
-      ) {
-        throw error;
-      }
-      const ceiling = baseDelayMs * 2 ** (tries - 1);
-      await new Promise((resolve) => setTimeout(resolve, Math.random() * ceiling));
-    }
-  }
-}
-
-/**
- * Serializes message metadata for the column, rejecting a shape the readers
- * cannot make sense of. Validation happens here rather than at the routes
- * because every metadata key on a message is server-authored — the HTTP
- * surface accepts only `content` — so the shapes worth guarding are the ones
- * this repository's own callers assemble.
- */
-function messageMetadataParam(value: MessageMetadata | null | undefined): string | null {
-  if (value === null || value === undefined) return null;
-  return JSON.stringify(MessageMetadataSchema.parse(value));
-}
-
 /**
  * Session metadata is open-ended. Callers stamp their own bookkeeping on a
  * conversation (`execution_setup_started`, for one) and no reader depends on
@@ -1585,107 +1310,24 @@ function sessionMetadataParam(value: Record<string, unknown> | null | undefined)
   return value === null || value === undefined ? null : JSON.stringify(value);
 }
 
-function notebookChatSql(alias: 's' | 'list_page') {
-  return `EXISTS (SELECT 1 FROM runs nr
-    WHERE nr.space_id=${alias}.space_id AND nr.project_id=${alias}.project_id
-      AND nr.session_id=${alias}.id AND nr.instructed_by_user_id=${alias}.user_id
-      AND nr.contract_snapshot_json #>> '{workflow_input_json,notebook_chat,session_id}'=${alias}.id)`;
-}
-
-function sessionSelectSql(): string {
-  return `SELECT s.id, ${notebookChatSql("s")} AS notebook_chat,
-                 s.space_id,
-                 s.user_id,
-                 s.project_folder_id,
-                 s.project_id,
-                 s.room_id,
-                 s.title,
-                 s.status,
-                 s.created_at,
-                 s.updated_at
-            FROM sessions s`;
-}
-
-function sessionToOut(row: SessionRow): SessionOut {
-  return {
-    ...(row.notebook_chat ? { notebook_chat: true as const } : {}),
-    id: row.id,
-    space_id: row.space_id,
-    user_id: row.user_id,
-    project_folder_id: row.project_folder_id,
-    project_id:row.project_id,
-    room_id: row.room_id,
-    title: row.title,
-    status: row.status,
-    created_at: dateValue(row.created_at) ?? new Date(0).toISOString(),
-    updated_at: dateValue(row.updated_at) ?? new Date(0).toISOString(),
-  };
-}
-
-function messageToOut(row: MessageRow): MessageOut {
-  return {
-    id: row.id,
-    session_id: row.session_id,
-    space_id: row.space_id,
-    user_id: row.user_id,
-    sender_agent_id: row.sender_agent_id,
-    role: row.role,
-    content: row.content,
-    metadata_json: readableMessageMetadata(recordOrNull(row.metadata_json)),
-    parent_message_id: row.parent_message_id,
-    run_id: row.run_id,
-    discussion_id: row.discussion_id ?? null,
-    // Each attachment is independently usable when reading older messages.
-    input_parts: Array.isArray(row.input_parts) ? row.input_parts.flatMap((part: unknown) => {
-      const parsed = ConversationMessageInputPartSchema.safeParse(part);
-      return parsed.success ? [parsed.data] : [];
-    }) : [],
-    created_at: dateValue(row.created_at) ?? new Date(0).toISOString(),
-  };
-}
-
-/**
- * The inheritance record a copy keeps for the server (`runs/contextTaint.ts` reads it from the column): whose private
- * data, which personal Memory grants and plugin reads its source conversation held, and that conversation's Project.
- * It names people and grants the copy's readers were never shown, so no message read returns it — the copy's own
- * text and its source link are what they see.
- */
-const SERVER_ONLY_INHERITANCE_KEYS = ["sensitive_reads", "sensitive_reads_version", "source_facts", "source_facts_version", "source_project_id"] as const;
-
-function withoutInheritance(record: Record<string, unknown>): Record<string, unknown> {
-  if (!SERVER_ONLY_INHERITANCE_KEYS.some((key) => key in record)) return record;
-  const readable = { ...record };
-  for (const key of SERVER_ONLY_INHERITANCE_KEYS) delete readable[key];
-  return readable;
-}
-
-/** Stored message metadata as every message read returns it: shared Gmail text and Room references without their inheritance record. */
-function readableMessageMetadata(metadata: Record<string, unknown> | null): Record<string, unknown> | null {
-  if (!metadata) return metadata;
-  const readable = withoutInheritance(metadata), reference = metadata.reference;
-  return reference && typeof reference === "object" && !Array.isArray(reference)
-    ? { ...readable, reference: withoutInheritance(reference as Record<string, unknown>) }
-    : readable;
-}
-
-function recordOrNull(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
+/** Resolve direct-chat metadata only for a displayed row, never for a Room. */
+export function directPageColumns() {
+  return `CASE WHEN list_page.room_id IS NULL THEN ${notebookChatSql("list_page")} END AS notebook_chat,
+          CASE WHEN list_page.room_id IS NULL THEN COALESCE(
+                list_page.agent_id,
+                (SELECT b.agent_id FROM session_conversation_backends b
+                  WHERE b.space_id = list_page.space_id AND b.session_id = list_page.id
+                  ORDER BY b.updated_at DESC, b.id DESC LIMIT 1),
+                (SELECT COALESCE(m.sender_agent_id, r.agent_id) FROM messages m
+                   LEFT JOIN runs r ON r.id = m.run_id AND r.space_id = m.space_id
+                  WHERE m.space_id = list_page.space_id AND m.session_id = list_page.id
+                    AND m.role = 'assistant'
+                    AND COALESCE(m.sender_agent_id, r.agent_id) IS NOT NULL
+                  ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+              ) END AS direct_agent_id`;
 }
 
 function clampLimit(limit: number): number {
   const n = Math.floor(limit);
   return n > 0 ? n : 1;
-}
-
-function dateValue(value: unknown): string | null {
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : value.toISOString();
-  }
-  if (typeof value === "string" && value.trim()) {
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? null : date.toISOString();
-  }
-  return null;
 }

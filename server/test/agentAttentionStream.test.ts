@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { Writable } from 'node:stream';
 import type { ServerResponse } from 'node:http';
 import { writeAttentionFrame, attentionFrame, pumpAttention, ATTENTION_POLL_MS } from '../src/modules/streaming/agentAttentionStream.js';
@@ -7,6 +7,8 @@ import { AgentAttentionRunSchema } from '@rainver/protocol';
 const snapshot = (version = 'v1', keys: string[] = []): AttentionSnapshot => ({ version, unread_count: keys.length,
   page: { items: [], next_cursor: null, counts: { needs_you: 0, recently_finished: 0, working: 1, waiting: 0, idle: 0 }, as_of: '2026-10-21T00:00:00Z' },
   signals: new Map(keys.map(key => [key, { notice: { key, work_key: 'work', kind: 'finished' }, mine: true }])) });
+afterEach(() => { vi.useRealTimers(); });
+
 describe('Agent Attention stream', () => {
   it('uses a two second nonoverlapping connection-owned read budget', () => expect(ATTENTION_POLL_MS).toBe(2000));
   it('silently reconciles initial snapshots and emits exact new revision identities', () => {
@@ -65,6 +67,64 @@ describe('Agent Attention stream', () => {
     expect(frame.type).toBe('attention.invalidation'); expect(frame.page).toBeNull(); expect(frame.counts?.working).toBe(99);
     after.page.next_cursor = 'changed-window';
     expect(attentionFrame(after,2,before).page).toEqual(after.page);
+    // One version is one state: whatever moved, nothing is sent again for it.
+    expect(attentionFrame({ ...after, version: 'before' },2,before)).toMatchObject({ type: 'attention.heartbeat', page: null });
+  });
+  it('sends the window again when only one of its conversations changed, and its statuses only to a client that asked', () => {
+    const status = { space_id: 'space', session_id: 'session', activity: null, needs_you: false, unread: false } as const;
+    const before = snapshot('before'), after = snapshot('after');
+    before.page.conversations = [status]; after.page.conversations = [{ ...status, needs_you: true }];
+    expect(attentionFrame(after, 2, before, { conversations: true }).page?.conversations).toEqual(after.page.conversations);
+    expect(attentionFrame(after, 1).page).not.toHaveProperty('conversations');
+    expect(framePage(after.page)).not.toHaveProperty('conversations');
+  });
+  it('sends a client that asked for changes only the works that differ, and the order only when it moved', () => {
+    const window = (version: string, works: Record<string, string>): AttentionSnapshot => {
+      const next = snapshot(version);
+      next.page.items = Object.entries(works).map(([work_key, title]) => ({ work_key, title, runs: [], read_states: [] }) as never);
+      return next;
+    };
+    const before = window('v1', { a: 'one', b: 'two', c: 'three' });
+    const sent = (after: AttentionSnapshot, changesOnly = true) => {
+      const { page, order } = attentionFrame(after, 2, before, { changesOnly });
+      return { items: page?.items.map(item => [item.work_key, (item as unknown as { title: string }).title]), order };
+    };
+    expect(sent(window('v2', { a: 'one', b: 'moved on', c: 'three' }))).toEqual({ items: [['b', 'moved on']], order: null });
+    expect(sent(window('v2', { d: 'new', a: 'one', c: 'three' }))).toEqual({ items: [['d', 'new']], order: ['d', 'a', 'c'] });
+    expect(sent(window('v2', { c: 'three', b: 'two', a: 'one' }))).toEqual({ items: [], order: ['c', 'b', 'a'] });
+    expect(sent(window('v2', { a: 'one', b: 'two', c: 'three' }))).toEqual({ items: undefined, order: undefined });
+    // Without the request, and at every new start, the window is whole.
+    expect(sent(window('v2', { a: 'one', b: 'moved on', c: 'three' }), false)).toEqual({ items: [['a', 'one'], ['b', 'moved on'], ['c', 'three']], order: undefined });
+    expect(attentionFrame(before, 1, undefined, { changesOnly: true })).toEqual(attentionFrame(before, 1));
+    const flood = window('v2', { a: 'one' });
+    for (let n = 0; n < 101; n++) flood.signals.set(`key-${n}`, { notice: { key: `key-${n}`, work_key: 'a', kind: 'finished' }, mine: true });
+    expect(attentionFrame(flood, 2, before, { changesOnly: true })).toMatchObject({ type: 'attention.resync', page: { items: [{ work_key: 'a' }] } });
+  });
+  it('sends a status that moved by itself, in full, to a client that asked for changes, and leaves unmoved ones out', () => {
+    const window = (version: string, title: string, activity: string): AttentionSnapshot => ({ ...snapshot(version), page: { ...snapshot().page,
+      items: [{ work_key: 'a', title, runs: [], read_states: [] }] as never,
+      conversations: [{ space_id: 'space', session_id: 'one', activity }, { space_id: 'space', session_id: 'two', activity: null }] as never } });
+    const before = window('v1', 'one', 'executing'), fields = { changesOnly: true, conversations: true };
+    const moved = window('v2', 'one', 'waiting');
+    // No work changed and nothing is announced, but the statuses are what this frame is for.
+    expect(attentionFrame(moved, 2, before, fields)).toMatchObject({ type: 'attention.invalidation', order: null, notices: [], page: { items: [], conversations: moved.page.conversations } });
+    expect(attentionFrame(moved, 2, before, { conversations: true }).page).toMatchObject({ items: [{ work_key: 'a' }], conversations: moved.page.conversations });
+    const renamed = attentionFrame(window('v2', 'renamed', 'executing'), 2, before, fields);
+    expect(renamed.page?.items).toHaveLength(1);
+    expect(renamed.page?.conversations).toBeUndefined();
+    // A client released before the statuses is never sent any.
+    for (const changesOnly of [true, false]) expect(attentionFrame(moved, 2, before, { changesOnly }).page).not.toHaveProperty('conversations');
+  });
+  it('judges every poll but tells a client that asked for changes of an unchanged one only once per beat', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    for (const changesOnly of [false, true]) {
+      const frames: [string, number][] = []; let polls = 0;
+      await pumpAttention(async () => ++polls <= 11 ? snapshot(polls < 8 ? 'v1' : 'v2') : null, frame => { frames.push([frame.type, frame.seq]); },
+        new AbortController().signal, async () => { vi.advanceTimersByTime(ATTENTION_POLL_MS); }, { changesOnly });
+      expect(polls).toBe(12);
+      if (changesOnly) expect(frames).toEqual([['attention.snapshot', 1], ['attention.heartbeat', 2], ['attention.invalidation', 3], ['attention.denied', 4]]);
+      else expect(frames.map(([, seq]) => seq)).toEqual(Array.from({ length: 12 }, (_, index) => index + 1));
+    }
   });
   it('omits Run status versions from frames, which clients released before them validate strictly', () => {
     const run = { run_id: 'run-a', agent_id: 'agent', agent_name: null, runtime_key: null, started_at: null, status: 'running', status_version: 3,
@@ -82,8 +142,14 @@ describe('Agent Attention stream', () => {
     expect(current.page.items[0]!.runs[0]!.status_version).toBe(3);
     expect(framePage(current.page)).toEqual(attentionFrame(current, 1).page);
     expect(framePage(current.page).items[0]!.read_states[0]).not.toHaveProperty('conversation_session_id');
-    expect(attentionFrame(current, 1, undefined, true).page!.items[0]!.read_states[0])
+    expect(attentionFrame(current, 1, undefined, { readingReceipts: true }).page!.items[0]!.read_states[0])
       .toHaveProperty('conversation_session_id', 'session');
+  });
+  it('sends work activity only to a client that asked for it', () => {
+    const current = snapshot('v1');
+    current.page.items = [{ work_key: 'work', activity: 'waiting', runs: [], read_states: [] } as never];
+    expect(attentionFrame(current, 1).page!.items[0]).not.toHaveProperty('activity');
+    expect(attentionFrame(current, 1, undefined, { activity: true }).page!.items[0]).toHaveProperty('activity', 'waiting');
   });
 
 });

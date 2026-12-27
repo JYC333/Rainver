@@ -6,6 +6,7 @@ import { informationCenterApi } from '../../api/informationCenter'
 import { projectsApi } from '../../api/client'
 import { refusalCode } from '../../api/transport'
 import { useAppTranslation } from '../../i18n'
+import { useSpaceLabel } from '../../core/useSpaceLabel'
 import { intervalText } from './followInterval'
 import { formatDateTime } from '../../i18n/format'
 import { useSpace } from '../../contexts/SpaceContext'
@@ -47,6 +48,7 @@ function FollowRow({ follow, byId, onRelate, onSupply, onChanged, onDetails }: {
   follow: InformationFollow; byId: Map<string, InformationFollow>; onRelate: () => void; onSupply: () => void; onChanged: () => void; onDetails?: () => void
 }) {
   const { t, locale } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const results = follow.follow_state?.results
@@ -68,7 +70,7 @@ function FollowRow({ follow, byId, onRelate, onSupply, onChanged, onDetails }: {
             <Badge variant={follow.scope === 'personal' ? 'secondary' : 'info'}>
               {follow.project ? t('information_center.follows.project', { project: follow.project.name }) : t('information_center.follows.personal')}
             </Badge>
-            <Badge variant="outline">{follow.space.name}</Badge>
+            <Badge variant="outline">{spaceLabel(follow.space.id) ?? follow.space.name}</Badge>
             <Badge variant={follow.status === 'paused' ? 'warning' : 'muted'}>{status}</Badge>
             <Badge variant={outcomeVariant}>{t(`information_center.follows.outcome.${outcome}`, { count: results?.last_new_items ?? 0 })}</Badge>
             {follow.merged && <Badge variant="muted">{t('information_center.follows.merged')}</Badge>}
@@ -161,6 +163,7 @@ function RelationHistory({ byId }: { byId: Map<string, InformationFollow> }) {
 
 export function RelateDialog({ follow, follows, onClose, onSaved }: { follow: InformationFollow; follows: InformationFollow[]; onClose: () => void; onSaved: () => void }) {
   const { t } = useAppTranslation()
+  const spaceLabel = useSpaceLabel()
   const others = follows.filter(f => f.goal_id !== follow.goal_id)
   const [kind, setKind] = useState<InformationTopicRelationKind>('related')
   const [other, setOther] = useState(others[0]?.goal_id ?? '')
@@ -194,7 +197,7 @@ export function RelateDialog({ follow, follows, onClose, onSaved }: { follow: In
           <div className="space-y-1.5">
             <Label>{t('information_center.relation.other')}</Label>
             <Select ariaLabel={t('information_center.relation.other')} overlay value={other} onChange={setOther}
-              options={others.map(f => ({ value: f.goal_id, label: `${topicName(f)} · ${f.space.name}` }))} />
+              options={others.map(f => ({ value: f.goal_id, label: `${topicName(f)} · ${spaceLabel(f.space.id) ?? f.space.name}` }))} />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="relation-reason">{t('information_center.relation.reason')}</Label>

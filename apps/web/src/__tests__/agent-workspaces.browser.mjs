@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
-import { page as attentionPage, run, work, workRun } from '../modules/agent_work/fixtures.test-support.ts'
+import { page as attentionPage, run, statusPage, work, workRun } from '../modules/agent_work/fixtures.test-support.ts'
 
 // Built app, synthetic APIs: one request with an explicit delegation shows a
 // single collapsed workspace summary under the main Agent's final reply even
@@ -95,18 +95,19 @@ const historyGroups = [
 const longTitle = 'Refactor the login flow and its expired-session handling across all supported clients'
 const mergeRows = [
   { title: longTitle, status: 'merged', group: 'idle' },
-  { title: 'Update password reset', status: 'waiting', group: 'working' },
-  { title: 'Check session cookies', status: 'verifying', group: 'working' },
+  { title: 'Update password reset', status: 'waiting', group: 'working', activity: 'merging' },
+  { title: 'Check session cookies', status: 'verifying', group: 'working', activity: 'merging' },
   { title: 'Reconcile the checkout', status: 'needs_attention', group: 'idle' },
   { title: 'Review checkout documentation', status: undefined, group: 'idle' },
-  { title: 'Prepare checkout update', status: 'preparing', group: 'working' },
-  { title: 'Review the prepared update', status: 'review_required', group: 'waiting' },
-  { title: 'Save the follow-up update', status: 'unmerged', group: 'idle' },
+  { title: 'Prepare checkout update', status: 'preparing', group: 'working', activity: 'merging' },
+  { title: 'Review the prepared update', status: 'review_required', group: 'waiting', activity: 'awaiting_person' },
+  { title: 'Save the follow-up update', status: 'unmerged', group: 'idle', activity: 'executing' },
 ]
 function mergeWorkPage(seen) {
-  const items = mergeRows.map(({ title, status, group }, i) => work({
+  const items = mergeRows.map(({ title, status, group, activity = null }, i) => work({
     identity: { kind: 'session', source_id: i === 0 ? session.id : `session-merge-${i}` },
     work_key: `work-merge-${i}`, space_id: space, project_id: project.id, project_name: project.name,
+    activity: seen.mergePublished && (i === 1 || i === 7) ? null : activity,
     title, group: i === 1 && seen.mergePublished ? 'idle' : i === 7 && !seen.mergePublished ? 'working' : group,
     workspace_integration_status: i === 1 && seen.mergePublished ? 'merged' : status,
     runs: [workRun({ run_id: parent.id, agent_id: manager.id })], read_states: [], unread: false,
@@ -122,18 +123,19 @@ async function fixtures(page, seen) {
     let data
     if (path === '/me') data = { id: user, name: 'Workspace tester', email: 'aw@example.test', default_space_id: space, instance_role: 'admin', is_instance_admin: true }
     else if (path === '/me/spaces') data = [{ id: space, name: 'Workspace Space', type: 'personal', role: 'owner' }]
-    else if (path === '/plugins/effective') data = { plugins: {} }
+    else if (path === '/me/plugins/effective') data = { spaces: [] }
     else if (path === '/projects') data = pageOf([project])
     else if (path === `/projects/${project.id}`) data = project
     else if (path === `/projects/${project.id}/conversations` && seen.mergeLists) data = {
-      ...pageOf(mergeRows.map(({ title, status }, i) => ({
+      ...pageOf(mergeRows.map(({ title }, i) => ({
         ...session, id: i === 0 ? session.id : `session-merge-${i}`, title,
         room_title: room.title, room_is_mainline: true, room_other_member_names: [], room_agent_count: 2,
         last_message_at: now, last_message_role: 'assistant', last_message_preview: 'The changes are ready for integration.',
-        message_count: 4, is_running: i === 7 && !seen.mergePublished, workspace_integration_status: i === 1 && seen.mergePublished ? 'merged' : status,
+        message_count: 4,
       }))), empty_rooms: [], viewer_can_write: true,
     }
     else if (path === '/me/agent-attention' && seen.mergeLists) data = mergeWorkPage(seen)
+    else if (path === '/me/agent-attention/conversation-status') data = statusPage(url.searchParams.getAll('conversation'), seen.mergeLists ? mergeWorkPage(seen).items : [])
     else if (path === '/me/agent-attention/item' && seen.mergeLists) data = mergeWorkPage(seen).items[0]
     else if (path === `/projects/${project.id}/overview`) data = { project, brief: null, attention: seen.liveTest&&seen.liveStage!==1?[{id:'task-live',title:'Waiting task',summary:null,href:'/tasks/live',attention_class:'gate',severity:'normal'}]:[] }
     else if (path === `/projects/${project.id}/mainline-room`) data = { room, viewer_can_write: true, other_member_names: [], agent_count: 1, agent_members: [{ agent_id: manager.id, agent_name: manager.name, role: 'manager', status: 'active' }], user_members: [] }
@@ -223,13 +225,15 @@ async function open(locale, theme, width) {
   await context.addInitScript(()=>{
     const original=window.fetch.bind(window)
     window.fetch=(input,options)=>{
-      if(String(input).includes('/updates/stream')){
+      if(String(input).includes('/me/project-updates/stream')){
+        const watched=new URL(input,location.href).searchParams.getAll('watch').map(key=>key.split(':'))
         window.__projectStreamConnections=(window.__projectStreamConnections??0)+1
         const encoder=new TextEncoder()
         const stream=new ReadableStream({start(controller){
           let closed=false
-          window.__projectChanged=()=>{if(!closed)controller.enqueue(encoder.encode('event: project.changed\ndata: {"type":"changed"}\n\n'))}
-          controller.enqueue(encoder.encode('event: project.ready\ndata: {"type":"ready"}\n\n'))
+          const say=(type,facts)=>{for(const [space_id,project_id] of watched)controller.enqueue(encoder.encode(`event: project.${type}\ndata: ${JSON.stringify({type,space_id,project_id,...facts})}\n\n`))}
+          window.__projectChanged=()=>{if(!closed)say('changed',{project:true,conversations:[]})}
+          say('ready')
           options?.signal?.addEventListener('abort',()=>{if(!closed){closed=true;controller.close()}})
         }})
         return Promise.resolve(new Response(stream,{headers:{'content-type':'text/event-stream'}}))
@@ -282,7 +286,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
     const unmerged = L(locale, 'Unmerged changes', '有未合并的修改')
     try {
       await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/rooms`)
-      await page.getByRole('link', { name: L(locale, 'All conversations and imported history', '全部对话与导入的历史'), exact: true }).click()
+      await page.getByRole('link', { name: L(locale, 'All conversations', '全部对话'), exact: true }).click()
       await light()
       const conversation = page.getByTestId(`conversation-${session.id}`)
       const other = page.getByTestId('conversation-session-merge-4')
@@ -290,13 +294,15 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.getByTestId('conversation-session-merge-5').getByText(preparing, { exact: true }).waitFor()
       const projectReview = page.getByTestId('conversation-session-merge-6')
       await projectReview.getByText(awaitingReview, { exact: true }).waitFor()
-      assert.equal(await projectReview.getByRole('status').count(), 0)
+      // The merge is paused on a person, not finished: the conversation stays marked active.
+      assert.equal(await projectReview.locator('[data-activity="awaiting_person"]').count(), 1)
       const projectUnmerged = page.getByTestId('conversation-session-merge-7')
       await projectUnmerged.getByRole('status').waitFor()
       assert.equal(await projectUnmerged.getByText(unmerged, { exact: true }).count(), 0)
       await capture(page, `merge-project-${tag}`, false)
       seen.mergePublished = true
-      await page.evaluate(() => window.__projectChanged())
+      // No list is reread for it: the pushed version alone moves the row.
+      await page.evaluate(() => window.__attentionPublished())
       await page.getByTestId('conversation-session-merge-1').locator('[data-integration-status="merged"]').waitFor()
       await projectUnmerged.getByText(unmerged, { exact: true }).waitFor()
       await conversation.click()
@@ -323,7 +329,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.locator('[data-integration-status="needs_attention"]').waitFor()
       const workReview = page.locator('[data-work-row="work-merge-6"]')
       await workReview.getByText(awaitingReview, { exact: true }).waitFor()
-      assert.equal(await workReview.getByRole('status').count(), 0)
+      assert.equal(await workReview.locator('[data-activity="awaiting_person"]').count(), 1)
       const workUnmerged = page.locator('[data-work-row="work-merge-7"]')
       await workUnmerged.getByRole('status').waitFor()
       assert.equal(await workUnmerged.getByText(unmerged, { exact: true }).count(), 0)
@@ -537,16 +543,16 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
   try{
    await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/files/workspaces`);await light()
    await page.getByTestId(`agent-workspace-group-${groupKey('conv-cookie')}`).waitFor()
-   const pulse=page.getByRole('link',{name:new RegExp(`^${L(locale,'Overview','项目概览')}`),includeHidden:true})
+   const pulse=page.getByRole('link',{name:new RegExp(`^${L(locale,'Overview','概览')}`),includeHidden:true})
    await page.waitForFunction(()=>document.querySelector('[data-project-navigation] a')&&window.__projectChanged)
    assert.match(await pulse.innerText(),/1/)
    seen.liveStage=1;await page.evaluate(()=>window.__projectChanged())
    await page.getByTestId(`agent-workspace-group-${groupKey('conv-cookie')}`).waitFor({state:'detached'})
    await page.getByText(L(locale,'Nothing active or pending','没有进行中或待处理的工作'),{exact:true}).waitFor()
-   await page.waitForFunction(label=>[...document.querySelectorAll('[data-project-navigation] a')].find(e=>e.textContent.includes(label))?.textContent.trim()===label,L(locale,'Overview','项目概览'))
+   await page.waitForFunction(label=>[...document.querySelectorAll('[data-project-navigation] a')].find(e=>e.textContent.includes(label))?.textContent.trim()===label,L(locale,'Overview','概览'))
    seen.liveStage=2;await page.evaluate(()=>window.__projectChanged())
    await page.getByTestId(`agent-workspace-group-${groupKey('conv-new')}`).waitFor()
-   await page.waitForFunction(label=>[...document.querySelectorAll('[data-project-navigation] a')].find(e=>e.textContent.includes(label))?.textContent.includes('1'),L(locale,'Overview','项目概览'))
+   await page.waitForFunction(label=>[...document.querySelectorAll('[data-project-navigation] a')].find(e=>e.textContent.includes(label))?.textContent.includes('1'),L(locale,'Overview','概览'))
    assert.equal(await page.evaluate(()=>window.__projectStreamConnections),1)
    await capture(page,`live-project-${locale}-${theme}-${width}`)
    assert.deepEqual(seen.errors,[])
@@ -561,10 +567,9 @@ for (const [locale,theme,width] of [['en','dark',1280],['zh-CN','light',390]]) {
   seen.reviewRefusal=refusal
   try {
    await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`);await light()
-   // The parent finished successfully, so the delegated refusal is folded until opened.
-   const disclosure=page.getByText(L(locale,'Delegated result · expand to read','委派结果 · 点击展开'),{exact:true})
-   await disclosure.click()
-   await page.getByText(refusal,{exact:true}).waitFor()
+   // The delegated Run is a row of the delegation card; what it said is read beside the conversation.
+   await page.locator(`[data-delegated-run="${child.id}"][data-state="failed"]`).click()
+   await page.getByTestId('delegated-run-pane').getByText(refusal,{exact:true}).waitFor()
    await settle(page)
    await page.getByText(refusal,{exact:true}).evaluate(e=>e.scrollIntoView({block:'center'}))
    assert.equal(await page.getByText(/Reviewed read-only at your workspace/).count(),0)

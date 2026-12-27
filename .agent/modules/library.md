@@ -46,9 +46,11 @@ source pipeline, subscription model, data model, and API.
   `owner_user_id`): saving the same URL again returns the saver's own item,
   and another member's private save never blocks or reveals anything; a
   Project save is unique per Project and answers a conflict on an item the
-  saver cannot read with 409 and no detail. Library uses
-  `source_item_user_states.library_status`, `read_status` and `read_origin`;
-  absent state rows render as `new/unread`.
+  saver cannot read with 409 and no detail. What a person did with an item is
+  theirs alone, in `source_item_user_states`: `read_status` (unread without a
+  row), `read_origin`, and **Set aside** as `progress_json.reading_dismissed`.
+  Its `library_status` is retired: nothing reads or writes it, and a later
+  release drops the column.
 - Reading eligibility after leaving a source. Every period in which a person
   received a channel is a row of `source_channel_subscription_windows`
   (`subscribed_at`, closed by `unsubscribed_at`), opened and closed by each
@@ -79,10 +81,9 @@ source pipeline, subscription model, data model, and API.
 - Interest evidence. A read counts toward the private interest profile only
   when the reader reached it themselves (`read_origin = 'library'`; an open
   from the digest's serendipity section is recorded `serendipity` and never
-  counts, per B54). Explicit Library selection, saving for later or marking
-  discussed upgrades an existing serendipity/project origin to library; ignored
-  and pure dismissed changes do not assign an origin. Interest evidence also
-  requires that the source is one they currently follow or own
+  counts, per B54). Marking an item discussed upgrades an existing
+  serendipity/project origin to library; setting one aside assigns no origin.
+  Interest evidence also requires that the source is one they currently follow or own
   (`sourceItemProfileEvidenceClause`). Leaving a source rebuilds the profile's
   automatic facts (observations and candidate counts) on the next pass;
   topics the owner accepted or created, and dismissed candidates, stay.
@@ -94,14 +95,15 @@ source pipeline, subscription model, data model, and API.
   - `/library/items/pdfs`
   These are soft read-time filters over source metadata, URL/domain hints, and
   MIME/content-type hints. They are not source import requirements and do not
-  create hard schema categories.
+  create hard schema categories. The lists are searched, and narrowed to one
+  Source. A row opens the item and its address, and
+  [deletes what the person added](#deleting-what-a-person-added).
 - Reading recommendations (`/library/digests`): one deterministic cross-source
   selection per reader and complete day of the digest's configured timezone
   (see [information digest](information-digest.md#days-history-and-backfill))
   from subscribed channels with
   `digest_enabled=true`. Before selection, the automatic deterministic fact
-  layer accounts for newly annotated items using this reader's private state;
-  explicitly ignored items do not affect coverage or topic candidates. The
+  layer accounts for newly annotated items using this reader's private state. The
   cold branch ranks by recency plus source-diversity fairness; warming/warm
   profiles add explicit topic-match scores. Every persisted slot records its
   quota key, matched topic, component scores, and rationale.
@@ -174,6 +176,17 @@ source pipeline, subscription model, data model, and API.
   reader's own Source annotation failure episodes (`AnnotationRecoveryNotice`):
   a relative and absolute next-retry time only while an automatic retry is
   scheduled, the waiting condition otherwise, and "Retry now".
+- A saved PDF opens as its original in the shared
+  [PDF viewer](../architecture/READER.md#pdf-originals)
+  (`useSourceOriginal.ts`), also in Project reading, with
+  [marks, areas, bookmarks, a note and the person's place](../architecture/READER.md#marks-comments-and-place-in-the-pages) once it is a
+  stored file. `?pdf=<snapshot>&annotation=<id>` opens it at an annotation. **Text version** shows the
+  extracted body when there is one, **Other text version** an earlier or an
+  Agent's text; **Extract text** asks for it. A PDF address
+  not saved yet offers **Save and read PDF**. Files that are no PDF are not taken into Reading. An item added from a
+  [file](files.md#projects-and-other-places) has no address: it opens the same way, keeps
+  its text requests, and saving or fetching it again is refused. When its file is removed the
+  item goes with it, and comes back with its annotations.
 - Source Reader version history lists retained extracted snapshots and opens an
   old body read-only in the same route via `?version=…`, with a return to the
   latest body. Current annotations and processing actions stay on the latest
@@ -341,12 +354,17 @@ reading navigation; legacy day-scoped Reader deep links retain prev/next.
 
 List controls: newest/oldest order is a server query (`sort=oldest` in the URL
 and in `readingReturnTo`'s whitelist; `newest` is the default and never
-written); comfortable/compact density is a browser preference
+written). `sort=opened` keeps only what the reader has opened (`last_opened_at` of any
+copy, theirs alone) and orders by it, returning `opened_at`; Project Materials uses it for
+**Recently opened**. Comfortable/compact density is a browser preference
 (`rainver:reading-density`, on the logout keep-list). Rows form a list with
 ↑/↓ (j/k), Home/End and Enter (opens the row's own Reader link). Rows show the
-viewer's private reading progress. The search field says what it searches
-(titles, summaries, sources — not full text) and is distinct from the Reader's
-find in this document.
+viewer's private reading progress. The list is searched by title, summary and
+source. With words in the field, `ReaderSearchResults` stands below it as in a Project's search and in
+[My library](information-center.md#information-library): the documents whose extracted text has them (My library's search
+with `match=text`), the annotations and Notes that have them, for the Space and
+Project of the page, or for each of the person's Spaces, and the way to extract the text of PDFs. A line under
+the field says what is searched and that a PDF is found by its text once that is extracted. The Reader's find in this document is another search.
 
 Opening an item keeps two per-tab records in sessionStorage (cleared on
 logout; `readingSequence.ts`): the list as the server returned it (ids, keys,
@@ -399,19 +417,41 @@ briefing deep links remain available. Source management owns live candidates
 and diagnostics; review links target the canonical pending proposals surface.
 
 Home retains its user-level cross-Space work aggregate and adds only a three-item
-preview of the preferred Space's same pending API. The preview names its scope,
+preview of the pending queues of every Space (`GET /me/reading`). Each entry names its Space,
 links into Reading and performs no generation, ranking, aggregation or acquisition.
 Summary-only preview entries are plain text rather than inaccessible Reader links.
-Without a preferred Space, Home renders no Reading preview and makes no preview
-request. If the initial request fails, the preview shows an alert with Retry.
-Retry repeats only the preview's three-item pending request for the preferred
-Space. A successful response with zero pending items shows the empty state.
+If the initial request fails, the preview shows an alert with Retry. Retry
+repeats only the preview's three-item pending request.
+A successful response with zero pending items shows the empty state.
 Project candidate/source-management Reader links use the lightweight shared
 readingLinks helper with project origin and bounded candidates/settings returns.
 
+### Reading over all Spaces
+
+Outside a Space, `/library/reading` (To read, Read, All material) reads
+`GET /me/reading`: favorites, view, search and order, with one cursor holding the
+list's snapshot time and a place per Space. If access in one of them changed, also one already read to its
+end, the server refuses to go on and the page drops every shown row and reads
+again from the start; a lost connection keeps the rows and offers a retry. The
+same happens when what the filter takes changed in a Space with shown rows (see
+[Information digest](information-digest.md)): a favorite set or removed under
+Favorites, an item marked read or unread under Read, one given back to To read.
+Opening, reading or setting aside To read items does not, so "Mark read and next"
+follows the cursor. The
+same material can have the same `key` in two Spaces: the client tells rows apart
+by Space and key (`readingRowKey`) for preview, Undo, the way back and the
+Reader's sequence. Topic
+filters and reading goals belong to one Space and are offered inside one. The
+By type lists read `GET /me/lists/source_items`; a chosen source is read in its
+own Space. `/library/digests` shows each Space's personal edition of the chosen
+day under its name, with one day navigation, and filing an item offers that
+Space's Projects only. The Reader opens in the item's Space and returns to the
+all-Spaces list it came from; Previous and Next follow that list, leave out rows
+of a Space the person is no longer in, and end when the server says it changed.
+
 ### Using Reading and finding retained material
 
-1. Open Reading in the current Space. To read spans retained days; completing an
+1. Open Reading in all Spaces or one. To read spans retained days; completing an
    item removes it from that queue, while Read and its original Daily edition
    retain it. Restore unread returns it to the queue. Private set-aside can be
    undone from All material.
@@ -507,10 +547,10 @@ Topic pages recover their management state and effective plan on return/refresh.
 Collected articles open in Reading with the topic already selected (Project
 Reading uses its Original materials tab); the detail does not duplicate the list.
 
-Save an article still uses the existing URL writer and extraction jobs, with
-Project writer checks. Only a completed save revalidates the Reading list;
-cancelling either save or unsent setup leaves the list mounted. Reader,
-subscriptions and successful SourceItem history remain the same consumers.
+Save an article opens [adding material](#adding-material) at its link. Only what was
+added revalidates the Reading list; closing the dialog or unsent setup leaves the
+list mounted. Reader, subscriptions and successful SourceItem history remain the
+same consumers.
 
 Project Sources/configuration now opens the same goal management list. Historical
 monitoring candidates/digests, linked Source display and necessary settings remain
@@ -571,25 +611,89 @@ an original body or deep report; body retrieval and manual investigation stay
 separate. Existing Source permissions, spending limits and URL deduplication
 still apply. Changing the deep-reading method does not change collection.
 
+### Adding material
+
+Reading and Project reading always show **Add material** (`addMaterial/AddMaterialButton.tsx`):
+in the toolbar of My reading; in the sidebar of Project reading, on a phone in its list
+level; and in the reading page of a package with its own Project layout. Only a person who can
+write the Project sees it there; the page asks that once (`useProjectRight.ts`) for everything on it that
+depends on it. The button also says how many files are being added, need
+an answer or were not added, on whichever of these pages the person is.
+
+- **Three ways**, one list: files from this device (several, or dropped), a link, and
+  what Rainver holds (`HeldFiles.tsx`): one's own files, those of a Project one reads, and
+  Agent outputs. The list goes on until it finds a PDF with the wanted name, for at most ten pages at a
+  time, and says when there is more to look through. A file of the same Space is shown at another place (`file.add`), one of
+  the Personal Space is copied into a Project of another Space, an Artifact is imported.
+- **Where and who.** From My reading a file goes to the person's own Reading in their
+  Personal Space, private. From a Project it goes to that Project's Reading, shared with it unless the
+  person chooses private. The dialog says so, that the files count toward the
+  person's own storage, and how much of it is free. My reading takes PDFs only.
+  In a Project any other type becomes a private Project document, and its row says so.
+- **Before anything is sent**, an empty file, one that is not a PDF where only PDFs go and one
+  that does not fit in the free space are refused in the list. The others go on.
+- **The batch** (`addMaterial/batch.ts`) belongs to the tab, not to the page. Three files are
+  sent at once, each with its progress, retry and cancel. A file that arrived is
+  compared with what is there, one after another. If nothing has its content or name it gets
+  its place at once. A comparison that fails says nothing: it is asked again, and after five failures in a
+  row the file is shown as not added.
+- **One step at the end** (`DecideStep.tsx`): when nothing is on its way any more, the person
+  answers for all files that are there already or share a name: use the one that is
+  there, add an independent file, make it a new version, or leave it out. A new version
+  is offered only where they may add one, and for a file that is no PDF only when no place in
+  Reading shows the other; the step names the places when it will appear at several. When placing gets
+  no answer, the next attempt asks for the same place with the same key. After a refusal the file is compared
+  again and the person's answer is proposed as long as it still fits.
+- **Titles** begin as the file name and can be changed until the file has its place. A new version keeps the
+  title of the place it appears at.
+- **A link** to a PDF is imported. Any other page is saved as an article (`source.item.save_url`)
+  and its preparation starts; the Reader shows how that goes. When saving it fails, the next attempt saves
+  it again and does not fetch the address as a file once more.
+- **After a lost connection** a file goes on from what the server holds, at the latest when the
+  browser is online again. After a reload the list is there again, from notes kept per
+  account without bytes: imports go on by themselves, a file goes on once the
+  person chooses the same one again. A tab takes such a file up only with its Web Lock, so two tabs never
+  work on the same one. Where the browser has no Web Locks, the list shows it as not added and
+  the person starts it again.
+- **A file taken back** while its upload begins is cancelled as soon as its id is known. When the answer
+  with the id was lost, the same key asks for it.
+
+What a person adds is in All material and not in the list to read. Lists show a PDF's cover.
+A PDF in a conversation's attachments has no way into Reading of its own.
+
+### Deleting what a person added
+
+**Delete** (`ItemDeletion.tsx`) is the last action of a row in My reading, a Project's Original
+materials and the By type lists. The server says where it stands
+([`deletion`](sources.md#deleting-a-persons-own-material)): on a PDF or a page that somebody added by
+hand, for who manages it. What a Source delivered has none, because the next scan would bring it back; it
+can be set aside.
+
+- **What goes.** A PDF goes to the [recycle bin](files.md#projects-and-other-places) with its
+  annotations and can come back for 30 days. One that another place still shows stays there, and the message
+  names that place. A saved page has no file and no recycle bin: only **Undo** brings it back. Notes and
+  the quotes in them stay.
+- **One question comes first.** For an item of a Project it says that everyone there loses it.
+- **Undo** stands in the message until it is used or closed, or the person signs out. A failure that may
+  pass keeps it, and the next attempt has the same key.
+- Afterwards, and after an undo, every reading list on screen is read again. By type goes to its last page
+  when the page it showed has nothing left.
+
 ### Preparing saved material
 
-`MaterialProcessingPanel` is the one reading preparation control used by Reader
-and `SaveReadingUrlDialog`. It observes Sources' persisted operation and Run, not
+`MaterialProcessingPanel` is the reading preparation control of the Reader. It observes Sources' persisted operation and Run, not
 a browser-run extraction job. A saved link, repository and new query share the
 [Sources material contract](../architecture/SOURCE_MATERIAL_PROCESSING.md).
 The Library list opens Reader rather than keeping a second extraction/retry flow.
 
-Material preparation uses shared status badges, buttons and theme tokens in both
-Reader and URL saving. The parent owns outer spacing; goal execution settings
+Material preparation uses shared status badges, buttons and theme tokens. The parent owns outer spacing; goal execution settings
 reuse the same picker without nested frames. Material preparation offers Execution
 settings for the next reading Run, using existing owned Agent/Profile choices;
 without an override it inherits the saved goal or owned default configuration. Queued/working/final updates are
 announced through the status region, and failures retain the standard error color.
 
-Saving a link starts its preparation before the dialog mounts the panel, so the
-panel's first read sees the queued operation rather than an idle state. Leaving
-the dialog's reading scope or ending its session stops any preparation request
-that has yet to be sent. The execution link opens the Run in the saved item’s
+Saving a link starts its preparation at once, so the Reader's first read sees the
+queued operation rather than an idle state. The execution link opens the Run in the saved item’s
 Space. If a status check reports that the item is inaccessible,
 the panel closes the consent prompt and stops issuing writes for that confirmation.
 If preparation fails after the owner allowed a Source's readable content (for
@@ -605,7 +709,9 @@ cancellation, and a fixture Agent submission that becomes the Reader body.
 A person can say "save this link" (optionally "for Project X") to their own
 Web personal Assistant. The Agent calls `library.link.save`, an Operation Core
 command in `server/src/modules/sources/libraryLinks/saveOperation.ts`; the
-human-only `source.item.save_url` stays outside the Agent catalogue.
+human-only `source.item.save_url` stays outside the Agent catalogue. To keep a
+PDF itself, the Agent calls `file.import` ([Files](files.md#agents)). Annotations and the note of a
+document have [their own actions](../architecture/READER.md#what-an-agent-can-do-with-annotations).
 
 - **Who may use it.** Only the signed-in person's Web personal Assistant
   (`isPersonalAssistantWebRun`: private, Project-less Assistant session in
@@ -664,7 +770,8 @@ human-only `source.item.save_url` stays outside the Agent catalogue.
 - **Body.** Unless `fetch_content: false`, a link without a retained body
   (metadata-only or a failed fetch) queues the existing `extract_text` job
   through `itemAction("queue_content")` with its retention/outbound-guard
-  rules; a retention refusal is reported as `retention_policy`. The page's
+  rules; a retention refusal is reported as `retention_policy`. A PDF is kept
+  as its original without extracted text. The page's
   own title and text are never written back as the title.
 - **Status and re-read.** `library.link.status` (legacy read executor,
   `statusTool.ts`) looks up at most five links the person saved by hand
@@ -722,7 +829,8 @@ confirms or dismisses that change for this viewer only. These rows sort by their
 new delivery time and use the same pagination/access reload contract. A repeated
 evidence URL does not create a delivery, and confirming an older change leaves a
 newer change pending. Material read state, highlights, annotations and body
-revision remain intact. Topic update rows show a localized badge and the cited
+revision remain intact. A Project's material list opens and confirms the same exact
+delivery (`projectReadingHref`). Topic update rows show a localized badge and the cited
 evidence through the existing topic summary. Actual SourceItem full-content and
 Source/Project consent gates apply to derived evidence; summary-only materials
 do not expose change reasons/evidence. Topic material/change totals describe the
@@ -1024,7 +1132,14 @@ loaded rows through transient read failures. Loading more first retries the
 failed window before it can use the next cursor. Reader favorite
 controls wait for a successful status read after a write or read failure. Title links preserve the
 materials filters on return and ask Reader to resolve the deterministic
-original. When that artifact is still current, the normal item document identity
+original (`original=1`). A PDF the item is now opens by itself, with or without
+text, never an earlier version's text or an Agent's reading over it; **Read latest
+original** follows the same rule, while a named version and a report's own original
+stay exact. One read of the current original decides both what opens and what is shown:
+if it fails, Reader says so and offers a retry, and shows no saved text in its place.
+The same holds while a PDF is still being fetched: once watching for it fails, the
+saved text gives way to that error until a read succeeds. A PDF already shown stays.
+For anything else, when that artifact is still current, the normal item document identity
 preserves its annotations/progress; otherwise Reader uses the exact original snapshot.
 Unknown/legacy saved documents retain their real identity and provenance warning.
 

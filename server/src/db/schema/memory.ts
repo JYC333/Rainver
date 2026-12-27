@@ -1,12 +1,8 @@
 import { pgTable, index, uniqueIndex, check, foreignKey, varchar, text, integer, doublePrecision, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import { agents } from "./agents.js";
+import { agents, artifacts, projects, proposals, rooms } from "./coreSchemaTables.js";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
-import { artifacts } from "./artifacts.js";
-import { proposals } from "./proposals.js";
-import { projects } from "./projects.js";
-import { rooms } from "./rooms.js";
 
 export const memoryEntries = pgTable("memory_entries", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),

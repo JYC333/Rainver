@@ -12,6 +12,9 @@ import {lockDemotionReleaseClosure} from '../contentAccess/demotionReleaseClosur
 import {contentOwnerOnlySql, runReadSql} from '../access/contentAccessSql.js';
 import {canReadAgent} from '../agents/agentAccess.js';
 import {pluginToolMeta} from '../plugins/dataAccess.js';
+import { optionalString } from "../routeUtils/values.js";
+
+import { coreDataToolActionIds, coreDataToolDescriptor, coreDataToolConsentDescriptor } from "../plugins/coreDataToolDescriptors.js";
 
 interface DecisionRow {
   id: string;
@@ -237,9 +240,8 @@ export class AuthorizationRequestService {
               )
             ) END
         ORDER BY ar.requested_at ASC, ar.id ASC`,
-      [identity.spaceId, runId, identity.userId, await coreDataToolActionIds()],
+      [identity.spaceId, runId, identity.userId, coreDataToolActionIds()],
     );
-    const { coreDataTool } = await import("../plugins/coreDataTools.js");
     // Who decides: a sensitive plugin-data request is the data owner's alone (ADR 0030).
     return Promise.all(result.rows.map(async (row) => {
       const out = {
@@ -247,7 +249,7 @@ export class AuthorizationRequestService {
         approver: row.request_kind === "plugin_data" && pluginToolMeta(this.config as ServerConfig, row.action_id)?.pin.data_class === "sensitive" ? "data_owner" as const : "space_owner" as const,
       };
       // A core data tool's card names the mailbox and Project it would allow, to its owner only (ADR 0033).
-      if (row.request_kind !== "plugin_data" || !coreDataTool(row.action_id) || row.instructed_by_user_id !== identity.userId || row.status !== "pending") return out;
+      if (row.request_kind !== "plugin_data" || !coreDataToolDescriptor(row.action_id) || row.instructed_by_user_id !== identity.userId || row.status !== "pending") return out;
       return { ...out, ...await coreConsentCard(this.db, identity, row.id) };
     }));
   }
@@ -276,7 +278,7 @@ export class AuthorizationRequestService {
     // An owner-only Run's request does not exist for anyone else, the same as in its list; nor does a core
     // data tool's consent request (Gmail, ADR 0033) for anyone but the mailbox owner, in any conversation.
     if(!candidate||(candidate.owner_only&&(candidate.run_owner_user_id!==identity.userId||candidate.instructed_by_user_id!==identity.userId)))throw new HttpError(404,'Authorization request not found');
-    if(candidate.request_kind==='plugin_data'&&(await coreDataToolActionIds()).includes(candidate.action_id)&&candidate.instructed_by_user_id!==identity.userId)throw new HttpError(404,'Authorization request not found');
+    if(candidate.request_kind==='plugin_data'&&(coreDataToolActionIds()).includes(candidate.action_id)&&candidate.instructed_by_user_id!==identity.userId)throw new HttpError(404,'Authorization request not found');
     const before=(await db.query<RunRow>('SELECT id,space_id,agent_id,instructed_by_user_id,project_id FROM runs WHERE id=$1 AND space_id=$2',[candidate.run_id,identity.spaceId])).rows[0];
     if(!before)throw new HttpError(404,'Run not found');
     if(decision==='approved'){
@@ -409,7 +411,6 @@ export class AuthorizationRequestService {
     });
     if (decision.status !== "allow") throw new HttpError(decision.status === "blocked" ? 403 : 503, "Plugin data grant policy refused");
     const { PluginDataGrantRepository } = await import("../plugins/dataGrantRepository.js");
-    const { coreDataToolByConsentId } = await import("../plugins/coreDataTools.js");
     // A core data tool's approval is the owner's standing consent for the Project of this private
     // conversation and the resource the refused call named (ADR 0033), never a per-Run consent.
     const frozen = (await client.query<{ owner_user_id: string | null; project_id: string | null; binding_id: string | null; generation: number | null; purpose: string | null }>(
@@ -419,7 +420,7 @@ export class AuthorizationRequestService {
     const frozenBinding = frozen?.owner_user_id && frozen.project_id && frozen.binding_id && frozen.generation !== null && frozen.purpose
       ? { owner_user_id: frozen.owner_user_id, project_id: frozen.project_id, binding_id: frozen.binding_id, generation: frozen.generation, purpose: frozen.purpose }
       : null;
-    const grant = await new PluginDataGrantRepository(client, config).create(identity, coreDataToolByConsentId(meta.pluginId)
+    const grant = await new PluginDataGrantRepository(client, config).create(identity, coreDataToolConsentDescriptor(meta.pluginId)
       ? { plugin_id: meta.pluginId, toolset: "read", data_class: "sensitive", scope: "project", target_run_id: request.run_id, frozen_binding: frozenBinding }
       : meta.pin.data_class === "sensitive"
       ? { plugin_id: meta.pluginId, toolset: meta.toolset, data_class: "sensitive", scope: "run", target_run_id: request.run_id }
@@ -440,11 +441,6 @@ export class AuthorizationRequestService {
     );
     if (!owner.rows[0]) throw new HttpError(403, "Space owner access required");
   }
-}
-
-async function coreDataToolActionIds(): Promise<string[]> {
-  const { coreDataTools } = await import("../plugins/coreDataTools.js");
-  return coreDataTools().map((tool) => tool.pin.action_id);
 }
 
 /** What a core data tool's card shows its owner: the frozen Project and mailbox. Content-free. */
@@ -481,7 +477,7 @@ async function coreConsentCard(db: Queryable, identity: { spaceId: string; userI
   const ended = { consent_state: "ended" as const, consent_target: null };
   if (!row.run_waiting || !row.owner_active || !row.project_name || !row.mailbox_email) return ended;
   const { coreDataTool } = await import("../plugins/coreDataTools.js");
-  const core = coreDataTool(row.action_id);
+  const core = coreDataTool(db, row.action_id);
   if (!core || !await core.available(db, { spaceId: identity.spaceId, userId: identity.userId, sessionId: row.session_id })) return ended;
   // The same live target an approval writes, without its locks: the conversation's Project and the connection now.
   const live = await core.consentTarget(db, { spaceId: identity.spaceId, ownerUserId: identity.userId, runId: row.run_id, bindingId: row.connection_id }).catch(() => null);
@@ -500,13 +496,13 @@ async function lockCoreBinding(db: Queryable, spaceId: string, requestId: string
     [requestId, spaceId])).rows[0];
   if (!row?.owner_user_id || !row.binding_id) return;
   const { coreDataTool } = await import("../plugins/coreDataTools.js");
-  await coreDataTool(row.action_id)?.lockBinding(db, { spaceId, ownerUserId: row.owner_user_id, bindingId: row.binding_id });
+  await coreDataTool(db, row.action_id)?.lockBinding(db, { spaceId, ownerUserId: row.owner_user_id, bindingId: row.binding_id });
 }
 
 /** The frozen consent a core data tool's request asks for; null for a plugin's request. */
 async function frozenCoreBinding(db: Queryable, input: { spaceId: string; ownerUserId: string; runId: string; actionId: string; resourceId: string | null }) {
   const { coreDataTool } = await import("../plugins/coreDataTools.js");
-  const core = coreDataTool(input.actionId);
+  const core = coreDataTool(db, input.actionId);
   if (!core) return null;
   const target = await core.consentTarget(db, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, runId: input.runId, bindingId: input.resourceId });
   return { owner_user_id: input.ownerUserId, project_id: target.projectId, binding_id: target.bindingId, generation: target.generation, purpose: target.purpose };
@@ -525,8 +521,8 @@ export async function classifyRequestableDecision(
     decision.policy_source === "hard_invariant"
     || decision.policy_rule_id !== "managed_system_action_grant_required"
   ) return null;
-  const metadataActionId = stringValue(decision.metadata_json?.action_id)
-    ?? stringValue(decision.metadata_json?.tool_name);
+  const metadataActionId = optionalString(decision.metadata_json?.action_id)
+    ?? optionalString(decision.metadata_json?.tool_name);
   if (
     !metadataActionId
     || decision.metadata_json?.surface !== "managed_run_system_action_gateway"
@@ -539,8 +535,4 @@ export async function classifyRequestableDecision(
       && candidate.id === metadataActionId,
   );
   return definition ? { actionId: definition.id, kind: "action_grant" } : null;
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }

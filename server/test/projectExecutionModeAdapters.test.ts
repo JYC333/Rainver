@@ -27,7 +27,7 @@ describe("Project execution Mode adapters", () => {
     // except the Project owner, who is therefore the one interrupted.
     const orphan = { claimed_by_user_id: null, claimed_by_agent_id: null, assigned_user_id: null, assigned_agent_id: null, created_by_user_id: null, responsible_user_id: identity.userId };
     const query = vi.fn(async (sql: string) => {
-      expect(sql).toContain("content_access_grants");
+      expect(sql).toContain("access_grants(");
       // A done Task's merge that stopped on a conflict: its own item, with
       // its own source, so snoozing it leaves the Task's items alone.
       if (sql.includes("FROM task_merges")) {
@@ -72,11 +72,11 @@ describe("Project execution Mode adapters", () => {
         return { rows: [{ active: 2, paused: 1 }], rowCount: 1 };
       }
       if (sql.includes("FROM runs")) {
-        expect(sql).toContain("content_access_grants");
+        expect(sql).toContain("access_grants(");
         return { rows: [{ active: 3, failed: 1 }], rowCount: 1 };
       }
       if (sql.includes("FROM activity_records")) {
-        expect(sql).toContain("content_access_grants");
+        expect(sql).toContain("access_grants(");
         return {
           rows: [{
             id: "alert-1",

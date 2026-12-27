@@ -1,3 +1,4 @@
+import { cancelComposedRun } from "../../runs/executionPolicyRuntime.js";
 import {cleanGoalSamples} from './samples.js';
 import {clearSourceStopped,notifySourceStopped} from './sourceFailureNotice.js';
 import {sourceCollectionContextOf,assertSourceCollectionContext} from './collectionContext.js';
@@ -18,6 +19,7 @@ import {HttpError,withDbTransaction,type Pool} from '../../routeUtils/common.js'
 import {requireGoal,activeGoalIntent,goalSourceFingerprint,type GoalRow} from './access.js';
 import {preflightGoalSource} from './preflight.js';
 import {materializeGoalBatch} from './materialization.js';
+import {lockGoal} from './transaction.js';
 import {selectGoalResult} from './selection.js';
 import type {GoalExecutionResult} from './service.js';
 import type {GoalBindingRow} from './worker.js';
@@ -29,7 +31,7 @@ export async function reconcileNativeSearch(db:Pool,config:ServerConfig,goalId:s
  for(const row of rows.rows){
  // A terminal callback projects only its own result; deadline commands belong
  // to the ordinary scheduler/tick recovery path outside the finalization lock.
- const candidate=settlingRunId?null:(await db.query("SELECT r.id,r.space_id,r.instructed_by_user_id,r.started_at,r.contract_snapshot_json FROM source_goal_runs s JOIN runs r ON r.id=s.result_json->>'native_run_id' WHERE s.id=$1 AND r.status IN ('queued','running','waiting_for_review','waiting_for_dependency','cancelling')",[row.id])).rows[0];const overdue=candidate&&materialRunExpired(candidate)?candidate:null;if(overdue){await db.query("UPDATE source_goal_runs SET result_json=result_json||'{\"deadline_exceeded\":true}'::jsonb WHERE id=$1",[row.id]);const {buildRunOrchestration}=await import('../../runs/orchestrationFactory.js');await buildRunOrchestration(config).orchestration.cancelRun({run_id:overdue.id,space_id:overdue.space_id,requested_by_user_id:overdue.instructed_by_user_id,reason:'Source collection deadline exceeded'});}
+ const candidate=settlingRunId?null:(await db.query("SELECT r.id,r.space_id,r.instructed_by_user_id,r.started_at,r.contract_snapshot_json FROM source_goal_runs s JOIN runs r ON r.id=s.result_json->>'native_run_id' WHERE s.id=$1 AND r.status IN ('queued','running','waiting_for_review','waiting_for_dependency','cancelling')",[row.id])).rows[0];const overdue=candidate&&materialRunExpired(candidate)?candidate:null;if(overdue){await db.query("UPDATE source_goal_runs SET result_json=result_json||'{\"deadline_exceeded\":true}'::jsonb WHERE id=$1",[row.id]);await cancelComposedRun(config, {run_id:overdue.id,space_id:overdue.space_id,requested_by_user_id:overdue.instructed_by_user_id,reason:'Source collection deadline exceeded'});}
  await withDbTransaction(db,async tx=>{
   const audit=(await tx.query(`SELECT * FROM source_goal_runs WHERE id=$1 AND status='queued' FOR UPDATE`,[row.id])).rows[0];if(!audit)return;const p=audit.result_json as {native_run_id:string;spec:SourceGoalBindingSpec;authority_sha256:string;preview_id:string|null;route:unknown;binding_revision:number|null;cursor_before:Record<string,unknown>};
   const run=(await tx.query(`SELECT * FROM runs WHERE id=$1 AND space_id=$2`,[p.native_run_id,audit.space_id])).rows[0];if(!run||!overdue&&['queued','running','waiting_for_review','waiting_for_dependency','cancelling'].includes(run.status))return;
@@ -123,6 +125,9 @@ export async function reconcileNativeSearch(db:Pool,config:ServerConfig,goalId:s
   const { audit, token } = claimed;
   const p = audit.result_json;
   try{
+   // Decided first, as the work itself: an archived Project or a paused topic refuses the landing as such, never as a
+   // revoked Source authority that would pause its binding (the commit decides again under its locks).
+   const refusedFirst=await (await import('../../access/workSubjects.js')).workCapabilityRefusal(db,'source_goal',audit.space_id,goalId,'write');if(refusedFirst)throw refusedFirst;
    const b=(await db.query('SELECT * FROM source_goal_bindings WHERE id=$1',[audit.binding_id])).rows[0] as GoalBindingRow&{status:string};if(!b)throw new Error('source_native_stale_result');
    const identity={spaceId:audit.space_id,userId:(await db.query('SELECT owner_user_id FROM source_goals WHERE id=$1',[goalId])).rows[0].owner_user_id};const g=await activeGoalIntent(db,await requireGoal(db,identity,goalId,true));
    if(g.status!=='running'||g.active_version_id!==audit.version_id||b.revision!==p.binding_revision||JSON.stringify(b.spec_json)!==JSON.stringify(p.spec))throw new Error('source_native_stale_result');
@@ -144,14 +149,37 @@ export async function reconcileNativeSearch(db:Pool,config:ServerConfig,goalId:s
    const result:GoalExecutionResult={output:prepared,topicSignals:p.topic_signals??null,fixture:null,source_kind:'search',cursor:{coverage:'native_search_window',last_collected_at:collectedAt,physical_requests:null},filesRoot:config.sandboxRoot,cleanup:async()=>{},envelope:{allowed_network_origins:[],capture_policy:policy.capture,retention_policy:policy.retention,credential_ref:null,limits:{timeout_ms:10000,max_download_bytes:1048576,max_output_bytes:1048576,max_items:g.budget_json.items_per_source,max_files:g.budget_json.items_per_source,max_evidence_items:100,log_max_bytes:1}}};
    const selected=await selectGoalResult(db,g,b.spec_json,{...p.cursor_before,__goal_history:false},result);
    const coverage={...p.coverage,returned_items:CustomSourceHandlerOutputSchema.parse(selected.output).items.length,truncated:p.coverage?.truncated===true||Number(selected.cursor.remaining_count)>0};
-   await materializeGoalBatch(db,config,g,b,token,audit.id,selected,false,async(tx,{newItems,observedItems})=>{
+   await materializeGoalBatch(db,config,g,b,token,audit.id,selected,false,async(tx,{newItems,observedItems,unreadable})=>{
     // A reused preview already covered this window. Wait one interval before the next check.
     if(p.bootstrap_preview_id)await tx.query(`UPDATE source_goal_bindings SET retry_at=now()+make_interval(secs=>$2::int) WHERE id=$1 AND status='active' AND retry_at IS NULL`,[b.id,g.budget_json.interval_seconds]);
-    const done=await tx.query(`UPDATE source_goal_runs SET status='succeeded',ended_at=now(),result_json=result_json||$2::jsonb WHERE id=$1 AND status='materializing' AND result_json->>'materialization_token'=$3 AND result_json->>'materialization_claim_id'=$4`,[audit.id,{goal_items_new:newItems,items_observed:observedItems,selection:selected.selection,coverage},token,claimId]);
+    const done=await tx.query(`UPDATE source_goal_runs SET status='succeeded',ended_at=now(),result_json=result_json||$2::jsonb WHERE id=$1 AND status='materializing' AND result_json->>'materialization_token'=$3 AND result_json->>'materialization_claim_id'=$4`,[audit.id,{goal_items_new:newItems,items_observed:observedItems,...(unreadable?{originals_not_readable:unreadable}:{}),selection:selected.selection,coverage},token,claimId]);
     if(!done.rowCount)throw new Error('source_materialization_lease_lost');
    });
    await clearSourceStopped(db,audit.space_id,goalId,b.spec_json.source_connection_id);
   }catch(error){
+   // The work decision refused the landing (its Project archived, paused, its basis lost): this result is dropped, its
+   // collection ends failed with the decision's code, and nothing is paused or revoked by it. Its run record is a stop
+   // (`unverified`, no alert) for an archive or pause, a failure for a lost basis. In one transaction, in the commit's lock
+   // order (the topic, then its binding), the collection this claim held ends and its binding leaves `collecting` for the
+   // state it is scheduled from, so the next due round decides again (an unarchived Project collects; a refused one starts
+   // nothing). Only this claim's own collection is ended: a binding changed (revision), claimed again (lease) or stopped
+   // (no longer `collecting`) meanwhile is left as it is.
+   const {WorkAuthorityRefusal}=await import('../../access/workAuthority.js');
+   if(error instanceof WorkAuthorityRefusal){
+    const {workRefusalCode,workRefusalIsStop}=await import('../../access/workSubjects.js');const code=workRefusalCode(error);const stop=workRefusalIsStop(error);
+    await withDbTransaction(db,async tx=>{
+     await lockGoal(tx,goalId,'share',audit.space_id);
+     if(token)await tx.query('SELECT id FROM source_goal_bindings WHERE id=$1 FOR UPDATE',[audit.binding_id]);
+     const failed=await tx.query(`UPDATE source_goal_runs SET status='failed',result_json=result_json||$2::jsonb,ended_at=now()
+        WHERE id=$1 AND status='materializing' AND result_json->>'materialization_claim_id'=$3`,[audit.id,{error:code},claimId]);
+     if(!failed.rowCount)return;
+     if(token)await tx.query(`UPDATE source_goal_bindings SET status='active',lease_token=NULL,lease_until=NULL,updated_at=now()
+        WHERE id=$1 AND status='collecting' AND revision IS NOT DISTINCT FROM $2::int AND lease_token=$3`,[audit.binding_id,p.binding_revision,token]);
+     await (await import('../../access/workRuns.js')).workRunFinished(tx,{spaceId:audit.space_id,category:'source_goal',itemId:goalId,trigger:'scheduled',
+      runKey:`source_goal_run:${audit.id}`,outcome:stop?'unverified':'failed',failureCode:stop?null:code});
+    });
+    continue;
+   }
    const refused=error instanceof HttpError&&[403,404,409].includes(error.statusCode)||error instanceof Error&&/^source_(native_|authority_|scope_|policy_)/.test(error.message);
    if (refused) {
     const body = error instanceof HttpError ? (error.responseBody as {error?:unknown}|undefined)?.error : undefined;

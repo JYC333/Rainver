@@ -58,12 +58,13 @@ describe('ordinary send into an active Run', () => {
   it('stops reading a status it repeatedly cannot read, and lets the person dismiss it', async () => {
     vi.mocked(runsApi.liveInputOutcome).mockRejectedValue(new Error('offline'))
     render(<Deliveries onResend={vi.fn()} initial={[{ message_id: 'm', run_id: 'run', agent_name: 'Manager', state: 'pending', excerpt: 'Also check it' }]} />)
-    expect(screen.getByRole('status')).toHaveTextContent('Also check it')
-    expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull()
+    // On its way is said under the message itself, not here.
+    expect(screen.queryByRole('status')).toBeNull()
     await act(async () => { await vi.advanceTimersByTimeAsync(500) })
     expect(runsApi.liveInputOutcome).toHaveBeenCalledTimes(1)
     await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
     expect(screen.getByRole('status')).toHaveTextContent('The delivery status for Manager cannot be read right now.')
+    expect(screen.getByRole('status')).toHaveTextContent('Also check it')
     const calls = vi.mocked(runsApi.liveInputOutcome).mock.calls.length
     expect(calls).toBe(3)
     await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
@@ -80,7 +81,7 @@ describe('ordinary send into an active Run', () => {
   it('clears the owed delivery when the Run confirms receipt, and stops reading it', async () => {
     vi.mocked(runsApi.liveInputOutcome).mockResolvedValueOnce('deferred').mockResolvedValue('delivered_with_results')
     render(<Deliveries onResend={vi.fn()} initial={[{ message_id: 'm', run_id: 'run', agent_name: 'Manager', state: 'deferred' }]} />)
-    expect(screen.getByRole('status')).toHaveTextContent('Saved for Manager. It is delivered with the results it is waiting for.')
+    expect(screen.queryByRole('status')).toBeNull()
     await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
     await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
     expect(screen.queryByRole('status')).toBeNull()

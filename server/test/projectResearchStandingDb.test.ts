@@ -20,7 +20,7 @@ import { insertResearchWorkflowFixture } from "./support/researchWorkflow.js";
 import { ensureDefaultRuntimeProfile, seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
 import { canonicalRunOutput } from "../src/modules/runs/orchestrationResults.js";
 import { syncBuiltinPrompts } from "../src/modules/prompts/builtins.js";
-import { runsModule } from "../src/modules/runs/index.js";
+import { runsModule } from "../src/modules/runs/routeModule.js";
 import { __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";

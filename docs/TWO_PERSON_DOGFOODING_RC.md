@@ -152,7 +152,7 @@ readiness and dependent containers are not blocked while the archive is created.
 Leave it at the default for dogfooding.
 
 `BACKUP_ROOT` defaults to `RAINVER_HOME/backups/`. Override only if you need a
-non-standard location.
+non-standard location, and keep it below `/rainver`, the data root as the server sees it: `backup.sh` refuses any other.
 
 `INSTANCE_ADMIN_EMAIL` must be set only for the deployment owner who should manage
 instance-level runtime tools and other server-wide admin surfaces.
@@ -329,8 +329,8 @@ curl -s http://localhost:3000/api/v1/system/backups \
 
 Inspect the manifest:
 ```bash
-tar -xOf ~/.rainver-data/dev/backups/manual-*.tar.gz backup_manifest.json | python3 -m json.tool
-# Expected: backup_format="rainver-backup.v1", included_paths lists db/ etc.
+tar -xOf "$(ls ~/.rainver-data/dev/backups/manual-*.tar.gz | tail -1)" ./backup_manifest.json | python3 -m json.tool
+# Expected: backup_format="rainver-backup.v2", included_paths lists db/ etc.
 ```
 
 ### Step 2 — User setup
@@ -560,7 +560,7 @@ curl -s http://localhost:3000/api/v1/system/commands/<command-id> --cookie 'sess
 ```bash
 ops/scripts/system/backup.sh --mode dev
 # Archives to ~/.rainver-data/dev/backups/system-<timestamp>.tar.gz
-# Same archive format as BackupService (PostgreSQL snapshot + files + backup_manifest.json)
+# The same backup as BackupService. Its stored files are in backups/objects/; add --output DIR for one file with everything.
 ```
 
 ### List backup archives
@@ -578,15 +578,15 @@ ls -lh ~/.rainver-data/dev/backups/
 
 ```bash
 ARCHIVE=$(ls ~/.rainver-data/dev/backups/auto-*.tar.gz | tail -1)
-tar -xOf "$ARCHIVE" backup_manifest.json | python3 -m json.tool
+tar -xOf "$ARCHIVE" ./backup_manifest.json | python3 -m json.tool
 ```
 
 Expected fields in manifest:
-- `backup_format: "rainver-backup.v1"`
+- `backup_format: "rainver-backup.v2"`
 - `kind: "auto"` or `"manual"`
 - `created_at` — ISO timestamp
 - `source_root` — absolute path of data root at backup time
-- `included_paths` — list: `db/rainver.dump`, `storage/`, `artifacts/`, `config/`, `workspaces/`; never `secrets/`
+- `included_paths` — list: `db/rainver.dump`, `storage/` (as `storage.manifest.jsonl`), `artifacts/`, `config/`, `workspaces/`; never `secrets/`
 - `excluded_paths` — `backups/`, `sandboxes/`, `cache/`, `db/postgres/` with reason
 - `db_snapshot_method: "pg_dump_custom"`
 - `warnings` — empty list for clean backup

@@ -1,6 +1,6 @@
 import {AcademicInputError as HttpError} from './operationErrors.js';
 import type { ServerConfig } from "../../config.js";
-import { isUniqueViolation, dateIso, dbPool, page, requiredString, optionalString, numberValue, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
+import { isUniqueViolation, dateIso, dbPool, page, requiredString, optionalString, numberValue, withQueryableTransaction, type Queryable, type SpaceUserIdentity, requiredDateIso } from "../routeUtils/common.js";
 import { AcademicRepository, type AcademicAuthorRow, type AcademicCitationRow, type AcademicPaperRow } from "./repository.js";
 import { contentOwnerFromDb } from "../access/contentAccessQuery.js";
 import { PgKnowledgeRepository } from "../knowledge/repository.js";
@@ -24,10 +24,6 @@ interface PaperOut {
   reference_count: number | null;
   created_at: string;
   updated_at: string;
-}
-
-function requiredDateIso(value: unknown): string {
-  return dateIso(value) ?? new Date(0).toISOString();
 }
 
 function paperOut(row: AcademicPaperRow): PaperOut {
